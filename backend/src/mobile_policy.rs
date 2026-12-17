@@ -134,6 +134,7 @@ pub fn is_mobile_self_account_only_enforced(data_dir: &Path) -> bool {
     is_mobile_self_account_only_for_platform(crate::current_os_label(), data_dir)
 }
 
+#[cfg(any(feature = "cloud", test))]
 pub(crate) fn expected_official_mobile_app_id(
     os_platform: &str,
     apk_flavor: kuku_proto::AndroidApkFlavor,
@@ -146,6 +147,7 @@ pub(crate) fn expected_official_mobile_app_id(
     }
 }
 
+#[cfg(any(feature = "cloud", test))]
 pub(crate) fn is_exact_official_mobile_runtime_package(
     os_platform: &str,
     apk_flavor: kuku_proto::AndroidApkFlavor,

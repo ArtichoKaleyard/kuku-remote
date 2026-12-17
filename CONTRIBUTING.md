@@ -77,3 +77,18 @@ cargo test --workspace --locked
 pnpm run i18n:check
 pnpm run build
 ```
+
+## 8. Building Without KuKu Cloud (Self-Hosted / Offline Unified Compile Switch)
+
+Every Rust crate in `kuku-remote` gates KuKu Cloud features behind the `cloud` Cargo feature (enabled in `default`), and the Vite frontend gates all cloud UI and RPC callers behind `KUKU_ENABLE_CLOUD=0` (or `VITE_KUKU_CLOUD=0`), which sets `__KUKU_CLOUD_ENABLED__=false` for Rollup dead-code elimination.
+
+- **One-command self-hosted build**:
+  ```bash
+  # Supported targets: agent | cli | lite | desktop | web | all
+  bash scripts/build-self-hosted.sh --target all
+  ```
+- **Direct commands**:
+  - Rust: omit `default` features via `--no-default-features` (e.g. `cargo build --release -p kuku-remote-lite --no-default-features --features h264-decode`, or `--no-default-features --features flavor-full` for `src-tauri`).
+  - Frontend: `pnpm run build:no-cloud` (Desktop/Tauri bundle) or `pnpm run build:web:no-cloud` (Web controller bundle).
+- **Preserved**: LAN UDP 17588 discovery, Direct IP:Port/IPv6/Overlay, Self-Hosted Relay (`kuku-relay`), Private Cloud zero-login rooms, KRP v1 E2EE, local PIN/dynamic-code/manual-approval security, screen/audio/terminal/file hosting, and local Portable/PIV vault unlock.
+- **Compiled out**: Official KuKu account login/register/OAuth/SSO/QR, Cloud Mesh & Official Relay pool, Split/Cloud OTA, official announcements/changelogs/feedback, and crash report uploads.

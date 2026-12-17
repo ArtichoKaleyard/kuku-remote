@@ -227,9 +227,7 @@ pub fn collect_all_physical_lan_ifaces_v4() -> Vec<PhysicalLanIfaceV4> {
             !e.is_p2p
                 && !is_virtual_unix_iface_name(&e.name)
                 && !is_mobile_cellular_unix_iface_name(&e.name)
-                && (e.name.starts_with("en")
-                    || e.name.starts_with("eth")
-                    || e.name.starts_with("wl"))
+                && is_physical_unix_lan_iface_name(&e.name)
                 && is_clash_or_singbox_tun_ipv4(e.ip)
         });
         let mut ranked: Vec<(u8, PhysicalLanIfaceV4)> = Vec::new();
@@ -871,10 +869,28 @@ pub(crate) fn extract_lan_unicast_hint_v4s(
     extract_lan_unicast_hint_v4s_with_policy(unicast_hints, tun_active, true)
 }
 
+#[cfg(test)]
 pub(crate) fn extract_lan_unicast_hint_v4s_with_policy(
     unicast_hints: &[String],
     tun_active: bool,
     allow_overlay: bool,
+) -> Vec<std::net::Ipv4Addr> {
+    let state = cached_local_172_19_nic_state();
+    extract_lan_unicast_hint_v4s_with_context(
+        unicast_hints,
+        tun_active,
+        allow_overlay,
+        &state.phys_ifaces,
+        &state.tun_ips,
+    )
+}
+
+pub(crate) fn extract_lan_unicast_hint_v4s_with_context(
+    unicast_hints: &[String],
+    tun_active: bool,
+    allow_overlay: bool,
+    phys_ifaces: &[PhysicalLanIfaceV4],
+    tun_172_19_ips: &[std::net::Ipv4Addr],
 ) -> Vec<std::net::Ipv4Addr> {
     let mut hint_v4s: Vec<std::net::Ipv4Addr> = Vec::new();
     for raw in unicast_hints {
@@ -906,7 +922,13 @@ pub(crate) fn extract_lan_unicast_hint_v4s_with_policy(
             && !v4.is_loopback()
             && !v4.is_link_local()
             && !v4.is_unspecified()
-            && !(tun_active && is_clash_or_singbox_tun_ipv4(v4))
+            && !is_clash_tun_ipv4_rejected_with_context(
+                v4,
+                tun_active,
+                phys_ifaces,
+                tun_172_19_ips,
+                &[],
+            )
             && (v4.is_private()
                 || (allow_overlay
                     && (is_cgnat_or_sdwan_ipv4(v4)
@@ -949,10 +971,19 @@ pub async fn scan_lan_peers_with_hints_excluding_self_with_policy(
     let phys_socks = bind_all_physical_lan_probe_udps();
     let ifaces: Vec<PhysicalLanIfaceV4> = phys_socks.iter().map(|(i, _)| *i).collect();
     let arp_neighbors = read_local_arp_lan_neighbors_v4(&ifaces);
-    let hint_v4s = extract_lan_unicast_hint_v4s_with_policy(
+    let state_172_19 = cached_local_172_19_nic_state();
+    let mut hint_phys_ifaces = ifaces.clone();
+    for iface in &state_172_19.phys_ifaces {
+        if !hint_phys_ifaces.iter().any(|existing| existing.ip == iface.ip) {
+            hint_phys_ifaces.push(*iface);
+        }
+    }
+    let hint_v4s = extract_lan_unicast_hint_v4s_with_context(
         unicast_hints,
         is_any_tun_adapter_active(),
         allow_overlay,
+        &hint_phys_ifaces,
+        &state_172_19.tun_ips,
     );
     let ports = [port, port.saturating_add(1)];
 
@@ -1252,6 +1283,21 @@ fn is_tun_proxy_unix_iface_name(name: &str) -> bool {
     .any(|pfx| lower.starts_with(pfx))
 }
 
+#[cfg(unix)]
+fn is_physical_unix_lan_iface_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("en")
+        || lower.starts_with("eth")
+        || lower.starts_with("wl")
+        || lower.starts_with("swlan")
+        || lower.starts_with("rndis")
+        || lower.starts_with("ncm")
+        || lower.starts_with("usb")
+        || (lower.starts_with("ap")
+            && lower.len() > 2
+            && lower[2..].bytes().all(|b| b.is_ascii_digit()))
+}
+
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod apple_cfnetwork {
     use std::ffi::{CStr, c_void};
@@ -1463,10 +1509,202 @@ pub fn is_mobile_cellular_unix_iface_name(name: &str) -> bool {
     .any(|pfx| lower.starts_with(pfx))
 }
 
+/// Returns `true` when `ip` sits in `172.19.0.0/16` (the default Clash/Mihomo/sing-box TUN pool).
 #[inline]
-fn is_clash_or_singbox_tun_ipv4(ip: std::net::Ipv4Addr) -> bool {
+pub(crate) fn is_clash_or_singbox_tun_ipv4(ip: std::net::Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 172 && o[1] == 19
+}
+
+#[derive(Debug, Clone, Default)]
+struct Local17219NicState {
+    tun_active: bool,
+    phys_ifaces: Vec<PhysicalLanIfaceV4>,
+    tun_ips: Vec<std::net::Ipv4Addr>,
+}
+
+static LOCAL_172_19_NIC_STATE_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(Instant, Local17219NicState)>>,
+> = std::sync::OnceLock::new();
+
+fn compute_local_172_19_nic_state() -> Local17219NicState {
+    #[cfg(unix)]
+    {
+        let (entries, tun_detected) = collect_unix_ipv4_ifaces_and_tun_state();
+        let mut phys_ifaces = Vec::new();
+        let mut tun_ips = Vec::new();
+        for e in entries {
+            if !is_clash_or_singbox_tun_ipv4(e.ip) {
+                continue;
+            }
+            if !e.is_p2p
+                && !is_virtual_unix_iface_name(&e.name)
+                && !is_mobile_cellular_unix_iface_name(&e.name)
+                && is_physical_unix_lan_iface_name(&e.name)
+            {
+                let mask = if u32::from_be_bytes(e.mask.octets()) == 0 {
+                    std::net::Ipv4Addr::new(255, 255, 255, 0)
+                } else {
+                    e.mask
+                };
+                if !phys_ifaces.iter().any(|p: &PhysicalLanIfaceV4| p.ip == e.ip) {
+                    phys_ifaces.push(PhysicalLanIfaceV4 {
+                        ip: e.ip,
+                        mask,
+                        if_idx: e.if_idx,
+                    });
+                }
+            } else if (e.is_p2p
+                || is_tun_proxy_unix_iface_name(&e.name)
+                || is_virtual_unix_iface_name(&e.name))
+                && !tun_ips.contains(&e.ip)
+            {
+                tun_ips.push(e.ip);
+            }
+        }
+        Local17219NicState {
+            tun_active: tun_detected,
+            phys_ifaces,
+            tun_ips,
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let (adapters, _, tun_flag) = collect_windows_adapters();
+        let tun_active = tun_flag || adapters.iter().any(|a| a.is_tun_proxy);
+        let mut phys_ifaces = Vec::new();
+        let mut tun_ips = Vec::new();
+        for ad in adapters {
+            if !is_clash_or_singbox_tun_ipv4(ad.ip) {
+                continue;
+            }
+            if !ad.is_virtual && !ad.is_tun_proxy {
+                let mask = if u32::from_be_bytes(ad.mask.octets()) == 0 {
+                    std::net::Ipv4Addr::new(255, 255, 255, 0)
+                } else {
+                    ad.mask
+                };
+                if !phys_ifaces.iter().any(|p: &PhysicalLanIfaceV4| p.ip == ad.ip) {
+                    phys_ifaces.push(PhysicalLanIfaceV4 {
+                        ip: ad.ip,
+                        mask,
+                        if_idx: (ad.if_index > 0).then_some(ad.if_index),
+                    });
+                }
+            } else if (ad.is_tun_proxy || ad.is_virtual) && !tun_ips.contains(&ad.ip) {
+                tun_ips.push(ad.ip);
+            }
+        }
+        Local17219NicState {
+            tun_active,
+            phys_ifaces,
+            tun_ips,
+        }
+    }
+    #[cfg(all(not(unix), not(target_os = "windows")))]
+    {
+        Local17219NicState::default()
+    }
+}
+
+fn cached_local_172_19_nic_state() -> Local17219NicState {
+    let cache = LOCAL_172_19_NIC_STATE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((ts, ref cached)) = *guard
+        && ts.elapsed() < TUN_PHYS_EGRESS_CACHE_TTL
+    {
+        return cached.clone();
+    }
+    let state = compute_local_172_19_nic_state();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), state.clone()));
+    }
+    state
+}
+
+/// Returns `true` when `v4` (`172.19.*.*`) should be filtered out as a Clash/sing-box TUN
+/// address given explicit `tun_active` state, physical non-TUN `172.19.*.*` interfaces,
+/// local TUN-owned `172.19.*.*` IPs, and optional local non-TUN `/24` LAN prefixes.
+pub(crate) fn is_clash_tun_ipv4_rejected_with_context(
+    v4: std::net::Ipv4Addr,
+    tun_active: bool,
+    phys_ifaces: &[PhysicalLanIfaceV4],
+    tun_172_19_ips: &[std::net::Ipv4Addr],
+    local_non_tun_v4_prefixes: &[[u8; 3]],
+) -> bool {
+    if !is_clash_or_singbox_tun_ipv4(v4) || !tun_active {
+        return false;
+    }
+    if tun_172_19_ips.contains(&v4) && !phys_ifaces.iter().any(|iface| iface.ip == v4) {
+        return true;
+    }
+    if phys_ifaces
+        .iter()
+        .any(|iface| is_clash_or_singbox_tun_ipv4(iface.ip) && iface_matches_target_v4(iface, v4))
+    {
+        return false;
+    }
+    if phys_ifaces
+        .iter()
+        .any(|iface| is_clash_or_singbox_tun_ipv4(iface.ip))
+    {
+        return false;
+    }
+    if local_non_tun_v4_prefixes
+        .iter()
+        .any(|pfx| pfx[0] == 172 && pfx[1] == 19)
+    {
+        return false;
+    }
+    true
+}
+
+/// Returns `true` when `v4` (`172.19.*.*`) is an unowned Clash/sing-box TUN address on the
+/// live local host (i.e. `tun_active == true` and either `v4` is owned by a local TUN/virtual
+/// interface or no physical non-TUN NIC on this host owns a `172.19.*.*` LAN interface).
+pub(crate) fn is_active_clash_tun_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    if !is_clash_or_singbox_tun_ipv4(v4) {
+        return false;
+    }
+    let state = cached_local_172_19_nic_state();
+    is_clash_tun_ipv4_rejected_with_context(
+        v4,
+        state.tun_active,
+        &state.phys_ifaces,
+        &state.tun_ips,
+        &[],
+    )
+}
+
+/// Variant of [`is_active_clash_tun_ipv4`] for `cloud.rs` candidate filtering that also honors
+/// caller-supplied `local_non_tun_v4_prefixes` while still rejecting any `172.19.*.*` IP
+/// explicitly assigned to a local TUN/virtual interface.
+pub(crate) fn is_clash_tun_ipv4_for_local_prefixes(
+    v4: std::net::Ipv4Addr,
+    tun_active: bool,
+    local_non_tun_v4_prefixes: &[[u8; 3]],
+) -> bool {
+    if !is_clash_or_singbox_tun_ipv4(v4) || !tun_active {
+        return false;
+    }
+    let state = cached_local_172_19_nic_state();
+    is_clash_tun_ipv4_rejected_with_context(
+        v4,
+        tun_active,
+        &state.phys_ifaces,
+        &state.tun_ips,
+        local_non_tun_v4_prefixes,
+    )
+}
+
+/// Returns `true` when `v4` (`172.19.*.*`) is explicitly assigned to a local TUN/virtual
+/// interface (and NOT to any physical non-TUN NIC on this host).
+pub(crate) fn is_local_tun_owned_172_19_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    if !is_clash_or_singbox_tun_ipv4(v4) {
+        return false;
+    }
+    let state = cached_local_172_19_nic_state();
+    state.tun_ips.contains(&v4) && !state.phys_ifaces.iter().any(|iface| iface.ip == v4)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -2498,9 +2736,29 @@ pub fn rfc1918_campus_class_id(ip: std::net::Ipv4Addr) -> Option<u8> {
 }
 
 /// Returns `true` when outbound sockets to `v4` (public unicast OR L3-routed private RFC1918
-/// campus addresses not belonging to an explicit virtual NIC or VPN TUN pool) should bind to the
-/// primary physical egress NIC whenever a userspace VPN/proxy TUN adapter is active.
+/// campus addresses not belonging to an explicit virtual NIC or unowned VPN TUN pool) should bind
+/// to the primary physical egress NIC whenever a userspace VPN/proxy TUN adapter is active.
 pub fn should_bypass_tun_for_v4(v4: std::net::Ipv4Addr) -> bool {
+    if crate::ws::is_public_unicast_ipv4(v4) {
+        return true;
+    }
+    let state = cached_local_172_19_nic_state();
+    should_bypass_tun_for_v4_with_context(
+        v4,
+        state.tun_active,
+        &state.phys_ifaces,
+        &state.tun_ips,
+        find_local_virtual_nic_bind_v4(v4).is_some(),
+    )
+}
+
+pub(crate) fn should_bypass_tun_for_v4_with_context(
+    v4: std::net::Ipv4Addr,
+    tun_active: bool,
+    phys_ifaces: &[PhysicalLanIfaceV4],
+    tun_172_19_ips: &[std::net::Ipv4Addr],
+    has_virtual_route: bool,
+) -> bool {
     if crate::ws::is_public_unicast_ipv4(v4) {
         return true;
     }
@@ -2510,8 +2768,8 @@ pub fn should_bypass_tun_for_v4(v4: std::net::Ipv4Addr) -> bool {
         && !v4.is_link_local()
         && !(o[0] == 198 && (o[1] == 18 || o[1] == 19))
         && !is_cgnat_or_sdwan_ipv4(v4)
-        && !(is_clash_or_singbox_tun_ipv4(v4) && is_any_tun_adapter_active())
-        && find_local_virtual_nic_bind_v4(v4).is_none()
+        && !is_clash_tun_ipv4_rejected_with_context(v4, tun_active, phys_ifaces, tun_172_19_ips, &[])
+        && !has_virtual_route
 }
 
 /// Returns true when `ip` belongs to a virtual mesh overlay ULA (`fd7a:115c:a1e0::/48` or valid
@@ -2646,6 +2904,11 @@ pub fn invalidate_local_lan_ip_cache() {
     {
         *g = None;
     }
+    if let Some(lock_172_19) = LOCAL_172_19_NIC_STATE_CACHE.get()
+        && let Ok(mut g) = lock_172_19.lock()
+    {
+        *g = None;
+    }
 }
 
 fn probe_udp_route_v4(target: SocketAddr) -> Option<std::net::Ipv4Addr> {
@@ -2727,22 +2990,18 @@ fn collect_unix_lan_raw_ips() -> Vec<std::net::IpAddr> {
         !e.is_p2p
             && !is_virtual_unix_iface_name(&e.name)
             && !is_mobile_cellular_unix_iface_name(&e.name)
-            && (e.name.starts_with("en")
-                || e.name.starts_with("eth")
-                || e.name.starts_with("wlan")
-                || e.name.starts_with("wl"))
+            && is_physical_unix_lan_iface_name(&e.name)
             && is_clash_or_singbox_tun_ipv4(e.ip)
     });
     for e in v4_entries {
         let lower_name = e.name.to_ascii_lowercase();
-        let is_physical_iface = lower_name.starts_with("en")
-            || lower_name.starts_with("eth")
-            || lower_name.starts_with("wlan")
-            || lower_name.starts_with("wl");
+        let is_physical_iface = is_physical_unix_lan_iface_name(&e.name);
         let is_cellular_iface = is_mobile_cellular_unix_iface_name(&e.name);
-        let is_leaked_clash_tun = (tun_detected || is_virtual_unix_iface_name(&e.name) || e.is_p2p)
-            && !has_hw_172_19
-            && is_clash_or_singbox_tun_ipv4(e.ip);
+        let is_leaked_clash_tun = is_clash_or_singbox_tun_ipv4(e.ip)
+            && (is_tun_proxy_unix_iface_name(&e.name)
+                || e.is_p2p
+                || is_virtual_unix_iface_name(&e.name)
+                || (tun_detected && !has_hw_172_19));
         let is_sdwan_overlay = is_sdwan_overlay_unix_iface_name(&lower_name)
             && (e.ip.is_private() || is_cgnat_or_sdwan_ipv4(e.ip))
             && !is_leaked_clash_tun;
@@ -3220,6 +3479,7 @@ fn cached_local_global_ipv6_prefixes_64() -> Vec<[u16; 4]> {
     prefixes
 }
 
+#[cfg(test)]
 fn is_ipv4_on_local_lan_with_context(
     v4: std::net::Ipv4Addr,
     has_phys_subnet_match: bool,
@@ -3228,23 +3488,73 @@ fn is_ipv4_on_local_lan_with_context(
     raw_ips: &[std::net::IpAddr],
     tun_active: bool,
 ) -> bool {
+    is_ipv4_on_local_lan_with_tun_context(
+        v4,
+        has_phys_subnet_match,
+        has_virtual_route,
+        phys_ifaces,
+        raw_ips,
+        tun_active,
+        &[],
+    )
+}
+
+fn is_ipv4_on_local_lan_with_tun_context(
+    v4: std::net::Ipv4Addr,
+    has_phys_subnet_match: bool,
+    has_virtual_route: bool,
+    phys_ifaces: &[PhysicalLanIfaceV4],
+    raw_ips: &[std::net::IpAddr],
+    tun_active: bool,
+    tun_172_19_ips: &[std::net::Ipv4Addr],
+) -> bool {
     if v4.is_loopback() {
         return true;
     }
     let o = v4.octets();
-    if (o[0] == 198 && (o[1] == 18 || o[1] == 19))
-        || is_cgnat_or_sdwan_ipv4(v4)
-        || (is_clash_or_singbox_tun_ipv4(v4) && tun_active)
-    {
+    if (o[0] == 198 && (o[1] == 18 || o[1] == 19)) || is_cgnat_or_sdwan_ipv4(v4) {
         return false;
     }
     if !v4.is_private() && !v4.is_link_local() {
+        return false;
+    }
+    if tun_active
+        && is_clash_or_singbox_tun_ipv4(v4)
+        && tun_172_19_ips.contains(&v4)
+        && !phys_ifaces.iter().any(|iface| iface.ip == v4)
+    {
         return false;
     }
     if has_phys_subnet_match {
         return true;
     }
     if has_virtual_route {
+        return false;
+    }
+    let raw_172_19_prefixes: Vec<[u8; 3]> = if phys_ifaces.is_empty() {
+        raw_ips
+            .iter()
+            .filter_map(|ip| match ip {
+                std::net::IpAddr::V4(local_v4)
+                    if is_clash_or_singbox_tun_ipv4(*local_v4)
+                        && !tun_172_19_ips.contains(local_v4) =>
+                {
+                    let lo = local_v4.octets();
+                    Some([lo[0], lo[1], lo[2]])
+                }
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if is_clash_tun_ipv4_rejected_with_context(
+        v4,
+        tun_active,
+        phys_ifaces,
+        tun_172_19_ips,
+        &raw_172_19_prefixes,
+    ) {
         return false;
     }
     if let Some(peer_class) = rfc1918_campus_class_id(v4) {
@@ -3255,7 +3565,13 @@ fn is_ipv4_on_local_lan_with_context(
         }
         return raw_ips.iter().any(|ip| match ip {
             std::net::IpAddr::V4(local_v4) => {
-                let is_tun_v4 = tun_active && is_clash_or_singbox_tun_ipv4(*local_v4);
+                let is_tun_v4 = is_clash_tun_ipv4_rejected_with_context(
+                    *local_v4,
+                    tun_active,
+                    phys_ifaces,
+                    tun_172_19_ips,
+                    &raw_172_19_prefixes,
+                );
                 !is_cgnat_or_sdwan_ipv4(*local_v4)
                     && !is_tun_v4
                     && (rfc1918_campus_class_id(*local_v4) == Some(peer_class)
@@ -3267,7 +3583,13 @@ fn is_ipv4_on_local_lan_with_context(
     if phys_ifaces.is_empty() {
         return raw_ips.iter().any(|ip| match ip {
             std::net::IpAddr::V4(local_v4) => {
-                let is_tun_v4 = tun_active && is_clash_or_singbox_tun_ipv4(*local_v4);
+                let is_tun_v4 = is_clash_tun_ipv4_rejected_with_context(
+                    *local_v4,
+                    tun_active,
+                    phys_ifaces,
+                    tun_172_19_ips,
+                    &raw_172_19_prefixes,
+                );
                 !is_cgnat_or_sdwan_ipv4(*local_v4)
                     && !is_tun_v4
                     && local_v4.octets()[..3] == o[..3]
@@ -3282,7 +3604,8 @@ pub fn is_ipv4_on_local_lan(v4: std::net::Ipv4Addr) -> bool {
     if v4.is_loopback() {
         return true;
     }
-    let tun_active = is_any_tun_adapter_active();
+    let state = cached_local_172_19_nic_state();
+    let tun_active = state.tun_active || is_any_tun_adapter_active();
     let has_phys_subnet_match = find_local_physical_lan_bind_v4(v4).is_some();
     let has_virtual_route = !has_phys_subnet_match && find_local_virtual_nic_bind_v4(v4).is_some();
     let phys_ifaces = if has_phys_subnet_match || has_virtual_route {
@@ -3295,13 +3618,14 @@ pub fn is_ipv4_on_local_lan(v4: std::net::Ipv4Addr) -> bool {
     } else {
         Vec::new()
     };
-    is_ipv4_on_local_lan_with_context(
+    is_ipv4_on_local_lan_with_tun_context(
         v4,
         has_phys_subnet_match,
         has_virtual_route,
         &phys_ifaces,
         &raw_ips,
         tun_active,
+        &state.tun_ips,
     )
 }
 
@@ -3384,20 +3708,28 @@ pub(crate) fn is_local_socket_peer(peer: IpAddr, local: Option<IpAddr>) -> bool 
     }
     match peer {
         IpAddr::V4(v4) => {
-            if find_local_physical_lan_bind_v4(v4)
-                .is_some_and(|(ip, _)| local.is_none_or(|src| src == IpAddr::V4(ip)))
+            if !is_local_tun_owned_172_19_ipv4(v4)
+                && find_local_physical_lan_bind_v4(v4)
+                    .is_some_and(|(ip, _)| local.is_none_or(|src| src == IpAddr::V4(ip)))
             {
                 return true;
             }
-            if let Some(peer_class) = rfc1918_campus_class_id(v4)
-                && !is_cgnat_or_sdwan_ipv4(v4)
-                && !(is_clash_or_singbox_tun_ipv4(v4) && is_any_tun_adapter_active())
+            if !is_cgnat_or_sdwan_ipv4(v4)
+                && !is_active_clash_tun_ipv4(v4)
                 && find_local_virtual_nic_bind_v4(v4).is_none()
             {
-                return collect_all_physical_lan_ifaces_v4().iter().any(|iface| {
-                    rfc1918_campus_class_id(iface.ip) == Some(peer_class)
-                        && local.is_none_or(|src| src == IpAddr::V4(iface.ip))
-                });
+                if let Some(peer_class) = rfc1918_campus_class_id(v4) {
+                    return collect_all_physical_lan_ifaces_v4().iter().any(|iface| {
+                        rfc1918_campus_class_id(iface.ip) == Some(peer_class)
+                            && local.is_none_or(|src| src == IpAddr::V4(iface.ip))
+                    });
+                }
+                if is_clash_or_singbox_tun_ipv4(v4) {
+                    return collect_all_physical_lan_ifaces_v4().iter().any(|iface| {
+                        is_clash_or_singbox_tun_ipv4(iface.ip)
+                            && local.is_none_or(|src| src == IpAddr::V4(iface.ip))
+                    });
+                }
             }
             false
         }
@@ -4510,7 +4842,7 @@ mod tests {
         }
 
         if find_local_physical_lan_bind_v4(Ipv4Addr::new(172, 19, 0, 1)).is_none()
-            || is_any_tun_adapter_active()
+            || is_local_tun_owned_172_19_ipv4(Ipv4Addr::new(172, 19, 0, 1))
         {
             assert!(!is_endpoint_on_local_lan("172.19.0.1:17582", false));
             assert!(!is_endpoint_on_local_lan("udp://172.19.0.1:17582", false));
@@ -4882,5 +5214,145 @@ mod tests {
             peers[0].beacon.candidate_addrs,
             vec!["100.64.9.9:17582".to_owned()]
         );
+    }
+
+    #[test]
+    fn physical_172_19_lan_preserved_and_tun_only_or_fake_ip_filtered_when_tun_active() {
+        let phys_172_19 = [PhysicalLanIfaceV4 {
+            ip: Ipv4Addr::new(172, 19, 5, 10),
+            mask: Ipv4Addr::new(255, 255, 255, 0),
+            if_idx: Some(3),
+        }];
+        let tun_172_19 = [Ipv4Addr::new(172, 19, 0, 1)];
+
+        // Physical NIC 172.19.x.x alongside active TUN (e.g. Tailscale/Clash) is preserved,
+        // while TUN-owned 172.19.0.1 and unowned 172.19.*.* (when no physical 172.19 NIC) stay rejected.
+        assert!(!is_clash_tun_ipv4_rejected_with_context(
+            Ipv4Addr::new(172, 19, 5, 20),
+            true,
+            &phys_172_19,
+            &tun_172_19,
+            &[],
+        ));
+        assert!(!is_clash_tun_ipv4_rejected_with_context(
+            Ipv4Addr::new(172, 19, 6, 20),
+            true,
+            &phys_172_19,
+            &tun_172_19,
+            &[],
+        ));
+        assert!(is_clash_tun_ipv4_rejected_with_context(
+            Ipv4Addr::new(172, 19, 0, 1),
+            true,
+            &phys_172_19,
+            &tun_172_19,
+            &[],
+        ));
+        assert!(is_clash_tun_ipv4_rejected_with_context(
+            Ipv4Addr::new(172, 19, 0, 1),
+            true,
+            &[],
+            &tun_172_19,
+            &[],
+        ));
+        assert!(is_clash_tun_ipv4_rejected_with_context(
+            Ipv4Addr::new(172, 19, 5, 20),
+            true,
+            &[],
+            &[],
+            &[],
+        ));
+
+        // Unicast discovery hints keep physical 172.19.5.20 when physical NIC owns 172.19,
+        // while still stripping TUN-owned 172.19.0.1 and Clash Fake-IP 198.18.0.5.
+        let hints = vec![
+            "172.19.5.20:17582".to_owned(),
+            "172.19.0.1:17582".to_owned(),
+            "198.18.0.5:17580".to_owned(),
+        ];
+        assert_eq!(
+            extract_lan_unicast_hint_v4s_with_context(
+                &hints,
+                true,
+                true,
+                &phys_172_19,
+                &tun_172_19,
+            ),
+            vec![Ipv4Addr::new(172, 19, 5, 20)]
+        );
+        assert!(
+            extract_lan_unicast_hint_v4s_with_context(&hints, true, true, &[], &tun_172_19)
+                .is_empty()
+        );
+
+        // TUN-bypass physical egress check allows 172.19.5.20 when physical NIC owns 172.19,
+        // but rejects TUN-owned 172.19.0.1, Fake-IP 198.18.0.5, and unowned 172.19.5.20.
+        assert!(should_bypass_tun_for_v4_with_context(
+            Ipv4Addr::new(172, 19, 5, 20),
+            true,
+            &phys_172_19,
+            &tun_172_19,
+            false,
+        ));
+        assert!(!should_bypass_tun_for_v4_with_context(
+            Ipv4Addr::new(172, 19, 0, 1),
+            true,
+            &phys_172_19,
+            &tun_172_19,
+            false,
+        ));
+        assert!(!should_bypass_tun_for_v4_with_context(
+            Ipv4Addr::new(198, 18, 0, 5),
+            true,
+            &phys_172_19,
+            &tun_172_19,
+            false,
+        ));
+        assert!(!should_bypass_tun_for_v4_with_context(
+            Ipv4Addr::new(172, 19, 5, 20),
+            true,
+            &[],
+            &[],
+            false,
+        ));
+
+        // Local-LAN classification accepts same-subnet physical 172.19.5.20 even with tun_active = true,
+        // while rejecting TUN-owned 172.19.0.1 and Fake-IP 198.18.0.1.
+        assert!(is_ipv4_on_local_lan_with_tun_context(
+            Ipv4Addr::new(172, 19, 5, 20),
+            true,
+            false,
+            &phys_172_19,
+            &[],
+            true,
+            &tun_172_19,
+        ));
+        assert!(!is_ipv4_on_local_lan_with_tun_context(
+            Ipv4Addr::new(172, 19, 0, 1),
+            true,
+            false,
+            &phys_172_19,
+            &[],
+            true,
+            &tun_172_19,
+        ));
+        assert!(!is_ipv4_on_local_lan_with_tun_context(
+            Ipv4Addr::new(198, 18, 0, 1),
+            true,
+            false,
+            &phys_172_19,
+            &[],
+            true,
+            &tun_172_19,
+        ));
+        assert!(is_ipv4_on_local_lan_with_tun_context(
+            Ipv4Addr::new(172, 19, 5, 20),
+            false,
+            false,
+            &[],
+            &[std::net::IpAddr::V4(Ipv4Addr::new(172, 19, 5, 10))],
+            true,
+            &tun_172_19,
+        ));
     }
 }

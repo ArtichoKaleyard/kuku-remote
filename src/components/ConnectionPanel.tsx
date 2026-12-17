@@ -10,6 +10,7 @@ import type { DesktopSplitHomeProps } from "./DesktopSplitHome";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { isLanEndpointAddr, isOverlayMeshAddr } from "../utils/lanTransport";
+import { resolveHomePeerIdNoticeState } from "../utils/selfHostedPrivateLink";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
@@ -32,8 +33,14 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
     t, scanning, onScanLan, onSaveDeviceName, agentHostStatus, account, privateCloud,
     onUpdateHostPreferences, onToggleLocalHosting, onOpenSettings, onShowToast,
     onRemoveBookmark, onConnectAddr, onConnectAssistInput, bookmarks, deviceMetaMap, connecting,
-    desktopPermissions, onRequestCapturePerm, onOpenA11yWizard,
+    desktopPermissions, onRequestCapturePerm, onOpenA11yWizard, onRequestWindowsAdmin,
   } = model;
+  const localPeerNotice = resolveHomePeerIdNoticeState({
+    hasLocalPeerCode: Boolean(privateCloud?.peer_code),
+    signedIn: Boolean(account?.signed_in),
+    privateCloudEnabled: Boolean(privateCloud?.enabled),
+    mobileControllerOnly: Boolean(privateCloud?.mobile_controller_only),
+  });
   const [editingSelfName, setEditingSelfName] = useState(false);
   const [selfNameDraft, setSelfNameDraft] = useState("");
   const localPeerCodeRaw = privateCloud?.peer_code || "";
@@ -240,15 +247,69 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
             </div>
           );
         })()}
+        {desktopPermissions?.platform === "windows" &&
+          desktopPermissions.supported &&
+          !desktopPermissions.is_elevated && (
+          <div
+            role="alert"
+            className="mt-4 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3"
+          >
+            <div className="flex items-start gap-2.5">
+              <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-500" />
+              <div className="min-w-0 flex-1 space-y-2">
+                <div className="text-[13px] font-semibold">{t("kuku.winAdminBannerTitle")}</div>
+                <p className="text-xs leading-relaxed text-muted-foreground">{t("kuku.winAdminBannerDesc")}</p>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => {
+                      if (onRequestWindowsAdmin) onRequestWindowsAdmin();
+                      else onOpenSettings("security");
+                    }}
+                  >
+                    {t("kuku.winAdminBtn")}
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
         <div className="my-5 rounded-xl border px-5 py-4">
           <div className="flex flex-wrap justify-between gap-4">
             <div>
               <p className="text-[13px] text-muted-foreground">{t("proHome.assistLocalIdLabel")}</p>
               <p className="mt-1 select-text text-2xl font-semibold tracking-wide tabular-nums">{formattedLocalPeerCode}</p>
-              {!localPeerCodeRaw ? (
+              {localPeerNotice.kind === "setup" ? (
                 <p className="mt-2 text-xs text-muted-foreground">{t("desk.idSetup")}</p>
-              ) : !account?.signed_in && !privateCloud?.enabled ? (
-                <p className="mt-2 text-xs text-muted-foreground">{t("desk.idLanOnlyNotice")}</p>
+              ) : localPeerNotice.kind === "mobile_self_account_only" ? (
+                <div className="mt-2 space-y-2">
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    {t("desk.idMobileSelfAccountOnlyNotice")}
+                  </p>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => onOpenSettings("account")}
+                  >
+                    {t("app.signInBtn")}
+                  </Button>
+                </div>
+              ) : localPeerNotice.kind === "lan_only" ? (
+                <div className="mt-2 space-y-2">
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    {t("desk.idLanOnlyNotice")}
+                  </p>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    onClick={() => onOpenSettings("private_net")}
+                  >
+                    {t("desk.openPrivateCloudSettingsBtn")}
+                  </Button>
+                </div>
               ) : null}
             </div>
             <div>

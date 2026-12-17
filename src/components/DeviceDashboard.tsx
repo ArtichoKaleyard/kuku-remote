@@ -13,6 +13,7 @@ import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empt
 import { Input } from "@/components/ui/input";
 import { useEffect, useMemo, useState } from "react";
 import { copyTextSafe, remoteApi, triggerHapticSafe } from "../api/remote";
+import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import {
   dedupeBookmarks,
   extractBookmarkPeerCode,
@@ -39,6 +40,11 @@ import {
   useDeviceLocalMeta,
   type AssignableDeviceSummary,
 } from "../utils/deviceGroups";
+import {
+  partitionOnlineOffline,
+  sortDevicesByPriority,
+  type DeviceSortMeta,
+} from "../utils/deviceGrouping";
 import type { DeviceUserMetaMap } from "../utils/deviceMetadata";
 import {
   inferEndpointScope,
@@ -111,7 +117,8 @@ interface DeviceDashboardProps {
   onScanLan: () => void;
   onRefreshSync: () => void;
   onOpenAddModal: () => void;
-  onOpenAuthModal: (mode: "qr" | "login" | "register" | "private") => void;
+  onOpenAuthModal: (mode: "qr" | "login" | "register") => void;
+  onOpenRelaySettings?: () => void;
   onOpenAgentSettings: () => void;
   onEnterVmControl: (hostId: string, target: RemoteTargetSummary, viewOnly?: boolean) => void;
   onEnterCloudTarget: (
@@ -325,6 +332,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onRefreshSync,
     onOpenAddModal,
     onOpenAuthModal,
+    onOpenRelaySettings,
     onOpenAgentSettings,
     onEnterVmControl,
     onEnterCloudTarget,
@@ -747,6 +755,23 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   const desktopHostEntries = allHostEntries.filter((e) => e.bucket === "desktop");
   const phoneHostEntries = allHostEntries.filter((e) => e.bucket === "phone");
 
+  const unifiedHostSortMeta = (entry: UnifiedHostGroup): DeviceSortMeta => {
+    if (entry.kind === "connected") {
+      return {
+        online: true,
+        connected: true,
+        title: resolveDisplayName(entry.host.host_id, entry.host.host_name),
+      };
+    }
+    return {
+      online: entry.node.online,
+      hostDisabled: entry.node.online && entry.node.krp_port <= 0 && entry.bucket !== "vm",
+      connected: false,
+      lastSeenMs: entry.node.last_seen_ms,
+      title: resolveDisplayName(entry.node.device_id, entry.node.display_name),
+    };
+  };
+
   const hiddenKeySet = useMemo(() => new Set(hiddenDeviceKeys), [hiddenDeviceKeys]);
   const unconnectedDiscovered = discovered.filter(
     (p) =>
@@ -1083,7 +1108,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
               variant="outline"
               size="sm"
               type="button"
-              className="kr-btn text-destructive border-destructive/30 hover:bg-destructive/10 hover:text-destructive"
+              className="kr-btn text-destructive border-[var(--destructive-border)] hover:bg-[var(--destructive-soft)] hover:text-destructive"
               style={{ width: "100%", height: 34 }}
               onClick={onDisconnectAllHosts}
             >
@@ -1278,7 +1303,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
         )}
 
         {/* Cloud Auto-Discovery Hero Banner if neither signed in nor Private Cloud configured */}
-        {!account?.signed_in && !privateCloud?.enabled && (
+        {CLOUD_COMPILED_IN && !account?.signed_in && !privateCloud?.enabled && (
           <Card className="gap-4 p-4">
             <div>
               <h3 className="text-sm font-semibold">{t(isMobile ? "desk.guestDevices" : "hosts.signInPromptTitle")}</h3>
@@ -1294,24 +1319,32 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
               <Button type="button" variant="outline" onClick={() => onOpenAuthModal("register")}>
                 {t("app.modeRegister")}
               </Button>
-              <Button type="button" variant="ghost" onClick={() => onOpenAuthModal("private")}>
-                {t("app.modePrivate")}
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={() => (onOpenRelaySettings ? onOpenRelaySettings() : onOpenAgentSettings())}
+              >
+                {t("app.configureSelfHostedRelayBtn")}
               </Button>
             </div>
           </Card>
         )}
 
         {/* Section 1: Grouped KuKuVM Emulator Hosts */}
-        {showVmSection &&
-          vmHostEntries
-            .filter((entry) => {
-              const id = entry.kind === "connected" ? entry.host.host_id : entry.node.device_id;
-              if (!matchesGroupFilter(id)) return false;
-              const name = entry.kind === "connected" ? entry.host.host_name : entry.node.display_name;
-              const targets = entry.kind === "connected" ? entry.host.targets : entry.node.targets;
-              return matchesQuery(name) || targets.some((tg) => matchesQuery(tg.name));
-            })
-            .map((entry) => {
+        {showVmSection && (() => {
+          const filteredVmEntries = vmHostEntries.filter((entry) => {
+            const id = entry.kind === "connected" ? entry.host.host_id : entry.node.device_id;
+            if (!matchesGroupFilter(id)) return false;
+            const name = entry.kind === "connected" ? entry.host.host_name : entry.node.display_name;
+            const targets = entry.kind === "connected" ? entry.host.targets : entry.node.targets;
+            return matchesQuery(name) || targets.some((tg) => matchesQuery(tg.name));
+          });
+          if (filteredVmEntries.length === 0) return null;
+          const { online: onlineVmHosts, offline: offlineVmHosts } = partitionOnlineOffline(
+            filteredVmEntries,
+            unifiedHostSortMeta
+          );
+          const renderVmHostGroup = (entry: UnifiedHostGroup) => {
               const groupId = entry.kind === "connected" ? entry.host.host_id : entry.node.device_id;
               const hostName = entry.kind === "connected" ? entry.host.host_name : entry.node.display_name;
               const subLine =
@@ -1327,7 +1360,14 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   : entry.node.online
                   ? t("hosts.targetsCount", { count: entry.node.targets.length })
                   : t("hosts.nodeOffline");
-              const targets = entry.kind === "connected" ? entry.host.targets : entry.node.targets;
+              const targets = sortDevicesByPriority(
+                entry.kind === "connected" ? entry.host.targets : entry.node.targets,
+                (tg) => ({
+                  online: tg.status === "running" || tg.status === "online",
+                  connected: entry.kind === "connected",
+                  title: tg.name,
+                })
+              );
               const onlineCount = targets.filter((tg) => tg.status === "running" || tg.status === "online").length;
               const isHostOffline = entry.kind === "cloud" && !entry.node.online;
               const isCollapsed = collapsedGroups[groupId] ?? isHostOffline;
@@ -1564,19 +1604,45 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   )}
                 </div>
               );
-            })}
+          };
+          return (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {onlineVmHosts.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div className="flex items-center gap-1.5 px-0.5 text-xs font-semibold text-muted-foreground">
+                    <span className="size-2 rounded-full bg-emerald-600 dark:bg-emerald-400" />
+                    <span>{t("hosts.subgroupOnline", { count: onlineVmHosts.length })}</span>
+                  </div>
+                  {onlineVmHosts.map(renderVmHostGroup)}
+                </div>
+              )}
+              {offlineVmHosts.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8, opacity: 0.85 }}>
+                  <div className="flex items-center gap-1.5 px-0.5 text-xs font-semibold text-muted-foreground">
+                    <span className="size-2 rounded-full bg-muted-foreground/65" />
+                    <span>{t("hosts.subgroupOffline", { count: offlineVmHosts.length })}</span>
+                  </div>
+                  {offlineVmHosts.map(renderVmHostGroup)}
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* Section 1.5: Windows & macOS Controlled Desktop PCs */}
-        {showDesktopSection && desktopHostEntries.length > 0 && (
-          <div className="kr-phone-grid">
-            {desktopHostEntries
-              .filter((entry) => {
-                const id = entry.kind === "connected" ? entry.host.host_id : entry.node.device_id;
-                if (!matchesGroupFilter(id)) return false;
-                const lbl = entry.kind === "connected" ? entry.host.host_name : entry.node.display_name;
-                return matchesQuery(lbl);
-              })
-              .map((entry) => {
+        {showDesktopSection && (() => {
+          const filteredDesktops = desktopHostEntries.filter((entry) => {
+            const id = entry.kind === "connected" ? entry.host.host_id : entry.node.device_id;
+            if (!matchesGroupFilter(id)) return false;
+            const lbl = entry.kind === "connected" ? entry.host.host_name : entry.node.display_name;
+            return matchesQuery(lbl);
+          });
+          if (filteredDesktops.length === 0) return null;
+          const { online: onlineDesktops, offline: offlineDesktops } = partitionOnlineOffline(
+            filteredDesktops,
+            unifiedHostSortMeta
+          );
+          const renderDesktopCard = (entry: UnifiedHostGroup) => {
                 if (entry.kind === "connected") {
                   const targets = entry.host.targets;
                   const primaryTarget = targets[0];
@@ -1880,22 +1946,58 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   </div>
                   </SwipeableDeviceRow>
                 );
-              })}
-          </div>
-        )}
+          };
+          return (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {onlineDesktops.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div className="flex items-center gap-1.5 px-0.5 text-xs font-semibold text-muted-foreground">
+                    <span className="size-2 rounded-full bg-emerald-600 dark:bg-emerald-400" />
+                    <span>{t("hosts.subgroupOnline", { count: onlineDesktops.length })}</span>
+                  </div>
+                  <div className="kr-phone-grid">{onlineDesktops.map(renderDesktopCard)}</div>
+                </div>
+              )}
+              {offlineDesktops.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div className="flex items-center gap-1.5 px-0.5 text-xs font-semibold text-muted-foreground">
+                    <span className="size-2 rounded-full bg-muted-foreground/65" />
+                    <span>{t("hosts.subgroupOffline", { count: offlineDesktops.length })}</span>
+                  </div>
+                  <div className="kr-phone-grid" style={{ opacity: 0.85 }}>{offlineDesktops.map(renderDesktopCard)}</div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* Section 2: Physical Android Phones & Tablets + LAN / Saved Peers */}
-        {(showPhoneSection || showHistorySection) && (
-          <div className="kr-phone-grid">
-            {showPhoneSection &&
-              phoneHostEntries
-                .filter((entry) => {
-                  const id = entry.kind === "connected" ? entry.host.host_id : entry.node.device_id;
-                  if (!matchesGroupFilter(id)) return false;
-                  const lbl = entry.kind === "connected" ? entry.host.host_name : entry.node.display_name;
-                  return matchesQuery(lbl);
-                })
-                .map((entry) => {
+        {(showPhoneSection || showHistorySection) && (() => {
+          const filteredPhones = showPhoneSection
+            ? phoneHostEntries.filter((entry) => {
+                const id = entry.kind === "connected" ? entry.host.host_id : entry.node.device_id;
+                if (!matchesGroupFilter(id)) return false;
+                const lbl = entry.kind === "connected" ? entry.host.host_name : entry.node.display_name;
+                return matchesQuery(lbl);
+              })
+            : [];
+          const { online: onlinePhones, offline: offlinePhones } = partitionOnlineOffline(
+            filteredPhones,
+            unifiedHostSortMeta
+          );
+          const filteredDiscovered = showHistorySection
+            ? unconnectedDiscovered.filter(
+                (p) =>
+                  matchesGroupFilter(p.beacon.host_id) &&
+                  (matchesQuery(resolveDisplayName(p.beacon.host_id, p.beacon.host_name)) ||
+                    matchesQuery(p.beacon.host_name) ||
+                    matchesQuery(p.addr))
+              )
+            : [];
+          const onlineCount = onlinePhones.length + filteredDiscovered.length;
+          if (onlineCount === 0 && offlinePhones.length === 0) return null;
+
+          const renderPhoneCard = (entry: UnifiedHostGroup) => {
                   if (entry.kind === "connected") {
                     const tg = entry.host.targets[0];
                     const isActive = activeHostId === entry.host.host_id && activeTargetId === tg?.id;
@@ -2098,18 +2200,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     </div>
                     </SwipeableDeviceRow>
                   );
-                })}
+          };
 
-            {showHistorySection &&
-              unconnectedDiscovered
-                .filter(
-                  (p) =>
-                    matchesGroupFilter(p.beacon.host_id) &&
-                    (matchesQuery(resolveDisplayName(p.beacon.host_id, p.beacon.host_name)) ||
-                      matchesQuery(p.beacon.host_name) ||
-                      matchesQuery(p.addr))
-                )
-                .map((p) => {
+          const renderDiscoveredCard = (p: DiscoveredPeer) => {
                   const lanRowKey = `lan:${p.beacon.host_id}`;
                   const isDesk = isDesktopPeerPlatform(p.beacon.platform);
                   const displayLanName = resolveDisplayName(p.beacon.host_id, p.beacon.host_name);
@@ -2172,21 +2265,52 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   </div>
                   </SwipeableDeviceRow>
                   );
-                })}
+          };
 
-          </div>
-        )}
+          return (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {onlineCount > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div className="flex items-center gap-1.5 px-0.5 text-xs font-semibold text-muted-foreground">
+                    <span className="size-2 rounded-full bg-emerald-600 dark:bg-emerald-400" />
+                    <span>{t("hosts.subgroupOnline", { count: onlineCount })}</span>
+                  </div>
+                  <div className="kr-phone-grid">
+                    {onlinePhones.map(renderPhoneCard)}
+                    {filteredDiscovered.map(renderDiscoveredCard)}
+                  </div>
+                </div>
+              )}
+              {offlinePhones.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div className="flex items-center gap-1.5 px-0.5 text-xs font-semibold text-muted-foreground">
+                    <span className="size-2 rounded-full bg-muted-foreground/65" />
+                    <span>{t("hosts.subgroupOffline", { count: offlinePhones.length })}</span>
+                  </div>
+                  <div className="kr-phone-grid" style={{ opacity: 0.85 }}>
+                    {offlinePhones.map(renderPhoneCard)}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* Section 3: Recent / Saved Bookmarks (including Peer-ID connections) */}
-        {showHistorySection && filteredUnconnectedBookmarks.length > 0 && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "2px 2px 0" }}>
-              <span style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-secondary)" }}>
-                {t("hosts.recentSavedTitle")} ({filteredUnconnectedBookmarks.length})
-              </span>
-            </div>
-            <div className="kr-phone-grid">
-              {filteredUnconnectedBookmarks.map((bm) => {
+        {showHistorySection && filteredUnconnectedBookmarks.length > 0 && (() => {
+          const { online: onlineBookmarks, offline: offlineBookmarks } = partitionOnlineOffline(
+            filteredUnconnectedBookmarks,
+            (bm) => {
+              const lanPeer = discoveredById.get(bm.host_id);
+              const isBmOnline = Boolean(lanPeer && lanPeer.beacon.krp_port > 0);
+              return {
+                online: isBmOnline,
+                lastSeenMs: bm.updated_at_ms,
+                title: resolveDisplayName(bm.host_id, bm.host_name),
+              };
+            }
+          );
+          const renderBookmarkCard = (bm: SavedHostBookmark) => {
                 const bmRowKey = `bm:${bm.host_id}`;
                 const displayBmName = resolveDisplayName(bm.host_id, bm.host_name);
                 const lanPeer = discoveredById.get(bm.host_id);
@@ -2257,10 +2381,35 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   </div>
                   </SwipeableDeviceRow>
                 );
-              })}
+          };
+          return (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "2px 2px 0" }}>
+              <span style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-secondary)" }}>
+                {t("hosts.recentSavedTitle")} ({filteredUnconnectedBookmarks.length})
+              </span>
             </div>
+            {onlineBookmarks.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div className="flex items-center gap-1.5 px-0.5 text-xs font-semibold text-muted-foreground">
+                  <span className="size-2 rounded-full bg-emerald-600 dark:bg-emerald-400" />
+                  <span>{t("hosts.subgroupOnline", { count: onlineBookmarks.length })}</span>
+                </div>
+                <div className="kr-phone-grid">{onlineBookmarks.map(renderBookmarkCard)}</div>
+              </div>
+            )}
+            {offlineBookmarks.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div className="flex items-center gap-1.5 px-0.5 text-xs font-semibold text-muted-foreground">
+                  <span className="size-2 rounded-full bg-muted-foreground/65" />
+                  <span>{t("hosts.subgroupOffline", { count: offlineBookmarks.length })}</span>
+                </div>
+                <div className="kr-phone-grid" style={{ opacity: 0.85 }}>{offlineBookmarks.map(renderBookmarkCard)}</div>
+              </div>
+            )}
           </div>
-        )}
+          );
+        })()}
 
         {isMobile && totalDevices > 0 && (q || effectiveFilter !== "all") && (
           <Empty className="ku-device-no-results border-none py-8">
@@ -2274,7 +2423,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           </Empty>
         )}
 
-        {totalDevices === 0 && account?.signed_in && (
+        {CLOUD_COMPILED_IN && totalDevices === 0 && account?.signed_in && (
           <div className="kr-card" style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.6 }}>
             {t("hosts.cloudEmptyOnline")}
           </div>
@@ -2642,7 +2791,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                 variant="outline"
                                 size="default"
                                 type="button"
-                                className="border-destructive/30 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                                className="border-[var(--destructive-border)] text-destructive hover:bg-[var(--destructive-soft)] hover:text-destructive"
                                 onClick={() => requestMobilePowerAction("reboot")}
                               >
                                 <RotateCcw aria-hidden="true" />
@@ -2652,7 +2801,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                 variant="outline"
                                 size="default"
                                 type="button"
-                                className="border-destructive/30 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                                className="border-[var(--destructive-border)] text-destructive hover:bg-[var(--destructive-soft)] hover:text-destructive"
                                 onClick={() => requestMobilePowerAction("shutdown")}
                               >
                                 <Power aria-hidden="true" />
@@ -2946,7 +3095,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           )}
                         </CollapsibleContent>
                       </Collapsible>
-                      <Button variant="ghost" data-removal-request className="text-destructive hover:bg-destructive/10 hover:text-destructive" size="default"
+                      <Button variant="ghost" data-removal-request className="text-destructive hover:bg-[var(--destructive-soft)] hover:text-destructive" size="default"
                         type="button"
                         onClick={() => {
                           triggerHapticSafe("medium");

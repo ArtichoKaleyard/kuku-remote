@@ -6,6 +6,67 @@
 //! `DualYuv444H264Encoder` substreams, and provides zero-restart bitrate/FPS/QP updates,
 //! 1-frame instantaneous IDR, and pinned host staging buffers.
 
+#[cfg(any(all(target_os = "linux", not(target_env = "musl")), test))]
+use super::nvenc_abi::{
+    NV_ENC_H264_PROFILE_HIGH_GUID, NV_ENC_HEVC_PROFILE_MAIN_GUID, NV_ENC_MULTI_PASS_DISABLED,
+    NV_ENC_PARAMS_RC_CBR, NV_ENC_RC_FLAG_ENABLE_MAX_QP, NV_ENC_RC_FLAG_ENABLE_MIN_QP,
+    NV_ENC_RC_FLAG_ZERO_REORDER_DELAY, NvEncConfig, NvencApiProfile,
+};
+
+#[cfg(any(all(target_os = "linux", not(target_env = "musl")), test))]
+pub(crate) fn apply_rc_and_codec_params(
+    profile: NvencApiProfile,
+    is_hevc: bool,
+    fps: u32,
+    bitrate_bps: u32,
+    qp_bounds: Option<(u8, u8)>,
+    cfg: &mut NvEncConfig,
+) {
+    let gop_len = fps.saturating_mul(10).clamp(120, 600);
+    let bps = bitrate_bps.clamp(150_000, 100_000_000);
+    let vbv = (bps / 2).max(150_000);
+
+    cfg.version = profile.config_ver();
+    cfg.profile_guid = if is_hevc {
+        NV_ENC_HEVC_PROFILE_MAIN_GUID
+    } else {
+        NV_ENC_H264_PROFILE_HIGH_GUID
+    };
+    cfg.gop_length = gop_len;
+    cfg.frame_interval_p = 1; // 0 B-frames (IPPP)
+
+    cfg.rc_params.version = profile.rc_params_ver();
+    cfg.rc_params.rate_control_mode = NV_ENC_PARAMS_RC_CBR;
+    cfg.rc_params.average_bit_rate = bps;
+    cfg.rc_params.max_bit_rate = bps;
+    cfg.rc_params.vbv_buffer_size = vbv;
+    cfg.rc_params.vbv_initial_delay = vbv;
+    cfg.rc_params.multi_pass = NV_ENC_MULTI_PASS_DISABLED;
+    cfg.rc_params.low_delay_key_frame_scale = 2;
+
+    let mut rc_flags =
+        (cfg.rc_params.flags & !(NV_ENC_RC_FLAG_ENABLE_MIN_QP | NV_ENC_RC_FLAG_ENABLE_MAX_QP))
+            | NV_ENC_RC_FLAG_ZERO_REORDER_DELAY;
+    if let Some((qmin, qmax)) = qp_bounds {
+        let lo = u32::from(qmin.min(51));
+        let hi = u32::from(qmax.max(qmin).min(51));
+        rc_flags |= NV_ENC_RC_FLAG_ENABLE_MIN_QP | NV_ENC_RC_FLAG_ENABLE_MAX_QP;
+        cfg.rc_params.min_qp.qp_intra = lo;
+        cfg.rc_params.min_qp.qp_inter_p = lo;
+        cfg.rc_params.min_qp.qp_inter_b = lo;
+        cfg.rc_params.max_qp.qp_intra = hi;
+        cfg.rc_params.max_qp.qp_inter_p = hi;
+        cfg.rc_params.max_qp.qp_inter_b = hi;
+    }
+    cfg.rc_params.flags = rc_flags;
+
+    if is_hevc {
+        cfg.encode_codec_config.configure_hevc_low_latency(gop_len);
+    } else {
+        cfg.encode_codec_config.configure_h264_low_latency(gop_len);
+    }
+}
+
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
 pub(crate) mod imp {
     use std::ffi::{CStr, c_int, c_void};
@@ -23,21 +84,19 @@ pub(crate) mod imp {
         Guid, NV_ENC_BUFFER_FORMAT_NV12, NV_ENC_CAPS_HEIGHT_MAX,
         NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE, NV_ENC_CAPS_SUPPORT_DYN_RES_CHANGE,
         NV_ENC_CAPS_WIDTH_MAX, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID,
-        NV_ENC_DEVICE_TYPE_CUDA, NV_ENC_ERR_NEED_MORE_INPUT, NV_ENC_H264_PROFILE_HIGH_GUID,
-        NV_ENC_HEVC_PROFILE_MAIN_GUID, NV_ENC_INPUT_IMAGE,
-        NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR, NV_ENC_MULTI_PASS_DISABLED,
-        NV_ENC_PARAMS_RC_CBR, NV_ENC_PIC_FLAG_FORCEIDR, NV_ENC_PIC_FLAG_OUTPUT_SPSPPS,
-        NV_ENC_PIC_STRUCT_FRAME, NV_ENC_PIC_TYPE_I, NV_ENC_PIC_TYPE_IDR,
-        NV_ENC_PRESET_P1_GUID, NV_ENC_RC_FLAG_ENABLE_MAX_QP, NV_ENC_RC_FLAG_ENABLE_MIN_QP,
-        NV_ENC_RC_FLAG_ZERO_REORDER_DELAY, NV_ENC_RECONFIG_FLAG_FORCE_IDR,
-        NV_ENC_RECONFIG_FLAG_RESET_ENCODER, NV_ENC_SUCCESS, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
-        NvEncCapsParam, NvEncConfig, NvEncCreateBitstreamBuffer, NvEncInitializeParams,
-        NvEncLockBitstream, NvEncMapInputResource, NvEncOpenEncodeSessionExParams,
-        NvEncPicParams, NvEncPresetConfig, NvEncReconfigureParams, NvEncRegisterResource,
-        NvEncStatus, NvEncodeApiFunctionList, NvencApiProfile, is_session_limit_error,
-        nvenc_status_name,
+        NV_ENC_DEVICE_TYPE_CUDA, NV_ENC_ERR_NEED_MORE_INPUT, NV_ENC_INPUT_IMAGE,
+        NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR, NV_ENC_PIC_FLAG_FORCEIDR,
+        NV_ENC_PIC_FLAG_OUTPUT_SPSPPS, NV_ENC_PIC_STRUCT_FRAME, NV_ENC_PIC_TYPE_I,
+        NV_ENC_PIC_TYPE_IDR, NV_ENC_PRESET_LOW_LATENCY_HP_GUID, NV_ENC_PRESET_P1_GUID,
+        NV_ENC_RECONFIG_FLAG_FORCE_IDR, NV_ENC_RECONFIG_FLAG_RESET_ENCODER, NV_ENC_SUCCESS,
+        NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_TUNING_INFO_UNDEFINED, NvEncCapsParam,
+        NvEncConfig, NvEncCreateBitstreamBuffer, NvEncInitializeParams, NvEncLockBitstream,
+        NvEncMapInputResource, NvEncOpenEncodeSessionExParams, NvEncPicParams, NvEncPresetConfig,
+        NvEncReconfigureParams, NvEncRegisterResource, NvEncStatus, NvEncodeApiFunctionList,
+        NvencApiProfile, is_session_limit_error, nvenc_status_name,
     };
     use super::super::{LinuxBackendKind, LinuxEncodeParams, LinuxVideoEncoderBackend};
+    use super::apply_rc_and_codec_params;
 
     #[derive(Clone, Debug)]
     pub(crate) enum NvencInitError {
@@ -605,49 +664,7 @@ pub(crate) mod imp {
             qp_bounds: Option<(u8, u8)>,
             cfg: &mut NvEncConfig,
         ) {
-            let gop_len = fps.saturating_mul(10).clamp(120, 600);
-            let bps = bitrate_bps.clamp(150_000, 100_000_000);
-            let vbv = (bps / 2).max(150_000);
-
-            cfg.version = profile.config_ver();
-            cfg.profile_guid = if is_hevc {
-                NV_ENC_HEVC_PROFILE_MAIN_GUID
-            } else {
-                NV_ENC_H264_PROFILE_HIGH_GUID
-            };
-            cfg.gop_length = gop_len;
-            cfg.frame_interval_p = 1; // 0 B-frames (IPPP)
-
-            cfg.rc_params.version = profile.rc_params_ver();
-            cfg.rc_params.rate_control_mode = NV_ENC_PARAMS_RC_CBR;
-            cfg.rc_params.average_bit_rate = bps;
-            cfg.rc_params.max_bit_rate = bps;
-            cfg.rc_params.vbv_buffer_size = vbv;
-            cfg.rc_params.vbv_initial_delay = vbv;
-            cfg.rc_params.multi_pass = NV_ENC_MULTI_PASS_DISABLED;
-            cfg.rc_params.low_delay_key_frame_scale = 2;
-
-            let mut rc_flags =
-                (cfg.rc_params.flags & !(NV_ENC_RC_FLAG_ENABLE_MIN_QP | NV_ENC_RC_FLAG_ENABLE_MAX_QP))
-                    | NV_ENC_RC_FLAG_ZERO_REORDER_DELAY;
-            if let Some((qmin, qmax)) = qp_bounds {
-                let lo = u32::from(qmin.min(51));
-                let hi = u32::from(qmax.max(qmin).min(51));
-                rc_flags |= NV_ENC_RC_FLAG_ENABLE_MIN_QP | NV_ENC_RC_FLAG_ENABLE_MAX_QP;
-                cfg.rc_params.min_qp.qp_intra = lo;
-                cfg.rc_params.min_qp.qp_inter_p = lo;
-                cfg.rc_params.min_qp.qp_inter_b = lo;
-                cfg.rc_params.max_qp.qp_intra = hi;
-                cfg.rc_params.max_qp.qp_inter_p = hi;
-                cfg.rc_params.max_qp.qp_inter_b = hi;
-            }
-            cfg.rc_params.flags = rc_flags;
-
-            if is_hevc {
-                cfg.encode_codec_config.configure_hevc_low_latency(gop_len);
-            } else {
-                cfg.encode_codec_config.configure_h264_low_latency(gop_len);
-            }
+            apply_rc_and_codec_params(profile, is_hevc, fps, bitrate_bps, qp_bounds, cfg);
         }
 
         fn allocate_io_resources(&mut self, w: u32, h: u32) -> Result<(), String> {
@@ -822,47 +839,68 @@ pub(crate) mod imp {
             let max_encode_w = even_w.max(2560).min(caps_max_w);
             let max_encode_h = even_h.max(1440).min(caps_max_h);
 
-            let mut preset_cfg = NvEncPresetConfig {
-                version: rt.profile.preset_config_ver(),
-                ..Default::default()
-            };
-            let preset_ok = if let Some(get_ex) = rt.fn_list.nv_enc_get_encode_preset_config_ex {
-                // SAFETY: `preset_cfg.version` is initialized for the negotiated API profile.
-                unsafe {
-                    get_ex(
-                        encoder,
-                        codec_guid,
-                        NV_ENC_PRESET_P1_GUID,
-                        NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
-                        &mut preset_cfg,
-                    ) == NV_ENC_SUCCESS
-                }
-            } else {
-                false
-            };
-            if !preset_ok {
+            let mut preset_cfg = NvEncPresetConfig::new_for_profile(rt.profile);
+            let mut ex_err: Option<String> = None;
+            let (chosen_preset_guid, chosen_tuning_info) =
+                if let Some(get_ex) = rt.fn_list.nv_enc_get_encode_preset_config_ex {
+                    // SAFETY: Both `preset_cfg.version` and nested `preset_cfg.preset_cfg.version`
+                    // are initialized for the negotiated API profile.
+                    let st = unsafe {
+                        get_ex(
+                            encoder,
+                            codec_guid,
+                            NV_ENC_PRESET_P1_GUID,
+                            NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+                            &mut preset_cfg,
+                        )
+                    };
+                    if st == NV_ENC_SUCCESS {
+                        (NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY)
+                    } else {
+                        let err_tail = nvenc_last_error(rt, encoder);
+                        let msg = format!(
+                            "nvEncGetEncodePresetConfigEx(v{}, P1, ULL) failed: {} ({st}) {err_tail}",
+                            rt.profile.label(),
+                            nvenc_status_name(st)
+                        );
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "video.encoder",
+                            &format!("{msg}; attempting legacy preset fallback"),
+                        );
+                        ex_err = Some(msg);
+                        (NV_ENC_PRESET_LOW_LATENCY_HP_GUID, NV_ENC_TUNING_INFO_UNDEFINED)
+                    }
+                } else {
+                    (NV_ENC_PRESET_LOW_LATENCY_HP_GUID, NV_ENC_TUNING_INFO_UNDEFINED)
+                };
+
+            if chosen_preset_guid != NV_ENC_PRESET_P1_GUID {
                 let get_legacy = rt
                     .fn_list
                     .nv_enc_get_encode_preset_config
                     .ok_or_else(|| {
-                        NvencInitError::Permanent(
-                            "missing nvEncGetEncodePresetConfig in NVENC function list".into(),
-                        )
+                        NvencInitError::Permanent(ex_err.clone().unwrap_or_else(|| {
+                            "missing nvEncGetEncodePresetConfig in NVENC function list".into()
+                        }))
                     })?;
-                preset_cfg = NvEncPresetConfig {
-                    version: rt.profile.preset_config_ver(),
-                    ..Default::default()
-                };
-                // SAFETY: Fallback preset query without tuning_info.
+                preset_cfg = NvEncPresetConfig::new_for_profile(rt.profile);
+                // SAFETY: Legacy fallback preset query without `tuningInfo`; nested
+                // `preset_cfg.preset_cfg.version` is initialized.
                 let st = unsafe {
-                    get_legacy(encoder, codec_guid, NV_ENC_PRESET_P1_GUID, &mut preset_cfg)
+                    get_legacy(encoder, codec_guid, chosen_preset_guid, &mut preset_cfg)
                 };
                 if st != NV_ENC_SUCCESS {
                     let err_tail = nvenc_last_error(rt, encoder);
-                    return Err(NvencInitError::Permanent(format!(
-                        "nvEncGetEncodePresetConfig failed: {} ({st}) {err_tail}",
+                    let legacy_msg = format!(
+                        "nvEncGetEncodePresetConfig(LOW_LATENCY_HP) failed: {} ({st}) {err_tail}",
                         nvenc_status_name(st)
-                    )));
+                    );
+                    let combined = match ex_err {
+                        Some(ex) => format!("{ex}; {legacy_msg}"),
+                        None => legacy_msg,
+                    };
+                    return Err(NvencInitError::Permanent(combined));
                 }
             }
 
@@ -876,29 +914,18 @@ pub(crate) mod imp {
                 &mut encode_config,
             );
 
-            let mut init_params = Box::new(NvEncInitializeParams {
-                version: rt.profile.init_params_ver(),
-                encode_guid: codec_guid,
-                preset_guid: NV_ENC_PRESET_P1_GUID,
-                encode_width: even_w,
-                encode_height: even_h,
-                dar_width: even_w,
-                dar_height: even_h,
-                frame_rate_num: eff_fps,
-                frame_rate_den: 1,
-                enable_encode_async: 0,
-                enable_ptd: 1,
-                encode_config: (&raw mut *encode_config),
-                max_encode_width: max_encode_w,
-                max_encode_height: max_encode_h,
-                tuning_info: if preset_ok {
-                    NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY
-                } else {
-                    0
-                },
-                buffer_format: NV_ENC_BUFFER_FORMAT_NV12,
-                ..Default::default()
-            });
+            let mut init_params = Box::new(NvEncInitializeParams::new_cuda(
+                rt.profile,
+                codec_guid,
+                chosen_preset_guid,
+                chosen_tuning_info,
+                even_w,
+                even_h,
+                eff_fps,
+                max_encode_w,
+                max_encode_h,
+                &raw mut *encode_config,
+            ));
 
             let init_fn = rt.fn_list.nv_enc_initialize_encoder.ok_or_else(|| {
                 NvencInitError::Permanent("missing nvEncInitializeEncoder".into())
@@ -1262,7 +1289,11 @@ pub(crate) mod imp {
                 input_duration: 1,
                 input_buffer: map_res.mapped_resource,
                 output_bitstream: self.bitstream_buffer,
-                buffer_fmt: map_res.mapped_buffer_fmt,
+                buffer_fmt: if map_res.mapped_buffer_fmt != 0 {
+                    map_res.mapped_buffer_fmt
+                } else {
+                    NV_ENC_BUFFER_FORMAT_NV12
+                },
                 picture_struct: NV_ENC_PIC_STRUCT_FRAME,
                 ..Default::default()
             };
@@ -1376,6 +1407,58 @@ pub(crate) mod imp {
                 .map_err(|e| e.message().to_owned())?;
             *self = rebuilt;
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::nvenc_abi::{
+        NV_ENC_BUFFER_FORMAT_UNDEFINED, NV_ENC_CODEC_H264_GUID, NV_ENC_PRESET_P1_GUID,
+        NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NvEncInitializeParams, NvEncPresetConfig,
+        NvencApiProfile,
+    };
+    use super::apply_rc_and_codec_params;
+
+    #[test]
+    fn nvenc_preset_init_and_rc_builder_populate_expected_driver_fields() {
+        for profile in [NvencApiProfile::V11_1, NvencApiProfile::V12_0] {
+            let mut preset_cfg = NvEncPresetConfig::new_for_profile(profile);
+            assert_eq!(preset_cfg.version, profile.preset_config_ver());
+            assert_eq!(preset_cfg.preset_cfg.version, profile.config_ver());
+
+            apply_rc_and_codec_params(
+                profile,
+                false,
+                60,
+                8_000_000,
+                Some((14, 42)),
+                &mut preset_cfg.preset_cfg,
+            );
+            assert_eq!(preset_cfg.preset_cfg.version, profile.config_ver());
+            assert_eq!(preset_cfg.preset_cfg.rc_params.version, profile.rc_params_ver());
+            assert_eq!(preset_cfg.preset_cfg.rc_params.average_bit_rate, 8_000_000);
+            assert_eq!(preset_cfg.preset_cfg.rc_params.min_qp.qp_inter_p, 14);
+            assert_eq!(preset_cfg.preset_cfg.rc_params.max_qp.qp_inter_p, 42);
+            assert_eq!(preset_cfg.preset_cfg.gop_length, 600);
+
+            let init_params = NvEncInitializeParams::new_cuda(
+                profile,
+                NV_ENC_CODEC_H264_GUID,
+                NV_ENC_PRESET_P1_GUID,
+                NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+                1920,
+                1080,
+                60,
+                2560,
+                1440,
+                &raw mut preset_cfg.preset_cfg,
+            );
+            assert_eq!(init_params.version, profile.init_params_ver());
+            assert_eq!(init_params.preset_guid, NV_ENC_PRESET_P1_GUID);
+            assert_eq!(init_params.tuning_info, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY);
+            assert_eq!(init_params.buffer_format, NV_ENC_BUFFER_FORMAT_UNDEFINED);
+            assert_eq!(init_params.encode_config, &raw mut preset_cfg.preset_cfg);
         }
     }
 }

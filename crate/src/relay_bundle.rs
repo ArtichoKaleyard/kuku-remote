@@ -645,7 +645,7 @@ mod tests {
     #[test]
     fn deterministic_pbkdf2_aes256gcm_cross_platform_test_vector() {
         // Known deterministic vector matching WebCrypto `PBKDF2` (SHA-256) + `AES-GCM` (256-bit, AAD)
-        let plain_json = br#"{"v":1,"nodes":[{"id":"sh-vec1","name":"Vector Relay","ws_url":"wss://vec.kukuvm.com:17690","access_token":"vector_key_12345","updated_at_ms":1700000000000}]}"#;
+        let plain_json = br#"{"v":1,"nodes":[{"id":"sh-vec1","name":"Vector Relay","ws_url":"wss://relay.example.com:17690","access_token":"vector_key_12345","updated_at_ms":1700000000000}]}"#;
         let salt: [u8; 16] = [
             0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed,
             0xfe, 0x0f,
@@ -678,7 +678,7 @@ mod tests {
             .expect("decode pinned vector");
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].id, "sh-vec1");
-        assert_eq!(decoded[0].ws_url, "wss://vec.kukuvm.com:17690");
+        assert_eq!(decoded[0].ws_url, "wss://relay.example.com:17690");
         assert_eq!(decoded[0].access_token.as_deref(), Some("vector_key_12345"));
         assert_eq!(decoded[0].updated_at_ms, 1_700_000_000_000);
 

@@ -10,11 +10,15 @@ description = "KuKu Remote HarmonyOS NEXT (ArkWeb + Node-API) native runtime & l
 name = "kuku_remote_ohos"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["cloud"]
+cloud = ["kuku-remote/cloud"]
+
 [dependencies]
 kuku-core.workspace = true
 kuku-apk.workspace = true
 kuku-proto.workspace = true
-kuku-remote.workspace = true
+kuku-remote = { path = "../crate", default-features = false }
 ed25519-dalek.workspace = true
 rand.workspace = true
 serde.workspace = true

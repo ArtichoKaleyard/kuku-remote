@@ -1,6 +1,7 @@
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { emit as tauriEmit, listen as tauriListen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { CLOUD_COMPILED_IN, CLOUD_DISABLED_ERROR } from "../config/cloudFeature";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -430,6 +431,9 @@ export const remoteApi = {
     mode?: "login" | "register" | "lan",
     cloudUrl?: string | null
   ): Promise<AccountSessionView> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<AccountSessionView>("sign_in_pioneer_account", {
       email,
       password: password ?? null,
@@ -440,10 +444,16 @@ export const remoteApi = {
   },
 
   signOutAccount(): Promise<AccountSessionView> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<AccountSessionView>("sign_out_account");
   },
 
   refreshCloudSession(): Promise<AccountSessionView> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<AccountSessionView>("refresh_cloud_session");
   },
 
@@ -460,6 +470,9 @@ export const remoteApi = {
   },
 
   changeCloudPassword(currentPassword: string, newPassword: string): Promise<void> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<void>("change_cloud_password", { currentPassword, newPassword });
   },
 
@@ -468,6 +481,9 @@ export const remoteApi = {
     locale?: string | null,
     cloudUrl?: string | null
   ): Promise<number> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<number>("request_cloud_password_reset", {
       email,
       locale: locale ?? null,
@@ -481,6 +497,9 @@ export const remoteApi = {
     newPassword: string,
     cloudUrl?: string | null
   ): Promise<void> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<void>("confirm_cloud_password_reset", {
       email,
       code,
@@ -490,18 +509,27 @@ export const remoteApi = {
   },
 
   fetchAppChangelogs(): Promise<PublicChangelogEntry[]> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.resolve([]);
+    }
     return invoke<PublicChangelogEntry[]>("fetch_app_changelogs");
   },
 
   submitAppFeedback(
     payload: CloudFeedbackSubmitRequest
   ): Promise<CloudFeedbackSubmitResponse> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<CloudFeedbackSubmitResponse>("submit_app_feedback", { payload });
   },
 
   lookupAppFeedbackTickets(
     tickets: CloudFeedbackLookupTicket[]
   ): Promise<CloudFeedbackStatusItem[]> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.resolve([]);
+    }
     return invoke<CloudFeedbackStatusItem[]>("lookup_app_feedback_tickets", { tickets });
   },
 
@@ -509,6 +537,9 @@ export const remoteApi = {
     feedbackId: string,
     payload: CloudFeedbackFollowUpRequest
   ): Promise<CloudFeedbackFollowUpResponse> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<CloudFeedbackFollowUpResponse>("followup_app_feedback", {
       feedbackId,
       payload,
@@ -539,6 +570,9 @@ export const remoteApi = {
     userNote?: string | null,
     relaunchAfter = false
   ): Promise<AnonymousCrashReportResponse> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<AnonymousCrashReportResponse>("submit_anonymous_crash_report", {
       reportId,
       consentedFields,
@@ -719,10 +753,16 @@ export const remoteApi = {
   },
 
   deleteCloudAccount(password: string): Promise<AccountSessionView> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<AccountSessionView>("delete_cloud_account", { password });
   },
 
   listCloudMeshNodes(): Promise<MeshNodeSummary[]> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.resolve([]);
+    }
     return invoke<MeshNodeSummary[]>("list_cloud_mesh_nodes");
   },
 
@@ -781,6 +821,9 @@ export const remoteApi = {
         local_packets_sent: rustResult.local_packets_sent + extraSent,
         tun_active: Boolean(rustResult.tun_active),
       };
+    }
+    if (!CLOUD_COMPILED_IN) {
+      throw new Error(CLOUD_DISABLED_ERROR);
     }
     const { loadWebAuthSession, DEFAULT_CONTROL_REMOTE_URL, getOrCreateWebDeviceIdentity } =
       await import("../web-runtime/webLocalStorage");
@@ -887,6 +930,9 @@ export const remoteApi = {
   },
 
   refreshCloudPolicy(): Promise<AccountSessionView> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<AccountSessionView>("refresh_cloud_policy");
   },
 
@@ -895,6 +941,9 @@ export const remoteApi = {
     securityPin?: string | null,
     preferredOfficialNodeId?: string | null
   ): Promise<ConnectedHostView> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<ConnectedHostView>("connect_cloud_relay_node", {
       targetDeviceId,
       securityPin: securityPin && securityPin.trim() ? securityPin.trim() : null,
@@ -906,6 +955,9 @@ export const remoteApi = {
   },
 
   listOfficialRelayNodes(): Promise<OfficialRelayNodeCert[]> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.resolve([]);
+    }
     return invoke<OfficialRelayNodeCert[]>("list_official_relay_nodes");
   },
 
@@ -1058,6 +1110,23 @@ export const remoteApi = {
 
   removeSelfHostedRelay(id: string): Promise<SelfHostedRelayNode[]> {
     return invoke<SelfHostedRelayNode[]>("remove_self_hosted_relay", { id });
+  },
+
+  probeSelfHostedRelay(params: {
+    id?: string | null;
+    wsUrl?: string | null;
+    accessToken?: string | null;
+    serverPubkeyHex?: string | null;
+  }): Promise<import("../types/remote").SelfHostedRelayProbeResult> {
+    return invoke<import("../types/remote").SelfHostedRelayProbeResult>(
+      "probe_self_hosted_relay",
+      {
+        id: params.id?.trim() ? params.id.trim() : null,
+        wsUrl: params.wsUrl?.trim() ? params.wsUrl.trim() : null,
+        accessToken: params.accessToken?.trim() ? params.accessToken.trim() : null,
+        serverPubkeyHex: params.serverPubkeyHex?.trim() ? params.serverPubkeyHex.trim() : null,
+      }
+    );
   },
 
   connectSelfHostedRoom(
@@ -1231,7 +1300,7 @@ export const remoteApi = {
   },
 
   wakeCloudSignal(): Promise<void> {
-    if (!hasNativeRuntime()) {
+    if (!CLOUD_COMPILED_IN || !hasNativeRuntime()) {
       return Promise.resolve();
     }
     return invoke<void>("wake_cloud_signal").catch(() => {});
@@ -1810,6 +1879,7 @@ export const remoteApi = {
     mcpAllowFileWrite?: boolean;
     mcpAllowScreenCapture?: boolean;
     mcpAllowGuiInput?: boolean;
+    filesystemScope?: string;
   }): Promise<AgentHostStatusView> {
     return invoke<AgentHostStatusView>("set_agent_terminal_and_mcp_options", {
       allowRemoteTerminal: opts.allowRemoteTerminal ?? null,
@@ -1820,6 +1890,7 @@ export const remoteApi = {
       mcpAllowFileWrite: opts.mcpAllowFileWrite ?? null,
       mcpAllowScreenCapture: opts.mcpAllowScreenCapture ?? null,
       mcpAllowGuiInput: opts.mcpAllowGuiInput ?? null,
+      filesystemScope: opts.filesystemScope ?? null,
     });
   },
 
@@ -2859,6 +2930,9 @@ export const remoteApi = {
   },
 
   listControlOAuthProviders(cloudUrl?: string | null) {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.resolve([]);
+    }
     return invoke<import("../types/remote").PublicOAuthProviderBrief[]>(
       "list_control_oauth_providers",
       { cloudUrl: cloudUrl ?? null }
@@ -2870,6 +2944,9 @@ export const remoteApi = {
     cloudUrl?: string | null,
     authScope?: string | null
   ) {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<import("../types/remote").AppSsoChallengeView>(
       "start_control_app_sso_login",
       {
@@ -2881,6 +2958,9 @@ export const remoteApi = {
   },
 
   pollControlAppSsoLogin(ticketId: string) {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<import("../types/remote").AppSsoChallengeView>(
       "poll_control_app_sso_login",
       { ticketId }
@@ -2888,32 +2968,50 @@ export const remoteApi = {
   },
 
   cancelControlAppSsoLogin() {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.resolve();
+    }
     return invoke<void>("cancel_control_app_sso_login");
   },
 
   listMyOAuthIdentities(): Promise<OAuthIdentitiesSnapshot> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<OAuthIdentitiesSnapshot>("list_my_oauth_identities");
   },
 
   startOAuthBindFlow(providerCode: string): Promise<OAuthBindStartResult> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<OAuthBindStartResult>("start_oauth_bind_flow", {
       providerCode,
     });
   },
 
   pollOAuthBindStatus(state: string): Promise<OAuthBindStatusResult> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<OAuthBindStatusResult>("poll_oauth_bind_status", {
       oauthState: state,
     });
   },
 
   unbindOAuthProvider(providerCode: string): Promise<void> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<void>("unbind_oauth_provider", {
       providerCode,
     });
   },
 
   startDesktopQrLogin(cloudUrl?: string | null) {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<import("../types/remote").DesktopQrLoginChallengeView>(
       "start_desktop_qr_login",
       { cloudUrl: cloudUrl ?? null }
@@ -2921,6 +3019,9 @@ export const remoteApi = {
   },
 
   pollDesktopQrLogin(qrId: string) {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<import("../types/remote").DesktopQrLoginChallengeView>(
       "poll_desktop_qr_login",
       { qrId }
@@ -2928,6 +3029,9 @@ export const remoteApi = {
   },
 
   scanQrLoginUri(qrUri: string) {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<import("../types/remote").ScannedQrLoginInfo>("scan_qr_login_uri", {
       qrUri,
     });
@@ -2938,6 +3042,9 @@ export const remoteApi = {
     trustMode: "trusted" | "temporary",
     idleTimeoutMins?: number
   ): Promise<void> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<void>("confirm_qr_login_uri", {
       qrUri,
       trustMode,
@@ -2946,6 +3053,9 @@ export const remoteApi = {
   },
 
   createDeviceEnrollToken(presetName?: string | null, allowMcp?: boolean) {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<import("../types/remote").DeviceEnrollTokenView>(
       "create_device_enroll_token",
       {
@@ -2956,6 +3066,9 @@ export const remoteApi = {
   },
 
   expireTemporarySession() {
+    if (!CLOUD_COMPILED_IN) {
+      return this.getAccountSession();
+    }
     return invoke<import("../types/remote").AccountSessionView>("expire_temporary_session");
   },
 
@@ -2971,7 +3084,13 @@ export const remoteApi = {
   },
 
   openAndroidPermissionWizard(
-    step: "restricted_settings" | "accessibility" | "battery" | "autostart" | "harmony_pure_mode"
+    step:
+      | "restricted_settings"
+      | "accessibility"
+      | "battery"
+      | "autostart"
+      | "harmony_pure_mode"
+      | "all_files"
   ): Promise<{ opened?: boolean }> {
     return invoke<{ opened?: boolean }>("open_mobile_permission_wizard", { step });
   },
@@ -3047,6 +3166,9 @@ export const remoteApi = {
   },
 
   syncDynamicNetworkProfile(): Promise<import("../types/remote").DynamicNetworkProfile> {
+    if (!CLOUD_COMPILED_IN) {
+      return this.getDynamicNetworkProfile();
+    }
     return invoke<import("../types/remote").DynamicNetworkProfile>("sync_dynamic_network_profile");
   },
 
@@ -3078,14 +3200,23 @@ export const remoteApi = {
   },
 
   checkAppUpdate(): Promise<import("../types/remote").AppUpdateCheckView> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<import("../types/remote").AppUpdateCheckView>("check_app_update");
   },
 
   forceOfficialUpdateCheck(): Promise<import("../types/remote").AppUpdateCheckView> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     return invoke<import("../types/remote").AppUpdateCheckView>("force_official_update_check");
   },
 
   async downloadAndInstallAppUpdate(): Promise<string> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
     const res = await invoke<string>("download_and_install_app_update");
     if (res.startsWith("external:")) {
       const extUrl = res.slice("external:".length);
@@ -3111,6 +3242,9 @@ export const remoteApi = {
   },
 
   fetchOfficialAnnouncements(): Promise<import("../types/remote").ClientAnnouncementItem[]> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.resolve([]);
+    }
     return invoke<import("../types/remote").ClientAnnouncementItem[]>("fetch_official_announcements");
   },
 
@@ -4007,12 +4141,29 @@ export function confirmAppBootHealthy(): Promise<void> {
 }
 
 export function getOtaRollbackStatus(): Promise<import("../types/remote").OtaRollbackStatusView> {
+  if (!CLOUD_COMPILED_IN) {
+    return Promise.resolve({ available: false } as unknown as import("../types/remote").OtaRollbackStatusView);
+  }
   return invoke<import("../types/remote").OtaRollbackStatusView>("get_ota_rollback_status");
+}
+
+export function getAppUpdateState(): Promise<
+  import("../types/remote").AppUpdateStateView | null
+> {
+  if (!hasNativeRuntime()) {
+    return Promise.resolve(null);
+  }
+  return invoke<import("../types/remote").AppUpdateStateView>(
+    "get_app_update_state"
+  ).catch(() => null);
 }
 
 export function rollbackLastHotUpdate(
   feedback?: import("../types/remote").RollbackFeedbackInput | null
 ): Promise<string> {
+  if (!CLOUD_COMPILED_IN) {
+    return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+  }
   return invoke<string>("rollback_last_hot_update", {
     feedback: feedback ?? null,
   });
@@ -4021,6 +4172,9 @@ export function rollbackLastHotUpdate(
 export function flushPendingRollbackFeedback(): Promise<
   import("../types/remote").CloudFeedbackSubmitResponse | null
 > {
+  if (!CLOUD_COMPILED_IN) {
+    return Promise.resolve(null);
+  }
   return invoke<import("../types/remote").CloudFeedbackSubmitResponse | null>(
     "flush_pending_rollback_feedback"
   );
@@ -4029,6 +4183,9 @@ export function flushPendingRollbackFeedback(): Promise<
 export function submitAutoRollbackFeedback(
   input: import("../types/remote").RollbackFeedbackInput
 ): Promise<import("../types/remote").CloudFeedbackSubmitResponse> {
+  if (!CLOUD_COMPILED_IN) {
+    return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+  }
   return invoke<import("../types/remote").CloudFeedbackSubmitResponse>(
     "submit_auto_rollback_feedback",
     { input }

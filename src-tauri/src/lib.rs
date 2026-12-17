@@ -5,6 +5,7 @@
 //! to `kuku-remote-backend`.
 
 pub mod boss_key;
+pub mod cloud_commands;
 pub mod commands;
 pub mod desktop_tray;
 pub mod mcp;
@@ -184,37 +185,45 @@ impl ui_port::UiPort for TauriUiPort {
     fn spawn_app_sso_poller(
         &self,
         ticket_id: String,
+        #[cfg_attr(not(feature = "cloud"), allow(unused_mut))]
         mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
         expires_at_ms: u64,
     ) {
-        let app = self.app.clone();
-        let remain_ms = expires_at_ms
-            .saturating_sub(kuku_remote::now_epoch_ms())
-            .max(5_000);
-        tauri::async_runtime::spawn(async move {
-            let deadline =
-                tokio::time::Instant::now() + std::time::Duration::from_millis(remain_ms + 2_000);
-            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1400));
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break;
+        #[cfg(not(feature = "cloud"))]
+        {
+            let _ = (ticket_id, &mut shutdown_rx, expires_at_ms);
+        }
+        #[cfg(feature = "cloud")]
+        {
+            let app = self.app.clone();
+            let remain_ms = expires_at_ms
+                .saturating_sub(kuku_remote::now_epoch_ms())
+                .max(5_000);
+            tauri::async_runtime::spawn(async move {
+                let deadline = tokio::time::Instant::now()
+                    + std::time::Duration::from_millis(remain_ms + 2_000);
+                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1400));
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
                         }
-                    }
-                    _ = tokio::time::sleep_until(deadline) => break,
-                    _ = ticker.tick() => {
-                        let st = app.state::<RemoteAppState>();
-                        if let Ok(res) = app_sso::poll_app_sso_flow(&st, &ticket_id).await
-                            && res.status != "pending"
-                        {
-                            break;
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        _ = ticker.tick() => {
+                            let st = app.state::<RemoteAppState>();
+                            if let Ok(res) = app_sso::poll_app_sso_flow(&st, &ticket_id).await
+                                && res.status != "pending"
+                            {
+                                break;
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
+        }
     }
 
     fn stop_agent_sessions(&self, stop_all: bool, reason: &str) {
@@ -2470,6 +2479,15 @@ fn parse_startup_cli_from(args: &[String]) -> StartupCliArgs {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[cfg(target_os = "windows")]
+fn notify_windows_webview_position_changed(window: &tauri::Window) {
+    if let Some(wv) = window.app_handle().get_webview_window(window.label()) {
+        let _ = wv.with_webview(|platform_wv| unsafe {
+            let _ = platform_wv.controller().NotifyParentWindowPositionChanged();
+        });
+    }
+}
+
 pub fn run() {
     kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
     kuku_proto::register_native_release_key(env!("KUKU_DERIVED_RELEASE_KEY"));
@@ -2786,6 +2804,8 @@ pub fn run() {
                 tauri::WindowEvent::Focused(true) => {
                     if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
                         crate::system_key_hook::on_window_focused(window.label());
+                        #[cfg(target_os = "windows")]
+                        notify_windows_webview_position_changed(window);
                     }
                     if is_stage_remote_window_label(window.label())
                         && let Some(st) = window.app_handle().try_state::<RemoteAppState>()
@@ -2804,10 +2824,20 @@ pub fn run() {
                     }
                 }
                 tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
+                    #[cfg(target_os = "windows")]
+                    if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
+                        notify_windows_webview_position_changed(window);
+                    }
                     if is_stage_remote_window_label(window.label())
                         && let Some(wv) = window.app_handle().get_webview_window(window.label())
                     {
                         capture_stage_window_bounds(window.app_handle(), &wv);
+                    }
+                }
+                tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                    #[cfg(target_os = "windows")]
+                    if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
+                        notify_windows_webview_position_changed(window);
                     }
                 }
                 tauri::WindowEvent::CloseRequested { api, .. } => {
@@ -3135,45 +3165,60 @@ pub fn run() {
             let lan_only_boot = state.agent_backend.is_lan_only_mode();
             #[cfg(not(feature = "role-agent"))]
             let lan_only_boot = false;
-            let has_cloud_token = state.account.read().ok().is_some_and(|a| {
-                a.access_token
-                    .as_deref()
-                    .is_some_and(|t| !t.trim().is_empty())
-            });
-            let private_cloud_enabled = state
-                .standby_sh_config
-                .read()
-                .ok()
-                .is_some_and(|g| g.is_some());
-            let skip_official_network_profile_boot = !has_cloud_token && private_cloud_enabled;
-            if !lan_only_boot {
-                let boot_cloud_url = state
-                    .account
+            #[cfg(feature = "cloud")]
+            {
+                let has_cloud_token = state.account.read().ok().is_some_and(|a| {
+                    a.access_token
+                        .as_deref()
+                        .is_some_and(|t| !t.trim().is_empty())
+                });
+                let private_cloud_enabled = state
+                    .standby_sh_config
                     .read()
                     .ok()
-                    .and_then(|a| a.cloud_url.clone())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
-                let ota_prefetch_dir = state.data_dir.clone();
-                let ota_prefetch_url = commands::official_update_cloud_base_url(&state);
-                ota_updater::spawn_background_ui_ota_prefetch(
-                    ota_prefetch_dir,
-                    ota_prefetch_url,
-                    commands::current_update_platform_slot(),
-                );
-                tauri::async_runtime::spawn(async move {
-                    if !skip_official_network_profile_boot {
-                        let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url)
-                            .await;
-                    }
+                    .is_some_and(|g| g.is_some());
+                let skip_official_network_profile_boot = !has_cloud_token && private_cloud_enabled;
+                if !lan_only_boot {
+                    let boot_cloud_url = state
+                        .account
+                        .read()
+                        .ok()
+                        .and_then(|a| a.cloud_url.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+                    let ota_prefetch_dir = state.data_dir.clone();
+                    let ota_prefetch_url = commands::official_update_cloud_base_url(&state);
+                    ota_updater::spawn_background_ui_ota_prefetch(
+                        ota_prefetch_dir,
+                        ota_prefetch_url,
+                        commands::current_update_platform_slot(),
+                    );
+                    tauri::async_runtime::spawn(async move {
+                        if !skip_official_network_profile_boot {
+                            let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url)
+                                .await;
+                        }
+                        #[cfg(target_os = "windows")]
+                        if !kuku_remote::portable::is_portable_mode()
+                            && crate::autostart::is_autostart_enabled()
+                        {
+                            let _ = crate::autostart::set_autostart_enabled(true);
+                        }
+                    });
+                } else {
                     #[cfg(target_os = "windows")]
-                    if !kuku_remote::portable::is_portable_mode()
-                        && crate::autostart::is_autostart_enabled()
-                    {
-                        let _ = crate::autostart::set_autostart_enabled(true);
-                    }
-                });
-            } else {
+                    tauri::async_runtime::spawn(async move {
+                        if !kuku_remote::portable::is_portable_mode()
+                            && crate::autostart::is_autostart_enabled()
+                        {
+                            let _ = crate::autostart::set_autostart_enabled(true);
+                        }
+                    });
+                }
+            }
+            #[cfg(not(feature = "cloud"))]
+            {
+                let _ = lan_only_boot;
                 #[cfg(target_os = "windows")]
                 tauri::async_runtime::spawn(async move {
                     if !kuku_remote::portable::is_portable_mode()
@@ -3345,7 +3390,7 @@ pub fn run() {
             let watcher_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut tick: u32 = 0;
-                let mut cloud_nodes_cursor = commands::CloudNodesWatchCursor::default();
+                let mut cloud_nodes_cursor = cloud_commands::CloudNodesWatchCursor::default();
                 let mut last_feedback_rev: u64 = 0;
                 let mut client_name_revs: std::collections::HashMap<String, u64> =
                     std::collections::HashMap::new();
@@ -3354,25 +3399,14 @@ pub fn run() {
                     tick = tick.wrapping_add(1);
                     if let Some(st) = watcher_app.try_state::<RemoteAppState>() {
                         commands::evict_kicked_remote_hosts(&st, &watcher_app);
-                        if let Some(updated_acc) = commands::sync_account_from_cloud_handle(&st) {
-                            let _ = watcher_app.emit("account-profile-updated", &updated_acc);
-                        }
-                        if let Some(fb_ev) =
-                            commands::poll_feedback_update_from_cloud_handle(&st, &mut last_feedback_rev)
-                        {
-                            let _ = watcher_app.emit("feedback-updated", &fb_ev);
-                        }
-                        let (nodes_opt, hosts_changed) = commands::sync_remote_host_identities_tick(
+                        cloud_commands::tick_cloud_watchers(
                             &st,
+                            &watcher_app,
+                            tick,
                             &mut cloud_nodes_cursor,
+                            &mut last_feedback_rev,
                             &mut client_name_revs,
                         );
-                        if let Some(updated_nodes) = nodes_opt {
-                            let _ = watcher_app.emit("cloud-nodes-updated", &updated_nodes);
-                        }
-                        if hosts_changed {
-                            let _ = watcher_app.emit("connected-hosts-updated", ());
-                        }
                         let wake_file = st.data_dir.join("wake.signal");
                         if wake_file.exists() {
                             let _ = fs::remove_file(&wake_file);
@@ -3439,24 +3473,6 @@ pub fn run() {
                                 .unwrap_or(false);
                             desktop_host::sync_controller_app_nap_keepawake(has_live_controller);
                         }
-                        let expired = watcher_app
-                            .try_state::<RemoteAppState>()
-                            .and_then(|st| {
-                                st.cloud_handle
-                                    .lock()
-                                    .ok()
-                                    .and_then(|g| g.as_ref().map(|h| h.is_auth_expired()))
-                            })
-                            .unwrap_or(false);
-                        if expired {
-                            if let Some(st) = watcher_app.try_state::<RemoteAppState>() {
-                                commands::force_sign_out_state(&st, "cloud_remote_signout");
-                            }
-                            let _ = watcher_app.emit(
-                                "account-remotely-signed-out",
-                                serde_json::json!({ "by": "cloud" }),
-                            );
-                        }
                     }
                 }
             });
@@ -3473,33 +3489,33 @@ pub fn run() {
             commands::get_build_flavor_info,
             commands::set_local_device_name,
             commands::get_account_session,
-            commands::sign_in_pioneer_account,
-            commands::list_control_oauth_providers,
-            commands::start_control_app_sso_login,
-            commands::poll_control_app_sso_login,
-            commands::cancel_control_app_sso_login,
-            commands::list_my_oauth_identities,
-            commands::start_oauth_bind_flow,
-            commands::poll_oauth_bind_status,
-            commands::unbind_oauth_provider,
-            commands::start_desktop_qr_login,
-            commands::poll_desktop_qr_login,
-            commands::scan_qr_login_uri,
-            commands::confirm_qr_login_uri,
-            commands::create_device_enroll_token,
+            cloud_commands::sign_in_pioneer_account,
+            cloud_commands::list_control_oauth_providers,
+            cloud_commands::start_control_app_sso_login,
+            cloud_commands::poll_control_app_sso_login,
+            cloud_commands::cancel_control_app_sso_login,
+            cloud_commands::list_my_oauth_identities,
+            cloud_commands::start_oauth_bind_flow,
+            cloud_commands::poll_oauth_bind_status,
+            cloud_commands::unbind_oauth_provider,
+            cloud_commands::start_desktop_qr_login,
+            cloud_commands::poll_desktop_qr_login,
+            cloud_commands::scan_qr_login_uri,
+            cloud_commands::confirm_qr_login_uri,
+            cloud_commands::create_device_enroll_token,
             commands::expire_temporary_session,
-            commands::remote_sign_out_desktop_device,
-            commands::refresh_cloud_session,
-            commands::update_account_profile,
-            commands::change_cloud_password,
-            commands::request_cloud_password_reset,
-            commands::confirm_cloud_password_reset,
-            commands::fetch_app_changelogs,
-            commands::submit_app_feedback,
-            commands::lookup_app_feedback_tickets,
-            commands::followup_app_feedback,
+            cloud_commands::remote_sign_out_desktop_device,
+            cloud_commands::refresh_cloud_session,
+            cloud_commands::update_account_profile,
+            cloud_commands::change_cloud_password,
+            cloud_commands::request_cloud_password_reset,
+            cloud_commands::confirm_cloud_password_reset,
+            cloud_commands::fetch_app_changelogs,
+            cloud_commands::submit_app_feedback,
+            cloud_commands::lookup_app_feedback_tickets,
+            cloud_commands::followup_app_feedback,
             commands::get_pending_crash_report,
-            commands::submit_anonymous_crash_report,
+            cloud_commands::submit_anonymous_crash_report,
             commands::dismiss_pending_crash_report,
             commands::record_frontend_fatal_error,
             commands::get_diagnostic_log_snapshot,
@@ -3514,12 +3530,12 @@ pub fn run() {
             commands::get_network_proxy_settings,
             commands::set_network_proxy_settings,
             commands::test_network_proxy,
-            commands::delete_cloud_account,
+            cloud_commands::delete_cloud_account,
             commands::sign_out_account,
-            commands::list_cloud_mesh_nodes,
-            commands::refresh_cloud_policy,
-            commands::connect_cloud_relay_node,
-            commands::list_official_relay_nodes,
+            cloud_commands::list_cloud_mesh_nodes,
+            cloud_commands::refresh_cloud_policy,
+            cloud_commands::connect_cloud_relay_node,
+            cloud_commands::list_official_relay_nodes,
             commands::list_self_hosted_relays,
             commands::add_self_hosted_relay,
             commands::update_self_hosted_relay,
@@ -3530,6 +3546,7 @@ pub fn run() {
             commands::get_relay_sync_passphrase,
             commands::set_relay_sync_passphrase,
             commands::remove_self_hosted_relay,
+            commands::probe_self_hosted_relay,
             commands::connect_self_hosted_room_node,
             commands::get_private_cloud_config,
             commands::set_private_cloud_config,
@@ -3541,7 +3558,7 @@ pub fn run() {
             commands::get_dynamic_network_profile,
             commands::get_local_network_profile_override,
             commands::set_local_network_profile_override,
-            commands::sync_dynamic_network_profile,
+            cloud_commands::sync_dynamic_network_profile,
             commands::list_saved_bookmarks,
             commands::remove_saved_bookmark,
             commands::update_saved_host_endpoints,
@@ -3745,9 +3762,10 @@ pub fn run() {
             commands::enter_android_pip_mode,
             commands::set_mobile_screen_orientation,
             commands::set_mobile_immersive_system_bars,
-            commands::check_app_update,
-            commands::force_official_update_check,
-            commands::download_and_install_app_update,
+            cloud_commands::check_app_update,
+            cloud_commands::force_official_update_check,
+            commands::get_app_update_state,
+            cloud_commands::download_and_install_app_update,
             commands::check_remote_host_update,
             commands::trigger_remote_host_update,
             commands::get_hot_ui_boot_descriptor,
@@ -3756,17 +3774,17 @@ pub fn run() {
             commands::confirm_app_boot_healthy,
             commands::get_ota_rollback_status,
             commands::rollback_last_hot_update,
-            commands::flush_pending_rollback_feedback,
-            commands::submit_auto_rollback_feedback,
+            cloud_commands::flush_pending_rollback_feedback,
+            cloud_commands::submit_auto_rollback_feedback,
             commands::dismiss_auto_rollback_notice,
             commands::open_external_url,
-            commands::fetch_official_announcements,
+            cloud_commands::fetch_official_announcements,
             commands::get_piv_runtime_status,
             commands::detect_piv_card,
             commands::unlock_with_piv,
             commands::lock_piv_session,
-            commands::provision_portable_usb,
-            commands::trigger_two_plane_sync,
+            cloud_commands::provision_portable_usb,
+            cloud_commands::trigger_two_plane_sync,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build KuKu Remote Tauri application");

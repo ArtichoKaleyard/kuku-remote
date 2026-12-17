@@ -1981,6 +1981,7 @@ fn find_sibling_agent_binary() -> Option<PathBuf> {
     None
 }
 
+#[cfg(feature = "cloud")]
 fn detect_cli_hostname() -> String {
     for key in ["HOSTNAME", "COMPUTERNAME"] {
         if let Ok(v) = std::env::var(key) {
@@ -2005,6 +2006,7 @@ fn detect_cli_hostname() -> String {
         .unwrap_or_else(|| "kuku-cli-host".to_owned())
 }
 
+#[cfg(feature = "cloud")]
 fn load_or_create_cli_device_id(data_dir: &Path) -> String {
     let p = data_dir.join("device_id.txt");
     if let Ok(existing) = fs::read_to_string(&p) {
@@ -2019,6 +2021,7 @@ fn load_or_create_cli_device_id(data_dir: &Path) -> String {
     fresh
 }
 
+#[cfg(feature = "cloud")]
 fn cli_node_kind_and_platform() -> (kuku_proto::RemoteNodeKind, &'static str) {
     if cfg!(target_os = "macos") {
         (kuku_proto::RemoteNodeKind::MacOsDesktop, "macos")
@@ -2029,12 +2032,14 @@ fn cli_node_kind_and_platform() -> (kuku_proto::RemoteNodeKind, &'static str) {
     }
 }
 
+#[cfg(feature = "cloud")]
 fn compute_cli_sas_code_6(pubkey_hex: &str, qr_id: &str) -> String {
     let hex = kuku_proto::sha256_hex_str(&format!("kuku-sas-v1:{pubkey_hex}:{qr_id}"));
     let val = u32::from_str_radix(&hex[..8], 16).unwrap_or(0) % 1_000_000;
     format!("{val:06}")
 }
 
+#[cfg(feature = "cloud")]
 #[allow(clippy::type_complexity)]
 fn render_cli_qr_half_blocks(payload: &str) -> Option<String> {
     let data = payload.as_bytes();
@@ -2312,6 +2317,7 @@ fn render_cli_qr_half_blocks(payload: &str) -> Option<String> {
 }
 
 async fn run_auth_command(cmd: AuthCommand) -> i32 {
+    #[cfg(feature = "cloud")]
     use std::io::Write;
     let ctrl_dir = resolve_remote_data_dir();
     match cmd {
@@ -2323,7 +2329,10 @@ async fn run_auth_command(cmd: AuthCommand) -> i32 {
             controller_only,
             json,
         } => {
+            #[cfg(feature = "cloud")]
             kuku_remote::clear_cloud_session(&ctrl_dir);
+            #[cfg(not(feature = "cloud"))]
+            let _ = fs::remove_file(ctrl_dir.join("cloud_session.json"));
             let _ = fs::remove_file(ctrl_dir.join("account.json"));
             if !controller_only && cfg!(target_os = "linux") {
                 for agent_dir in [
@@ -2334,7 +2343,10 @@ async fn run_auth_command(cmd: AuthCommand) -> i32 {
                         .join(".config/kuku-remote-agent"),
                 ] {
                     if agent_dir.join("cloud_session.json").is_file() {
+                        #[cfg(feature = "cloud")]
                         kuku_remote::clear_cloud_session(&agent_dir);
+                        #[cfg(not(feature = "cloud"))]
+                        let _ = fs::remove_file(agent_dir.join("cloud_session.json"));
                     }
                 }
             }
@@ -2345,6 +2357,61 @@ async fn run_auth_command(cmd: AuthCommand) -> i32 {
             }
             0
         }
+        #[cfg(not(feature = "cloud"))]
+        AuthCommand::Login {
+            token,
+            name,
+            email,
+            password_stdin,
+            cloud_url,
+            allow_mcp,
+            controller_only,
+            agent_only,
+            status,
+            json,
+        } => {
+            let _ = (
+                token,
+                name,
+                email,
+                password_stdin,
+                cloud_url,
+                allow_mcp,
+                controller_only,
+                agent_only,
+            );
+            if status {
+                let agent_bin = find_sibling_agent_binary();
+                if json {
+                    println!(
+                        "{}",
+                        json!({
+                            "ok": true,
+                            "cloud_enabled": false,
+                            "controller_signed_in": false,
+                            "controller_data_dir": ctrl_dir.display().to_string(),
+                            "agent_installed": agent_bin.is_some(),
+                        })
+                    );
+                } else {
+                    println!("Controller CLI : Cloud features disabled in this build (self-hosted/direct-connect mode)");
+                    if let Some(bin) = agent_bin {
+                        let _ = std::process::Command::new(bin).arg("status").status();
+                    }
+                }
+                return 0;
+            }
+            if json {
+                println!(
+                    "{}",
+                    json!({ "ok": false, "error": kuku_remote::CLOUD_DISABLED_ERR })
+                );
+            } else {
+                eprintln!("error: {}", kuku_remote::CLOUD_DISABLED_ERR);
+            }
+            1
+        }
+        #[cfg(feature = "cloud")]
         AuthCommand::Login {
             token,
             name,

@@ -464,6 +464,8 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .ku-stage-toolbar .kr-pro-popover :is(.kr-pro-chip-btn,.kr-pro-mini-toggle,.kr-pro-tile-btn,.kr-pro-seg-btn,.kr-pro-menu-item) { min-height:28px; height:auto; padding:5px 6px; text-align:center; font-size:12px; font-weight:500; color:var(--foreground); border-radius:var(--radius-md); border-color:var(--border); background:var(--background); white-space:normal; overflow-wrap:anywhere; }
 .ku-stage-toolbar .kr-pro-popover .kr-pro-menu-item { text-align:left; justify-content:flex-start; }
 .ku-stage-toolbar .kr-pro-popover .kr-pro-seg-row { background:var(--muted); padding:3px; border-radius:var(--radius-md); }
+.ku-stage-toolbar .kr-pro-popover .kr-pro-seg-row.kr-pro-seg-row--quality { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); }
+.ku-stage-toolbar .kr-pro-popover .kr-pro-seg-row.kr-pro-seg-row--quality .kr-pro-seg-btn { white-space:nowrap; }
 .ku-stage-toolbar .kr-pro-popover .kr-pro-seg-btn { padding-inline:3px; color:var(--muted-foreground); background:transparent; border:none; }
 .ku-stage-toolbar .kr-pro-popover button.active { color:var(--primary-foreground); background:var(--primary); border-color:transparent; }
 .ku-stage-toolbar .kr-pro-popover button.danger { color:var(--destructive); }

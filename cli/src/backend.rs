@@ -18,19 +18,25 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use kuku_proto::MeshNodeSummary;
+#[cfg(feature = "cloud")]
 use kuku_remote::{
-    CloudClient, DEFAULT_REMOTE_MCP_PORT, KrpRemoteClient, MAX_MCP_CONCURRENT_SESSIONS,
-    MAX_MCP_JSON_DEPTH, MAX_MCP_REQUEST_BYTES, MCP_PROTOCOL_VERSION, McpAdapterEngine,
-    McpBackendHost, McpStructuredError, SavedHostBookmark, atomic_write_string,
-    build_mcp_tool_definitions, check_json_depth, connect_self_hosted_room,
-    init_cloud_authority_cache_dir, init_global_controller_identity, init_global_pinned_hosts,
-    init_network_profile_cache, list_private_node_peers, load_cloud_session,
-    load_saved_host_bookmarks, load_self_hosted_relays, load_standby_self_hosted, now_epoch_ms,
-    rustls_http_client_config, set_active_cloud_lease, smart_connect_mesh_node, zeroize_string,
+    CloudClient, init_cloud_authority_cache_dir, load_cloud_session, set_active_cloud_lease,
+    smart_connect_mesh_node, now_epoch_ms,
 };
+use kuku_remote::{
+    DEFAULT_REMOTE_MCP_PORT, KrpRemoteClient, MAX_MCP_CONCURRENT_SESSIONS, MAX_MCP_JSON_DEPTH,
+    MAX_MCP_REQUEST_BYTES, MCP_PROTOCOL_VERSION, McpAdapterEngine, McpBackendHost,
+    McpStructuredError, SavedHostBookmark, atomic_write_string, build_mcp_tool_definitions,
+    check_json_depth, connect_self_hosted_room, init_global_controller_identity,
+    init_global_pinned_hosts, init_network_profile_cache, list_private_node_peers,
+    load_saved_host_bookmarks, load_self_hosted_relays, load_standby_self_hosted,
+    rustls_http_client_config, smart_connect_local_peer, zeroize_string,
+};
+#[cfg(feature = "cloud")]
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+#[cfg(feature = "cloud")]
 #[derive(Debug, Clone, Default, Deserialize)]
 struct StoredAccountMeta {
     #[serde(default)]
@@ -141,30 +147,38 @@ pub async fn probe_live_gui_mcp(data_dir: &Path, client: &reqwest::Client) -> Op
 }
 
 fn load_headless_cloud_credentials(data_dir: &Path) -> (Option<String>, Option<String>, Option<String>) {
-    init_cloud_authority_cache_dir(data_dir);
-    let acc: StoredAccountMeta = fs::read_to_string(data_dir.join("account.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    if acc.trust_mode == "temporary" {
-        return (None, None, None);
-    }
-    if let Some(persisted) = load_cloud_session(data_dir)
-        && persisted.lease.is_valid_at(now_epoch_ms())
+    #[cfg(not(feature = "cloud"))]
     {
-        set_active_cloud_lease(Some(persisted.lease.clone()));
-        return (
-            Some(persisted.cloud_base_url),
-            Some(persisted.access_token),
-            Some(persisted.lease.user_id),
-        );
+        let _ = data_dir;
+        (None, None, None)
     }
-    if let Some(lease) = acc.lease.filter(|l| l.is_valid_at(now_epoch_ms())) {
-        let uid = lease.user_id.clone();
-        set_active_cloud_lease(Some(lease));
-        return (acc.cloud_url, None, Some(uid));
+    #[cfg(feature = "cloud")]
+    {
+        init_cloud_authority_cache_dir(data_dir);
+        let acc: StoredAccountMeta = fs::read_to_string(data_dir.join("account.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        if acc.trust_mode == "temporary" {
+            return (None, None, None);
+        }
+        if let Some(persisted) = load_cloud_session(data_dir)
+            && persisted.lease.is_valid_at(now_epoch_ms())
+        {
+            set_active_cloud_lease(Some(persisted.lease.clone()));
+            return (
+                Some(persisted.cloud_base_url),
+                Some(persisted.access_token),
+                Some(persisted.lease.user_id),
+            );
+        }
+        if let Some(lease) = acc.lease.filter(|l| l.is_valid_at(now_epoch_ms())) {
+            let uid = lease.user_id.clone();
+            set_active_cloud_lease(Some(lease));
+            return (acc.cloud_url, None, Some(uid));
+        }
+        (acc.cloud_url, None, None)
     }
-    (acc.cloud_url, None, None)
 }
 
 fn mesh_cache_is_fresh(cache_path: &Path, max_age_secs: u64) -> bool {
@@ -240,6 +254,7 @@ impl McpBackendHost for HeadlessCliMcpHost {
             let (cloud_url_opt, token_opt, _) = load_headless_cloud_credentials(&self.data_dir);
             let mut merged: Vec<MeshNodeSummary> = Vec::new();
             let mut seen = HashSet::new();
+            #[cfg(feature = "cloud")]
             if let (Some(url), Some(tok)) = (cloud_url_opt, token_opt) {
                 let cloud = CloudClient::new(&url);
                 if let Ok(Ok(nodes)) =
@@ -252,6 +267,8 @@ impl McpBackendHost for HeadlessCliMcpHost {
                     }
                 }
             }
+            #[cfg(not(feature = "cloud"))]
+            let _ = (cloud_url_opt, token_opt);
             if let Some(sh) = load_standby_self_hosted(&self.data_dir)
                 && let Ok(Ok(peers)) = tokio::time::timeout(
                     Duration::from_secs(2),
@@ -493,6 +510,7 @@ impl McpBackendHost for HeadlessCliMcpHost {
 
             // 2. Cloud Mesh node (NEVER reject `node.requires_pin` upfront — allow 24h tickets,
             //    enrolled Ed25519 controller keys, same-account trust, and bookmark PINs!)
+            #[cfg(feature = "cloud")]
             if let (Some(url), Some(tok)) = (cloud_url_opt.clone(), token_opt.clone()) {
                 let cloud_cli = CloudClient::new(&url);
                 let mut matched_node: Option<MeshNodeSummary> = None;
@@ -550,6 +568,8 @@ impl McpBackendHost for HeadlessCliMcpHost {
                     return self.insert_client_bounded(cli);
                 }
             }
+            #[cfg(not(feature = "cloud"))]
+            let _ = (&cloud_url_opt, &token_opt, &uid_opt);
 
             // 3. Private Cloud Self-Hosted standby directory / room
             if let Some(ref cfg) = standby_cfg {
@@ -568,9 +588,7 @@ impl McpBackendHost for HeadlessCliMcpHost {
                         .iter()
                         .find(|b| b.host_id == node.device_id)
                         .and_then(|b| b.security_pin.clone());
-                    let connect_res = smart_connect_mesh_node(
-                        None,
-                        None,
+                    let connect_res = smart_connect_local_peer(
                         Some(&scope_uid),
                         &self.device_id,
                         &client_name,
@@ -578,6 +596,7 @@ impl McpBackendHost for HeadlessCliMcpHost {
                         &node,
                         saved_pin.clone(),
                         chosen_sh.as_ref(),
+                        None,
                         None,
                     )
                     .await;

@@ -3,7 +3,9 @@ export type StreamQualityPreset =
   | "auto"
   | "p720"
   | "p1080"
+  | "p15k"
   | "p2k"
+  | "p3k"
   | "p4k"
   | "original"
   | "ultra"
@@ -42,8 +44,12 @@ export function resolveStreamQualityWire(
     case "p1080":
     case "balanced":
       return { wirePreset: "balanced", maxHeightPx: 1080 };
+    case "p15k":
+      return { wirePreset: "balanced", maxHeightPx: 1260 };
     case "p2k":
       return { wirePreset: "ultra", maxHeightPx: 1440 };
+    case "p3k":
+      return { wirePreset: "ultra", maxHeightPx: 1800 };
     case "p4k":
     case "ultra":
       return { wirePreset: "ultra", maxHeightPx: 2160 };
@@ -247,12 +253,32 @@ export interface NetworkProxyTestResult {
   error?: string | null;
 }
 
+export interface SelfHostedRelayProbeResult {
+  reachable: boolean;
+  rtt_ms?: number | null;
+  server_version?: string | null;
+  protocol_version?: number | null;
+  relay_mode?: string | null;
+  server_pubkey_hex?: string | null;
+  pubkey_verified: boolean;
+  observed_ip?: string | null;
+}
+
 export interface PrivateCloudStatusView {
   enabled: boolean;
   ws_url: string;
   has_key: boolean;
   peer_code: string;
   device_id: string;
+  relay_node_id?: string | null;
+  node_name?: string | null;
+  connection_state?: string;
+  last_error?: string | null;
+  server_version?: string | null;
+  server_pubkey_hex?: string | null;
+  pubkey_pinned?: boolean;
+  rtt_ms?: number | null;
+  mobile_controller_only?: boolean;
 }
 
 export interface BuildFlavorInfo {
@@ -261,6 +287,7 @@ export interface BuildFlavorInfo {
   application_id: string;
   supports_controller_ui: boolean;
   supports_agent_target: boolean;
+  supports_cloud?: boolean;
   supports_trackpad_gestures?: boolean;
   os_platform: string;
   cpu_arch?: string;
@@ -1104,6 +1131,8 @@ export interface AgentHostStatusView {
   launched_packages: string[];
   allow_remote_terminal?: boolean;
   allow_guest_power_control?: boolean;
+  filesystem_scope?: "full_filesystem" | "user_home" | "sandbox_shared" | string;
+  all_files_access_granted?: boolean;
   mcp_allowed?: boolean;
   mcp_allow_terminal_exec?: boolean;
   mcp_allow_file_read?: boolean;
@@ -1419,6 +1448,24 @@ export interface AppUpdateProgressEvent {
   percent: number;
   speed_bps: number;
   detail?: string | null;
+  run_id?: number;
+  seq?: number;
+}
+
+export interface PersistedOtaFailure {
+  version: string;
+  stage: string;
+  error: string;
+  mirror_errors: string[];
+  platform_slot: string;
+  timestamp_ms: number;
+}
+
+export interface AppUpdateStateView {
+  in_flight: boolean;
+  run_id: number;
+  latest_progress?: AppUpdateProgressEvent | null;
+  last_failure?: PersistedOtaFailure | null;
 }
 
 export interface RemoteMcpGatewayStatus {

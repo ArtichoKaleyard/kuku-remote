@@ -5,6 +5,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useEffect, useMemo, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { remoteApi } from "../api/remote";
+import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import type { LocalCrashPendingReport } from "../types/remote";
 
 interface CrashReportDialogProps {
@@ -161,7 +162,7 @@ export function CrashReportDialog({
               {t("crash.badge")}
             </span>
             <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-              api.kukuvm.com · {t("crash.anonymousBadge")}
+              {CLOUD_COMPILED_IN ? `api.kukuvm.com · ${t("crash.anonymousBadge")}` : t("crash.anonymousBadge")}
             </span>
           </div>
           <h2 style={{ margin: "8px 0 4px", fontSize: 17, fontWeight: 800, color: "var(--text-strong)" }}>

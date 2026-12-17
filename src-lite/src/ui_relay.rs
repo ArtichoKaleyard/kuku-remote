@@ -7,7 +7,7 @@ use cpui::{IconName, Ui};
 use kuku_remote::system_proxy::NetworkProxyMode;
 use kuku_remote_backend::ops;
 
-use crate::state::{short_id, Lang, LiteAppState, LiteMsg};
+use crate::state::{Lang, LiteAppState, LiteMsg};
 
 fn format_rtt_suffix(rtts: &HashMap<String, Option<u32>>, id: &str, lang: Lang) -> String {
     match rtts.get(id) {
@@ -45,9 +45,9 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let backend = Arc::clone(&state.backend);
     let theme = ui.theme();
     let probing = state.is_busy("relay_probe");
+    let probing_single = state.is_busy("relay_probe_single");
     let effective_sh_id = state.effective_self_hosted_relay_id();
-    let has_sh_or_private =
-        !state.self_hosted_relays.is_empty() || state.private_cloud.enabled;
+    let has_sh = !state.self_hosted_relays.is_empty();
 
     ui.column().w_fill().gap(14).children(|ui| {
         // Card 0: Active Relay Routing & Transport Controls
@@ -66,8 +66,8 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 .text_sm()
                 .muted();
 
-                if has_sh_or_private {
-                    let mut sh_opts: Vec<(String, String)> = state
+                if has_sh {
+                    let sh_opts: Vec<(String, String)> = state
                         .self_hosted_relays
                         .iter()
                         .map(|sh| {
@@ -81,27 +81,15 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 ),
                             )
                         })
+                        .chain(std::iter::once((
+                            kuku_remote::OFFICIAL_RELAY_OVERRIDE_ID.to_owned(),
+                            lang.pick(
+                                "使用官方签名中继节点（忽略自建默认）",
+                                "Use Official Signed Relays (override self-hosted)",
+                            )
+                            .to_owned(),
+                        )))
                         .collect();
-                    if state.private_cloud.enabled {
-                        let suffix =
-                            format_rtt_suffix(&state.relay_rtts, "private-cloud", lang);
-                        sh_opts.push((
-                            "private-cloud".to_owned(),
-                            format!(
-                                "{} ({}){suffix}",
-                                lang.pick("私有云节点", "Private Cloud"),
-                                state.private_cloud.ws_url
-                            ),
-                        ));
-                    }
-                    sh_opts.push((
-                        kuku_remote::OFFICIAL_RELAY_OVERRIDE_ID.to_owned(),
-                        lang.pick(
-                            "使用官方签名中继节点（忽略自建默认）",
-                            "Use Official Signed Relays (override self-hosted)",
-                        )
-                        .to_owned(),
-                    ));
                     let mut selected_sh = effective_sh_id.clone();
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         ui.text(lang.pick("优先中继通道", "Relay Channel"))
@@ -118,84 +106,87 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     });
                 }
 
-                let mut off_opts: Vec<(String, String)> = vec![(
-                    String::new(),
-                    lang.pick(
-                        "自动选择最低延迟官方节点（推荐）",
-                        "Auto (Lowest Latency · Recommended)",
-                    )
-                    .to_owned(),
-                )];
-                for node in &state.official_relays {
-                    let suffix = format_rtt_suffix(&state.relay_rtts, &node.node_id, lang);
-                    off_opts.push((
-                        node.node_id.clone(),
-                        format!("{} ({}){suffix}", node.display_name, node.region),
-                    ));
-                }
-                if !state.preferred_official_relay_id.is_empty()
-                    && !off_opts
-                        .iter()
-                        .any(|(id, _)| id == &state.preferred_official_relay_id)
+                #[cfg(feature = "cloud")]
                 {
-                    let id = state.preferred_official_relay_id.clone();
-                    off_opts.push((id.clone(), format!("{id} ({})", lang.pick("已保存", "Saved"))));
-                }
-                let mut selected_off = state.preferred_official_relay_id.clone();
-                ui.row().w_fill().gap(8).items_center().flex_wrap().children(|ui| {
-                    ui.text(lang.pick("官方中继节点", "Official Node"))
-                        .text_sm()
-                        .font_semibold()
-                        .w(115);
-                    if ui.select(&mut selected_off, &off_opts).changed() {
-                        state.select_preferred_official_relay(selected_off);
-                    }
-                    if ui
-                        .button(lang.pick("节点测速", "Probe Latency"))
-                        .icon(IconName::Zap)
-                        .outline()
-                        .small()
-                        .loading(probing)
-                        .clicked()
-                    {
-                        state.probe_all_relay_rtts();
-                    }
-                    if ui
-                        .button(lang.pick("刷新官方节点", "Refresh"))
-                        .icon(IconName::Refresh)
-                        .outline()
-                        .small()
-                        .clicked()
-                    {
-                        let b = Arc::clone(&backend);
-                        state.spawn_backend(async move {
-                            LiteMsg::OfficialRelays(ops::list_official_relay_nodes(&b).await)
-                        });
-                    }
-                });
-
-                if ui
-                    .switch(
-                        &mut state.prefer_official_relay_only,
+                    let mut off_opts: Vec<(String, String)> = vec![(
+                        String::new(),
                         lang.pick(
-                            "仅使用官方直管骨干中继（跳过第三方/社区贡献节点）",
-                            "Official managed backbone only (skip community-contributed relays)",
-                        ),
-                    )
-                    .changed()
-                {
-                    let only = state.prefer_official_relay_only;
-                    let saved = ops::sync_ui_preferences_patch(
-                        kuku_remote_backend::UiPreferencesPatch {
-                            prefer_official_relay_only: Some(only),
-                            ..Default::default()
-                        },
-                        &backend,
-                    );
-                    state.sync_relay_prefs_from_ui_prefs(&saved);
-                }
+                            "自动选择最低延迟官方节点（推荐）",
+                            "Auto (Lowest Latency · Recommended)",
+                        )
+                        .to_owned(),
+                    )];
+                    for node in &state.official_relays {
+                        let suffix = format_rtt_suffix(&state.relay_rtts, &node.node_id, lang);
+                        off_opts.push((
+                            node.node_id.clone(),
+                            format!("{} ({}){suffix}", node.display_name, node.region),
+                        ));
+                    }
+                    if !state.preferred_official_relay_id.is_empty()
+                        && !off_opts
+                            .iter()
+                            .any(|(id, _)| id == &state.preferred_official_relay_id)
+                    {
+                        let id = state.preferred_official_relay_id.clone();
+                        off_opts.push((id.clone(), format!("{id} ({})", lang.pick("已保存", "Saved"))));
+                    }
+                    let mut selected_off = state.preferred_official_relay_id.clone();
+                    ui.row().w_fill().gap(8).items_center().flex_wrap().children(|ui| {
+                        ui.text(lang.pick("官方中继节点", "Official Node"))
+                            .text_sm()
+                            .font_semibold()
+                            .w(115);
+                        if ui.select(&mut selected_off, &off_opts).changed() {
+                            state.select_preferred_official_relay(selected_off);
+                        }
+                        if ui
+                            .button(lang.pick("节点测速", "Probe Latency"))
+                            .icon(IconName::Zap)
+                            .outline()
+                            .small()
+                            .loading(probing)
+                            .clicked()
+                        {
+                            state.probe_all_relay_rtts();
+                        }
+                        if ui
+                            .button(lang.pick("刷新官方节点", "Refresh"))
+                            .icon(IconName::Refresh)
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            let b = Arc::clone(&backend);
+                            state.spawn_backend(async move {
+                                LiteMsg::OfficialRelays(ops::list_official_relay_nodes(&b).await)
+                            });
+                        }
+                    });
 
-                ui.separator();
+                    if ui
+                        .switch(
+                            &mut state.prefer_official_relay_only,
+                            lang.pick(
+                                "仅使用官方直管骨干中继（跳过第三方/社区贡献节点）",
+                                "Official managed backbone only (skip community-contributed relays)",
+                            ),
+                        )
+                        .changed()
+                    {
+                        let only = state.prefer_official_relay_only;
+                        let saved = ops::sync_ui_preferences_patch(
+                            kuku_remote_backend::UiPreferencesPatch {
+                                prefer_official_relay_only: Some(only),
+                                ..Default::default()
+                            },
+                            &backend,
+                        );
+                        state.sync_relay_prefs_from_ui_prefs(&saved);
+                    }
+
+                    ui.separator();
+                }
                 let route_opts = [
                     (
                         "p2p_first".to_owned(),
@@ -284,6 +275,16 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     ));
                     ui.spacer();
                     if ui
+                        .button(lang.pick("节点测速", "Probe Latency"))
+                        .icon(IconName::Zap)
+                        .outline()
+                        .small()
+                        .loading(probing)
+                        .clicked()
+                    {
+                        state.probe_all_relay_rtts();
+                    }
+                    if ui
                         .button(lang.pick("刷新列表", "Refresh"))
                         .icon(IconName::Refresh)
                         .outline()
@@ -291,8 +292,88 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         .clicked()
                     {
                         state.self_hosted_relays = ops::list_self_hosted_relays(&backend);
+                        state.private_cloud = ops::get_private_cloud_config(&backend);
                     }
                 });
+
+                // Live Self-Hosted Standby Telemetry Bar
+                let standby = state.private_cloud.clone();
+                ui.column()
+                    .w_fill()
+                    .px(12)
+                    .py(10)
+                    .gap(4)
+                    .bg_muted()
+                    .rounded_md()
+                    .children(|ui| {
+                        ui.row().w_fill().gap(8).items_center().flex_wrap().children(|ui| {
+                            ui.text(lang.pick("自建中继待命状态", "Self-Hosted Standby"))
+                                .text_sm()
+                                .font_semibold();
+                            match standby.connection_state.as_str() {
+                                "online" => {
+                                    ui.badge(lang.pick("已在线", "Online")).success();
+                                }
+                                "connecting" => {
+                                    ui.badge(lang.pick("连接中", "Connecting")).primary();
+                                }
+                                "degraded" => {
+                                    ui.badge(lang.pick("异常/降级", "Degraded")).danger();
+                                }
+                                "mobile_controller_only" => {
+                                    ui.badge(lang.pick("仅控制端", "Controller Only")).warning();
+                                }
+                                "paused_lan_only" | "paused_shield" => {
+                                    ui.badge(lang.pick("已暂停", "Paused")).warning();
+                                }
+                                _ => {
+                                    ui.badge(lang.pick("未启用", "Disabled"));
+                                }
+                            }
+                            if let Some(ref ver) = standby.server_version {
+                                ui.badge(format!("v{ver}"));
+                            }
+                            if standby.enabled {
+                                if standby.pubkey_pinned {
+                                    ui.badge(lang.pick("公钥已固定", "Pubkey Pinned")).success();
+                                } else {
+                                    ui.badge(lang.pick("未固定公钥", "Pubkey Unpinned")).warning();
+                                }
+                            }
+                            if let Some(rtt) = standby.rtt_ms {
+                                ui.badge(format!("{rtt} ms")).primary();
+                            }
+                            ui.spacer();
+                            ui.text(format!(
+                                "{}: {}",
+                                lang.pick("本机 9 位识别码", "Peer ID"),
+                                standby.peer_code
+                            ))
+                            .text_sm()
+                            .mono()
+                            .font_semibold();
+                        });
+                        if !standby.ws_url.is_empty() {
+                            ui.text(format!(
+                                "{}: {}",
+                                standby.node_name.as_deref().unwrap_or("Self-Hosted"),
+                                standby.ws_url
+                            ))
+                            .text_sm()
+                            .muted()
+                            .mono()
+                            .truncate();
+                        }
+                        if let Some(ref err) = standby.last_error {
+                            ui.text(err).text_sm().truncate();
+                        }
+                        ui.text(lang.pick(
+                            "支持免登录通过自建中继接入：输入对方 9 位连接码直连，连接成功后会自动保存到本地书签（中继不提供设备列表枚举）。",
+                            "Connect login-free by 9-digit Peer ID via your self-hosted relay; connected peers are saved locally as bookmarks (relay discovery is disabled).",
+                        ))
+                        .text_sm()
+                        .muted();
+                    });
 
                 if state.self_hosted_relays.is_empty() {
                     ui.text(lang.pick(
@@ -304,143 +385,300 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 } else {
                     let relays = state.self_hosted_relays.clone();
                     for node in relays {
-                        ui.row()
+                        let node_probe = state.relay_probe_results.get(&node.id).cloned();
+                        ui.column()
                             .w_fill()
                             .px(12)
                             .py(10)
-                            .gap(10)
-                            .items_center()
+                            .gap(6)
                             .bg_muted()
                             .rounded_md()
                             .children(|ui| {
-                                ui.column().w_fill().min_w(0).gap(3).children(|ui| {
-                                    ui.row().w_fill().min_w(0).gap(6).items_center().children(
-                                        |ui| {
-                                            ui.text(&node.name).font_semibold().truncate();
-                                            ui.badge(
-                                                node.connection_mode.as_deref().unwrap_or("auto"),
-                                            )
-                                            .primary();
-                                            if node.id == effective_sh_id {
-                                                ui.badge(lang.pick("当前默认", "Active"))
-                                                    .success();
-                                            }
-                                            render_rtt_badge(ui, &state.relay_rtts, &node.id, lang);
-                                        },
-                                    );
-                                    ui.text(&node.ws_url)
-                                        .text_sm()
-                                        .muted()
-                                        .mono()
-                                        .truncate();
-                                });
-                                ui.row().gap(6).items_center().children(|ui| {
-                                    if node.id != effective_sh_id
-                                        && ui
-                                            .button(lang.pick("设为默认", "Set Default"))
-                                            .primary()
-                                            .small()
-                                            .clicked()
-                                    {
-                                        state.select_preferred_self_hosted_relay(node.id.clone());
-                                        state.toast(
-                                            lang.pick(
-                                                "已设为默认优先中继",
-                                                "Default relay updated",
-                                            ),
-                                            false,
-                                        );
-                                    }
-                                    let next_conn =
-                                        if node.connection_mode.as_deref() == Some("relay_only") {
-                                            "auto"
-                                        } else {
-                                            "relay_only"
-                                        };
-                                    if ui
-                                        .button(format!(
-                                            "{}: {}",
-                                            lang.pick("路由", "Route"),
-                                            node.connection_mode.as_deref().unwrap_or("auto")
-                                        ))
-                                        .outline()
-                                        .small()
-                                        .clicked()
-                                    {
-                                        match ops::update_self_hosted_relay(
-                                            node.id.clone(),
-                                            None,
-                                            None,
-                                            None,
-                                            None,
-                                            None,
-                                            Some(next_conn.to_owned()),
-                                            None,
-                                            &backend,
-                                        ) {
-                                            Ok(updated) => state.self_hosted_relays = updated,
-                                            Err(err) => state.toast(err, true),
-                                        }
-                                    }
-                                    let next_link = match node.link_mode.as_deref() {
-                                        Some("https_stream") => "https_poll",
-                                        Some("https_poll") => "auto",
-                                        _ => "https_stream",
-                                    };
-                                    if ui
-                                        .button(format!(
-                                            "{}: {}",
-                                            lang.pick("链路", "Link"),
-                                            node.link_mode.as_deref().unwrap_or("auto")
-                                        ))
-                                        .outline()
-                                        .small()
-                                        .clicked()
-                                    {
-                                        match ops::update_self_hosted_relay_link_mode(
-                                            node.id.clone(),
-                                            next_link.to_owned(),
-                                            &backend,
-                                        ) {
-                                            Ok(updated) => state.self_hosted_relays = updated,
-                                            Err(err) => state.toast(err, true),
-                                        }
-                                    }
-                                    if ui
-                                        .button(lang.pick("删除", "Remove"))
-                                        .icon(IconName::Trash)
-                                        .icon_only()
-                                        .tooltip(lang.pick("移除此节点", "Remove relay"))
-                                        .danger()
-                                        .small()
-                                        .clicked()
-                                    {
-                                        match ops::remove_self_hosted_relay(
-                                            node.id.clone(),
-                                            &backend,
-                                        ) {
-                                            Ok(updated) => {
-                                                state.self_hosted_relays = updated;
+                                ui.row()
+                                    .w_fill()
+                                    .gap(10)
+                                    .items_center()
+                                    .flex_wrap()
+                                    .children(|ui| {
+                                        ui.column().w_fill().min_w(0).gap(3).children(|ui| {
+                                            ui.row()
+                                                .w_fill()
+                                                .min_w(0)
+                                                .gap(6)
+                                                .items_center()
+                                                .flex_wrap()
+                                                .children(|ui| {
+                                                    ui.text(&node.name).font_semibold().truncate();
+                                                    ui.badge(
+                                                        node.connection_mode
+                                                            .as_deref()
+                                                            .unwrap_or("auto"),
+                                                    )
+                                                    .primary();
+                                                    if node.id == effective_sh_id {
+                                                        ui.badge(lang.pick("当前默认", "Active"))
+                                                            .success();
+                                                    }
+                                                    if node
+                                                        .server_pubkey_hex
+                                                        .as_deref()
+                                                        .is_some_and(|s| !s.trim().is_empty())
+                                                    {
+                                                        ui.badge(lang.pick("已Pin公钥", "Pinned"))
+                                                            .success();
+                                                    }
+                                                    render_rtt_badge(
+                                                        ui,
+                                                        &state.relay_rtts,
+                                                        &node.id,
+                                                        lang,
+                                                    );
+                                                });
+                                            ui.text(&node.ws_url)
+                                                .text_sm()
+                                                .muted()
+                                                .mono()
+                                                .truncate();
+                                        });
+                                        ui.row().gap(6).items_center().flex_wrap().children(|ui| {
+                                            if node.id != effective_sh_id
+                                                && ui
+                                                    .button(lang.pick("设为默认", "Set Default"))
+                                                    .primary()
+                                                    .small()
+                                                    .clicked()
+                                            {
+                                                state.select_preferred_self_hosted_relay(
+                                                    node.id.clone(),
+                                                );
                                                 state.toast(
                                                     lang.pick(
-                                                        "已移除自建节点",
-                                                        "Relay node removed",
+                                                        "已设为默认优先中继",
+                                                        "Default relay updated",
                                                     ),
                                                     false,
                                                 );
                                             }
-                                            Err(err) => state.toast(err, true),
-                                        }
-                                    }
-                                });
+                                            if ui
+                                                .button(lang.pick("探测", "Probe"))
+                                                .icon(IconName::Zap)
+                                                .outline()
+                                                .small()
+                                                .loading(probing_single)
+                                                .clicked()
+                                            {
+                                                let nid = node.id.clone();
+                                                let b = Arc::clone(&backend);
+                                                state.set_busy("relay_probe_single", true);
+                                                state.spawn_backend(async move {
+                                                    let res = ops::probe_self_hosted_relay(
+                                                        Some(nid.clone()),
+                                                        None,
+                                                        None,
+                                                        None,
+                                                        &b,
+                                                    )
+                                                    .await;
+                                                    LiteMsg::RelayProbed(nid, res)
+                                                });
+                                            }
+                                            if ui
+                                                .button(lang.pick("编辑", "Edit"))
+                                                .outline()
+                                                .small()
+                                                .clicked()
+                                            {
+                                                state.editing_relay_id = Some(node.id.clone());
+                                                state.new_relay_name = node.name.clone();
+                                                state.new_relay_url = node.ws_url.clone();
+                                                state.new_relay_token.clear();
+                                                state.new_relay_pubkey =
+                                                    node.server_pubkey_hex.clone().unwrap_or_default();
+                                                state.new_relay_conn_mode = node
+                                                    .connection_mode
+                                                    .clone()
+                                                    .unwrap_or_else(|| "auto".to_owned());
+                                                state.new_relay_link_mode = node
+                                                    .link_mode
+                                                    .clone()
+                                                    .unwrap_or_else(|| "auto".to_owned());
+                                            }
+                                            let next_conn =
+                                                if node.connection_mode.as_deref()
+                                                    == Some("relay_only")
+                                                {
+                                                    "auto"
+                                                } else {
+                                                    "relay_only"
+                                                };
+                                            if ui
+                                                .button(format!(
+                                                    "{}: {}",
+                                                    lang.pick("路由", "Route"),
+                                                    node.connection_mode
+                                                        .as_deref()
+                                                        .unwrap_or("auto")
+                                                ))
+                                                .outline()
+                                                .small()
+                                                .clicked()
+                                            {
+                                                match ops::update_self_hosted_relay(
+                                                    node.id.clone(),
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    Some(next_conn.to_owned()),
+                                                    None,
+                                                    &backend,
+                                                ) {
+                                                    Ok(updated) => {
+                                                        state.self_hosted_relays = updated;
+                                                        state.private_cloud =
+                                                            ops::get_private_cloud_config(&backend);
+                                                    }
+                                                    Err(err) => state.toast(err, true),
+                                                }
+                                            }
+                                            let next_link = match node.link_mode.as_deref() {
+                                                Some("https_stream") => "https_poll",
+                                                Some("https_poll") => "auto",
+                                                _ => "https_stream",
+                                            };
+                                            if ui
+                                                .button(format!(
+                                                    "{}: {}",
+                                                    lang.pick("链路", "Link"),
+                                                    node.link_mode.as_deref().unwrap_or("auto")
+                                                ))
+                                                .outline()
+                                                .small()
+                                                .clicked()
+                                            {
+                                                match ops::update_self_hosted_relay_link_mode(
+                                                    node.id.clone(),
+                                                    next_link.to_owned(),
+                                                    &backend,
+                                                ) {
+                                                    Ok(updated) => {
+                                                        state.self_hosted_relays = updated;
+                                                        state.private_cloud =
+                                                            ops::get_private_cloud_config(&backend);
+                                                    }
+                                                    Err(err) => state.toast(err, true),
+                                                }
+                                            }
+                                            if ui
+                                                .button(lang.pick("删除", "Remove"))
+                                                .icon(IconName::Trash)
+                                                .icon_only()
+                                                .tooltip(lang.pick("移除此节点", "Remove relay"))
+                                                .danger()
+                                                .small()
+                                                .clicked()
+                                            {
+                                                if state.editing_relay_id.as_deref()
+                                                    == Some(node.id.as_str())
+                                                {
+                                                    state.editing_relay_id = None;
+                                                }
+                                                match ops::remove_self_hosted_relay(
+                                                    node.id.clone(),
+                                                    &backend,
+                                                ) {
+                                                    Ok(updated) => {
+                                                        state.self_hosted_relays = updated;
+                                                        state.private_cloud =
+                                                            ops::get_private_cloud_config(&backend);
+                                                        state.toast(
+                                                            lang.pick(
+                                                                "已移除自建节点",
+                                                                "Relay node removed",
+                                                            ),
+                                                            false,
+                                                        );
+                                                    }
+                                                    Err(err) => state.toast(err, true),
+                                                }
+                                            }
+                                        });
+                                    });
+                                if let Some(ref probe) = node_probe {
+                                    ui.row().w_fill().gap(8).items_center().flex_wrap().children(
+                                        |ui| {
+                                            ui.text(format!(
+                                                "{}: {} ms  ·  {}{}",
+                                                lang.pick("探测结果", "Probe"),
+                                                probe.rtt_ms.unwrap_or(0),
+                                                probe
+                                                    .server_version
+                                                    .as_deref()
+                                                    .map(|v| format!("v{v}"))
+                                                    .unwrap_or_else(|| "v?".to_owned()),
+                                                if probe.pubkey_verified {
+                                                    lang.pick(" · 公钥校验通过", " · Pubkey verified")
+                                                } else {
+                                                    ""
+                                                }
+                                            ))
+                                            .text_sm()
+                                            .muted();
+                                            if let Some(ref pk) = probe.server_pubkey_hex
+                                                && node.server_pubkey_hex.as_deref()
+                                                    != Some(pk.as_str())
+                                                && ui
+                                                    .button(lang.pick(
+                                                        "一键固定服务器公钥",
+                                                        "Pin Server Pubkey",
+                                                    ))
+                                                    .primary()
+                                                    .small()
+                                                    .clicked()
+                                            {
+                                                match ops::update_self_hosted_relay(
+                                                    node.id.clone(),
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    Some(pk.clone()),
+                                                    None,
+                                                    None,
+                                                    &backend,
+                                                ) {
+                                                    Ok(updated) => {
+                                                        state.self_hosted_relays = updated;
+                                                        state.private_cloud =
+                                                            ops::get_private_cloud_config(&backend);
+                                                        state.toast(
+                                                            lang.pick(
+                                                                "已固定服务器公钥",
+                                                                "Server pubkey pinned",
+                                                            ),
+                                                            false,
+                                                        );
+                                                    }
+                                                    Err(err) => state.toast(err, true),
+                                                }
+                                            }
+                                        },
+                                    );
+                                }
                             });
                     }
                 }
 
                 ui.separator();
-                ui.text(lang.pick("添加自建中继节点", "Add Self-Hosted Relay Node"))
-                    .text_sm()
-                    .font_semibold();
+                let is_editing = state.editing_relay_id.is_some();
+                ui.text(if is_editing {
+                    lang.pick("编辑自建中继节点", "Edit Self-Hosted Relay Node")
+                } else {
+                    lang.pick("添加自建中继节点", "Add Self-Hosted Relay Node")
+                })
+                .text_sm()
+                .font_semibold();
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     ui.text_input(&mut state.new_relay_name)
                         .placeholder(lang.pick("节点名称", "Node name"))
@@ -449,10 +687,14 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         .placeholder("wss://relay.example.com:8443")
                         .w_fill();
                     ui.text_input(&mut state.new_relay_token)
-                        .placeholder(lang.pick("访问密钥 (可选)", "Access token (opt)"))
+                        .placeholder(if is_editing {
+                            lang.pick("访问密钥 (留空则保持原密钥)", "Access key (blank keeps current)")
+                        } else {
+                            lang.pick("访问密钥 (至少 8 位 · 必填)", "Access key (>=8 chars · required)")
+                        })
                         .password()
                         .revealable()
-                        .w(170);
+                        .w(200);
                 });
                 ui.row().w_fill().gap(8).items_center().flex_wrap().children(|ui| {
                     ui.text_input(&mut state.new_relay_pubkey)
@@ -463,15 +705,75 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         ("relay_only".to_owned(), lang.pick("强制走中继", "Relay Only")),
                     ];
                     ui.select(&mut state.new_relay_conn_mode, &conn_opts);
-                    if ui
+                    if is_editing {
+                        if ui
+                            .button(lang.pick("保存修改", "Save"))
+                            .primary()
+                            .small()
+                            .clicked()
+                        {
+                            let edit_id = state.editing_relay_id.clone().unwrap_or_default();
+                            let tok_patch = (!state.new_relay_token.trim().is_empty())
+                                .then(|| state.new_relay_token.trim().to_owned());
+                            let pk_patch = Some(state.new_relay_pubkey.trim().to_owned());
+                            match ops::update_self_hosted_relay(
+                                edit_id,
+                                Some(state.new_relay_name.clone()),
+                                Some(state.new_relay_url.clone()),
+                                tok_patch,
+                                None,
+                                pk_patch,
+                                Some(state.new_relay_conn_mode.clone()),
+                                Some(state.new_relay_link_mode.clone()),
+                                &backend,
+                            ) {
+                                Ok(updated) => {
+                                    state.self_hosted_relays = updated;
+                                    state.private_cloud = ops::get_private_cloud_config(&backend);
+                                    state.editing_relay_id = None;
+                                    state.new_relay_name.clear();
+                                    state.new_relay_url.clear();
+                                    state.new_relay_token.clear();
+                                    state.new_relay_pubkey.clear();
+                                    state.toast(
+                                        lang.pick("自建中继已更新", "Self-hosted relay updated"),
+                                        false,
+                                    );
+                                }
+                                Err(err) => state.toast(err, true),
+                            }
+                        }
+                        if ui
+                            .button(lang.pick("取消", "Cancel"))
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            state.editing_relay_id = None;
+                            state.new_relay_name.clear();
+                            state.new_relay_url.clear();
+                            state.new_relay_token.clear();
+                            state.new_relay_pubkey.clear();
+                        }
+                    } else if ui
                         .button(lang.pick("添加节点", "Add Relay"))
                         .icon(IconName::Plus)
                         .primary()
                         .small()
                         .clicked()
                     {
-                        let tok = (!state.new_relay_token.trim().is_empty())
-                            .then(|| state.new_relay_token.trim().to_owned());
+                        let raw_tok = state.new_relay_token.trim();
+                        if raw_tok.len() < 8 {
+                            state.toast(
+                                lang.pick(
+                                    "自建中继访问密钥必填且至少 8 个字符",
+                                    "Self-hosted relay access key is required (>= 8 chars)",
+                                ),
+                                true,
+                            );
+                            return;
+                        }
+                        let tok = Some(raw_tok.to_owned());
                         let pk = (!state.new_relay_pubkey.trim().is_empty())
                             .then(|| state.new_relay_pubkey.trim().to_owned());
                         match ops::add_self_hosted_relay(
@@ -485,6 +787,7 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         ) {
                             Ok(updated) => {
                                 state.self_hosted_relays = updated;
+                                state.private_cloud = ops::get_private_cloud_config(&backend);
                                 state.new_relay_name.clear();
                                 state.new_relay_url.clear();
                                 state.new_relay_token.clear();
@@ -530,6 +833,7 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         ) {
                             Ok(updated) => {
                                 state.self_hosted_relays = updated;
+                                state.private_cloud = ops::get_private_cloud_config(&backend);
                                 state.relay_bundle_input.clear();
                                 state.toast(lang.pick("导入成功", "Bundle imported"), false);
                             }
@@ -576,125 +880,8 @@ pub fn render_relay_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
             });
         });
 
-        // Card 2: Private Cloud Node (无公网/全私有部署)
-        ui.card().w_fill().children(|ui| {
-            ui.column().w_fill().gap(10).children(|ui| {
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.icon(IconName::Cloud).size(18).text_color(theme.accent);
-                    ui.heading(lang.pick("私有云信令节点 (Private Cloud)", "Private Cloud Node"));
-                    ui.spacer();
-                    if state.private_cloud.enabled {
-                        if effective_sh_id == "private-cloud" {
-                            ui.badge(lang.pick("当前默认", "Active")).success();
-                        } else if ui
-                            .button(lang.pick("设为默认", "Set Default"))
-                            .outline()
-                            .small()
-                            .clicked()
-                        {
-                            state.select_preferred_self_hosted_relay("private-cloud".to_owned());
-                        }
-                        render_rtt_badge(ui, &state.relay_rtts, "private-cloud", lang);
-                        ui.badge(lang.pick("已启用", "Enabled")).success();
-                    } else {
-                        ui.badge(lang.pick("未启用", "Disabled"));
-                    }
-                });
-                ui.text(format!(
-                    "{}: {}  ·  {}: {}",
-                    lang.pick("当前地址", "Endpoint"),
-                    if state.private_cloud.ws_url.is_empty() {
-                        "-"
-                    } else {
-                        &state.private_cloud.ws_url
-                    },
-                    lang.pick("Peer 码", "Peer Code"),
-                    state.private_cloud.peer_code
-                ))
-                .text_sm()
-                .muted()
-                .mono()
-                .truncate();
-
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text_input(&mut state.private_cloud_url_input)
-                        .placeholder("wss://private-cloud.example.com")
-                        .w_fill();
-                    ui.text_input(&mut state.private_cloud_key_input)
-                        .placeholder(lang.pick("接入密钥 (可选)", "Access key (opt)"))
-                        .password()
-                        .revealable()
-                        .w(180);
-                    if ui
-                        .button(lang.pick("连接私有云", "Apply"))
-                        .primary()
-                        .small()
-                        .clicked()
-                    {
-                        let url = state.private_cloud_url_input.clone();
-                        let key = (!state.private_cloud_key_input.trim().is_empty())
-                            .then(|| state.private_cloud_key_input.trim().to_owned());
-                        let b = Arc::clone(&backend);
-                        state.spawn_backend(async move {
-                            LiteMsg::PrivateCloud(
-                                ops::set_private_cloud_config(url, key, &b).await,
-                            )
-                        });
-                    }
-                    if state.private_cloud.enabled
-                        && ui
-                            .button(lang.pick("清除", "Clear"))
-                            .danger()
-                            .small()
-                            .clicked()
-                    {
-                        let res = ops::clear_private_cloud_config(&backend);
-                        state.private_cloud = res;
-                        state.private_cloud_url_input.clear();
-                        state.toast(
-                            lang.pick("已清除私有云配置", "Private cloud cleared"),
-                            false,
-                        );
-                    }
-                });
-
-                if state.private_cloud.enabled
-                    && ui
-                        .button(lang.pick("拉取私有云在线设备", "List Private Peers"))
-                        .icon(IconName::Refresh)
-                        .outline()
-                        .small()
-                        .clicked()
-                {
-                    let b = Arc::clone(&backend);
-                    state.spawn_backend(async move {
-                        LiteMsg::PrivateCloudPeers(ops::list_private_cloud_peers(&b).await)
-                    });
-                }
-                for p in &state.private_cloud_peers {
-                    ui.row()
-                        .w_fill()
-                        .px(10)
-                        .py(6)
-                        .gap(8)
-                        .bg_muted()
-                        .rounded_md()
-                        .items_center()
-                        .children(|ui| {
-                            ui.text(format!(
-                                "{} [{}] · {}",
-                                p.display_name,
-                                p.os_platform,
-                                short_id(&p.device_id)
-                            ))
-                            .text_sm()
-                            .truncate();
-                        });
-                }
-            });
-        });
-
-        // Card 3: Official Relays Snapshot & Interactive Selection
+        // Card 2: Official Relays Snapshot & Interactive Selection
+        #[cfg(feature = "cloud")]
         ui.card().w_fill().children(|ui| {
             ui.column().w_fill().gap(8).children(|ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {

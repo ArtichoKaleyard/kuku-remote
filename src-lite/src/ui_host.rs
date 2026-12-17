@@ -5,7 +5,9 @@ use std::sync::Arc;
 use cpui::{IconName, Ui};
 use kuku_remote_backend::ops;
 
-use crate::state::{localize_lite_error, short_id, LiteAppState, LiteMsg};
+use crate::state::{short_id, LiteAppState, LiteMsg};
+#[cfg(feature = "cloud")]
+use crate::state::localize_lite_error;
 
 pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let lang = state.lang;
@@ -98,8 +100,8 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         }
                         if needs_admin {
                             ui.text(lang.pick(
-                                "当前以普通用户权限运行（asInvoker），受 Windows UIPI 限制将无法点击任务管理器、UAC 弹窗及管理员窗口。",
-                                "Running without Administrator privileges (asInvoker); Windows UIPI blocks remote clicks on Task Manager, UAC prompts, and elevated windows.",
+                                "当前以受限普通用户权限运行（未提权），UAC 弹窗、任务管理器/高权限窗口可能无法操作，且无法在 Windows 登录/锁屏界面被控。建议立即以管理员身份重启提权。",
+                                "Running with limited user privileges (not elevated): UAC prompts and elevated windows may be inoperable, and the Windows login/lock screen cannot be controlled. Restarting as Administrator is strongly recommended.",
                             ))
                             .text_sm()
                             .muted();
@@ -293,6 +295,7 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         ui.badge(lang.pick("已暂停被控", "Hosting Paused")).warning();
                     }
                 });
+                #[cfg(feature = "cloud")]
                 if allow_host_mode
                     && st.supported
                     && st.listening
@@ -597,10 +600,16 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         .disabled(!allow_host_mode)
                         .clicked()
                     {
-                        let b = Arc::clone(&backend);
-                        state.spawn_backend(async move {
-                            LiteMsg::HostStatus(ops::resume_agent_hosting(&b).await)
-                        });
+                        let win_needs_admin = cfg!(target_os = "windows")
+                            && state.permissions.as_ref().is_some_and(|p| !p.is_elevated);
+                        if win_needs_admin {
+                            state.win_host_elevate_prompt_open = true;
+                        } else {
+                            let b = Arc::clone(&backend);
+                            state.spawn_backend(async move {
+                                LiteMsg::HostStatus(ops::resume_agent_hosting(&b).await)
+                            });
+                        }
                     }
 
                     if !st.active_controllers.is_empty()
@@ -622,6 +631,77 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         });
                     }
                 });
+                if cfg!(target_os = "windows") && state.win_host_elevate_prompt_open {
+                    ui.column()
+                        .w_fill()
+                        .p(10)
+                        .gap(8)
+                        .bg_muted()
+                        .rounded_md()
+                        .children(|ui| {
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.icon(IconName::Warning).size(16).text_color(theme.warning);
+                                ui.text(lang.pick(
+                                    "建议提权到管理员身份后开启被控",
+                                    "Administrator Elevation Recommended",
+                                ))
+                                .font_bold();
+                            });
+                            ui.text(lang.pick(
+                                "当前以受限普通权限运行：不提权将无法操作 UAC 弹窗、任务管理器等管理员窗口，且无法在 Windows 登录/锁屏界面使用远控。",
+                                "Currently running with limited privileges: UAC prompts and elevated windows may be inoperable, and the Windows login/lock screen cannot be controlled.",
+                            ))
+                            .text_sm()
+                            .muted();
+                            ui.row().gap(8).flex_wrap().children(|ui| {
+                                if ui
+                                    .button(lang.pick(
+                                        "提权为管理员并开启",
+                                        "Elevate to Admin & Enable",
+                                    ))
+                                    .primary()
+                                    .small()
+                                    .clicked()
+                                {
+                                    state.win_host_elevate_prompt_open = false;
+                                    let b = Arc::clone(&backend);
+                                    state.spawn_backend(async move {
+                                        let _ = ops::resume_agent_hosting(&b).await;
+                                        LiteMsg::DesktopPermissions(
+                                            ops::request_desktop_permission(
+                                                "admin".to_owned(),
+                                                &b,
+                                            )
+                                            .await,
+                                        )
+                                    });
+                                }
+                                if ui
+                                    .button(lang.pick(
+                                        "仅受限权限开启",
+                                        "Enable with Limited Privileges",
+                                    ))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    state.win_host_elevate_prompt_open = false;
+                                    let b = Arc::clone(&backend);
+                                    state.spawn_backend(async move {
+                                        LiteMsg::HostStatus(ops::resume_agent_hosting(&b).await)
+                                    });
+                                }
+                                if ui
+                                    .button(lang.pick("取消", "Cancel"))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    state.win_host_elevate_prompt_open = false;
+                                }
+                            });
+                        });
+                }
             });
         });
 
@@ -873,6 +953,27 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         }
                     });
                 }
+                ui.row().w_fill().gap(8).items_center().flex_wrap().children(|ui| {
+                    ui.text(lang.pick("远程文件访问范围:", "Remote File Scope:"))
+                        .text_sm()
+                        .muted();
+                    for (scope_id, zh_lbl, en_lbl) in [
+                        ("full_filesystem", "完整文件系统 (全部磁盘)", "Full Filesystem"),
+                        ("user_home", "仅用户目录", "User Home Only"),
+                        ("sandbox_shared", "仅共享沙箱", "Shared Sandbox"),
+                    ] {
+                        let active = state.filesystem_scope == scope_id;
+                        let clicked = if active {
+                            ui.button(lang.pick(zh_lbl, en_lbl)).primary().small().clicked()
+                        } else {
+                            ui.button(lang.pick(zh_lbl, en_lbl)).outline().small().clicked()
+                        };
+                        if clicked {
+                            state.filesystem_scope = scope_id.to_owned();
+                            cap_changed = true;
+                        }
+                    }
+                });
                 if cap_changed {
                     let b = Arc::clone(&backend);
                     let rt = Some(state.allow_terminal_toggle);
@@ -881,10 +982,11 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     let me = Some(state.mcp_exec_toggle);
                     let mr = Some(state.mcp_read_toggle);
                     let mw = Some(state.mcp_write_toggle);
+                    let fs_scope = Some(state.filesystem_scope.clone());
                     state.spawn_backend(async move {
                         LiteMsg::HostStatus(
                             ops::set_agent_terminal_and_mcp_options(
-                                rt, rp, ma, me, mr, mw, None, None, &b,
+                                rt, rp, ma, me, mr, mw, None, None, fs_scope, &b,
                             )
                             .await,
                         )

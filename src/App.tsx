@@ -176,8 +176,6 @@ import {
 } from "./utils/deviceMetadata";
 import {
   decodeRelayBundleCode,
-  decodeRelayQuickCodeSync,
-  isEncryptedRelayBundleCode,
   parseFallbackConsentError,
 } from "./utils/relayNodeCode";
 import {
@@ -198,7 +196,10 @@ import {
   DesktopQrLoginPanel,
   MobileQrScannerModal,
 } from "./components/QrLoginAndScanModals";
-import { ControlCenterSsoSection } from "./components/ControlCenterSsoSection";
+import {
+  ControlCenterSsoSection,
+} from "./components/ControlCenterSsoSection";
+import { CLOUD_COMPILED_IN, isCloudEnabled } from "./config/cloudFeature";
 import {
   HostAntiFraudConfirmModal,
   type MobileAntiFraudConfirmProof,
@@ -607,6 +608,7 @@ export default function App() {
   const [flavorInfo, setFlavorInfo] = useState<BuildFlavorInfo | null>(null);
   const flavorInfoRef = useRef<BuildFlavorInfo | null>(null);
   flavorInfoRef.current = flavorInfo;
+  const cloudEnabled = isCloudEnabled(flavorInfo);
   const isNativeMobilePlatform = useCallback((): boolean => {
     if (typeof window === "undefined") return false;
     const os = flavorInfoRef.current?.os_platform;
@@ -785,7 +787,7 @@ export default function App() {
   const accountManageBackdropProps = useBackdropClose(() => setAccountManageOpen(false));
   const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
   const [localAvatar, setLocalAvatar] = useState<string>(() => loadLocalAvatar());
-  const [authMode, setAuthMode] = useState<"qr" | "login" | "register" | "private">(() =>
+  const [authMode, setAuthMode] = useState<"qr" | "login" | "register">(() =>
     isMobileClient() ? "login" : "qr"
   );
   const [qrScannerOpen, setQrScannerOpen] = useState(false);
@@ -802,9 +804,6 @@ export default function App() {
   const [passwordInput, setPasswordInput] = useState("");
   const [displayNameInput, setDisplayNameInput] = useState("");
   const [privateCloud, setPrivateCloud] = useState<PrivateCloudStatusView | null>(null);
-  const [privateNodeInput, setPrivateNodeInput] = useState("");
-  const [privateKeyInput, setPrivateKeyInput] = useState("");
-  const [privateBusy, setPrivateBusy] = useState(false);
   const [peerIdInput, setPeerIdInput] = useState("");
   const [currentPwdInput, setCurrentPwdInput] = useState("");
   const [newPwdInput, setNewPwdInput] = useState("");
@@ -852,7 +851,6 @@ export default function App() {
   const [cloudNodes, setCloudNodes] = useState<MeshNodeSummary[]>([]);
   const [cloudNodesLoaded, setCloudNodesLoaded] = useState(false);
   const officialCloudNodesRef = useRef<MeshNodeSummary[]>([]);
-  const privateCloudNodesRef = useRef<MeshNodeSummary[]>([]);
   const cloudSyncSeqRef = useRef(0);
   const cloudSyncInFlightRef = useRef(false);
   const lastCloudAccountIdentityRef = useRef<string>("");
@@ -862,49 +860,15 @@ export default function App() {
 
   const applyCloudNodeSources = useCallback(
     (
-      patch: { official?: MeshNodeSummary[]; private?: MeshNodeSummary[] },
+      patch: { official?: MeshNodeSummary[] },
       options?: { markLoaded?: boolean }
     ) => {
       if (patch.official !== undefined) {
         officialCloudNodesRef.current = patch.official;
       }
-      if (patch.private !== undefined) {
-        privateCloudNodesRef.current = patch.private;
-      }
-      const mergeNodePair = (
-        existing: MeshNodeSummary,
-        incoming: MeshNodeSummary
-      ): MeshNodeSummary => {
-        const primary = incoming.online && !existing.online ? incoming : existing;
-        const secondary = primary === incoming ? existing : incoming;
-        return {
-          ...primary,
-          display_name: primary.display_name || secondary.display_name,
-          public_key_hex: primary.public_key_hex || secondary.public_key_hex,
-          krp_port: primary.krp_port > 0 ? primary.krp_port : secondary.krp_port,
-          lan_addrs: primary.lan_addrs.length > 0 ? primary.lan_addrs : secondary.lan_addrs,
-          wan_addrs:
-            (primary.wan_addrs?.length ?? 0) > 0 ? primary.wan_addrs : secondary.wan_addrs,
-          wol_enabled: primary.wol_enabled ?? secondary.wol_enabled,
-          wol_macs: (primary.wol_macs?.length ?? 0) > 0 ? primary.wol_macs : secondary.wol_macs,
-          wol_broadcast_addrs:
-            (primary.wol_broadcast_addrs?.length ?? 0) > 0
-              ? primary.wol_broadcast_addrs
-              : secondary.wol_broadcast_addrs,
-          targets: primary.targets.length > 0 ? primary.targets : secondary.targets,
-          last_seen_ms: Math.max(primary.last_seen_ms, secondary.last_seen_ms),
-        };
-      };
-      const merged = new Map<string, MeshNodeSummary>();
-      for (const n of officialCloudNodesRef.current) {
-        const prev = merged.get(n.device_id);
-        merged.set(n.device_id, prev ? mergeNodePair(prev, n) : n);
-      }
-      for (const n of privateCloudNodesRef.current) {
-        const prev = merged.get(n.device_id);
-        merged.set(n.device_id, prev ? mergeNodePair(prev, n) : n);
-      }
-      const nextNodes = Array.from(merged.values());
+      const nextNodes = Array.from(
+        new Map(officialCloudNodesRef.current.map((n) => [n.device_id, n])).values()
+      );
       setCloudNodes((prev) => (isSameJsonArray(prev, nextNodes) ? prev : nextNodes));
       if (options?.markLoaded !== false) {
         setCloudNodesLoaded(true);
@@ -931,6 +895,7 @@ export default function App() {
   // Settings refreshes on Network entry. Recreating this callback on every
   // response re-triggers that effect, even for an unchanged empty list.
   const refreshSettingsOfficialNodes = useCallback(() => {
+    if (!CLOUD_COMPILED_IN) return;
     void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
   }, []);
   const [selectedOfficialNodeId, setSelectedOfficialNodeId] = useState<string>("");
@@ -942,15 +907,13 @@ export default function App() {
     setSelectedSelfHostedId(nextId);
     void remoteApi
       .syncUiPreferences({ preferredSelfHostedRelayId: nextId || "" })
+      .then(() => remoteApi.getPrivateCloudConfig().then(setPrivateCloud).catch(() => {}))
       .catch(() => {});
   }, []);
 
   const effectiveSelfHostedRelayId = useMemo<string | null>(() => {
     if (selectedSelfHostedId === OFFICIAL_RELAY_OVERRIDE_ID) {
       return OFFICIAL_RELAY_OVERRIDE_ID;
-    }
-    if (selectedSelfHostedId === "private-cloud" && privateCloud?.enabled) {
-      return "private-cloud";
     }
     if (
       selectedSelfHostedId &&
@@ -964,11 +927,8 @@ export default function App() {
       );
       return withKey?.id ?? selfHostedNodes[0].id;
     }
-    if (privateCloud?.enabled) {
-      return "private-cloud";
-    }
     return null;
-  }, [selectedSelfHostedId, selfHostedNodes, privateCloud?.enabled]);
+  }, [selectedSelfHostedId, selfHostedNodes]);
   const [shNameInput, setShNameInput] = useState("");
   const [shUrlInput, setShUrlInput] = useState("");
   const [shLinkModeInput, setShLinkModeInput] = useState<"auto" | "https_stream" | "https_poll">("auto");
@@ -1455,7 +1415,10 @@ export default function App() {
   const isStandaloneSessionRef = useRef<boolean>(isStandaloneSession);
   isStandaloneSessionRef.current = isStandaloneSession;
   const announcements = useOfficialAnnouncementsState(
-    !isStandaloneSession && (windowView.kind === "main" || windowView.kind === "settings")
+    CLOUD_COMPILED_IN &&
+      cloudEnabled &&
+      !isStandaloneSession &&
+      (windowView.kind === "main" || windowView.kind === "settings")
   );
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -1771,7 +1734,7 @@ export default function App() {
   >(null);
 
   useEffect(() => {
-    if (isStandaloneSession || windowView.kind !== "main") return;
+    if (!CLOUD_COMPILED_IN || isStandaloneSession || windowView.kind !== "main") return;
     let unlisten: (() => void) | null = null;
     void remoteApi
       .getPendingCrashReport()
@@ -2424,6 +2387,19 @@ export default function App() {
     setPinPrompt(null);
     setPinPromptError(null);
     setPinPromptSubmitting(false);
+    const cancelHostId =
+      cur?.livePending?.hostId ??
+      cur?.meshNode?.device_id ??
+      (cur?.addr && retainedStageLatestRef.current?.host.addr === cur.addr
+        ? retainedStageLatestRef.current.host.host_id
+        : undefined);
+    if (cancelHostId) {
+      manualDisconnectIdsRef.current.add(cancelHostId);
+      pendingReconnectRef.current.delete(cancelHostId);
+      setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+      setRetainedStage((prev) => (prev?.host.host_id === cancelHostId ? null : prev));
+      setStageReconnectStatus(null);
+    }
     if (cur?.livePending) {
       void remoteApi.cancelPendingConnectAuth({
         attemptId: cur.livePending.attemptId,
@@ -2709,13 +2685,13 @@ export default function App() {
 
   useEffect(() => {
     const nowSignedIn = Boolean(account?.signed_in);
-    if (!prevSignedInForModalRef.current && nowSignedIn && accountModalOpen && authMode !== "private") {
+    if (!prevSignedInForModalRef.current && nowSignedIn && accountModalOpen) {
       setAccountModalOpen(false);
       setSelfAccountAck(false);
       setPasswordInput("");
     }
     prevSignedInForModalRef.current = nowSignedIn;
-  }, [account?.signed_in, accountModalOpen, authMode]);
+  }, [account?.signed_in, accountModalOpen]);
 
   useEffect(() => {
     let unlistenApproval: (() => void) | undefined;
@@ -2891,69 +2867,71 @@ export default function App() {
     }).then((fn) => {
       unlistenUiPrefs = fn;
     });
-    void listen<AppSsoChallengeView>("account-sso-approved", (ev) => {
-      const res = ev.payload;
-      if (!res || res.status !== "approved" || !res.session) return;
-      const sess = res.session;
-      setAccount(sess);
-      manualDisconnectIdsRef.current.clear();
-      setAccountModalOpen(false);
-      setSelfAccountAck(false);
-      setPasswordInput("");
-      if (sess.cloud_url) {
-        void remoteApi
-          .listCloudMeshNodes()
-          .then((nodes) => applyCloudNodeSources({ official: nodes }))
-          .catch(() => {});
-        void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
-      }
-      void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
-      if (res.ticket_id && lastHandledSsoTicketRef.current !== res.ticket_id) {
-        lastHandledSsoTicketRef.current = res.ticket_id;
-        showToast(
-          res.trust_mode === "temporary"
-            ? t("kuku.trustBadgeTemp", { mins: sess.temp_idle_timeout_mins ?? 30 })
-            : t("app.ssoLoginSuccessToast")
-        );
-      }
-    }).then((fn) => {
-      unlistenSsoApproved = fn;
-    });
-    void listen<MeshNodeSummary[]>("cloud-nodes-updated", (ev) => {
-      if (!Array.isArray(ev.payload)) return;
-      if (!accountLatestRef.current?.signed_in) return;
-      const nextNodes = ev.payload;
-      applyCloudNodeSources({ official: nextNodes });
-      const nameMap = new Map<string, string>();
-      for (const n of nextNodes) {
-        const trimmed = n.display_name?.trim();
-        if (trimmed) nameMap.set(n.device_id, trimmed);
-      }
-      if (nameMap.size > 0) {
-        setHosts((prev) =>
-          prev.map((h) => {
-            const nextName = nameMap.get(h.host_id);
-            return nextName && nextName !== h.host_name ? { ...h, host_name: nextName } : h;
-          })
-        );
-        setBookmarks((prev) =>
-          dedupeBookmarks(
-            prev.map((b) => {
-              const nextName = nameMap.get(b.host_id);
-              return nextName && nextName !== b.host_name ? { ...b, host_name: nextName } : b;
+    if (CLOUD_COMPILED_IN) {
+      void listen<AppSsoChallengeView>("account-sso-approved", (ev) => {
+        const res = ev.payload;
+        if (!res || res.status !== "approved" || !res.session) return;
+        const sess = res.session;
+        setAccount(sess);
+        manualDisconnectIdsRef.current.clear();
+        setAccountModalOpen(false);
+        setSelfAccountAck(false);
+        setPasswordInput("");
+        if (sess.cloud_url) {
+          void remoteApi
+            .listCloudMeshNodes()
+            .then((nodes) => applyCloudNodeSources({ official: nodes }))
+            .catch(() => {});
+          void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
+        }
+        void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+        if (res.ticket_id && lastHandledSsoTicketRef.current !== res.ticket_id) {
+          lastHandledSsoTicketRef.current = res.ticket_id;
+          showToast(
+            res.trust_mode === "temporary"
+              ? t("kuku.trustBadgeTemp", { mins: sess.temp_idle_timeout_mins ?? 30 })
+              : t("app.ssoLoginSuccessToast")
+          );
+        }
+      }).then((fn) => {
+        unlistenSsoApproved = fn;
+      });
+      void listen<MeshNodeSummary[]>("cloud-nodes-updated", (ev) => {
+        if (!Array.isArray(ev.payload)) return;
+        if (!accountLatestRef.current?.signed_in) return;
+        const nextNodes = ev.payload;
+        applyCloudNodeSources({ official: nextNodes });
+        const nameMap = new Map<string, string>();
+        for (const n of nextNodes) {
+          const trimmed = n.display_name?.trim();
+          if (trimmed) nameMap.set(n.device_id, trimmed);
+        }
+        if (nameMap.size > 0) {
+          setHosts((prev) =>
+            prev.map((h) => {
+              const nextName = nameMap.get(h.host_id);
+              return nextName && nextName !== h.host_name ? { ...h, host_name: nextName } : h;
             })
-          )
-        );
-        setRetainedStage((prev) => {
-          if (!prev) return prev;
-          const nextName = nameMap.get(prev.host.host_id);
-          if (!nextName || nextName === prev.host.host_name) return prev;
-          return { ...prev, host: { ...prev.host, host_name: nextName } };
-        });
-      }
-    }).then((fn) => {
-      unlistenCloudNodes = fn;
-    });
+          );
+          setBookmarks((prev) =>
+            dedupeBookmarks(
+              prev.map((b) => {
+                const nextName = nameMap.get(b.host_id);
+                return nextName && nextName !== b.host_name ? { ...b, host_name: nextName } : b;
+              })
+            )
+          );
+          setRetainedStage((prev) => {
+            if (!prev) return prev;
+            const nextName = nameMap.get(prev.host.host_id);
+            if (!nextName || nextName === prev.host.host_name) return prev;
+            return { ...prev, host: { ...prev.host, host_name: nextName } };
+          });
+        }
+      }).then((fn) => {
+        unlistenCloudNodes = fn;
+      });
+    }
     void listen("connected-hosts-updated", () => {
       void remoteApi
         .listConnectedHosts()
@@ -3309,6 +3287,23 @@ export default function App() {
         setHandoffHoldState(null);
       }
       void cur.refreshHosts();
+      if (
+        !isStandaloneSessionRef.current &&
+        cur.windowView.kind === "main" &&
+        !(
+          typeof document !== "undefined" &&
+          (document.hidden || document.visibilityState === "hidden")
+        )
+      ) {
+        void remoteApi
+          .scanLanHosts(450)
+          .then((d) => {
+            if (!cancelled) {
+              setDiscovered((prev) => (isSameJsonArray(prev, d) ? prev : d));
+            }
+          })
+          .catch(() => {});
+      }
       if (cur.windowView.kind === "vm") {
         const tabs = stageWindowPayloadRef.current?.tabs ?? [];
         if (tabs.length > 1) {
@@ -3327,7 +3322,12 @@ export default function App() {
         }
       } else if (cur.windowView.kind === "main") {
         setActiveSection("devices");
-        cur.showToast(cur.t("kuku.kickedByHostToast"));
+        const kickReason = ev.payload?.reason;
+        cur.showToast(
+          kickReason && /lan_only_mode|lan_overlay_disabled/i.test(kickReason)
+            ? localizeRemoteError(kickReason, cur.t)
+            : cur.t("kuku.kickedByHostToast")
+        );
       }
     }).then((fn) => {
       if (cancelled) {
@@ -3550,21 +3550,7 @@ export default function App() {
       const focusSeq = cloudSyncSeqRef.current;
       void remoteApi
         .getPrivateCloudConfig()
-        .then((pc) => {
-          setPrivateCloud(pc);
-          if (pc.enabled) {
-            void remoteApi
-              .listPrivateCloudPeers()
-              .then((nodes) => {
-                if (focusSeq === cloudSyncSeqRef.current) {
-                  applyCloudNodeSources({ private: nodes });
-                }
-              })
-              .catch(() => {});
-          } else if (focusSeq === cloudSyncSeqRef.current) {
-            applyCloudNodeSources({ private: [] }, { markLoaded: false });
-          }
-        })
+        .then(setPrivateCloud)
         .catch(() => {});
       void remoteApi
         .getAccountSession()
@@ -3975,7 +3961,7 @@ export default function App() {
           })
           .catch((err) => {
             if (
-              /kicked_by_host_user|agent_shield_paused|manual_rejected|MANUAL_APPROVAL_REJECTED|MANUAL_APPROVAL_TIMEOUT|HOST_UNCONFIGURED_SECURITY|remote_control_disabled/i.test(
+              /kicked_by_host_user|agent_shield_paused|manual_rejected|MANUAL_APPROVAL_REJECTED|MANUAL_APPROVAL_TIMEOUT|HOST_UNCONFIGURED_SECURITY|remote_control_disabled|connection_cancelled/i.test(
                 String(err)
               )
             ) {
@@ -3985,7 +3971,9 @@ export default function App() {
               setRetainedStage(null);
               setStageReconnectStatus(null);
               setActiveSection("devices");
-              showToast(localizeRemoteError(err, t));
+              if (!/connection_cancelled/i.test(String(err))) {
+                showToast(localizeRemoteError(err, t));
+              }
               return;
             }
             if (isPinAuthError(err) || isRateLimitedAuthError(err)) {
@@ -4045,48 +4033,40 @@ export default function App() {
       void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
       void remoteApi
         .getPrivateCloudConfig()
-        .then((pc) => {
-          setPrivateCloud(pc);
-          if (pc.enabled) {
-            void remoteApi
-              .listPrivateCloudPeers()
-              .then((nodes) => {
-                if (bootSeq === cloudSyncSeqRef.current) {
-                  applyCloudNodeSources({ private: nodes });
-                }
-              })
-              .catch(() => {});
-          } else if (bootSeq === cloudSyncSeqRef.current) {
-            applyCloudNodeSources({ private: [] }, { markLoaded: false });
-          }
-        })
+        .then(setPrivateCloud)
         .catch(() => {});
-      void remoteApi
-        .getAccountSession()
-        .then(async (acc) => {
-          if (!acc.signed_in && acc.cloud_url) {
-            try {
-              acc = await remoteApi.refreshCloudSession();
-            } catch {
-              // refresh token expired; keep signed-out prompt
+      if (CLOUD_COMPILED_IN) {
+        void remoteApi
+          .getAccountSession()
+          .then(async (acc) => {
+            if (!acc.signed_in && acc.cloud_url) {
+              try {
+                acc = await remoteApi.refreshCloudSession();
+              } catch {
+                // refresh token expired; keep signed-out prompt
+              }
             }
-          }
-          setAccount(acc);
-          if (acc.signed_in && acc.cloud_url) {
-            void remoteApi
-              .listCloudMeshNodes()
-              .then((nodes) => {
-                if (bootSeq === cloudSyncSeqRef.current) {
-                  applyCloudNodeSources({ official: nodes });
-                }
-              })
-              .catch(() => {});
-          } else if (bootSeq === cloudSyncSeqRef.current) {
-            setCloudNodesLoaded(false);
-            applyCloudNodeSources({ official: [] }, { markLoaded: false });
-          }
-        })
-        .catch(() => {});
+            setAccount(acc);
+            if (acc.signed_in && acc.cloud_url) {
+              void remoteApi
+                .listCloudMeshNodes()
+                .then((nodes) => {
+                  if (bootSeq === cloudSyncSeqRef.current) {
+                    applyCloudNodeSources({ official: nodes });
+                  }
+                })
+                .catch(() => {});
+            } else if (bootSeq === cloudSyncSeqRef.current) {
+              setCloudNodesLoaded(false);
+              applyCloudNodeSources({ official: [] }, { markLoaded: false });
+            }
+          })
+          .catch(() => {});
+      } else {
+        void remoteApi.getAccountSession().then(setAccount).catch(() => {});
+        setCloudNodesLoaded(false);
+        applyCloudNodeSources({ official: [] }, { markLoaded: false });
+      }
       void remoteApi
         .getUiPreferences()
         .then((prefs) => {
@@ -4108,7 +4088,9 @@ export default function App() {
         .then((pass) => setRelaySyncPassphraseState(pass))
         .catch(() => {});
       void remoteApi.listSelfHostedRelays().then(setSelfHostedNodes).catch(() => {});
-      void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
+      if (CLOUD_COMPILED_IN) {
+        void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
+      }
       return;
     }
 
@@ -4135,52 +4117,44 @@ export default function App() {
     };
     window.addEventListener("focus", onAgentFocus);
     document.addEventListener("visibilitychange", onAgentVisibility);
-    const mainBootSeq = cloudSyncSeqRef.current;
     void remoteApi
       .getPrivateCloudConfig()
-      .then((pc) => {
-        setPrivateCloud(pc);
-        if (pc.enabled) {
-          void remoteApi
-            .listPrivateCloudPeers()
-            .then((nodes) => {
-              if (mainBootSeq === cloudSyncSeqRef.current) {
-                applyCloudNodeSources({ private: nodes });
-              }
-            })
-            .catch(() => {});
-        } else if (mainBootSeq === cloudSyncSeqRef.current) {
-          applyCloudNodeSources({ private: [] }, { markLoaded: false });
-        }
-      })
+      .then(setPrivateCloud)
       .catch(() => {});
-    void remoteApi
-      .getAccountSession()
-      .then(async (acc) => {
-        if (!acc.signed_in && acc.cloud_url) {
-          try {
-            acc = await remoteApi.refreshCloudSession();
-          } catch {
-            // refresh token expired; keep signed-out prompt
+    const mainBootSeq = cloudSyncSeqRef.current;
+    if (CLOUD_COMPILED_IN) {
+      void remoteApi
+        .getAccountSession()
+        .then(async (acc) => {
+          if (!acc.signed_in && acc.cloud_url) {
+            try {
+              acc = await remoteApi.refreshCloudSession();
+            } catch {
+              // refresh token expired; keep signed-out prompt
+            }
           }
-        }
-        setAccount(acc);
-        if (acc.signed_in && acc.cloud_url) {
-          void remoteApi
-            .listCloudMeshNodes()
-            .then((nodes) => {
-              if (mainBootSeq === cloudSyncSeqRef.current) {
-                applyCloudNodeSources({ official: nodes });
-              }
-            })
-            .catch((e) => showToast(localizeRemoteError(e, t)));
-          void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
-        } else if (mainBootSeq === cloudSyncSeqRef.current) {
-          setCloudNodesLoaded(false);
-          applyCloudNodeSources({ official: [] }, { markLoaded: false });
-        }
-      })
-      .catch(() => {});
+          setAccount(acc);
+          if (acc.signed_in && acc.cloud_url) {
+            void remoteApi
+              .listCloudMeshNodes()
+              .then((nodes) => {
+                if (mainBootSeq === cloudSyncSeqRef.current) {
+                  applyCloudNodeSources({ official: nodes });
+                }
+              })
+              .catch((e) => showToast(localizeRemoteError(e, t)));
+            void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
+          } else if (mainBootSeq === cloudSyncSeqRef.current) {
+            setCloudNodesLoaded(false);
+            applyCloudNodeSources({ official: [] }, { markLoaded: false });
+          }
+        })
+        .catch(() => {});
+    } else {
+      void remoteApi.getAccountSession().then(setAccount).catch(() => {});
+      setCloudNodesLoaded(false);
+      applyCloudNodeSources({ official: [] }, { markLoaded: false });
+    }
     void remoteApi
       .getUiPreferences()
       .then((prefs) => {
@@ -4250,15 +4224,15 @@ export default function App() {
     };
   }, [applyCloudNodeSources, handleScanLan, isStandaloneSession, refreshHosts, showToast, windowView.kind]);
 
-  // Periodically sync Cloud Device Mesh AND zero-login Private Cloud peers so newly online Macs & phones appear automatically.
+  // Periodically sync Cloud Device Mesh and refresh live self-hosted relay standby status.
   useEffect(() => {
-    if (isStandaloneSession || windowView.kind !== "main") return;
+    if (!CLOUD_COMPILED_IN || isStandaloneSession || windowView.kind !== "main") return;
     const useOfficialCloud = Boolean(account?.signed_in && account?.cloud_url);
-    const usePrivateCloud = Boolean(privateCloud?.enabled);
-    if (!useOfficialCloud && !usePrivateCloud) {
+    const useSelfHostedStandby = selfHostedNodes.length > 0 || Boolean(privateCloud?.enabled);
+    if (!useOfficialCloud && !useSelfHostedStandby) {
       cloudSyncSeqRef.current += 1;
       cloudSyncInFlightRef.current = false;
-      applyCloudNodeSources({ official: [], private: [] }, { markLoaded: false });
+      applyCloudNodeSources({ official: [] }, { markLoaded: false });
       return;
     }
     let lastUnfocusedCloudSyncAt = 0;
@@ -4280,48 +4254,24 @@ export default function App() {
           .then((next) => setAccount((prev) => (isSameJsonValue(prev, next) ? prev : next)))
           .catch(() => {});
       }
-      if (usePrivateCloud) {
+      if (useSelfHostedStandby) {
         void remoteApi
           .getPrivateCloudConfig()
           .then((next) => setPrivateCloud((prev) => (isSameJsonValue(prev, next) ? prev : next)))
           .catch(() => {});
       }
-      type CloudFetchResult =
-        | { ok: true; nodes: MeshNodeSummary[] }
-        | { ok: false };
-      void Promise.all([
-        useOfficialCloud
-          ? remoteApi
-              .listCloudMeshNodes()
-              .then((nodes): CloudFetchResult => ({ ok: true as const, nodes }))
-              .catch((): CloudFetchResult => ({ ok: false as const }))
-          : Promise.resolve<CloudFetchResult>({ ok: true as const, nodes: [] }),
-        usePrivateCloud
-          ? remoteApi
-              .listPrivateCloudPeers()
-              .then((nodes): CloudFetchResult => ({ ok: true as const, nodes }))
-              .catch((): CloudFetchResult => ({ ok: false as const }))
-          : Promise.resolve<CloudFetchResult>({ ok: true as const, nodes: [] }),
-      ])
-        .then(([officialRes, privateRes]) => {
+      if (!useOfficialCloud) {
+        applyCloudNodeSources({ official: [] }, { markLoaded: false });
+        cloudSyncInFlightRef.current = false;
+        return;
+      }
+      void remoteApi
+        .listCloudMeshNodes()
+        .then((nodes) => {
           if (reqSeq !== cloudSyncSeqRef.current) return;
-          const patch: { official?: MeshNodeSummary[]; private?: MeshNodeSummary[] } = {};
-          if (!useOfficialCloud) {
-            patch.official = [];
-          } else if (officialRes.ok) {
-            patch.official = officialRes.nodes;
-          }
-          if (!usePrivateCloud) {
-            patch.private = [];
-          } else if (privateRes.ok) {
-            patch.private = privateRes.nodes;
-          }
-          const anySucceeded =
-            (useOfficialCloud && officialRes.ok) || (usePrivateCloud && privateRes.ok);
-          if (patch.official !== undefined || patch.private !== undefined) {
-            applyCloudNodeSources(patch, { markLoaded: anySucceeded });
-          }
+          applyCloudNodeSources({ official: nodes }, { markLoaded: true });
         })
+        .catch(() => {})
         .finally(() => {
           cloudSyncInFlightRef.current = false;
         });
@@ -4355,7 +4305,7 @@ export default function App() {
       cloudSyncSeqRef.current += 1;
       cloudSyncInFlightRef.current = false;
     };
-  }, [account?.signed_in, account?.cloud_url, applyCloudNodeSources, isStandaloneSession, privateCloud?.enabled, windowView.kind]);
+  }, [account?.signed_in, account?.cloud_url, applyCloudNodeSources, isStandaloneSession, privateCloud?.enabled, selfHostedNodes.length, windowView.kind]);
 
   // Automatically scan LAN silently whenever Device List is open so users never need a manual LAN scan button.
   useEffect(() => {
@@ -4390,7 +4340,7 @@ export default function App() {
   // Silently auto-connect online PIN-free KuKuVM hosts only (NEVER physical Desktop/Phone hosts,
   // which must only open a live KRP remote session when the user explicitly clicks to control).
   useEffect(() => {
-    if (isStandaloneSession || windowView.kind !== "main") return;
+    if (!CLOUD_COMPILED_IN || isStandaloneSession || windowView.kind !== "main") return;
     if (!account?.signed_in && !privateCloud?.enabled) return;
     const connectedIds = new Set(hosts.map((h) => h.host_id));
     for (const node of cloudNodes) {
@@ -4420,7 +4370,7 @@ export default function App() {
         )
         .then(() => refreshHosts())
         .catch((err) => {
-          if (/kicked_by_host_user|agent_shield_paused|manual_rejected/i.test(String(err))) {
+          if (/kicked_by_host_user|agent_shield_paused|manual_rejected|connection_cancelled/i.test(String(err))) {
             manualDisconnectIdsRef.current.add(node.device_id);
           }
         })
@@ -4705,12 +4655,6 @@ export default function App() {
                   .then((nodes) => applyCloudNodeSources({ official: nodes }))
                   .catch(() => {});
               }
-              if (privateCloudLatestRef.current?.enabled) {
-                void remoteApi
-                  .listPrivateCloudPeers()
-                  .then((nodes) => applyCloudNodeSources({ private: nodes }))
-                  .catch(() => {});
-              }
             } else {
               triggerSilentDirectUpgradeRef.current?.(true);
             }
@@ -4844,7 +4788,7 @@ export default function App() {
           const checkHostRejected = (err: unknown): null => {
             const msg = String(err);
             if (
-              /kicked_by_host_user|agent_shield_paused|manual_rejected|MANUAL_APPROVAL_REJECTED|MANUAL_APPROVAL_TIMEOUT|HOST_UNCONFIGURED_SECURITY|remote_control_disabled/i.test(
+              /kicked_by_host_user|agent_shield_paused|manual_rejected|MANUAL_APPROVAL_REJECTED|MANUAL_APPROVAL_TIMEOUT|HOST_UNCONFIGURED_SECURITY|remote_control_disabled|connection_cancelled/i.test(
                 msg
               )
             ) {
@@ -4875,24 +4819,18 @@ export default function App() {
           }
 
           if (!reconnectedView && !kickedOrPausedByHost) {
-            const [lanPeers, freshOfficial, freshPrivate] = await Promise.all([
+            const [lanPeers, freshOfficial] = await Promise.all([
               remoteApi.scanLanHosts(350).catch(() => [] as DiscoveredPeer[]),
               accountLatestRef.current?.signed_in && accountLatestRef.current?.cloud_url
                 ? remoteApi.listCloudMeshNodes().catch(() => null)
                 : Promise.resolve(null),
-              privateCloudLatestRef.current?.enabled
-                ? remoteApi.listPrivateCloudPeers().catch(() => null)
-                : Promise.resolve(null),
             ]);
             if (cancelled || manualDisconnectIdsRef.current.has(hostId)) return;
             if (lanPeers.length > 0) setDiscovered(lanPeers);
-            if (freshOfficial || freshPrivate) {
-              applyCloudNodeSources({
-                ...(freshOfficial ? { official: freshOfficial } : {}),
-                ...(freshPrivate ? { private: freshPrivate } : {}),
-              });
+            if (freshOfficial) {
+              applyCloudNodeSources({ official: freshOfficial });
             }
-            const freshMeshNodes = [...(freshOfficial ?? []), ...(freshPrivate ?? [])];
+            const freshMeshNodes = freshOfficial ?? [];
 
             const lanHit = lanPeers.find((p) => p.beacon.host_id === hostId);
             if (lanHit) {
@@ -4946,7 +4884,9 @@ export default function App() {
                   .catch(() => {});
               } else {
                 setActiveSection("devices");
-                showToast(localizeRemoteError(kickedOrPausedByHost, t));
+                if (!/connection_cancelled/i.test(String(kickedOrPausedByHost))) {
+                  showToast(localizeRemoteError(kickedOrPausedByHost, t));
+                }
               }
             }
             return;
@@ -7034,10 +6974,13 @@ export default function App() {
           }
         } catch (err) {
           if (
-            /kicked_by_host_user|agent_shield_paused|manual_rejected|MANUAL_APPROVAL_REJECTED|HOST_UNCONFIGURED_SECURITY|remote_control_disabled/i.test(
+            /kicked_by_host_user|agent_shield_paused|manual_rejected|MANUAL_APPROVAL_REJECTED|HOST_UNCONFIGURED_SECURITY|remote_control_disabled|connection_cancelled/i.test(
               String(err)
             )
           ) {
+            if (/connection_cancelled/i.test(String(err))) {
+              manualDisconnectIdsRef.current.add(handoff.hostId);
+            }
             if (!cancelled) {
               handoffHoldRef.current = null;
               setHandoffHoldState(null);
@@ -12328,12 +12271,6 @@ export default function App() {
             .then((nodes) => applyCloudNodeSources({ official: nodes }))
             .catch(() => {});
         }
-        if (privateCloudLatestRef.current?.enabled) {
-          void remoteApi
-            .listPrivateCloudPeers()
-            .then((nodes) => applyCloudNodeSources({ private: nodes }))
-            .catch(() => {});
-        }
       };
       for (const delayMs of [4000, 10000, 20000]) {
         wolRefreshTimersRef.current.push(window.setTimeout(pollOnce, delayMs));
@@ -12375,23 +12312,14 @@ export default function App() {
         try {
           let matchedNode = cloudNodesLatestRef.current.find((n) => n.device_id === cleanId);
           if (!matchedNode) {
-            const [officialNodes, privateNodes] = await Promise.all([
+            const officialNodes =
               accountLatestRef.current?.signed_in && accountLatestRef.current?.cloud_url
-                ? remoteApi.listCloudMeshNodes().catch(() => [])
-                : Promise.resolve([]),
-              privateCloudLatestRef.current?.enabled
-                ? remoteApi.listPrivateCloudPeers().catch(() => [])
-                : Promise.resolve([]),
-            ]);
-            if (officialNodes.length > 0 || privateNodes.length > 0) {
-              applyCloudNodeSources({
-                ...(officialNodes.length > 0 ? { official: officialNodes } : {}),
-                ...(privateNodes.length > 0 ? { private: privateNodes } : {}),
-              });
+                ? await remoteApi.listCloudMeshNodes().catch(() => [])
+                : [];
+            if (officialNodes.length > 0) {
+              applyCloudNodeSources({ official: officialNodes });
             }
-            matchedNode = [...officialNodes, ...privateNodes].find(
-              (n) => n.device_id === cleanId
-            );
+            matchedNode = officialNodes.find((n) => n.device_id === cleanId);
           }
 
           if (!matchedNode) {
@@ -13737,10 +13665,6 @@ export default function App() {
 
   const handleSubmitAccount = async () => {
     if (authMode === "qr") return;
-    if (authMode === "private") {
-      await handleSavePrivateCloud();
-      return;
-    }
     setAuthBusy(true);
     try {
       const sess = await remoteApi.signInPioneerAccount(
@@ -13814,47 +13738,6 @@ export default function App() {
       showToast(localizeRemoteError(e, t));
     } finally {
       setResetBusy(false);
-    }
-  };
-
-  const handleSavePrivateCloud = async () => {
-    if (!privateNodeInput.trim()) return;
-    setPrivateBusy(true);
-    try {
-      const pc = await remoteApi.setPrivateCloudConfig(privateNodeInput.trim(), privateKeyInput);
-      setPrivateCloud(pc);
-      setPrivateNodeInput("");
-      setPrivateKeyInput("");
-      setAccountModalOpen(false);
-      manualDisconnectIdsRef.current.clear();
-      void remoteApi
-        .listPrivateCloudPeers()
-        .then((peers) => applyCloudNodeSources({ private: peers }))
-        .catch(() => {});
-      void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
-      showToast(t("hosts.privateCloudSavedToast"));
-    } catch (e) {
-      showToast(localizeRemoteError(e, t));
-    } finally {
-      setPrivateBusy(false);
-    }
-  };
-
-  const handleClearPrivateCloud = async () => {
-    setPrivateBusy(true);
-    try {
-      const pc = await remoteApi.clearPrivateCloudConfig();
-      setPrivateCloud(pc);
-      cloudSyncSeqRef.current += 1;
-      applyCloudNodeSources(
-        { private: [] },
-        { markLoaded: Boolean(account?.signed_in && cloudNodesLoaded) }
-      );
-      void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
-    } catch (e) {
-      showToast(localizeRemoteError(e, t));
-    } finally {
-      setPrivateBusy(false);
     }
   };
 
@@ -16933,6 +16816,37 @@ export default function App() {
     }
   };
 
+  const isWindowsLimitedPrivilege = Boolean(
+    desktopPermissions?.platform === "windows" &&
+      desktopPermissions.supported &&
+      !desktopPermissions.is_elevated
+  );
+
+  const handleAgentHostingResumed = useCallback(
+    (st: AgentHostStatusView) => {
+      setAgentHostStatus(st);
+      const dp = desktopPermissionsRef.current;
+      if (dp?.platform === "windows" && dp.supported && !dp.is_elevated) {
+        showToast(t("agentShield.winLimitedEnabledToast"));
+      } else {
+        showToast(t("agentShield.resumedToast", { port: st.krp_port }));
+      }
+    },
+    [showToast, t]
+  );
+
+  const handleRequestWindowsAdminAction = useCallback(() => {
+    void remoteApi
+      .requestDesktopPermission("admin")
+      .then((perms) => {
+        setDesktopPermissions(perms);
+        if (!perms.is_elevated) {
+          showToast(t("agentShield.winElevateCancelledLimitedToast"));
+        }
+      })
+      .catch((e) => showToast(localizeRemoteError(e, t)));
+  }, [showToast, t]);
+
   const handleOpenA11yWizardAction = () => {
     if (desktopPermissions?.supported) {
       void remoteApi
@@ -16959,7 +16873,7 @@ export default function App() {
     }
   };
 
-  const announcementsButton = (
+  const announcementsButton = CLOUD_COMPILED_IN && cloudEnabled ? (
     <AnnouncementsButton
       triggerRef={announcementsTriggerRef}
       t={t}
@@ -16967,7 +16881,7 @@ export default function App() {
       unread={announcements.unreadCount}
       onOpen={() => setAnnouncementsOpen(true)}
     />
-  );
+  ) : null;
 
   const renderSettingsView = () => (
     <SettingsCenterView
@@ -16986,13 +16900,6 @@ export default function App() {
       policy={policy}
       flavorInfo={flavorInfo}
       privateCloud={privateCloud}
-      privateNodeInput={privateNodeInput}
-      setPrivateNodeInput={setPrivateNodeInput}
-      privateKeyInput={privateKeyInput}
-      setPrivateKeyInput={setPrivateKeyInput}
-      privateBusy={privateBusy}
-      onSavePrivateCloud={() => void handleSavePrivateCloud()}
-      onClearPrivateCloud={() => void handleClearPrivateCloud()}
       onCopyPeerId={(code) => {
         void copyTextSafe(code).then((ok) => {
           if (ok) showToast(t("hosts.peerIdCopiedToast", { code }));
@@ -17120,10 +17027,7 @@ export default function App() {
               antifraudChallengeId: proof?.challengeId,
               antifraudDeclaration: proof?.declaration,
             })
-            .then((st) => {
-              setAgentHostStatus(st);
-              showToast(t("agentShield.resumedToast", { port: st.krp_port }));
-            })
+            .then(handleAgentHostingResumed)
             .catch((e) => {
               void remoteApi.getDesktopPermissions().then(setDesktopPermissions).catch(() => {});
               void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
@@ -17180,12 +17084,7 @@ export default function App() {
           })
           .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
-      onRequestWindowsAdmin={() => {
-        void remoteApi
-          .requestDesktopPermission("admin")
-          .then(setDesktopPermissions)
-          .catch((e) => showToast(localizeRemoteError(e, t)));
-      }}
+      onRequestWindowsAdmin={handleRequestWindowsAdminAction}
       onSaveAgentPin={(pin) => {
         const cleaned = (pin ?? "").trim();
         void remoteApi
@@ -17243,6 +17142,7 @@ export default function App() {
             if (relaySyncEnabledRef.current) {
               scheduleCloudPrefsUpload(undefined, undefined, next);
             }
+            void remoteApi.getPrivateCloudConfig().then(setPrivateCloud).catch(() => {});
             void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
           })
           .catch((e) => showToast(localizeRemoteError(e, t)));
@@ -17266,6 +17166,7 @@ export default function App() {
             if (relaySyncEnabledRef.current) {
               scheduleCloudPrefsUpload(undefined, undefined, next);
             }
+            void remoteApi.getPrivateCloudConfig().then(setPrivateCloud).catch(() => {});
             void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
           })
           .catch((e) => showToast(localizeRemoteError(e, t)));
@@ -17294,6 +17195,7 @@ export default function App() {
         if (relaySyncEnabledRef.current) {
           scheduleCloudPrefsUpload(undefined, undefined, next);
         }
+        void remoteApi.getPrivateCloudConfig().then(setPrivateCloud).catch(() => {});
         void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
         showToast(t("relayDeploy.addedNodeToast"));
         return created;
@@ -17310,6 +17212,7 @@ export default function App() {
         if (relaySyncEnabledRef.current) {
           scheduleCloudPrefsUpload(undefined, undefined, next);
         }
+        void remoteApi.getPrivateCloudConfig().then(setPrivateCloud).catch(() => {});
         void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
         return next;
       }}
@@ -17382,12 +17285,10 @@ export default function App() {
         }}
         onShowToast={showToast}
         privateCloud={privateCloud}
-        privateNodeInput={privateNodeInput}
-        setPrivateNodeInput={setPrivateNodeInput}
-        privateKeyInput={privateKeyInput}
-        setPrivateKeyInput={setPrivateKeyInput}
-        privateBusy={privateBusy}
-        onSavePrivateCloud={() => void handleSavePrivateCloud()}
+        onOpenRelaySettings={() => {
+          setAddDeviceModalOpen(false);
+          openSettings("private_net");
+        }}
         onCopyPeerId={(code) => {
           void navigator.clipboard
             ?.writeText(code)
@@ -17403,12 +17304,7 @@ export default function App() {
               .then((nodes) => applyCloudNodeSources({ official: nodes }))
               .catch((e) => showToast(localizeRemoteError(e, t)));
           }
-          if (privateCloud?.enabled) {
-            void remoteApi
-              .listPrivateCloudPeers()
-              .then((nodes) => applyCloudNodeSources({ private: nodes }))
-              .catch((e) => showToast(localizeRemoteError(e, t)));
-          }
+          void remoteApi.getPrivateCloudConfig().then(setPrivateCloud).catch(() => {});
         }}
         peerIdInput={peerIdInput}
         setPeerIdInput={setPeerIdInput}
@@ -17464,13 +17360,6 @@ export default function App() {
           const attemptPeer = async (pinVal: string) => {
             setConnecting(true);
             try {
-              if (!privateCloud?.enabled && privateNodeInput.trim()) {
-                const pc = await remoteApi.setPrivateCloudConfig(
-                  privateNodeInput.trim(),
-                  privateKeyInput
-                );
-                setPrivateCloud(pc);
-              }
               const view = await remoteApi.connectPrivateCloudPeerId(targetPeer, pinVal);
               void activateConnectedHost(view, undefined, "window");
               void refreshSavedBookmarks();
@@ -17515,6 +17404,7 @@ export default function App() {
               setShKeyInput("");
               setShPubkeyInput("");
               setShLinkModeInput("auto");
+              void remoteApi.getPrivateCloudConfig().then(setPrivateCloud).catch(() => {});
               void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
             })
             .catch((e) => showToast(localizeRemoteError(e, t)));
@@ -17552,7 +17442,7 @@ export default function App() {
         }}
       />
 
-      {accountModalOpen && (
+      {CLOUD_COMPILED_IN && cloudEnabled && accountModalOpen && (
         <div className="kr-modal-backdrop" {...accountModalBackdropProps}>
           <Card className="ku-auth-modal gap-0 p-0" role="dialog" aria-modal="true" aria-labelledby="ku-account-title">
           <form className="ku-auth-form"
@@ -17560,10 +17450,6 @@ export default function App() {
             onSubmit={(e) => {
               e.preventDefault();
               if (authMode === "qr") return;
-              if (authMode === "private") {
-                if (!privateBusy && privateNodeInput.trim()) void handleSavePrivateCloud();
-                return;
-              }
               if (forgotPasswordOpen) {
                 void handleConfirmPasswordReset();
                 return;
@@ -17576,7 +17462,6 @@ export default function App() {
             <header className="flex items-center justify-between gap-3">
               <h2 id="ku-account-title" className="text-lg font-semibold">
                 {!isMobileUi && authMode === "qr" ? t("kuku.modeQrTab") :
-                  authMode === "private" ? t("desk.accountPrivate") :
                   authMode === "register" ? t("desk.accountCreate") :
                   forgotPasswordOpen ? t("app.forgotPasswordTitle") : t("desk.accountLabel")}
               </h2>
@@ -17627,107 +17512,13 @@ export default function App() {
                       setForgotPasswordOpen(false);
                       setAuthMode("register");
                     }}>{t("desk.accountRegister")}</Button>
-                  <Button type="button" variant="ghost" size="sm" aria-pressed={authMode === "private"}
+                  <Button type="button" variant="ghost" size="sm"
                     onClick={() => {
-                      setForgotPasswordOpen(false);
-                      setAuthMode("private");
-                    }}>{t("desk.accountCloud")}</Button>
+                      setAccountModalOpen(false);
+                      openSettings("private_net");
+                    }}>{t("app.configureSelfHostedRelayBtn")}</Button>
                 </div>
-                {authMode === "private" ? (
-                  <>
-                    <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-                      {t("hosts.privateCloudDesc")}
-                    </div>
-                    {privateCloud?.peer_code && (
-                      <div
-                        style={{
-                          padding: "8px 10px",
-                          borderRadius: 8,
-                          background: "var(--bg-elevated)",
-                          border: "1px solid var(--border-subtle)",
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                        }}
-                      >
-                        <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                          {t("hosts.localPeerCodeLabel")}
-                        </span>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <strong style={{ fontSize: 13.5, fontFamily: "ui-monospace, SFMono-Regular, monospace" }}>
-                            {privateCloud.peer_code.replace(/(\d{3})(?=\d)/g, "$1 ")}
-                          </strong>
-                          <Button
-                            type="button"
-                            variant="outline" size="sm"
-                            style={{ height: 22, minHeight: 22, padding: "0 7px", fontSize: 11 }}
-                            onClick={() => {
-                              void navigator.clipboard
-                                ?.writeText(privateCloud.peer_code)
-                                .then(() =>
-                                  showToast(
-                                    t("hosts.peerIdCopiedToast", { code: privateCloud.peer_code })
-                                  )
-                                )
-                                .catch(() => {});
-                            }}
-                          >
-                            {t("hosts.copyPeerIdBtn")}
-                          </Button>
-                        </div>
-                      </div>
-                    )}
-                    <div className="grid min-w-0 gap-1.5">
-                      <Label htmlFor="ku-auth-privateNodeInput" className="text-[13px]">{t("desk.accountNode")}</Label>
-                      <Input id="ku-auth-privateNodeInput"
-                      value={privateNodeInput}
-                      onChange={(e) => {
-                        const nextVal = e.target.value;
-                        if (isEncryptedRelayBundleCode(nextVal)) {
-                          showToast(t("relaySync.errEncryptedUseImportBtn"));
-                          return;
-                        }
-                        const parsed = decodeRelayQuickCodeSync(nextVal);
-                        if (parsed && parsed.length > 0) {
-                          setPrivateNodeInput(parsed[0].ws_url);
-                          if (parsed[0].access_token) {
-                            setPrivateKeyInput(parsed[0].access_token);
-                          }
-                          showToast(t("relayDeploy.codeParsedToast"));
-                          return;
-                        }
-                        setPrivateNodeInput(nextVal);
-                      }}
-                      placeholder={t("hosts.privateNodePlaceholder")}
-                    />
-                    </div>
-                    <div className="grid min-w-0 gap-1.5">
-                      <Label htmlFor="ku-auth-privateKeyInput" className="text-[13px]">{t("desk.accountNodeKey")}</Label>
-                      <Input id="ku-auth-privateKeyInput"
-                      type="password"
-                      value={privateKeyInput}
-                      onChange={(e) => setPrivateKeyInput(e.target.value)}
-                      placeholder={t("hosts.privateKeyPlaceholder")}
-                    />
-                    </div>
-                    <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                      <Button
-                        type="button"
-                        variant="outline" size="sm"
-                        onClick={() => setAccountModalOpen(false)}
-                      >
-                        {t("app.cancel")}
-                      </Button>
-                      <Button
-                        type="submit"
-                        size="sm"
-                        disabled={privateBusy || !privateNodeInput.trim()}
-                      >
-                        {privateBusy ? t("hosts.connectingBtn") : t("hosts.privateCloudSaveBtn")}
-                      </Button>
-                    </div>
-                  </>
-                ) : forgotPasswordOpen ? (
+                {forgotPasswordOpen ? (
                   <>
                     <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
                       {t("app.forgotPasswordDesc")}
@@ -17888,7 +17679,7 @@ export default function App() {
         </div>
       )}
 
-      {accountManageOpen && account?.signed_in && (
+      {CLOUD_COMPILED_IN && cloudEnabled && accountManageOpen && account?.signed_in && (
         <div className="kr-modal-backdrop" {...accountManageBackdropProps}>
           <Card
             className="ku-manage-modal p-5 shadow-none" role="dialog" aria-modal="true" aria-label={t("app.accountManageBtn")}
@@ -18172,30 +17963,34 @@ export default function App() {
           />
         )}
 
-      <AnnouncementsDialog
-        open={announcementsOpen && !appLocked}
-        onOpenChange={setAnnouncementsOpen}
-        triggerRef={announcementsTriggerRef}
-        state={announcements}
-        language={language}
-        t={t}
-      />
-      <StartupUpdateAndAnnouncementPopups
-        centerOpen={announcementsOpen}
-        enabled={
-          !isStandaloneSession &&
-          windowView.kind === "main" &&
-          activeSection !== "stage" &&
-          !appLocked &&
-          !flavorInfo?.is_community_build &&
-          (Boolean(account?.signed_in) || selfHostedNodes.length === 0)
-        }
-        language={language}
-        t={t}
-        onShowToast={showToast}
-        hasActiveRemoteSession={hosts.some((h) => h.connected)}
-        cloudError={account?.cloud_error ?? null}
-      />
+      {CLOUD_COMPILED_IN && cloudEnabled && (
+        <>
+          <AnnouncementsDialog
+            open={announcementsOpen && !appLocked}
+            onOpenChange={setAnnouncementsOpen}
+            triggerRef={announcementsTriggerRef}
+            state={announcements}
+            language={language}
+            t={t}
+          />
+          <StartupUpdateAndAnnouncementPopups
+            centerOpen={announcementsOpen}
+            enabled={
+              !isStandaloneSession &&
+              windowView.kind === "main" &&
+              activeSection !== "stage" &&
+              !appLocked &&
+              !flavorInfo?.is_community_build &&
+              (Boolean(account?.signed_in) || selfHostedNodes.length === 0)
+            }
+            language={language}
+            t={t}
+            onShowToast={showToast}
+            hasActiveRemoteSession={hosts.some((h) => h.connected)}
+            cloudError={account?.cloud_error ?? null}
+          />
+        </>
+      )}
 
       <AvatarPickerModal
         open={avatarPickerOpen}
@@ -18662,6 +18457,7 @@ export default function App() {
       <HostAntiFraudConfirmModal
         open={pendingEnableHostAction !== null}
         mobileMode={isMobileClient()}
+        windowsLimitedPrivilege={isWindowsLimitedPrivilege}
         locale={language}
         t={t}
         onCancel={(abortedReason, errorMessage) => {
@@ -18680,6 +18476,24 @@ export default function App() {
           const act = pendingEnableHostAction;
           setPendingEnableHostAction(null);
           act?.(proof);
+        }}
+        onConfirmAndElevate={() => {
+          setPendingEnableHostAction(null);
+          void (async () => {
+            try {
+              const st = await remoteApi.resumeAgentHosting({});
+              setAgentHostStatus(st);
+              const perms = await remoteApi.requestDesktopPermission("admin");
+              setDesktopPermissions(perms);
+              if (!perms.is_elevated) {
+                showToast(t("agentShield.winElevateCancelledLimitedToast"));
+              }
+            } catch (e) {
+              void remoteApi.getDesktopPermissions().then(setDesktopPermissions).catch(() => {});
+              void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+              showToast(localizeRemoteError(e, t));
+            }
+          })();
         }}
       />
 
@@ -18766,7 +18580,7 @@ export default function App() {
     );
   }
 
-  if (windowView.kind === "crash") {
+  if (CLOUD_COMPILED_IN && windowView.kind === "crash") {
     return <CrashReportDialog standalone t={t} />;
   }
 
@@ -19213,10 +19027,7 @@ export default function App() {
                             antifraudChallengeId: proof?.challengeId,
                             antifraudDeclaration: proof?.declaration,
                           })
-                          .then((st) => {
-                            setAgentHostStatus(st);
-                            showToast(t("agentShield.resumedToast"));
-                          })
+                          .then(handleAgentHostingResumed)
                           .catch((e) => {
                             showToast(localizeRemoteError(e, t));
                             openSettings();
@@ -19376,6 +19187,7 @@ export default function App() {
           desktopPermissions={desktopPermissions}
           onRequestCapturePerm={handleRequestCapturePermAction}
           onOpenA11yWizard={handleOpenA11yWizardAction}
+          onRequestWindowsAdmin={handleRequestWindowsAdminAction}
           wallCount={screenWallConfig.items.length}
           wallPinnedItems={screenWallConfig.items}
           searchQuery={searchQuery}
@@ -19392,12 +19204,7 @@ export default function App() {
                 .then((nodes) => applyCloudNodeSources({ official: nodes }))
                 .catch((e) => showToast(localizeRemoteError(e, t)));
             }
-            if (privateCloud?.enabled) {
-              void remoteApi
-                .listPrivateCloudPeers()
-                .then((nodes) => applyCloudNodeSources({ private: nodes }))
-                .catch((e) => showToast(localizeRemoteError(e, t)));
-            }
+            void remoteApi.getPrivateCloudConfig().then(setPrivateCloud).catch(() => {});
           }}
           onOpenAddModal={() => {
             setAddDeviceInitialTab("linux");
@@ -19513,10 +19320,7 @@ export default function App() {
                     antifraudChallengeId: proof?.challengeId,
                     antifraudDeclaration: proof?.declaration,
                   })
-                  .then((st) => {
-                    setAgentHostStatus(st);
-                    showToast(t("agentShield.resumedToast"));
-                  })
+                  .then(handleAgentHostingResumed)
                   .catch((e) => {
                     showToast(localizeRemoteError(e, t));
                     openSettings("security");
@@ -19758,12 +19562,7 @@ export default function App() {
                   .then((nodes) => applyCloudNodeSources({ official: nodes }))
                   .catch((e) => showToast(localizeRemoteError(e, t)));
               }
-              if (privateCloud?.enabled) {
-                void remoteApi
-                  .listPrivateCloudPeers()
-                  .then((nodes) => applyCloudNodeSources({ private: nodes }))
-                  .catch((e) => showToast(localizeRemoteError(e, t)));
-              }
+              void remoteApi.getPrivateCloudConfig().then(setPrivateCloud).catch(() => {});
             }}
             onOpenAddModal={() => {
               setAddDeviceInitialTab("peer_id");
@@ -19774,6 +19573,7 @@ export default function App() {
               setAccountModalOpen(true);
             }}
             onOpenAgentSettings={openSettings}
+            onOpenRelaySettings={() => openSettings("private_net")}
             onEnterVmControl={(hostId, target, viewOnly) =>
               handleEnterVmControl(hostId, target, viewOnly)
             }
@@ -20033,7 +19833,7 @@ export default function App() {
       </div>
 
       {sharedModals}
-      {autoRollbackNotice && (
+      {CLOUD_COMPILED_IN && cloudEnabled && autoRollbackNotice && (
         <AutoRollbackRecoveryDialog
           notice={autoRollbackNotice}
           onResolved={() => setAutoRollbackNotice(null)}
@@ -20041,7 +19841,7 @@ export default function App() {
           t={t}
         />
       )}
-      {pendingCrashReport && (
+      {CLOUD_COMPILED_IN && cloudEnabled && pendingCrashReport && (
         <CrashReportDialog
           t={t}
           report={pendingCrashReport}

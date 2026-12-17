@@ -57,6 +57,7 @@ import type {
   RemoteTerminalPollView,
   RemoteTerminalSummary,
   SelfHostedRelayNode,
+  SelfHostedRelayProbeResult,
   TerminalAccessVerifyView,
   TerminalEnvironmentView,
   TransportPathKind,
@@ -72,6 +73,7 @@ import {
   isDeterministicBridgeRejectionError,
   resolveActiveWebSelfHostedRelayFromParts,
   resolveWebPeerConnectPlan,
+  WEB_OFFICIAL_RELAY_OVERRIDE_ID,
 } from "./webRelayRouting";
 import { logDiag } from "../utils/diagLogger";
 import {
@@ -80,7 +82,13 @@ import {
   sanitizeRelayNodeForBundle,
   upsertImportedRelayNodes,
 } from "../utils/relayNodeCode";
+import { CLOUD_COMPILED_IN, CLOUD_DISABLED_ERROR } from "../config/cloudFeature";
 import { loadKukuWebWasm } from "./wasmCryptoBridge";
+import {
+  buildWebSessionPopHeaders,
+  calibrateWebServerClockFromEpochMs,
+  calibrateWebServerClockFromHttpDate,
+} from "./webSessionPop";
 import {
   DEFAULT_CONTROL_REMOTE_URL,
   getOrCreateWebDeviceIdentity,
@@ -449,17 +457,21 @@ let signalReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let signalAuthenticatedToken = "";
 let cachedMeshNodes: MeshNodeSummary[] = [];
 
-const OFFICIAL_DEFAULT_CLOUD_ORIGINS = new Set([
-  "https://api.kukuvm.com",
-  "https://cloud.kukuvm.com",
-  "https://control-remote.kukuvm.com",
-]);
+const OFFICIAL_DEFAULT_CLOUD_ORIGINS = CLOUD_COMPILED_IN
+  ? new Set([
+      "https://api.kukuvm.com",
+      "https://cloud.kukuvm.com",
+      "https://control-remote.kukuvm.com",
+    ])
+  : new Set<string>();
 
 function isOfficialDefaultCloudOrigin(origin: string): boolean {
+  if (!CLOUD_COMPILED_IN) return false;
   return OFFICIAL_DEFAULT_CLOUD_ORIGINS.has(origin.trim().replace(/\/+$/, "").toLowerCase());
 }
 
 function normalizeCloudOrigin(cloudUrl?: string | null): string {
+  if (!CLOUD_COMPILED_IN) return "";
   const clean = (cloudUrl ?? "").trim().replace(/\/+$/, "");
   if (clean && /^https?:\/\//i.test(clean)) {
     return clean;
@@ -468,6 +480,7 @@ function normalizeCloudOrigin(cloudUrl?: string | null): string {
 }
 
 function resolveWebControlOrigin(cloudUrl?: string | null): string {
+  if (!CLOUD_COMPILED_IN) return "";
   const base = normalizeCloudOrigin(cloudUrl);
   if (isOfficialDefaultCloudOrigin(base) || base.toLowerCase() === "https://control.kukuvm.com") {
     return DEFAULT_CONTROL_REMOTE_URL;
@@ -530,10 +543,31 @@ async function cloudFetchJson<T>(
   if (bearerToken) {
     headers.set("Authorization", `Bearer ${bearerToken}`);
   }
+  try {
+    const method = (init.method ?? "GET").toUpperCase();
+    const pathname = new URL(url, DEFAULT_CONTROL_REMOTE_URL).pathname || "/";
+    const includeBind =
+      pathname.startsWith("/v1/auth/") || pathname.startsWith("/v1/mesh/devices/");
+    const pop = await buildWebSessionPopHeaders(
+      method,
+      pathname,
+      bearerToken,
+      includeBind
+    );
+    if (pop) {
+      headers.set("x-kuku-dpop", pop.dpop);
+      if (pop.bind) {
+        headers.set("x-kuku-session-bind", pop.bind);
+      }
+    }
+  } catch {
+    // Graceful no-op in restricted browser/test environments
+  }
   const resp = await fetch(url, {
     ...init,
     headers,
   });
+  calibrateWebServerClockFromHttpDate(resp.headers?.get?.("Date"));
   if (!resp.ok) {
     let errText = "";
     try {
@@ -565,7 +599,7 @@ function buildAccountSessionView(
       display_name: null,
       avatar: null,
       client_prefs_json: null,
-      cloud_url: DEFAULT_CONTROL_REMOTE_URL,
+      cloud_url: CLOUD_COMPILED_IN ? DEFAULT_CONTROL_REMOTE_URL : "",
       device_id: dev.device_id,
       policy: PIONEER_FREE_POLICY,
       cloud_online: false,
@@ -623,6 +657,7 @@ export function syncWebSignalTransportMode(): void {
 }
 
 function ensureSignalSocketConnected(): void {
+  if (!CLOUD_COMPILED_IN) return;
   if (typeof window === "undefined") return;
   // In pure-HTTPS firewall-piercing modes (`https_stream` / `https_poll`) or environments without
   // `WebSocket`, never open `/v1/signal` WSS so zero WebSocket connections are attempted.
@@ -684,6 +719,8 @@ function ensureSignalSocketConnected(): void {
       if (t === "directory_snapshot" && Array.isArray(p.nodes)) {
         cachedMeshNodes = p.nodes as MeshNodeSummary[];
         emitWebHostEvent("cloud-nodes-updated", cachedMeshNodes);
+      } else if (t === "heartbeat_ack" && typeof p.server_time_ms === "number") {
+        calibrateWebServerClockFromEpochMs(p.server_time_ms);
       } else if (t === "policy_updated" && p.policy) {
         const cur = loadWebAuthSession();
         if (cur) {
@@ -876,6 +913,33 @@ let cachedRelayRttProbes: {
   probes: Array<{ node_id: string; rtt_ms: number }>;
 } | null = null;
 
+function isBlockedSelfHostedRelayHostname(host: string): "official" | "imds" | null {
+  const clean = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!clean) return null;
+  if (clean === "kukuvm.com" || clean.endsWith(".kukuvm.com")) {
+    return "official";
+  }
+  if (
+    clean.startsWith("169.254.") ||
+    clean === "100.100.100.200" ||
+    clean.startsWith("fe80:") ||
+    clean === "fd00:ec2::254" ||
+    clean.startsWith("::ffff:169.254.") ||
+    clean === "::ffff:100.100.100.200"
+  ) {
+    return "imds";
+  }
+  return null;
+}
+
+function validateSelfHostedAccessKeyWeb(raw: unknown): string {
+  const clean = typeof raw === "string" ? raw.trim() : "";
+  if (clean.length < 8) {
+    throw new Error("SELF_HOSTED_KEY_REQUIRED: Access key is required (at least 8 characters)");
+  }
+  return clean;
+}
+
 export function normalizeBrowserRelayEndpoints(rawUrl: string): {
   wsUrl: string;
   httpsUrl: string;
@@ -896,6 +960,21 @@ export function normalizeBrowserRelayEndpoints(rawUrl: string): {
     wsUrl = `ws://${trimmed.slice("http://".length)}`;
   } else {
     wsUrl = `wss://${trimmed}`;
+  }
+
+  let parsedHost = "";
+  try {
+    const parsed = new URL(wsUrl.replace(/^wss:\/\//i, "https://").replace(/^ws:\/\//i, "http://"));
+    parsedHost = parsed.hostname;
+  } catch {
+    throw new Error("INVALID_RELAY_URL: Invalid self-hosted relay URL format");
+  }
+  const blocked = isBlockedSelfHostedRelayHostname(parsedHost);
+  if (blocked === "official") {
+    throw new Error("INVALID_RELAY_URL: Official kukuvm.com domains cannot be added as self-hosted relay nodes");
+  }
+  if (blocked === "imds") {
+    throw new Error("INVALID_RELAY_URL: Cloud metadata and link-local addresses cannot be used as self-hosted relay nodes");
   }
 
   if (
@@ -1058,7 +1137,7 @@ function resolveActiveWebSelfHostedRelay(
 ): SelfHostedRelayNode | null {
   return resolveActiveWebSelfHostedRelayFromParts(
     loadSelfHostedRelays(),
-    loadPrivateCloudConfig(),
+    null,
     explicitSelfHostedRelayId,
     uiPrefs.preferred_self_hosted_relay_id
   );
@@ -1559,82 +1638,15 @@ const UNSUPPORTED_AGENT_STATUS: AgentHostStatusView = {
   last_disconnect_reason: null,
   input_events_received: 0,
   launched_packages: [],
+  filesystem_scope: "user_home",
+  all_files_access_granted: false,
 };
 
-export async function webInvoke<T>(
+async function tryInvokeCloudCommand<T>(
   cmd: string,
-  args: Record<string, unknown> = {}
-): Promise<T> {
-  // Lazily keep `/v1/signal` alive whenever user is signed in
-  if (loadWebAuthSession()?.access_token) {
-    ensureSignalSocketConnected();
-  }
-
+  args: Record<string, unknown>
+): Promise<{ handled: true; value: T } | { handled: false }> {
   switch (cmd) {
-    case "get_hot_ui_boot_descriptor": {
-      return {
-        active: false,
-        version: WEB_APP_VERSION,
-        nativeVersion: WEB_APP_VERSION,
-        baseUrl: "",
-        entryJs: "",
-        cssFiles: [],
-      } as unknown as T;
-    }
-
-    case "confirm_hot_ui_healthy":
-    case "report_hot_ui_boot_failure":
-    case "confirm_app_boot_healthy":
-    case "dismiss_auto_rollback_notice":
-    case "set_mobile_system_bar_theme":
-    case "set_mobile_keep_screen_awake":
-    case "trigger_mobile_haptic":
-    case "set_host_guard_collapsed":
-    case "move_host_guard_window":
-      return undefined as unknown as T;
-
-    case "get_ota_rollback_status":
-      return {
-        canRollback: false,
-        track: null,
-        fromVersion: null,
-        toVersion: null,
-        fromSource: null,
-        updatedAtMs: null,
-        allowRollback: true,
-        suppressedVersions: [],
-        autoRollbackNotice: null,
-        hasPendingFeedback: false,
-      } as unknown as T;
-
-    case "flush_pending_rollback_feedback":
-      return null as unknown as T;
-
-    case "get_remote_frame_ws_port":
-      return 0 as unknown as T;
-
-    case "issue_remote_frame_ws_ticket":
-      return { port: 0, ticket: "" } as unknown as T;
-
-    case "get_build_flavor_info": {
-      const sess = loadWebAuthSession();
-      const info: BuildFlavorInfo = {
-        app_version: WEB_APP_VERSION,
-        flavor: "controller",
-        application_id: "com.kukuvm.remote.web",
-        supports_controller_ui: true,
-        supports_agent_target: false,
-        supports_trackpad_gestures: true,
-        os_platform: "web",
-        policy: sess?.policy ?? PIONEER_FREE_POLICY,
-      };
-      return info as unknown as T;
-    }
-
-    case "get_account_session": {
-      return buildAccountSessionView(loadWebAuthSession()) as unknown as T;
-    }
-
     case "sign_in_pioneer_account": {
       const mode = String(args.mode ?? "login");
       const email = String(args.email ?? "").trim();
@@ -1648,7 +1660,10 @@ export async function webInvoke<T>(
       const pubkeyHex = await getControllerPubkeyHex();
 
       if (mode === "lan") {
-        return buildAccountSessionView(loadWebAuthSession()) as unknown as T;
+        return {
+          handled: true,
+          value: buildAccountSessionView(loadWebAuthSession()) as unknown as T,
+        };
       }
 
       const endpoint = mode === "register" ? "/v1/auth/register" : "/v1/auth/login";
@@ -1680,7 +1695,10 @@ export async function webInvoke<T>(
         method: "POST",
         body: JSON.stringify(body),
       });
-      return persistCloudLogin(base, login) as unknown as T;
+      return {
+        handled: true,
+        value: persistCloudLogin(base, login) as unknown as T,
+      };
     }
 
     case "sign_out_account":
@@ -1708,12 +1726,20 @@ export async function webInvoke<T>(
       if (transportWorker !== null) {
         await callWorker("disconnect_all", {}).catch(() => {});
       }
-      return buildAccountSessionView(null) as unknown as T;
+      return {
+        handled: true,
+        value: buildAccountSessionView(null) as unknown as T,
+      };
     }
 
     case "refresh_cloud_session": {
       const cur = loadWebAuthSession();
-      if (!cur) return buildAccountSessionView(null) as unknown as T;
+      if (!cur) {
+        return {
+          handled: true,
+          value: buildAccountSessionView(null) as unknown as T,
+        };
+      }
       const dev = getOrCreateWebDeviceIdentity();
       if (cur.refresh_token) {
         try {
@@ -1727,26 +1753,43 @@ export async function webInvoke<T>(
               }),
             }
           );
-          return persistCloudLogin(
-            cur.cloud_base_url,
-            refreshed,
-            cur.trust_mode,
-            cur.temp_idle_timeout_mins
-          ) as unknown as T;
+          return {
+            handled: true,
+            value: persistCloudLogin(
+              cur.cloud_base_url,
+              refreshed,
+              cur.trust_mode,
+              cur.temp_idle_timeout_mins
+            ) as unknown as T,
+          };
         } catch (err) {
           if (isAuthRevokedHttpError(err)) {
             forceSignOutWebSession("unauthorized");
-            return buildAccountSessionView(null, String(err)) as unknown as T;
+            return {
+              handled: true,
+              value: buildAccountSessionView(null, String(err)) as unknown as T,
+            };
           }
-          return buildAccountSessionView(cur, String(err)) as unknown as T;
+          return {
+            handled: true,
+            value: buildAccountSessionView(cur, String(err)) as unknown as T,
+          };
         }
       }
-      return buildAccountSessionView(cur) as unknown as T;
+      return {
+        handled: true,
+        value: buildAccountSessionView(cur) as unknown as T,
+      };
     }
 
     case "refresh_cloud_policy": {
       const cur = loadWebAuthSession();
-      if (!cur?.access_token) return buildAccountSessionView(null) as unknown as T;
+      if (!cur?.access_token) {
+        return {
+          handled: true,
+          value: buildAccountSessionView(null) as unknown as T,
+        };
+      }
       const dev = getOrCreateWebDeviceIdentity();
       try {
         const res = await cloudFetchJson<{
@@ -1764,15 +1807,26 @@ export async function webInvoke<T>(
         cur.lease = res.lease ?? cur.lease;
         if (res.display_name) cur.display_name = res.display_name;
         if (typeof res.avatar === "string") cur.avatar = res.avatar;
-        if (typeof res.client_prefs_json === "string") cur.client_prefs_json = res.client_prefs_json;
+        if (typeof res.client_prefs_json === "string") {
+          cur.client_prefs_json = res.client_prefs_json;
+        }
         saveWebAuthSession(cur);
-        return buildAccountSessionView(cur) as unknown as T;
+        return {
+          handled: true,
+          value: buildAccountSessionView(cur) as unknown as T,
+        };
       } catch (err) {
         if (isAuthRevokedHttpError(err)) {
           forceSignOutWebSession("unauthorized");
-          return buildAccountSessionView(null, String(err)) as unknown as T;
+          return {
+            handled: true,
+            value: buildAccountSessionView(null, String(err)) as unknown as T,
+          };
         }
-        return buildAccountSessionView(cur, String(err)) as unknown as T;
+        return {
+          handled: true,
+          value: buildAccountSessionView(cur, String(err)) as unknown as T,
+        };
       }
     }
 
@@ -1803,7 +1857,10 @@ export async function webInvoke<T>(
         cur.client_prefs_json = args.clientPrefsJson;
       }
       saveWebAuthSession(cur);
-      return buildAccountSessionView(cur) as unknown as T;
+      return {
+        handled: true,
+        value: buildAccountSessionView(cur) as unknown as T,
+      };
     }
 
     case "change_cloud_password": {
@@ -1820,7 +1877,7 @@ export async function webInvoke<T>(
         },
         cur.access_token
       );
-      return undefined as unknown as T;
+      return { handled: true, value: undefined as unknown as T };
     }
 
     case "request_cloud_password_reset": {
@@ -1835,7 +1892,10 @@ export async function webInvoke<T>(
           }),
         }
       );
-      return Number(res.cooldown_secs ?? 60) as unknown as T;
+      return {
+        handled: true,
+        value: Number(res.cooldown_secs ?? 60) as unknown as T,
+      };
     }
 
     case "confirm_cloud_password_reset": {
@@ -1848,7 +1908,7 @@ export async function webInvoke<T>(
           new_password: String(args.newPassword ?? ""),
         }),
       });
-      return undefined as unknown as T;
+      return { handled: true, value: undefined as unknown as T };
     }
 
     case "delete_cloud_account": {
@@ -1869,7 +1929,10 @@ export async function webInvoke<T>(
       if (transportWorker !== null) {
         await callWorker("disconnect_all", {}).catch(() => {});
       }
-      return buildAccountSessionView(null) as unknown as T;
+      return {
+        handled: true,
+        value: buildAccountSessionView(null) as unknown as T,
+      };
     }
 
     case "list_control_oauth_providers": {
@@ -1877,7 +1940,7 @@ export async function webInvoke<T>(
       const list = await cloudFetchJson<PublicOAuthProviderBrief[]>(
         `${base}/v1/public/oauth-providers?product=kuku-remote`
       ).catch(() => []);
-      return list as unknown as T;
+      return { handled: true, value: list as unknown as T };
     }
 
     case "start_control_app_sso_login": {
@@ -1938,19 +2001,22 @@ export async function webInvoke<T>(
       }
 
       return {
-        ticket_id: res.ticket_id,
-        verification_code: res.verification_code,
-        authorize_url: res.authorize_url,
-        control_origin: pending.control_origin,
-        expires_at_ms: res.expires_at_ms,
-        status: "pending",
-        approved_email: null,
-        approved_name: null,
-        trust_mode: "trusted",
-        idle_timeout_mins: 30,
-        session: null,
-        oauth_providers: pending.oauth_providers,
-      } satisfies AppSsoChallengeView as unknown as T;
+        handled: true,
+        value: {
+          ticket_id: res.ticket_id,
+          verification_code: res.verification_code,
+          authorize_url: res.authorize_url,
+          control_origin: pending.control_origin,
+          expires_at_ms: res.expires_at_ms,
+          status: "pending",
+          approved_email: null,
+          approved_name: null,
+          trust_mode: "trusted",
+          idle_timeout_mins: 30,
+          session: null,
+          oauth_providers: pending.oauth_providers,
+        } satisfies AppSsoChallengeView as unknown as T,
+      };
     }
 
     case "poll_control_app_sso_login": {
@@ -1996,19 +2062,22 @@ export async function webInvoke<T>(
         );
       }
       return {
-        ticket_id: pending.ticket_id,
-        verification_code: pending.verification_code,
-        authorize_url: pending.authorize_url,
-        control_origin: pending.control_origin,
-        expires_at_ms: pending.expires_at_ms,
-        status: polled.status,
-        approved_email: polled.approved_email ?? null,
-        approved_name: polled.approved_name ?? null,
-        trust_mode: polled.trust_mode ?? "trusted",
-        idle_timeout_mins: polled.idle_timeout_mins ?? 30,
-        session: sessionView,
-        oauth_providers: pending.oauth_providers,
-      } satisfies AppSsoChallengeView as unknown as T;
+        handled: true,
+        value: {
+          ticket_id: pending.ticket_id,
+          verification_code: pending.verification_code,
+          authorize_url: pending.authorize_url,
+          control_origin: pending.control_origin,
+          expires_at_ms: pending.expires_at_ms,
+          status: polled.status,
+          approved_email: polled.approved_email ?? null,
+          approved_name: polled.approved_name ?? null,
+          trust_mode: polled.trust_mode ?? "trusted",
+          idle_timeout_mins: polled.idle_timeout_mins ?? 30,
+          session: sessionView,
+          oauth_providers: pending.oauth_providers,
+        } satisfies AppSsoChallengeView as unknown as T,
+      };
     }
 
     case "cancel_control_app_sso_login": {
@@ -2017,7 +2086,7 @@ export async function webInvoke<T>(
       } catch {
         // ignore
       }
-      return undefined as unknown as T;
+      return { handled: true, value: undefined as unknown as T };
     }
 
     case "list_my_oauth_identities": {
@@ -2035,36 +2104,39 @@ export async function webInvoke<T>(
         cur.access_token
       );
       const providers = Array.isArray(raw.providers) ? raw.providers : [];
-      const bindings: OAuthIdentityBinding[] = (Array.isArray(raw.bindings) ? raw.bindings : []).map(
-        (b) => {
-          const code = String(b.provider_code ?? b.providerCode ?? "");
-          const matchedProv = providers.find((p) => p.provider_code === code);
-          const rawName = b.provider_name ?? b.providerName;
-          const rawEmail = b.provider_email ?? b.providerEmail;
-          const rawUsername = b.provider_username ?? b.providerUsername;
-          const rawAvatar =
-            b.provider_avatar_url ?? b.providerAvatarUrl ?? b.provider_avatar ?? b.providerAvatar;
-          const cleanStr = (v: unknown): string | null => {
-            if (typeof v !== "string") return null;
-            const t = v.trim();
-            return t ? t : null;
-          };
-          return {
-            provider_code: code,
-            provider_name: cleanStr(rawName) ?? matchedProv?.display_name ?? undefined,
-            provider_subject: String(b.provider_subject ?? b.providerSubject ?? ""),
-            provider_email: cleanStr(rawEmail),
-            provider_username: cleanStr(rawUsername),
-            provider_avatar_url: cleanStr(rawAvatar),
-            bound_at_ms: Number(b.bound_at_ms ?? b.boundAtMs ?? 0),
-          };
-        }
-      );
+      const bindings: OAuthIdentityBinding[] = (
+        Array.isArray(raw.bindings) ? raw.bindings : []
+      ).map((b) => {
+        const code = String(b.provider_code ?? b.providerCode ?? "");
+        const matchedProv = providers.find((p) => p.provider_code === code);
+        const rawName = b.provider_name ?? b.providerName;
+        const rawEmail = b.provider_email ?? b.providerEmail;
+        const rawUsername = b.provider_username ?? b.providerUsername;
+        const rawAvatar =
+          b.provider_avatar_url ?? b.providerAvatarUrl ?? b.provider_avatar ?? b.providerAvatar;
+        const cleanStr = (v: unknown): string | null => {
+          if (typeof v !== "string") return null;
+          const t = v.trim();
+          return t ? t : null;
+        };
+        return {
+          provider_code: code,
+          provider_name: cleanStr(rawName) ?? matchedProv?.display_name ?? undefined,
+          provider_subject: String(b.provider_subject ?? b.providerSubject ?? ""),
+          provider_email: cleanStr(rawEmail),
+          provider_username: cleanStr(rawUsername),
+          provider_avatar_url: cleanStr(rawAvatar),
+          bound_at_ms: Number(b.bound_at_ms ?? b.boundAtMs ?? 0),
+        };
+      });
       return {
-        providers,
-        bindings,
-        has_password: Boolean(raw.has_password ?? raw.hasPassword),
-      } satisfies OAuthIdentitiesSnapshot as unknown as T;
+        handled: true,
+        value: {
+          providers,
+          bindings,
+          has_password: Boolean(raw.has_password ?? raw.hasPassword),
+        } satisfies OAuthIdentitiesSnapshot as unknown as T,
+      };
     }
 
     case "start_oauth_bind_flow": {
@@ -2074,15 +2146,18 @@ export async function webInvoke<T>(
         String(args.providerCode ?? "").trim().toLowerCase()
       );
       const controlOrigin = resolveWebControlOrigin(cur.cloud_base_url);
-      return (await cloudFetchJson<OAuthBindStartResult>(
-        `${controlOrigin}/v1/auth/oauth/${provider}/bind/start`,
-        {
-          method: "POST",
-          credentials: "include",
-          body: JSON.stringify({ product: "kuku-remote" }),
-        },
-        cur.access_token
-      )) as unknown as T;
+      return {
+        handled: true,
+        value: (await cloudFetchJson<OAuthBindStartResult>(
+          `${controlOrigin}/v1/auth/oauth/${provider}/bind/start`,
+          {
+            method: "POST",
+            credentials: "include",
+            body: JSON.stringify({ product: "kuku-remote" }),
+          },
+          cur.access_token
+        )) as unknown as T,
+      };
     }
 
     case "poll_oauth_bind_status": {
@@ -2092,11 +2167,14 @@ export async function webInvoke<T>(
         String(args.oauthState ?? args.state ?? "").trim()
       );
       const controlOrigin = resolveWebControlOrigin(cur.cloud_base_url);
-      return (await cloudFetchJson<OAuthBindStatusResult>(
-        `${controlOrigin}/v1/auth/oauth/bind/${bindState}/status`,
-        { credentials: "include" },
-        cur.access_token
-      )) as unknown as T;
+      return {
+        handled: true,
+        value: (await cloudFetchJson<OAuthBindStatusResult>(
+          `${controlOrigin}/v1/auth/oauth/bind/${bindState}/status`,
+          { credentials: "include" },
+          cur.access_token
+        )) as unknown as T,
+      };
     }
 
     case "unbind_oauth_provider": {
@@ -2114,7 +2192,7 @@ export async function webInvoke<T>(
         },
         cur.access_token
       );
-      return undefined as unknown as T;
+      return { handled: true, value: undefined as unknown as T };
     }
 
     case "start_desktop_qr_login": {
@@ -2150,28 +2228,12 @@ export async function webInvoke<T>(
         expires_at_ms: created.expires_at_ms,
       };
       return {
-        qr_id: created.qr_id,
-        qr_uri: qrUri,
-        expires_at_ms: created.expires_at_ms,
-        status: "pending",
-        scanner_email: null,
-        scanner_name: null,
-        trust_mode: "trusted",
-        idle_timeout_mins: 30,
-        session: null,
-        lan_only: false,
-        cloud_error: null,
-      } satisfies DesktopQrLoginChallengeView as unknown as T;
-    }
-
-    case "poll_desktop_qr_login": {
-      const qrId = String(args.qrId ?? "");
-      if (!activeQrChallenge || activeQrChallenge.qr_id !== qrId) {
-        return {
-          qr_id: qrId,
-          qr_uri: "",
-          expires_at_ms: 0,
-          status: "expired",
+        handled: true,
+        value: {
+          qr_id: created.qr_id,
+          qr_uri: qrUri,
+          expires_at_ms: created.expires_at_ms,
+          status: "pending",
           scanner_email: null,
           scanner_name: null,
           trust_mode: "trusted",
@@ -2179,7 +2241,29 @@ export async function webInvoke<T>(
           session: null,
           lan_only: false,
           cloud_error: null,
-        } satisfies DesktopQrLoginChallengeView as unknown as T;
+        } satisfies DesktopQrLoginChallengeView as unknown as T,
+      };
+    }
+
+    case "poll_desktop_qr_login": {
+      const qrId = String(args.qrId ?? "");
+      if (!activeQrChallenge || activeQrChallenge.qr_id !== qrId) {
+        return {
+          handled: true,
+          value: {
+            qr_id: qrId,
+            qr_uri: "",
+            expires_at_ms: 0,
+            status: "expired",
+            scanner_email: null,
+            scanner_name: null,
+            trust_mode: "trusted",
+            idle_timeout_mins: 30,
+            session: null,
+            lan_only: false,
+            cloud_error: null,
+          } satisfies DesktopQrLoginChallengeView as unknown as T,
+        };
       }
       const st = await cloudFetchJson<{
         status: string;
@@ -2204,18 +2288,388 @@ export async function webInvoke<T>(
         activeQrChallenge = null;
       }
       return {
-        qr_id: qrId,
-        qr_uri: activeQrChallenge?.qr_uri ?? "",
-        expires_at_ms: activeQrChallenge?.expires_at_ms ?? Date.now(),
-        status: st.status,
-        scanner_email: st.scanner_email ?? null,
-        scanner_name: st.scanner_name ?? null,
-        trust_mode: st.trust_mode ?? "trusted",
-        idle_timeout_mins: st.idle_timeout_mins ?? 30,
-        session,
-        lan_only: false,
-        cloud_error: null,
-      } satisfies DesktopQrLoginChallengeView as unknown as T;
+        handled: true,
+        value: {
+          qr_id: qrId,
+          qr_uri: activeQrChallenge?.qr_uri ?? "",
+          expires_at_ms: activeQrChallenge?.expires_at_ms ?? Date.now(),
+          status: st.status,
+          scanner_email: st.scanner_email ?? null,
+          scanner_name: st.scanner_name ?? null,
+          trust_mode: st.trust_mode ?? "trusted",
+          idle_timeout_mins: st.idle_timeout_mins ?? 30,
+          session,
+          lan_only: false,
+          cloud_error: null,
+        } satisfies DesktopQrLoginChallengeView as unknown as T,
+      };
+    }
+
+    case "list_cloud_mesh_nodes": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) return { handled: true, value: [] as unknown as T };
+      const dev = getOrCreateWebDeviceIdentity();
+      try {
+        const nodes = await cloudFetchJson<MeshNodeSummary[]>(
+          `${cur.cloud_base_url}/v1/mesh/nodes`,
+          {},
+          cur.access_token
+        );
+        const filtered = nodes.filter((n) => n.device_id !== dev.device_id);
+        cachedMeshNodes = filtered;
+        return { handled: true, value: filtered as unknown as T };
+      } catch (err) {
+        if (isAuthRevokedHttpError(err)) {
+          forceSignOutWebSession("unauthorized");
+          return { handled: true, value: [] as unknown as T };
+        }
+        return { handled: true, value: cachedMeshNodes as unknown as T };
+      }
+    }
+
+    case "list_official_relay_nodes": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) return { handled: true, value: [] as unknown as T };
+      try {
+        const filtered = await fetchOfficialRelayNodesWithCaps(
+          cur.cloud_base_url,
+          cur.access_token
+        );
+        return { handled: true, value: filtered as unknown as T };
+      } catch (err) {
+        if (isAuthRevokedHttpError(err)) {
+          forceSignOutWebSession("unauthorized");
+          return { handled: true, value: [] as unknown as T };
+        }
+        return { handled: true, value: cachedOfficialRelayNodes as unknown as T };
+      }
+    }
+
+    case "create_device_enroll_token": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) {
+        throw new Error("unauthorized");
+      }
+      const presetName =
+        typeof args.presetName === "string" && args.presetName.trim().length > 0
+          ? args.presetName.trim()
+          : undefined;
+      const allowMcp = Boolean(args.allowMcp);
+      return {
+        handled: true,
+        value: (await cloudFetchJson(
+          `${cur.cloud_base_url}/v1/mesh/devices/enroll-token`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              preset_name: presetName,
+              ttl_secs: 1800,
+              allow_mcp: allowMcp,
+            }),
+          },
+          cur.access_token
+        )) as unknown as T,
+      };
+    }
+
+    case "remote_sign_out_desktop_device": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) throw new Error("unauthorized");
+      const targetDeviceId = String(args.targetDeviceId ?? "");
+      try {
+        await cloudFetchJson(
+          `${cur.cloud_base_url}/v1/mesh/devices/${encodeURIComponent(targetDeviceId)}/signout`,
+          {
+            method: "POST",
+            body: JSON.stringify({ caller_platform: "web" }),
+          },
+          cur.access_token
+        );
+      } catch (err) {
+        if (isAuthRevokedHttpError(err)) {
+          forceSignOutWebSession("unauthorized");
+        }
+        throw err;
+      }
+      cachedMeshNodes = cachedMeshNodes.filter((n) => n.device_id !== targetDeviceId);
+      return { handled: true, value: undefined as unknown as T };
+    }
+
+    case "smart_connect_mesh_node": {
+      const node = args.node as MeshNodeSummary;
+      const securityPin =
+        typeof args.securityPin === "string" && args.securityPin.trim()
+          ? args.securityPin.trim()
+          : null;
+      const selfHostedRelayId =
+        typeof args.selfHostedRelayId === "string" ? args.selfHostedRelayId : null;
+      const preferredOfficialNodeId =
+        typeof args.preferredOfficialNodeId === "string" ? args.preferredOfficialNodeId : null;
+      const allowOfficialRelayFallback = Boolean(args.allowOfficialRelayFallback);
+      const isMobileTarget =
+        node.node_kind === "android_device" || node.node_kind === "harmony_os_mobile";
+      const view = await openRelayConnectedSession(
+        node.device_id,
+        securityPin,
+        preferredOfficialNodeId,
+        selfHostedRelayId,
+        allowOfficialRelayFallback,
+        isMobileTarget
+      );
+      return { handled: true, value: view as unknown as T };
+    }
+
+    case "connect_cloud_relay_node": {
+      const targetDeviceId = String(args.targetDeviceId ?? "");
+      const securityPin =
+        typeof args.securityPin === "string" && args.securityPin.trim()
+          ? args.securityPin.trim()
+          : null;
+      const preferredOfficialNodeId =
+        typeof args.preferredOfficialNodeId === "string" ? args.preferredOfficialNodeId : null;
+      const view = await openRelayConnectedSession(
+        targetDeviceId,
+        securityPin,
+        preferredOfficialNodeId,
+        null,
+        true,
+        true
+      );
+      return { handled: true, value: view as unknown as T };
+    }
+
+    case "reconnect_host_via_relay": {
+      const hostId = String(args.hostId ?? "");
+      const targetDeviceId = hostTargetDeviceMap.get(hostId) ?? hostId;
+      const securityPin =
+        typeof args.securityPin === "string" && args.securityPin.trim()
+          ? args.securityPin.trim()
+          : null;
+      const allowOfficialRelayFallback = Boolean(args.allowOfficialRelayFallback);
+      const view = await openRelayConnectedSession(
+        targetDeviceId,
+        securityPin,
+        null,
+        null,
+        allowOfficialRelayFallback,
+        false
+      );
+      return { handled: true, value: view as unknown as T };
+    }
+
+    case "fetch_app_changelogs": {
+      const base = normalizeCloudOrigin();
+      const body = await cloudFetchJson<{ items?: PublicChangelogEntry[] }>(
+        `${base}/v1/public/changelogs?product=kuku-remote`
+      ).catch(() => ({ items: [] }));
+      return {
+        handled: true,
+        value: (Array.isArray(body.items) ? body.items : []) as unknown as T,
+      };
+    }
+
+    case "fetch_official_announcements": {
+      const base = normalizeCloudOrigin();
+      const body = await cloudFetchJson<{ items?: ClientAnnouncementItem[] }>(
+        `${base}/v1/public/announcements?product=kuku-remote`
+      );
+      return {
+        handled: true,
+        value: (Array.isArray(body.items) ? body.items : []) as unknown as T,
+      };
+    }
+
+    case "submit_app_feedback": {
+      const base = normalizeCloudOrigin();
+      const payload = args.payload as CloudFeedbackSubmitRequest;
+      const bearer =
+        payload.bind_account === false ? null : (loadWebAuthSession()?.access_token ?? null);
+      return {
+        handled: true,
+        value: (await cloudFetchJson<CloudFeedbackSubmitResponse>(
+          `${base}/v1/feedback/submit`,
+          {
+            method: "POST",
+            body: JSON.stringify(payload),
+          },
+          bearer
+        )) as unknown as T,
+      };
+    }
+
+    case "lookup_app_feedback_tickets": {
+      const base = normalizeCloudOrigin();
+      const tickets = args.tickets as CloudFeedbackLookupTicket[];
+      const bearer = loadWebAuthSession()?.access_token ?? null;
+      const res = await cloudFetchJson<{ items?: CloudFeedbackStatusItem[] }>(
+        `${base}/v1/feedback/lookup`,
+        {
+          method: "POST",
+          body: JSON.stringify({ tickets, claim_to_account: true }),
+        },
+        bearer
+      ).catch(() => ({ items: [] }));
+      return {
+        handled: true,
+        value: (Array.isArray(res.items) ? res.items : []) as unknown as T,
+      };
+    }
+
+    case "followup_app_feedback": {
+      const base = normalizeCloudOrigin();
+      const feedbackId = String(args.feedbackId ?? args.feedback_id ?? "").trim();
+      const payload = args.payload as CloudFeedbackFollowUpRequest;
+      const bearer = loadWebAuthSession()?.access_token ?? null;
+      return {
+        handled: true,
+        value: (await cloudFetchJson<CloudFeedbackFollowUpResponse>(
+          `${base}/v1/feedback/${encodeURIComponent(feedbackId)}/followup`,
+          {
+            method: "POST",
+            body: JSON.stringify(payload),
+          },
+          bearer
+        )) as unknown as T,
+      };
+    }
+
+    case "get_dynamic_network_profile":
+    case "sync_dynamic_network_profile": {
+      const base = normalizeCloudOrigin();
+      const prof = await cloudFetchJson<DynamicNetworkProfile>(
+        `${base}/v1/public/network-profile`
+      ).catch(
+        () =>
+          ({
+            revision: 1,
+            profile_label: "web-wss-default",
+            updated_at_ms: Date.now(),
+            enable_ipv6_direct: false,
+            enable_cgnat_direct: false,
+            enable_stun_discovery: false,
+            stun_servers: [],
+            stun_timeout_ms: 0,
+            enable_udp_hole_punch: false,
+            enable_tcp_simul_open: false,
+            force_relay_only: true,
+            lan_probe_timeout_ms: 0,
+            wan_probe_timeout_ms: 0,
+            lan_head_start_ms: 0,
+            ipv6_head_start_ms: 0,
+            wan_ipv4_head_start_ms: 0,
+            relay_p2p_tiebreak_ms: 0,
+            enable_krp_udp_lan: false,
+            enable_krp_udp_wan: false,
+            enable_relay_udp: false,
+            fec_enabled: false,
+            wan_max_inflight_kb: 512,
+            lan_default_fps: 60,
+            wan_p2p_default_fps: 60,
+            relay_default_fps: 60,
+            lan_auto_bitrate_kbps: 50000,
+            wan_p2p_auto_bitrate_kbps: 24000,
+            relay_auto_bitrate_kbps: 10000,
+            wan_max_height_px: 1440,
+            relay_max_height_px: 1440,
+            multi_viewer_fps_cap: 60,
+            win_prefer_hw_mft: true,
+          }) satisfies DynamicNetworkProfile
+      );
+      return { handled: true, value: prof as unknown as T };
+    }
+
+    default:
+      return { handled: false };
+  }
+}
+
+export async function webInvoke<T>(
+  cmd: string,
+  args: Record<string, unknown> = {}
+): Promise<T> {
+  if (CLOUD_COMPILED_IN) {
+    // Lazily keep `/v1/signal` alive whenever user is signed in
+    if (loadWebAuthSession()?.access_token) {
+      ensureSignalSocketConnected();
+    }
+    const cloudResult = await tryInvokeCloudCommand<T>(cmd, args);
+    if (cloudResult.handled) {
+      return cloudResult.value;
+    }
+  }
+
+  switch (cmd) {
+    case "get_hot_ui_boot_descriptor": {
+      return {
+        active: false,
+        version: WEB_APP_VERSION,
+        nativeVersion: WEB_APP_VERSION,
+        baseUrl: "",
+        entryJs: "",
+        cssFiles: [],
+      } as unknown as T;
+    }
+
+    case "confirm_hot_ui_healthy":
+    case "report_hot_ui_boot_failure":
+    case "confirm_app_boot_healthy":
+    case "dismiss_auto_rollback_notice":
+    case "set_mobile_system_bar_theme":
+    case "set_mobile_keep_screen_awake":
+    case "trigger_mobile_haptic":
+    case "set_host_guard_collapsed":
+    case "move_host_guard_window":
+      return undefined as unknown as T;
+
+    case "get_ota_rollback_status":
+      return {
+        canRollback: false,
+        track: null,
+        fromVersion: null,
+        toVersion: null,
+        fromSource: null,
+        updatedAtMs: null,
+        allowRollback: true,
+        suppressedVersions: [],
+        autoRollbackNotice: null,
+        hasPendingFeedback: false,
+      } as unknown as T;
+
+    case "flush_pending_rollback_feedback":
+      return null as unknown as T;
+
+    case "get_remote_frame_ws_port":
+      return 0 as unknown as T;
+
+    case "issue_remote_frame_ws_ticket":
+      return { port: 0, ticket: "" } as unknown as T;
+
+    case "get_build_flavor_info": {
+      const sess = loadWebAuthSession();
+      const info: BuildFlavorInfo = {
+        app_version: WEB_APP_VERSION,
+        flavor: "controller",
+        application_id: "com.kukuvm.remote.web",
+        supports_controller_ui: true,
+        supports_agent_target: false,
+        supports_cloud: CLOUD_COMPILED_IN,
+        supports_trackpad_gestures: true,
+        os_platform: "web",
+        policy: sess?.policy ?? PIONEER_FREE_POLICY,
+      };
+      return info as unknown as T;
+    }
+
+    case "get_account_session": {
+      return buildAccountSessionView(loadWebAuthSession()) as unknown as T;
+    }
+
+    case "sign_out_account":
+    case "expire_temporary_session": {
+      saveWebAuthSession(null);
+      cachedMeshNodes = [];
+      cachedOfficialRelayNodes = [];
+      return buildAccountSessionView(null) as unknown as T;
     }
 
     case "get_ui_preferences": {
@@ -2314,92 +2768,9 @@ export async function webInvoke<T>(
     case "update_p2p_port_settings":
       throw new Error("unsupported_in_web_controller");
 
-    case "list_cloud_mesh_nodes": {
-      const cur = loadWebAuthSession();
-      if (!cur?.access_token) return [] as unknown as T;
-      const dev = getOrCreateWebDeviceIdentity();
-      try {
-        const nodes = await cloudFetchJson<MeshNodeSummary[]>(
-          `${cur.cloud_base_url}/v1/mesh/nodes`,
-          {},
-          cur.access_token
-        );
-        const filtered = nodes.filter((n) => n.device_id !== dev.device_id);
-        cachedMeshNodes = filtered;
-        return filtered as unknown as T;
-      } catch (err) {
-        if (isAuthRevokedHttpError(err)) {
-          forceSignOutWebSession("unauthorized");
-          return [] as unknown as T;
-        }
-        return cachedMeshNodes as unknown as T;
-      }
-    }
-
-    case "list_official_relay_nodes": {
-      const cur = loadWebAuthSession();
-      if (!cur?.access_token) return [] as unknown as T;
-      try {
-        const filtered = await fetchOfficialRelayNodesWithCaps(
-          cur.cloud_base_url,
-          cur.access_token
-        );
-        return filtered as unknown as T;
-      } catch (err) {
-        if (isAuthRevokedHttpError(err)) {
-          forceSignOutWebSession("unauthorized");
-          return [] as unknown as T;
-        }
-        return cachedOfficialRelayNodes as unknown as T;
-      }
-    }
-
-    case "create_device_enroll_token": {
-      const cur = loadWebAuthSession();
-      if (!cur?.access_token) {
-        throw new Error("unauthorized");
-      }
-      const presetName =
-        typeof args.presetName === "string" && args.presetName.trim().length > 0
-          ? args.presetName.trim()
-          : undefined;
-      const allowMcp = Boolean(args.allowMcp);
-      return (await cloudFetchJson(
-        `${cur.cloud_base_url}/v1/mesh/devices/enroll-token`,
-        {
-          method: "POST",
-          body: JSON.stringify({
-            preset_name: presetName,
-            ttl_secs: 1800,
-            allow_mcp: allowMcp,
-          }),
-        },
-        cur.access_token
-      )) as unknown as T;
-    }
-
-    case "remote_sign_out_desktop_device": {
-      const cur = loadWebAuthSession();
-      if (!cur?.access_token) throw new Error("unauthorized");
-      const targetDeviceId = String(args.targetDeviceId ?? "");
-      try {
-        await cloudFetchJson(
-          `${cur.cloud_base_url}/v1/mesh/devices/${encodeURIComponent(targetDeviceId)}/signout`,
-          {
-            method: "POST",
-            body: JSON.stringify({ caller_platform: "web" }),
-          },
-          cur.access_token
-        );
-      } catch (err) {
-        if (isAuthRevokedHttpError(err)) {
-          forceSignOutWebSession("unauthorized");
-        }
-        throw err;
-      }
-      cachedMeshNodes = cachedMeshNodes.filter((n) => n.device_id !== targetDeviceId);
-      return undefined as unknown as T;
-    }
+    case "list_cloud_mesh_nodes":
+    case "list_official_relay_nodes":
+      return [] as unknown as T;
 
     case "list_self_hosted_relays": {
       return loadSelfHostedRelays() as unknown as T;
@@ -2421,6 +2792,7 @@ export async function webInvoke<T>(
         String(args.name ?? "").trim() ||
         (linkMode === "auto" ? endpoints.wsUrl : endpoints.httpsUrl);
       const list = loadSelfHostedRelays();
+      const accessToken = validateSelfHostedAccessKeyWeb(args.accessToken);
       const next: SelfHostedRelayNode = {
         id: `sh-${crypto.randomUUID().slice(0, 8)}`,
         name,
@@ -2428,13 +2800,10 @@ export async function webInvoke<T>(
         https_url: endpoints.httpsUrl,
         connection_mode: connectionMode,
         link_mode: linkMode,
-        access_token:
-          typeof args.accessToken === "string" && args.accessToken.trim()
-            ? args.accessToken.trim()
-            : null,
+        access_token: accessToken,
         server_pubkey_hex:
           typeof args.serverPubkeyHex === "string" && args.serverPubkeyHex.trim()
-            ? args.serverPubkeyHex.trim()
+            ? args.serverPubkeyHex.trim().toLowerCase()
             : null,
         updated_at_ms: Date.now(),
       };
@@ -2465,13 +2834,15 @@ export async function webInvoke<T>(
             ? args.linkMode
             : item.link_mode ?? "auto";
         const nextToken = args.clearAccessToken
-          ? null
+          ? (() => {
+              throw new Error("SELF_HOSTED_KEY_REQUIRED: Access key is required (at least 8 characters)");
+            })()
           : typeof args.accessToken === "string" && args.accessToken.trim()
-            ? args.accessToken.trim()
+            ? validateSelfHostedAccessKeyWeb(args.accessToken)
             : item.access_token ?? null;
         const nextPubkey =
           typeof args.serverPubkeyHex === "string"
-            ? args.serverPubkeyHex.trim() || null
+            ? args.serverPubkeyHex.trim().toLowerCase() || null
             : item.server_pubkey_hex ?? null;
         return {
           ...item,
@@ -2564,58 +2935,147 @@ export async function webInvoke<T>(
       return saveSelfHostedRelays(loadSelfHostedRelays().filter((n) => n.id !== id)) as unknown as T;
     }
 
+    case "probe_self_hosted_relay": {
+      const reqId = typeof args.id === "string" ? args.id.trim() : "";
+      const savedNode = reqId
+        ? loadSelfHostedRelays().find((n) => n.id === reqId) ?? null
+        : null;
+      const rawUrl =
+        (typeof args.wsUrl === "string" && args.wsUrl.trim()) ||
+        savedNode?.ws_url ||
+        "";
+      const endpoints = normalizeBrowserRelayEndpoints(rawUrl);
+      const expectedPkRaw =
+        typeof args.serverPubkeyHex === "string" && args.serverPubkeyHex.trim()
+          ? args.serverPubkeyHex.trim().toLowerCase()
+          : savedNode?.server_pubkey_hex?.trim().toLowerCase() || null;
+      const started = typeof performance !== "undefined" ? performance.now() : Date.now();
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 5000);
+      let healthData: Record<string, unknown> = {};
+      let ok = false;
+      let status = 0;
+      try {
+        const resp = await fetch(`${endpoints.httpsUrl}/healthz`, {
+          method: "GET",
+          signal: ctrl.signal,
+          cache: "no-store",
+        });
+        status = resp.status;
+        ok = resp.ok;
+        if (ok) {
+          healthData = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+      if (!ok) {
+        throw new Error(`SELF_HOSTED_PROBE_FAILED: HTTP ${status || "network_error"}`);
+      }
+      const elapsed = Math.max(
+        1,
+        Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - started)
+      );
+      const rawServerPk =
+        (typeof healthData.server_pubkey_hex === "string" && healthData.server_pubkey_hex) ||
+        (typeof healthData.pubkey_hex === "string" && healthData.pubkey_hex) ||
+        null;
+      const serverPk = rawServerPk ? rawServerPk.trim().toLowerCase() : null;
+      if (expectedPkRaw && serverPk && serverPk !== expectedPkRaw) {
+        throw new Error(
+          `SELF_HOSTED_PUBKEY_MISMATCH: Relay server public key does not match pinned key (${serverPk.slice(0, 12)} != ${expectedPkRaw.slice(0, 12)})`
+        );
+      }
+      const result: SelfHostedRelayProbeResult = {
+        reachable: true,
+        rtt_ms: elapsed,
+        server_version:
+          typeof healthData.version === "string"
+            ? healthData.version
+            : typeof healthData.server_version === "string"
+              ? healthData.server_version
+              : null,
+        protocol_version:
+          typeof healthData.protocol_version === "number" ? healthData.protocol_version : null,
+        relay_mode:
+          typeof healthData.relay_mode === "string"
+            ? healthData.relay_mode
+            : typeof healthData.mode === "string"
+              ? healthData.mode
+              : null,
+        server_pubkey_hex: serverPk,
+        pubkey_verified: Boolean(expectedPkRaw && serverPk && serverPk === expectedPkRaw),
+        observed_ip: typeof healthData.observed_ip === "string" ? healthData.observed_ip : null,
+      };
+      return result as unknown as T;
+    }
+
     case "get_private_cloud_config": {
-      const cfg = loadPrivateCloudConfig();
+      const uiPrefs = loadWebUiPreferences();
+      const active = resolveActiveWebSelfHostedRelay(null, uiPrefs);
       const dev = getOrCreateWebDeviceIdentity();
+      const hasKey = Boolean(active?.access_token && active.access_token.trim());
+      const pubkeyPinned = Boolean(active?.server_pubkey_hex && active.server_pubkey_hex.trim());
       return {
-        enabled: Boolean(cfg.ws_url),
-        ws_url: cfg.ws_url,
-        has_key: Boolean(cfg.access_key),
+        enabled: Boolean(active && hasKey),
+        ws_url: active?.ws_url ?? "",
+        has_key: hasKey,
         peer_code: await deriveDeterministicPeerCode(dev.device_id),
         device_id: dev.device_id,
+        relay_node_id: active?.id ?? null,
+        node_name: active?.name ?? null,
+        connection_state: !active ? "disabled" : hasKey ? "online" : "degraded",
+        last_error:
+          active && !hasKey ? "Missing self-hosted relay Access Key (at least 8 characters)" : null,
+        server_pubkey_hex: active?.server_pubkey_hex ?? null,
+        pubkey_pinned: pubkeyPinned,
+        mobile_controller_only: false,
       } satisfies PrivateCloudStatusView as unknown as T;
     }
 
     case "set_private_cloud_config": {
       const endpoints = normalizeBrowserRelayEndpoints(String(args.nodeAddr ?? ""));
-      const accessKey =
-        typeof args.accessKey === "string" && args.accessKey.trim()
-          ? args.accessKey.trim()
-          : null;
-      savePrivateCloudConfig({
-        ws_url: endpoints.wsUrl,
-        https_url: endpoints.httpsUrl,
-        link_mode: endpoints.enteredAsHttps ? "https_stream" : "auto",
-        access_key: accessKey,
-      });
+      const accessKey = validateSelfHostedAccessKeyWeb(args.accessKey);
+      const list = loadSelfHostedRelays();
+      const now = Date.now();
+      let targetId: string;
+      const idx = list.findIndex((n) => n.ws_url === endpoints.wsUrl);
+      if (idx >= 0) {
+        targetId = list[idx].id;
+        list[idx] = {
+          ...list[idx],
+          https_url: endpoints.httpsUrl,
+          access_token: accessKey,
+          updated_at_ms: now,
+        };
+      } else {
+        targetId = `sh-${crypto.randomUUID().slice(0, 8)}`;
+        list.push({
+          id: targetId,
+          name: endpoints.wsUrl,
+          ws_url: endpoints.wsUrl,
+          https_url: endpoints.httpsUrl,
+          connection_mode: "auto",
+          link_mode: endpoints.enteredAsHttps ? "https_stream" : "auto",
+          access_token: accessKey,
+          server_pubkey_hex: null,
+          updated_at_ms: now,
+        });
+      }
+      saveSelfHostedRelays(list);
+      savePrivateCloudConfig(null);
+      saveWebUiPreferences({ preferred_self_hosted_relay_id: targetId });
       return webInvoke<T>("get_private_cloud_config");
     }
 
     case "clear_private_cloud_config": {
       savePrivateCloudConfig(null);
+      saveWebUiPreferences({ preferred_self_hosted_relay_id: WEB_OFFICIAL_RELAY_OVERRIDE_ID });
       return webInvoke<T>("get_private_cloud_config");
     }
 
     case "list_private_cloud_peers": {
-      const cfg = loadPrivateCloudConfig();
-      if (!cfg.ws_url) return [] as unknown as T;
-      const httpBase = cfg.ws_url.replace(/^wss:\/\//i, "https://").replace(/^ws:\/\//i, "http://");
-      const qs = `?token=${encodeURIComponent(cfg.access_key ?? "")}`;
-      try {
-        const res = await cloudFetchJson<{ peers?: MeshNodeSummary[] }>(
-          `${httpBase}/v1/self-hosted/peers${qs}`
-        );
-        return (Array.isArray(res.peers) ? res.peers : []) as unknown as T;
-      } catch {
-        try {
-          const resLegacy = await cloudFetchJson<{ peers?: MeshNodeSummary[] }>(
-            `${httpBase}/v1/peers${qs}`
-          );
-          return (Array.isArray(resLegacy.peers) ? resLegacy.peers : []) as unknown as T;
-        } catch {
-          return [] as unknown as T;
-        }
-      }
+      return [] as unknown as T;
     }
 
     case "connect_private_cloud_peer_id": {
@@ -2627,7 +3087,7 @@ export async function webInvoke<T>(
         rawPeerId: String(args.peerId ?? ""),
         selfDeviceId: dev.device_id,
         selfPeerCode,
-        signedIn: Boolean(sess?.access_token),
+        signedIn: CLOUD_COMPILED_IN && Boolean(sess?.access_token),
         privateCloud: loadPrivateCloudConfig(),
         savedRelays: loadSelfHostedRelays(),
         preferredSelfHostedRelayId: uiPrefs.preferred_self_hosted_relay_id,
@@ -2637,6 +3097,9 @@ export async function webInvoke<T>(
       }
       const securityPin = typeof args.securityPin === "string" ? args.securityPin : null;
       if (plan.kind === "official_then_optional_private") {
+        if (!CLOUD_COMPILED_IN) {
+          throw new Error(CLOUD_DISABLED_ERROR);
+        }
         let matched: MeshNodeSummary | null = null;
         try {
           matched = await cloudFetchJson<MeshNodeSummary>(
@@ -2668,13 +3131,15 @@ export async function webInvoke<T>(
         if (matched.device_id === dev.device_id) {
           throw new Error("SELF_CONNECTION_FORBIDDEN");
         }
+        const isMobileTarget =
+          matched.node_kind === "android_device" || matched.node_kind === "harmony_os_mobile";
         const view = await openRelayConnectedSession(
           matched.device_id,
           securityPin,
           null,
           null,
           false,
-          false
+          isMobileTarget
         );
         await upsertWebBookmark({
           host_id: view.host_id,
@@ -2756,47 +3221,6 @@ export async function webInvoke<T>(
       return connected.view as unknown as T;
     }
 
-    case "smart_connect_mesh_node": {
-      const node = args.node as MeshNodeSummary;
-      const securityPin =
-        typeof args.securityPin === "string" && args.securityPin.trim()
-          ? args.securityPin.trim()
-          : null;
-      const selfHostedRelayId =
-        typeof args.selfHostedRelayId === "string" ? args.selfHostedRelayId : null;
-      const preferredOfficialNodeId =
-        typeof args.preferredOfficialNodeId === "string" ? args.preferredOfficialNodeId : null;
-      const allowOfficialRelayFallback = Boolean(args.allowOfficialRelayFallback);
-      const view = await openRelayConnectedSession(
-        node.device_id,
-        securityPin,
-        preferredOfficialNodeId,
-        selfHostedRelayId,
-        allowOfficialRelayFallback,
-        false
-      );
-      return view as unknown as T;
-    }
-
-    case "connect_cloud_relay_node": {
-      const targetDeviceId = String(args.targetDeviceId ?? "");
-      const securityPin =
-        typeof args.securityPin === "string" && args.securityPin.trim()
-          ? args.securityPin.trim()
-          : null;
-      const preferredOfficialNodeId =
-        typeof args.preferredOfficialNodeId === "string" ? args.preferredOfficialNodeId : null;
-      const view = await openRelayConnectedSession(
-        targetDeviceId,
-        securityPin,
-        preferredOfficialNodeId,
-        null,
-        true,
-        true
-      );
-      return view as unknown as T;
-    }
-
     case "connect_remote_host": {
       const rawAddr = String(args.addr ?? "").trim();
       const isHttpRelayUrl = rawAddr.includes("/v1/relay-http/");
@@ -2858,25 +3282,6 @@ export async function webInvoke<T>(
       return connected.view as unknown as T;
     }
 
-    case "reconnect_host_via_relay": {
-      const hostId = String(args.hostId ?? "");
-      const targetDeviceId = hostTargetDeviceMap.get(hostId) ?? hostId;
-      const securityPin =
-        typeof args.securityPin === "string" && args.securityPin.trim()
-          ? args.securityPin.trim()
-          : null;
-      const allowOfficialRelayFallback = Boolean(args.allowOfficialRelayFallback);
-      const view = await openRelayConnectedSession(
-        targetDeviceId,
-        securityPin,
-        null,
-        null,
-        allowOfficialRelayFallback,
-        false
-      );
-      return view as unknown as T;
-    }
-
     case "try_silent_upgrade_connection":
       return null as unknown as T;
 
@@ -2931,7 +3336,9 @@ export async function webInvoke<T>(
       if (typeof args.evictHostId === "string" && args.evictHostId) {
         await callWorker("disconnect", { hostId: args.evictHostId }).catch(() => {});
       }
-      ensureSignalSocketConnected();
+      if (CLOUD_COMPILED_IN) {
+        ensureSignalSocketConnected();
+      }
       return true as unknown as T;
     }
 
@@ -3389,66 +3796,10 @@ export async function webInvoke<T>(
       return undefined as unknown as T;
     }
 
-    case "fetch_app_changelogs": {
-      const base = normalizeCloudOrigin();
-      const body = await cloudFetchJson<{ items?: PublicChangelogEntry[] }>(
-        `${base}/v1/public/changelogs?product=kuku-remote`
-      ).catch(() => ({ items: [] }));
-      return (Array.isArray(body.items) ? body.items : []) as unknown as T;
-    }
-
-    case "fetch_official_announcements": {
-      const base = normalizeCloudOrigin();
-      const body = await cloudFetchJson<{ items?: ClientAnnouncementItem[] }>(
-        `${base}/v1/public/announcements?product=kuku-remote`
-      );
-      return (Array.isArray(body.items) ? body.items : []) as unknown as T;
-    }
-
-    case "submit_app_feedback": {
-      const base = normalizeCloudOrigin();
-      const payload = args.payload as CloudFeedbackSubmitRequest;
-      const bearer =
-        payload.bind_account === false ? null : (loadWebAuthSession()?.access_token ?? null);
-      return (await cloudFetchJson<CloudFeedbackSubmitResponse>(
-        `${base}/v1/feedback/submit`,
-        {
-          method: "POST",
-          body: JSON.stringify(payload),
-        },
-        bearer
-      )) as unknown as T;
-    }
-
-    case "lookup_app_feedback_tickets": {
-      const base = normalizeCloudOrigin();
-      const tickets = args.tickets as CloudFeedbackLookupTicket[];
-      const bearer = loadWebAuthSession()?.access_token ?? null;
-      const res = await cloudFetchJson<{ items?: CloudFeedbackStatusItem[] }>(
-        `${base}/v1/feedback/lookup`,
-        {
-          method: "POST",
-          body: JSON.stringify({ tickets, claim_to_account: true }),
-        },
-        bearer
-      ).catch(() => ({ items: [] }));
-      return (Array.isArray(res.items) ? res.items : []) as unknown as T;
-    }
-
-    case "followup_app_feedback": {
-      const base = normalizeCloudOrigin();
-      const feedbackId = String(args.feedbackId ?? args.feedback_id ?? "").trim();
-      const payload = args.payload as CloudFeedbackFollowUpRequest;
-      const bearer = loadWebAuthSession()?.access_token ?? null;
-      return (await cloudFetchJson<CloudFeedbackFollowUpResponse>(
-        `${base}/v1/feedback/${encodeURIComponent(feedbackId)}/followup`,
-        {
-          method: "POST",
-          body: JSON.stringify(payload),
-        },
-        bearer
-      )) as unknown as T;
-    }
+    case "fetch_app_changelogs":
+    case "fetch_official_announcements":
+    case "lookup_app_feedback_tickets":
+      return [] as unknown as T;
 
     case "get_diagnostic_log_snapshot": {
       const maxLines = Number(args.maxLines ?? 250);
@@ -3639,49 +3990,44 @@ export async function webInvoke<T>(
         detail: "Unsupported in Web Controller mode",
       } as unknown as T;
 
-    case "get_dynamic_network_profile":
-    case "sync_dynamic_network_profile": {
-      const base = normalizeCloudOrigin();
-      const prof = await cloudFetchJson<DynamicNetworkProfile>(
-        `${base}/v1/public/network-profile`
-      ).catch(
-        () =>
-          ({
-            revision: 1,
-            profile_label: "web-wss-default",
-            updated_at_ms: Date.now(),
-            enable_ipv6_direct: false,
-            enable_cgnat_direct: false,
-            enable_stun_discovery: false,
-            stun_servers: [],
-            stun_timeout_ms: 0,
-            enable_udp_hole_punch: false,
-            enable_tcp_simul_open: false,
-            force_relay_only: true,
-            lan_probe_timeout_ms: 0,
-            wan_probe_timeout_ms: 0,
-            lan_head_start_ms: 0,
-            ipv6_head_start_ms: 0,
-            wan_ipv4_head_start_ms: 0,
-            relay_p2p_tiebreak_ms: 0,
-            enable_krp_udp_lan: false,
-            enable_krp_udp_wan: false,
-            enable_relay_udp: false,
-            fec_enabled: false,
-            wan_max_inflight_kb: 512,
-            lan_default_fps: 60,
-            wan_p2p_default_fps: 60,
-            relay_default_fps: 60,
-            lan_auto_bitrate_kbps: 50000,
-            wan_p2p_auto_bitrate_kbps: 24000,
-            relay_auto_bitrate_kbps: 10000,
-            wan_max_height_px: 1440,
-            relay_max_height_px: 1440,
-            multi_viewer_fps_cap: 60,
-            win_prefer_hw_mft: true,
-          }) satisfies DynamicNetworkProfile
-      );
-      return prof as unknown as T;
+    case "sync_dynamic_network_profile":
+      throw new Error(CLOUD_DISABLED_ERROR);
+
+    case "get_dynamic_network_profile": {
+      return {
+        revision: 1,
+        profile_label: "web-wss-default",
+        updated_at_ms: Date.now(),
+        enable_ipv6_direct: false,
+        enable_cgnat_direct: false,
+        enable_stun_discovery: false,
+        stun_servers: [],
+        stun_timeout_ms: 0,
+        enable_udp_hole_punch: false,
+        enable_tcp_simul_open: false,
+        force_relay_only: true,
+        lan_probe_timeout_ms: 0,
+        wan_probe_timeout_ms: 0,
+        lan_head_start_ms: 0,
+        ipv6_head_start_ms: 0,
+        wan_ipv4_head_start_ms: 0,
+        relay_p2p_tiebreak_ms: 0,
+        enable_krp_udp_lan: false,
+        enable_krp_udp_wan: false,
+        enable_relay_udp: false,
+        fec_enabled: false,
+        wan_max_inflight_kb: 512,
+        lan_default_fps: 60,
+        wan_p2p_default_fps: 60,
+        relay_default_fps: 60,
+        lan_auto_bitrate_kbps: 50000,
+        wan_p2p_auto_bitrate_kbps: 24000,
+        relay_auto_bitrate_kbps: 10000,
+        wan_max_height_px: 1440,
+        relay_max_height_px: 1440,
+        multi_viewer_fps_cap: 60,
+        win_prefer_hw_mft: true,
+      } satisfies DynamicNetworkProfile as unknown as T;
     }
 
     case "open_external_url": {

@@ -24,7 +24,6 @@ import {
   resolveActiveWebSelfHostedRelayFromParts,
   resolveWebPeerConnectPlan,
   WEB_OFFICIAL_RELAY_OVERRIDE_ID,
-  WEB_PRIVATE_CLOUD_RELAY_ID,
 } from "./webRelayRouting.ts";
 
 function sampleNode(overrides: Partial<SelfHostedRelayNode> = {}): SelfHostedRelayNode {
@@ -42,35 +41,16 @@ function sampleNode(overrides: Partial<SelfHostedRelayNode> = {}): SelfHostedRel
 }
 
 await describe("webRelayRouting", async () => {
-  await it("falls back to Private Cloud config when saved self-hosted list is empty", () => {
-    const resolved = resolveActiveWebSelfHostedRelayFromParts(
-      [],
-      {
-        ws_url: "wss://relay.home.example:17690",
-        https_url: "https://relay.home.example:17690",
-        link_mode: "https_stream",
-        access_key: "my-private-key",
-      },
-      null,
-      null
-    );
-    assert.ok(resolved);
-    assert.equal(resolved.id, WEB_PRIVATE_CLOUD_RELAY_ID);
-    assert.equal(resolved.ws_url, "wss://relay.home.example:17690");
-    assert.equal(resolved.https_url, "https://relay.home.example:17690");
-    assert.equal(resolved.link_mode, "https_stream");
-    assert.equal(resolved.access_token, "my-private-key");
+  await it("returns null when saved self-hosted relay list is empty", () => {
+    const resolved = resolveActiveWebSelfHostedRelayFromParts([], null, null, null);
+    assert.equal(resolved, null);
   });
 
-  await it("honors __official__ override even when saved nodes and Private Cloud are configured", () => {
-    const privateCfg = {
-      ws_url: "wss://relay.home.example:17690",
-      access_key: "my-private-key",
-    };
+  await it("honors __official__ override even when saved nodes are configured", () => {
     assert.equal(
       resolveActiveWebSelfHostedRelayFromParts(
         [sampleNode()],
-        privateCfg,
+        null,
         WEB_OFFICIAL_RELAY_OVERRIDE_ID,
         null
       ),
@@ -78,8 +58,8 @@ await describe("webRelayRouting", async () => {
     );
     assert.equal(
       resolveActiveWebSelfHostedRelayFromParts(
-        [],
-        privateCfg,
+        [sampleNode()],
+        null,
         null,
         WEB_OFFICIAL_RELAY_OVERRIDE_ID
       ),
@@ -87,35 +67,31 @@ await describe("webRelayRouting", async () => {
     );
   });
 
-  await it("prefers explicit private-cloud selection over saved nodes, and saved nodes by default", () => {
+  await it("maps legacy private-cloud preference and selects keyed saved nodes by default", () => {
     const node = sampleNode();
-    const privateCfg = {
-      ws_url: "wss://relay.home.example:17690",
-      access_key: "my-private-key",
-    };
-    const explicitPrivate = resolveActiveWebSelfHostedRelayFromParts(
+    const mappedLegacy = resolveActiveWebSelfHostedRelayFromParts(
       [node],
-      privateCfg,
-      WEB_PRIVATE_CLOUD_RELAY_ID,
+      null,
+      "private-cloud",
       null
     );
-    assert.equal(explicitPrivate?.id, WEB_PRIVATE_CLOUD_RELAY_ID);
+    assert.equal(mappedLegacy?.id, "sh-1");
 
     const defaultSaved = resolveActiveWebSelfHostedRelayFromParts(
-      [node],
-      privateCfg,
+      [sampleNode({ id: "sh-nokey", access_token: null }), node],
+      null,
       null,
       null
     );
     assert.equal(defaultSaved?.id, "sh-1");
 
-    const keylessSaved = resolveActiveWebSelfHostedRelayFromParts(
-      [sampleNode({ id: "sh-nokey", access_token: null })],
-      privateCfg,
+    const explicitId = resolveActiveWebSelfHostedRelayFromParts(
+      [sampleNode({ id: "sh-nokey", access_token: null }), node],
       null,
+      "sh-nokey",
       null
     );
-    assert.equal(keylessSaved?.id, "sh-nokey");
+    assert.equal(explicitId?.id, "sh-nokey");
   });
 
   await it("builds bare host relay URL without duplicate role/token query params", () => {
@@ -197,17 +173,17 @@ await describe("webRelayRouting", async () => {
       assert.equal(signedInNoPrivate.fallbackRelay, null);
     }
 
-    const signedInWithPrivate = resolveWebPeerConnectPlan({
+    const signedInWithSaved = resolveWebPeerConnectPlan({
       rawPeerId: "384 920 174",
       selfDeviceId: "web-self",
       selfPeerCode: "111222333",
       signedIn: true,
-      privateCloud: { ws_url: "wss://relay.home.example:17690", access_key: "key-1" },
-      savedRelays: [],
+      privateCloud: null,
+      savedRelays: [sampleNode({ ws_url: "wss://relay.home.example:17690", access_token: "key-12345" })],
     });
-    assert.equal(signedInWithPrivate.kind, "official_then_optional_private");
-    if (signedInWithPrivate.kind === "official_then_optional_private") {
-      assert.equal(signedInWithPrivate.fallbackRelay?.wsUrl, "wss://relay.home.example:17690");
+    assert.equal(signedInWithSaved.kind, "official_then_optional_private");
+    if (signedInWithSaved.kind === "official_then_optional_private") {
+      assert.equal(signedInWithSaved.fallbackRelay?.wsUrl, "wss://relay.home.example:17690");
     }
 
     const unauthNoRelay = resolveWebPeerConnectPlan({

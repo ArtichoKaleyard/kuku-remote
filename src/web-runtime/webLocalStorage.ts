@@ -32,7 +32,12 @@ const IDB_DB_NAME = "kuku_web_keystore_v1";
 const IDB_STORE_NAME = "keys";
 const IDB_MASTER_KEY_ID = "pin_vault_aes_gcm_256";
 
-export const DEFAULT_CONTROL_REMOTE_URL = "https://control-remote.kukuvm.com";
+declare const __KUKU_CLOUD_ENABLED__: boolean | undefined;
+
+export const DEFAULT_CONTROL_REMOTE_URL =
+  typeof __KUKU_CLOUD_ENABLED__ === "undefined" || __KUKU_CLOUD_ENABLED__
+    ? "https://control-remote.kukuvm.com"
+    : "";
 
 export const PIONEER_FREE_POLICY: EntitlementPolicy = {
   plan_id: "pioneer_free",
@@ -464,8 +469,53 @@ export function resetPinnedHostIdentities(hostId?: string): number {
 }
 
 export function loadSelfHostedRelays(): SelfHostedRelayNode[] {
-  const list = readJson<SelfHostedRelayNode[]>(safeGetStorage("local"), KEY_SELF_HOSTED_RELAYS);
-  return Array.isArray(list) ? list : [];
+  const ls = safeGetStorage("local");
+  const rawList = readJson<SelfHostedRelayNode[]>(ls, KEY_SELF_HOSTED_RELAYS);
+  const list = Array.isArray(rawList) ? [...rawList] : [];
+  const legacyRaw = readJson<WebPrivateCloudConfig>(ls, KEY_PRIVATE_CLOUD);
+  if (legacyRaw && typeof legacyRaw.ws_url === "string" && legacyRaw.ws_url.trim()) {
+    const cleanWs = legacyRaw.ws_url.trim().replace(/\/+$/, "");
+    let existing = list.find((n) => n.ws_url.trim().replace(/\/+$/, "") === cleanWs);
+    if (!existing) {
+      const linkMode: RelayLinkMode =
+        legacyRaw.link_mode === "https_stream" || legacyRaw.link_mode === "https_poll"
+          ? legacyRaw.link_mode
+          : "auto";
+      existing = {
+        id: `sh-migrated-${Date.now().toString(36)}`,
+        name: cleanWs,
+        ws_url: cleanWs,
+        https_url: typeof legacyRaw.https_url === "string" ? legacyRaw.https_url : null,
+        connection_mode: "auto",
+        link_mode: linkMode,
+        access_token:
+          typeof legacyRaw.access_key === "string" && legacyRaw.access_key.trim()
+            ? legacyRaw.access_key.trim()
+            : null,
+        server_pubkey_hex: null,
+        updated_at_ms: Date.now(),
+      };
+      list.push(existing);
+      writeJson(ls, KEY_SELF_HOSTED_RELAYS, list);
+    } else if (
+      (!existing.access_token || !existing.access_token.trim()) &&
+      typeof legacyRaw.access_key === "string" &&
+      legacyRaw.access_key.trim()
+    ) {
+      existing.access_token = legacyRaw.access_key.trim();
+      existing.updated_at_ms = Date.now();
+      writeJson(ls, KEY_SELF_HOSTED_RELAYS, list);
+    }
+    const prefs = loadWebUiPreferences();
+    if (
+      !prefs.preferred_self_hosted_relay_id ||
+      prefs.preferred_self_hosted_relay_id === "private-cloud"
+    ) {
+      saveWebUiPreferences({ preferred_self_hosted_relay_id: existing.id });
+    }
+    ls?.removeItem(KEY_PRIVATE_CLOUD);
+  }
+  return list;
 }
 
 export function saveSelfHostedRelays(nodes: SelfHostedRelayNode[]): SelfHostedRelayNode[] {
@@ -474,26 +524,26 @@ export function saveSelfHostedRelays(nodes: SelfHostedRelayNode[]): SelfHostedRe
 }
 
 export function loadPrivateCloudConfig(): WebPrivateCloudConfig {
-  const cfg = readJson<WebPrivateCloudConfig>(safeGetStorage("local"), KEY_PRIVATE_CLOUD);
-  const linkMode: RelayLinkMode =
-    cfg?.link_mode === "https_stream" || cfg?.link_mode === "https_poll"
-      ? cfg.link_mode
-      : "auto";
+  const relays = loadSelfHostedRelays();
+  const prefs = loadWebUiPreferences();
+  const prefId = (prefs.preferred_self_hosted_relay_id ?? "").trim();
+  const active =
+    prefId === "__official__"
+      ? null
+      : (prefId ? relays.find((n) => n.id === prefId) : null) ??
+        relays.find((n) => Boolean(n.access_token && n.access_token.trim())) ??
+        relays[0] ??
+        null;
   return {
-    ws_url: typeof cfg?.ws_url === "string" ? cfg.ws_url : "",
-    https_url: typeof cfg?.https_url === "string" ? cfg.https_url : null,
-    link_mode: linkMode,
-    access_key: typeof cfg?.access_key === "string" ? cfg.access_key : null,
+    ws_url: active?.ws_url ?? "",
+    https_url: active?.https_url ?? null,
+    link_mode: active?.link_mode ?? "auto",
+    access_key: active?.access_token ?? null,
   };
 }
 
-export function savePrivateCloudConfig(cfg: WebPrivateCloudConfig | null): void {
-  const ls = safeGetStorage("local");
-  if (!cfg || !cfg.ws_url.trim()) {
-    ls?.removeItem(KEY_PRIVATE_CLOUD);
-    return;
-  }
-  writeJson(ls, KEY_PRIVATE_CLOUD, cfg);
+export function savePrivateCloudConfig(_cfg: WebPrivateCloudConfig | null): void {
+  safeGetStorage("local")?.removeItem(KEY_PRIVATE_CLOUD);
 }
 
 // =============================================================================

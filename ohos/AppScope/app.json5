@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.kukuvm.remote.hm",
     "vendor": "KuKuVM",
-    "versionCode": 1090011,
-    "versionName": "0.1.9.011",
+    "versionCode": 1090012,
+    "versionName": "0.1.9.012",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }

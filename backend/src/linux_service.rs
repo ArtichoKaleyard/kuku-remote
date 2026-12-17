@@ -567,80 +567,94 @@ fn atomic_copy_to_user_file(from: &Path, to: &Path, owner_uid: u32, owner_gid: u
 
 #[cfg(target_os = "linux")]
 fn sync_cloud_session_back_to_user_dir(sys_dir: &Path) {
-    use std::os::unix::fs::MetadataExt;
+    #[cfg(not(feature = "cloud"))]
+    {
+        let _ = sys_dir;
+    }
+    #[cfg(feature = "cloud")]
+    {
+        use std::os::unix::fs::MetadataExt;
 
-    let Ok(raw) = fs::read_to_string(sys_dir.join(SOURCE_USER_DIR_FILE)) else {
-        return;
-    };
-    let user_dir = PathBuf::from(raw.trim());
-    if !user_dir.is_dir() || user_dir == sys_dir {
-        return;
-    }
-    let Some(sys_sess) = kuku_remote::load_cloud_session(sys_dir) else {
-        return;
-    };
-    let Some(user_sess) = kuku_remote::load_cloud_session(&user_dir) else {
-        let _ = clear_system_dir_cloud_session_direct(sys_dir);
-        return;
-    };
-    if user_sess.lease.user_id != sys_sess.lease.user_id {
-        return;
-    }
-    let owner_uid: u32 = fs::read_to_string(sys_dir.join(OWNER_UID_FILE))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0);
-    let owner_gid: u32 = fs::metadata(&user_dir)
-        .map(|m| m.gid())
-        .unwrap_or(owner_uid);
-    for fname in ["cloud_session.json", "account.json"] {
-        let from = sys_dir.join(fname);
-        if fs::symlink_metadata(&from).is_ok_and(|m| m.file_type().is_file()) {
-            atomic_copy_to_user_file(&from, &user_dir.join(fname), owner_uid, owner_gid);
+        let Ok(raw) = fs::read_to_string(sys_dir.join(SOURCE_USER_DIR_FILE)) else {
+            return;
+        };
+        let user_dir = PathBuf::from(raw.trim());
+        if !user_dir.is_dir() || user_dir == sys_dir {
+            return;
+        }
+        let Some(sys_sess) = kuku_remote::load_cloud_session(sys_dir) else {
+            return;
+        };
+        let Some(user_sess) = kuku_remote::load_cloud_session(&user_dir) else {
+            let _ = clear_system_dir_cloud_session_direct(sys_dir);
+            return;
+        };
+        if user_sess.lease.user_id != sys_sess.lease.user_id {
+            return;
+        }
+        let owner_uid: u32 = fs::read_to_string(sys_dir.join(OWNER_UID_FILE))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let owner_gid: u32 = fs::metadata(&user_dir)
+            .map(|m| m.gid())
+            .unwrap_or(owner_uid);
+        for fname in ["cloud_session.json", "account.json"] {
+            let from = sys_dir.join(fname);
+            if fs::symlink_metadata(&from).is_ok_and(|m| m.file_type().is_file()) {
+                atomic_copy_to_user_file(&from, &user_dir.join(fname), owner_uid, owner_gid);
+            }
         }
     }
 }
 
 #[cfg(target_os = "linux")]
 async fn refresh_linux_headless_session_if_needed(state: &crate::RemoteAppState) {
-    let needs_refresh = state
-        .account
-        .read()
-        .map(|a| !a.signed_in && a.refresh_token.is_some())
-        .unwrap_or(false);
-    if !needs_refresh {
-        return;
-    }
-    let Some(persisted) = kuku_remote::load_cloud_session(&state.data_dir) else {
-        return;
-    };
-    if persisted.refresh_token.trim().is_empty() {
-        return;
-    }
-    let client = kuku_remote::CloudClient::new(&persisted.cloud_base_url);
-    if let Ok(res) = client
-        .refresh_session(&persisted.refresh_token, &state.device_id)
-        .await
+    #[cfg(not(feature = "cloud"))]
     {
-        let updated = kuku_remote::PersistedCloudSession {
-            cloud_base_url: persisted.cloud_base_url.clone(),
-            access_token: res.access_token.clone(),
-            refresh_token: res.refresh_token.clone(),
-            lease: res.lease.clone(),
-        };
-        let _ = kuku_remote::save_cloud_session(&state.data_dir, &updated);
-        if let Ok(mut acc) = state.account.write() {
-            acc.signed_in = true;
-            acc.email = Some(res.lease.email.clone());
-            acc.display_name = Some(res.lease.display_name.clone());
-            acc.cloud_url = Some(persisted.cloud_base_url);
-            acc.device_id = state.device_id.clone();
-            acc.access_token = Some(res.access_token);
-            acc.refresh_token = Some(res.refresh_token);
-            acc.lease = Some(res.lease);
-            acc.policy = res.policy;
+        let _ = state;
+    }
+    #[cfg(feature = "cloud")]
+    {
+        let needs_refresh = state
+            .account
+            .read()
+            .map(|a| !a.signed_in && a.refresh_token.is_some())
+            .unwrap_or(false);
+        if !needs_refresh {
+            return;
         }
-        sync_cloud_session_back_to_user_dir(&state.data_dir);
+        let Some(persisted) = kuku_remote::load_cloud_session(&state.data_dir) else {
+            return;
+        };
+        if persisted.refresh_token.trim().is_empty() {
+            return;
+        }
+        let client = kuku_remote::CloudClient::new(&persisted.cloud_base_url);
+        if let Ok(res) = client
+            .refresh_session(&persisted.refresh_token, &state.device_id)
+            .await
+        {
+            let updated = kuku_remote::PersistedCloudSession {
+                cloud_base_url: persisted.cloud_base_url.clone(),
+                access_token: res.access_token.clone(),
+                refresh_token: res.refresh_token.clone(),
+                lease: res.lease.clone(),
+            };
+            let _ = kuku_remote::save_cloud_session(&state.data_dir, &updated);
+            if let Ok(mut acc) = state.account.write() {
+                acc.signed_in = true;
+                acc.email = Some(res.lease.email.clone());
+                acc.display_name = Some(res.lease.display_name.clone());
+                acc.cloud_url = Some(persisted.cloud_base_url);
+                acc.device_id = state.device_id.clone();
+                acc.access_token = Some(res.access_token);
+                acc.refresh_token = Some(res.refresh_token);
+                acc.lease = Some(res.lease);
+                acc.policy = res.policy;
+            }
+            sync_cloud_session_back_to_user_dir(&state.data_dir);
+        }
     }
 }
 
@@ -796,7 +810,7 @@ pub fn run_linux_prelogin_service() {
             .and_then(|a| a.cloud_url.clone())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
-        let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url).await;
+        crate::cloud_account::refresh_network_profile_if_enabled(&boot_cloud_url).await;
 
         let mut prelogin_hosting_active = false;
         let mut tick: u64 = 0;
@@ -810,7 +824,7 @@ pub fn run_linux_prelogin_service() {
                 if prelogin_hosting_active {
                     sync_cloud_session_back_to_user_dir(&sys_dir);
                     crate::desktop_host::release_all_modifiers();
-                    state.replace_cloud_handle(None);
+                    state.shutdown_cloud();
                     if let Ok(mut sh) = state.standby_sh_shutdown.lock()
                         && let Some(prev) = sh.take()
                     {

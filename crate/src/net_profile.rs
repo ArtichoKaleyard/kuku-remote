@@ -9,7 +9,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(feature = "cloud")]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use kuku_proto::{DynamicNetworkProfile, OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX, SignedCloudEndpointDirective};
 use serde::{Deserialize, Serialize};
@@ -263,6 +265,7 @@ pub fn apply_verified_endpoint_directive(
 
 /// Fetches the latest `DynamicNetworkProfile` from `GET {cloud_base_url}/v1/public/network-profile`
 /// and applies it live in RAM + local disk cache.
+#[cfg(feature = "cloud")]
 pub async fn refresh_network_profile_from_cloud(
     cloud_base_url: &str,
 ) -> Result<DynamicNetworkProfile, String> {

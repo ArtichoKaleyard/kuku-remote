@@ -6,13 +6,18 @@ use std::time::{Duration, Instant};
 
 use cpui::{Key, KeyCode, Mods, Rect, Response, Shortcut, Ui};
 use kuku_proto::{
-    InputAckStatus, MeshNodeSummary, RemoteTargetSummary, SelfHostedRelayNode,
-    StreamQualityPreset, TransportPathKind, VideoFrameAck, VideoFrameCodec,
+    InputAckStatus, RemoteTargetSummary, SelfHostedRelayNode, StreamQualityPreset,
+    TransportPathKind, VideoFrameAck, VideoFrameCodec,
 };
-use kuku_remote::{
-    CloudClient, KrpRemoteClient, SELF_HOSTED_FALLBACK_CONSENT_PREFIX,
-    smart_connect_mesh_node_with_options, smart_connect_self_hosted_peer,
-};
+#[cfg(any(feature = "cloud", test))]
+use kuku_proto::MeshNodeSummary;
+#[cfg(feature = "cloud")]
+use kuku_remote::{CloudClient, smart_connect_mesh_node_with_options};
+#[cfg(all(not(feature = "cloud"), test))]
+use kuku_remote::smart_connect_local_peer;
+#[cfg(any(feature = "cloud", test))]
+use kuku_remote::SELF_HOSTED_FALLBACK_CONSENT_PREFIX;
+use kuku_remote::{KrpRemoteClient, smart_connect_self_hosted_peer_with_mode};
 use kuku_remote_backend::RemoteAppState;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
@@ -193,8 +198,15 @@ pub struct ActiveRemoteSession {
     pub first_ack_logged: bool,
     pub prev_command_held: bool,
     pub prev_shift_held: bool,
+    pub use_local_ime: bool,
+    pub last_click_local_pos: Option<(f32, f32)>,
     pub last_input_ack_gen: u64,
     pub last_input_reject_note: Option<String>,
+}
+
+pub fn default_use_local_ime_for_host_platform(platform: &str) -> bool {
+    let p = platform.trim().to_ascii_lowercase();
+    p.contains("android") || p.contains("ios") || p.contains("harmony")
 }
 
 impl std::fmt::Debug for ActiveRemoteSession {
@@ -241,14 +253,6 @@ pub async fn connect_direct(
     if clean_addr.is_empty() {
         return Err("Host address (IP:port) is required".to_owned());
     }
-    let lan_only = backend.is_lan_only_mode();
-    let allow_overlay = !lan_only || backend.is_lan_allow_overlay_mesh();
-    if lan_only
-        && kuku_remote::parse_endpoint_ip(&clean_addr).is_some()
-        && !kuku_remote::is_lan_only_allowed_peer_desc_with_policy(&clean_addr, allow_overlay)
-    {
-        return Err("lan_only_mode: 仅局域网直连模式下已禁止虚拟组网或公网连接".to_owned());
-    }
     kuku_remote_backend::ops::ensure_active_cloud_lease_synced(&backend);
     let clean_pin = pin.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     let (tok, uid, lease_opt, piv_client_id) = account_credentials(&backend);
@@ -283,19 +287,6 @@ pub async fn connect_direct(
         .await?
     };
 
-    if lan_only {
-        let allowed = client
-            .resolved_peer_addr()
-            .map(|sa| kuku_remote::is_lan_only_allowed_ip_with_policy(sa.ip(), allow_overlay))
-            .unwrap_or_else(|| {
-                kuku_remote::is_lan_only_allowed_peer_desc_with_policy(&client.addr, allow_overlay)
-            });
-        if !allowed {
-            client.disconnect();
-            return Err("lan_only_mode: 仅局域网直连模式下已禁止虚拟组网或公网连接".to_owned());
-        }
-    }
-
     let transport_kind = client.transport_kind;
     let bookmark_pin = (!client.trusted_device_enrolled)
         .then_some(clean_pin.as_deref())
@@ -317,6 +308,21 @@ pub async fn connect_direct(
     Ok(session)
 }
 
+#[cfg(any(feature = "cloud", test))]
+fn is_peer_connect_auth_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("invalid_pin_or_token")
+        || lower.contains("auth_locked")
+        || lower.contains("manual_rejected")
+        || lower.contains("manual_approval_rejected")
+        || lower.contains("manual_approval_timeout")
+        || lower.contains("remote_control_disabled")
+        || lower.contains("host_unconfigured_security")
+        || lower.contains("agent_shield_paused")
+        || lower.contains("不能远程连接本机自身")
+}
+
+#[cfg(any(feature = "cloud", test))]
 pub async fn connect_mesh_node(
     node: MeshNodeSummary,
     pin: Option<String>,
@@ -341,11 +347,15 @@ pub async fn connect_mesh_node(
             g.lease.as_ref().map(|l| l.user_id.clone()),
         )
     };
+    #[cfg(feature = "cloud")]
     let cloud_client = cloud_url.as_deref().map(CloudClient::new);
+    #[cfg(not(feature = "cloud"))]
+    let _ = (&cloud_url, &tok);
     let self_device_id = effective_local_device_id(&backend);
     let self_name = kuku_remote_backend::resolve_local_device_name(&backend.data_dir);
     let self_os = kuku_remote_backend::current_os_label();
     let preferred_sh = kuku_remote_backend::ops::resolve_preferred_self_hosted_relay(&backend, None);
+    #[cfg(feature = "cloud")]
     let effective_uid = if cloud_client.is_none() {
         uid.or_else(|| {
             preferred_sh
@@ -355,54 +365,72 @@ pub async fn connect_mesh_node(
     } else {
         uid
     };
+    #[cfg(not(feature = "cloud"))]
+    let effective_uid = uid.or_else(|| {
+        preferred_sh
+            .as_ref()
+            .map(|sh| kuku_proto::private_node_scope_id(sh.access_token.as_deref()))
+    });
 
-    let lan_only = backend.is_lan_only_mode();
-    let allow_overlay = !lan_only || backend.is_lan_allow_overlay_mesh();
+    let allow_overlay = !backend.is_lan_only_mode() || backend.is_lan_allow_overlay_mesh();
     let mut effective_node = node.clone();
+    let push_node_addr = |dest: &mut Vec<String>, raw: &str| {
+        let Some(norm) = kuku_remote::vault::normalize_direct_endpoint_candidate(raw) else {
+            return;
+        };
+        if !dest.iter().any(|a| a.eq_ignore_ascii_case(&norm)) {
+            dest.push(norm);
+        }
+    };
     if let Ok(bms) = backend.bookmarks.read()
         && let Some(bm) = bms.iter().find(|b| b.host_id == effective_node.device_id)
     {
-        let mut push_node_addr = |raw: &str| {
-            let Some(norm) = kuku_remote::vault::normalize_direct_endpoint_candidate(raw) else {
-                return;
-            };
-            if !effective_node
-                .lan_addrs
-                .iter()
-                .any(|a| a.eq_ignore_ascii_case(&norm))
-            {
-                effective_node.lan_addrs.push(norm);
-            }
-        };
-        push_node_addr(&bm.addr);
+        push_node_addr(&mut effective_node.lan_addrs, &bm.addr);
         for ep in &bm.endpoints {
-            push_node_addr(&ep.addr);
+            push_node_addr(&mut effective_node.lan_addrs, &ep.addr);
         }
     }
-    if lan_only {
-        effective_node.lan_addrs.retain(|a| {
-            kuku_remote::is_lan_only_allowed_peer_desc_with_policy(a, allow_overlay)
-        });
-        effective_node.wan_addrs.clear();
-    } else if !allow_overlay {
+    for cached in kuku_remote_backend::ops::load_cached_mesh_peers(&backend) {
+        if cached.device_id == effective_node.device_id {
+            for addr in &cached.lan_addrs {
+                push_node_addr(&mut effective_node.lan_addrs, addr);
+            }
+        }
+    }
+    if !effective_node.online {
+        let mut hints = kuku_remote_backend::ops::collect_known_lan_unicast_hints(&backend);
+        for a in &effective_node.lan_addrs {
+            if !hints.contains(a) {
+                hints.push(a.clone());
+            }
+        }
+        let lan_peers =
+            kuku_remote::discovery::scan_lan_peers_with_hints_excluding_self_with_policy(
+                kuku_proto::DEFAULT_DISCOVERY_UDP_PORT,
+                350,
+                &hints,
+                Some(&backend.device_id),
+                allow_overlay,
+            )
+            .await;
+        for p in lan_peers {
+            if p.beacon.host_id == effective_node.device_id {
+                push_node_addr(&mut effective_node.lan_addrs, &p.addr);
+                for cand in &p.beacon.candidate_addrs {
+                    push_node_addr(&mut effective_node.lan_addrs, cand);
+                }
+            }
+        }
+    }
+    if !allow_overlay {
         effective_node
             .lan_addrs
             .retain(|a| !kuku_remote::is_overlay_peer_desc(a));
     }
 
-    let (client, transport_kind) = if lan_only {
-        kuku_remote::cloud::probe_lan_only_direct_mesh_node(
-            effective_uid.as_deref(),
-            &self_device_id,
-            &self_name,
-            self_os,
-            &effective_node,
-            clean_pin.clone(),
-        )
-        .await
-        .map(|c| (c, TransportPathKind::DirectP2p))?
-    } else {
-        smart_connect_mesh_node_with_options(
+    let (client, transport_kind) = {
+        #[cfg(feature = "cloud")]
+        let res = smart_connect_mesh_node_with_options(
             cloud_client.as_ref(),
             tok.as_deref(),
             effective_uid.as_deref(),
@@ -417,8 +445,49 @@ pub async fn connect_mesh_node(
             None,
             None,
         )
-        .await
-        .map_err(|err| {
+        .await;
+        #[cfg(not(feature = "cloud"))]
+        let res = {
+            let _ = &clean_official;
+            smart_connect_local_peer(
+                effective_uid.as_deref(),
+                &self_device_id,
+                &self_name,
+                self_os,
+                &effective_node,
+                clean_pin.clone(),
+                preferred_sh.as_ref(),
+                None,
+                None,
+            )
+            .await
+        };
+        let mapped_res = match res {
+            Ok(pair) => Ok(pair),
+            Err(err)
+                if !effective_node.online
+                    && !effective_node.lan_addrs.is_empty()
+                    && !is_peer_connect_auth_error(&err)
+                    && !err.contains("pin_or_token_required")
+                    && !err.contains("AUTH_HOST_KEY_MISMATCH")
+                    && !err.contains("self_connection_forbidden")
+                    && !err.contains(SELF_HOSTED_FALLBACK_CONSENT_PREFIX) =>
+            {
+                kuku_remote::cloud::probe_lan_only_direct_mesh_node(
+                    effective_uid.as_deref(),
+                    &self_device_id,
+                    &self_name,
+                    self_os,
+                    &effective_node,
+                    clean_pin.clone(),
+                )
+                .await
+                .map(|c| (c, TransportPathKind::DirectP2p))
+                .or(Err(err))
+            }
+            Err(err) => Err(err),
+        };
+        mapped_res.map_err(|err| {
             if let Some(rest) = err.strip_prefix(SELF_HOSTED_FALLBACK_CONSENT_PREFIX) {
                 let mut parts = rest.trim_start_matches('|').splitn(2, '|');
                 let sh_label = parts.next().unwrap_or("Self-Hosted Relay");
@@ -487,11 +556,12 @@ pub async fn connect_self_hosted_peer(
     let self_name = kuku_remote_backend::resolve_local_device_name(&backend.data_dir);
     let self_os = kuku_remote_backend::current_os_label();
 
-    let (client, transport_kind) = smart_connect_self_hosted_peer(
+    let (client, transport_kind) = smart_connect_self_hosted_peer_with_mode(
         &relay.ws_url,
         &clean_code,
         relay.access_token.as_deref(),
         relay.server_pubkey_hex.as_deref(),
+        relay.connection_mode.as_deref(),
         &self_device_id,
         &self_name,
         self_os,
@@ -622,21 +692,22 @@ pub async fn connect_by_peer_id(
         return Err("Peer ID is empty".to_owned());
     };
     let is_host_id = is_kcremote_host_id(&cloud_lookup_id);
-    let lan_only = backend.is_lan_only_mode();
-    let allow_overlay = !lan_only || backend.is_lan_allow_overlay_mesh();
+    let allow_overlay = !backend.is_lan_only_mode() || backend.is_lan_allow_overlay_mesh();
 
     let (cloud_url, tok) = backend
         .account
         .read()
         .map(|g| (g.cloud_url.clone(), g.access_token.clone()))
         .unwrap_or((None, None));
+    #[allow(unused_mut)]
     let mut cloud_err: Option<String> = None;
-    if !lan_only
-        && let (Some(c_url), Some(c_tok)) = (
-            cloud_url.filter(|s| !s.trim().is_empty()),
-            tok.filter(|s| !s.trim().is_empty()),
-        )
-    {
+    #[cfg(not(feature = "cloud"))]
+    let _ = (&cloud_url, &tok, &preferred_official_node_id);
+    #[cfg(feature = "cloud")]
+    if let (Some(c_url), Some(c_tok)) = (
+        cloud_url.filter(|s| !s.trim().is_empty()),
+        tok.filter(|s| !s.trim().is_empty()),
+    ) {
         let cloud_client = CloudClient::new(&c_url);
         match cloud_client.resolve_mesh_peer(&c_tok, &cloud_lookup_id).await {
             Ok(matched) => {
@@ -656,15 +727,14 @@ pub async fn connect_by_peer_id(
         }
     }
 
-    if !lan_only
-        && let Some(relay) =
-            kuku_remote_backend::ops::resolve_preferred_self_hosted_relay(&backend, None).or_else(
-                || {
-                    kuku_remote_backend::ops::list_self_hosted_relays(&backend)
-                        .into_iter()
-                        .next()
-                },
-            )
+    if let Some(relay) =
+        kuku_remote_backend::ops::resolve_preferred_self_hosted_relay(&backend, None).or_else(
+            || {
+                kuku_remote_backend::ops::list_self_hosted_relays(&backend)
+                    .into_iter()
+                    .next()
+            },
+        )
     {
         return connect_self_hosted_peer(relay, relay_lookup_code, pin, backend, ui_port, tx).await;
     }
@@ -691,26 +761,6 @@ pub async fn connect_by_peer_id(
             || (!host_id_hint.is_empty() && p.beacon.host_id == host_id_hint)
     }) {
         return connect_direct(p.addr, pin, backend, ui_port, tx).await;
-    }
-
-    if lan_only {
-        let cached = kuku_remote_backend::ops::load_cached_mesh_peers(&backend);
-        if let Some(node) = cached.into_iter().find(|n| {
-            kuku_proto::derive_peer_code(&n.device_id) == relay_lookup_code
-                || (is_host_id && n.device_id.eq_ignore_ascii_case(&cloud_lookup_id))
-                || (!host_id_hint.is_empty() && n.device_id == host_id_hint)
-        }) {
-            return connect_mesh_node(
-                node,
-                pin,
-                preferred_official_node_id,
-                backend,
-                ui_port,
-                tx,
-            )
-            .await;
-        }
-        return Err("lan_only_mode: 仅局域网模式下未在当前局域网发现该设备".to_owned());
     }
 
     if let Some(err) = cloud_err {
@@ -750,19 +800,11 @@ pub async fn connect_bookmark(
         });
 
     let clean_addr = bm.addr.trim();
-    let lan_only = backend.is_lan_only_mode();
-    let allow_overlay = !lan_only || backend.is_lan_allow_overlay_mesh();
     let mut direct_candidates: Vec<String> = Vec::new();
     let mut push_direct = |raw: &str| {
         let Some(norm) = kuku_remote::vault::normalize_direct_endpoint_candidate(raw) else {
             return;
         };
-        if lan_only
-            && kuku_remote::parse_endpoint_ip(&norm).is_some()
-            && !kuku_remote::is_lan_only_allowed_peer_desc_with_policy(&norm, allow_overlay)
-        {
-            return;
-        }
         if !direct_candidates.iter().any(|c| c.eq_ignore_ascii_case(&norm)) {
             direct_candidates.push(norm);
         }
@@ -898,6 +940,7 @@ async fn setup_session_after_connect(
     let video_buf = Arc::new(RemoteVideoBuffer::new());
     let (stop_tx, stop_rx) = watch::channel(false);
 
+    let use_local_ime = default_use_local_ime_for_host_platform(&client.host_platform);
     let session = ActiveRemoteSession {
         host_id: client.host_id.clone(),
         host_name: if client.host_name.is_empty() {
@@ -931,6 +974,8 @@ async fn setup_session_after_connect(
         first_ack_logged: false,
         prev_command_held: false,
         prev_shift_held: false,
+        use_local_ime,
+        last_click_local_pos: None,
         last_input_ack_gen: 0,
         last_input_reject_note: None,
     };
@@ -1438,6 +1483,15 @@ pub fn handle_remote_input(
         || area.clicked()
         || area.secondary_clicked()
         || area.middle_clicked();
+    if pointer_active
+        && (input.pressed || input.secondary)
+        && let Some((px, py)) = input.pointer
+    {
+        session.last_click_local_pos = Some((
+            (px - viewport.x).clamp(0.0, viewport.w.max(0.0)),
+            (py - viewport.y).clamp(0.0, viewport.h.max(0.0)),
+        ));
+    }
     let actions = compute_remote_pointer_actions(
         pointer_active,
         input.pointer,
@@ -1534,7 +1588,15 @@ pub fn handle_remote_input(
     let mut shortcut_used_ctrl = ime_committed || shortcuts.iter().any(|sc| sc.mods.ctrl);
     let mut shortcut_used_shift = ime_committed || shortcuts.iter().any(|sc| sc.mods.shift);
     for sc in &shortcuts {
-        if let Some((handled_key, usage, mask)) = dispatch_cpui_shortcut(&session.client, *sc) {
+        if let Some((handled_key, usage, mask)) =
+            dispatch_cpui_shortcut(&session.client, *sc, !session.use_local_ime, remote_is_macos)
+        {
+            if (mask & 0x01) != 0 {
+                shortcut_used_ctrl = true;
+            }
+            if (mask & 0x02) != 0 {
+                shortcut_used_shift = true;
+            }
             if !session.first_key_logged {
                 session.first_key_logged = true;
                 kuku_proto::record_diag(
@@ -1670,25 +1732,50 @@ fn named_key_to_hid_usage(key: Key) -> Option<u16> {
     })
 }
 
-pub fn char_to_hid_usage(ch: char) -> Option<u16> {
-    let c = ch.to_ascii_lowercase();
-    match c {
-        'a'..='z' => Some(0x04 + (c as u16 - b'a' as u16)),
-        '1'..='9' => Some(0x1E + (c as u16 - b'1' as u16)),
-        '0' => Some(0x27),
-        '-' | '_' => Some(0x2D),
-        '=' | '+' => Some(0x2E),
-        '[' | '{' => Some(0x2F),
-        ']' | '}' => Some(0x30),
-        '\\' | '|' => Some(0x31),
-        ';' | ':' => Some(0x33),
-        '\'' | '"' => Some(0x34),
-        '`' | '~' => Some(0x35),
-        ',' | '<' => Some(0x36),
-        '.' | '>' => Some(0x37),
-        '/' | '?' => Some(0x38),
+pub fn char_to_hid_usage_with_shift(ch: char) -> Option<(u16, bool)> {
+    match ch {
+        'a'..='z' => Some((0x04 + (ch as u16 - b'a' as u16), false)),
+        'A'..='Z' => Some((0x04 + (ch as u16 - b'A' as u16), true)),
+        '1'..='9' => Some((0x1E + (ch as u16 - b'1' as u16), false)),
+        '0' => Some((0x27, false)),
+        '-' => Some((0x2D, false)),
+        '=' => Some((0x2E, false)),
+        '[' => Some((0x2F, false)),
+        ']' => Some((0x30, false)),
+        '\\' => Some((0x31, false)),
+        ';' => Some((0x33, false)),
+        '\'' => Some((0x34, false)),
+        '`' => Some((0x35, false)),
+        ',' => Some((0x36, false)),
+        '.' => Some((0x37, false)),
+        '/' => Some((0x38, false)),
+        '!' => Some((0x1E, true)),
+        '@' => Some((0x1F, true)),
+        '#' => Some((0x20, true)),
+        '$' => Some((0x21, true)),
+        '%' => Some((0x22, true)),
+        '^' => Some((0x23, true)),
+        '&' => Some((0x24, true)),
+        '*' => Some((0x25, true)),
+        '(' => Some((0x26, true)),
+        ')' => Some((0x27, true)),
+        '_' => Some((0x2D, true)),
+        '+' => Some((0x2E, true)),
+        '{' => Some((0x2F, true)),
+        '}' => Some((0x30, true)),
+        '|' => Some((0x31, true)),
+        ':' => Some((0x33, true)),
+        '"' => Some((0x34, true)),
+        '~' => Some((0x35, true)),
+        '<' => Some((0x36, true)),
+        '>' => Some((0x37, true)),
+        '?' => Some((0x38, true)),
         _ => None,
     }
+}
+
+pub fn char_to_hid_usage(ch: char) -> Option<u16> {
+    char_to_hid_usage_with_shift(ch).map(|(usage, _)| usage)
 }
 
 fn is_builtin_editing_or_paste_shortcut(sc: Shortcut) -> bool {
@@ -1714,8 +1801,40 @@ fn is_builtin_editing_or_paste_shortcut(sc: Shortcut) -> bool {
     }
 }
 
-pub fn resolve_cpui_shortcut_hid(sc: Shortcut) -> Option<(u16, u8, Option<Key>)> {
-    let mask = mods_to_hid_mask(sc.mods);
+pub fn resolve_cpui_shortcut_hid_for_mode(
+    sc: Shortcut,
+    raw_hid_chars: bool,
+    remote_is_macos: bool,
+) -> Option<(u16, u8, Option<Key>)> {
+    let mut mask = mods_to_hid_mask(sc.mods);
+    if raw_hid_chars {
+        let local_paste_cmd = if cfg!(target_os = "macos") {
+            sc.mods.cmd
+        } else {
+            sc.mods.ctrl
+        };
+        if matches!(sc.key, KeyCode::Char('v' | 'V')) && local_paste_cmd && !sc.mods.alt {
+            let remote_mod = if remote_is_macos { 0x08 } else { 0x01 };
+            let shift_mod = if sc.mods.shift { 0x02 } else { 0 };
+            return Some((0x19, remote_mod | shift_mod, None));
+        }
+        if is_builtin_editing_or_paste_shortcut(sc) {
+            return None;
+        }
+        return match sc.key {
+            KeyCode::Char(c) => {
+                let (usage, needs_shift) = char_to_hid_usage_with_shift(c)?;
+                if needs_shift {
+                    mask |= 0x02;
+                }
+                Some((usage, mask, None))
+            }
+            KeyCode::Named(k) if mask != 0 => {
+                named_key_to_hid_usage(k).map(|usage| (usage, mask, Some(k)))
+            }
+            _ => None,
+        };
+    }
     if mask == 0 || is_builtin_editing_or_paste_shortcut(sc) {
         return None;
     }
@@ -1731,8 +1850,11 @@ pub fn resolve_cpui_shortcut_hid(sc: Shortcut) -> Option<(u16, u8, Option<Key>)>
 fn dispatch_cpui_shortcut(
     client: &KrpRemoteClient,
     sc: Shortcut,
+    raw_hid_chars: bool,
+    remote_is_macos: bool,
 ) -> Option<(Option<Key>, u16, u8)> {
-    let (usage, mask, handled_named) = resolve_cpui_shortcut_hid(sc)?;
+    let (usage, mask, handled_named) =
+        resolve_cpui_shortcut_hid_for_mode(sc, raw_hid_chars, remote_is_macos)?;
     if let Err(err) = client.send_hid_key_with_modifiers(usage, true, mask) {
         record_input_send_error_throttled("send_hid_shortcut_down", &err);
     }
@@ -1971,7 +2093,10 @@ mod tests {
             },
             key: KeyCode::Char('s'),
         };
-        assert_eq!(resolve_cpui_shortcut_hid(ctrl_s), Some((0x16, 0x01, None)));
+        assert_eq!(
+            resolve_cpui_shortcut_hid_for_mode(ctrl_s, false, false),
+            Some((0x16, 0x01, None))
+        );
 
         // Alt+F4
         let alt_f4 = Shortcut {
@@ -1982,7 +2107,7 @@ mod tests {
             key: KeyCode::Named(Key::F4),
         };
         assert_eq!(
-            resolve_cpui_shortcut_hid(alt_f4),
+            resolve_cpui_shortcut_hid_for_mode(alt_f4, false, false),
             Some((0x3D, 0x04, Some(Key::F4)))
         );
 
@@ -2339,11 +2464,22 @@ mod tests {
         ctx.input.secondary = true;
         ctx.frame(&mut target, &mut harness);
 
+        // Desktop hosts default to raw HID key passthrough (`use_local_ime = false`) so the
+        // remote host's native IME can compose directly at its text caret.
+        assert!(!harness.session.use_local_ime);
+
         // 5. Enter key press
         ctx.input.keys.push(Key::Enter);
         ctx.frame(&mut target, &mut harness);
 
-        // 6. Standalone Shift press + release (IME toggle)
+        // 6. Unmodified 'a' character shortcut reaches Windows host as raw HID 0x04
+        ctx.input.shortcuts.push(Shortcut {
+            mods: Mods::default(),
+            key: KeyCode::Char('a'),
+        });
+        ctx.frame(&mut target, &mut harness);
+
+        // 7. Standalone Shift press + release (IME toggle)
         ctx.input.shift = true;
         ctx.frame(&mut target, &mut harness);
         ctx.input.shift = false;
@@ -2366,6 +2502,9 @@ mod tests {
             let has_enter_down = packets.iter().any(|(_, p)| {
                 matches!(p, KrpInputPacket::HidKey { usb_hid_usage: 0x28, pressed: true, .. })
             });
+            let has_letter_a_down = packets.iter().any(|(_, p)| {
+                matches!(p, KrpInputPacket::HidKey { usb_hid_usage: 0x04, pressed: true, .. })
+            });
             let has_shift_down = packets.iter().any(|(_, p)| {
                 matches!(p, KrpInputPacket::HidKey { usb_hid_usage: 0xE1, pressed: true, .. })
             });
@@ -2380,6 +2519,7 @@ mod tests {
                 && has_right_down
                 && has_left_up
                 && has_enter_down
+                && has_letter_a_down
                 && has_shift_down
                 && has_shift_up
                 && acked
@@ -2456,5 +2596,273 @@ mod tests {
         assert!(!is_quick_connect_peer_input("192.168.1.100"));
         assert!(!is_quick_connect_peer_input("my-lan-host:19850"));
         assert!(!is_quick_connect_peer_input("host.local"));
+    }
+
+    #[test]
+    fn remote_ime_mode_and_raw_hid_shortcut_resolution_behave_cleanly() {
+        assert!(!default_use_local_ime_for_host_platform("windows"));
+        assert!(!default_use_local_ime_for_host_platform("macOS"));
+        assert!(!default_use_local_ime_for_host_platform("linux"));
+        assert!(default_use_local_ime_for_host_platform("android"));
+        assert!(default_use_local_ime_for_host_platform("iOS"));
+        assert!(default_use_local_ime_for_host_platform("HarmonyOS"));
+
+        let plain_n = Shortcut {
+            mods: Mods::default(),
+            key: KeyCode::Char('n'),
+        };
+        assert_eq!(resolve_cpui_shortcut_hid_for_mode(plain_n, true, false), Some((0x11, 0, None)));
+        assert_eq!(resolve_cpui_shortcut_hid_for_mode(plain_n, false, false), None);
+
+        let shift_a = Shortcut {
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+            key: KeyCode::Char('a'),
+        };
+        assert_eq!(resolve_cpui_shortcut_hid_for_mode(shift_a, true, false), Some((0x04, 0x02, None)));
+
+        let bang = Shortcut {
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+            key: KeyCode::Char('!'),
+        };
+        assert_eq!(resolve_cpui_shortcut_hid_for_mode(bang, true, false), Some((0x1E, 0x02, None)));
+
+        let paste = Shortcut {
+            mods: if cfg!(target_os = "macos") {
+                Mods {
+                    cmd: true,
+                    ..Mods::default()
+                }
+            } else {
+                Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                }
+            },
+            key: KeyCode::Char('v'),
+        };
+        assert_eq!(resolve_cpui_shortcut_hid_for_mode(paste, true, false), Some((0x19, 0x01, None)));
+        assert_eq!(resolve_cpui_shortcut_hid_for_mode(paste, true, true), Some((0x19, 0x08, None)));
+
+        let copy = Shortcut {
+            mods: if cfg!(target_os = "macos") {
+                Mods {
+                    cmd: true,
+                    ..Mods::default()
+                }
+            } else {
+                Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                }
+            },
+            key: KeyCode::Char('c'),
+        };
+        assert_eq!(resolve_cpui_shortcut_hid_for_mode(copy, true, false), None);
+
+        let plain_space = Shortcut {
+            mods: Mods::default(),
+            key: KeyCode::Named(Key::Space),
+        };
+        assert_eq!(resolve_cpui_shortcut_hid_for_mode(plain_space, true, false), None);
+
+        let ctrl_space = Shortcut {
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+            key: KeyCode::Named(Key::Space),
+        };
+        assert_eq!(
+            resolve_cpui_shortcut_hid_for_mode(ctrl_space, true, false),
+            Some((0x2C, 0x01, Some(Key::Space)))
+        );
+    }
+
+    #[test]
+    fn lan_only_mode_does_not_block_outbound_connect_mesh_node_wan_path() {
+        use std::path::{Path, PathBuf};
+        use kuku_proto::{KrpInputPacket, RemoteAppEntry, TargetCapabilities};
+        use kuku_remote::{RemoteHostBackend, spawn_krp_host_server};
+
+        struct MockWanTargetHost {
+            staging: PathBuf,
+        }
+
+        impl RemoteHostBackend for MockWanTargetHost {
+            fn host_identity(&self) -> (String, String, String) {
+                (
+                    "remote-wan-target-1".into(),
+                    "Remote WAN Target".into(),
+                    "windows".into(),
+                )
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("654321")
+            }
+            fn verify_pin_channel_bound(
+                &self,
+                transcript_id: &[u8; 32],
+                proof: &str,
+            ) -> Option<bool> {
+                Some(kuku_remote::verify_exact_pin_channel_binding(
+                    transcript_id,
+                    proof,
+                    "654321",
+                ))
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "display-0".into(),
+                    name: "Primary Monitor".into(),
+                    status: "online".into(),
+                    resolution: (1920, 1080),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: TargetCapabilities::for_desktop_host(
+                        kuku_proto::RemoteNodeKind::WindowsDesktop,
+                        1,
+                        60,
+                    ),
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _t: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _t: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _t: &str, _n: Option<&str>) -> Result<String, String> {
+                Err("unsupported".into())
+            }
+            fn list_apps(&self, _t: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(Vec::new())
+            }
+            fn launch_app(
+                &self,
+                _t: &str,
+                _p: &str,
+                _a: bool,
+                _o: Option<&str>,
+            ) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _t: &str,
+                _p: &Path,
+                _a: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn get_clipboard(&self, _t: &str) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn set_clipboard(&self, _t: &str, _text: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn latest_frame_seq(&self, _t: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(&self, _t: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn send_key_combo(&self, _t: &str, combo: &str) -> Result<String, String> {
+                Ok(format!("combo:{combo}"))
+            }
+            fn dispatch_input(&self, _target_id: &str, _packet: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "kuku-lite-lan-only-outbound-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let staging_dir = tmp_dir.join("staging");
+        let data_dir = tmp_dir.join("data");
+        std::fs::create_dir_all(&staging_dir).expect("create staging");
+        std::fs::create_dir_all(&data_dir).expect("create data");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build test tokio runtime");
+        kuku_remote_backend::register_runtime_handle(rt.handle().clone());
+
+        let mock_host = Arc::new(MockWanTargetHost {
+            staging: staging_dir,
+        });
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let port = rt
+            .block_on(async {
+                spawn_krp_host_server(
+                    "127.0.0.1:0",
+                    Arc::clone(&mock_host) as Arc<dyn RemoteHostBackend>,
+                    stop_rx,
+                )
+            })
+            .expect("spawn_krp_host_server");
+
+        let backend = Arc::new(RemoteAppState::with_data_dir_headless_mcp(data_dir));
+        backend
+            .agent_backend
+            .set_lan_only_and_guard_banner_options_with_overlay(Some(true), None, None);
+        assert!(backend.is_lan_only_mode());
+
+        let (msg_tx, _msg_rx) = tokio::sync::mpsc::unbounded_channel::<LiteMsg>();
+        let ui_port = Arc::new(LiteUiPort::new(msg_tx.clone(), false));
+        let wan_only_node = MeshNodeSummary {
+            device_id: "remote-wan-target-1".to_owned(),
+            user_id: String::new(),
+            display_name: "Remote WAN Target".to_owned(),
+            os_platform: "windows".to_owned(),
+            node_kind: kuku_proto::RemoteNodeKind::WindowsDesktop,
+            apk_flavor: None,
+            public_key_hex: None,
+            krp_port: port,
+            lan_addrs: Vec::new(),
+            wan_addrs: vec![format!("127.0.0.1:{port}")],
+            wol_enabled: false,
+            wol_macs: Vec::new(),
+            wol_broadcast_addrs: Vec::new(),
+            requires_pin: true,
+            online: true,
+            last_seen_ms: 1,
+            targets: Vec::new(),
+            ext: kuku_proto::KrpExtBag::new(),
+        };
+
+        let session = rt
+            .block_on(connect_mesh_node(
+                wan_only_node,
+                Some("654321".to_owned()),
+                None,
+                Arc::clone(&backend),
+                ui_port,
+                msg_tx,
+            ))
+            .expect("outbound connect_mesh_node with wan_addrs must succeed even when local lan_only_mode=true");
+        assert_eq!(session.host_id, "remote-wan-target-1");
+        assert!(backend.is_lan_only_mode());
+
+        session.client.disconnect();
+        drop(session);
+        let _ = stop_tx.send(true);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

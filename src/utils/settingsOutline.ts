@@ -58,7 +58,7 @@ export interface SettingsOutlineFlags {
 export function getPrivateNetDisclosureIds(
   flags: Pick<SettingsOutlineFlags, "isWebRuntime" | "agentSupported">
 ): string[] {
-  const ids = ["sec-net-private", "sec-net-relay", "sec-net-proxy", "sec-net-qos"];
+  const ids = ["sec-net-relay", "sec-net-proxy", "sec-net-qos"];
   if (!flags.isWebRuntime && flags.agentSupported) {
     ids.push("sec-net-p2p");
   }
@@ -119,17 +119,11 @@ export function buildDesktopSettingsOutline(
     case "private_net": {
       const items: SettingsOutlineItem[] = [
         {
-          id: "sec-net-private",
-          labelKey: "desk.privateHead",
-          icon: "cloud",
-          disclosureId: "sec-net-private",
-          badgeTone: flags.privateCloudEnabled ? "online" : undefined,
-        },
-        {
           id: "sec-net-relay",
           labelKey: "desk.nodeHead",
           icon: "route",
           disclosureId: "sec-net-relay",
+          badgeTone: flags.privateCloudEnabled ? "online" : undefined,
         },
         {
           id: "sec-net-proxy",

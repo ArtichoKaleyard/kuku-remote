@@ -561,9 +561,8 @@ select {
 .kr-modal-backdrop {
   position: fixed;
   inset: 0;
+  isolation: isolate;
   background: var(--bg-modal-backdrop);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -572,6 +571,16 @@ select {
     calc(max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 16px);
   z-index: 60;
   overflow-y: auto;
+}
+
+.kr-modal-backdrop::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  pointer-events: none;
+  z-index: -1;
 }
 
 .kr-modal {
@@ -3550,6 +3559,11 @@ canvas[data-crisp-webkit="1"] {
   border-radius: 8px;
   background: var(--bg-subbox);
   border: 1px solid var(--border-subtle);
+}
+
+.kr-pro-seg-row.kr-pro-seg-row--quality {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
 .kr-pro-seg-btn {

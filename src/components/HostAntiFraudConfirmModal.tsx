@@ -15,10 +15,12 @@ export interface MobileAntiFraudConfirmProof {
 interface HostAntiFraudConfirmModalProps {
   open: boolean;
   mobileMode?: boolean;
+  windowsLimitedPrivilege?: boolean;
   locale?: string;
   t: (key: string, vars?: Record<string, string | number>) => string;
   onCancel: (abortedReason?: "outside" | "switch" | "manual", errorMessage?: string) => void;
   onConfirm: (proof?: MobileAntiFraudConfirmProof) => void;
+  onConfirmAndElevate?: () => void;
 }
 
 const STAGE_SECONDS = 15;
@@ -32,10 +34,12 @@ const STAGE_SECONDS = 15;
 export function HostAntiFraudConfirmModal({
   open,
   mobileMode = false,
+  windowsLimitedPrivilege = false,
   locale,
   t,
   onCancel,
   onConfirm,
+  onConfirmAndElevate,
 }: HostAntiFraudConfirmModalProps) {
   const [stage, setStage] = useState<1 | 2 | 3>(1);
   const [secondsLeft, setSecondsLeft] = useState<number>(STAGE_SECONDS);
@@ -181,22 +185,53 @@ export function HostAntiFraudConfirmModal({
         icon={ShieldAlert}
         title={t("agentShield.antiFraudTitle")}
         description={
-          <span className="block rounded-lg border border-destructive/35 bg-destructive/10 p-3 font-semibold text-destructive">
-            {t("agentShield.antiFraudPrompt")}
-          </span>
+          <div className="space-y-3">
+            <span className="block rounded-lg border border-[var(--destructive-border)] bg-[var(--destructive-soft)] p-3 font-semibold text-destructive">
+              {t("agentShield.antiFraudPrompt")}
+            </span>
+            {windowsLimitedPrivilege && (
+              <div className="rounded-lg border border-amber-500/45 bg-amber-500/12 p-3 text-left text-xs leading-relaxed text-foreground">
+                <div className="font-semibold text-amber-600 dark:text-amber-400">
+                  {t("agentShield.winElevateWarnTitle")}
+                </div>
+                <p className="mt-1 text-muted-foreground">
+                  {t("agentShield.winElevateWarnDesc")}
+                </p>
+              </div>
+            )}
+          </div>
         }
         warning
         explicitChoice
         onCancel={() => onCancel("manual")}
         actions={
-          <>
-            <Button type="button" variant="outline" data-initial-focus="" onClick={() => onCancel("manual")}>
-              {t("app.cancel")}
-            </Button>
-            <Button type="button" variant="destructive" onClick={() => onConfirm()}>
-              {t("agentShield.antiFraudConfirmBtn")}
-            </Button>
-          </>
+          windowsLimitedPrivilege && onConfirmAndElevate ? (
+            <>
+              <Button type="button" variant="outline" onClick={() => onCancel("manual")}>
+                {t("app.cancel")}
+              </Button>
+              <Button type="button" variant="outline" onClick={() => onConfirm()}>
+                {t("agentShield.winLimitedConfirmBtn")}
+              </Button>
+              <Button type="button" variant="default" data-initial-focus="" onClick={() => onConfirmAndElevate()}>
+                {t("agentShield.winElevateAndConfirmBtn")}
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button type="button" variant="outline" data-initial-focus="" onClick={() => onCancel("manual")}>
+                {t("app.cancel")}
+              </Button>
+              <Button
+                type="button"
+                variant="destructive"
+                className="bg-[#dc2626] text-white hover:bg-[#b91c1c] dark:bg-[#ef4444] dark:text-white dark:hover:bg-[#dc2626]"
+                onClick={() => onConfirm()}
+              >
+                {t("agentShield.antiFraudConfirmBtn")}
+              </Button>
+            </>
+          )
         }
       />
     );
@@ -242,7 +277,7 @@ export function HostAntiFraudConfirmModal({
                 </p>
               </div>
             </div>
-            <span className="shrink-0 rounded-full border border-destructive/40 bg-destructive/15 px-2.5 py-0.5 text-xs font-bold tabular-nums text-destructive">
+            <span className="shrink-0 rounded-full border border-[var(--destructive-border)] bg-[var(--destructive-soft-strong)] px-2.5 py-0.5 text-xs font-bold tabular-nums text-destructive">
               {secondsLeft > 0 ? `${secondsLeft}s` : t("agentShield.mobileAntiFraudReadyTag")}
             </span>
           </div>
@@ -268,20 +303,20 @@ export function HostAntiFraudConfirmModal({
           </DialogDescription>
 
           {stage === 1 && (
-            <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm leading-relaxed font-semibold text-destructive">
+            <div className="rounded-lg border border-[var(--destructive-border)] bg-[var(--destructive-soft)] p-3 text-sm leading-relaxed font-semibold text-destructive">
               {t("agentShield.mobileAntiFraudStage1Body")}
             </div>
           )}
 
           {stage === 2 && (
-            <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm leading-relaxed font-semibold text-destructive">
+            <div className="rounded-lg border border-[var(--destructive-border)] bg-[var(--destructive-soft)] p-3 text-sm leading-relaxed font-semibold text-destructive">
               {t("agentShield.mobileAntiFraudStage2Body")}
             </div>
           )}
 
           {stage === 3 && (
             <div className="space-y-2.5">
-              <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs leading-relaxed font-semibold text-destructive">
+              <div className="rounded-lg border border-[var(--destructive-border)] bg-[var(--destructive-soft)] p-3 text-xs leading-relaxed font-semibold text-destructive">
                 {t("agentShield.mobileAntiFraudStage3Body")}
               </div>
               <div className="rounded-lg border bg-muted/60 p-2.5">
@@ -330,6 +365,7 @@ export function HostAntiFraudConfirmModal({
             <Button
               type="button"
               variant="destructive"
+              className="bg-[#dc2626] text-white hover:bg-[#b91c1c] dark:bg-[#ef4444] dark:text-white dark:hover:bg-[#dc2626]"
               disabled={!stageReady}
               onClick={() => {
                 setStage((prev) => (prev === 1 ? 2 : 3));
@@ -344,6 +380,7 @@ export function HostAntiFraudConfirmModal({
             <Button
               type="button"
               variant="destructive"
+              className="bg-[#dc2626] text-white hover:bg-[#b91c1c] dark:bg-[#ef4444] dark:text-white dark:hover:bg-[#dc2626]"
               disabled={!canSubmitFinal || !challenge}
               onClick={() => {
                 if (!challenge || !canSubmitFinal) return;

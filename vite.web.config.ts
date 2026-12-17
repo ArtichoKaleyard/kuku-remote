@@ -14,6 +14,8 @@ const VERSION_PATH = [
 const VERSION_RAW = VERSION_PATH
   ? fs.readFileSync(VERSION_PATH, "utf8").trim()
   : "0.1.8.0057";
+const rawCloudFlag = process.env.KUKU_ENABLE_CLOUD ?? process.env.VITE_KUKU_CLOUD ?? "1";
+const cloudEnabled = rawCloudFlag !== "0" && rawCloudFlag.toLowerCase() !== "false";
 
 function kukuWebRemotePlugin(): Plugin {
   return {
@@ -41,6 +43,7 @@ function kukuWebRemotePlugin(): Plugin {
             built_at: new Date().toISOString(),
             local_state_only: true,
             supports_agent_target: false,
+            supports_cloud: cloudEnabled,
           },
           null,
           2
@@ -53,6 +56,7 @@ function kukuWebRemotePlugin(): Plugin {
 export default defineConfig({
   base: "/",
   define: {
+    __KUKU_CLOUD_ENABLED__: JSON.stringify(cloudEnabled),
     __KUKU_WEB_BUILD_VERSION__: JSON.stringify(VERSION_RAW),
   },
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },

@@ -76,6 +76,11 @@ pub(crate) const VA_PICTURE_H264_SHORT_TERM_REFERENCE: u32 = 0x8;
 pub(crate) const VA_RC_FLAG_RESET: u32 = 0x1;
 pub(crate) const VA_RC_FLAG_DISABLE_FRAME_SKIP: u32 = 0x2;
 
+/// Fixed H.264 VUI clock tick base (`1 / 120` -> 60 Hz nominal timebase, VFR) so dynamic
+/// QoS FPS shifts never mutate SPS bytes mid-session and trigger WebCodecs decoder resets.
+pub(crate) const H264_VUI_FIXED_NUM_UNITS_IN_TICK: u32 = 1;
+pub(crate) const H264_VUI_FIXED_TIME_SCALE: u32 = 120;
+
 // ============================================================================
 // libva 2.x #[repr(C)] Structs (Verified via clang against libva 2.22.0)
 // ============================================================================
@@ -265,6 +270,10 @@ impl VaEncSeqParamH264Raw {
     }
 
     /// Populates `VAEncSequenceParameterBufferH264` using verified LP64 offsets.
+    ///
+    /// VUI timing uses a fixed nominal clock tick base (`H264_VUI_FIXED_NUM_UNITS_IN_TICK` /
+    /// `H264_VUI_FIXED_TIME_SCALE`, `fixed_frame_rate_flag = 0`) so dynamic FPS updates via
+    /// `VAEncMiscParameterFrameRate` do not mutate SPS bytes mid-session.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn configure(
         &mut self,
@@ -273,7 +282,7 @@ impl VaEncSeqParamH264Raw {
         bitrate_bps: u32,
         width: u32,
         height: u32,
-        fps: u32,
+        _fps: u32,
         log2_max_fn_minus4: u32,
     ) {
         let mb_w = width.div_ceil(16) as u16;
@@ -304,9 +313,9 @@ impl VaEncSeqParamH264Raw {
             self.write_u32(1084, crop_bottom); // frame_crop_bottom_offset
         }
         self.bytes[1088] = 1; // vui_parameters_present_flag
-        self.write_u32(1092, 0x0000_2002); // vui_fields: timing_info_present + fixed_frame_rate
-        self.write_u32(1108, 1); // num_units_in_tick
-        self.write_u32(1112, fps.saturating_mul(2)); // time_scale
+        self.write_u32(1092, 0x0000_0002); // vui_fields: timing_info_present_flag=1, fixed_frame_rate_flag=0
+        self.write_u32(1108, H264_VUI_FIXED_NUM_UNITS_IN_TICK); // num_units_in_tick
+        self.write_u32(1112, H264_VUI_FIXED_TIME_SCALE); // time_scale
     }
 }
 
@@ -673,7 +682,7 @@ pub(crate) fn build_h264_sps_nal(
     level_idc: u8,
     width: u32,
     height: u32,
-    fps: u32,
+    _fps: u32,
     log2_max_fn_minus4: u32,
 ) -> (Vec<u8>, u32) {
     let mb_w = width.div_ceil(16);
@@ -738,9 +747,9 @@ pub(crate) fn build_h264_sps_nal(
     bw.write_bits(1, 8); // matrix_coefficients = BT.709
     bw.write_bit(false); // chroma_loc_info_present_flag
     bw.write_bit(true); // timing_info_present_flag
-    bw.write_bits(1, 32); // num_units_in_tick
-    bw.write_bits(u64::from(fps.saturating_mul(2)), 32); // time_scale
-    bw.write_bit(true); // fixed_frame_rate_flag
+    bw.write_bits(u64::from(H264_VUI_FIXED_NUM_UNITS_IN_TICK), 32); // num_units_in_tick
+    bw.write_bits(u64::from(H264_VUI_FIXED_TIME_SCALE), 32); // time_scale
+    bw.write_bit(false); // fixed_frame_rate_flag = 0 (VFR across dynamic QoS FPS shifts)
     bw.write_bit(false); // nal_hrd_parameters_present_flag
     bw.write_bit(false); // vcl_hrd_parameters_present_flag
     bw.write_bit(false); // pic_struct_present_flag
@@ -1007,6 +1016,80 @@ mod tests {
         assert_eq!(
             u32::from_ne_bytes(slice.bytes[4..8].try_into().unwrap()),
             8160
+        );
+    }
+
+    #[test]
+    fn vaapi_sps_and_seq_vui_timing_stay_stable_across_dynamic_fps_shifts() {
+        for profile in [
+            VaH264ProfileChoice::High,
+            VaH264ProfileChoice::Main,
+            VaH264ProfileChoice::ConstrainedBaseline,
+        ] {
+            let (baseline, baseline_bits) = build_h264_sps_nal(profile, 42, 1920, 1080, 60, 4);
+            for fps in [5u32, 15, 24, 30, 60, 90, 120, 144] {
+                let (sps, sps_bits) = build_h264_sps_nal(profile, 42, 1920, 1080, fps, 4);
+                assert_eq!(
+                    sps, baseline,
+                    "SPS bytes mutated on FPS shift to {fps} for {profile:?}"
+                );
+                assert_eq!(sps_bits, baseline_bits);
+            }
+        }
+
+        // Parse VUI timing fields directly out of SPS RBSP.
+        let (sps, _) = build_h264_sps_nal(VaH264ProfileChoice::High, 51, 1920, 1080, 15, 4);
+        let sps_rbsp = unescape_rbsp(&sps[5..]);
+        let mut br = BitReader::new(&sps_rbsp);
+        assert_eq!(br.read_bits(8), 100);
+        assert_eq!(br.read_bits(8), 0);
+        assert_eq!(br.read_bits(8), 51);
+        let _sps_id = br.read_ue();
+        let _chroma = br.read_ue();
+        let _bd_luma = br.read_ue();
+        let _bd_chroma = br.read_ue();
+        let _qpprime = br.read_bit();
+        assert!(!br.read_bit()); // scaling_matrix
+        let _log2_fn = br.read_ue();
+        let _poc = br.read_ue();
+        let _max_ref = br.read_ue();
+        let _gaps = br.read_bit();
+        let _mb_w = br.read_ue();
+        let _mb_h = br.read_ue();
+        let _frame_mbs = br.read_bit();
+        let _direct_8x8 = br.read_bit();
+        if br.read_bit() {
+            let _ = (br.read_ue(), br.read_ue(), br.read_ue(), br.read_ue());
+        }
+        assert!(br.read_bit()); // vui_parameters_present_flag
+        assert!(!br.read_bit()); // aspect_ratio_info_present_flag
+        assert!(!br.read_bit()); // overscan_info_present_flag
+        assert!(br.read_bit()); // video_signal_type_present_flag
+        assert_eq!(br.read_bits(3), 5); // video_format
+        assert!(!br.read_bit()); // video_full_range_flag
+        assert!(br.read_bit()); // colour_description_present_flag
+        assert_eq!(br.read_bits(8), 1); // colour_primaries
+        assert_eq!(br.read_bits(8), 1); // transfer_characteristics
+        assert_eq!(br.read_bits(8), 1); // matrix_coefficients
+        assert!(!br.read_bit()); // chroma_loc_info_present_flag
+        assert!(br.read_bit()); // timing_info_present_flag
+        assert_eq!(br.read_bits(32), u64::from(H264_VUI_FIXED_NUM_UNITS_IN_TICK));
+        assert_eq!(br.read_bits(32), u64::from(H264_VUI_FIXED_TIME_SCALE));
+        assert!(!br.read_bit()); // fixed_frame_rate_flag = 0
+
+        // Also verify VAEncSequenceParameterBufferH264 VUI timing stays invariant across FPS.
+        let mut seq_a = VaEncSeqParamH264Raw::default();
+        let mut seq_b = VaEncSeqParamH264Raw::default();
+        seq_a.configure(42, 300, 10_000_000, 1920, 1080, 10, 4);
+        seq_b.configure(42, 300, 10_000_000, 1920, 1080, 144, 4);
+        assert_eq!(seq_a.bytes[1088..1116], seq_b.bytes[1088..1116]);
+        assert_eq!(
+            u32::from_ne_bytes(seq_a.bytes[1108..1112].try_into().unwrap()),
+            H264_VUI_FIXED_NUM_UNITS_IN_TICK
+        );
+        assert_eq!(
+            u32::from_ne_bytes(seq_a.bytes[1112..1116].try_into().unwrap()),
+            H264_VUI_FIXED_TIME_SCALE
         );
     }
 }

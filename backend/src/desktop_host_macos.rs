@@ -114,6 +114,44 @@ const RTLD_LAZY: i32 = 0x1;
 
 static LAST_CAPTURE_SPEC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MacAudioDiagSnapshot {
+    stage: u32,
+    code: i32,
+    callbacks_rx: u64,
+    frames_pushed: u64,
+    early_drops: u64,
+    sample_rate: u32,
+    channels: u32,
+    bits: u32,
+    flags: u32,
+    route_rebinds: u32,
+    stall_rebinds: u32,
+    bound_display_id: u32,
+    domain: [u8; 64],
+}
+
+impl Default for MacAudioDiagSnapshot {
+    fn default() -> Self {
+        Self {
+            stage: 0,
+            code: 0,
+            callbacks_rx: 0,
+            frames_pushed: 0,
+            early_drops: 0,
+            sample_rate: 0,
+            channels: 0,
+            bits: 0,
+            flags: 0,
+            route_rebinds: 0,
+            stall_rebinds: 0,
+            bound_display_id: 0,
+            domain: [0; 64],
+        }
+    }
+}
+
 unsafe extern "C" {
     // From `src/macos_capture.m` (`ScreenCaptureKit` + TCC helpers)
     fn kuku_macos_preflight_screen_capture() -> i32;
@@ -130,6 +168,8 @@ unsafe extern "C" {
     ) -> i32;
     fn kuku_macos_capture_stop();
     fn kuku_macos_capture_is_active() -> i32;
+    fn kuku_macos_capture_take_user_stopped() -> i32;
+    fn kuku_macos_capture_has_any_stream() -> i32;
     fn kuku_macos_capture_is_active_for_display(display_id: u32) -> i32;
     fn kuku_macos_capture_set_h264_mode(enabled: i32);
     fn kuku_macos_capture_set_hevc_mode(enabled: i32);
@@ -157,6 +197,7 @@ unsafe extern "C" {
         out_seq: *mut u32,
         out_pcm960: *mut i16,
     ) -> i32;
+    fn kuku_macos_capture_get_audio_diag(out_diag: *mut MacAudioDiagSnapshot);
     fn kuku_macos_capture_latest_seq_for_display(display_id: u32) -> u32;
     fn kuku_macos_capture_latest_h264_seq_for_display(display_id: u32) -> u32;
     fn kuku_macos_capture_take_rgba_for_display(
@@ -2066,6 +2107,9 @@ unsafe fn start_macos_capture_checked(
 ) -> i32 {
     let rc = unsafe { kuku_macos_capture_start_ex(display_id, max_w, max_h, fps, mark_primary) };
     if rc < 0 {
+        if rc == -7 {
+            return rc;
+        }
         if rc == -4 {
             request_screen_capture_tcc_once();
         }
@@ -2805,7 +2849,25 @@ pub fn stop_capture() {
         }
         shared.cv.notify_all();
     }
+    if let Some(audio_lock) = MAC_AUDIO_STATE.get()
+        && let Ok(mut st) = audio_lock.lock()
+    {
+        st.ring.clear();
+        st.last_raw_seq = 0;
+        st.last_push_ms = 0;
+        st.diag.logged_first_sample = false;
+        st.diag.last_stage = 0;
+        st.diag.last_poll_ms = 0;
+    }
     unsafe { kuku_macos_capture_stop() };
+}
+
+pub fn take_user_stopped_capture() -> bool {
+    unsafe { kuku_macos_capture_take_user_stopped() != 0 }
+}
+
+pub fn has_any_active_capture_stream() -> bool {
+    unsafe { kuku_macos_capture_has_any_stream() != 0 }
 }
 
 pub fn set_h264_mode(enabled: bool) {
@@ -2940,11 +3002,171 @@ pub fn take_captured_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool,
     Some((is_hevc != 0, w, h, seq, is_key != 0, data))
 }
 
+#[derive(Default)]
+struct MacAudioDiagTracker {
+    last_poll_ms: u64,
+    last_drop_log_ms: u64,
+    last_stage: u32,
+    last_code: i32,
+    last_domain: String,
+    last_route_rebinds: u32,
+    last_stall_rebinds: u32,
+    last_early_drops: u64,
+    logged_first_sample: bool,
+    initialized: bool,
+}
+
+fn mac_audio_stage_label(stage: u32) -> &'static str {
+    match stage {
+        0 => "idle",
+        1 => "starting",
+        2 => "started",
+        3 => "streaming",
+        4 => "error",
+        5 => "tcc_denied",
+        6 => "user_stopped",
+        7 => "route_rebind",
+        8 => "stall_rebind",
+        9 => "preflight_blocked",
+        10 => "reaped_idle",
+        _ => "unknown",
+    }
+}
+
+fn mac_audio_diag_domain_str(domain: &[u8; 64]) -> String {
+    let len = domain.iter().position(|&b| b == 0).unwrap_or(domain.len());
+    String::from_utf8_lossy(&domain[..len]).into_owned()
+}
+
+fn poll_and_record_mac_audio_diag(tracker: &mut MacAudioDiagTracker, now_ms: u64) {
+    if cfg!(test) {
+        return;
+    }
+    if tracker.initialized && now_ms.saturating_sub(tracker.last_poll_ms) < 250 {
+        return;
+    }
+    tracker.last_poll_ms = now_ms;
+    let mut diag = MacAudioDiagSnapshot::default();
+    unsafe { kuku_macos_capture_get_audio_diag(&mut diag) };
+    let domain = mac_audio_diag_domain_str(&diag.domain);
+    let stage_name = mac_audio_stage_label(diag.stage);
+
+    if diag.route_rebinds > tracker.last_route_rebinds {
+        tracker.last_route_rebinds = diag.route_rebinds;
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "audio.macos",
+            &format!(
+                "default output device route changed; rebinding dedicated SCStream audio (route_rebinds={} display={} callbacks_rx={} frames_pushed={})",
+                diag.route_rebinds, diag.bound_display_id, diag.callbacks_rx, diag.frames_pushed
+            ),
+        );
+    }
+
+    if diag.stall_rebinds > tracker.last_stall_rebinds {
+        tracker.last_stall_rebinds = diag.stall_rebinds;
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "audio.macos",
+            &format!(
+                "0 audio callbacks >3s while polled; triggered stall rebind (stall_rebinds={} display={} callbacks_rx={} early_drops={})",
+                diag.stall_rebinds, diag.bound_display_id, diag.callbacks_rx, diag.early_drops
+            ),
+        );
+    }
+
+    if !tracker.logged_first_sample && diag.frames_pushed > 0 {
+        tracker.logged_first_sample = true;
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "audio.macos",
+            &format!(
+                "system audio streaming active (rate={}Hz ch={} bits={} flags=0x{:x} callbacks_rx={} frames_pushed={} early_drops={} display={})",
+                diag.sample_rate,
+                diag.channels,
+                diag.bits,
+                diag.flags,
+                diag.callbacks_rx,
+                diag.frames_pushed,
+                diag.early_drops,
+                diag.bound_display_id
+            ),
+        );
+    }
+
+    let state_changed = !tracker.initialized
+        || diag.stage != tracker.last_stage
+        || diag.code != tracker.last_code
+        || domain != tracker.last_domain;
+    if state_changed {
+        let is_warn = matches!(diag.stage, 4 | 5 | 6 | 9);
+        let should_log = is_warn
+            || matches!(diag.stage, 2 | 3 | 10)
+            || (tracker.initialized && diag.stage == 0 && tracker.last_stage != 0);
+        if should_log {
+            let level = if is_warn {
+                kuku_proto::DiagLevel::Warn
+            } else {
+                kuku_proto::DiagLevel::Info
+            };
+            let dom_display = if domain.is_empty() {
+                "-"
+            } else {
+                domain.as_str()
+            };
+            kuku_proto::record_diag(
+                level,
+                "audio.macos",
+                &format!(
+                    "stage={stage_name} domain={dom_display} code={} display={} callbacks_rx={} frames_pushed={} early_drops={} rate={} ch={} bits={} flags=0x{:x}",
+                    diag.code,
+                    diag.bound_display_id,
+                    diag.callbacks_rx,
+                    diag.frames_pushed,
+                    diag.early_drops,
+                    diag.sample_rate,
+                    diag.channels,
+                    diag.bits,
+                    diag.flags
+                ),
+            );
+        }
+        tracker.last_stage = diag.stage;
+        tracker.last_code = diag.code;
+        tracker.last_domain = domain;
+    }
+
+    if diag.early_drops > tracker.last_early_drops
+        && now_ms.saturating_sub(tracker.last_drop_log_ms) >= 5_000
+    {
+        let delta = diag.early_drops.saturating_sub(tracker.last_early_drops);
+        tracker.last_early_drops = diag.early_drops;
+        tracker.last_drop_log_ms = now_ms;
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "audio.macos",
+            &format!(
+                "early audio drops detected (+{delta}, total={}, callbacks_rx={}, frames_pushed={}, rate={}Hz, ch={}, bits={}, flags=0x{:x})",
+                diag.early_drops,
+                diag.callbacks_rx,
+                diag.frames_pushed,
+                diag.sample_rate,
+                diag.channels,
+                diag.bits,
+                diag.flags
+            ),
+        );
+    }
+
+    tracker.initialized = true;
+}
+
 struct MacEncodedAudioState {
     last_raw_seq: u32,
     last_push_ms: u64,
     encoder: kuku_proto::ImaAdpcmStereoEncoder,
     ring: std::collections::VecDeque<(u32, std::sync::Arc<Vec<u8>>)>,
+    diag: MacAudioDiagTracker,
 }
 
 static MAC_AUDIO_STATE: std::sync::OnceLock<std::sync::Mutex<MacEncodedAudioState>> =
@@ -2957,6 +3179,7 @@ pub fn take_captured_audio(after_seq: u32) -> Option<(u32, std::sync::Arc<Vec<u8
             last_push_ms: 0,
             encoder: kuku_proto::ImaAdpcmStereoEncoder::new(24_000),
             ring: std::collections::VecDeque::with_capacity(32),
+            diag: MacAudioDiagTracker::default(),
         })
     });
     let mut st = lock.lock().ok()?;
@@ -2984,6 +3207,7 @@ pub fn take_captured_audio(after_seq: u32) -> Option<(u32, std::sync::Arc<Vec<u8
             st.ring.push_back((enc_seq, std::sync::Arc::new(pkt)));
         }
     }
+    poll_and_record_mac_audio_diag(&mut st.diag, now_ms);
     if st.ring.is_empty() {
         return None;
     }

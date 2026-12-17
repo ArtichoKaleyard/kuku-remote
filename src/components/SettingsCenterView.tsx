@@ -62,6 +62,7 @@ import { ThemePaletteControls } from "../theme/ThemePaletteControls";
 import { resolveIncomingControllerTransport } from "../utils/lanTransport";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import type { ThemePreferencesV2 } from "../theme/themeEngine";
+import { CLOUD_COMPILED_IN, isCloudEnabled } from "../config/cloudFeature";
 import {
   OFFICIAL_RELAY_OVERRIDE_ID,
   type AccountSessionView,
@@ -91,6 +92,7 @@ import {
   type RemoteMcpGatewayStatus,
   type SecurityAuditRecord,
   type SelfHostedRelayNode,
+  type SelfHostedRelayProbeResult,
   type TrustedControllerEntry,
   type UiPreferencesView,
   type WindowsPreloginStatus,
@@ -112,9 +114,7 @@ import {
   SelfHostedRelayQuickDeployCard,
 } from "./SelfHostedRelayDeployModal";
 import {
-  decodeRelayQuickCodeSync,
   encodeRelayQuickCode,
-  isEncryptedRelayBundleCode,
 } from "../utils/relayNodeCode";
 import {
   computeToggleLockHideTopBarPatch,
@@ -170,13 +170,13 @@ interface SettingsCenterViewProps {
   policy: EntitlementPolicy | undefined;
   flavorInfo: BuildFlavorInfo | null;
   privateCloud: PrivateCloudStatusView | null;
-  privateNodeInput: string;
-  setPrivateNodeInput: (val: string) => void;
-  privateKeyInput: string;
-  setPrivateKeyInput: (val: string) => void;
-  privateBusy: boolean;
-  onSavePrivateCloud: () => void;
-  onClearPrivateCloud: () => void;
+  privateNodeInput?: string;
+  setPrivateNodeInput?: (val: string) => void;
+  privateKeyInput?: string;
+  setPrivateKeyInput?: (val: string) => void;
+  privateBusy?: boolean;
+  onSavePrivateCloud?: () => void;
+  onClearPrivateCloud?: () => void;
   onCopyPeerId?: (code: string) => void;
   onOpenAddPeerModal?: () => void;
   agentHostStatus: AgentHostStatusView | null;
@@ -206,7 +206,7 @@ interface SettingsCenterViewProps {
   onOpenAppLockSetup: () => void;
   onLockNow: () => void;
   onOpenQrScanner: () => void;
-  onOpenAuthModal: (mode: "qr" | "login" | "register" | "private") => void;
+  onOpenAuthModal: (mode: "qr" | "login" | "register") => void;
   onOpenAccountManage: () => void;
   onSignOut: () => void;
   onEmergencyStopAgent: () => void;
@@ -249,6 +249,7 @@ interface SettingsCenterViewProps {
     mcpAllowFileWrite?: boolean;
     mcpAllowScreenCapture?: boolean;
     mcpAllowGuiInput?: boolean;
+    filesystemScope?: string;
   }) => void;
   onUpdatePortMappingOptions?: (opts: {
     allowPortMapping?: boolean;
@@ -548,13 +549,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     account,
     flavorInfo,
     privateCloud,
-    privateNodeInput,
-    setPrivateNodeInput,
-    privateKeyInput,
-    setPrivateKeyInput,
-    privateBusy,
-    onSavePrivateCloud,
-    onClearPrivateCloud,
     onCopyPeerId,
     onOpenAddPeerModal,
     agentHostStatus,
@@ -626,13 +620,23 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onChangeClipboardFileSyncEnabled,
   } = props;
 
-  const [activeMenu, setActiveMenu] = useState<SettingsMenuSection>(initialMenuSection);
+  const cloudEnabled = CLOUD_COMPILED_IN && isCloudEnabled(flavorInfo);
+  const safeInitialMenu =
+    initialMenuSection === "account" && !cloudEnabled ? "private_net" : initialMenuSection;
+  const [activeMenu, setActiveMenu] = useState<SettingsMenuSection>(safeInitialMenu);
   const [addSelfHostedModalOpen, setAddSelfHostedModalOpen] = useState(false);
   const [importRelayModalOpen, setImportRelayModalOpen] = useState(false);
   const [exportRelayModalOpen, setExportRelayModalOpen] = useState(false);
   const [exportSelectedNodeIds, setExportSelectedNodeIds] = useState<string[] | null>(null);
   const [editingKeyNodeId, setEditingKeyNodeId] = useState<string | null>(null);
   const [editingKeyDraft, setEditingKeyDraft] = useState<string>("");
+  const [editingNameDraft, setEditingNameDraft] = useState<string>("");
+  const [editingWsUrlDraft, setEditingWsUrlDraft] = useState<string>("");
+  const [editingPubkeyDraft, setEditingPubkeyDraft] = useState<string>("");
+  const [probingNodeId, setProbingNodeId] = useState<string | null>(null);
+  const [probeResultsByNodeId, setProbeResultsByNodeId] = useState<
+    Record<string, { probe?: SelfHostedRelayProbeResult; error?: string }>
+  >({});
   const [syncPassphraseDraft, setSyncPassphraseDraft] = useState<string>("");
   const [unlockPassphraseDraft, setUnlockPassphraseDraft] = useState<string>("");
   const [unlockBusy, setUnlockBusy] = useState<boolean>(false);
@@ -644,7 +648,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [agentOnlyUnlockPin, setAgentOnlyUnlockPin] = useState("");
   const [agentOnlyUnlockError, setAgentOnlyUnlockError] = useState<string | null>(null);
   const [mobileSubpage, setMobileSubpage] = useState<SettingsMenuSection | null>(() =>
-    isMobile && props.initialMenuSection ? props.initialMenuSection : null
+    isMobile && props.initialMenuSection
+      ? props.initialMenuSection === "account" && !cloudEnabled
+        ? "private_net"
+        : props.initialMenuSection
+      : null
   );
   const edgeSwipeStartRef = useRef<{ x: number; y: number } | null>(null);
 
@@ -701,9 +709,15 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   };
 
   useEffect(() => {
-    setActiveMenu(initialMenuSection);
-    setMobileSubpage(isMobile ? props.initialMenuSection ?? null : null);
-  }, [initialMenuSection, initialMenuSeq, isMobile, props.initialMenuSection]);
+    setActiveMenu(initialMenuSection === "account" && !cloudEnabled ? "private_net" : initialMenuSection);
+    setMobileSubpage(
+      isMobile
+        ? props.initialMenuSection === "account" && !cloudEnabled
+          ? "private_net"
+          : (props.initialMenuSection ?? null)
+        : null
+    );
+  }, [initialMenuSection, initialMenuSeq, isMobile, props.initialMenuSection, cloudEnabled]);
 
   useEffect(() => {
     if (isMobile || !onCloseSettings) return;
@@ -878,9 +892,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   useEffect(() => {
     if (activeMenu === "private_net") {
       refreshNetworkProxySettings(!proxyDirty);
-      onRefreshOfficialNodes?.();
+      if (cloudEnabled) {
+        onRefreshOfficialNodes?.();
+      }
     }
-  }, [activeMenu, onRefreshOfficialNodes, proxyDirty, refreshNetworkProxySettings]);
+  }, [activeMenu, cloudEnabled, onRefreshOfficialNodes, proxyDirty, refreshNetworkProxySettings]);
 
   useEffect(() => {
     if (isWebControllerRuntime()) return;
@@ -1429,6 +1445,74 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     (desktopPermissions?.platform === "linux" || flavorInfo?.os_platform === "linux");
   const isIosMobile = isMobile && (flavorInfo?.os_platform === "ios" || isIosClient());
 
+  const renderFilesystemScopePicker = () => {
+    if (!agentHostStatus || !props.onUpdateTerminalAndMcpOptions) return null;
+    const isDesktopHostPerms = Boolean(desktopPermissions?.supported);
+    const currentFsScope =
+      agentHostStatus.filesystem_scope ||
+      (isDesktopHostPerms ? "full_filesystem" : "sandbox_shared");
+    const scopeOptions = [
+      {
+        id: "full_filesystem",
+        label: t("permCenter.fsScopeFull"),
+        desc: t("permCenter.fsScopeFullDesc"),
+      },
+      {
+        id: "user_home",
+        label: t("permCenter.fsScopeHome"),
+        desc: t("permCenter.fsScopeHomeDesc"),
+      },
+      {
+        id: "sandbox_shared",
+        label: t("permCenter.fsScopeSandbox"),
+        desc: t("permCenter.fsScopeSandboxDesc"),
+      },
+    ];
+    return (
+      <div
+        style={{
+          padding: "10px 12px",
+          borderRadius: 9,
+          background: "var(--bg-elevated)",
+          border: "1px solid var(--border-subtle)",
+          display: "flex",
+          flexDirection: "column",
+          gap: 8,
+        }}
+      >
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+            {t("permCenter.fsScopeLabel")}
+          </div>
+          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+            {scopeOptions.find((o) => o.id === currentFsScope)?.desc ?? t("permCenter.fsScopeFullDesc")}
+          </div>
+        </div>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+          {scopeOptions.map((opt) => {
+            const active = currentFsScope === opt.id;
+            return (
+              <Button
+                key={opt.id}
+                type="button"
+                size="sm"
+                variant={active ? "default" : "outline"}
+                onClick={() => {
+                  triggerHapticSafe("light");
+                  props.onUpdateTerminalAndMcpOptions?.({
+                    filesystemScope: opt.id,
+                  });
+                }}
+              >
+                {opt.label}
+              </Button>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
+
   const applyLocalNetOverrideState = useCallback((ovr: LocalNetworkProfileOverride) => {
     setLocalNetOverride(ovr);
     setLanDraftMbps(formatKbpsAsMbps(ovr.lan_auto_bitrate_kbps));
@@ -1627,11 +1711,15 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       key: "about",
       label: t("mobile.settingsMenuAbout"),
     },
-    {
-      key: "account",
-      label: t("mobile.settingsMenuAccount"),
-      badge: Boolean(account?.signed_in && account?.cloud_online),
-    },
+    ...(cloudEnabled
+      ? [
+          {
+            key: "account" as const,
+            label: t("mobile.settingsMenuAccount"),
+            badge: Boolean(account?.signed_in && account?.cloud_online),
+          },
+        ]
+      : []),
   ];
 
   const navLabels: Record<SettingsMenuSection, string> = {
@@ -1705,8 +1793,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const flashTimerRef = useRef<number | null>(null);
   const disclosureUserToggledRef = useRef<Record<string, boolean>>({});
   const [disclosureOpenMap, setDisclosureOpenMap] = useState<Record<string, boolean>>(() => ({
-    "sec-net-private": Boolean(privateCloud?.enabled),
-    "sec-net-relay": !isMobile,
+    "sec-net-relay": !isMobile || Boolean(privateCloud?.enabled),
     "sec-net-proxy": false,
     "sec-net-qos":
       connectionRouteMode === "force_relay" ||
@@ -1720,7 +1807,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   }));
 
   useEffect(() => {
-    const nextPrivate = Boolean(privateCloud?.enabled);
     const nextQos =
       connectionRouteMode === "force_relay" ||
       relayTransportMode === "tcp_ws_only" ||
@@ -1733,10 +1819,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     setDisclosureOpenMap((prev) => {
       let changed = false;
       const next = { ...prev };
-      if (!disclosureUserToggledRef.current["sec-net-private"] && nextPrivate && !prev["sec-net-private"]) {
-        next["sec-net-private"] = true;
-        changed = true;
-      }
       if (!disclosureUserToggledRef.current["sec-net-qos"] && nextQos && !prev["sec-net-qos"]) {
         next["sec-net-qos"] = true;
         changed = true;
@@ -1748,7 +1830,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       return changed ? next : prev;
     });
   }, [
-    privateCloud?.enabled,
     connectionRouteMode,
     relayTransportMode,
     relayDisableDscp,
@@ -1930,6 +2011,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   );
 
   useEffect(() => {
+    if (!cloudEnabled) return;
     let cancelled = false;
     remoteApi
       .fetchAppChangelogs()
@@ -1942,7 +2024,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     return () => {
       cancelled = true;
     };
-  }, [activeMenu === "about"]);
+  }, [cloudEnabled, activeMenu === "about"]);
 
   const [oauthSnapshot, setOauthSnapshot] = useState<OAuthIdentitiesSnapshotCompat | null>(null);
   const [oauthLoading, setOauthLoading] = useState(false);
@@ -1978,7 +2060,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   }, [account?.signed_in]);
 
   useEffect(() => {
-    if (!account?.signed_in) {
+    if (!cloudEnabled || !account?.signed_in) {
       setOauthSnapshot(null);
       setPendingOAuthBind(null);
       setConfirmUnbindProvider(null);
@@ -1990,6 +2072,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       void refreshOAuthIdentities();
     }
   }, [
+    cloudEnabled,
     account?.signed_in,
     account?.email,
     account?.cloud_url,
@@ -2196,13 +2279,20 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       : agentHostStatus?.host_name || "— — —";
     const currentLocaleName =
       locales.find((l) => l.code === language)?.nativeName ?? language;
-    const userTitle = account?.signed_in
-      ? account.display_name || account.email || t("mobile.tabMe")
-      : t("me.loginTitle");
+    const userTitle =
+      cloudEnabled && account?.signed_in
+        ? account.display_name || account.email || t("mobile.tabMe")
+        : cloudEnabled
+          ? t("me.loginTitle")
+          : t("app.brand");
     const effectiveAvatar = resolveEffectiveAvatar(account, localAvatar);
     const avatarSeed = account?.email || account?.device_id || "kuku";
 
     const openProfile = () => {
+      if (!cloudEnabled) {
+        openMobileSubpage("private_net");
+        return;
+      }
       if (account?.signed_in) {
         openMobileSubpage("account");
       } else {
@@ -2232,20 +2322,24 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         detail: clipboardFileSyncEnabled ? t("permCenter.clipFilesOnShort") : t("permCenter.clipFilesOffShort") },
       { key: "about", icon: Info, title: t("mobile.settingsMenuAbout"),
         detail: <>v{flavorInfo?.app_version ?? "0.1.8"}</> },
-      { key: "account", icon: CircleUser, title: t("mobile.settingsMenuAccount"), detail: (
-        <>
-          {account?.signed_in && account.cloud_online && <span className="mr-1.5 inline-block size-1.5 rounded-full bg-emerald-600 align-middle" />}
-          {account?.signed_in ? account.email || account.display_name || "" : t("me.notSignedIn")}
-        </>
-      ) },
-      { key: "feedback", icon: MessageSquare, title: t("me.menuFeedback"), detail: t("me.feedbackSub") },
+      ...(cloudEnabled
+        ? [
+            { key: "account" as const, icon: CircleUser, title: t("mobile.settingsMenuAccount"), detail: (
+              <>
+                {account?.signed_in && account.cloud_online && <span className="mr-1.5 inline-block size-1.5 rounded-full bg-emerald-600 align-middle" />}
+                {account?.signed_in ? account.email || account.display_name || "" : t("me.notSignedIn")}
+              </>
+            ) },
+            { key: "feedback" as const, icon: MessageSquare, title: t("me.menuFeedback"), detail: t("me.feedbackSub") },
+          ]
+        : []),
     ];
 
     return (
       <section ref={mobileHubRef} className="kr-me-hub kr-scroll ku-mobile-profile">
         <header className="flex items-center justify-between" data-tauri-drag-region={props.macOverlay || undefined}>
           <h1 className="mr-auto text-lg font-semibold tracking-tight">{t("mobile.tabMe")}</h1>
-          {props.announcementsButton}
+          {cloudEnabled ? props.announcementsButton : null}
           <Button type="button" size="icon" variant="ghost" className="size-10"
             aria-label={theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
             onClick={() => {
@@ -2272,9 +2366,13 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             <span className="grid min-w-0 flex-1 gap-1">
               <span className="truncate text-lg font-semibold">{userTitle}</span>
               <span className="text-xs leading-5 font-normal whitespace-normal text-muted-foreground">
-                {account?.signed_in
-                  ? t("me.boundDevicesStat", { total: totalBoundCount, online: onlineBoundCount })
-                  : t("me.loginDesc")}
+                {cloudEnabled
+                  ? account?.signed_in
+                    ? t("me.boundDevicesStat", { total: totalBoundCount, online: onlineBoundCount })
+                    : t("me.loginDesc")
+                  : privateCloud?.enabled
+                    ? t("me.privateNetOn")
+                    : t("me.officialNet")}
               </span>
             </span>
             <ChevronRight className="text-muted-foreground" />
@@ -2628,10 +2726,12 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             ))}
           </div>
           <div className="ml-auto flex items-center gap-1">
-            {!onCloseSettings && props.announcementsButton}
-            <Button type="button" variant="ghost" size="icon-sm"
-              title={t("app.feedbackShortMini")} aria-label={t("app.feedbackShortMini")}
-              onClick={() => onOpenAboutFeedback?.("feedback")}><MessageSquare /></Button>
+            {cloudEnabled && !onCloseSettings && props.announcementsButton}
+            {cloudEnabled && (
+              <Button type="button" variant="ghost" size="icon-sm"
+                title={t("app.feedbackShortMini")} aria-label={t("app.feedbackShortMini")}
+                onClick={() => onOpenAboutFeedback?.("feedback")}><MessageSquare /></Button>
+            )}
           </div>
         </nav>
       )}
@@ -2696,7 +2796,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           }
         >
           {/* ================= 1. ACCOUNT & MY DEVICES ================= */}
-          {activeMenu === "account" && (
+          {cloudEnabled && activeMenu === "account" && (
             <>
               <Card
                 id="sec-account-profile"
@@ -3356,177 +3456,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             </>
           )}
 
-          {/* ================= 2. PRIVATE CLOUD & NETWORK RELAY ================= */}
+          {/* ================= 2. SELF-HOSTED RELAY & NETWORK ================= */}
           {activeMenu === "private_net" && (
             <>
-              <SettingsDisclosure
-                id="sec-net-private"
-                icon={Cloud}
-                title={t("desk.privateHead")}
-                hint={t("desk.privateIntro")}
-                defaultOpen={Boolean(privateCloud?.enabled)}
-                open={isMobile ? undefined : Boolean(disclosureOpenMap["sec-net-private"])}
-                onOpenChange={isMobile ? undefined : (next) => setDisclosureOpen("sec-net-private", next)}
-                flashing={!isMobile && flashingAnchor === "sec-net-private"}
-              >
-                <Card className="overflow-visible p-5 shadow-none ring-0" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                    flexWrap: "wrap",
-                  }}
-                >
-                  <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("hosts.privateCloudTitle")}</span>
-                  {privateCloud?.peer_code && (
-                    <div
-                      style={{
-                        display: "inline-flex",
-                        alignItems: "center",
-                        gap: 6,
-                        padding: "4px 8px",
-                        borderRadius: 8,
-                        background: "var(--bg-elevated)",
-                        border: "1px solid var(--accent-border)",
-                      }}
-                    >
-                      <span
-                        style={{
-                          fontSize: 12.5,
-                          fontWeight: 700,
-                          fontFamily: "ui-monospace, SFMono-Regular, monospace",
-                          color: "var(--text-strong)",
-                        }}
-                      >
-                        ID {privateCloud.peer_code.replace(/(\d{3})(?=\d)/g, "$1 ")}
-                      </span>
-                      <Button
-                        type="button"
-                        variant="outline" size="sm"
-                        style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11 }}
-                        onClick={() => handleCopyLocalPeer(privateCloud.peer_code)}
-                      >
-                        {t("hosts.copyPeerIdBtn")}
-                      </Button>
-                    </div>
-                  )}
-                </div>
-
-                {privateCloud?.enabled ? (
-                  <>
-                    <div
-                      style={{
-                        fontSize: 12,
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 6,
-                        color: "var(--online-text)",
-                      }}
-                    >
-                      <span style={{ width: 7, height: 7, borderRadius: 999, background: "var(--online)" }} />
-                      <span>{t("hosts.privateCloudOnline")}</span>
-                    </div>
-                    <div style={{ fontSize: 12, color: "var(--text-secondary)", wordBreak: "break-all" }}>
-                      {privateCloud.ws_url}
-                    </div>
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      {onOpenAddPeerModal && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          style={{ flex: 1 }}
-                          onClick={onOpenAddPeerModal}
-                        >
-                          {t("hosts.openAddPeerBtn")}
-                        </Button>
-                      )}
-                      <Button
-                        type="button"
-                        variant="outline" size="sm" className="text-destructive hover:text-destructive"
-                        style={{ flex: onOpenAddPeerModal ? undefined : 1 }}
-                        disabled={privateBusy}
-                        onClick={onClearPrivateCloud}
-                      >
-                        {t("hosts.privateCloudDisableBtn")}
-                      </Button>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-                      {t("hosts.privateCloudDesc")}
-                    </div>
-                    <Input
-                      value={privateNodeInput}
-                      onChange={(e) => {
-                        const nextVal = e.target.value;
-                        if (isEncryptedRelayBundleCode(nextVal)) {
-                          onShowToast?.(t("relaySync.errEncryptedUseImportBtn"));
-                          return;
-                        }
-                        const parsed = decodeRelayQuickCodeSync(nextVal);
-                        if (parsed && parsed.length > 0) {
-                          setPrivateNodeInput(parsed[0].ws_url);
-                          if (parsed[0].access_token) {
-                            setPrivateKeyInput(parsed[0].access_token);
-                          }
-                          onShowToast?.(t("relayDeploy.codeParsedToast"));
-                          return;
-                        }
-                        setPrivateNodeInput(nextVal);
-                      }}
-                      placeholder={t("hosts.privateNodePlaceholder")}
-                    />
-                    <Input
-                      type="password"
-                      value={privateKeyInput}
-                      onChange={(e) => setPrivateKeyInput(e.target.value)}
-                      placeholder={t("hosts.privateKeyPlaceholder")}
-                    />
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      <Button
-                        type="button"
-                        size="sm"
-                        style={{ flex: 1 }}
-                        disabled={privateBusy || !privateNodeInput.trim()}
-                        onClick={onSavePrivateCloud}
-                      >
-                        {privateBusy ? t("hosts.connectingBtn") : t("hosts.privateCloudSaveBtn")}
-                      </Button>
-                      {onOpenAddPeerModal && (
-                        <Button
-                          type="button"
-                          variant="outline" size="sm"
-                          onClick={onOpenAddPeerModal}
-                        >
-                          {t("hosts.openAddPeerBtn")}
-                        </Button>
-                      )}
-                    </div>
-                    <details style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 8 }}>
-                      <summary className="kr-details-toggle">
-                        <span style={{ fontSize: 11.5 }}>{t("relayDeploy.inlineToggleTitle")}</span>
-                        <span>▾</span>
-                      </summary>
-                      <div style={{ marginTop: 8 }}>
-                        <SelfHostedRelayQuickDeployCard
-                          t={t}
-                          language={language}
-                          syncedAccessKey={privateKeyInput}
-                          onSyncAccessKey={setPrivateKeyInput}
-                          onSyncWsUrl={setPrivateNodeInput}
-                          onShowToast={onShowToast}
-                          compact
-                        />
-                      </div>
-                    </details>
-                  </>
-                )}
-              </Card>
-              </SettingsDisclosure>
-
               <SettingsDisclosure
                 id="sec-net-relay"
                 icon={Route}
@@ -3575,6 +3507,158 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </Button>
                   </div>
                 </div>
+
+                {/* Live Self-Hosted Relay Standby Telemetry & 9-Digit Peer ID Bar */}
+                {(() => {
+                  const st = privateCloud?.connection_state ?? (privateCloud?.enabled ? "connecting" : "disabled");
+                  const isMobileOnly = st === "mobile_controller_only" || Boolean(privateCloud?.mobile_controller_only);
+                  const isOnline = st === "online";
+                  const isDegraded = st === "degraded";
+                  const isPaused = st === "paused_lan_only" || st === "paused_shield";
+                  const isConnecting = st === "connecting";
+                  const dotColor = isOnline
+                    ? "var(--online)"
+                    : isDegraded
+                      ? "#ef4444"
+                      : isConnecting || isPaused || isMobileOnly
+                        ? "#f59e0b"
+                        : "var(--text-muted)";
+                  const statusLabel = isMobileOnly
+                    ? t("hosts.selfHostedStandbyMobileOnly")
+                    : isOnline
+                      ? t("hosts.selfHostedStandbyOnline")
+                      : isDegraded
+                        ? t("hosts.selfHostedStandbyDegraded")
+                        : isPaused
+                          ? t("hosts.selfHostedStandbyPaused")
+                          : isConnecting
+                            ? t("hosts.selfHostedStandbyConnecting")
+                            : t("hosts.selfHostedNotConfiguredShort");
+                  return (
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 6,
+                        padding: "9px 11px",
+                        borderRadius: 9,
+                        background: "var(--bg-elevated)",
+                        border: isOnline
+                          ? "1px solid var(--accent-border)"
+                          : "1px solid var(--border-subtle)",
+                        fontSize: 12,
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span style={{ width: 7, height: 7, borderRadius: 999, background: dotColor, flexShrink: 0 }} />
+                          <span style={{ fontWeight: 600, color: "var(--text-strong)" }}>
+                            {statusLabel}
+                          </span>
+                          {privateCloud?.node_name && (
+                            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              · {privateCloud.node_name}
+                            </span>
+                          )}
+                          {typeof privateCloud?.rtt_ms === "number" && (
+                            <span style={{ fontSize: 11, fontWeight: 600, color: "var(--online-text)" }}>
+                              {privateCloud.rtt_ms}ms
+                            </span>
+                          )}
+                          {privateCloud?.pubkey_pinned && (
+                            <span
+                              style={{
+                                fontSize: 10.5,
+                                fontWeight: 600,
+                                padding: "1px 6px",
+                                borderRadius: 999,
+                                background: "rgba(16, 185, 129, 0.14)",
+                                color: "var(--online-text)",
+                              }}
+                            >
+                              {t("hosts.selfHostedPubkeyPinnedBadge")}
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          {privateCloud?.peer_code && !isMobileOnly && (
+                            <div
+                              style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 5,
+                                padding: "2px 7px",
+                                borderRadius: 7,
+                                background: "var(--bg-surface)",
+                                border: "1px solid var(--border-subtle)",
+                              }}
+                            >
+                              <span
+                                style={{
+                                  fontSize: 11.5,
+                                  fontWeight: 700,
+                                  fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                                  color: "var(--text-strong)",
+                                }}
+                              >
+                                ID {privateCloud.peer_code.replace(/(\d{3})(?=\d)/g, "$1 ")}
+                              </span>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                style={{ height: 22, minHeight: 22, padding: "0 6px", fontSize: 10.5 }}
+                                onClick={() => handleCopyLocalPeer(privateCloud.peer_code)}
+                              >
+                                {t("hosts.copyPeerIdBtn")}
+                              </Button>
+                            </div>
+                          )}
+                          {onOpenAddPeerModal && (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11 }}
+                              onClick={onOpenAddPeerModal}
+                            >
+                              {t("hosts.openAddPeerBtn")}
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                      {privateCloud?.ws_url && (
+                        <div
+                          style={{
+                            fontSize: 11,
+                            color: "var(--text-muted)",
+                            wordBreak: "break-all",
+                            fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                          }}
+                        >
+                          {privateCloud.ws_url}
+                        </div>
+                      )}
+                      {isDegraded && privateCloud?.last_error && (
+                        <div style={{ fontSize: 11, color: "#ef4444", wordBreak: "break-word" }}>
+                          {localizeRemoteError(privateCloud.last_error, t)}
+                        </div>
+                      )}
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                        {isMobileOnly ? t("hosts.mobileControllerOnlyBanner") : t("hosts.selfHostedBookmarkHint")}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Same-Account Multi-Device Opt-in Sync Panel */}
                 {!account?.signed_in || account.trust_mode === "temporary" ? (
@@ -3826,27 +3910,27 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
                 {/* Per-Device Self-Hosted Relay Priority Selector & Saved Node Cards */}
                 {(() => {
-                  const hasPrivateCloud = Boolean(privateCloud?.enabled && privateCloud?.ws_url);
-                  const hasAnySelfHosted = selfHostedNodes.length > 0 || hasPrivateCloud;
+                  const hasAnySelfHosted = selfHostedNodes.length > 0;
                   const effectiveSelfHostedSelectVal =
                     !hasAnySelfHosted
                       ? ""
                       : selectedSelfHostedId === OFFICIAL_RELAY_OVERRIDE_ID
                         ? OFFICIAL_RELAY_OVERRIDE_ID
-                        : selectedSelfHostedId === "private-cloud" && hasPrivateCloud
-                          ? "private-cloud"
-                          : selfHostedNodes.some((s) => s.id === selectedSelfHostedId)
-                            ? selectedSelfHostedId
-                            : (selfHostedNodes.find((s) =>
-                                Boolean(s.access_token && s.access_token.trim())
-                              )?.id ??
-                              selfHostedNodes[0]?.id ??
-                              (hasPrivateCloud ? "private-cloud" : ""));
+                        : selfHostedNodes.some((s) => s.id === selectedSelfHostedId)
+                          ? selectedSelfHostedId
+                          : (selfHostedNodes.find((s) =>
+                              Boolean(s.access_token && s.access_token.trim())
+                            )?.id ??
+                            selfHostedNodes[0]?.id ??
+                            "");
 
                   const handleUpdateNodeField = (patch: {
                     id: string;
+                    name?: string;
+                    wsUrl?: string;
                     accessToken?: string | null;
                     clearAccessToken?: boolean;
+                    serverPubkeyHex?: string | null;
                     connectionMode?: RelayConnectionMode;
                     linkMode?: RelayLinkMode;
                   }) => {
@@ -3856,6 +3940,26 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     }
                     if (patch.linkMode && onUpdateSelfHostedRelayLinkMode) {
                       onUpdateSelfHostedRelayLinkMode(patch.id, patch.linkMode);
+                    }
+                  };
+
+                  const handleProbeNode = async (sh: SelfHostedRelayNode) => {
+                    setProbingNodeId(sh.id);
+                    try {
+                      const res = await remoteApi.probeSelfHostedRelay({ id: sh.id });
+                      setProbeResultsByNodeId((prev) => ({
+                        ...prev,
+                        [sh.id]: { probe: res },
+                      }));
+                    } catch (err) {
+                      const localized = localizeRemoteError(err, t);
+                      setProbeResultsByNodeId((prev) => ({
+                        ...prev,
+                        [sh.id]: { error: localized },
+                      }));
+                      onShowToast?.(localized);
+                    } finally {
+                      setProbingNodeId((curr) => (curr === sh.id ? null : curr));
                     }
                   };
 
@@ -3878,14 +3982,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     value: sh.id,
                                     label: sh.name,
                                   })),
-                                  ...(hasPrivateCloud
-                                    ? [
-                                        {
-                                          value: "private-cloud",
-                                          label: `${t("hosts.privateCloudTitle")} (${privateCloud?.ws_url})`,
-                                        },
-                                      ]
-                                    : []),
                                   {
                                     value: OFFICIAL_RELAY_OVERRIDE_ID,
                                     label: t("hosts.selfHostedOfficialOverrideOpt"),
@@ -3904,9 +4000,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         const modeVal: RelayLinkMode = sh.link_mode ?? "auto";
                         const connModeVal: RelayConnectionMode =
                           sh.connection_mode === "relay_only" ? "relay_only" : "auto";
-                        const hasKey = Boolean(sh.access_token && sh.access_token.trim());
+                        const hasKey = Boolean(sh.access_token && sh.access_token.trim().length >= 8);
+                        const hasPinnedPubkey = Boolean(sh.server_pubkey_hex && sh.server_pubkey_hex.trim());
                         const isDeviceDefault = sh.id === effectiveSelfHostedSelectVal;
-                        const isEditingKey = editingKeyNodeId === sh.id;
+                        const isEditingNode = editingKeyNodeId === sh.id;
+                        const probeRes = probeResultsByNodeId[sh.id];
 
                         return (
                           <div
@@ -3983,6 +4081,20 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     ? t("relaySync.keyConfiguredBadge")
                                     : t("relaySync.keyMissingBadge")}
                                 </span>
+                                {hasPinnedPubkey && (
+                                  <span
+                                    style={{
+                                      fontSize: 10.5,
+                                      fontWeight: 600,
+                                      padding: "1px 7px",
+                                      borderRadius: 999,
+                                      background: "rgba(16, 185, 129, 0.14)",
+                                      color: "var(--online-text)",
+                                    }}
+                                  >
+                                    {t("hosts.selfHostedPubkeyPinnedBadge")}
+                                  </span>
+                                )}
                               </div>
 
                               <Button
@@ -4005,6 +4117,48 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             >
                               {modeVal === "auto" ? sh.ws_url : `${httpsAddr} (${sh.ws_url})`}
                             </div>
+
+                            {probeRes && (
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 6,
+                                  flexWrap: "wrap",
+                                  fontSize: 11,
+                                  padding: "4px 7px",
+                                  borderRadius: 6,
+                                  background: "var(--bg-surface)",
+                                  border: "1px solid var(--border-subtle)",
+                                }}
+                              >
+                                <span style={{ color: probeRes.probe?.reachable ? "var(--online-text)" : "#ef4444" }}>
+                                  {probeRes.probe?.reachable
+                                    ? `${t("hosts.probeReachable")} · ${probeRes.probe.rtt_ms ?? 0}ms${probeRes.probe.server_version ? ` · v${probeRes.probe.server_version}` : ""}${probeRes.probe.server_pubkey_hex ? ` · ${probeRes.probe.server_pubkey_hex.slice(0, 12)}…` : ""}`
+                                    : `${t("hosts.probeFailed")}${probeRes.error ? `: ${probeRes.error}` : ""}`}
+                                </span>
+                                {probeRes.probe?.reachable &&
+                                  probeRes.probe.server_pubkey_hex &&
+                                  sh.server_pubkey_hex?.toLowerCase() !==
+                                    probeRes.probe.server_pubkey_hex.toLowerCase() && (
+                                    <Button
+                                      type="button"
+                                      variant="outline"
+                                      size="sm"
+                                      style={{ height: 22, minHeight: 22, padding: "0 7px", fontSize: 10.5 }}
+                                      onClick={() =>
+                                        handleUpdateNodeField({
+                                          id: sh.id,
+                                          serverPubkeyHex: probeRes.probe?.server_pubkey_hex ?? null,
+                                        })
+                                      }
+                                    >
+                                      {t("hosts.pinPubkeyBtn")}
+                                    </Button>
+                                  )}
+                              </div>
+                            )}
 
                             <div
                               style={{
@@ -4080,20 +4234,33 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 <Button
                                   type="button"
                                   variant="outline" size="sm"
+                                  disabled={probingNodeId === sh.id}
+                                  style={{ height: 25, minHeight: 25, padding: "0 8px", fontSize: 11 }}
+                                  onClick={() => void handleProbeNode(sh)}
+                                >
+                                  {probingNodeId === sh.id ? t("hosts.probingBtn") : t("hosts.probeBtn")}
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="outline" size="sm"
                                   style={{ height: 25, minHeight: 25, padding: "0 8px", fontSize: 11 }}
                                   onClick={() => {
-                                    if (isEditingKey) {
+                                    if (isEditingNode) {
                                       setEditingKeyNodeId(null);
                                       setEditingKeyDraft("");
+                                      setEditingNameDraft("");
+                                      setEditingWsUrlDraft("");
+                                      setEditingPubkeyDraft("");
                                     } else {
                                       setEditingKeyNodeId(sh.id);
+                                      setEditingNameDraft(sh.name);
+                                      setEditingWsUrlDraft(sh.ws_url);
                                       setEditingKeyDraft(sh.access_token ?? "");
+                                      setEditingPubkeyDraft(sh.server_pubkey_hex ?? "");
                                     }
                                   }}
                                 >
-                                  {hasKey
-                                    ? t("relaySync.editKeyBtn")
-                                    : t("relaySync.fillLocalKeyBtn")}
+                                  {t("relaySync.editNodeBtn")}
                                 </Button>
                                 <Button
                                   type="button"
@@ -4128,59 +4295,110 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               </div>
                             </div>
 
-                            {isEditingKey && (
+                            {isEditingNode && (
                               <div
                                 style={{
                                   display: "flex",
+                                  flexDirection: "column",
                                   gap: 6,
-                                  paddingTop: 4,
+                                  paddingTop: 6,
                                   borderTop: "1px solid var(--border-subtle)",
                                 }}
                               >
-                                <Input
-                                  type="password"
-                                  style={{ flex: 1, height: 28, minHeight: 28, fontSize: 11.5 }}
-                                  value={editingKeyDraft}
-                                  onChange={(e) => setEditingKeyDraft(e.target.value)}
-                                  placeholder={t("relayDeploy.accessKeyPlaceholder")}
-                                />
-                                <Button
-                                  type="button"
-                                  size="sm"
-                                  style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
-                                  onClick={() => {
-                                    const clean = editingKeyDraft.trim();
-                                    handleUpdateNodeField({
-                                      id: sh.id,
-                                      accessToken: clean || null,
-                                      clearAccessToken: !clean,
-                                    });
-                                    setEditingKeyNodeId(null);
-                                    setEditingKeyDraft("");
-                                  }}
-                                >
-                                  {t("relaySync.saveLocalKeyBtn")}
-                                </Button>
-                                <Button
-                                  type="button"
-                                  variant="outline" size="sm"
-                                  style={{ height: 28, minHeight: 28, padding: "0 8px", fontSize: 11.5 }}
-                                  onClick={() => {
-                                    setEditingKeyNodeId(null);
-                                    setEditingKeyDraft("");
-                                  }}
-                                >
-                                  {t("app.cancel")}
-                                </Button>
+                                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                                  <Input
+                                    style={{ flex: "1 1 130px", height: 28, minHeight: 28, fontSize: 11.5 }}
+                                    value={editingNameDraft}
+                                    onChange={(e) => setEditingNameDraft(e.target.value)}
+                                    placeholder={t("hosts.selfHostedNamePlaceholder")}
+                                  />
+                                  <Input
+                                    style={{ flex: "2 1 200px", height: 28, minHeight: 28, fontSize: 11.5 }}
+                                    value={editingWsUrlDraft}
+                                    onChange={(e) => setEditingWsUrlDraft(e.target.value)}
+                                    placeholder={t("hosts.privateNodePlaceholder")}
+                                  />
+                                </div>
+                                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                                  <Input
+                                    type="password"
+                                    style={{ flex: "1 1 160px", height: 28, minHeight: 28, fontSize: 11.5 }}
+                                    value={editingKeyDraft}
+                                    onChange={(e) => setEditingKeyDraft(e.target.value)}
+                                    placeholder={t("relayDeploy.accessKeyPlaceholder")}
+                                  />
+                                  <Input
+                                    style={{ flex: "1 1 160px", height: 28, minHeight: 28, fontSize: 11.5 }}
+                                    value={editingPubkeyDraft}
+                                    onChange={(e) => setEditingPubkeyDraft(e.target.value)}
+                                    placeholder={t("hosts.selfHostedPubkeyPlaceholder")}
+                                  />
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
+                                    onClick={() => {
+                                      const cleanKey = editingKeyDraft.trim();
+                                      if (cleanKey.length < 8) {
+                                        onShowToast?.(t("hosts.selfHostedKeyTooShort"));
+                                        return;
+                                      }
+                                      handleUpdateNodeField({
+                                        id: sh.id,
+                                        name: editingNameDraft.trim() || undefined,
+                                        wsUrl: editingWsUrlDraft.trim() || undefined,
+                                        accessToken: cleanKey,
+                                        serverPubkeyHex: editingPubkeyDraft.trim() || null,
+                                      });
+                                      setEditingKeyNodeId(null);
+                                      setEditingKeyDraft("");
+                                      setEditingNameDraft("");
+                                      setEditingWsUrlDraft("");
+                                      setEditingPubkeyDraft("");
+                                    }}
+                                  >
+                                    {t("relaySync.saveLocalKeyBtn")}
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    variant="outline" size="sm"
+                                    style={{ height: 28, minHeight: 28, padding: "0 8px", fontSize: 11.5 }}
+                                    onClick={() => {
+                                      setEditingKeyNodeId(null);
+                                      setEditingKeyDraft("");
+                                      setEditingNameDraft("");
+                                      setEditingWsUrlDraft("");
+                                      setEditingPubkeyDraft("");
+                                    }}
+                                  >
+                                    {t("app.cancel")}
+                                  </Button>
+                                </div>
                               </div>
                             )}
                           </div>
                         );
                       })}
+
+                      <details style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 6 }}>
+                        <summary className="kr-details-toggle">
+                          <span style={{ fontSize: 11.5 }}>{t("relayDeploy.inlineToggleTitle")}</span>
+                          <span>▾</span>
+                        </summary>
+                        <div style={{ marginTop: 8 }}>
+                          <SelfHostedRelayQuickDeployCard
+                            t={t}
+                            language={language}
+                            onShowToast={onShowToast}
+                            compact
+                          />
+                        </div>
+                      </details>
                     </>
                   );
                 })()}
 
+                {cloudEnabled && (
                 <div
                   style={{
                     display: "flex",
@@ -4247,6 +4465,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       );
                     })()}
                 </div>
+                )}
 
                 <label
                   style={{
@@ -6580,6 +6799,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               </label>
                             </div>
                           )}
+                          {renderFilesystemScopePicker()}
                           </div>
                           )}
 
@@ -8204,6 +8424,113 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </Button>
                   </div>
                 )}
+
+                {desktopPermissions?.platform === "windows" && (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      flexWrap: "wrap",
+                      padding: "10px 12px",
+                      borderRadius: 9,
+                      background: desktopPermissions.is_elevated
+                        ? "var(--bg-elevated)"
+                        : "rgba(245, 158, 11, 0.11)",
+                      border: desktopPermissions.is_elevated
+                        ? "1px solid var(--border-subtle)"
+                        : "1px solid rgba(245, 158, 11, 0.38)",
+                    }}
+                  >
+                    <div style={{ flex: "1 1 220px", minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("kuku.winAdminTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("kuku.winAdminDesc")}
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      variant={desktopPermissions.is_elevated ? "outline" : "default"}
+                      size="sm"
+                      disabled={Boolean(desktopPermissions.is_elevated)}
+                      style={{
+                        flexShrink: 0,
+                        borderColor: desktopPermissions.is_elevated
+                          ? "var(--online-border)"
+                          : undefined,
+                        color: desktopPermissions.is_elevated
+                          ? "var(--online-text)"
+                          : undefined,
+                        cursor: desktopPermissions.is_elevated ? "default" : "pointer",
+                      }}
+                      onClick={() => {
+                        if (!desktopPermissions.is_elevated) {
+                          onRequestWindowsAdmin?.();
+                        }
+                      }}
+                    >
+                      {desktopPermissions.is_elevated
+                        ? t("kuku.winAdminReady")
+                        : t("kuku.winAdminBtn")}
+                    </Button>
+                  </div>
+                )}
+
+                {agentHostStatus?.supported && !Boolean(desktopPermissions?.supported) && !isIosMobile && (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      flexWrap: "wrap",
+                      padding: "10px 12px",
+                      borderRadius: 9,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div style={{ flex: "1 1 200px", minWidth: 0 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("permCenter.androidAllFilesTitle")}
+                        </span>
+                        <span
+                          className={`kr-status-pill ${
+                            agentHostStatus.all_files_access_granted ? "online" : ""
+                          }`}
+                        >
+                          {t(
+                            agentHostStatus.all_files_access_granted
+                              ? "agentShield.permGrantedTag"
+                              : "agentShield.permMissingTag"
+                          )}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("permCenter.androidAllFilesDesc")}
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      variant={agentHostStatus.all_files_access_granted ? "outline" : "default"}
+                      size="sm"
+                      style={{ flexShrink: 0 }}
+                      onClick={() => {
+                        void remoteApi
+                          .openAndroidPermissionWizard("all_files")
+                          .then(() => onRefreshAgentStatus())
+                          .catch((e) => onShowToast?.(localizeRemoteError(e, t)));
+                      }}
+                    >
+                      <FolderOpen className="size-3.5" aria-hidden="true" />
+                      {t("permCenter.androidAllFilesBtn")}
+                    </Button>
+                  </div>
+                )}
               </Card>
 
               <Card
@@ -8273,6 +8600,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       {t("permCenter.openSecurityBtn")}
                     </Button>
                   </div>
+                  {renderFilesystemScopePicker()}
                   {props.onUpdateTerminalAndMcpOptions && (
                     <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
                       <label style={desktopToggleTileStyle}>
@@ -9438,7 +9766,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         bossKeyStatus.errorCode && (
                           <div
                             role="alert"
-                            className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                            className="rounded-lg border border-[var(--destructive-border)] bg-[var(--destructive-soft)] px-3 py-2 text-xs text-destructive"
                           >
                             {bossKeyStatus.errorCode === "hotkey_conflict"
                               ? t("bossKey.errConflict")
@@ -9623,14 +9951,16 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             : t("kuku.dynNetDescFallback")}
                         </div>
                       </div>
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={syncingNetProfile}
-                        onClick={() => void handleSyncDynamicNetworkProfile()}
-                      >
-                        {syncingNetProfile ? t("kuku.dynNetSyncingBtn") : t("kuku.dynNetSyncBtn")}
-                      </Button>
+                      {cloudEnabled && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          disabled={syncingNetProfile}
+                          onClick={() => void handleSyncDynamicNetworkProfile()}
+                        >
+                          {syncingNetProfile ? t("kuku.dynNetSyncingBtn") : t("kuku.dynNetSyncBtn")}
+                        </Button>
+                      )}
                     </div>
 
                     {hasNativeRuntime() ? (
@@ -9759,18 +10089,21 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           {/* ================= 5. ABOUT, CHANGELOG & USER FEEDBACK ================= */}
           {activeMenu === "about" && (
             <>
-              <div
-                id="sec-about-update"
-                data-settings-anchor="sec-about-update"
-                data-flash={flashingAnchor === "sec-about-update" ? "true" : undefined}
-              >
-                <AppUpdateCard
-                  currentVersion={flavorInfo?.app_version ?? "0.1.8.0015"}
-                  language={language}
-                  t={t}
-                  hasActiveRemoteSession={Boolean(hosts?.some((h) => h.connected))}
-                />
-              </div>
+              {cloudEnabled && (
+                <div
+                  id="sec-about-update"
+                  data-settings-anchor="sec-about-update"
+                  data-flash={flashingAnchor === "sec-about-update" ? "true" : undefined}
+                >
+                  <AppUpdateCard
+                    currentVersion={flavorInfo?.app_version ?? "0.1.8.0015"}
+                    language={language}
+                    t={t}
+                    onShowToast={onShowToast}
+                    hasActiveRemoteSession={Boolean(hosts?.some((h) => h.connected))}
+                  />
+                </div>
+              )}
 
               <Card
                 id="sec-about-app"
@@ -9815,65 +10148,69 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </Button>
                     </div>
                   </div>
-                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                    <Button
-                      type="button"
-                      size="sm"
-                      onClick={() => onOpenAboutFeedback?.("feedback")}
-                    >
-                      {t("app.aboutFeedbackEntryBtn")}
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline" size="sm"
-                      onClick={() => onOpenAboutFeedback?.("history")}
-                    >
-                      {t("app.aboutTabHistory", { count: "..." }).replace(" (...)", "")}
-                    </Button>
-                  </div>
+                  {cloudEnabled && (
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => onOpenAboutFeedback?.("feedback")}
+                      >
+                        {t("app.aboutFeedbackEntryBtn")}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline" size="sm"
+                        onClick={() => onOpenAboutFeedback?.("history")}
+                      >
+                        {t("app.aboutTabHistory", { count: "..." }).replace(" (...)", "")}
+                      </Button>
+                    </div>
+                  )}
                 </div>
               </Card>
 
-              <Card
-                id="sec-about-changelog"
-                data-settings-anchor="sec-about-changelog"
-                data-flash={flashingAnchor === "sec-about-changelog" ? "true" : undefined}
-                className="overflow-visible p-5 shadow-none"
-                style={{ display: "flex", flexDirection: "column", gap: 10 }}
-              >
-                <div style={{ fontSize: 14, fontWeight: 700 }}>{t("app.aboutChangelogHeading")}</div>
-                {changelogPreview.map((cl) => (
-                  <div
-                    key={cl.version}
-                    style={{
-                      padding: "10px 12px",
-                      borderRadius: 9,
-                      background: "var(--bg-elevated)",
-                      border: "1px solid var(--border-subtle)",
-                    }}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                      <span style={{ fontSize: 13, fontWeight: 700 }}>
-                        v{cl.version} · {cl.title}
-                      </span>
-                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>{cl.date}</span>
-                    </div>
-                    <ul
+              {cloudEnabled && (
+                <Card
+                  id="sec-about-changelog"
+                  data-settings-anchor="sec-about-changelog"
+                  data-flash={flashingAnchor === "sec-about-changelog" ? "true" : undefined}
+                  className="overflow-visible p-5 shadow-none"
+                  style={{ display: "flex", flexDirection: "column", gap: 10 }}
+                >
+                  <div style={{ fontSize: 14, fontWeight: 700 }}>{t("app.aboutChangelogHeading")}</div>
+                  {changelogPreview.map((cl) => (
+                    <div
+                      key={cl.version}
                       style={{
-                        margin: "6px 0 0",
-                        paddingLeft: 18,
-                        fontSize: 12,
-                        color: "var(--text-secondary)",
-                        lineHeight: 1.6,
+                        padding: "10px 12px",
+                        borderRadius: 9,
+                        background: "var(--bg-elevated)",
+                        border: "1px solid var(--border-subtle)",
                       }}
                     >
-                      {cl.items.map((line, idx) => (
-                        <li key={idx}>{line}</li>
-                      ))}
-                    </ul>
-                  </div>
-                ))}
-              </Card>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                        <span style={{ fontSize: 13, fontWeight: 700 }}>
+                          v{cl.version} · {cl.title}
+                        </span>
+                        <span style={{ fontSize: 11, color: "var(--text-muted)" }}>{cl.date}</span>
+                      </div>
+                      <ul
+                        style={{
+                          margin: "6px 0 0",
+                          paddingLeft: 18,
+                          fontSize: 12,
+                          color: "var(--text-secondary)",
+                          lineHeight: 1.6,
+                        }}
+                      >
+                        {cl.items.map((line, idx) => (
+                          <li key={idx}>{line}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                </Card>
+              )}
             </>
           )}
         </div>

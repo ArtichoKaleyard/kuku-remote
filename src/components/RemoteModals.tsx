@@ -15,6 +15,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { isWebControllerRuntime, remoteApi } from "../api/remote";
+import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import { SelfHostedRelayQuickDeployCard } from "./SelfHostedRelayDeployModal";
 import { KrSelect } from "./KrSelect";
 import {
@@ -99,12 +100,13 @@ interface AddDeviceModalProps {
   onConnectEnrolledNode?: (node: MeshNodeSummary, openTerminal: boolean) => void;
   onShowToast?: (msg: string) => void;
   privateCloud: PrivateCloudStatusView | null;
-  privateNodeInput: string;
-  setPrivateNodeInput: (v: string) => void;
-  privateKeyInput: string;
-  setPrivateKeyInput: (v: string) => void;
-  privateBusy: boolean;
-  onSavePrivateCloud: () => void;
+  privateNodeInput?: string;
+  setPrivateNodeInput?: (v: string) => void;
+  privateKeyInput?: string;
+  setPrivateKeyInput?: (v: string) => void;
+  privateBusy?: boolean;
+  onSavePrivateCloud?: () => void;
+  onOpenRelaySettings?: () => void;
   onCopyPeerId: (code: string) => void;
   onSyncAccountDevices: () => void;
   peerIdInput: string;
@@ -134,7 +136,7 @@ interface AddDeviceModalProps {
   shLinkModeInput?: RelayLinkMode;
   setShLinkModeInput?: (v: RelayLinkMode) => void;
   onOpenQrScanner: () => void;
-  onOpenAuthModal: (mode: "qr" | "login" | "register" | "private") => void;
+  onOpenAuthModal: (mode: "qr" | "login" | "register") => void;
   onScanLan?: () => void;
   discoveredPeers?: DiscoveredPeer[];
   onConnectAddr?: (addr: string, pin?: string | null, label?: string) => void;
@@ -158,12 +160,8 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
     onConnectEnrolledNode,
     onShowToast,
     privateCloud,
-    privateNodeInput,
-    setPrivateNodeInput,
-    privateKeyInput,
-    setPrivateKeyInput,
-    privateBusy,
-    onSavePrivateCloud,
+    privateBusy = false,
+    onOpenRelaySettings,
     onCopyPeerId,
     onSyncAccountDevices,
     peerIdInput,
@@ -203,10 +201,11 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
     onConnectSelfHostedRoom,
   } = props;
 
-  const [tab, setTab] = useState<AddDeviceTab>(initialTab);
+  const [tab, setTab] = useState<AddDeviceTab>(
+    !CLOUD_COMPILED_IN && initialTab === "account" ? "peer_id" : initialTab
+  );
   const [localDiscovered, setLocalDiscovered] = useState<DiscoveredPeer[]>([]);
   const [localScanning, setLocalScanning] = useState(false);
-  const [editingPrivateNode, setEditingPrivateNode] = useState(false);
   const [linuxPresetName, setLinuxPresetName] = useState("");
   const [linuxInstallMode, setLinuxInstallMode] = useState<"server" | "desktop" | "user">("server");
   const [linuxMirror, setLinuxMirror] = useState<"cn" | "intl">(() =>
@@ -259,8 +258,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
       setNewlyOnlineNode(null);
       return;
     }
-    setTab(initialTab);
-    setEditingPrivateNode(false);
+    setTab(!CLOUD_COMPILED_IN && initialTab === "account" ? "peer_id" : initialTab);
     setLinuxMirror(language.toLowerCase().startsWith("zh-cn") ? "cn" : "intl");
   }, [open, initialTab, language]);
 
@@ -355,6 +353,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
       args.push("--allow-mcp");
     }
     if (
+      CLOUD_COMPILED_IN &&
       account?.cloud_url &&
       !account.cloud_url.includes("api.kukuvm.com") &&
       !account.cloud_url.includes("cloud.kukuvm.com") &&
@@ -426,16 +425,18 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
         </header>
         {/* Manual activation: keyboard navigation alone must not start Linux enrollment. */}
         <Tabs value={tab} onValueChange={(value) => setTab(value as AddDeviceTab)} activationMode="manual" className="min-w-0 gap-5">
-          <TabsList className="grid h-auto group-data-horizontal/tabs:h-auto w-full min-w-0 grid-cols-2 gap-1 sm:grid-cols-4" aria-label={t("desk.addTitle")}>
+          <TabsList className={`grid h-auto group-data-horizontal/tabs:h-auto w-full min-w-0 grid-cols-2 gap-1 ${CLOUD_COMPILED_IN ? "sm:grid-cols-4" : "sm:grid-cols-3"}`} aria-label={t("desk.addTitle")}>
             <TabsTrigger className="h-8 min-w-0 truncate" value="peer_id" title={t("hosts.addTabPeerId")}>{t("desk.idLink")}</TabsTrigger>
             <TabsTrigger className="h-8 min-w-0 truncate" value="linux" title={t("linuxEnroll.tabTitle")}>Linux</TabsTrigger>
             <TabsTrigger className="h-8 min-w-0 truncate" value="lan" title={t("hosts.addTabLan")}>{t("desk.lanLink")}</TabsTrigger>
-            <TabsTrigger className="h-8 min-w-0 truncate" value="account" title={t("hosts.addTabAccount")}>{t("desk.cloudLink")}</TabsTrigger>
+            {CLOUD_COMPILED_IN && (
+              <TabsTrigger className="h-8 min-w-0 truncate" value="account" title={t("hosts.addTabAccount")}>{t("desk.cloudLink")}</TabsTrigger>
+            )}
           </TabsList>
         {/* ================= TAB 2: ONE-CLICK LINUX INSTALL & AUTO-ONLINE ================= */}
           <TabsContent value="linux" className="min-w-0">
           <div style={{ display: "flex", flexDirection: "column", gap: 10, minWidth: 0 }}>
-            {!account?.signed_in ? (
+            {!CLOUD_COMPILED_IN ? null : !account?.signed_in ? (
               <div
                 style={{
                   padding: 12,
@@ -823,18 +824,31 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
               </div>
             )}
 
-            {/* Optional Self-Hosted Private Cloud Node Status or Collapsible Setup */}
-            {privateCloud?.enabled && !editingPrivateNode ? (
+            {/* Active Self-Hosted Relay Status + Bookmark Hint + Settings Shortcut */}
+            <div
+              style={{
+                padding: "9px 11px",
+                borderRadius: 9,
+                background:
+                  privateCloud?.connection_state === "online"
+                    ? "rgba(16, 185, 129, 0.1)"
+                    : "var(--bg-elevated)",
+                border:
+                  privateCloud?.connection_state === "online"
+                    ? "1px solid rgba(16, 185, 129, 0.35)"
+                    : "1px solid var(--border-subtle)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 6,
+              }}
+            >
               <div
                 style={{
-                  padding: "8px 11px",
-                  borderRadius: 9,
-                  background: "rgba(16, 185, 129, 0.1)",
-                  border: "1px solid rgba(16, 185, 129, 0.35)",
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
                   gap: 8,
+                  flexWrap: "wrap",
                 }}
               >
                 <div style={{ minWidth: 0, flex: 1, display: "flex", alignItems: "center", gap: 6 }}>
@@ -843,116 +857,52 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                       width: 7,
                       height: 7,
                       borderRadius: 999,
-                      background: "var(--online)",
+                      background:
+                        privateCloud?.connection_state === "online"
+                          ? "var(--online)"
+                          : privateCloud?.connection_state === "degraded"
+                            ? "#ef4444"
+                            : "var(--text-muted)",
                       flexShrink: 0,
                     }}
                   />
                   <span
                     style={{
                       fontSize: 11.5,
-                      color: "var(--online-text)",
+                      fontWeight: 600,
+                      color:
+                        privateCloud?.connection_state === "online"
+                          ? "var(--online-text)"
+                          : "var(--text-secondary)",
                       overflow: "hidden",
                       textOverflow: "ellipsis",
                       whiteSpace: "nowrap",
                     }}
                   >
-                    {t("hosts.privateNodeConnectedShort", { url: privateCloud.ws_url ?? "" })}
+                    {privateCloud?.ws_url
+                      ? `${privateCloud.node_name || t("hosts.privateCloudHeaderLabel")}: ${privateCloud.ws_url}`
+                      : t("hosts.selfHostedNotConfiguredShort")}
                   </span>
                 </div>
-                <Button
-                  type="button"
-                  variant="outline" size="sm"
-                  style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11, flexShrink: 0 }}
-                  onClick={() => setEditingPrivateNode(true)}
-                >
-                  {t("hosts.privateNodeEditBtn")}
-                </Button>
-              </div>
-            ) : (
-              <details
-                open={editingPrivateNode || Boolean(privateNodeInput.trim())}
-                style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 8 }}
-              >
-                <summary className="kr-details-toggle">
-                  <span style={{ fontSize: 11.5 }}>{t("hosts.optionalPrivateNodeSummary")}</span>
-                  <span>▾</span>
-                </summary>
-                <div
-                  style={{
-                    marginTop: 8,
-                    padding: "10px 11px",
-                    borderRadius: 9,
-                    background: "var(--bg-elevated)",
-                    border: "1px solid var(--border-subtle)",
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 8,
-                  }}
-                >
-                  <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
-                    {t("hosts.privateNodeSetupHint")}
-                  </div>
-                  <Input
-                    value={privateNodeInput}
-                    onChange={(e) => {
-                      const nextVal = e.target.value;
-                      if (isEncryptedRelayBundleCode(nextVal)) {
-                        onShowToast?.(t("relaySync.errEncryptedUseImportBtn"));
-                        return;
-                      }
-                      const parsed = decodeRelayQuickCodeSync(nextVal);
-                      if (parsed && parsed.length > 0) {
-                        setPrivateNodeInput(parsed[0].ws_url);
-                        if (parsed[0].access_token) {
-                          setPrivateKeyInput(parsed[0].access_token);
-                        }
-                        onShowToast?.(t("relayDeploy.codeParsedToast"));
-                        return;
-                      }
-                      setPrivateNodeInput(nextVal);
+                {onOpenRelaySettings && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11, flexShrink: 0 }}
+                    onClick={() => {
+                      onClose();
+                      onOpenRelaySettings();
                     }}
-                    placeholder={t("hosts.privateNodePlaceholder")}
-                  />
-                  <div style={{ display: "flex", gap: 6 }}>
-                    <Input
-                      type="password"
-                      style={{ flex: 1 }}
-                      value={privateKeyInput}
-                      onChange={(e) => setPrivateKeyInput(e.target.value)}
-                      placeholder={t("hosts.privateKeyPlaceholder")}
-                    />
-                    <Button
-                      type="button"
-                      variant="outline" size="sm"
-                      disabled={privateBusy || !privateNodeInput.trim()}
-                      onClick={() => {
-                        onSavePrivateCloud();
-                        setEditingPrivateNode(false);
-                      }}
-                    >
-                      {privateBusy ? t("hosts.connectingBtn") : t("hosts.privateCloudSaveBtn")}
-                    </Button>
-                  </div>
-                  <details style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 6 }}>
-                    <summary className="kr-details-toggle">
-                      <span style={{ fontSize: 11.5 }}>{t("relayDeploy.inlineToggleTitle")}</span>
-                      <span>▾</span>
-                    </summary>
-                    <div style={{ marginTop: 8 }}>
-                      <SelfHostedRelayQuickDeployCard
-                        t={t}
-                        language={language}
-                        syncedAccessKey={privateKeyInput}
-                        onSyncAccessKey={setPrivateKeyInput}
-                        onSyncWsUrl={setPrivateNodeInput}
-                        onShowToast={onShowToast}
-                        compact
-                      />
-                    </div>
-                  </details>
-                </div>
-              </details>
-            )}
+                  >
+                    {t("desk.openPrivateCloudSettingsBtn")}
+                  </Button>
+                )}
+              </div>
+              <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                {t("hosts.selfHostedBookmarkHint")}
+              </div>
+            </div>
           </div>
           </TabsContent>
 
@@ -1085,7 +1035,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                 <span>▾</span>
               </summary>
               <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}>
-                {officialNodes.length > 0 && (
+                {CLOUD_COMPILED_IN && officialNodes.length > 0 && (
                   <KrSelect
                     className="kr-input"
                     ariaLabel={t("hosts.officialNodeSelectLabel")}
@@ -1319,7 +1269,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                   {t("hosts.cloudRefreshBtn")}
                 </Button>
               </div>
-            ) : (
+            ) : CLOUD_COMPILED_IN ? (
               <div
                 style={{
                   padding: 12,
@@ -1360,7 +1310,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                   </Button>
                 </div>
               </div>
-            )}
+            ) : null}
           </div>
           </TabsContent>
         </Tabs>
@@ -1480,11 +1430,16 @@ export function PinPromptModal({
             }}
           />
           {live && (
-            <Label className="items-start leading-relaxed">
-              <Checkbox className="mt-0.5" checked={trustDevice}
-                onCheckedChange={checked => setTrustDevice(checked === true)} />
-              {t("stage.authTrustDeviceLabel")}
-            </Label>
+            <div className="flex flex-col gap-1.5">
+              <Label className="items-start leading-relaxed">
+                <Checkbox className="mt-0.5" checked={trustDevice}
+                  onCheckedChange={checked => setTrustDevice(checked === true)} />
+                {t("stage.authTrustDeviceLabel")}
+              </Label>
+              <p className="pl-6 text-xs leading-relaxed text-muted-foreground">
+                {t("stage.authTrustDeviceTempCodeNote")}
+              </p>
+            </div>
           )}
         </>
       )}

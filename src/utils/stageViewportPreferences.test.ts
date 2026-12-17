@@ -45,6 +45,7 @@ import {
   normalizeMobileImeShortcutBarStyle,
   normalizeMobilePcKeyboardLayout,
   normalizeStageScaleMode,
+  normalizeStreamQualityPreset,
   resolveHostPrivacyPreferences,
   resolveInitialStageDisplayPrefs,
   saveHostPrivacyPreference,
@@ -701,5 +702,21 @@ void describe("stageViewportPreferences per-host & global stage display persiste
         maxHeightPx: 2160,
       }
     );
+
+    // 1.5K (`p15k`) and 3K (`p3k`) preset normalization, persistence & wire resolution
+    assert.equal(normalizeStreamQualityPreset("p15k"), "p15k");
+    assert.equal(normalizeStreamQualityPreset("p3k"), "p3k");
+    assert.deepEqual(resolveStreamQualityWire("p15k"), {
+      wirePreset: "balanced",
+      maxHeightPx: 1260,
+    });
+    assert.deepEqual(resolveStreamQualityWire("p3k"), {
+      wirePreset: "ultra",
+      maxHeightPx: 1800,
+    });
+    saveStageDisplayPreferences("host-15k", { qualityPreset: "p15k" }, 3000);
+    saveStageDisplayPreferences("host-3k", { qualityPreset: "p3k" }, 4000);
+    assert.equal(resolveInitialStageDisplayPrefs("host-15k").qualityPreset, "p15k");
+    assert.equal(resolveInitialStageDisplayPrefs("host-3k").qualityPreset, "p3k");
   });
 });

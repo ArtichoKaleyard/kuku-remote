@@ -9,6 +9,7 @@
 mod demo;
 mod remote_session;
 mod state;
+#[cfg(feature = "cloud")]
 mod ui_account;
 mod ui_host;
 mod ui_piv;
@@ -159,7 +160,6 @@ impl KuKuLiteApp {
         self.state.proxy_custom_url_input = self.state.proxy_settings.custom_url.clone();
         self.state.proxy_control_only_toggle = self.state.proxy_settings.control_plane_only;
         self.state.proxy_bypass_input = self.state.proxy_settings.bypass_hosts.clone();
-        self.state.private_cloud_url_input = self.state.private_cloud.ws_url.clone();
     }
 
     fn handle_piv_locked_transition(&mut self, prev_locked: bool) {
@@ -241,13 +241,18 @@ impl KuKuLiteApp {
                 self.state.account = acc;
                 self.state.piv_status = self.state.backend.piv.status();
                 self.state.stop_qr_poller();
-                self.state.qr_challenge = None;
-                self.state.app_sso_challenge = None;
-                self.state.password_input.clear();
+                #[cfg(feature = "cloud")]
+                {
+                    self.state.qr_challenge = None;
+                    self.state.app_sso_challenge = None;
+                    self.state.password_input.clear();
+                }
                 self.state.refresh_all_async();
             }
             LiteMsg::AccountUpdated(Err(err)) => self.state.toast(err, true),
+            #[cfg(feature = "cloud")]
             LiteMsg::MeshNodes(Ok(nodes)) => self.state.mesh_nodes = nodes,
+            #[cfg(feature = "cloud")]
             LiteMsg::MeshNodes(Err(err)) => {
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Warn,
@@ -255,6 +260,7 @@ impl KuKuLiteApp {
                     &format!("list_cloud_mesh_nodes failed: {err}"),
                 );
             }
+            #[cfg(feature = "cloud")]
             LiteMsg::QrChallenge(Ok(qr)) => {
                 if let Some(sess) = qr.session.clone() {
                     self.state.stop_qr_poller();
@@ -273,7 +279,9 @@ impl KuKuLiteApp {
                     self.state.ensure_qr_poller(&qr_id, exp, &st);
                 }
             }
+            #[cfg(feature = "cloud")]
             LiteMsg::QrChallenge(Err(err)) => self.state.toast(err, true),
+            #[cfg(feature = "cloud")]
             LiteMsg::QrPolled(Ok(qr)) => {
                 if self.state.qr_poll_active_id.as_deref() == Some(qr.qr_id.as_str()) {
                     if let Some(sess) = qr.session.clone() {
@@ -294,6 +302,7 @@ impl KuKuLiteApp {
                     }
                 }
             }
+            #[cfg(feature = "cloud")]
             LiteMsg::QrPolled(Err(err)) => {
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Warn,
@@ -301,6 +310,7 @@ impl KuKuLiteApp {
                     &format!("qr poll failed: {err}"),
                 );
             }
+            #[cfg(feature = "cloud")]
             LiteMsg::AppSsoChallenge(Ok(sso)) => {
                 if let Some(sess) = sso.session.clone() {
                     self.state.account = sess;
@@ -314,8 +324,11 @@ impl KuKuLiteApp {
                     self.state.app_sso_challenge = Some(sso);
                 }
             }
+            #[cfg(feature = "cloud")]
             LiteMsg::AppSsoChallenge(Err(err)) => self.state.toast(err, true),
+            #[cfg(feature = "cloud")]
             LiteMsg::OfficialRelays(Ok(list)) => self.state.official_relays = list,
+            #[cfg(feature = "cloud")]
             LiteMsg::OfficialRelays(Err(_)) => {}
             LiteMsg::RelayRtts(results) => {
                 self.state.set_busy("relay_probe", false);
@@ -323,16 +336,24 @@ impl KuKuLiteApp {
                     self.state.relay_rtts.insert(id, rtt);
                 }
             }
-            LiteMsg::PrivateCloud(Ok(cfg)) => {
-                self.state.private_cloud = cfg;
+            LiteMsg::RelayProbed(id, Ok(res)) => {
+                self.state.set_busy("relay_probe_single", false);
+                self.state.relay_rtts.insert(id.clone(), res.rtt_ms);
+                self.state.relay_probe_results.insert(id, res.clone());
+                self.state.private_cloud = ops::get_private_cloud_config(&self.state.backend);
                 self.state.toast(
-                    self.state.lang.pick("私有云配置已更新", "Private cloud updated"),
+                    self.state.lang.pick(
+                        "自建中继探测成功",
+                        "Self-hosted relay probe succeeded",
+                    ),
                     false,
                 );
             }
-            LiteMsg::PrivateCloud(Err(err)) => self.state.toast(err, true),
-            LiteMsg::PrivateCloudPeers(Ok(peers)) => self.state.private_cloud_peers = peers,
-            LiteMsg::PrivateCloudPeers(Err(err)) => self.state.toast(err, true),
+            LiteMsg::RelayProbed(id, Err(err)) => {
+                self.state.set_busy("relay_probe_single", false);
+                self.state.relay_rtts.insert(id, None);
+                self.state.toast(err, true);
+            }
             LiteMsg::ProxyTest(Ok(res)) => self.state.proxy_test_result = Some(res),
             LiteMsg::ProxyTest(Err(err)) => self.state.toast(err, true),
             LiteMsg::DesktopPermissions(Ok(p)) => {
@@ -446,7 +467,9 @@ impl KuKuLiteApp {
                 });
             }
             LiteMsg::LinuxPrelogin(Err(err)) => self.state.toast(err, true),
+            #[cfg(feature = "cloud")]
             LiteMsg::UpdateCheck(Ok(chk)) => self.state.update_check = Some(chk),
+            #[cfg(feature = "cloud")]
             LiteMsg::UpdateCheck(Err(err)) => self.state.toast(err, true),
             LiteMsg::UpdateProgress(ev) => self.state.update_progress = Some(ev),
             LiteMsg::LanPeers(peers) => self.state.lan_peers = peers,
@@ -622,6 +645,7 @@ impl KuKuLiteApp {
                     Err(err) => self.state.toast(err, true),
                 }
             }
+            #[cfg(feature = "cloud")]
             LiteMsg::PivSyncDone(res) => {
                 self.state.set_busy("piv_sync", false);
                 self.state.piv_status = self.state.backend.piv.status();
@@ -644,6 +668,7 @@ impl KuKuLiteApp {
                     Err(err) => self.state.toast(err, true),
                 }
             }
+            #[cfg(feature = "cloud")]
             LiteMsg::PivProvisioned(res) => {
                 self.state.set_busy("piv_provision", false);
                 match res {
@@ -709,6 +734,7 @@ impl KuKuLiteApp {
                 self.state.wol_verify_result = Some(res);
             }
             LiteMsg::WolVerify(Err(err)) => self.state.toast(err, true),
+            #[cfg(feature = "cloud")]
             LiteMsg::WakeDeviceResult(Ok(res)) => {
                 self.state.set_busy("wake_device", false);
                 let lang = self.state.lang;
@@ -744,6 +770,7 @@ impl KuKuLiteApp {
                     );
                 }
             }
+            #[cfg(feature = "cloud")]
             LiteMsg::WakeDeviceResult(Err(err)) => {
                 self.state.set_busy("wake_device", false);
                 self.state.toast(err, true);
@@ -905,26 +932,34 @@ impl KuKuLiteApp {
         let lang = self.state.lang;
         let t = ui.theme();
         let listening = self.state.host_status.listening && !self.state.host_status.shield_paused;
-        let online_cloud_ids: Vec<&str> = self
-            .state
-            .mesh_nodes
-            .iter()
-            .filter(|n| {
-                let is_self = n.device_id == self.state.backend.device_id;
-                let (st, _) =
-                    ui_remote::classify_mesh_device(n, is_self, &self.state.lan_peers);
-                st == ui_remote::DeviceStatus::OnlineReady
-            })
-            .map(|n| n.device_id.as_str())
-            .collect();
-        let extra_lan = self
-            .state
-            .lan_peers
-            .iter()
-            .filter(|p| !online_cloud_ids.contains(&p.beacon.host_id.as_str()))
-            .count();
-        let connectable_count = online_cloud_ids.len() + extra_lan;
+        #[cfg(feature = "cloud")]
+        let connectable_count = {
+            let online_cloud_ids: Vec<&str> = self
+                .state
+                .mesh_nodes
+                .iter()
+                .filter(|n| {
+                    let is_self = n.device_id == self.state.backend.device_id;
+                    let (st, _) =
+                        ui_remote::classify_mesh_device(n, is_self, &self.state.lan_peers);
+                    st == ui_remote::DeviceStatus::OnlineReady
+                })
+                .map(|n| n.device_id.as_str())
+                .collect();
+            let extra_lan = self
+                .state
+                .lan_peers
+                .iter()
+                .filter(|p| !online_cloud_ids.contains(&p.beacon.host_id.as_str()))
+                .count();
+            online_cloud_ids.len() + extra_lan
+        };
+        #[cfg(not(feature = "cloud"))]
+        let connectable_count = self.state.lan_peers.len();
+        #[cfg(feature = "cloud")]
         let relay_count = self.state.self_hosted_relays.len() + self.state.official_relays.len();
+        #[cfg(not(feature = "cloud"))]
+        let relay_count = self.state.self_hosted_relays.len();
         let host_badge = if !self.state.host_status.active_controllers.is_empty() {
             format!("{}", self.state.host_status.active_controllers.len())
         } else if listening {
@@ -1064,6 +1099,7 @@ impl KuKuLiteApp {
                 .badge(host_badge);
 
                 ui.sidebar_label(lang.pick("配置与网络", "CONFIGURATION"));
+                #[cfg(feature = "cloud")]
                 ui.sidebar_item(
                     &mut self.state.tab,
                     Tab::Account,
@@ -1211,6 +1247,7 @@ impl KuKuLiteApp {
                     "Manage Host ID, dynamic verification code, and access permissions",
                 ),
             ),
+            #[cfg(feature = "cloud")]
             Tab::Account => (
                 lang.pick("账号与多端同步", "Account & Sync"),
                 lang.pick(
@@ -1344,7 +1381,19 @@ impl KuKuLiteApp {
                             });
                         }
                     }
-                    Tab::Account | Tab::Relay | Tab::Service => {
+                    #[cfg(feature = "cloud")]
+                    Tab::Account => {
+                        if ui
+                            .button(lang.pick("刷新", "Refresh"))
+                            .icon(IconName::Refresh)
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            self.state.refresh_all_async();
+                        }
+                    }
+                    Tab::Relay | Tab::Service => {
                         if ui
                             .button(lang.pick("刷新", "Refresh"))
                             .icon(IconName::Refresh)
@@ -1490,6 +1539,7 @@ impl App for KuKuLiteApp {
                                 .children(|ui| match self.state.tab {
                                     Tab::Remote => ui_remote::render_remote_tab(&mut self.state, ui),
                                     Tab::Host => ui_host::render_host_tab(&mut self.state, ui),
+                                    #[cfg(feature = "cloud")]
                                     Tab::Account => {
                                         ui_account::render_account_tab(&mut self.state, ui)
                                     }
@@ -1685,56 +1735,63 @@ impl App for KuKuLiteApp {
         let now = kuku_remote::now_epoch_ms();
         if !skip_poll && now.saturating_sub(self.last_tick_refresh_ms) >= 3_500 {
             self.last_tick_refresh_ms = now;
-            let auth_expired = self
-                .state
-                .backend
-                .cloud_handle
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|h| h.is_auth_expired()))
-                .unwrap_or(false);
-            if auth_expired {
-                let signed_out =
-                    ops::force_sign_out_state(&self.state.backend, "cloud_remote_signout");
-                self.state.account = signed_out;
-                self.state.mesh_nodes.clear();
-                if let Some(prev) = self.state.active_remote.take() {
-                    prev.shutdown();
-                }
-                self.state.toast(
-                    self.state.lang.pick(
-                        "当前设备已被移出账号，登录状态已失效",
-                        "This device was signed out remotely",
-                    ),
-                    true,
-                );
-            }
-            let prev_cloud_online = self.state.account.cloud_online;
-            self.state.account = ops::get_account_session(&self.state.backend);
-            let cloud_changed = self.state.account.cloud_online != prev_cloud_online;
-            let periodic_mesh_due = now.saturating_sub(self.last_mesh_poll_ms) >= 14_000;
-            if cloud_changed || periodic_mesh_due {
-                self.last_mesh_poll_ms = now;
-                if self.state.account.signed_in {
-                    let st2 = Arc::clone(&self.state.backend);
-                    self.state.spawn_backend(async move {
-                        LiteMsg::MeshNodes(ops::list_cloud_mesh_nodes(&st2).await)
-                    });
-                    if cloud_changed
-                        && self.state.account.cloud_online
-                        && self.state.official_relays.is_empty()
-                    {
-                        let st3 = Arc::clone(&self.state.backend);
-                        self.state.spawn_backend(async move {
-                            LiteMsg::OfficialRelays(ops::list_official_relay_nodes(&st3).await)
-                        });
+            #[cfg(feature = "cloud")]
+            {
+                let auth_expired = self
+                    .state
+                    .backend
+                    .cloud
+                    .handle
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|h| h.is_auth_expired()))
+                    .unwrap_or(false);
+                if auth_expired {
+                    let signed_out =
+                        ops::force_sign_out_state(&self.state.backend, "cloud_remote_signout");
+                    self.state.account = signed_out;
+                    self.state.mesh_nodes.clear();
+                    if let Some(prev) = self.state.active_remote.take() {
+                        prev.shutdown();
                     }
+                    self.state.toast(
+                        self.state.lang.pick(
+                            "当前设备已被移出账号，登录状态已失效",
+                            "This device was signed out remotely",
+                        ),
+                        true,
+                    );
                 }
-                if self.state.private_cloud.enabled {
-                    let st_pc = Arc::clone(&self.state.backend);
-                    self.state.spawn_backend(async move {
-                        LiteMsg::PrivateCloudPeers(ops::list_private_cloud_peers(&st_pc).await)
-                    });
+                let prev_cloud_online = self.state.account.cloud_online;
+                self.state.account = ops::get_account_session(&self.state.backend);
+                let cloud_changed = self.state.account.cloud_online != prev_cloud_online;
+                let periodic_mesh_due = now.saturating_sub(self.last_mesh_poll_ms) >= 14_000;
+                if cloud_changed || periodic_mesh_due {
+                    self.last_mesh_poll_ms = now;
+                    if self.state.account.signed_in {
+                        let st2 = Arc::clone(&self.state.backend);
+                        self.state.spawn_backend(async move {
+                            LiteMsg::MeshNodes(ops::list_cloud_mesh_nodes(&st2).await)
+                        });
+                        if cloud_changed
+                            && self.state.account.cloud_online
+                            && self.state.official_relays.is_empty()
+                        {
+                            let st3 = Arc::clone(&self.state.backend);
+                            self.state.spawn_backend(async move {
+                                LiteMsg::OfficialRelays(ops::list_official_relay_nodes(&st3).await)
+                            });
+                        }
+                    }
+                    self.state.private_cloud = ops::get_private_cloud_config(&self.state.backend);
+                }
+            }
+            #[cfg(not(feature = "cloud"))]
+            {
+                let periodic_mesh_due = now.saturating_sub(self.last_mesh_poll_ms) >= 14_000;
+                if periodic_mesh_due {
+                    self.last_mesh_poll_ms = now;
+                    self.state.private_cloud = ops::get_private_cloud_config(&self.state.backend);
                 }
             }
             let st = ops::get_agent_host_status_inner(&self.state.backend);
@@ -2427,18 +2484,16 @@ fn main() -> Result<(), cpui::Error> {
     ops::apply_effective_cloud_base_url(&backend);
     ops::sync_cloud_mesh_registration_inner(&backend);
 
+    #[cfg(feature = "cloud")]
     let lan_only_boot = backend.is_lan_only_mode();
     let has_cloud_token = backend.account.read().ok().is_some_and(|a| {
         a.access_token
             .as_deref()
             .is_some_and(|t| !t.trim().is_empty())
     });
-    let private_cloud_enabled = backend
-        .standby_sh_config
-        .read()
-        .ok()
-        .is_some_and(|g| g.is_some());
-    let skip_official_network_profile_boot = !has_cloud_token && private_cloud_enabled;
+    let self_hosted_active = ops::resolve_preferred_self_hosted_relay(&backend, None).is_some();
+    let skip_official_network_profile_boot = !has_cloud_token && self_hosted_active;
+    #[cfg(feature = "cloud")]
     if !lan_only_boot && !skip_official_network_profile_boot {
         let boot_cloud_url = backend
             .account
@@ -2451,8 +2506,11 @@ fn main() -> Result<(), cpui::Error> {
             let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url).await;
         });
     }
+    #[cfg(not(feature = "cloud"))]
+    let _ = skip_official_network_profile_boot;
 
     let lite_state = LiteAppState::new(Arc::clone(&rt), Arc::clone(&backend), ui_port, tx);
+    #[cfg(feature = "cloud")]
     if !backend.is_lan_only_mode()
         && !lite_state.account.signed_in
         && lite_state.account.refresh_token.is_some()

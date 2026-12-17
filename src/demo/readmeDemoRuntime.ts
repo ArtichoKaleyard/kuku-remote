@@ -874,6 +874,10 @@ export async function demoInvoke<T>(
           typeof args.mcpAllowGuiInput === "boolean"
             ? args.mcpAllowGuiInput
             : agentStatusState.mcp_allow_gui_input,
+        filesystem_scope:
+          typeof args.filesystemScope === "string" && args.filesystemScope.trim()
+            ? args.filesystemScope.trim()
+            : agentStatusState.filesystem_scope,
       };
       return { ...agentStatusState } as unknown as T;
     }

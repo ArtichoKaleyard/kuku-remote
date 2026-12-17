@@ -227,6 +227,37 @@ pub fn build_http_dpop_token(
     sign_ed25519_dpop(&key.seed, method, path, iat_ms, &jti, access_token)
 }
 
+/// Signs a rolling `/v1/signal` keepalive re-authentication DPoP proof bound to `nonce` (`jti`)
+/// and `device_id`. Returns `None` if `nonce` is empty or invalid for `jti` wire encoding.
+pub fn build_signal_reauth_dpop(
+    nonce: &str,
+    device_id: &str,
+    access_token: Option<&str>,
+) -> Option<String> {
+    let clean_nonce = nonce.trim();
+    let clean_dev = device_id.trim();
+    if clean_nonce.is_empty()
+        || clean_nonce.len() > 64
+        || clean_dev.is_empty()
+        || !clean_nonce
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    let key = ensure_session_key(None);
+    let iat_ms = estimated_server_now_ms();
+    let target = format!("/v1/signal/reauth/{clean_dev}");
+    Some(sign_ed25519_dpop(
+        &key.seed,
+        "HEARTBEAT",
+        &target,
+        iat_ms,
+        clean_nonce,
+        access_token,
+    ))
+}
+
 /// Builds the session key registration envelope attached on authentication, refresh, QR creation,
 /// App-SSO start, headless enrollment, and `/v1/signal` handshake.
 pub fn build_session_bind_envelope(
@@ -387,5 +418,25 @@ mod tests {
         let relay_hdrs = ws_upgrade_session_headers(&relay_path);
         assert_eq!(relay_hdrs.len(), 1);
         assert_eq!(relay_hdrs[0].0, HEADER_SESSION_DPOP);
+    }
+
+    #[test]
+    fn signal_reauth_dpop_signs_and_rejects_invalid_nonces() {
+        assert!(build_signal_reauth_dpop("", "dev-1", None).is_none());
+        assert!(build_signal_reauth_dpop("bad.dot.nonce", "dev-1", None).is_none());
+        assert!(build_signal_reauth_dpop("valid_nonce_123", "", None).is_none());
+
+        let tok = build_signal_reauth_dpop("1797420000000_aabbccddeeff_0123456789", "dev-1", Some("tok_abc"))
+            .expect("valid signal reauth dpop");
+        let parsed = kuku_proto::verify_ed25519_dpop(
+            &tok,
+            "HEARTBEAT",
+            "/v1/signal/reauth/dev-1",
+            Some("tok_abc"),
+            kuku_proto::estimated_server_now_ms(),
+            kuku_proto::DEFAULT_DPOP_MAX_SKEW_MS,
+        )
+        .expect("verify signal reauth dpop");
+        assert_eq!(parsed.jti, "1797420000000_aabbccddeeff_0123456789");
     }
 }

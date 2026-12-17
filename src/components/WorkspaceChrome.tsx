@@ -18,6 +18,7 @@ import { Label } from "@/components/ui/label";
 import { KukuLogo } from "./Icons";
 import type { DesktopSplitHomeProps } from "./DesktopSplitHome";
 import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
+import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 
 type T = DesktopSplitHomeProps["t"];
 export type WorkPane = "device" | "manager" | "assist" | "toolbox";
@@ -28,8 +29,9 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, children }: {
 }) {
   const { t, activeSection, onChangeSection, account, privateCloud, localAvatar,
     onOpenSettings, onOpenAvatarPicker, onSignOut, onOpenAuthModal, onOpenFeedback } = model;
-  const signedIn = Boolean(account?.signed_in || privateCloud?.enabled);
-  const temporary = account?.signed_in && account.trust_mode === "temporary";
+  const cloudEnabled = CLOUD_COMPILED_IN;
+  const signedIn = Boolean((cloudEnabled && account?.signed_in) || privateCloud?.enabled);
+  const temporary = cloudEnabled && account?.signed_in && account.trust_mode === "temporary";
   const current = activeSection === "devices" ? pane :
     activeSection === "apps" ? "transfer" :
     // The terminal belongs to a device: its sidebar device cell is highlighted instead of a rail link.
@@ -85,19 +87,23 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, children }: {
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" side="top" className="w-60">
           <DropdownMenuLabel className="truncate">{userTitle}</DropdownMenuLabel>
-          {account?.signed_in && <p className="flex items-center gap-1.5 px-2 pb-1.5 text-xs text-muted-foreground">
+          {cloudEnabled && account?.signed_in && <p className="flex items-center gap-1.5 px-2 pb-1.5 text-xs text-muted-foreground">
             <ShieldCheck className="size-3.5" />
             {temporary ? t("kuku.trustBadgeTemp", { mins: account.temp_idle_timeout_mins ?? 30 }) : t("kuku.trustBadgeTrusted")}
           </p>}
           <DropdownMenuSeparator />
           {onOpenAvatarPicker && <DropdownMenuItem onSelect={onOpenAvatarPicker}><Pencil />{t("avatar.editEntryBtn")}</DropdownMenuItem>}
           <DropdownMenuItem onSelect={onOpenFeedback}><CircleHelp />{t("proHome.footerHelp")}</DropdownMenuItem>
-          {account?.signed_in && onSignOut && <>
+          {cloudEnabled && account?.signed_in && onSignOut && <>
             <DropdownMenuSeparator />
             <DropdownMenuItem variant="destructive" onSelect={onSignOut}><LogOut />{t("app.signOutBtn")}</DropdownMenuItem>
           </>}
         </DropdownMenuContent>
-      </DropdownMenu> : <Button type="button" variant="ghost" className="h-10 gap-3" onClick={() => onOpenAuthModal("qr")}>{identity}</Button>}
+      </DropdownMenu> : cloudEnabled ? (
+        <Button type="button" variant="ghost" className="h-10 gap-3" onClick={() => onOpenAuthModal("qr")}>{identity}</Button>
+      ) : (
+        <Button type="button" variant="ghost" className="h-10 gap-3" onClick={() => onOpenSettings("private_net")}>{identity}</Button>
+      )}
     </div>
   </aside>;
 }
@@ -124,7 +130,7 @@ export function WorkspaceHeader({ model, pane, showAdd, showRefresh }: {
     >
       {theme === "dark" ? <Sun /> : <Moon />}
     </IconAction>
-    {model.announcementsButton}
+    {CLOUD_COMPILED_IN ? model.announcementsButton : null}
     <IconAction title={t("proHome.toolbarHelp")} onClick={onOpenFeedback}><CircleHelp /></IconAction>
   </header>;
 }

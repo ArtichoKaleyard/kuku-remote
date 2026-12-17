@@ -110,12 +110,6 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     });
 
                     ui.column().w_fill().gap(8).children(|ui| {
-                        ui.column().w_fill().gap(4).children(|ui| {
-                            ui.text(lang.pick("云端服务器地址", "Cloud URL")).text_sm().muted();
-                            ui.text_input(&mut state.cloud_url_input)
-                                .placeholder(kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL)
-                                .w_fill();
-                        });
                         ui.row().w_fill().gap(10).children(|ui| {
                             ui.column().w_fill().min_w(0).gap(4).children(|ui| {
                                 ui.text(lang.pick("账号邮箱", "Email")).text_sm().muted();
@@ -156,7 +150,7 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             let email = state.email_input.clone();
                             let pwd = state.password_input.clone();
                             let name = state.display_name_input.clone();
-                            let cloud = state.cloud_url_input.clone();
+                            let cloud = kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned();
                             let b = Arc::clone(&backend);
                             state.spawn_backend(async move {
                                 LiteMsg::AccountUpdated(
@@ -180,7 +174,7 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             let email = state.email_input.clone();
                             let pwd = state.password_input.clone();
                             let name = state.display_name_input.clone();
-                            let cloud = state.cloud_url_input.clone();
+                            let cloud = kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned();
                             let b = Arc::clone(&backend);
                             state.spawn_backend(async move {
                                 LiteMsg::AccountUpdated(
@@ -201,7 +195,7 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             .outline()
                             .clicked()
                         {
-                            let cloud = state.cloud_url_input.clone();
+                            let cloud = kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned();
                             let b = Arc::clone(&backend);
                             state.stop_qr_poller();
                             state.spawn_backend(async move {
@@ -215,7 +209,7 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             .outline()
                             .clicked()
                         {
-                            let cloud = state.cloud_url_input.clone();
+                            let cloud = kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned();
                             let b = Arc::clone(&backend);
                             state.spawn_backend(async move {
                                 LiteMsg::AppSsoChallenge(
@@ -228,6 +222,13 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                     .await,
                                 )
                             });
+                        }
+                        if ui
+                            .button(lang.pick("免登录？前往配置自建中继", "No Account? Self-Hosted Relay"))
+                            .outline()
+                            .clicked()
+                        {
+                            state.tab = crate::state::Tab::Relay;
                         }
                     });
 
@@ -296,7 +297,7 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                             .small()
                                             .clicked()
                                     {
-                                        let cloud = state.cloud_url_input.clone();
+                                        let cloud = kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned();
                                         let b = Arc::clone(&backend);
                                         state.stop_qr_poller();
                                         state.spawn_backend(async move {

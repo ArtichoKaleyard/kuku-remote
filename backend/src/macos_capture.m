@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
+#import <CoreAudio/CoreAudio.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -617,6 +618,123 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
 
 static atomic_bool g_shows_cursor = false;
 static _Atomic uint64_t g_last_audio_poll_ns = 0;
+static _Atomic uint32_t g_audio_route_changed = 0;
+static _Atomic int g_audio_tcc_denied = 0;
+
+typedef struct {
+    uint32_t stage;
+    int32_t code;
+    uint64_t callbacks_rx;
+    uint64_t frames_pushed;
+    uint64_t early_drops;
+    uint32_t sample_rate;
+    uint32_t channels;
+    uint32_t bits;
+    uint32_t flags;
+    uint32_t route_rebinds;
+    uint32_t stall_rebinds;
+    uint32_t bound_display_id;
+    char domain[64];
+} KukuMacAudioDiag;
+
+enum {
+    KUKU_AUDIO_DIAG_STAGE_IDLE = 0,
+    KUKU_AUDIO_DIAG_STAGE_STARTING = 1,
+    KUKU_AUDIO_DIAG_STAGE_STARTED = 2,
+    KUKU_AUDIO_DIAG_STAGE_STREAMING = 3,
+    KUKU_AUDIO_DIAG_STAGE_ERROR = 4,
+    KUKU_AUDIO_DIAG_STAGE_TCC_DENIED = 5,
+    KUKU_AUDIO_DIAG_STAGE_USER_STOPPED = 6,
+    KUKU_AUDIO_DIAG_STAGE_ROUTE_REBIND = 7,
+    KUKU_AUDIO_DIAG_STAGE_STALL_REBIND = 8,
+    KUKU_AUDIO_DIAG_STAGE_PREFLIGHT_BLOCKED = 9,
+    KUKU_AUDIO_DIAG_STAGE_REAPED_IDLE = 10,
+};
+
+static _Atomic uint32_t g_audio_diag_stage = KUKU_AUDIO_DIAG_STAGE_IDLE;
+static _Atomic int32_t g_audio_diag_code = 0;
+static _Atomic uint64_t g_audio_diag_callbacks_rx = 0;
+static _Atomic uint64_t g_audio_diag_frames_pushed = 0;
+static _Atomic uint64_t g_audio_diag_early_drops = 0;
+static _Atomic uint32_t g_audio_diag_sample_rate = 0;
+static _Atomic uint32_t g_audio_diag_channels = 0;
+static _Atomic uint32_t g_audio_diag_bits = 0;
+static _Atomic uint32_t g_audio_diag_flags = 0;
+static _Atomic uint32_t g_audio_diag_route_rebinds = 0;
+static _Atomic uint32_t g_audio_diag_stall_rebinds = 0;
+static _Atomic uint32_t g_audio_diag_bound_display_id = 0;
+static os_unfair_lock gAudioDiagDomainLock = OS_UNFAIR_LOCK_INIT;
+static char gAudioDiagDomain[64] = {0};
+
+static void kuku_audio_diag_set_error(uint32_t stage, NSString * _Nullable domain, int32_t code) {
+    os_unfair_lock_lock(&gAudioDiagDomainLock);
+    if (domain && domain.length > 0) {
+        strlcpy(gAudioDiagDomain, domain.UTF8String, sizeof(gAudioDiagDomain));
+    } else {
+        gAudioDiagDomain[0] = '\0';
+    }
+    os_unfair_lock_unlock(&gAudioDiagDomainLock);
+    atomic_store_explicit(&g_audio_diag_code, code, memory_order_release);
+    atomic_store_explicit(&g_audio_diag_stage, stage, memory_order_release);
+}
+
+static void kuku_audio_diag_clear_error_and_set_stage(uint32_t stage) {
+    os_unfair_lock_lock(&gAudioDiagDomainLock);
+    gAudioDiagDomain[0] = '\0';
+    os_unfair_lock_unlock(&gAudioDiagDomainLock);
+    atomic_store_explicit(&g_audio_diag_code, 0, memory_order_release);
+    atomic_store_explicit(&g_audio_diag_stage, stage, memory_order_release);
+}
+
+void kuku_macos_capture_get_audio_diag(KukuMacAudioDiag *out_diag) {
+    if (!out_diag) return;
+    memset(out_diag, 0, sizeof(*out_diag));
+    out_diag->stage = atomic_load_explicit(&g_audio_diag_stage, memory_order_acquire);
+    out_diag->code = atomic_load_explicit(&g_audio_diag_code, memory_order_acquire);
+    out_diag->callbacks_rx = atomic_load_explicit(&g_audio_diag_callbacks_rx, memory_order_acquire);
+    out_diag->frames_pushed = atomic_load_explicit(&g_audio_diag_frames_pushed, memory_order_acquire);
+    out_diag->early_drops = atomic_load_explicit(&g_audio_diag_early_drops, memory_order_acquire);
+    out_diag->sample_rate = atomic_load_explicit(&g_audio_diag_sample_rate, memory_order_acquire);
+    out_diag->channels = atomic_load_explicit(&g_audio_diag_channels, memory_order_acquire);
+    out_diag->bits = atomic_load_explicit(&g_audio_diag_bits, memory_order_acquire);
+    out_diag->flags = atomic_load_explicit(&g_audio_diag_flags, memory_order_acquire);
+    out_diag->route_rebinds = atomic_load_explicit(&g_audio_diag_route_rebinds, memory_order_acquire);
+    out_diag->stall_rebinds = atomic_load_explicit(&g_audio_diag_stall_rebinds, memory_order_acquire);
+    out_diag->bound_display_id = atomic_load_explicit(&g_audio_diag_bound_display_id, memory_order_acquire);
+    os_unfair_lock_lock(&gAudioDiagDomainLock);
+    strlcpy(out_diag->domain, gAudioDiagDomain, sizeof(out_diag->domain));
+    os_unfair_lock_unlock(&gAudioDiagDomainLock);
+}
+
+static BOOL kuku_is_sck_user_declined_error(NSError * _Nullable error) {
+    if (!error) {
+        return NO;
+    }
+    return error.code == -3801;
+}
+
+static void kuku_ensure_audio_route_listener(void) {
+    static dispatch_once_t sAudioRouteOnce;
+    dispatch_once(&sAudioRouteOnce, ^{
+        AudioObjectPropertyAddress addr = {
+            kAudioHardwarePropertyDefaultOutputDevice,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        OSStatus st = AudioObjectAddPropertyListenerBlock(
+            kAudioObjectSystemObject,
+            &addr,
+            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+            ^(UInt32 inNumberAddresses, const AudioObjectPropertyAddress *inAddresses) {
+                (void)inNumberAddresses;
+                (void)inAddresses;
+                atomic_store_explicit(&g_audio_route_changed, 1, memory_order_release);
+            }
+        );
+        (void)st;
+    });
+}
+
 static os_unfair_lock gAudioRingLock = OS_UNFAIR_LOCK_INIT;
 static int16_t gAudioRing[KUKU_AUDIO_PCM_RING_CAP][KUKU_AUDIO_PCM_LEN];
 static uint32_t gAudioRingSeq[KUKU_AUDIO_PCM_RING_CAP];
@@ -627,6 +745,35 @@ static uint32_t gAudioSeq = 0;
 static void kuku_ensure_dedicated_audio_started_async(uint32_t hintDisplayId);
 static void kuku_stop_dedicated_audio_capture(BOOL waitSync);
 static void kuku_maybe_reap_idle_dedicated_audio(uint64_t nowNs);
+
+static _Atomic uint64_t g_capture_stop_epoch = 0;
+static _Atomic int g_user_stopped_capture = 0;
+static _Atomic uint64_t g_user_stopped_until_ns = 0;
+#define KUKU_USER_STOP_COOLDOWN_NS (3ULL * 1000000000ULL)
+#define KUKU_PRIMARY_IDLE_REAP_NS (12ULL * 1000000000ULL)
+void kuku_macos_capture_stop(void);
+
+static BOOL kuku_is_sck_user_stopped_error(NSError * _Nullable error) {
+    if (!error) {
+        return NO;
+    }
+    NSString *domain = error.domain;
+    NSInteger code = error.code;
+    if ([domain isEqualToString:@"com.apple.ScreenCaptureKit.SCStreamErrorDomain"]
+        && code == -3817) {
+        return YES;
+    }
+    return code == -3817;
+}
+
+static void kuku_handle_user_stopped_stream(void) {
+    uint64_t untilNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + KUKU_USER_STOP_COOLDOWN_NS;
+    atomic_store_explicit(&g_user_stopped_until_ns, untilNs, memory_order_release);
+    atomic_store_explicit(&g_user_stopped_capture, 1, memory_order_release);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        kuku_macos_capture_stop();
+    });
+}
 
 static void kuku_schedule_cached_idr(KukuMacCaptureOutput *cap, uint64_t minIdrAgeNs);
 static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *cap);
@@ -1398,7 +1545,6 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     @autoreleasepool {
-        (void)error;
         os_unfair_lock_lock(&_lock);
         // Only mark inactive if the stopped stream is STILL the current `_stream`!
         // Prevents an async teardown callback of a stopped stream from poisoning a newly restarted stream!
@@ -1411,6 +1557,9 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             _excludedWindowIds = nil;
         }
         os_unfair_lock_unlock(&_lock);
+        if (kuku_is_sck_user_stopped_error(error)) {
+            kuku_handle_user_stopped_stream();
+        }
     }
 }
 
@@ -1472,11 +1621,13 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 // ============================================================================
 // Dedicated Never-Reconfigured Pre-Mute System Audio Stream (`macOS 13.0+`)
 // ============================================================================
-// Running `SCStreamOutputTypeAudio` on its own lightweight `SCStream` (with NO
-// `SCStreamOutputTypeScreen` attached and ZERO `updateConfiguration:` /
-// `updateContentFilter:` calls) guarantees pre-mute digital system audio never
-// drops out across resolution/HiDPI mode switches, adaptive FPS throttling,
-// cursor toggles, privacy curtains, or multi-display / `CGVirtualDisplay` routing.
+// Running `SCStreamOutputTypeAudio` on its own lightweight `SCStream` with a
+// minimal 2x2 dummy `SCStreamOutputTypeScreen` sink (explicitly no-oped in
+// `stream:didOutputSampleBuffer:ofType:`) and ZERO `updateConfiguration:` /
+// `updateContentFilter:` calls ensures `replayd` never stalls or drops the
+// remote audio queue while keeping pre-mute system audio isolated across
+// resolution/HiDPI switches, adaptive FPS throttling, cursor toggles, and
+// privacy curtains.
 
 static inline uint32_t kuku_bswap32_u(uint32_t v) {
     return ((v & 0x000000FFu) << 24)
@@ -1584,6 +1735,10 @@ static inline void kuku_extract_stereo_float_frame(
     uint64_t _streamGen;
     uint32_t _boundDisplayId;
     uint64_t _lastOnlineCheckNs;
+    uint64_t _streamStartedNs;
+    uint64_t _lastStallRebindNs;
+    uint32_t _callbacksForStream;
+    uint32_t _consecutiveStallRebinds;
     CFAbsoluteTime _lastFailAt;
     dispatch_queue_t _lifecycleQueue;
     dispatch_queue_t _audioQueue;
@@ -1611,6 +1766,10 @@ static inline void kuku_extract_stereo_float_frame(
         _streamGen = 0;
         _boundDisplayId = 0;
         _lastOnlineCheckNs = 0;
+        _streamStartedNs = 0;
+        _lastStallRebindNs = 0;
+        _callbacksForStream = 0;
+        _consecutiveStallRebinds = 0;
         _lastFailAt = 0.0;
         dispatch_queue_attr_t serialAutoAttr = dispatch_queue_attr_make_with_autorelease_frequency(
             DISPATCH_QUEUE_SERIAL,
@@ -1644,15 +1803,32 @@ static inline void kuku_extract_stereo_float_frame(
 
 - (void)handleAudioSampleBuffer:(CMSampleBufferRef)sampleBuffer {
     CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
-    if (!fmt) return;
+    if (!fmt) {
+        atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
+        return;
+    }
     const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
-    if (!asbd || asbd->mChannelsPerFrame == 0) return;
+    if (!asbd || asbd->mChannelsPerFrame == 0) {
+        atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
+        return;
+    }
+
+    atomic_store_explicit(&g_audio_diag_sample_rate, (uint32_t)llround(asbd->mSampleRate), memory_order_relaxed);
+    atomic_store_explicit(&g_audio_diag_channels, (uint32_t)asbd->mChannelsPerFrame, memory_order_relaxed);
+    atomic_store_explicit(&g_audio_diag_bits, (uint32_t)asbd->mBitsPerChannel, memory_order_relaxed);
+    atomic_store_explicit(&g_audio_diag_flags, (uint32_t)asbd->mFormatFlags, memory_order_relaxed);
 
     CMItemCount numFrames = CMSampleBufferGetNumSamples(sampleBuffer);
-    if (numFrames <= 0) return;
+    if (numFrames <= 0) {
+        atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
+        return;
+    }
 
     uint32_t bits = asbd->mBitsPerChannel;
-    if (bits != 16 && bits != 24 && bits != 32 && bits != 64) return;
+    if (bits != 16 && bits != 24 && bits != 32 && bits != 64) {
+        atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
+        return;
+    }
     uint32_t bytesPerSample = bits / 8;
 
     size_t neededSize = 0;
@@ -1667,6 +1843,7 @@ static inline void kuku_extract_stereo_float_frame(
         NULL
     );
     if (sizeSt != noErr || neededSize < sizeof(AudioBufferList) || neededSize > 65536) {
+        atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
         return;
     }
 
@@ -1680,7 +1857,10 @@ static inline void kuku_extract_stereo_float_frame(
         ablCap = sizeof(stackAbl);
     } else {
         heapAbl = (uint8_t *)calloc(1, neededSize);
-        if (!heapAbl) return;
+        if (!heapAbl) {
+            atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
+            return;
+        }
         abl = (AudioBufferList *)heapAbl;
         ablCap = neededSize;
     }
@@ -1697,6 +1877,7 @@ static inline void kuku_extract_stereo_float_frame(
         &blockBuf
     );
     if (st != noErr || abl->mNumberBuffers == 0 || !abl->mBuffers[0].mData) {
+        atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
         if (blockBuf) CFRelease(blockBuf);
         if (heapAbl) free(heapAbl);
         return;
@@ -1709,6 +1890,7 @@ static inline void kuku_extract_stereo_float_frame(
     BOOL isPlanar = nonInterleavedFlag || (ch > 1 && abl->mNumberBuffers >= 2);
     size_t frameStride = isPlanar ? (size_t)bytesPerSample : ((size_t)bytesPerSample * (size_t)ch);
     if (frameStride == 0) {
+        atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
         if (blockBuf) CFRelease(blockBuf);
         if (heapAbl) free(heapAbl);
         return;
@@ -1721,6 +1903,7 @@ static inline void kuku_extract_stereo_float_frame(
     }
     size_t totalFrames = (size_t)numFrames < availFrames ? (size_t)numFrames : availFrames;
     if (totalFrames == 0) {
+        atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
         if (blockBuf) CFRelease(blockBuf);
         if (heapAbl) free(heapAbl);
         return;
@@ -1846,6 +2029,8 @@ static inline void kuku_extract_stereo_float_frame(
             memcpy(gAudioRing[slotIdx], _audioAccum, sizeof(_audioAccum));
             gAudioRingSeq[slotIdx] = gAudioSeq;
             os_unfair_lock_unlock(&gAudioRingLock);
+            atomic_fetch_add_explicit(&g_audio_diag_frames_pushed, 1, memory_order_relaxed);
+            atomic_store_explicit(&g_audio_diag_stage, KUKU_AUDIO_DIAG_STAGE_STREAMING, memory_order_release);
             _audioAccumFrames = 0;
         }
 
@@ -1868,16 +2053,27 @@ static inline void kuku_extract_stereo_float_frame(
 didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         ofType:(SCStreamOutputType)type {
     @autoreleasepool {
-        if (!sampleBuffer || !CMSampleBufferIsValid(sampleBuffer)) {
-            return;
-        }
         if (@available(macOS 13.0, *)) {
+            if (type == SCStreamOutputTypeScreen) {
+                return;
+            }
             if (type == SCStreamOutputTypeAudio) {
+                atomic_fetch_add_explicit(&g_audio_diag_callbacks_rx, 1, memory_order_relaxed);
+                if (!sampleBuffer || !CMSampleBufferIsValid(sampleBuffer)) {
+                    atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
+                    return;
+                }
                 os_unfair_lock_lock(&_lock);
                 BOOL validStream = (_active && stream == _stream);
+                if (validStream) {
+                    _callbacksForStream += 1;
+                    _consecutiveStallRebinds = 0;
+                }
                 os_unfair_lock_unlock(&_lock);
                 if (validStream) {
                     [self handleAudioSampleBuffer:sampleBuffer];
+                } else {
+                    atomic_fetch_add_explicit(&g_audio_diag_early_drops, 1, memory_order_relaxed);
                 }
             }
         }
@@ -1886,15 +2082,33 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     @autoreleasepool {
-        (void)error;
+        BOOL wasCurrent = NO;
         os_unfair_lock_lock(&_lock);
         if (stream != nil && stream == _stream) {
+            wasCurrent = YES;
             _active = NO;
             _starting = NO;
             _stream = nil;
             _boundDisplayId = 0;
+            _streamStartedNs = 0;
+            _callbacksForStream = 0;
         }
         os_unfair_lock_unlock(&_lock);
+        if (wasCurrent && error != nil) {
+            if (kuku_is_sck_user_stopped_error(error)) {
+                kuku_audio_diag_set_error(KUKU_AUDIO_DIAG_STAGE_USER_STOPPED, error.domain, (int32_t)error.code);
+            } else if (kuku_is_sck_user_declined_error(error)) {
+                atomic_store_explicit(&g_audio_tcc_denied, 1, memory_order_release);
+                kuku_audio_diag_set_error(KUKU_AUDIO_DIAG_STAGE_TCC_DENIED, error.domain, (int32_t)error.code);
+            } else {
+                kuku_audio_diag_set_error(KUKU_AUDIO_DIAG_STAGE_ERROR, error.domain, (int32_t)error.code);
+            }
+        } else if (wasCurrent) {
+            atomic_store_explicit(&g_audio_diag_stage, KUKU_AUDIO_DIAG_STAGE_IDLE, memory_order_release);
+        }
+        if (kuku_is_sck_user_stopped_error(error)) {
+            kuku_handle_user_stopped_stream();
+        }
     }
 }
 
@@ -2164,25 +2378,28 @@ static void kuku_reap_idle_secondary_captures(void) {
     NSMutableArray<KukuMacCaptureOutput *> *toStop = [NSMutableArray array];
 
     os_unfair_lock_lock(&gInitLock);
-    if (gCapturesByDisplay.count > 1) {
+    if (gCapturesByDisplay.count > 0) {
         uint32_t primaryDid = gPrimaryDisplayId;
         NSArray<NSNumber *> *keys = [gCapturesByDisplay allKeys];
         for (NSNumber *key in keys) {
             uint32_t did = [key unsignedIntValue];
-            if (did == primaryDid) {
-                continue;
-            }
+            uint64_t reapThresholdNs = (did == primaryDid)
+                ? KUKU_PRIMARY_IDLE_REAP_NS
+                : KUKU_SECONDARY_IDLE_REAP_NS;
             KukuMacCaptureOutput *cap = gCapturesByDisplay[key];
             if (!cap) {
                 continue;
             }
             os_unfair_lock_lock(&cap->_lock);
             uint64_t lastPoll = cap->_lastPollNs;
-            BOOL isIdle = (lastPoll == 0 || (nowNs > lastPoll && (nowNs - lastPoll) > KUKU_SECONDARY_IDLE_REAP_NS));
+            BOOL isIdle = (lastPoll == 0 || (nowNs > lastPoll && (nowNs - lastPoll) > reapThresholdNs));
             os_unfair_lock_unlock(&cap->_lock);
             if (isIdle) {
                 [toStop addObject:cap];
                 [gCapturesByDisplay removeObjectForKey:key];
+                if (did == primaryDid) {
+                    gPrimaryDisplayId = 0;
+                }
             }
         }
     }
@@ -2471,6 +2688,7 @@ int kuku_macos_probe_screen_capture_live(void) {
 
 int kuku_macos_request_screen_capture(void) {
     @autoreleasepool {
+        atomic_store_explicit(&g_audio_tcc_denied, 0, memory_order_release);
         if (kuku_macos_preflight_screen_capture()) {
             return 1;
         }
@@ -2735,6 +2953,10 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
     if (!kuku_macos_preflight_screen_capture()) {
         return -4;
     }
+    uint64_t nowCooldownNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (nowCooldownNs < atomic_load_explicit(&g_user_stopped_until_ns, memory_order_acquire)) {
+        return -7;
+    }
     kuku_ensure_exclusion_window_observers();
 
     uint32_t resolvedId = kuku_resolve_display_id(display_id);
@@ -2773,6 +2995,7 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
         os_unfair_lock_unlock(&gPermProbeLock);
 
         // Tear down any stale stream on THIS display's slot cleanly with generation fencing
+        uint64_t stopEpoch = atomic_load_explicit(&g_capture_stop_epoch, memory_order_acquire);
         SCStream *oldStream = nil;
         void *oldLegacyStream = NULL;
         dispatch_source_t oldFallbackTimer = nil;
@@ -2856,6 +3079,16 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
                     dispatch_semaphore_signal(sem);
                     return;
                 }
+                BOOL staleBeforeAlloc = NO;
+                os_unfair_lock_lock(&cap->_lock);
+                staleBeforeAlloc = (cap->_streamGen != myGen
+                    || atomic_load_explicit(&g_capture_stop_epoch, memory_order_acquire) != stopEpoch);
+                os_unfair_lock_unlock(&cap->_lock);
+                if (staleBeforeAlloc) {
+                    resultCode = -5;
+                    dispatch_semaphore_signal(sem);
+                    return;
+                }
                 SCDisplay *target = nil;
                 for (SCDisplay *d in content.displays) {
                     if (d.displayID == resolvedId) {
@@ -2920,8 +3153,10 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
                 // Pre-arm stream state BEFORE `startCaptureWithCompletionHandler:` so if `SCStream` delivers
                 // its very first `CMSampleBuffer` on `_sampleQueue` microseconds before the completion block
                 // runs, `ingestScreenSampleBuffer:fromStream:` accepts and encodes it immediately!
+                BOOL armed = NO;
                 os_unfair_lock_lock(&cap->_lock);
-                if (cap->_streamGen == myGen) {
+                if (cap->_streamGen == myGen
+                    && atomic_load_explicit(&g_capture_stop_epoch, memory_order_acquire) == stopEpoch) {
                     cap->_stream = stream;
                     cap->_activeFilter = filter;
                     cap->_excludedWindowIds = matchedExcludedIds;
@@ -2942,8 +3177,17 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
                     cap->_active = YES;
                     cap->_forceKeyframe = YES;
                     cap->_idleSettleLeft = 2;
+                    armed = YES;
                 }
                 os_unfair_lock_unlock(&cap->_lock);
+                if (!armed) {
+                    NSError *rmPreErr = nil;
+                    [stream removeStreamOutput:cap type:SCStreamOutputTypeScreen error:&rmPreErr];
+                    (void)rmPreErr;
+                    resultCode = -5;
+                    dispatch_semaphore_signal(sem);
+                    return;
+                }
 
                 [stream startCaptureWithCompletionHandler:^(NSError * _Nullable startErr) {
                     @autoreleasepool {
@@ -2967,11 +3211,22 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
                         gScreenCaptureConfirmed = 1;
                         BOOL superseded = NO;
                         os_unfair_lock_lock(&cap->_lock);
-                        if (cap->_streamGen != myGen) {
+                        if (cap->_streamGen != myGen
+                            || atomic_load_explicit(&g_capture_stop_epoch, memory_order_acquire) != stopEpoch) {
                             superseded = YES;
+                            if (cap->_stream == stream) {
+                                cap->_active = NO;
+                                cap->_stream = nil;
+                                cap->_activeFilter = nil;
+                                cap->_excludedWindowIds = nil;
+                                cap->_firstFrameSem = nil;
+                            }
                         }
                         os_unfair_lock_unlock(&cap->_lock);
                         if (superseded) {
+                            NSError *rmSupErr = nil;
+                            [stream removeStreamOutput:cap type:SCStreamOutputTypeScreen error:&rmSupErr];
+                            (void)rmSupErr;
                             [stream stopCaptureWithCompletionHandler:^(NSError * _Nullable e) { (void)e; }];
                             resultCode = -5;
                         } else {
@@ -2990,6 +3245,24 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
 
             dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)));
             if (resultCode != 0) {
+                SCStream *timedOutStream = nil;
+                os_unfair_lock_lock(&cap->_lock);
+                if (cap->_streamGen == myGen) {
+                    cap->_streamGen += 1;
+                    timedOutStream = cap->_stream;
+                    cap->_stream = nil;
+                    cap->_active = NO;
+                    cap->_activeFilter = nil;
+                    cap->_excludedWindowIds = nil;
+                    cap->_firstFrameSem = nil;
+                }
+                os_unfair_lock_unlock(&cap->_lock);
+                if (timedOutStream) {
+                    NSError *rmTimeoutErr = nil;
+                    [timedOutStream removeStreamOutput:cap type:SCStreamOutputTypeScreen error:&rmTimeoutErr];
+                    (void)rmTimeoutErr;
+                    [timedOutStream stopCaptureWithCompletionHandler:^(NSError * _Nullable e) { (void)e; }];
+                }
                 os_unfair_lock_lock(&gPermProbeLock);
                 gLastSckStartFailAt = CFAbsoluteTimeGetCurrent();
                 os_unfair_lock_unlock(&gPermProbeLock);
@@ -3183,13 +3456,22 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
 
 void kuku_macos_capture_stop(void) {
     @autoreleasepool {
+        atomic_fetch_add_explicit(&g_capture_stop_epoch, 1, memory_order_acq_rel);
         os_unfair_lock_lock(&gInitLock);
         NSArray<KukuMacCaptureOutput *> *allCaps = gCapturesByDisplay ? [gCapturesByDisplay allValues] : @[];
         [gCapturesByDisplay removeAllObjects];
         gPrimaryDisplayId = 0;
         os_unfair_lock_unlock(&gInitLock);
 
+        for (KukuMacCaptureOutput *cap in allCaps) {
+            dispatch_sync(cap->_lifecycleQueue, ^{
+                kuku_teardown_capture_instance_body(cap);
+            });
+        }
+
         kuku_stop_dedicated_audio_capture(YES);
+        atomic_store_explicit(&g_audio_tcc_denied, 0, memory_order_release);
+        atomic_store_explicit(&g_last_audio_poll_ns, 0, memory_order_release);
         os_unfair_lock_lock(&gAudioRingLock);
         gAudioHead = 0;
         gAudioCount = 0;
@@ -3198,12 +3480,6 @@ void kuku_macos_capture_stop(void) {
         os_unfair_lock_lock(&gPermProbeLock);
         gLastSckStartFailAt = 0.0;
         os_unfair_lock_unlock(&gPermProbeLock);
-
-        for (KukuMacCaptureOutput *cap in allCaps) {
-            dispatch_sync(cap->_lifecycleQueue, ^{
-                kuku_teardown_capture_instance_body(cap);
-            });
-        }
     }
 }
 
@@ -3785,6 +4061,44 @@ const void *kuku_macos_copy_all_display_modes(uint32_t display_id) {
 
 #define KUKU_AUDIO_IDLE_REAP_NS (6ULL * 1000000000ULL)
 #define KUKU_AUDIO_DISPLAY_CHECK_NS (2ULL * 1000000000ULL)
+#define KUKU_AUDIO_STALL_WATCHDOG_NS (3ULL * 1000000000ULL)
+#define KUKU_AUDIO_STALL_COOLDOWN_NS (10ULL * 1000000000ULL)
+#define KUKU_AUDIO_MAX_CONSECUTIVE_STALL_REBINDS 3u
+
+static void kuku_remove_dedicated_audio_outputs(
+    SCStream *stream,
+    KukuMacDedicatedAudioCapture *audioCap
+) {
+    if (!stream || !audioCap) {
+        return;
+    }
+    if (@available(macOS 13.0, *)) {
+        NSError *rmAudioErr = nil;
+        [stream removeStreamOutput:audioCap type:SCStreamOutputTypeAudio error:&rmAudioErr];
+        (void)rmAudioErr;
+        NSError *rmScreenErr = nil;
+        [stream removeStreamOutput:audioCap type:SCStreamOutputTypeScreen error:&rmScreenErr];
+        (void)rmScreenErr;
+    }
+}
+
+static void kuku_stop_dedicated_audio_stream_sync(
+    SCStream *stream,
+    KukuMacDedicatedAudioCapture *audioCap
+) {
+    if (!stream) {
+        return;
+    }
+    if (@available(macOS 13.0, *)) {
+        kuku_remove_dedicated_audio_outputs(stream, audioCap);
+        dispatch_semaphore_t stopSem = dispatch_semaphore_create(0);
+        [stream stopCaptureWithCompletionHandler:^(NSError * _Nullable err) {
+            (void)err;
+            dispatch_semaphore_signal(stopSem);
+        }];
+        dispatch_semaphore_wait(stopSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(500 * NSEC_PER_MSEC)));
+    }
+}
 
 static void kuku_stop_dedicated_audio_on_lifecycle_queue(KukuMacDedicatedAudioCapture *audioCap) {
     SCStream *oldStream = nil;
@@ -3795,13 +4109,22 @@ static void kuku_stop_dedicated_audio_on_lifecycle_queue(KukuMacDedicatedAudioCa
     audioCap->_active = NO;
     audioCap->_starting = NO;
     audioCap->_boundDisplayId = 0;
+    audioCap->_streamStartedNs = 0;
+    audioCap->_callbacksForStream = 0;
     os_unfair_lock_unlock(&audioCap->_lock);
 
     dispatch_async(audioCap->_audioQueue, ^{
         [audioCap resetResamplerOnAudioQueue];
     });
     if (oldStream) {
-        [oldStream stopCaptureWithCompletionHandler:^(NSError * _Nullable err) { (void)err; }];
+        kuku_stop_dedicated_audio_stream_sync(oldStream, audioCap);
+    }
+    atomic_store_explicit(&g_audio_diag_bound_display_id, 0, memory_order_release);
+    uint32_t curStage = atomic_load_explicit(&g_audio_diag_stage, memory_order_acquire);
+    if (curStage != KUKU_AUDIO_DIAG_STAGE_ERROR
+        && curStage != KUKU_AUDIO_DIAG_STAGE_TCC_DENIED
+        && curStage != KUKU_AUDIO_DIAG_STAGE_USER_STOPPED) {
+        atomic_store_explicit(&g_audio_diag_stage, KUKU_AUDIO_DIAG_STAGE_IDLE, memory_order_release);
     }
 }
 
@@ -3844,19 +4167,30 @@ static void kuku_maybe_reap_idle_dedicated_audio(uint64_t nowNs) {
             uint64_t freshPoll = atomic_load_explicit(&g_last_audio_poll_ns, memory_order_acquire);
             if (freshPoll == 0 || (freshNow > freshPoll && (freshNow - freshPoll) > KUKU_AUDIO_IDLE_REAP_NS)) {
                 kuku_stop_dedicated_audio_on_lifecycle_queue(audioCap);
+                atomic_store_explicit(&g_audio_diag_stage, KUKU_AUDIO_DIAG_STAGE_REAPED_IDLE, memory_order_release);
             }
         });
     }
 }
 
 static void kuku_ensure_dedicated_audio_started_async(uint32_t hintDisplayId) {
-    if (!(@available(macOS 13.0, *))) {
+    if (@available(macOS 13.0, *)) {
+    } else {
         return;
     }
+    kuku_ensure_audio_route_listener();
     if (!kuku_macos_preflight_screen_capture()) {
+        atomic_store_explicit(&g_audio_diag_stage, KUKU_AUDIO_DIAG_STAGE_PREFLIGHT_BLOCKED, memory_order_release);
         return;
     }
     uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (nowNs < atomic_load_explicit(&g_user_stopped_until_ns, memory_order_acquire)) {
+        return;
+    }
+    if (atomic_load_explicit(&g_audio_tcc_denied, memory_order_acquire) != 0) {
+        return;
+    }
+    uint64_t stopEpoch = atomic_load_explicit(&g_capture_stop_epoch, memory_order_acquire);
     atomic_store_explicit(&g_last_audio_poll_ns, nowNs, memory_order_release);
 
     os_unfair_lock_lock(&gInitLock);
@@ -3866,8 +4200,14 @@ static void kuku_ensure_dedicated_audio_started_async(uint32_t hintDisplayId) {
     KukuMacDedicatedAudioCapture *audioCap = kuku_get_dedicated_audio_capture();
     CFAbsoluteTime nowAbs = CFAbsoluteTimeGetCurrent();
     BOOL needTopologyRebind = NO;
+    BOOL needRouteRebind = NO;
+    BOOL needStallRebind = NO;
 
     os_unfair_lock_lock(&audioCap->_lock);
+    if (audioCap->_starting) {
+        os_unfair_lock_unlock(&audioCap->_lock);
+        return;
+    }
     if (audioCap->_active && audioCap->_stream != nil) {
         if (audioCap->_boundDisplayId != 0
             && (nowNs - audioCap->_lastOnlineCheckNs) >= KUKU_AUDIO_DISPLAY_CHECK_NS) {
@@ -3876,25 +4216,62 @@ static void kuku_ensure_dedicated_audio_started_async(uint32_t hintDisplayId) {
                 needTopologyRebind = YES;
             }
         }
-        if (!needTopologyRebind) {
+        if (atomic_exchange_explicit(&g_audio_route_changed, 0, memory_order_acq_rel) != 0) {
+            needRouteRebind = YES;
+        }
+        if (!needTopologyRebind && !needRouteRebind
+            && audioCap->_streamStartedNs > 0
+            && audioCap->_callbacksForStream == 0
+            && nowNs > audioCap->_streamStartedNs
+            && (nowNs - audioCap->_streamStartedNs) >= KUKU_AUDIO_STALL_WATCHDOG_NS
+            && (audioCap->_lastStallRebindNs == 0
+                || (nowNs > audioCap->_lastStallRebindNs
+                    && (nowNs - audioCap->_lastStallRebindNs) >= KUKU_AUDIO_STALL_COOLDOWN_NS))
+            && audioCap->_consecutiveStallRebinds < KUKU_AUDIO_MAX_CONSECUTIVE_STALL_REBINDS
+            && atomic_load_explicit(&g_audio_tcc_denied, memory_order_acquire) == 0) {
+            needStallRebind = YES;
+            audioCap->_lastStallRebindNs = nowNs;
+            audioCap->_consecutiveStallRebinds += 1;
+        }
+        if (!needTopologyRebind && !needRouteRebind && !needStallRebind) {
             os_unfair_lock_unlock(&audioCap->_lock);
             return;
         }
-    }
-    if (audioCap->_starting) {
-        os_unfair_lock_unlock(&audioCap->_lock);
-        return;
+    } else {
+        // Consume any pending route-change flag before starting a fresh stream.
+        atomic_store_explicit(&g_audio_route_changed, 0, memory_order_release);
     }
     if (audioCap->_lastFailAt > 0.0 && (nowAbs - audioCap->_lastFailAt) < 0.6) {
         os_unfair_lock_unlock(&audioCap->_lock);
         return;
     }
     audioCap->_starting = YES;
+    audioCap->_streamStartedNs = 0;
+    audioCap->_callbacksForStream = 0;
     uint64_t myGen = ++audioCap->_streamGen;
     os_unfair_lock_unlock(&audioCap->_lock);
 
+    if (needRouteRebind) {
+        atomic_fetch_add_explicit(&g_audio_diag_route_rebinds, 1, memory_order_relaxed);
+        kuku_audio_diag_clear_error_and_set_stage(KUKU_AUDIO_DIAG_STAGE_ROUTE_REBIND);
+    } else if (needStallRebind) {
+        atomic_fetch_add_explicit(&g_audio_diag_stall_rebinds, 1, memory_order_relaxed);
+        kuku_audio_diag_clear_error_and_set_stage(KUKU_AUDIO_DIAG_STAGE_STALL_REBIND);
+    } else {
+        kuku_audio_diag_clear_error_and_set_stage(KUKU_AUDIO_DIAG_STAGE_STARTING);
+    }
+
     dispatch_async(audioCap->_lifecycleQueue, ^{
         if (!kuku_macos_preflight_screen_capture()) {
+            os_unfair_lock_lock(&audioCap->_lock);
+            if (audioCap->_streamGen == myGen) {
+                audioCap->_starting = NO;
+            }
+            os_unfair_lock_unlock(&audioCap->_lock);
+            atomic_store_explicit(&g_audio_diag_stage, KUKU_AUDIO_DIAG_STAGE_PREFLIGHT_BLOCKED, memory_order_release);
+            return;
+        }
+        if (atomic_load_explicit(&g_audio_tcc_denied, memory_order_acquire) != 0) {
             os_unfair_lock_lock(&audioCap->_lock);
             if (audioCap->_streamGen == myGen) {
                 audioCap->_starting = NO;
@@ -3905,7 +4282,11 @@ static void kuku_ensure_dedicated_audio_started_async(uint32_t hintDisplayId) {
 
         SCStream *staleStream = nil;
         os_unfair_lock_lock(&audioCap->_lock);
-        if (audioCap->_streamGen != myGen) {
+        if (audioCap->_streamGen != myGen
+            || atomic_load_explicit(&g_capture_stop_epoch, memory_order_acquire) != stopEpoch) {
+            if (audioCap->_streamGen == myGen) {
+                audioCap->_starting = NO;
+            }
             os_unfair_lock_unlock(&audioCap->_lock);
             return;
         }
@@ -3913,14 +4294,16 @@ static void kuku_ensure_dedicated_audio_started_async(uint32_t hintDisplayId) {
         audioCap->_stream = nil;
         audioCap->_active = NO;
         audioCap->_boundDisplayId = 0;
+        audioCap->_streamStartedNs = 0;
+        audioCap->_callbacksForStream = 0;
         os_unfair_lock_unlock(&audioCap->_lock);
         if (staleStream) {
-            [staleStream stopCaptureWithCompletionHandler:^(NSError * _Nullable e) { (void)e; }];
+            kuku_stop_dedicated_audio_stream_sync(staleStream, audioCap);
         }
 
         uint32_t preferredId = kuku_resolve_display_id(hintDisplayId);
         [SCShareableContent getShareableContentExcludingDesktopWindows:NO
-                                                   onScreenWindowsOnly:YES
+                                                   onScreenWindowsOnly:NO
                                                      completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
             @autoreleasepool {
             if (error || !content || content.displays.count == 0) {
@@ -3930,6 +4313,27 @@ static void kuku_ensure_dedicated_audio_started_async(uint32_t hintDisplayId) {
                     audioCap->_lastFailAt = CFAbsoluteTimeGetCurrent();
                 }
                 os_unfair_lock_unlock(&audioCap->_lock);
+                if (kuku_is_sck_user_declined_error(error)) {
+                    atomic_store_explicit(&g_audio_tcc_denied, 1, memory_order_release);
+                    kuku_audio_diag_set_error(KUKU_AUDIO_DIAG_STAGE_TCC_DENIED, error.domain, (int32_t)error.code);
+                } else {
+                    kuku_audio_diag_set_error(
+                        KUKU_AUDIO_DIAG_STAGE_ERROR,
+                        error ? error.domain : @"kuku.scaudio",
+                        error ? (int32_t)error.code : -1
+                    );
+                }
+                return;
+            }
+            BOOL staleBeforeAudioAlloc = NO;
+            os_unfair_lock_lock(&audioCap->_lock);
+            staleBeforeAudioAlloc = (audioCap->_streamGen != myGen
+                || atomic_load_explicit(&g_capture_stop_epoch, memory_order_acquire) != stopEpoch);
+            if (staleBeforeAudioAlloc && audioCap->_streamGen == myGen) {
+                audioCap->_starting = NO;
+            }
+            os_unfair_lock_unlock(&audioCap->_lock);
+            if (staleBeforeAudioAlloc) {
                 return;
             }
 
@@ -3955,11 +4359,11 @@ static void kuku_ensure_dedicated_audio_started_async(uint32_t hintDisplayId) {
 
             SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
             SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
-            cfg.width = 64;
-            cfg.height = 64;
+            cfg.width = 2;
+            cfg.height = 2;
             cfg.pixelFormat = kCVPixelFormatType_32BGRA;
             cfg.showsCursor = NO;
-            cfg.queueDepth = 3;
+            cfg.queueDepth = 1;
             cfg.minimumFrameInterval = CMTimeMake(1, 1);
             if (@available(macOS 13.0, *)) {
                 cfg.capturesAudio = YES;
@@ -3970,14 +4374,29 @@ static void kuku_ensure_dedicated_audio_started_async(uint32_t hintDisplayId) {
 
             SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:audioCap];
             BOOL addedOk = NO;
+            NSError *addErr = nil;
             if (@available(macOS 13.0, *)) {
                 NSError *audioAddErr = nil;
-                addedOk = [stream addStreamOutput:audioCap
-                                             type:SCStreamOutputTypeAudio
-                               sampleHandlerQueue:audioCap->_audioQueue
-                                            error:&audioAddErr];
-                if (audioAddErr != nil) {
-                    addedOk = NO;
+                BOOL audioAdded = [stream addStreamOutput:audioCap
+                                                     type:SCStreamOutputTypeAudio
+                                       sampleHandlerQueue:audioCap->_audioQueue
+                                                    error:&audioAddErr];
+                if (audioAdded && audioAddErr == nil) {
+                    NSError *screenAddErr = nil;
+                    BOOL screenAdded = [stream addStreamOutput:audioCap
+                                                          type:SCStreamOutputTypeScreen
+                                            sampleHandlerQueue:audioCap->_audioQueue
+                                                         error:&screenAddErr];
+                    if (screenAdded && screenAddErr == nil) {
+                        addedOk = YES;
+                    } else {
+                        addErr = screenAddErr;
+                        NSError *rmAudioUndoErr = nil;
+                        [stream removeStreamOutput:audioCap type:SCStreamOutputTypeAudio error:&rmAudioUndoErr];
+                        (void)rmAudioUndoErr;
+                    }
+                } else {
+                    addErr = audioAddErr;
                 }
             }
             if (!addedOk) {
@@ -3987,19 +4406,38 @@ static void kuku_ensure_dedicated_audio_started_async(uint32_t hintDisplayId) {
                     audioCap->_lastFailAt = CFAbsoluteTimeGetCurrent();
                 }
                 os_unfair_lock_unlock(&audioCap->_lock);
+                if (kuku_is_sck_user_declined_error(addErr)) {
+                    atomic_store_explicit(&g_audio_tcc_denied, 1, memory_order_release);
+                    kuku_audio_diag_set_error(KUKU_AUDIO_DIAG_STAGE_TCC_DENIED, addErr.domain, (int32_t)addErr.code);
+                } else {
+                    kuku_audio_diag_set_error(
+                        KUKU_AUDIO_DIAG_STAGE_ERROR,
+                        addErr ? addErr.domain : @"kuku.scaudio",
+                        addErr ? (int32_t)addErr.code : -2
+                    );
+                }
                 return;
             }
 
+            uint64_t armNowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             os_unfair_lock_lock(&audioCap->_lock);
-            if (audioCap->_streamGen != myGen) {
+            if (audioCap->_streamGen != myGen
+                || atomic_load_explicit(&g_capture_stop_epoch, memory_order_acquire) != stopEpoch) {
+                if (audioCap->_streamGen == myGen) {
+                    audioCap->_starting = NO;
+                }
                 os_unfair_lock_unlock(&audioCap->_lock);
+                kuku_remove_dedicated_audio_outputs(stream, audioCap);
                 return;
             }
             audioCap->_stream = stream;
             audioCap->_boundDisplayId = target.displayID;
-            audioCap->_lastOnlineCheckNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            audioCap->_lastOnlineCheckNs = armNowNs;
+            audioCap->_streamStartedNs = armNowNs;
+            audioCap->_callbacksForStream = 0;
             audioCap->_active = YES;
             os_unfair_lock_unlock(&audioCap->_lock);
+            atomic_store_explicit(&g_audio_diag_bound_display_id, target.displayID, memory_order_release);
 
             dispatch_async(audioCap->_audioQueue, ^{
                 [audioCap resetResamplerOnAudioQueue];
@@ -4008,24 +4446,56 @@ static void kuku_ensure_dedicated_audio_started_async(uint32_t hintDisplayId) {
             [stream startCaptureWithCompletionHandler:^(NSError * _Nullable startErr) {
                 @autoreleasepool {
                 BOOL shouldStopSuperseded = NO;
+                BOOL hadCallbacks = NO;
                 os_unfair_lock_lock(&audioCap->_lock);
-                if (audioCap->_streamGen != myGen) {
+                if (audioCap->_streamGen != myGen
+                    || atomic_load_explicit(&g_capture_stop_epoch, memory_order_acquire) != stopEpoch) {
                     shouldStopSuperseded = (startErr == nil);
+                    if (audioCap->_streamGen == myGen) {
+                        audioCap->_starting = NO;
+                    }
+                    if (audioCap->_stream == stream) {
+                        audioCap->_active = NO;
+                        audioCap->_stream = nil;
+                        audioCap->_boundDisplayId = 0;
+                        audioCap->_streamStartedNs = 0;
+                        audioCap->_callbacksForStream = 0;
+                    }
                 } else {
                     audioCap->_starting = NO;
                     if (startErr != nil) {
                         audioCap->_active = NO;
                         audioCap->_stream = nil;
                         audioCap->_boundDisplayId = 0;
+                        audioCap->_streamStartedNs = 0;
+                        audioCap->_callbacksForStream = 0;
                         audioCap->_lastFailAt = CFAbsoluteTimeGetCurrent();
                     } else {
                         audioCap->_lastFailAt = 0.0;
+                        audioCap->_streamStartedNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                        hadCallbacks = (audioCap->_callbacksForStream > 0);
                     }
                 }
                 os_unfair_lock_unlock(&audioCap->_lock);
 
                 if (shouldStopSuperseded) {
+                    kuku_remove_dedicated_audio_outputs(stream, audioCap);
                     [stream stopCaptureWithCompletionHandler:^(NSError * _Nullable e) { (void)e; }];
+                } else if (startErr != nil) {
+                    if (kuku_is_sck_user_stopped_error(startErr)) {
+                        kuku_audio_diag_set_error(KUKU_AUDIO_DIAG_STAGE_USER_STOPPED, startErr.domain, (int32_t)startErr.code);
+                        kuku_handle_user_stopped_stream();
+                    } else if (kuku_is_sck_user_declined_error(startErr)) {
+                        atomic_store_explicit(&g_audio_tcc_denied, 1, memory_order_release);
+                        kuku_audio_diag_set_error(KUKU_AUDIO_DIAG_STAGE_TCC_DENIED, startErr.domain, (int32_t)startErr.code);
+                    } else {
+                        kuku_audio_diag_set_error(KUKU_AUDIO_DIAG_STAGE_ERROR, startErr.domain, (int32_t)startErr.code);
+                    }
+                } else {
+                    atomic_store_explicit(&g_audio_tcc_denied, 0, memory_order_release);
+                    if (!hadCallbacks) {
+                        kuku_audio_diag_clear_error_and_set_stage(KUKU_AUDIO_DIAG_STAGE_STARTED);
+                    }
                 }
                 }
             }];
@@ -4232,6 +4702,39 @@ int kuku_macos_capture_is_active(void) {
             BOOL act = (cap->_active && (cap->_stream != nil || cap->_legacyCgStream != NULL || cap->_legacyFallbackTimer != nil));
             os_unfair_lock_unlock(&cap->_lock);
             if (act) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+}
+
+int kuku_macos_capture_take_user_stopped(void) {
+    return atomic_exchange_explicit(&g_user_stopped_capture, 0, memory_order_acq_rel);
+}
+
+int kuku_macos_capture_has_any_stream(void) {
+    @autoreleasepool {
+        NSArray<KukuMacCaptureOutput *> *allCaps = kuku_snapshot_all_captures();
+        for (KukuMacCaptureOutput *cap in allCaps) {
+            os_unfair_lock_lock(&cap->_lock);
+            BOOL hasStream = (cap->_active
+                || cap->_stream != nil
+                || cap->_legacyCgStream != NULL
+                || cap->_legacyFallbackTimer != nil);
+            os_unfair_lock_unlock(&cap->_lock);
+            if (hasStream) {
+                return 1;
+            }
+        }
+        os_unfair_lock_lock(&gAudioCapSingletonLock);
+        KukuMacDedicatedAudioCapture *audioCap = gDedicatedAudioCap;
+        os_unfair_lock_unlock(&gAudioCapSingletonLock);
+        if (audioCap) {
+            os_unfair_lock_lock(&audioCap->_lock);
+            BOOL hasAudio = (audioCap->_active || audioCap->_starting || audioCap->_stream != nil);
+            os_unfair_lock_unlock(&audioCap->_lock);
+            if (hasAudio) {
                 return 1;
             }
         }

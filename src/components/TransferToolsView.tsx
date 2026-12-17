@@ -1156,10 +1156,24 @@ export function TransferToolsView(props: TransferToolsViewProps) {
     [remoteListing, remoteSelected]
   );
 
+  const remoteNodeKind = activeTarget?.capabilities.node_kind;
   const remoteQuickPath =
-    activeTarget?.capabilities.node_kind === "kuku_vm_instance"
+    remoteNodeKind === "kuku_vm_instance"
       ? "/sdcard/Download/KukuShare"
-      : "/";
+      : remoteNodeKind === "windows_desktop"
+        ? "/@drives"
+        : "/";
+  const remoteQuickLabel =
+    remoteNodeKind === "windows_desktop"
+      ? t("drawer.fmDrivesRoot")
+      : remoteNodeKind === "mac_os_desktop" ||
+          remoteNodeKind === "linux_desktop" ||
+          remoteNodeKind === "linux_server" ||
+          remoteNodeKind === "harmony_os_desktop"
+        ? t("drawer.fmRootDirBtn")
+        : t("drawer.fmShareDirBtn");
+  const remoteDropDestFallback =
+    remoteNodeKind === "kuku_vm_instance" ? "/sdcard/Download/KukuShare" : "@downloads";
 
   const runningCount = jobs.filter(job => job.status === "running").length;
   const hasSelectablePickerDevices = pickerGroups.online.length > 0 || pickerGroups.offline.length > 0;
@@ -1312,8 +1326,8 @@ export function TransferToolsView(props: TransferToolsViewProps) {
           selectedRemoteFileCount === 0
         }
         transferLabel={t("drawer.fmReceiveFromRemoteBtn")}
-        quickLabel={t("drawer.fmShareDirBtn")}
-        dropDestFallback={remoteQuickPath}
+        quickLabel={remoteQuickLabel}
+        dropDestFallback={remoteDropDestFallback}
         onBack={() => {
           const prev = remoteHistory[remoteHistory.length - 1];
           if (!prev) return;

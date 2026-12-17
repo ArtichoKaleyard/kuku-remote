@@ -1802,6 +1802,8 @@ async function dispatchWorkerRpc(
         preset === "original" ||
         preset === "ultra" ||
         preset === "4k" ||
+        preset === "3k" ||
+        preset === "p3k" ||
         preset === "2k" ||
         preset === "qhd" ||
         preset === "uhd";
@@ -1821,7 +1823,7 @@ async function dispatchWorkerRpc(
       const isMeteredRelay = sess.viaRelay && !isSelfHostedRelay;
       const requestedHiRes =
         userLockedHigh ||
-        (effMaxHeight != null && (effMaxHeight >= 1440 || effMaxHeight === 0));
+        (effMaxHeight != null && (effMaxHeight >= 1260 || effMaxHeight === 0));
       const severelyDegraded =
         sess.qosSessionState === "degraded" &&
         (sess.qosQualityTier >= 2 || sess.qosPacerMs >= 120);

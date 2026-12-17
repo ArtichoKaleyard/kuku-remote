@@ -106,30 +106,37 @@ pub fn clear_system_host_cloud_session(user_data_dir: &Path) {
 }
 
 pub fn sync_cloud_session_back_to_user_dir(sys_dir: &Path) {
-    let src_marker = sys_dir.join(SOURCE_USER_DIR_FILE);
-    let Ok(raw) = fs::read_to_string(&src_marker) else {
-        return;
-    };
-    let user_dir = PathBuf::from(raw.trim());
-    if !user_dir.is_dir() || user_dir == sys_dir {
-        return;
+    #[cfg(not(feature = "cloud"))]
+    {
+        let _ = sys_dir;
     }
-    let Some(sys_sess) = kuku_remote::load_cloud_session(sys_dir) else {
-        return;
-    };
-    let Some(user_sess) = kuku_remote::load_cloud_session(&user_dir) else {
-        // User signed out while service was running/idle; never resurrect stale SystemHost creds.
-        let _ = fs::remove_file(sys_dir.join("cloud_session.json"));
-        let _ = fs::write(sys_dir.join("account.json"), b"{\"signed_in\":false}");
-        return;
-    };
-    if user_sess.lease.user_id != sys_sess.lease.user_id {
-        return;
-    }
-    for fname in ["cloud_session.json", "account.json"] {
-        let from = sys_dir.join(fname);
-        if from.is_file() {
-            let _ = fs::copy(&from, user_dir.join(fname));
+    #[cfg(feature = "cloud")]
+    {
+        let src_marker = sys_dir.join(SOURCE_USER_DIR_FILE);
+        let Ok(raw) = fs::read_to_string(&src_marker) else {
+            return;
+        };
+        let user_dir = PathBuf::from(raw.trim());
+        if !user_dir.is_dir() || user_dir == sys_dir {
+            return;
+        }
+        let Some(sys_sess) = kuku_remote::load_cloud_session(sys_dir) else {
+            return;
+        };
+        let Some(user_sess) = kuku_remote::load_cloud_session(&user_dir) else {
+            // User signed out while service was running/idle; never resurrect stale SystemHost creds.
+            let _ = fs::remove_file(sys_dir.join("cloud_session.json"));
+            let _ = fs::write(sys_dir.join("account.json"), b"{\"signed_in\":false}");
+            return;
+        };
+        if user_sess.lease.user_id != sys_sess.lease.user_id {
+            return;
+        }
+        for fname in ["cloud_session.json", "account.json"] {
+            let from = sys_dir.join(fname);
+            if from.is_file() {
+                let _ = fs::copy(&from, user_dir.join(fname));
+            }
         }
     }
 }
@@ -675,15 +682,24 @@ fn run_elevated_self_command(exe: &str, params: &str) -> bool {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const WIN_WTS_CONNECT_STATE_ACTIVE: i32 = 0;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const WIN_WTS_CONNECT_STATE_CONNECTED: i32 = 1;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const WIN_WTS_CONNECT_STATE_SHADOW: i32 = 3;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const WIN_WTS_CONNECT_STATE_DISCONNECTED: i32 = 4;
+
 #[cfg(target_os = "windows")]
-fn is_console_session_user_logged_in(session_id: u32) -> bool {
+fn query_session_connect_state_win32(session_id: u32) -> Option<i32> {
     use windows::Win32::System::RemoteDesktop::{
-        WTSActive, WTSConnectState, WTSFreeMemory, WTSQuerySessionInformationW,
-        WTS_CONNECTSTATE_CLASS, WTS_CURRENT_SERVER_HANDLE,
+        WTSConnectState, WTSFreeMemory, WTSQuerySessionInformationW, WTS_CONNECTSTATE_CLASS,
+        WTS_CURRENT_SERVER_HANDLE,
     };
 
     if session_id == 0 || session_id == 0xFFFF_FFFF {
-        return false;
+        return None;
     }
     unsafe {
         let mut buf = windows::core::PWSTR::null();
@@ -697,16 +713,21 @@ fn is_console_session_user_logged_in(session_id: u32) -> bool {
         )
         .is_ok();
         if !ok || buf.is_null() {
-            return false;
+            return None;
         }
         let state = if bytes as usize >= std::mem::size_of::<WTS_CONNECTSTATE_CLASS>() {
-            *(buf.0 as *const WTS_CONNECTSTATE_CLASS)
+            Some((*(buf.0 as *const WTS_CONNECTSTATE_CLASS)).0)
         } else {
-            WTS_CONNECTSTATE_CLASS(-1)
+            None
         };
         WTSFreeMemory(buf.0 as *mut _);
-        state == WTSActive
+        state
     }
+}
+
+#[cfg(target_os = "windows")]
+fn is_console_session_user_logged_in(session_id: u32) -> bool {
+    query_session_connect_state_win32(session_id) == Some(WIN_WTS_CONNECT_STATE_ACTIVE)
 }
 
 /// Runs the pure headless KRP + KuKu Cloud Mesh host loop inside the Windows `Winlogon` console
@@ -756,7 +777,7 @@ pub fn run_headless_loginwindow_agent() {
             .and_then(|a| a.cloud_url.clone())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
-        let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url).await;
+        crate::cloud_account::refresh_network_profile_if_enabled(&boot_cloud_url).await;
 
         refresh_headless_session_if_needed(&state).await;
         crate::ops::force_start_loginwindow_hosting(&state);
@@ -815,44 +836,51 @@ pub fn run_headless_loginwindow_agent() {
 
 #[cfg(target_os = "windows")]
 async fn refresh_headless_session_if_needed(state: &crate::RemoteAppState) {
-    let needs_refresh = state
-        .account
-        .read()
-        .map(|a| !a.signed_in && a.refresh_token.is_some())
-        .unwrap_or(false);
-    if !needs_refresh {
-        return;
-    }
-    let Some(persisted) = kuku_remote::load_cloud_session(&state.data_dir) else {
-        return;
-    };
-    if persisted.refresh_token.trim().is_empty() {
-        return;
-    }
-    let client = kuku_remote::CloudClient::new(&persisted.cloud_base_url);
-    if let Ok(res) = client
-        .refresh_session(&persisted.refresh_token, &state.device_id)
-        .await
+    #[cfg(not(feature = "cloud"))]
     {
-        let updated = kuku_remote::PersistedCloudSession {
-            cloud_base_url: persisted.cloud_base_url.clone(),
-            access_token: res.access_token.clone(),
-            refresh_token: res.refresh_token.clone(),
-            lease: res.lease.clone(),
-        };
-        let _ = kuku_remote::save_cloud_session(&state.data_dir, &updated);
-        if let Ok(mut acc) = state.account.write() {
-            acc.signed_in = true;
-            acc.email = Some(res.lease.email.clone());
-            acc.display_name = Some(res.lease.display_name.clone());
-            acc.cloud_url = Some(persisted.cloud_base_url);
-            acc.device_id = state.device_id.clone();
-            acc.access_token = Some(res.access_token);
-            acc.refresh_token = Some(res.refresh_token);
-            acc.lease = Some(res.lease);
-            acc.policy = res.policy;
+        let _ = state;
+    }
+    #[cfg(feature = "cloud")]
+    {
+        let needs_refresh = state
+            .account
+            .read()
+            .map(|a| !a.signed_in && a.refresh_token.is_some())
+            .unwrap_or(false);
+        if !needs_refresh {
+            return;
         }
-        sync_cloud_session_back_to_user_dir(&state.data_dir);
+        let Some(persisted) = kuku_remote::load_cloud_session(&state.data_dir) else {
+            return;
+        };
+        if persisted.refresh_token.trim().is_empty() {
+            return;
+        }
+        let client = kuku_remote::CloudClient::new(&persisted.cloud_base_url);
+        if let Ok(res) = client
+            .refresh_session(&persisted.refresh_token, &state.device_id)
+            .await
+        {
+            let updated = kuku_remote::PersistedCloudSession {
+                cloud_base_url: persisted.cloud_base_url.clone(),
+                access_token: res.access_token.clone(),
+                refresh_token: res.refresh_token.clone(),
+                lease: res.lease.clone(),
+            };
+            let _ = kuku_remote::save_cloud_session(&state.data_dir, &updated);
+            if let Ok(mut acc) = state.account.write() {
+                acc.signed_in = true;
+                acc.email = Some(res.lease.email.clone());
+                acc.display_name = Some(res.lease.display_name.clone());
+                acc.cloud_url = Some(persisted.cloud_base_url);
+                acc.device_id = state.device_id.clone();
+                acc.access_token = Some(res.access_token);
+                acc.refresh_token = Some(res.refresh_token);
+                acc.lease = Some(res.lease);
+                acc.policy = res.policy;
+            }
+            sync_cloud_session_back_to_user_dir(&state.data_dir);
+        }
     }
 }
 
@@ -1041,6 +1069,12 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn GetExitCodeProcess(h_process: *mut std::ffi::c_void, lp_exit_code: *mut u32) -> i32;
     fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
+    fn GetModuleHandleW(lp_module_name: *const u16) -> *mut std::ffi::c_void;
+    fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut std::ffi::c_void;
+    fn GetProcAddress(
+        h_module: *mut std::ffi::c_void,
+        lp_proc_name: *const std::ffi::c_char,
+    ) -> *const std::ffi::c_void;
 }
 
 #[cfg(target_os = "windows")]
@@ -1298,11 +1332,11 @@ fn spawn_console_system_worker_on_desktop(
 }
 
 #[cfg(target_os = "windows")]
-fn spawn_console_system_worker(
+fn spawn_console_system_worker_on_default(
     console_sid: u32,
     cli_args: &str,
-) -> Option<windows::Win32::Foundation::HANDLE> {
-    spawn_console_system_worker_on_desktop(console_sid, "default", cli_args).map(|(h, _)| h)
+) -> Option<(windows::Win32::Foundation::HANDLE, u32)> {
+    spawn_console_system_worker_on_desktop(console_sid, "default", cli_args)
 }
 
 #[cfg(target_os = "windows")]
@@ -1469,14 +1503,15 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
     let _ = fs::remove_file(&yield_flag);
     let _ = fs::remove_file(handoff.join("power_suspended.flag"));
     let uac_ep_path = uac_bridge_endpoint_path();
+    spawn_service_control_pipe_server();
 
-    let mut worker_proc: Option<(HANDLE, u32)> = None;
-    let mut uac_helper_proc: Option<(HANDLE, u32)> = None;
+    let mut worker_proc: Option<(HANDLE, u32, u32)> = None;
+    let mut uac_helper_proc: Option<(HANDLE, u32, u32)> = None;
     let mut logged_in_ticks: u32 = 0;
 
     while !SERVICE_STOP_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
         process_pending_system_ota_rollback_request(&handoff);
-        if let Some((h, _sid)) = worker_proc {
+        if let Some((h, _sid, _pid)) = worker_proc {
             let alive = unsafe { WaitForSingleObject(h, 0) == WAIT_TIMEOUT };
             if !alive {
                 unsafe {
@@ -1485,7 +1520,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                 worker_proc = None;
             }
         }
-        if let Some((h, _sid)) = uac_helper_proc {
+        if let Some((h, _sid, _pid)) = uac_helper_proc {
             let alive = unsafe { WaitForSingleObject(h, 0) == WAIT_TIMEOUT };
             if !alive {
                 unsafe {
@@ -1502,29 +1537,57 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
             user_logged_in = is_console_session_user_logged_in(console_sid);
             if !user_logged_in {
                 logged_in_ticks = 0;
-                let _ = fs::remove_file(&yield_flag);
-                if let Some((h, _)) = uac_helper_proc.take() {
+                if let Some((h, _, _)) = uac_helper_proc.take() {
                     unsafe {
                         let _ = TerminateProcess(h, 0);
                         let _ = CloseHandle(h);
                     }
                     let _ = fs::remove_file(&uac_ep_path);
                 }
-                let wrong_session = worker_proc.is_some_and(|(_, sid)| sid != console_sid);
-                if wrong_session
-                    && let Some((h, _)) = worker_proc.take()
-                {
-                    unsafe {
-                        let _ = TerminateProcess(h, 0);
-                        let _ = CloseHandle(h);
-                    }
+                let mut excluded_pids = Vec::with_capacity(4);
+                excluded_pids.push(std::process::id());
+                if let Some((_, _, wpid)) = worker_proc {
+                    excluded_pids.push(wpid);
                 }
-                if worker_proc.is_none() {
-                    sync_from_registered_user_dir_to_system();
-                    if let Some(child_h) =
-                        spawn_console_system_worker(console_sid, "--autostart --loginwindow-agent")
+                let active_uac_wpid =
+                    ACTIVE_UAC_WORKER_PID.load(std::sync::atomic::Ordering::Acquire);
+                if active_uac_wpid != 0 {
+                    excluded_pids.push(active_uac_wpid);
+                }
+                let suppress_loginwindow =
+                    should_suppress_loginwindow_agent_for_user_session(console_sid, &excluded_pids);
+                if suppress_loginwindow {
+                    if let Some((h, _, _)) = worker_proc.take() {
+                        let _ = fs::write(&yield_flag, b"user_session_present");
+                        sync_cloud_session_back_to_user_dir(&PathBuf::from(
+                            WINDOWS_SYSTEM_HOST_DATA_DIR,
+                        ));
+                        unsafe {
+                            if WaitForSingleObject(h, 1200) == WAIT_TIMEOUT {
+                                let _ = TerminateProcess(h, 0);
+                            }
+                            let _ = CloseHandle(h);
+                        }
+                    }
+                } else {
+                    let _ = fs::remove_file(&yield_flag);
+                    let wrong_session = worker_proc.is_some_and(|(_, sid, _)| sid != console_sid);
+                    if wrong_session
+                        && let Some((h, _, _)) = worker_proc.take()
                     {
-                        worker_proc = Some((child_h, console_sid));
+                        unsafe {
+                            let _ = TerminateProcess(h, 0);
+                            let _ = CloseHandle(h);
+                        }
+                    }
+                    if worker_proc.is_none() {
+                        sync_from_registered_user_dir_to_system();
+                        if let Some((child_h, child_pid)) = spawn_console_system_worker_on_default(
+                            console_sid,
+                            "--autostart --loginwindow-agent",
+                        ) {
+                            worker_proc = Some((child_h, console_sid, child_pid));
+                        }
                     }
                 }
             } else {
@@ -1539,7 +1602,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                         sync_cloud_session_back_to_user_dir(&PathBuf::from(
                             WINDOWS_SYSTEM_HOST_DATA_DIR,
                         ));
-                        if let Some((h, _)) = worker_proc.take() {
+                        if let Some((h, _, _)) = worker_proc.take() {
                             unsafe {
                                 if WaitForSingleObject(h, 1200) == WAIT_TIMEOUT {
                                     let _ = TerminateProcess(h, 0);
@@ -1552,9 +1615,9 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                 // Keep the zero-GUI, loopback-only SYSTEM `--uac-helper` alive inside the active
                 // console session so the user's KuKu Remote host can view and click Windows UAC
                 // Secure Desktop (`WinSta0\Winlogon`) prompts without disconnecting or freezing!
-                let wrong_uac_sid = uac_helper_proc.is_some_and(|(_, sid)| sid != console_sid);
+                let wrong_uac_sid = uac_helper_proc.is_some_and(|(_, sid, _)| sid != console_sid);
                 if wrong_uac_sid
-                    && let Some((h, _)) = uac_helper_proc.take()
+                    && let Some((h, _, _)) = uac_helper_proc.take()
                 {
                     unsafe {
                         let _ = TerminateProcess(h, 0);
@@ -1563,9 +1626,10 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                     let _ = fs::remove_file(&uac_ep_path);
                 }
                 if uac_helper_proc.is_none()
-                    && let Some(child_h) = spawn_console_system_worker(console_sid, "--uac-helper")
+                    && let Some((child_h, child_pid)) =
+                        spawn_console_system_worker_on_default(console_sid, "--uac-helper")
                 {
-                    uac_helper_proc = Some((child_h, console_sid));
+                    uac_helper_proc = Some((child_h, console_sid, child_pid));
                 }
             }
         }
@@ -1590,7 +1654,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
 
     report_scm_state(SERVICE_STOP_PENDING, 0);
     let _ = fs::write(&yield_flag, b"stop");
-    if let Some((h, _)) = worker_proc.take() {
+    if let Some((h, _, _)) = worker_proc.take() {
         unsafe {
             if WaitForSingleObject(h, 1500) == WAIT_TIMEOUT {
                 let _ = TerminateProcess(h, 0);
@@ -1598,7 +1662,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
             let _ = CloseHandle(h);
         }
     }
-    if let Some((h, _)) = uac_helper_proc.take() {
+    if let Some((h, _, _)) = uac_helper_proc.take() {
         unsafe {
             let _ = TerminateProcess(h, 0);
             let _ = CloseHandle(h);
@@ -1660,6 +1724,27 @@ pub(crate) fn is_path_under_win_root(normalized_path: &str, normalized_root: &st
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn is_trusted_pipe_exe_and_privilege(
+    caller_exe: &str,
+    service_exe: &str,
+    caller_elevated: bool,
+    protected_roots: &[&str],
+) -> bool {
+    let norm_caller = normalize_win_image_path_for_match(caller_exe);
+    let norm_srv = normalize_win_image_path_for_match(service_exe);
+    if norm_caller.is_empty() || norm_srv.is_empty() || norm_caller != norm_srv {
+        return false;
+    }
+    if caller_elevated {
+        return true;
+    }
+    protected_roots.iter().any(|root| {
+        let norm_root = normalize_win_image_path_for_match(root);
+        is_path_under_win_root(&norm_srv, &norm_root)
+    })
+}
+
 /// Evaluates whether a Named Pipe peer verified by kernel PID/session/image path may access
 /// `--uac-helper` / `--uac-desktop-worker`.
 ///
@@ -1678,18 +1763,129 @@ pub(crate) fn is_uac_pipe_caller_authorized(
     if console_sid == 0 || caller_sid != console_sid {
         return false;
     }
-    let norm_caller = normalize_win_image_path_for_match(caller_exe);
-    let norm_srv = normalize_win_image_path_for_match(service_exe);
-    if norm_caller.is_empty() || norm_srv.is_empty() || norm_caller != norm_srv {
+    is_trusted_pipe_exe_and_privilege(caller_exe, service_exe, caller_elevated, protected_roots)
+}
+
+#[cfg(target_os = "windows")]
+const SERVICE_CTL_PIPE_NAME: &str = r"\\.\pipe\KuKuRemoteServiceCtlV1";
+#[cfg(any(target_os = "windows", test))]
+const SVC_CTL_MAGIC: [u8; 4] = *b"KKSC";
+#[cfg(any(target_os = "windows", test))]
+const SVC_OP_REATTACH_SESSION_TO_CONSOLE: u8 = 0x01;
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn encode_service_ctl_request(op: u8) -> [u8; 5] {
+    [
+        SVC_CTL_MAGIC[0],
+        SVC_CTL_MAGIC[1],
+        SVC_CTL_MAGIC[2],
+        SVC_CTL_MAGIC[3],
+        op,
+    ]
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn decode_service_ctl_request(buf: &[u8; 5]) -> Result<u8, &'static str> {
+    if buf[0..4] != SVC_CTL_MAGIC {
+        return Err("invalid_service_ctl_magic");
+    }
+    Ok(buf[4])
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn encode_service_ctl_response(ok: bool, detail: &str) -> Vec<u8> {
+    let raw = detail.as_bytes();
+    let capped_len = raw.len().min(1024);
+    let mut out = Vec::with_capacity(3 + capped_len);
+    out.push(u8::from(ok));
+    out.extend_from_slice(&(capped_len as u16).to_le_bytes());
+    out.extend_from_slice(&raw[..capped_len]);
+    out
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn decode_service_ctl_response(hdr: &[u8; 3], body: &[u8]) -> Result<(), String> {
+    let msg = String::from_utf8_lossy(body).into_owned();
+    if hdr[0] != 0 {
+        Ok(())
+    } else if msg.is_empty() {
+        Err("service_ctl_failed".to_owned())
+    } else {
+        Err(msg)
+    }
+}
+
+/// Evaluates whether a Session-0 Service Control Named Pipe peer (`\\.\pipe\KuKuRemoteServiceCtlV1`)
+/// is authorized without requiring `caller_sid == console_sid` (needed when the caller lives in
+/// a disconnected RDP session).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_service_ctl_pipe_caller_authorized(
+    caller_exe: &str,
+    service_exe: &str,
+    caller_sid: u32,
+    caller_elevated: bool,
+    protected_roots: &[&str],
+) -> bool {
+    if caller_sid == 0 || caller_sid == 0xFFFF_FFFF {
         return false;
     }
-    if caller_elevated {
-        return true;
+    is_trusted_pipe_exe_and_privilege(caller_exe, service_exe, caller_elevated, protected_roots)
+}
+
+/// Security gate for `SVC_OP_REATTACH_SESSION_TO_CONSOLE`: never hijack Session 0, active console,
+/// or active RDP sessions — only `WTSDisconnected` (`4`) non-zero user sessions are eligible.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_session_eligible_for_console_reattach(
+    caller_sid: u32,
+    wts_connect_state: Option<i32>,
+) -> bool {
+    caller_sid != 0
+        && caller_sid != 0xFFFF_FFFF
+        && wts_connect_state == Some(WIN_WTS_CONNECT_STATE_DISCONNECTED)
+}
+
+/// Evaluates whether `--loginwindow-agent` on `console_sid` must be suppressed because a user-session
+/// KuKu Remote host (`kuku-remote-app.exe`) is already running in an active or disconnected user
+/// session (avoiding duplicate `17582` port / `device_id` split-brain during RDP or console reattach).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_wts_user_session_host_blocking_loginwindow(
+    console_sid: u32,
+    sessions: &[(u32, i32)],
+    processes: &[(u32, u32, &str)],
+    excluded_pids: &[u32],
+    host_exe_names: &[&str],
+) -> bool {
+    for &(pid, sid, proc_name) in processes {
+        if pid == 0 || sid == 0 || sid == 0xFFFF_FFFF || excluded_pids.contains(&pid) {
+            continue;
+        }
+        if !host_exe_names.iter().any(|h| proc_name.eq_ignore_ascii_case(h)) {
+            continue;
+        }
+        let state = sessions
+            .iter()
+            .find(|&&(s_id, _)| s_id == sid)
+            .map(|&(_, st)| st);
+        let session_relevant = matches!(
+            state,
+            Some(
+                WIN_WTS_CONNECT_STATE_ACTIVE
+                    | WIN_WTS_CONNECT_STATE_CONNECTED
+                    | WIN_WTS_CONNECT_STATE_SHADOW
+                    | WIN_WTS_CONNECT_STATE_DISCONNECTED
+            )
+        );
+        if session_relevant
+            && (sid != console_sid
+                || matches!(
+                    state,
+                    Some(WIN_WTS_CONNECT_STATE_ACTIVE | WIN_WTS_CONNECT_STATE_DISCONNECTED)
+                ))
+        {
+            return true;
+        }
     }
-    protected_roots.iter().any(|root| {
-        let norm_root = normalize_win_image_path_for_match(root);
-        is_path_under_win_root(&norm_srv, &norm_root)
-    })
+    false
 }
 
 #[cfg(target_os = "windows")]
@@ -1917,10 +2113,17 @@ fn win_protected_install_roots() -> Vec<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn verify_uac_pipe_client_win32(
+struct InspectedPipeClient {
+    pid: u32,
+    sid: u32,
+    exe_path: String,
+    elevated: bool,
+}
+
+#[cfg(target_os = "windows")]
+fn inspect_pipe_client_process_win32(
     pipe_handle: *mut std::ffi::c_void,
-    console_sid: u32,
-) -> Result<VerifiedUacPipeClient, &'static str> {
+) -> Result<InspectedPipeClient, &'static str> {
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     const TOKEN_QUERY: u32 = 0x0008;
@@ -1932,11 +2135,8 @@ fn verify_uac_pipe_client_win32(
     }
 
     let mut caller_sid: u32 = 0;
-    if unsafe { ProcessIdToSessionId(client_pid, &mut caller_sid) } == 0
-        || console_sid == 0
-        || caller_sid != console_sid
-    {
-        return Err("pipe_caller_session_mismatch");
+    if unsafe { ProcessIdToSessionId(client_pid, &mut caller_sid) } == 0 {
+        return Err("pipe_caller_session_unavailable");
     }
 
     let proc_handle =
@@ -1985,26 +2185,400 @@ fn verify_uac_pipe_client_win32(
         let _ = CloseHandle(proc_handle);
     }
 
+    Ok(InspectedPipeClient {
+        pid: client_pid,
+        sid: caller_sid,
+        exe_path: caller_exe,
+        elevated: caller_elevated,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn verify_uac_pipe_client_win32(
+    pipe_handle: *mut std::ffi::c_void,
+    console_sid: u32,
+) -> Result<VerifiedUacPipeClient, &'static str> {
+    let client = inspect_pipe_client_process_win32(pipe_handle)?;
+    if console_sid == 0 || client.sid != console_sid {
+        return Err("pipe_caller_session_mismatch");
+    }
+
     let service_exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .map_err(|_| "service_current_exe_unavailable")?;
     let roots = win_protected_install_roots();
     let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
     if !is_uac_pipe_caller_authorized(
-        &caller_exe,
+        &client.exe_path,
         &service_exe,
-        caller_sid,
+        client.sid,
         console_sid,
-        caller_elevated,
+        client.elevated,
         &root_refs,
     ) {
         return Err("pipe_caller_unauthorized");
     }
 
     Ok(VerifiedUacPipeClient {
-        pid: client_pid,
-        elevated: caller_elevated,
+        pid: client.pid,
+        elevated: client.elevated,
     })
+}
+
+#[cfg(target_os = "windows")]
+fn verify_service_ctl_pipe_client_win32(
+    pipe_handle: *mut std::ffi::c_void,
+) -> Result<InspectedPipeClient, &'static str> {
+    let client = inspect_pipe_client_process_win32(pipe_handle)?;
+    let service_exe = std::env::current_exe()
+        .map(|p| p.to_string_lossy().into_owned())
+        .map_err(|_| "service_current_exe_unavailable")?;
+    let roots = win_protected_install_roots();
+    let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+    if !is_service_ctl_pipe_caller_authorized(
+        &client.exe_path,
+        &service_exe,
+        client.sid,
+        client.elevated,
+        &root_refs,
+    ) {
+        return Err("service_ctl_caller_unauthorized");
+    }
+    Ok(client)
+}
+
+#[cfg(target_os = "windows")]
+fn should_suppress_loginwindow_agent_for_user_session(
+    console_sid: u32,
+    excluded_pids: &[u32],
+) -> bool {
+    #[repr(C)]
+    struct WinWtsSessionInfoW {
+        session_id: u32,
+        p_win_station_name: *mut u16,
+        state: i32,
+    }
+    type WtsEnumSessionsWFn = unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        u32,
+        u32,
+        *mut *mut WinWtsSessionInfoW,
+        *mut u32,
+    ) -> i32;
+
+    static WTS_ENUM_SESSIONS_FN: std::sync::OnceLock<Option<WtsEnumSessionsWFn>> =
+        std::sync::OnceLock::new();
+    let enum_sessions_fn = *WTS_ENUM_SESSIONS_FN.get_or_init(|| unsafe {
+        let dll: Vec<u16> = "wtsapi32.dll\0".encode_utf16().collect();
+        let mut hmod = GetModuleHandleW(dll.as_ptr());
+        if hmod.is_null() {
+            hmod = LoadLibraryW(dll.as_ptr());
+        }
+        if hmod.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(hmod, c"WTSEnumerateSessionsW".as_ptr());
+        if p.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*const std::ffi::c_void, WtsEnumSessionsWFn>(p))
+        }
+    });
+    let Some(enum_sessions) = enum_sessions_fn else {
+        return false;
+    };
+
+    let mut sessions: Vec<(u32, i32)> = Vec::new();
+    unsafe {
+        let mut p_sess: *mut WinWtsSessionInfoW = std::ptr::null_mut();
+        let mut sess_cnt: u32 = 0;
+        if enum_sessions(std::ptr::null_mut(), 0, 1, &mut p_sess, &mut sess_cnt) != 0
+            && !p_sess.is_null()
+        {
+            let slice = std::slice::from_raw_parts(p_sess, sess_cnt as usize);
+            sessions.extend(slice.iter().map(|s| (s.session_id, s.state)));
+            WTSFreeMemory(p_sess.cast());
+        }
+    }
+    if sessions.is_empty() {
+        return false;
+    }
+
+    let mut procs_owned: Vec<(u32, u32, String)> = Vec::new();
+    unsafe {
+        let mut p_info: *mut WinWtsProcessInfoW = std::ptr::null_mut();
+        let mut proc_cnt: u32 = 0;
+        if WTSEnumerateProcessesW(std::ptr::null_mut(), 0, 1, &mut p_info, &mut proc_cnt) != 0
+            && !p_info.is_null()
+        {
+            let entries = std::slice::from_raw_parts(p_info, proc_cnt as usize);
+            for entry in entries {
+                if entry.session_id == 0 || entry.process_id == 0 || entry.p_process_name.is_null()
+                {
+                    continue;
+                }
+                let mut len = 0usize;
+                while *entry.p_process_name.add(len) != 0 && len < 260 {
+                    len += 1;
+                }
+                let name = String::from_utf16_lossy(std::slice::from_raw_parts(
+                    entry.p_process_name,
+                    len,
+                ));
+                procs_owned.push((entry.process_id, entry.session_id, name));
+            }
+            WTSFreeMemory(p_info.cast());
+        }
+    }
+
+    let cur_exe_name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+    let mut host_names: Vec<&str> = vec!["kuku-remote-app.exe", "kuku-remote-lite.exe"];
+    if let Some(ref cur) = cur_exe_name
+        && !host_names.iter().any(|h| h.eq_ignore_ascii_case(cur))
+    {
+        host_names.push(cur.as_str());
+    }
+    let proc_refs: Vec<(u32, u32, &str)> = procs_owned
+        .iter()
+        .map(|(pid, sid, name)| (*pid, *sid, name.as_str()))
+        .collect();
+    is_wts_user_session_host_blocking_loginwindow(
+        console_sid,
+        &sessions,
+        &proc_refs,
+        excluded_pids,
+        &host_names,
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn reattach_session_to_console_as_system(caller_sid: u32) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    static REATTACH_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+        std::sync::OnceLock::new();
+    let _guard = REATTACH_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .map_err(|_| "reattach_lock_poisoned".to_owned())?;
+
+    let cur_state = query_session_connect_state_win32(caller_sid);
+    let console_sid = unsafe { WTSGetActiveConsoleSessionId() };
+    if cur_state == Some(WIN_WTS_CONNECT_STATE_ACTIVE) && console_sid == caller_sid {
+        notify_service_loop_wakeup();
+        return Ok(());
+    }
+    if !is_session_eligible_for_console_reattach(caller_sid, cur_state) {
+        return Err(format!(
+            "session {caller_sid} not eligible for console reattach (state={cur_state:?})"
+        ));
+    }
+
+    type WinStationConnectWFn =
+        unsafe extern "system" fn(*mut std::ffi::c_void, u32, u32, *const u16, u8) -> u8;
+    static WINSTATION_CONNECT_FN: std::sync::OnceLock<Option<WinStationConnectWFn>> =
+        std::sync::OnceLock::new();
+    let connect_fn = *WINSTATION_CONNECT_FN.get_or_init(|| unsafe {
+        let dll: Vec<u16> = "winsta.dll\0".encode_utf16().collect();
+        let mut hmod = GetModuleHandleW(dll.as_ptr());
+        if hmod.is_null() {
+            hmod = LoadLibraryW(dll.as_ptr());
+        }
+        if hmod.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(hmod, c"WinStationConnectW".as_ptr());
+        if p.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*const std::ffi::c_void, WinStationConnectWFn>(p))
+        }
+    });
+
+    let mut reattached_via = None;
+    let mut winsta_err = 0u32;
+    if let Some(win_station_connect) = connect_fn
+        && console_sid != 0xFFFF_FFFF
+        && console_sid != caller_sid
+    {
+        let empty_pw: [u16; 1] = [0];
+        let ok = unsafe {
+            win_station_connect(
+                std::ptr::null_mut(),
+                caller_sid,
+                console_sid,
+                empty_pw.as_ptr(),
+                1,
+            )
+        };
+        if ok != 0 {
+            reattached_via = Some("WinStationConnectW");
+        } else {
+            winsta_err = unsafe { GetLastError() };
+        }
+    }
+
+    if reattached_via.is_none() {
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let tscon_path = PathBuf::from(sys_root).join("System32").join("tscon.exe");
+        let tscon_exe = if tscon_path.is_file() {
+            tscon_path
+        } else {
+            PathBuf::from(r"C:\Windows\System32\tscon.exe")
+        };
+        let sid_arg = caller_sid.to_string();
+        let out = std::process::Command::new(tscon_exe)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args([sid_arg.as_str(), "/dest:console"])
+            .output()
+            .map_err(|e| format!("tscon.exe exec failed (winsta_err={winsta_err}): {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            return Err(format!(
+                "tscon.exe failed (code={:?}, winsta_err={winsta_err}): {} {}",
+                out.status.code(),
+                stdout.trim(),
+                stderr.trim()
+            ));
+        }
+        reattached_via = Some("tscon.exe");
+    }
+
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "win.service",
+        &format!(
+            "Reattached disconnected RDP session {caller_sid} to console (prev_console={console_sid}) via {}",
+            reattached_via.unwrap_or("unknown")
+        ),
+    );
+    notify_service_loop_wakeup();
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+static SERVICE_CTL_PIPE_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+fn spawn_service_control_pipe_server() {
+    use std::io::{Read, Write};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+
+    if SERVICE_CTL_PIPE_STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    const ERROR_PIPE_CONNECTED: u32 = 535;
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let _ = std::thread::Builder::new()
+        .name("kuku-svc-ctl-pipe".into())
+        .spawn(move || {
+            while !SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
+                if active_conns.load(Ordering::Relaxed) >= 8 {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                }
+                let Some(pipe_h) = create_uac_named_pipe_instance(SERVICE_CTL_PIPE_NAME, 8) else {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    continue;
+                };
+                let conn_ok = unsafe { ConnectNamedPipe(pipe_h, std::ptr::null_mut()) } != 0
+                    || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+                if !conn_ok {
+                    unsafe {
+                        let _ = CloseHandle(HANDLE(pipe_h));
+                    }
+                    continue;
+                }
+                let verified = match verify_service_ctl_pipe_client_win32(pipe_h) {
+                    Ok(c) => c,
+                    Err(reason) => {
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "win.service",
+                            &format!("Rejected service control pipe caller: {reason}"),
+                        );
+                        unsafe {
+                            let _ = DisconnectNamedPipe(pipe_h);
+                            let _ = CloseHandle(HANDLE(pipe_h));
+                        }
+                        continue;
+                    }
+                };
+                active_conns.fetch_add(1, Ordering::SeqCst);
+                let conn_cnt = Arc::clone(&active_conns);
+                let mut stream = unsafe { ServerNamedPipeStream::from_raw(pipe_h) };
+                std::thread::spawn(move || {
+                    struct Guard(Arc<AtomicUsize>);
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::SeqCst);
+                        }
+                    }
+                    let _g = Guard(conn_cnt);
+                    let mut req = [0u8; 5];
+                    if stream.read_exact(&mut req).is_err() {
+                        return;
+                    }
+                    let resp = match decode_service_ctl_request(&req) {
+                        Ok(SVC_OP_REATTACH_SESSION_TO_CONSOLE) => {
+                            match reattach_session_to_console_as_system(verified.sid) {
+                                Ok(()) => encode_service_ctl_response(true, ""),
+                                Err(err) => encode_service_ctl_response(false, &err),
+                            }
+                        }
+                        Ok(other) => {
+                            encode_service_ctl_response(false, &format!("unsupported_op_{other}"))
+                        }
+                        Err(err) => encode_service_ctl_response(false, err),
+                    };
+                    let _ = stream.write_all(&resp);
+                });
+            }
+            SERVICE_CTL_PIPE_STARTED.store(false, Ordering::Release);
+        });
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn request_reattach_disconnected_session_to_console() -> Result<(), String> {
+    Err("Windows service console reattach is only supported on Windows".to_owned())
+}
+
+#[cfg(target_os = "windows")]
+pub fn request_reattach_disconnected_session_to_console() -> Result<(), String> {
+    use std::io::{Read, Write};
+
+    let mut pipe = open_uac_client_named_pipe(SERVICE_CTL_PIPE_NAME, 400)
+        .map_err(|err| format!("service_ctl_pipe_unavailable (win32_err={err})"))?;
+    let req = encode_service_ctl_request(SVC_OP_REATTACH_SESSION_TO_CONSOLE);
+    pipe.write_all(&req)
+        .map_err(|e| format!("service_ctl_write_failed: {e}"))?;
+    let mut hdr = [0u8; 3];
+    pipe.read_exact(&mut hdr)
+        .map_err(|e| format!("service_ctl_read_hdr_failed: {e}"))?;
+    let len = u16::from_le_bytes([hdr[1], hdr[2]]) as usize;
+    if len > 2048 {
+        return Err("service_ctl_response_too_large".to_owned());
+    }
+    let mut body = vec![0u8; len];
+    if len > 0 {
+        pipe.read_exact(&mut body)
+            .map_err(|e| format!("service_ctl_read_body_failed: {e}"))?;
+    }
+    decode_service_ctl_response(&hdr, &body)
 }
 
 #[cfg(target_os = "windows")]
@@ -3722,6 +4296,156 @@ mod tests {
             1,
             false,
             &roots,
+        ));
+    }
+
+    #[test]
+    fn service_ctl_request_and_response_framing_roundtrip() {
+        let req = encode_service_ctl_request(SVC_OP_REATTACH_SESSION_TO_CONSOLE);
+        assert_eq!(&req[0..4], b"KKSC");
+        assert_eq!(decode_service_ctl_request(&req), Ok(SVC_OP_REATTACH_SESSION_TO_CONSOLE));
+        assert_eq!(
+            decode_service_ctl_request(b"BAD!1"),
+            Err("invalid_service_ctl_magic")
+        );
+
+        let ok_pkt = encode_service_ctl_response(true, "");
+        assert_eq!(ok_pkt, vec![1, 0, 0]);
+        assert_eq!(
+            decode_service_ctl_response(&[ok_pkt[0], ok_pkt[1], ok_pkt[2]], &ok_pkt[3..]),
+            Ok(())
+        );
+
+        let err_pkt = encode_service_ctl_response(false, "session_not_disconnected");
+        let err_len = u16::from_le_bytes([err_pkt[1], err_pkt[2]]) as usize;
+        assert_eq!(err_len, "session_not_disconnected".len());
+        assert_eq!(
+            decode_service_ctl_response(&[err_pkt[0], err_pkt[1], err_pkt[2]], &err_pkt[3..]),
+            Err("session_not_disconnected".to_owned())
+        );
+    }
+
+    #[test]
+    fn service_ctl_pipe_authorization_allows_cross_session_and_rejects_untrusted() {
+        let roots = [r"C:\Program Files", r"C:\Program Files (x86)", r"C:\Windows"];
+        let srv_installed = r"C:\Program Files\KuKu Remote\kuku-remote-app.exe";
+        let srv_desktop = r"C:\Users\alice\Desktop\kuku-remote-app.exe";
+
+        // Disconnected RDP session (sid=2 != console_sid=1) with installed image => ALLOW
+        assert!(is_service_ctl_pipe_caller_authorized(
+            srv_installed,
+            srv_installed,
+            2,
+            false,
+            &roots,
+        ));
+        // Session 0 or invalid session => REJECT
+        assert!(!is_service_ctl_pipe_caller_authorized(
+            srv_installed,
+            srv_installed,
+            0,
+            true,
+            &roots,
+        ));
+        assert!(!is_service_ctl_pipe_caller_authorized(
+            srv_installed,
+            srv_installed,
+            0xFFFF_FFFF,
+            true,
+            &roots,
+        ));
+        // Different executable => REJECT
+        assert!(!is_service_ctl_pipe_caller_authorized(
+            r"C:\Program Files\Other\evil.exe",
+            srv_installed,
+            2,
+            true,
+            &roots,
+        ));
+        // Non-elevated outside protected install root => REJECT
+        assert!(!is_service_ctl_pipe_caller_authorized(
+            srv_desktop,
+            srv_desktop,
+            2,
+            false,
+            &roots,
+        ));
+    }
+
+    #[test]
+    fn console_reattach_eligibility_requires_nonzero_wts_disconnected_session() {
+        // Only non-zero session with WTSDisconnected (4) may reattach to Console.
+        assert!(is_session_eligible_for_console_reattach(
+            1,
+            Some(WIN_WTS_CONNECT_STATE_DISCONNECTED),
+        ));
+        assert!(is_session_eligible_for_console_reattach(
+            2,
+            Some(WIN_WTS_CONNECT_STATE_DISCONNECTED),
+        ));
+
+        // Never hijack Session 0 or invalid session.
+        assert!(!is_session_eligible_for_console_reattach(
+            0,
+            Some(WIN_WTS_CONNECT_STATE_DISCONNECTED),
+        ));
+        assert!(!is_session_eligible_for_console_reattach(
+            0xFFFF_FFFF,
+            Some(WIN_WTS_CONNECT_STATE_DISCONNECTED),
+        ));
+
+        // Never hijack active console / active RDP / connected / shadow / unknown sessions.
+        for state in [
+            Some(WIN_WTS_CONNECT_STATE_ACTIVE),
+            Some(WIN_WTS_CONNECT_STATE_CONNECTED),
+            Some(WIN_WTS_CONNECT_STATE_SHADOW),
+            Some(5),
+            None,
+        ] {
+            assert!(!is_session_eligible_for_console_reattach(1, state));
+        }
+    }
+
+    #[test]
+    fn loginwindow_agent_suppressed_when_user_session_host_active_or_reattaching() {
+        let host_names = ["kuku-remote-app.exe", "kuku-remote-lite.exe"];
+        // Fresh boot / user signed out: console session 2 is Connected (1), only winlogon exists.
+        let sessions = [(0, 4), (1, 4), (2, WIN_WTS_CONNECT_STATE_CONNECTED)];
+        let procs_boot = [(100, 0, "services.exe"), (420, 2, "winlogon.exe")];
+        assert!(!is_wts_user_session_host_blocking_loginwindow(
+            2,
+            &sessions,
+            &procs_boot,
+            &[100],
+            &host_names,
+        ));
+
+        // User host running in disconnected RDP session 1 while console is session 2 => SUPPRESS.
+        let procs_rdp_disc = [
+            (100, 0, "services.exe"),
+            (420, 2, "winlogon.exe"),
+            (900, 1, "kuku-remote-app.exe"),
+        ];
+        assert!(is_wts_user_session_host_blocking_loginwindow(
+            2,
+            &sessions,
+            &procs_rdp_disc,
+            &[100],
+            &host_names,
+        ));
+
+        // Service's own --loginwindow-agent PID in console_sid 2 is excluded => DO NOT SUPPRESS.
+        let procs_self_worker = [
+            (100, 0, "services.exe"),
+            (420, 2, "winlogon.exe"),
+            (777, 2, "kuku-remote-app.exe"),
+        ];
+        assert!(!is_wts_user_session_host_blocking_loginwindow(
+            2,
+            &sessions,
+            &procs_self_worker,
+            &[100, 777],
+            &host_names,
         ));
     }
 }

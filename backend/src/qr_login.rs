@@ -218,7 +218,7 @@ pub async fn start_desktop_qr_challenge(
     cloud_url: Option<String>,
 ) -> Result<DesktopQrLoginChallengeView, String> {
     // Shut down any previous QR challenge listener
-    if let Ok(mut slot) = state.qr_challenge.lock()
+    if let Ok(mut slot) = state.cloud.qr_challenge.lock()
         && let Some(prev) = slot.take() {
             let _ = prev.shutdown_tx.send(true);
         }
@@ -278,7 +278,7 @@ pub async fn start_desktop_qr_challenge(
     };
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-    let shared_slot = Arc::clone(&state.qr_challenge);
+    let shared_slot = Arc::clone(&state.cloud.qr_challenge);
 
     if let Some(ref cid) = cloud_qr_id
         && !cid.is_empty()
@@ -530,7 +530,7 @@ pub async fn poll_desktop_qr_challenge(
         lan_only,
         cloud_error,
     ) = {
-        let Ok(mut g) = state.qr_challenge.lock() else {
+        let Ok(mut g) = state.cloud.qr_challenge.lock() else {
             return Err("qr lock poisoned".into());
         };
         let Some(ref mut ch) = *g else {
@@ -609,7 +609,7 @@ pub async fn poll_desktop_qr_challenge(
                     status = "scanned".into();
                     scanner_email = c_em.clone();
                     scanner_name = c_nm.clone();
-                    if let Ok(mut g) = state.qr_challenge.lock()
+                    if let Ok(mut g) = state.cloud.qr_challenge.lock()
                         && let Some(ref mut ch) = *g
                             && ch.qr_id == qr_id {
                                 ch.status = "scanned".into();
@@ -633,7 +633,7 @@ pub async fn poll_desktop_qr_challenge(
     .to_owned();
 
     if let Some((login_resp, login_cloud_url)) = ready_login {
-        if let Ok(mut g) = state.qr_challenge.lock()
+        if let Ok(mut g) = state.cloud.qr_challenge.lock()
             && let Some(prev) = g.take() {
                 let _ = prev.shutdown_tx.send(true);
             }
@@ -1043,7 +1043,7 @@ pub async fn confirm_qr_login_from_mobile(
     {
         return Err("不能使用当前设备为自身扫码登录".into());
     }
-    if let Ok(g) = state.qr_challenge.lock()
+    if let Ok(g) = state.cloud.qr_challenge.lock()
         && let Some(ref active) = *g
         && (active.qr_id == info.qr_id
             || (active.cloud_qr_id.is_some() && active.cloud_qr_id == info.cloud_qr_id))

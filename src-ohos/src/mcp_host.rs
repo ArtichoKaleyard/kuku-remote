@@ -8,10 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
+#[cfg(feature = "cloud")]
+use kuku_remote::{CloudClient, smart_connect_mesh_node};
 use kuku_remote::{
-    CloudClient, DEFAULT_REMOTE_MCP_PORT, KrpRemoteClient, MAX_MCP_CONCURRENT_SESSIONS,
-    MCP_PROTOCOL_VERSION, McpAdapterEngine, McpBackendHost, McpSessionTriad, McpStructuredError,
-    build_mcp_tool_definitions, smart_connect_mesh_node,
+    DEFAULT_REMOTE_MCP_PORT, KrpRemoteClient, MAX_MCP_CONCURRENT_SESSIONS, MCP_PROTOCOL_VERSION,
+    McpAdapterEngine, McpBackendHost, McpSessionTriad, McpStructuredError,
+    build_mcp_tool_definitions,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -234,6 +236,7 @@ impl McpBackendHost for OhosMcpBackend {
                 return Self::insert_client_bounded(&rt, cli);
             }
 
+            #[cfg(feature = "cloud")]
             if let (Some(url), Some(tok)) = (acc.cloud_url.clone(), acc.access_token.clone()) {
                 let cloud = CloudClient::new(&url);
                 if let Ok(nodes) = cloud.list_nodes(&tok).await
@@ -285,6 +288,8 @@ impl McpBackendHost for OhosMcpBackend {
                     return Self::insert_client_bounded(&rt, cli);
                 }
             }
+            #[cfg(not(feature = "cloud"))]
+            let _ = &uid_opt;
 
             Err(McpStructuredError::new(
                 "CREDENTIAL_REQUIRED",

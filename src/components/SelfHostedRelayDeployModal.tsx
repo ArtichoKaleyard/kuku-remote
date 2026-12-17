@@ -780,13 +780,18 @@ export function AddSelfHostedRelayModal(props: AddSelfHostedRelayModalProps) {
 
   const handleSave = async () => {
     const trimmedUrl = urlInput.trim();
+    const trimmedKey = keyInput.trim();
     if (!trimmedUrl || submitting) return;
+    if (trimmedKey.length < 8) {
+      onShowToast?.(t("hosts.selfHostedKeyTooShort"));
+      return;
+    }
     setSubmitting(true);
     try {
       const created = await onSubmit({
         name: nameInput.trim(),
         wsUrl: trimmedUrl,
-        accessToken: keyInput.trim(),
+        accessToken: trimmedKey,
         serverPubkeyHex: pubkeyInput.trim(),
         linkMode: linkModeInput,
         connectionMode: connectionModeInput,
@@ -987,7 +992,7 @@ export function AddSelfHostedRelayModal(props: AddSelfHostedRelayModalProps) {
               </div>
             </div>
 
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
               <Button
                 type="button"
                 variant="outline" size="sm"
@@ -1243,7 +1248,10 @@ export interface RelayBundleImportModalProps {
   open: boolean;
   onClose: () => void;
   t: (key: string, params?: Record<string, string | number>) => string;
-  onImport: (code: string, passphrase?: string | null) => Promise<SelfHostedRelayNode[]>;
+  onImport: (
+    code: string,
+    passphrase?: string | null
+  ) => Promise<SelfHostedRelayNode[]>;
   onShowToast?: (msg: string) => void;
 }
 
@@ -1276,7 +1284,10 @@ export function RelayBundleImportModal(props: RelayBundleImportModalProps) {
         codeInput,
         isEncrypted ? passphrase : undefined
       );
-      await onImport(codeInput, isEncrypted ? passphrase : null);
+      await onImport(
+        codeInput,
+        isEncrypted ? passphrase : null
+      );
       onShowToast?.(
         t("relaySync.importedCountToast", { count: decodedPreview.length })
       );

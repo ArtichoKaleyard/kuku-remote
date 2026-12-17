@@ -499,6 +499,19 @@ fn fallback_host_identity_keypair() -> &'static crate::e2ee::HostIdentityKeypair
 /// while still invalidating instantaneously on `rotate_host_reconnect_secret_epoch()` (PIN change or kick-all).
 const HOST_RECONNECT_TICKET_TTL_SECS: u64 = 24 * 60 * 60;
 
+/// 15-minute scoped session reconnect lease (`900` seconds) for `TemporaryDynamicToken` auth:
+/// allows an already-authenticated temporary controller to recover from accidental transport drops
+/// without permanent `trusted_controllers` enrollment, and still invalidates immediately on
+/// `rotate_host_reconnect_secret_epoch()` (token rotation, disconnect, panic stop, or host restart).
+const TEMPORARY_DYNAMIC_TOKEN_RECONNECT_TTL_SECS: u64 = 15 * 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconnectTicketScope {
+    None,
+    TemporaryScoped,
+    Standard,
+}
+
 fn now_unix_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -521,12 +534,13 @@ pub fn rotate_host_reconnect_secret_epoch() {
     HOST_RECONNECT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
-fn mint_host_reconnect_ticket(
+fn mint_host_reconnect_ticket_with_ttl(
     host_id: &str,
     account_uid: Option<&str>,
     ctrl_pubkey_hex: Option<&str>,
+    ttl_secs: u64,
 ) -> String {
-    let exp = now_unix_secs().saturating_add(HOST_RECONNECT_TICKET_TTL_SECS);
+    let exp = now_unix_secs().saturating_add(ttl_secs);
     let epoch = HOST_RECONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
     let uid = account_uid.unwrap_or("-");
     let cpk = ctrl_pubkey_hex
@@ -536,6 +550,19 @@ fn mint_host_reconnect_ticket(
     let payload = format!("krp-reconn-v2:{epoch}:{host_id}:{uid}:{cpk}:{exp}");
     let sig = kuku_proto::hmac_sha256_hex(host_reconnect_secret(), payload.as_bytes());
     format!("{exp}.{sig}")
+}
+
+fn mint_host_reconnect_ticket(
+    host_id: &str,
+    account_uid: Option<&str>,
+    ctrl_pubkey_hex: Option<&str>,
+) -> String {
+    mint_host_reconnect_ticket_with_ttl(
+        host_id,
+        account_uid,
+        ctrl_pubkey_hex,
+        HOST_RECONNECT_TICKET_TTL_SECS,
+    )
 }
 
 fn verify_host_reconnect_ticket(
@@ -3940,7 +3967,7 @@ impl SharedStreamHub {
             .subscribers
             .values()
             .filter(active_filter)
-            .any(|s| !s.is_still);
+            .any(|s| !s.is_still || s.dynamic_fps == Some(false));
         let multi_cap = crate::net_profile::active_network_profile()
             .multi_viewer_fps_cap
             .clamp(15, 120);
@@ -4060,6 +4087,11 @@ impl SharedStreamHub {
                 }
             }
             let st = guard.entry(target_id.to_owned()).or_default();
+            let prev_agg_eff_fps = if st.subscribers.is_empty() {
+                0
+            } else {
+                Self::aggregate_for_state(st).1
+            };
             let prev_force_kf = st.force_keyframe;
             let is_new_sub = !st.subscribers.contains_key(session_id);
             let prev_kf_forwarded = st
@@ -4108,7 +4140,7 @@ impl SharedStreamHub {
             }
             let (
                 agg_moving_fps,
-                _agg_eff_fps,
+                agg_eff_fps,
                 agg_bps,
                 agg_ratio,
                 agg_qp_min,
@@ -4118,6 +4150,10 @@ impl SharedStreamHub {
                 all_hevc,
                 any_sw_enc,
             ) = Self::aggregate_for_state(st);
+            let fps_woke = prev_agg_eff_fps > 0 && agg_eff_fps > prev_agg_eff_fps;
+            if fps_woke {
+                wake_worker = true;
+            }
             let all_yuv444 = Self::all_subscribers_yuv444(st);
             if st.applied_yuv444 != Some(all_yuv444) {
                 let prev_yuv444 = st.applied_yuv444;
@@ -4127,7 +4163,7 @@ impl SharedStreamHub {
                     wake_worker = true;
                 }
             }
-            if rising_kf_demand || is_new_sub {
+            if rising_kf_demand || is_new_sub || (fps_woke && prev_agg_eff_fps <= 4) {
                 let capped_wake = match st.sw_capture_fps_override {
                     Some(cap) => agg_moving_fps.min(cap),
                     None => agg_moving_fps,
@@ -4509,16 +4545,16 @@ impl SharedStreamHub {
 
                 if sw_enc_active {
                     let need_max_h = applied_sw_backend_max_h != Some(desired_capture_max_h);
-                    let need_fps = applied_sw_backend_fps != Some(eff_fps);
+                    let need_fps = applied_sw_backend_fps != Some(encoder_fps);
                     if need_max_h || need_fps {
                         {
                             let mut guard = hub.targets.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(st) = guard.get_mut(&target_id) {
                                 st.sw_capture_max_h_override = Some(desired_capture_max_h);
-                                st.sw_capture_fps_override = Some(eff_fps);
+                                st.sw_capture_fps_override = Some(encoder_fps);
                                 if st.applied_prefer_h264 == Some(true) {
                                     st.applied_hw_max_h = Some(desired_capture_max_h);
-                                    st.applied_hw_fps = eff_fps;
+                                    st.applied_hw_fps = encoder_fps;
                                 }
                             }
                         }
@@ -4527,8 +4563,8 @@ impl SharedStreamHub {
                             applied_sw_backend_max_h = Some(desired_capture_max_h);
                         }
                         if need_fps {
-                            backend.set_h264_fps(&target_id, eff_fps);
-                            applied_sw_backend_fps = Some(eff_fps);
+                            backend.set_h264_fps(&target_id, encoder_fps);
+                            applied_sw_backend_fps = Some(encoder_fps);
                         }
                     }
                 }
@@ -5025,6 +5061,8 @@ impl SharedStreamHub {
                                 any_data_saver,
                             );
                             let min_fps_floor = if preserve_native_2k { 10 } else { 12 };
+                            let next_encoder_fps =
+                                raw_encoder_fps.min(next_sw_fps_cap).max(min_fps_floor);
                             eff_fps = if raw_eff_fps < min_fps_floor {
                                 raw_eff_fps.min(next_sw_fps_cap)
                             } else {
@@ -5038,17 +5076,17 @@ impl SharedStreamHub {
                                 sw_max_h
                             };
                             let need_max_h = applied_sw_backend_max_h != Some(next_capture_max_h);
-                            let need_fps = applied_sw_backend_fps != Some(eff_fps);
+                            let need_fps = applied_sw_backend_fps != Some(next_encoder_fps);
                             if need_max_h || need_fps {
                                 {
                                     let mut guard =
                                         hub.targets.lock().unwrap_or_else(|e| e.into_inner());
                                     if let Some(st) = guard.get_mut(&target_id) {
                                         st.sw_capture_max_h_override = Some(next_capture_max_h);
-                                        st.sw_capture_fps_override = Some(eff_fps);
+                                        st.sw_capture_fps_override = Some(next_encoder_fps);
                                         if st.applied_prefer_h264 == Some(true) {
                                             st.applied_hw_max_h = Some(next_capture_max_h);
-                                            st.applied_hw_fps = eff_fps;
+                                            st.applied_hw_fps = next_encoder_fps;
                                         }
                                     }
                                 }
@@ -5057,8 +5095,8 @@ impl SharedStreamHub {
                                     applied_sw_backend_max_h = Some(next_capture_max_h);
                                 }
                                 if need_fps {
-                                    backend.set_h264_fps(&target_id, eff_fps);
-                                    applied_sw_backend_fps = Some(eff_fps);
+                                    backend.set_h264_fps(&target_id, next_encoder_fps);
+                                    applied_sw_backend_fps = Some(next_encoder_fps);
                                 }
                             }
                         }
@@ -5373,9 +5411,15 @@ impl SharedStreamHub {
         let mut to_apply_hevc = None;
         let mut to_apply_h264 = None;
         let mut yuv444_flipped = false;
+        let mut fps_upgraded = false;
         if let Ok(mut guard) = self.targets.lock()
             && let Some(st) = guard.get_mut(target_id)
         {
+            let prev_agg_eff_fps = if st.subscribers.is_empty() {
+                0
+            } else {
+                Self::aggregate_for_state(st).1
+            };
             let slot_prefix = format!("{session_id}#slot");
             if data_saver {
                 st.subscriber_data_saver.insert(session_id.to_owned());
@@ -5409,7 +5453,7 @@ impl SharedStreamHub {
             if matched || !st.subscribers.is_empty() {
                 let (
                     agg_moving_fps,
-                    _,
+                    agg_eff_fps,
                     agg_bps,
                     agg_ratio,
                     agg_qp_min,
@@ -5419,6 +5463,9 @@ impl SharedStreamHub {
                     all_hevc,
                     _,
                 ) = Self::aggregate_for_state(st);
+                if prev_agg_eff_fps > 0 && agg_eff_fps > prev_agg_eff_fps {
+                    fps_upgraded = true;
+                }
                 let all_yuv444 = Self::all_subscribers_yuv444(st);
                 if st.applied_yuv444 != Some(all_yuv444) {
                     let prev_yuv444 = st.applied_yuv444;
@@ -5505,7 +5552,7 @@ impl SharedStreamHub {
         if let Some(h264) = to_apply_h264 {
             backend.set_preferred_stream_h264(target_id, h264);
         }
-        if force_kf || yuv444_flipped {
+        if force_kf || yuv444_flipped || fps_upgraded {
             self.worker_notify.notify_waiters();
             self.worker_notify.notify_one();
         }
@@ -7446,6 +7493,7 @@ async fn serve_krp_ws_stream(
                         next_frame_at = tokio::time::Instant::now();
                         cadence = AdaptiveFrameCadence::new(Instant::now());
                         cadence.set_data_saver(saved_data_saver);
+                        cadence.set_fixed_fps(qos.dynamic_fps() == Some(false));
                         if !did_subscribe_stream {
                             qos.reset_for_link(mask_outbound);
                             qos.set_link_profile(link_profile);
@@ -8889,7 +8937,11 @@ async fn serve_krp_ws_stream(
                                 pa.account_user_id.as_deref(),
                                 pa.verified_ctrl_pubkey.as_deref(),
                                 trusted_enrolled,
-                                pa.trust_this_device,
+                                if pa.trust_this_device {
+                                    ReconnectTicketScope::Standard
+                                } else {
+                                    ReconnectTicketScope::None
+                                },
                                 pa.selected_direct_cipher,
                             ));
                         }
@@ -9039,18 +9091,23 @@ fn build_welcome_message(
     account_user_id: Option<&str>,
     verified_ctrl_pubkey: Option<&str>,
     trusted_enrolled: bool,
-    issue_reconnect_ticket: bool,
+    reconnect_ticket_scope: ReconnectTicketScope,
     selected_direct_cipher: kuku_proto::DirectCipherMode,
 ) -> KrpRpcMessage {
     let (host_id, host_name, host_platform) = backend.host_identity();
-    let reconnect_ticket = if issue_reconnect_ticket {
-        Some(mint_host_reconnect_ticket(
+    let reconnect_ticket = match reconnect_ticket_scope {
+        ReconnectTicketScope::None => None,
+        ReconnectTicketScope::TemporaryScoped => Some(mint_host_reconnect_ticket_with_ttl(
             &host_id,
             account_user_id,
             verified_ctrl_pubkey,
-        ))
-    } else {
-        None
+            TEMPORARY_DYNAMIC_TOKEN_RECONNECT_TTL_SECS,
+        )),
+        ReconnectTicketScope::Standard => Some(mint_host_reconnect_ticket(
+            &host_id,
+            account_user_id,
+            verified_ctrl_pubkey,
+        )),
     };
     let id_kp = backend
         .host_identity_keypair()
@@ -9990,7 +10047,11 @@ async fn handle_rpc_text(
         }
 
         let mut trusted_enrolled = false;
-        let mut issue_reconn = trust_this_device.unwrap_or(true);
+        let mut reconn_scope = if trust_this_device.unwrap_or(true) {
+            ReconnectTicketScope::Standard
+        } else {
+            ReconnectTicketScope::None
+        };
         let needs_verify = if same_bound_account || verified_by_handoff {
             false
         } else {
@@ -10006,7 +10067,7 @@ async fn handle_rpc_text(
         }
         if needs_verify {
             // Step A: Fast zero-prompt path for ALREADY paired local-whitelist devices (`Ed25519`
-            // private key proof) or valid `controller_pubkey`-bound 15m reconnect tickets.
+            // private key proof) or valid `controller_pubkey`-bound reconnect tickets.
             // Checked BEFORE PIN brute-force lockout so attackers spamming wrong PINs can NEVER DoS
             // the legitimate owner's paired phone/laptop!
             let verified_by_reconn = verify_host_reconnect_ticket(
@@ -10028,6 +10089,10 @@ async fn handle_rpc_text(
                 .and_then(|pk| backend.verify_trusted_controller(pk));
             if existing_trusted.is_some() {
                 trusted_enrolled = true;
+            } else if verified_by_reconn && reconn_scope == ReconnectTicketScope::Standard {
+                // Reconnecting via a non-enrolled reconnect ticket (e.g. TemporaryDynamicToken):
+                // keep `trusted_enrolled = false` and preserve the scoped 15m TTL without escalating to 24h.
+                reconn_scope = ReconnectTicketScope::TemporaryScoped;
             }
 
             if !verified_by_reconn && existing_trusted.is_none() {
@@ -10093,11 +10158,20 @@ async fn handle_rpc_text(
                         Some(PinAuthVerification::TemporaryDynamicToken) => {
                             auth_failures.clear_bucket(peer_ip, verified_ctrl_pubkey.as_deref());
                             trusted_enrolled = false;
-                            issue_reconn = false;
+                            reconn_scope = if trust_this_device.unwrap_or(true)
+                                && verified_ctrl_pubkey.is_some()
+                            {
+                                ReconnectTicketScope::TemporaryScoped
+                            } else {
+                                ReconnectTicketScope::None
+                            };
                             backend.on_security_event(
                                 "auth_dynamic_token_verified",
                                 session_id,
-                                Some(&format!("client={client_name} enrolled=false")),
+                                Some(&format!(
+                                    "client={client_name} enrolled=false reconnect_ticket={}",
+                                    reconn_scope != ReconnectTicketScope::None
+                                )),
                             );
                         }
                         Some(PinAuthVerification::Rejected) | None => {
@@ -10249,7 +10323,7 @@ async fn handle_rpc_text(
                 verified_cloud_uid,
                 verified_ctrl_pubkey.as_deref(),
                 trusted_enrolled,
-                issue_reconn,
+                reconn_scope,
                 negotiated_direct_cipher,
             )],
             false,
@@ -10328,7 +10402,8 @@ async fn handle_rpc_text(
             let mut pa = pending_auth.take().expect("pending_auth present");
             pa.cancel_now();
             auth_failures.clear_bucket(peer_ip, pa.verified_ctrl_pubkey.as_deref());
-            let want_trust = is_permanent && trust_this_device.unwrap_or(pa.trust_this_device);
+            let allow_reconnect = trust_this_device.unwrap_or(pa.trust_this_device);
+            let want_trust = is_permanent && allow_reconnect;
             let mut trusted_enrolled = false;
             if want_trust
                 && let Some(ref cpk) = pa.verified_ctrl_pubkey
@@ -10342,6 +10417,15 @@ async fn handle_rpc_text(
                     )
                     .is_some();
             }
+            let reconn_scope = if !allow_reconnect {
+                ReconnectTicketScope::None
+            } else if is_permanent {
+                ReconnectTicketScope::Standard
+            } else if pa.verified_ctrl_pubkey.is_some() {
+                ReconnectTicketScope::TemporaryScoped
+            } else {
+                ReconnectTicketScope::None
+            };
             backend.on_security_event(
                 if is_permanent {
                     "auth_pin_verified"
@@ -10349,7 +10433,11 @@ async fn handle_rpc_text(
                     "auth_dynamic_token_verified"
                 },
                 session_id,
-                Some(&format!("client={} enrolled={trusted_enrolled}", pa.client_name)),
+                Some(&format!(
+                    "client={} enrolled={trusted_enrolled} reconnect_ticket={}",
+                    pa.client_name,
+                    reconn_scope != ReconnectTicketScope::None
+                )),
             );
             *authenticated = true;
             *authenticated_ctrl_pubkey = pa.verified_ctrl_pubkey.clone();
@@ -10382,7 +10470,7 @@ async fn handle_rpc_text(
                     pa.account_user_id.as_deref(),
                     pa.verified_ctrl_pubkey.as_deref(),
                     trusted_enrolled,
-                    want_trust,
+                    reconn_scope,
                     pa.selected_direct_cipher,
                 )],
                 false,
@@ -10621,6 +10709,7 @@ async fn handle_rpc_text(
                     qos.set_relay_session_cap_kbps(saved_relay_cap);
                     qos.set_data_saver(Some(saved_data_saver));
                     cadence.set_data_saver(saved_data_saver);
+                    cadence.set_fixed_fps(qos.dynamic_fps() == Some(false));
                     *target_stream_fps = eff_fps.max(1);
                     qos.set_fps_cap(*target_stream_fps);
                     *frame_interval =
@@ -12017,6 +12106,7 @@ async fn handle_rpc_text(
             qos.set_want_yuv444(yuv444);
             qos.set_data_saver(data_saver);
             cadence.set_data_saver(qos.is_data_saver());
+            cadence.set_fixed_fps(qos.dynamic_fps() == Some(false));
             let policy_is_lan = matches!(
                 qos.link_profile(),
                 QosLinkProfile::LanDirect | QosLinkProfile::PrivateCloudRelay
@@ -14275,6 +14365,7 @@ impl RtxBudgetLedger {
 pub(crate) struct AdaptiveFrameCadence {
     still_fps: u32,
     data_saver: bool,
+    fixed_fps: bool,
     last_motion_at: Instant,
     last_input_at: Instant,
 }
@@ -14287,6 +14378,7 @@ impl AdaptiveFrameCadence {
         Self {
             still_fps: 4,
             data_saver: false,
+            fixed_fps: false,
             last_motion_at: now,
             last_input_at: now,
         }
@@ -14295,6 +14387,10 @@ impl AdaptiveFrameCadence {
     pub fn set_data_saver(&mut self, enabled: bool) {
         self.data_saver = enabled;
         self.still_fps = if enabled { 2 } else { 4 };
+    }
+
+    pub fn set_fixed_fps(&mut self, fixed: bool) {
+        self.fixed_fps = fixed;
     }
 
     #[inline]
@@ -14318,6 +14414,9 @@ impl AdaptiveFrameCadence {
     }
 
     pub fn is_still(&self, now: Instant) -> bool {
+        if self.fixed_fps && !self.data_saver {
+            return false;
+        }
         let thresh = self.idle_threshold();
         now.saturating_duration_since(self.last_motion_at) >= thresh
             && now.saturating_duration_since(self.last_input_at) >= thresh
@@ -14329,6 +14428,9 @@ impl AdaptiveFrameCadence {
         } else {
             moving_fps.max(1)
         };
+        if self.fixed_fps && !self.data_saver {
+            return active;
+        }
         if self.is_still(now) {
             self.still_fps.min(active)
         } else {
@@ -17225,9 +17327,15 @@ impl VideoQosController {
         let prof = crate::net_profile::active_network_profile();
         let is_auto = matches!(self.preset, StreamQualityPreset::Auto);
         let is_4k = self.manual_max_height_px.is_some_and(|h| h >= 2000);
+        let is_3k = self
+            .manual_max_height_px
+            .is_some_and(|h| (1700..2000).contains(&h));
         let is_2k = self
             .manual_max_height_px
-            .is_some_and(|h| (1400..2000).contains(&h));
+            .is_some_and(|h| (1400..1700).contains(&h));
+        let is_1_5k = self
+            .manual_max_height_px
+            .is_some_and(|h| (1200..1400).contains(&h));
         let mut raw_bps: u32 = match self.preset {
             StreamQualityPreset::Original => match eff_profile {
                 QosLinkProfile::LanDirect | QosLinkProfile::PrivateCloudRelay => prof
@@ -17246,6 +17354,15 @@ impl VideoQosController {
                             .clamp(45_000_000, 100_000_000),
                         QosLinkProfile::WanP2pDirect => 36_000_000,
                         QosLinkProfile::OfficialRelay => 26_000_000,
+                    }
+                } else if is_3k {
+                    match eff_profile {
+                        QosLinkProfile::LanDirect | QosLinkProfile::PrivateCloudRelay => prof
+                            .lan_auto_bitrate_kbps
+                            .saturating_mul(1000)
+                            .clamp(38_000_000, 100_000_000),
+                        QosLinkProfile::WanP2pDirect => 32_000_000,
+                        QosLinkProfile::OfficialRelay => 23_000_000,
                     }
                 } else if is_2k {
                     match eff_profile {
@@ -17267,11 +17384,21 @@ impl VideoQosController {
                     }
                 }
             }
-            StreamQualityPreset::Balanced => match eff_profile {
-                QosLinkProfile::LanDirect | QosLinkProfile::PrivateCloudRelay => 28_000_000,
-                QosLinkProfile::WanP2pDirect => 20_000_000,
-                QosLinkProfile::OfficialRelay => 12_000_000,
-            },
+            StreamQualityPreset::Balanced => {
+                if is_1_5k {
+                    match eff_profile {
+                        QosLinkProfile::LanDirect | QosLinkProfile::PrivateCloudRelay => 28_000_000,
+                        QosLinkProfile::WanP2pDirect => 23_000_000,
+                        QosLinkProfile::OfficialRelay => 15_000_000,
+                    }
+                } else {
+                    match eff_profile {
+                        QosLinkProfile::LanDirect | QosLinkProfile::PrivateCloudRelay => 28_000_000,
+                        QosLinkProfile::WanP2pDirect => 20_000_000,
+                        QosLinkProfile::OfficialRelay => 12_000_000,
+                    }
+                }
+            }
             StreamQualityPreset::Smooth => match eff_profile {
                 QosLinkProfile::LanDirect | QosLinkProfile::PrivateCloudRelay => 8_000_000,
                 QosLinkProfile::WanP2pDirect => 6_000_000,
@@ -18126,6 +18253,16 @@ mod tests {
         cad.on_input(t_idle);
         assert!(!cad.is_still(t_idle));
         assert_eq!(cad.effective_fps(60, t_idle), 60);
+
+        // Locked fixed FPS never enters 4 FPS still mode unless Data Saver is enabled
+        cad.set_fixed_fps(true);
+        let t_later = t_idle + Duration::from_millis(1_500);
+        assert!(!cad.is_still(t_later));
+        assert_eq!(cad.effective_fps(120, t_later), 120);
+
+        cad.set_data_saver(true);
+        assert!(cad.is_still(t_later));
+        assert_eq!(cad.effective_fps(120, t_later), 2);
     }
 
     #[test]
@@ -19624,6 +19761,93 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(20), worker_woke)
             .await
             .expect("take_shared_frame setting force_keyframe must notify worker_notify");
+
+        hub.remove_session(sid);
+
+        // Fixed-FPS subscriber (`dynamic_fps == Some(false)`) must keep full moving FPS even if `is_still = true`,
+        // and transitioning an idle viewer from still -> active must wake `worker_notify` immediately.
+        let sid_fixed = "fixed-fps-viewer";
+        hub.sync_subscriber(
+            &backend,
+            sid_fixed,
+            tid,
+            SubscriberStreamSpec {
+                qos_fps: 120,
+                is_still: true,
+                qos_ratio: 1.0,
+                h264_qp_min: 12,
+                h264_qp_max: 24,
+                target_bps: 16_000_000,
+                is_auto_bitrate: false,
+                dynamic_fps: Some(false),
+                max_height: 0,
+                accepts_h264: true,
+                accepts_hevc: false,
+                accepts_yuv444: false,
+                want_yuv444: false,
+                want_shared_sw_enc: true,
+            },
+            false,
+        );
+        {
+            let guard = hub.targets.lock().unwrap();
+            let st = guard.get(tid).unwrap();
+            let (agg_mov, agg_eff, ..) = SharedStreamHub::aggregate_for_state(st);
+            assert_eq!((agg_mov, agg_eff), (120, 120));
+        }
+        hub.remove_session(sid_fixed);
+
+        // Dynamic viewer waking from 4 FPS still -> 60 FPS moving must notify `worker_notify`
+        hub.sync_subscriber(
+            &backend,
+            sid,
+            tid,
+            SubscriberStreamSpec {
+                qos_fps: 60,
+                is_still: true,
+                qos_ratio: 1.0,
+                h264_qp_min: 12,
+                h264_qp_max: 24,
+                target_bps: 12_000_000,
+                is_auto_bitrate: true,
+                dynamic_fps: Some(true),
+                max_height: 0,
+                accepts_h264: true,
+                accepts_hevc: false,
+                accepts_yuv444: false,
+                want_yuv444: false,
+                want_shared_sw_enc: true,
+            },
+            false,
+        );
+        let resume_woke = hub.worker_notify.notified();
+        tokio::pin!(resume_woke);
+        resume_woke.as_mut().enable();
+        hub.sync_subscriber(
+            &backend,
+            sid,
+            tid,
+            SubscriberStreamSpec {
+                qos_fps: 60,
+                is_still: false,
+                qos_ratio: 1.0,
+                h264_qp_min: 12,
+                h264_qp_max: 24,
+                target_bps: 12_000_000,
+                is_auto_bitrate: true,
+                dynamic_fps: Some(true),
+                max_height: 0,
+                accepts_h264: true,
+                accepts_hevc: false,
+                accepts_yuv444: false,
+                want_yuv444: false,
+                want_shared_sw_enc: true,
+            },
+            false,
+        );
+        tokio::time::timeout(Duration::from_millis(20), resume_woke)
+            .await
+            .expect("waking from 4 FPS still to 60 FPS moving must notify worker_notify");
 
         hub.remove_session(sid);
     }
@@ -25057,7 +25281,8 @@ mod tests {
             std::env::temp_dir().join(format!("kuku-dyn-auth-test-{}", uuid::Uuid::new_v4().simple()));
         let _ = fs::create_dir_all(&staging);
 
-        // 1. Hello path: dynamic token must NOT enroll trust or issue a reconnect_ticket.
+        // 1. Hello path: dynamic token must NOT enroll permanent trust (`trusted_device_enrolled = false`),
+        //    but DOES issue a scoped session `reconnect_ticket` so accidental drops reconnect seamlessly.
         let hello_hid = format!("dyn-hello-{}", uuid::Uuid::new_v4().simple());
         let hello_host = Arc::new(DualAuthMockHost::new(hello_hid.clone(), staging.clone()));
         let (shut1, rx1) = watch::channel(false);
@@ -25090,7 +25315,7 @@ mod tests {
         );
         cli_dyn.disconnect();
 
-        let no_reconn = crate::KrpRemoteClient::connect_probe_with_handoff(
+        let dyn_reconn = crate::KrpRemoteClient::connect_probe_with_handoff(
             &ep1,
             Some(&hello_hid),
             "ctrl-dyn-1",
@@ -25103,14 +25328,33 @@ mod tests {
             None,
             5,
         )
-        .await;
+        .await
+        .expect("dynamic token Hello must issue scoped reconnect_ticket for drop recovery");
         assert!(
-            no_reconn.is_err(),
-            "dynamic token must not issue a reconnect_ticket or enroll trusted controller"
+            !dyn_reconn.trusted_device_enrolled,
+            "reconnecting via scoped dynamic-token ticket must keep trusted_device_enrolled=false"
         );
+        assert!(
+            hello_host.enrolled.lock().unwrap().is_empty(),
+            "reconnecting via scoped dynamic-token ticket must not enroll permanent trust"
+        );
+        dyn_reconn.disconnect();
+        let _ = shut1.send(true);
+
+        // 1b. Permanent password Hello on a separate host enrolls permanent trust and issues reconnect_ticket.
+        let perm_hello_hid = format!("perm-hello-{}", uuid::Uuid::new_v4().simple());
+        let perm_hello_host = Arc::new(DualAuthMockHost::new(perm_hello_hid.clone(), staging.clone()));
+        let (shut1b, rx1b) = watch::channel(false);
+        let port1b = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&perm_hello_host) as Arc<dyn RemoteHostBackend>,
+            rx1b,
+        )
+        .unwrap();
+        let ep1b = format!("127.0.0.1:{port1b}");
 
         let cli_perm = crate::KrpRemoteClient::connect(
-            &ep1,
+            &ep1b,
             "PermHelloCtrl",
             "macos",
             Some("Perm#1234".into()),
@@ -25119,9 +25363,9 @@ mod tests {
         .await
         .expect("permanent password Hello must succeed");
         assert!(cli_perm.trusted_device_enrolled);
-        assert_eq!(hello_host.enrolled.lock().unwrap().len(), 1);
+        assert_eq!(perm_hello_host.enrolled.lock().unwrap().len(), 1);
         assert!(
-            hello_host
+            perm_hello_host
                 .events
                 .lock()
                 .unwrap()
@@ -25131,8 +25375,8 @@ mod tests {
         cli_perm.disconnect();
 
         let with_reconn = crate::KrpRemoteClient::connect_probe_with_handoff(
-            &ep1,
-            Some(&hello_hid),
+            &ep1b,
+            Some(&perm_hello_hid),
             "ctrl-perm-1",
             "PermHelloCtrl",
             None,
@@ -25145,10 +25389,12 @@ mod tests {
         )
         .await
         .expect("permanent password Hello must enroll trust and/or issue reconnect_ticket");
+        assert!(with_reconn.trusted_device_enrolled);
         with_reconn.disconnect();
-        let _ = shut1.send(true);
+        let _ = shut1b.send(true);
 
-        // 2. SubmitAuth path: dynamic token must NOT enroll trust or issue a reconnect_ticket.
+        // 2. SubmitAuth path with trust_this_device=true: dynamic token keeps trusted_device_enrolled=false
+        //    and issues a scoped reconnect_ticket so accidental drops do not re-prompt for the dynamic code.
         let sub_dyn_hid = format!("dyn-submit-{}", uuid::Uuid::new_v4().simple());
         let sub_dyn_host = Arc::new(DualAuthMockHost::new(sub_dyn_hid.clone(), staging.clone()));
         let (shut2, rx2) = watch::channel(false);
@@ -25208,7 +25454,7 @@ mod tests {
         );
         cli_sub_dyn.disconnect();
 
-        let no_sub_reconn = crate::KrpRemoteClient::connect_probe_with_handoff(
+        let sub_dyn_reconn = crate::KrpRemoteClient::connect_probe_with_handoff(
             &ep2,
             Some(&sub_dyn_hid),
             "ctrl-sub-dyn",
@@ -25221,12 +25467,88 @@ mod tests {
             None,
             5,
         )
+        .await
+        .expect("dynamic token SubmitAuth with trust=true must allow scoped reconnect without re-prompt");
+        assert!(
+            !sub_dyn_reconn.trusted_device_enrolled,
+            "SubmitAuth dynamic-token reconnect must remain non-permanently-enrolled"
+        );
+        assert!(sub_dyn_host.enrolled.lock().unwrap().is_empty());
+        sub_dyn_reconn.disconnect();
+        let _ = shut2.send(true);
+
+        // 2b. SubmitAuth path with trust_this_device=false: must NOT enroll trust OR issue reconnect_ticket.
+        let sub_dyn_notrust_hid = format!("dyn-submit-notrust-{}", uuid::Uuid::new_v4().simple());
+        let sub_dyn_notrust_host =
+            Arc::new(DualAuthMockHost::new(sub_dyn_notrust_hid.clone(), staging.clone()));
+        let (shut2b, rx2b) = watch::channel(false);
+        let port2b = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&sub_dyn_notrust_host) as Arc<dyn RemoteHostBackend>,
+            rx2b,
+        )
+        .unwrap();
+        let ep2b = format!("127.0.0.1:{port2b}");
+
+        let driver_hid2b = sub_dyn_notrust_hid.clone();
+        let drv2b = tokio::spawn(async move {
+            for _ in 0..200 {
+                match crate::client::submit_pending_auth(
+                    None,
+                    Some(&driver_hid2b),
+                    "ABCD-2345",
+                    Some(false),
+                )
+                .await
+                {
+                    Ok(()) => return,
+                    Err(e) if e.contains("已结束或超时") => {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                    }
+                    Err(e) => panic!("unexpected submit_pending_auth error: {e}"),
+                }
+            }
+            panic!("submit_pending_auth did not find pending auth entry");
+        });
+        let cli_sub_notrust = crate::KrpRemoteClient::connect_probe_with_handoff(
+            &ep2b,
+            Some(&sub_dyn_notrust_hid),
+            "ctrl-sub-dyn-notrust",
+            "DynSubmitNoTrustCtrl",
+            None,
+            None,
+            Some("guest-1"),
+            None,
+            true,
+            None,
+            10,
+        )
+        .await
+        .expect("dynamic token SubmitAuth with trust=false must succeed");
+        drv2b.await.unwrap();
+        assert!(!cli_sub_notrust.trusted_device_enrolled);
+        assert!(sub_dyn_notrust_host.enrolled.lock().unwrap().is_empty());
+        cli_sub_notrust.disconnect();
+
+        let no_notrust_reconn = crate::KrpRemoteClient::connect_probe_with_handoff(
+            &ep2b,
+            Some(&sub_dyn_notrust_hid),
+            "ctrl-sub-dyn-notrust",
+            "DynSubmitNoTrustCtrl",
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            5,
+        )
         .await;
         assert!(
-            no_sub_reconn.is_err(),
-            "dynamic token SubmitAuth must not issue a reconnect_ticket or enroll trust"
+            no_notrust_reconn.is_err(),
+            "dynamic token SubmitAuth with trust_this_device=false must not issue a reconnect_ticket"
         );
-        let _ = shut2.send(true);
+        let _ = shut2b.send(true);
 
         // 3. SubmitAuth with permanent password enrolls trust and issues reconnect_ticket.
         let sub_perm_hid = format!("perm-submit-{}", uuid::Uuid::new_v4().simple());
@@ -25289,6 +25611,76 @@ mod tests {
         cli_sub_perm.disconnect();
         let _ = shut3.send(true);
         let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[test]
+    fn scoped_temporary_reconnect_ticket_ttl_and_binding_checks() {
+        let host_id = "host-scoped-reconn-1";
+        let ctrl_pk = "a".repeat(64);
+        let other_pk = "b".repeat(64);
+        let tid = [0x42u8; 32];
+
+        let before = now_unix_secs();
+        let ticket = mint_host_reconnect_ticket_with_ttl(
+            host_id,
+            Some("guest-1"),
+            Some(&ctrl_pk),
+            TEMPORARY_DYNAMIC_TOKEN_RECONNECT_TTL_SECS,
+        );
+        let after = now_unix_secs();
+        let exp: u64 = ticket.split('.').next().unwrap().parse().unwrap();
+        assert!(exp >= before + TEMPORARY_DYNAMIC_TOKEN_RECONNECT_TTL_SECS);
+        assert!(exp <= after + TEMPORARY_DYNAMIC_TOKEN_RECONNECT_TTL_SECS);
+        assert!(exp < before + HOST_RECONNECT_TICKET_TTL_SECS);
+
+        let bound = crate::e2ee::compute_pin_channel_binding(&tid, &ticket);
+        let wire = format!("{ticket}:{bound}");
+        assert!(verify_host_reconnect_ticket(
+            host_id,
+            Some("guest-1"),
+            Some(&ctrl_pk),
+            Some(&wire),
+            Some(&tid),
+        ));
+        assert!(!verify_host_reconnect_ticket(
+            host_id,
+            Some("guest-1"),
+            Some(&other_pk),
+            Some(&wire),
+            Some(&tid),
+        ));
+        assert!(!verify_host_reconnect_ticket(
+            "other-host",
+            Some("guest-1"),
+            Some(&ctrl_pk),
+            Some(&wire),
+            Some(&tid),
+        ));
+        assert!(!verify_host_reconnect_ticket(
+            host_id,
+            Some("guest-1"),
+            None,
+            Some(&wire),
+            Some(&tid),
+        ));
+
+        // Expired ticket (exp = now - 1) must always be rejected even with a valid HMAC signature.
+        let expired_ts = now_unix_secs().saturating_sub(1);
+        let epoch = HOST_RECONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+        let exp_payload = format!("krp-reconn-v2:{epoch}:{host_id}:guest-1:{ctrl_pk}:{expired_ts}");
+        let exp_sig = kuku_proto::hmac_sha256_hex(host_reconnect_secret(), exp_payload.as_bytes());
+        let exp_ticket = format!("{expired_ts}.{exp_sig}");
+        let exp_wire = format!(
+            "{exp_ticket}:{}",
+            crate::e2ee::compute_pin_channel_binding(&tid, &exp_ticket)
+        );
+        assert!(!verify_host_reconnect_ticket(
+            host_id,
+            Some("guest-1"),
+            Some(&ctrl_pk),
+            Some(&exp_wire),
+            Some(&tid),
+        ));
     }
 
     #[test]
@@ -25433,5 +25825,26 @@ mod tests {
             fixed.in_flight.push_back((seq, t0, 4096, 16));
         }
         assert_eq!(fixed.target_h264_bitrate_bps(false, false, false), 6_000_000);
+    }
+
+    #[test]
+    fn stream_quality_1_5k_and_3k_preserve_height_caps_and_bitrate_tiers() {
+        let mut qos = VideoQosController::new_for_link(false);
+        qos.set_h264_mode(true);
+
+        // 1.5K (`Balanced` + `1260p`)
+        qos.apply_quality_preset(StreamQualityPreset::Balanced, Some(1260), None);
+        assert_eq!(qos.target_max_height_for_link(0, false, false, false, true), 1260);
+        assert_eq!(qos.target_max_height_for_link(0, false, true, false, true), 1260);
+        assert_eq!(qos.target_h264_bitrate_bps(false, true, false), 28_000_000);
+        assert_eq!(qos.target_h264_bitrate_bps(false, false, false), 23_000_000);
+        assert_eq!(qos.target_h264_bitrate_bps(true, false, false), 15_000_000);
+
+        // 3K (`Ultra` + `1800p`)
+        qos.apply_quality_preset(StreamQualityPreset::Ultra, Some(1800), None);
+        assert_eq!(qos.target_max_height_for_link(0, false, false, false, true), 1800);
+        assert_eq!(qos.target_max_height_for_link(0, false, true, false, true), 1800);
+        assert_eq!(qos.target_h264_bitrate_bps(false, false, false), 32_000_000);
+        assert_eq!(qos.target_h264_bitrate_bps(true, false, false), 23_000_000);
     }
 }

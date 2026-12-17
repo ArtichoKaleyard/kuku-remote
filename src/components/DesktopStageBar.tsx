@@ -1472,10 +1472,15 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
 
   const handleToggleFloatingBall = () => {
     const next = !floatingBallEnabled;
+    if (!next && isLockedHidden) {
+      notifyStageHud(t("proHome.fbLockedHint"), 2400);
+      return;
+    }
     const saved = saveStageShortcutPreferences({ stageFloatingBallEnabled: next });
     setStagePrefs(saved);
     if (!next) {
       setFloatingBallExpanded(false);
+      notifyStageHud(t("proHome.fbHiddenToast"), 2200);
     }
   };
 
@@ -1500,8 +1505,12 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       ? t("stage.proQualityOriginalShort")
       : qualityPreset === "p4k" || qualityPreset === "ultra"
       ? "4K"
+      : qualityPreset === "p3k"
+      ? "3K"
       : qualityPreset === "p2k"
       ? "2K"
+      : qualityPreset === "p15k"
+      ? "1.5K"
       : qualityPreset === "p1080" || qualityPreset === "balanced"
       ? "1080P"
       : qualityPreset === "p720" ||
@@ -3772,7 +3781,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       </Button>
                     </div>
 
-                    <div className="kr-pro-seg-row">
+                    <div className="kr-pro-seg-row kr-pro-seg-row--quality">
                       {(
                         [
                           {
@@ -3795,9 +3804,19 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             active: qualityPreset === "p1080" || qualityPreset === "balanced",
                           },
                           {
+                            id: "p15k" as StreamQualityPreset,
+                            label: "1.5K",
+                            active: qualityPreset === "p15k",
+                          },
+                          {
                             id: "p2k" as StreamQualityPreset,
                             label: "2K",
                             active: qualityPreset === "p2k",
+                          },
+                          {
+                            id: "p3k" as StreamQualityPreset,
+                            label: "3K",
+                            active: qualityPreset === "p3k",
                           },
                           {
                             id: "p4k" as StreamQualityPreset,
@@ -4278,12 +4297,26 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                   <TabsContent forceMount value="pointer" className="kr-pro-cc-section">
                     <div className="kr-pro-cc-head">
                       <span>{t("stage.proSectionInput")}</span>
-                      <Button variant="ghost" size="xs"
+                    </div>
+                    <div className="kr-pro-inline-row">
+                      <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                        {t("proHome.floatingBallToggle")}
+                      </span>
+                      <Button
+                        variant="ghost"
+                        size="xs"
                         type="button"
+                        aria-label="toggle-floating-ball"
+                        disabled={isLockedHidden && floatingBallEnabled}
+                        title={
+                          isLockedHidden && floatingBallEnabled
+                            ? t("proHome.fbLockedHint")
+                            : undefined
+                        }
                         className={`kr-pro-mini-toggle${floatingBallEnabled ? " active" : ""}`}
                         onClick={handleToggleFloatingBall}
                       >
-                        {t("proHome.floatingBallToggle")}
+                        {floatingBallEnabled ? "ON" : "OFF"}
                       </Button>
                     </div>
                     <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
@@ -5527,6 +5560,15 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
               >
                 <span>⋯ {t("proHome.fbMore")}</span>
               </Button>
+              {!isLockedHidden && (
+                <Button variant="ghost" size="xs"
+                  type="button"
+                  className="kr-pro-fb-item"
+                  onClick={handleToggleFloatingBall}
+                >
+                  <span>{t("proHome.fbHideBall")}</span>
+                </Button>
+              )}
             </div>
           )}
 

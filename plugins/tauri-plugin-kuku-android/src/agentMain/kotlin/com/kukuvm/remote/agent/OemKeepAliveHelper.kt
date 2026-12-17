@@ -1,14 +1,18 @@
 package com.kukuvm.remote.agent
 
+import android.Manifest
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.core.content.ContextCompat
 
 /**
  * Brand-aware OEM Keep-Alive & Android 13+ Restricted Settings Onboarding Wizard (`docs/08` §2.3.3).
@@ -108,6 +112,36 @@ object OemKeepAliveHelper {
                 sourceType == PackageInstaller.PACKAGE_SOURCE_DOWNLOADED_FILE ||
                 sourceType == PackageInstaller.PACKAGE_SOURCE_UNSPECIFIED
         }.getOrDefault(true)
+    }
+
+    fun isAllFilesAccessGranted(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { Environment.isExternalStorageManager() }.getOrDefault(false)
+        } else {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_EXTERNAL_STORAGE,
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    fun openAllFilesAccessSettings(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val appIntent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                data = Uri.parse("package:${context.packageName}")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (runCatching { context.startActivity(appIntent) }.isSuccess) {
+                return true
+            }
+            val allIntent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (runCatching { context.startActivity(allIntent) }.isSuccess) {
+                return true
+            }
+        }
+        return openAppDetailsForRestrictedSettings(context)
     }
 
     fun openAppDetailsForRestrictedSettings(context: Context): Boolean {

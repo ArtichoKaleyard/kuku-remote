@@ -1512,6 +1512,13 @@ fn is_mtt_vdd_adapter_string(ad_name: &str) -> bool {
     low.contains("mttvdd") || low.contains("virtual display driver")
 }
 
+pub(crate) fn is_win_rdp_display_adapter_name(desc_lower: &str) -> bool {
+    let low = desc_lower.to_ascii_lowercase();
+    low.contains("microsoft remote display")
+        || low.contains("rdpudd")
+        || low.contains("rdpdd")
+}
+
 fn is_indirect_or_virtual_adapter_name(ad_name: &str) -> bool {
     const SUBSTRINGS: &[&str] = &[
         "virtual",
@@ -3451,9 +3458,66 @@ extern "system" fn topology_watch_wnd_proc(
     const WM_DISPLAYCHANGE: u32 = 0x007E;
     const WM_DEVICECHANGE: u32 = 0x0219;
     const WM_POWERBROADCAST: u32 = 0x0218;
+    const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
     const WM_DPICHANGED: u32 = 0x02E0;
     const SPI_SETWORKAREA: usize = 0x002F;
     const DBT_DEVNODES_CHANGED: usize = 0x0007;
+    const WTS_CONSOLE_CONNECT: usize = 0x1;
+    const WTS_REMOTE_CONNECT: usize = 0x3;
+    const WTS_REMOTE_DISCONNECT: usize = 0x4;
+
+    if msg == WM_WTSSESSION_CHANGE {
+        WIN_WTS_DISCONNECTED_CACHE_MS.store(0, Ordering::Release);
+        WIN_SECURE_DESK_CACHE_MS.store(0, Ordering::Release);
+        if let Some(mc) = WIN_MONITOR_CACHE.get()
+            && let Ok(mut g) = mc.lock()
+        {
+            *g = None;
+        }
+        invalidate_windows_vdd_cache();
+        match wparam {
+            WTS_CONSOLE_CONNECT => {
+                WIN_VDD_UNAVAILABLE_UNTIL_MS.store(0, Ordering::Release);
+                WIN_AUTO_VIRTUAL_DISPLAY_LAST_ATTEMPT_MS.store(0, Ordering::Release);
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "win.session",
+                    "WM_WTSSESSION_CHANGE: WTS_CONSOLE_CONNECT — refreshing display topology & ensuring headless VDD",
+                );
+                on_win_display_topology_changed();
+                let _ = std::thread::Builder::new()
+                    .name("kuku-win-console-vdd".into())
+                    .spawn(|| {
+                        let _ = ensure_headless_virtual_display_if_needed();
+                        on_win_display_topology_changed();
+                    });
+            }
+            WTS_REMOTE_CONNECT => {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "win.session",
+                    "WM_WTSSESSION_CHANGE: WTS_REMOTE_CONNECT — refreshing display topology",
+                );
+                on_win_display_topology_changed();
+            }
+            WTS_REMOTE_DISCONNECT => {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "win.session",
+                    "WM_WTSSESSION_CHANGE: WTS_REMOTE_DISCONNECT — session disconnected from RDP",
+                );
+                if WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire) {
+                    let _ = std::thread::Builder::new()
+                        .name("kuku-win-wts-reattach".into())
+                        .spawn(|| {
+                            handle_win_wts_disconnected_state("wm_wts_remote_disconnect");
+                        });
+                }
+            }
+            _ => {}
+        }
+        return 0;
+    }
 
     if msg == WM_POWERBROADCAST {
         let power_setting = if wparam == PBT_POWERSETTINGCHANGE && lparam != 0 {
@@ -3650,6 +3714,29 @@ fn ensure_win_display_topology_watcher() {
                 } else {
                     (ptr::null_mut(), None)
                 };
+                type WtsRegSessionFn = unsafe extern "system" fn(*mut c_void, u32) -> i32;
+                type WtsUnregSessionFn = unsafe extern "system" fn(*mut c_void) -> i32;
+                const NOTIFY_FOR_THIS_SESSION: u32 = 0;
+                let wts_mod = wide_z("wtsapi32.dll");
+                let mut h_wts = GetModuleHandleW(wts_mod.as_ptr());
+                if h_wts.is_null() {
+                    h_wts = LoadLibraryW(wts_mod.as_ptr());
+                }
+                let (wts_reg_ok, wts_unreg_fn) = if !h_wts.is_null() {
+                    let p_reg = GetProcAddress(h_wts, c"WTSRegisterSessionNotification".as_ptr());
+                    let p_unreg =
+                        GetProcAddress(h_wts, c"WTSUnRegisterSessionNotification".as_ptr());
+                    if !p_reg.is_null() && !p_unreg.is_null() {
+                        let reg_fn: WtsRegSessionFn = std::mem::transmute(p_reg);
+                        let unreg_fn: WtsUnregSessionFn = std::mem::transmute(p_unreg);
+                        let ok = reg_fn(hwnd, NOTIFY_FOR_THIS_SESSION) != 0;
+                        (ok, if ok { Some(unreg_fn) } else { None })
+                    } else {
+                        (false, None)
+                    }
+                } else {
+                    (false, None)
+                };
                 let desk_hook = SetWinEventHook(
                     EVENT_SYSTEM_DESKTOPSWITCH,
                     EVENT_SYSTEM_DESKTOPSWITCH,
@@ -3663,6 +3750,11 @@ fn ensure_win_display_topology_watcher() {
                 while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
                     let _ = TranslateMessage(&msg);
                     let _ = DispatchMessageW(&msg);
+                }
+                if wts_reg_ok
+                    && let Some(unreg_wts) = wts_unreg_fn
+                {
+                    let _ = unreg_wts(hwnd);
                 }
                 if !susp_notify.is_null()
                     && let Some(unreg_fn) = unreg_susp_fn
@@ -3768,6 +3860,7 @@ fn maybe_uncollapse_cloned_virtual_display_win32(list: &[DesktopMonitorInfo]) ->
             let dev_str = String::from_utf16_lossy(&dd.DeviceString[..s_end]).to_ascii_lowercase();
             let is_basic = dev_str.contains("basic display") || dev_str.contains("basic render");
             let is_virt = !is_basic
+                && !is_win_rdp_display_adapter_name(&dev_str)
                 && (is_win_output_virtual(&dev_name)
                     || is_indirect_or_virtual_adapter_name(&dev_str));
             snap.attached_total += 1;
@@ -4150,6 +4243,7 @@ fn is_win_output_virtual(dev_name: &str) -> bool {
                 let desc = String::from_utf16_lossy(&dd.DeviceString[..s_end]).to_ascii_lowercase();
                 return !desc.contains("basic display")
                     && !desc.contains("basic render")
+                    && !is_win_rdp_display_adapter_name(&desc)
                     && is_indirect_or_virtual_adapter_name(&desc);
             }
         }
@@ -4288,6 +4382,7 @@ fn probe_windows_virtual_display_driver_uncached() -> bool {
             let desc = String::from_utf16_lossy(&dd.DeviceString[..s_end]).to_ascii_lowercase();
             if !desc.contains("basic display")
                 && !desc.contains("basic render")
+                && !is_win_rdp_display_adapter_name(&desc)
                 && is_indirect_or_virtual_adapter_name(&desc)
             {
                 return true;
@@ -4409,6 +4504,7 @@ fn enumerate_win_display_adapter_details() -> Vec<(String, String, bool, bool)> 
             let dev_str = String::from_utf16_lossy(&dd.DeviceString[..s_end]).to_ascii_lowercase();
             let looks_virtual = !dev_str.contains("basic display")
                 && !dev_str.contains("basic render")
+                && !is_win_rdp_display_adapter_name(&dev_str)
                 && is_indirect_or_virtual_adapter_name(&dev_str);
             let attached = (dd.StateFlags.0 & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
             out.push((dev_name, dev_str, attached, looks_virtual));
@@ -4467,6 +4563,7 @@ fn try_attach_idle_windows_output(
             let dev_str = String::from_utf16_lossy(&dd.DeviceString[..s_end]).to_ascii_lowercase();
             let looks_virtual = !dev_str.contains("basic display")
                 && !dev_str.contains("basic render")
+                && !is_win_rdp_display_adapter_name(&dev_str)
                 && is_indirect_or_virtual_adapter_name(&dev_str);
             if prefer_virtual_only && !looks_virtual {
                 continue;
@@ -4552,7 +4649,8 @@ fn try_adopt_attached_virtual_windows_output(
             return true;
         };
         let low = desc.to_ascii_lowercase();
-        !(low.contains("uu remote")
+        !(is_win_rdp_display_adapter_name(&low)
+            || low.contains("uu remote")
             || low.contains("uuremote")
             || low.contains("uu_vdd")
             || low.contains("uuvdd")
@@ -4797,10 +4895,17 @@ pub fn ensure_headless_virtual_display_if_needed() -> bool {
     if cfg!(test) || !super::is_headless_virtual_display_enabled() {
         return false;
     }
+    if is_windows_remote_rdp_session() {
+        return false;
+    }
     let mons = enumerate_sorted_monitors_win32();
     let (real_phys_cnt, virt_cnt, basic_only) = count_windows_display_kinds(&mons);
     if real_phys_cnt > 0 || virt_cnt > 0 {
         return virt_cnt > 0;
+    }
+    if WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
+        WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.store(false, Ordering::Release);
+        WIN_AUTO_VIRTUAL_DISPLAY_LAST_ATTEMPT_MS.store(0, Ordering::Release);
     }
     let reason = if basic_only {
         "startup_basic_display_only"
@@ -10306,6 +10411,15 @@ impl WinThreadLocalCaptureEngine {
         let is_system_worker = IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed);
         let mut returned_from_secure = false;
         if !is_system_worker {
+            if is_current_session_wts_disconnected() {
+                self.release_all();
+                self.was_secure_desktop = false;
+                self.uac_frame_delivered = false;
+                handle_win_wts_disconnected_state("capture_step");
+                return WinStepResult::Unchanged {
+                    blocked_in_dxgi: false,
+                };
+            }
             let secure_now = is_secure_desktop_active_cached();
             let was_secure = std::mem::replace(&mut self.was_secure_desktop, secure_now);
             if secure_now != was_secure {
@@ -10392,6 +10506,15 @@ impl WinThreadLocalCaptureEngine {
             return WinStepResult::TopologyChanged;
         }
         if dxgi_loss == DxgiLossReason::DesktopSwitched && !is_system_worker {
+            if is_current_session_wts_disconnected() {
+                self.release_all();
+                self.was_secure_desktop = false;
+                self.uac_frame_delivered = false;
+                handle_win_wts_disconnected_state("capture_step_dxgi_switched");
+                return WinStepResult::Unchanged {
+                    blocked_in_dxgi: false,
+                };
+            }
             self.was_secure_desktop = true;
             self.uac_frame_delivered = false;
             self.post_desktop_switch_until =
@@ -11043,6 +11166,13 @@ fn run_win_all_monitors_compositor_loop(slot: std::sync::Arc<WinMonitorVblankSlo
         let t_step = std::time::Instant::now();
         let is_system_worker = IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed);
         if !is_system_worker {
+            if is_current_session_wts_disconnected() {
+                was_secure_desktop = false;
+                uac_frame_delivered = false;
+                handle_win_wts_disconnected_state("compositor_loop");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                continue;
+            }
             let secure_now = is_secure_desktop_active_cached();
             if secure_now != was_secure_desktop {
                 was_secure_desktop = secure_now;
@@ -11963,6 +12093,139 @@ static WIN_SECURE_DESK_CACHE_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static WIN_SECURE_DESK_CACHE_VAL: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static WIN_WTS_DISCONNECTED_CACHE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WIN_WTS_DISCONNECTED_CACHE_VAL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn query_current_session_wts_disconnected_uncached() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    const WTS_CURRENT_SESSION: u32 = 0xFFFF_FFFF;
+    const WTS_CONNECT_STATE: u32 = 8;
+    const WTS_DISCONNECTED: i32 = 4;
+    type WtsQuerySessionInfoWFn =
+        unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut u16, *mut u32) -> i32;
+    type WtsFreeMemoryFn = unsafe extern "system" fn(*mut c_void);
+
+    static WTS_QUERY_FNS: std::sync::OnceLock<Option<(WtsQuerySessionInfoWFn, WtsFreeMemoryFn)>> =
+        std::sync::OnceLock::new();
+    let fns = *WTS_QUERY_FNS.get_or_init(|| unsafe {
+        let dll = wide_z("wtsapi32.dll");
+        let mut hmod = GetModuleHandleW(dll.as_ptr());
+        if hmod.is_null() {
+            hmod = LoadLibraryW(dll.as_ptr());
+        }
+        if hmod.is_null() {
+            return None;
+        }
+        let p_query = GetProcAddress(hmod, c"WTSQuerySessionInformationW".as_ptr());
+        let p_free = GetProcAddress(hmod, c"WTSFreeMemory".as_ptr());
+        if p_query.is_null() || p_free.is_null() {
+            None
+        } else {
+            Some((
+                std::mem::transmute::<*const c_void, WtsQuerySessionInfoWFn>(p_query),
+                std::mem::transmute::<*const c_void, WtsFreeMemoryFn>(p_free),
+            ))
+        }
+    });
+    let Some((query_fn, free_fn)) = fns else {
+        return false;
+    };
+    unsafe {
+        let mut buf: *mut u16 = ptr::null_mut();
+        let mut bytes: u32 = 0;
+        let ok = query_fn(
+            ptr::null_mut(),
+            WTS_CURRENT_SESSION,
+            WTS_CONNECT_STATE,
+            &mut buf,
+            &mut bytes,
+        );
+        if ok == 0 || buf.is_null() {
+            return false;
+        }
+        let state = if bytes as usize >= size_of::<i32>() {
+            *(buf as *const i32)
+        } else {
+            -1
+        };
+        free_fn(buf.cast::<c_void>());
+        state == WTS_DISCONNECTED
+    }
+}
+
+fn is_current_session_wts_disconnected() -> bool {
+    let now_ms = win_monotonic_ms();
+    let prev_ms = WIN_WTS_DISCONNECTED_CACHE_MS.load(Ordering::Acquire);
+    if prev_ms > 0 && now_ms.saturating_sub(prev_ms) < 48 {
+        return WIN_WTS_DISCONNECTED_CACHE_VAL.load(Ordering::Acquire);
+    }
+    let disconnected = query_current_session_wts_disconnected_uncached();
+    WIN_WTS_DISCONNECTED_CACHE_VAL.store(disconnected, Ordering::Release);
+    WIN_WTS_DISCONNECTED_CACHE_MS.store(now_ms.max(1), Ordering::Release);
+    disconnected
+}
+
+fn handle_win_wts_disconnected_state(context: &str) {
+    static LAST_WARN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_REATTACH_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now_ms = win_monotonic_ms().max(1);
+    let has_ctrl = WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire);
+
+    let prev_warn = LAST_WARN_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev_warn) >= 5_000
+        && LAST_WARN_MS
+            .compare_exchange(prev_warn, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+    {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "win.session",
+            &format!(
+                "Session is WTSDisconnected ({context}, has_remote_controller={has_ctrl}) — not UAC Secure Desktop"
+            ),
+        );
+    }
+
+    if !has_ctrl {
+        return;
+    }
+
+    let prev_reattach = LAST_REATTACH_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev_reattach) >= 3_500
+        && LAST_REATTACH_MS
+            .compare_exchange(prev_reattach, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+    {
+        match crate::win_service::request_reattach_disconnected_session_to_console() {
+            Ok(()) => {
+                WIN_WTS_DISCONNECTED_CACHE_MS.store(0, Ordering::Release);
+                WIN_SECURE_DESK_CACHE_MS.store(0, Ordering::Release);
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "win.session",
+                    &format!("Requested console reattach for disconnected session ({context})"),
+                );
+            }
+            Err(err) => {
+                let elevated = is_process_elevated_win32();
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "win.session",
+                    &format!(
+                        "Console reattach request failed ({context}, elevated={elevated}): {err}"
+                    ),
+                );
+                if elevated {
+                    crate::win_service::nudge_ensure_uac_service_async();
+                }
+            }
+        }
+    }
+}
 
 fn is_secure_desktop_active_cached() -> bool {
     let now_ms = win_monotonic_ms();
@@ -12212,6 +12475,15 @@ pub fn dispatch_input(
         }
     }
     if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
+        if is_current_session_wts_disconnected() {
+            if !WIN_INPUT_WAS_SECURE_DESKTOP.load(Ordering::Acquire) {
+                let _ = release_all_modifiers_with_state(None);
+            }
+            state.last_buttons = 0;
+            state.held_modifier_mask = 0;
+            handle_win_wts_disconnected_state("dispatch_input");
+            return Ok(());
+        }
         if is_secure_desktop_active_cached() {
             if !WIN_INPUT_WAS_SECURE_DESKTOP.swap(true, Ordering::SeqCst) {
                 let _ = release_all_modifiers_with_state(None);
@@ -18273,5 +18545,23 @@ mod win_unit_tests {
         // 4. Transition back to HW pointer restores HW pointer state.
         let (hw, baked) = update_dxgi_cursor_visibility(&mut saw_hw, &mut sw_obs, 300, true, true, false);
         assert!(saw_hw && !sw_obs && hw && !baked);
+    }
+
+    #[test]
+    fn rdp_display_adapter_filter_excludes_rdp_and_preserves_mttvdd() {
+        assert!(is_win_rdp_display_adapter_name("microsoft remote display adapter"));
+        assert!(is_win_rdp_display_adapter_name("Microsoft Remote Display Adapter"));
+        assert!(is_win_rdp_display_adapter_name("rdpudd chained dd"));
+        assert!(is_win_rdp_display_adapter_name("rdpdd"));
+
+        assert!(!is_win_rdp_display_adapter_name("mttvdd"));
+        assert!(!is_win_rdp_display_adapter_name("Virtual Display Driver"));
+        assert!(!is_win_rdp_display_adapter_name("parsec virtual display adapter"));
+        assert!(!is_win_rdp_display_adapter_name("sudovda"));
+        assert!(!is_win_rdp_display_adapter_name("nvidia geforce rtx 4090"));
+
+        assert!(is_mtt_vdd_adapter_string("MttVDD"));
+        assert!(is_mtt_vdd_adapter_string("Virtual Display Driver"));
+        assert!(!is_mtt_vdd_adapter_string("Microsoft Remote Display Adapter"));
     }
 }

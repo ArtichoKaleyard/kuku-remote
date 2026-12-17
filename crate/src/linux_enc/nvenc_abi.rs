@@ -43,6 +43,13 @@ pub(crate) const NV_ENC_PRESET_P1_GUID: Guid = Guid {
     data4: [0x80, 0xc7, 0x29, 0x88, 0x71, 0x59, 0x0e, 0xbf],
 };
 
+pub(crate) const NV_ENC_PRESET_LOW_LATENCY_HP_GUID: Guid = Guid {
+    data1: 0x6708_2a44,
+    data2: 0x4bad,
+    data3: 0x48fa,
+    data4: [0x98, 0xea, 0x93, 0x05, 0x6d, 0x15, 0x0a, 0x58],
+};
+
 pub(crate) const NV_ENC_H264_PROFILE_HIGH_GUID: Guid = Guid {
     data1: 0xe7cb_c309,
     data2: 0x4f7a,
@@ -240,7 +247,9 @@ impl NvencApiProfile {
 pub(crate) const NV_ENC_DEVICE_TYPE_CUDA: u32 = 0x1;
 pub(crate) const NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR: u32 = 0x1;
 pub(crate) const NV_ENC_INPUT_IMAGE: u32 = 0x0;
+pub(crate) const NV_ENC_BUFFER_FORMAT_UNDEFINED: u32 = 0x0000_0000;
 pub(crate) const NV_ENC_BUFFER_FORMAT_NV12: u32 = 0x0000_0001;
+pub(crate) const NV_ENC_TUNING_INFO_UNDEFINED: u32 = 0;
 pub(crate) const NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY: u32 = 3;
 
 pub(crate) const NV_ENC_PARAMS_RC_CBR: u32 = 0x2;
@@ -453,6 +462,21 @@ impl Default for NvEncPresetConfig {
     }
 }
 
+impl NvEncPresetConfig {
+    /// Initializes both the outer `NV_ENC_PRESET_CONFIG.version` and the nested
+    /// `preset_cfg.version` (`NV_ENC_CONFIG_VER`) required by `nvEncGetEncodePresetConfigEx`.
+    pub(crate) fn new_for_profile(profile: NvencApiProfile) -> Self {
+        Self {
+            version: profile.preset_config_ver(),
+            preset_cfg: NvEncConfig {
+                version: profile.config_ver(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct NvEncInitializeParams {
@@ -485,6 +509,47 @@ impl Default for NvEncInitializeParams {
     fn default() -> Self {
         // SAFETY: All-zero representation is valid for this POD C struct.
         unsafe { std::mem::zeroed() }
+    }
+}
+
+impl NvEncInitializeParams {
+    /// Builds `NV_ENC_INITIALIZE_PARAMS` for CUDA input sessions.
+    ///
+    /// Per `nvEncodeAPI.h`, `bufferFormat` on `NV_ENC_INITIALIZE_PARAMS` is DX12-only (and
+    /// `reserved[0]` in v11.1), so CUDA sessions keep `buffer_format = NV_ENC_BUFFER_FORMAT_UNDEFINED`
+    /// while declaring `NV_ENC_BUFFER_FORMAT_NV12` on `NvEncRegisterResource`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_cuda(
+        profile: NvencApiProfile,
+        encode_guid: Guid,
+        preset_guid: Guid,
+        tuning_info: u32,
+        width: u32,
+        height: u32,
+        fps: u32,
+        max_encode_width: u32,
+        max_encode_height: u32,
+        encode_config: *mut NvEncConfig,
+    ) -> Self {
+        Self {
+            version: profile.init_params_ver(),
+            encode_guid,
+            preset_guid,
+            encode_width: width,
+            encode_height: height,
+            dar_width: width,
+            dar_height: height,
+            frame_rate_num: fps,
+            frame_rate_den: 1,
+            enable_encode_async: 0,
+            enable_ptd: 1,
+            encode_config,
+            max_encode_width,
+            max_encode_height,
+            tuning_info,
+            buffer_format: NV_ENC_BUFFER_FORMAT_UNDEFINED,
+            ..Default::default()
+        }
     }
 }
 
@@ -1018,5 +1083,40 @@ mod tests {
         assert!(is_session_limit_error(NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY));
         assert!(!is_session_limit_error(NV_ENC_ERR_NO_ENCODE_DEVICE));
         assert!(!is_session_limit_error(NV_ENC_ERR_INVALID_VERSION));
+    }
+
+    #[test]
+    fn nvenc_preset_config_and_cuda_init_params_populate_nested_versions() {
+        for profile in [NvencApiProfile::V11_1, NvencApiProfile::V12_0] {
+            let mut preset = NvEncPresetConfig::new_for_profile(profile);
+            assert_eq!(preset.version, profile.preset_config_ver());
+            assert_eq!(
+                preset.preset_cfg.version,
+                profile.config_ver(),
+                "nested preset_cfg.version must be NV_ENC_CONFIG_VER, never 0"
+            );
+
+            let init = NvEncInitializeParams::new_cuda(
+                profile,
+                NV_ENC_CODEC_H264_GUID,
+                NV_ENC_PRESET_P1_GUID,
+                NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+                1920,
+                1080,
+                60,
+                2560,
+                1440,
+                &raw mut preset.preset_cfg,
+            );
+            assert_eq!(init.version, profile.init_params_ver());
+            assert_eq!(init.preset_guid, NV_ENC_PRESET_P1_GUID);
+            assert_eq!(init.tuning_info, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY);
+            assert_eq!(init.buffer_format, NV_ENC_BUFFER_FORMAT_UNDEFINED);
+            assert_eq!(init.encode_width, 1920);
+            assert_eq!(init.encode_height, 1080);
+            assert_eq!(init.frame_rate_num, 60);
+            assert_eq!(init.frame_rate_den, 1);
+            assert_eq!(init.enable_ptd, 1);
+        }
     }
 }

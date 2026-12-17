@@ -254,6 +254,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         ret.put("accessibilityEnabled", a11yNow)
         ret.put("accessibilityBound", svc != null)
         ret.put("accessibilitySettingOn", a11ySettingOn)
+        ret.put("allFilesAccessGranted", OemKeepAliveHelper.isAllFilesAccessGranted(activity))
         ret.put("restrictedSettingsLikely", OemKeepAliveHelper.isRestrictedSettingsLikely(activity))
         ret.put("harmonyOsCompat", OemKeepAliveHelper.isHarmonyOsCompat())
         OemKeepAliveHelper.getHarmonyOsVersion()?.let { ver ->
@@ -841,6 +842,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
             "battery" -> OemKeepAliveHelper.requestIgnoreBatteryOptimizations(activity)
             "autostart" -> OemKeepAliveHelper.openOemAutoStartSettings(activity)
             "harmony_pure_mode" -> OemKeepAliveHelper.openHarmonyPureModeSettings(activity)
+            "all_files" -> OemKeepAliveHelper.openAllFilesAccessSettings(activity)
             else -> OemKeepAliveHelper.openAccessibilitySettings(activity)
         }
         val ret = JSObject()

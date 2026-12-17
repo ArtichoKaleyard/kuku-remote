@@ -6,6 +6,12 @@
 //! pure-Rust Exp-Golomb packed headers, and supports per-frame `VAEncMiscParameter` bitrate/FPS/QP
 //! updates and 1-frame instantaneous IDR with zero FFmpeg dependency.
 
+#[cfg(any(all(target_os = "linux", not(target_env = "musl")), test))]
+#[inline]
+pub(crate) fn compute_vaapi_gop_len(fps: u32) -> u32 {
+    fps.clamp(5, 144).saturating_mul(10).clamp(120, 600)
+}
+
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
 pub(crate) mod imp {
     use std::ffi::c_void;
@@ -45,6 +51,7 @@ pub(crate) mod imp {
         build_h264_slice_header_nal, build_h264_sps_nal, h264_level_idc_for_dims,
     };
     use super::super::{EncodedAccessUnit, LinuxBackendKind, LinuxEncodeParams, LinuxVideoEncoderBackend};
+    use super::compute_vaapi_gop_len;
 
     const LOG2_MAX_FRAME_NUM_MINUS4: u32 = 4; // MaxFrameNum = 256
 
@@ -485,7 +492,7 @@ pub(crate) mod imp {
             let even_h = (params.height & !1).clamp(16, 4096);
             let eff_fps = params.fps.clamp(5, 144);
             let eff_bps = params.bitrate_bps.clamp(150_000, 100_000_000);
-            let gop_len = eff_fps.saturating_mul(10).clamp(120, 600);
+            let gop_len = compute_vaapi_gop_len(eff_fps);
             let nv12_len = (even_w as usize) * (even_h as usize) * 3 / 2;
 
             let mut enc = Self {
@@ -975,7 +982,7 @@ pub(crate) mod imp {
                 }
             }
 
-            if self.rc_dirty || self.frame_idx == 0 {
+            if self.rc_dirty || is_idr || self.frame_idx == 0 {
                 let _ = VA_RC_FLAG_RESET;
                 let (min_qp, max_qp) = self
                     .qp_bounds
@@ -1185,7 +1192,7 @@ pub(crate) mod imp {
             let eff = fps.clamp(5, 144);
             if eff != self.fps {
                 self.fps = eff;
-                self.gop_len = eff.saturating_mul(10).clamp(120, 600);
+                self.gop_len = compute_vaapi_gop_len(eff);
                 self.rc_dirty = true;
             }
             Ok(())
@@ -1218,6 +1225,45 @@ pub(crate) mod imp {
             self.prev_ref_pic = None;
             self.rc_dirty = true;
             self.allocate_pipeline_objects(even_w, even_h)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::vaapi_abi::{
+        H264_VUI_FIXED_NUM_UNITS_IN_TICK, H264_VUI_FIXED_TIME_SCALE, VaEncSeqParamH264Raw,
+        VaH264ProfileChoice, build_h264_sps_nal, h264_level_idc_for_dims,
+    };
+    use super::compute_vaapi_gop_len;
+
+    #[test]
+    fn vaapi_live_fps_shift_updates_gop_while_keeping_sps_invariant() {
+        let level_idc = h264_level_idc_for_dims(1920, 1080);
+        let (initial_sps, initial_bits) =
+            build_h264_sps_nal(VaH264ProfileChoice::High, level_idc, 1920, 1080, 60, 4);
+        let mut initial_seq = VaEncSeqParamH264Raw::default();
+        initial_seq.configure(level_idc, compute_vaapi_gop_len(60), 8_000_000, 1920, 1080, 60, 4);
+
+        for fps in [5u32, 15, 30, 60, 120, 144] {
+            let gop = compute_vaapi_gop_len(fps);
+            assert!((120..=600).contains(&gop));
+            let (sps, bits) =
+                build_h264_sps_nal(VaH264ProfileChoice::High, level_idc, 1920, 1080, fps, 4);
+            assert_eq!(sps, initial_sps);
+            assert_eq!(bits, initial_bits);
+
+            let mut seq = VaEncSeqParamH264Raw::default();
+            seq.configure(level_idc, gop, 8_000_000, 1920, 1080, fps, 4);
+            assert_eq!(seq.bytes[1088..1116], initial_seq.bytes[1088..1116]);
+            assert_eq!(
+                u32::from_ne_bytes(seq.bytes[1108..1112].try_into().unwrap()),
+                H264_VUI_FIXED_NUM_UNITS_IN_TICK
+            );
+            assert_eq!(
+                u32::from_ne_bytes(seq.bytes[1112..1116].try_into().unwrap()),
+                H264_VUI_FIXED_TIME_SCALE
+            );
         }
     }
 }

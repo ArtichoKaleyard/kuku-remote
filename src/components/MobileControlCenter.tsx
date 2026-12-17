@@ -716,9 +716,11 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     val: number,
     curPreset: StreamQualityPreset
   ): StreamQualityPreset => {
-    if (curPreset === "original" || val >= 32) return "original";
-    if (curPreset === "p4k" || curPreset === "ultra" || val >= 24) return "p4k";
-    if (curPreset === "p2k" || val > 12) return "p2k";
+    if (curPreset === "original" || val >= 36) return "original";
+    if (curPreset === "p4k" || curPreset === "ultra" || val >= 28) return "p4k";
+    if (curPreset === "p3k" || val >= 22) return "p3k";
+    if (curPreset === "p2k" || val > 14) return "p2k";
+    if (curPreset === "p15k" || val > 9) return "p15k";
     if (val > 5) return "p1080";
     return "p720";
   };
@@ -741,10 +743,18 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     ? isDirectTransport
       ? 32.0
       : 24.0
+    : qualityPreset === "p3k"
+    ? isDirectTransport
+      ? 26.0
+      : 19.0
     : qualityPreset === "p2k"
     ? isDirectTransport
       ? 20.0
       : 15.0
+    : qualityPreset === "p15k"
+    ? isDirectTransport
+      ? 16.0
+      : 11.0
     : qualityPreset === "p1080" || qualityPreset === "balanced"
     ? isDirectTransport
       ? 12.0
@@ -779,8 +789,12 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
       ? t("kuku.qOriginal")
       : qualityPreset === "p4k" || qualityPreset === "ultra"
       ? "4K"
+      : qualityPreset === "p3k"
+      ? "3K"
       : qualityPreset === "p2k"
       ? "2K"
+      : qualityPreset === "p15k"
+      ? "1.5K"
       : qualityPreset === "p1080" || qualityPreset === "balanced"
       ? "1080P"
       : qualityPreset === "p720" ||
@@ -2068,7 +2082,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 <div
                   style={{
                     display: "grid",
-                    gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+                    gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
                     gap: 6,
                   }}
                 >
@@ -2093,9 +2107,19 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       active: qualityPreset === "p1080" || qualityPreset === "balanced",
                     },
                     {
+                      label: t("kuku.q15k"),
+                      preset: "p15k" as StreamQualityPreset,
+                      active: qualityPreset === "p15k",
+                    },
+                    {
                       label: t("kuku.q2k"),
                       preset: "p2k" as StreamQualityPreset,
                       active: qualityPreset === "p2k",
+                    },
+                    {
+                      label: t("kuku.q3k"),
+                      preset: "p3k" as StreamQualityPreset,
+                      active: qualityPreset === "p3k",
                     },
                     {
                       label: t("kuku.q4k"),
@@ -2115,7 +2139,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                         type="button"
                         aria-pressed={isSelected}
                         className={`kr-kuku-seg-btn ${isSelected ? "active" : ""}`}
-                        style={{ height: 34, fontSize: 12 }}
+                        style={{ height: 34, fontSize: 12, padding: "0 4px" }}
                         onClick={() => onApplyStreamQuality(opt.preset, null)}
                       >
                         {opt.label}

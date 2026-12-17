@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>KuKu 远程（KuKu Remote）需要“屏幕录制”权限以采集并共享当前 Mac 屏幕画面与系统音频。KuKu Remote requires Screen Recording access to capture and share your Mac screen and system audio during remote sessions.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>KuKu 远程（KuKu Remote）需要“系统音频录制”权限以在远程控制会话中采集并传输当前 Mac 的系统音频。KuKu Remote requires System Audio Recording access to capture and stream system audio during remote control sessions.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>KuKu 远程（KuKu Remote）需要辅助功能与自动化控制权限以在远程会话中响应键鼠操作。KuKu Remote requires Automation and Apple Events access to relay remote keyboard and mouse control.</string>
+</dict>
+</plist>

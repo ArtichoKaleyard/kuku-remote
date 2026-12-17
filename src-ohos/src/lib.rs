@@ -13,6 +13,7 @@
 
 pub mod agent_backend;
 pub mod mcp_host;
+#[cfg(feature = "cloud")]
 pub mod qr_auth;
 
 use std::collections::{HashMap, VecDeque};
@@ -26,37 +27,48 @@ use agent_backend::{
     OhosAgentHostBackend, OhosDisplayTarget, OhosInputInjectFn, OhosRequestKeyframeFn,
 };
 use kuku_core::{BUILTIN_PROFILES, InputDomainEvent, TouchSlotCommand, builtin_profile};
+#[cfg(feature = "cloud")]
 use kuku_proto::{
-    AndroidApkFlavor, CloudLoginRequest, CloudLoginResponse, CloudRegisterRequest,
-    DEFAULT_DISCOVERY_UDP_PORT, DEFAULT_KRP_PORT, DEFAULT_OFFICIAL_CLOUD_URL, DeviceMeshLease,
-    DeviceTrustMode, EntitlementPolicy, KrpRpcMessage, KrpRpcRequest, MeshDeviceRegistration,
-    MeshNodeSummary, NavActionCode, RemoteAppEntry, RemoteAppLaunchUri, RemoteFileEntry,
-    RemoteFilesListing, RemoteNodeKind, RemoteTargetSummary, SelfHostedRelayNode,
-    TransportPathKind, VideoFrameAck, VideoFrameCodec, account_hint_for_user,
+    CloudLoginRequest, CloudLoginResponse, CloudRegisterRequest, DEFAULT_OFFICIAL_CLOUD_URL,
+    DeviceTrustMode, MeshDeviceRegistration,
+};
+use kuku_proto::{
+    AndroidApkFlavor, DEFAULT_DISCOVERY_UDP_PORT, DEFAULT_KRP_PORT, DeviceMeshLease,
+    EntitlementPolicy, KrpRpcMessage, KrpRpcRequest, MeshNodeSummary, NavActionCode,
+    RemoteAppEntry, RemoteAppLaunchUri, RemoteFileEntry, RemoteFilesListing, RemoteNodeKind,
+    RemoteTargetSummary, SelfHostedRelayNode, TransportPathKind, VideoFrameAck, VideoFrameCodec,
+    account_hint_for_user,
 };
 use kuku_remote::frame_ws::{ClientsMap, FrameWsTicketStore, spawn_frame_ws_server_on_handle};
 use kuku_remote::shortcut::RemoteShortcutRequest;
+#[cfg(feature = "cloud")]
 use kuku_remote::{
-    AppUpdateCheckView, CloudClient, CloudMeshHandle, DiscoveredPeer, KrpRemoteClient,
-    OFFICIAL_RELAY_OVERRIDE_ID, PersistedCloudSession, PrivateNodeAnnounceMeta, RemoteHostBackend,
-    SELF_HOSTED_FALLBACK_CONSENT_PREFIX, StandbySelfHostedConfig, base64_decode, base64_encode,
-    cached_private_node_peers, cancel_pending_auth, clear_cloud_session, clear_standby_self_hosted,
-    connect_self_hosted_room_relay_only, decode_relay_bundle_code, detect_local_lan_ips,
-    encode_relay_bundle_code, init_cloud_authority_cache_dir, init_global_controller_identity,
-    init_global_pinned_hosts, init_network_profile_cache, invalidate_udp_preflight_cache,
-    is_sealed_secret_at_rest, list_private_node_peers, load_cloud_session,
-    load_relay_sync_passphrase, load_self_hosted_relays, load_standby_self_hosted,
-    normalize_relay_connection_mode, normalize_relay_link_mode, normalize_self_hosted_relay_node,
-    now_epoch_ms, open_secret_at_rest, probe_direct_p2p_only_with_self_hosted,
-    probe_private_node_connection, remove_global_pinned_host_key, reset_network_transports,
-    save_cloud_session, save_relay_sync_passphrase, save_self_hosted_relays,
-    save_standby_self_hosted, scan_lan_peers, seal_secret_at_rest, set_active_cloud_lease,
-    set_auth_pending_notifier, set_prefer_official_relay_only, smart_connect_mesh_node,
-    smart_connect_mesh_node_with_fallback_consent, smart_connect_self_hosted_peer,
-    spawn_cloud_mesh_agent, spawn_private_node_standby_worker, submit_pending_auth, zeroize_bytes,
-    zeroize_string,
+    AppUpdateCheckView, CloudClient, CloudMeshHandle, PersistedCloudSession, clear_cloud_session,
+    init_cloud_authority_cache_dir, is_mobile_mesh_target, load_cloud_session,
+    probe_direct_p2p_only_with_self_hosted, save_cloud_session, set_active_cloud_lease,
+    smart_connect_mesh_node, smart_connect_mesh_node_with_fallback_consent, spawn_cloud_mesh_agent,
+};
+#[cfg(not(feature = "cloud"))]
+use kuku_remote::{probe_direct_p2p_local, smart_connect_local_peer};
+#[cfg(feature = "cloud")]
+use kuku_remote::SELF_HOSTED_FALLBACK_CONSENT_PREFIX;
+use kuku_remote::{
+    DiscoveredPeer, KrpRemoteClient, OFFICIAL_RELAY_OVERRIDE_ID, PrivateNodeAnnounceMeta,
+    RemoteHostBackend, SelfHostedRelayProbeResult, SelfHostedStandbyLiveState,
+    StandbySelfHostedConfig, base64_decode, base64_encode, cancel_pending_auth, clear_standby_self_hosted, connect_self_hosted_room_relay_only,
+    decode_relay_bundle_code, detect_local_lan_ips, encode_relay_bundle_code,
+    init_global_controller_identity, init_global_pinned_hosts, init_network_profile_cache,
+    invalidate_udp_preflight_cache, is_sealed_secret_at_rest, load_relay_sync_passphrase,
+    load_self_hosted_relays, load_standby_self_hosted, normalize_relay_connection_mode,
+    normalize_relay_link_mode, normalize_self_hosted_relay_node, now_epoch_ms, open_secret_at_rest,
+    probe_self_hosted_node, remove_global_pinned_host_key, reset_network_transports,
+    save_relay_sync_passphrase, save_self_hosted_relays, scan_lan_peers, seal_secret_at_rest,
+    set_auth_pending_notifier, set_prefer_official_relay_only,
+    smart_connect_self_hosted_peer_with_mode, spawn_private_node_standby_worker_with_telemetry,
+    submit_pending_auth, zeroize_bytes, zeroize_string,
 };
 use mcp_host::{OhosMcpState, read_mcp_audit_recent};
+#[cfg(feature = "cloud")]
 use qr_auth::ActiveOhosQrChallenge;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -317,13 +329,31 @@ pub struct ConnectedHostView {
     pub effective_encryption_mode: kuku_proto::DirectCipherMode,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct PrivateCloudStatusView {
     pub enabled: bool,
     pub ws_url: String,
     pub has_key: bool,
     pub peer_code: String,
     pub device_id: String,
+    #[serde(default)]
+    pub relay_node_id: Option<String>,
+    #[serde(default)]
+    pub node_name: Option<String>,
+    #[serde(default)]
+    pub connection_state: String,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub server_version: Option<String>,
+    #[serde(default)]
+    pub server_pubkey_hex: Option<String>,
+    #[serde(default)]
+    pub pubkey_pinned: bool,
+    #[serde(default)]
+    pub rtt_ms: Option<u32>,
+    #[serde(default)]
+    pub mobile_controller_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -380,19 +410,24 @@ pub struct OhosRemoteRuntime {
     connect_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     silent_upgrade_backoff: Mutex<HashMap<String, SilentUpgradeBackoffState>>,
     last_net_reset_nic_hash: AtomicU64,
+    #[cfg(feature = "cloud")]
     last_feedback_rev: AtomicU64,
     frame_ws_port: AtomicU16,
     frame_ws_tickets: FrameWsTicketStore,
     pub(crate) bookmarks: RwLock<Vec<SavedHostBookmark>>,
     account: RwLock<AccountSessionView>,
+    #[cfg(feature = "cloud")]
     cloud_handle: Mutex<Option<CloudMeshHandle>>,
+    #[cfg(feature = "cloud")]
     pub(crate) qr_challenge: Arc<Mutex<Option<ActiveOhosQrChallenge>>>,
     standby_sh_config: RwLock<Option<StandbySelfHostedConfig>>,
+    standby_sh_telemetry: Arc<RwLock<SelfHostedStandbyLiveState>>,
     standby_sh_shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     pending_launch: Mutex<Option<RemoteAppLaunchUri>>,
     pending_packages: Mutex<Vec<String>>,
     staged_uploads: Mutex<HashMap<String, PathBuf>>,
     pointer_locked: AtomicBool,
+    #[cfg(feature = "cloud")]
     #[allow(clippy::type_complexity)]
     cached_update_check: RwLock<Option<(String, String, AppUpdateCheckView, Instant)>>,
     pub(crate) events: Arc<OhosEventSink>,
@@ -686,20 +721,26 @@ pub(crate) fn save_bookmarks(dir: &Path, list: &[SavedHostBookmark]) {
     }
 }
 
+#[cfg(feature = "cloud")]
 fn load_account_metadata(dir: &Path) -> AccountSessionView {
+    #[cfg(feature = "cloud")]
     init_cloud_authority_cache_dir(dir);
     let acc: AccountSessionView = fs::read_to_string(dir.join(ACCOUNT_FILE))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
+    #[cfg(feature = "cloud")]
     set_active_cloud_lease(acc.lease.clone());
     acc
 }
 
 fn save_account_metadata(dir: &Path, acc: &AccountSessionView) {
     let _ = fs::create_dir_all(dir);
-    init_cloud_authority_cache_dir(dir);
-    set_active_cloud_lease(acc.lease.clone());
+    #[cfg(feature = "cloud")]
+    {
+        init_cloud_authority_cache_dir(dir);
+        set_active_cloud_lease(acc.lease.clone());
+    }
     if let Ok(raw) = serde_json::to_string_pretty(acc) {
         let _ = fs::write(dir.join(ACCOUNT_FILE), raw);
     }
@@ -788,17 +829,94 @@ fn save_ui_preferences(
     cur
 }
 
-fn ohos_standby_cfg_to_relay_node(cfg: StandbySelfHostedConfig) -> SelfHostedRelayNode {
-    SelfHostedRelayNode {
-        id: "private-cloud".to_owned(),
-        name: "Private Cloud".to_owned(),
-        ws_url: cfg.ws_url,
-        access_token: cfg.access_token,
-        server_pubkey_hex: None,
-        connection_mode: None,
-        link_mode: None,
-        updated_at_ms: 0,
+fn ohos_relay_node_to_standby_cfg(
+    device_id: &str,
+    node: &SelfHostedRelayNode,
+) -> Option<StandbySelfHostedConfig> {
+    let clean_ws = kuku_proto::normalize_private_node_ws_url(&node.ws_url).ok()?;
+    let clean_key =
+        kuku_proto::validate_self_hosted_access_key(node.access_token.as_deref()).ok()?;
+    Some(StandbySelfHostedConfig {
+        ws_url: clean_ws,
+        room_id: kuku_proto::derive_peer_code(device_id),
+        access_token: Some(clean_key),
+        relay_node_id: Some(node.id.clone()),
+        server_pubkey_hex: node.server_pubkey_hex.clone(),
+        connection_mode: node.connection_mode.clone(),
+    })
+}
+
+fn ohos_migrate_legacy_standby_into_relays(dir: &Path) {
+    let Some(legacy) = load_standby_self_hosted(dir) else {
+        return;
+    };
+    if let Ok(clean_ws) = kuku_proto::normalize_private_node_ws_url(&legacy.ws_url) {
+        let now_ms = now_epoch_ms();
+        let mut list = load_self_hosted_relays(dir);
+        let existing_id = list
+            .iter()
+            .find(|n| {
+                kuku_proto::normalize_private_node_ws_url(&n.ws_url)
+                    .ok()
+                    .as_deref()
+                    == Some(clean_ws.as_str())
+            })
+            .map(|n| n.id.clone());
+        let target_id = if let Some(eid) = existing_id {
+            if let Some(entry) = list.iter_mut().find(|n| n.id == eid)
+                && entry
+                    .access_token
+                    .as_deref()
+                    .is_none_or(|t| t.trim().is_empty())
+                && legacy
+                    .access_token
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty())
+            {
+                entry.access_token = legacy.access_token.clone();
+                entry.updated_at_ms = now_ms;
+                let _ = save_self_hosted_relays(dir, &list);
+            }
+            eid
+        } else {
+            let new_id = format!("sh-migrated-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+            list.push(SelfHostedRelayNode {
+                id: new_id.clone(),
+                name: clean_ws.clone(),
+                ws_url: clean_ws,
+                access_token: legacy.access_token.clone(),
+                server_pubkey_hex: legacy.server_pubkey_hex.clone(),
+                connection_mode: legacy.connection_mode.clone(),
+                link_mode: None,
+                updated_at_ms: now_ms,
+            });
+            let _ = save_self_hosted_relays(dir, &list);
+            new_id
+        };
+        let prefs = load_ui_preferences(dir);
+        let pref_empty = prefs
+            .preferred_self_hosted_relay_id
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(|s| s.is_empty() || s == "private-cloud");
+        if pref_empty {
+            let _ = save_ui_preferences(
+                dir,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&target_id),
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+        }
     }
+    clear_standby_self_hosted(dir);
 }
 
 fn ohos_upsert_self_hosted_relay_nodes(
@@ -858,43 +976,54 @@ fn to_connected_host_view(cli: &Arc<KrpRemoteClient>) -> ConnectedHostView {
 }
 
 fn hydrate_account_from_disk(dir: &Path, device_id: &str) -> AccountSessionView {
-    let mut account = load_account_metadata(dir);
-    account.device_id = device_id.to_owned();
-    if account.trust_mode == "temporary" {
-        clear_cloud_session(dir);
-        account = AccountSessionView {
+    #[cfg(not(feature = "cloud"))]
+    {
+        let _ = dir;
+        AccountSessionView {
             device_id: device_id.to_owned(),
             ..AccountSessionView::default()
-        };
-        save_account_metadata(dir, &account);
-    }
-    if let Some(saved) = load_cloud_session(dir) {
-        let refresh_opt = Some(saved.refresh_token.clone()).filter(|s| !s.is_empty());
-        if saved.lease.is_valid_at(now_epoch_ms()) {
-            account.signed_in = true;
-            account.user_id = Some(saved.lease.user_id.clone());
-            account.email = Some(saved.lease.email.clone());
-            if account
-                .display_name
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
-            {
-                account.display_name = Some(saved.lease.display_name.clone());
-            }
-            account.cloud_url = Some(saved.cloud_base_url);
-            account.access_token = Some(saved.access_token);
-            account.refresh_token = refresh_opt;
-            account.policy = saved.lease.policy.clone();
-            account.lease = Some(saved.lease);
-            set_active_cloud_lease(account.lease.clone());
-        } else if refresh_opt.is_some() {
-            account.signed_in = false;
-            account.email = Some(saved.lease.email);
-            account.cloud_url = Some(saved.cloud_base_url);
-            account.refresh_token = refresh_opt;
         }
     }
-    account
+    #[cfg(feature = "cloud")]
+    {
+        let mut account = load_account_metadata(dir);
+        account.device_id = device_id.to_owned();
+        if account.trust_mode == "temporary" {
+            clear_cloud_session(dir);
+            account = AccountSessionView {
+                device_id: device_id.to_owned(),
+                ..AccountSessionView::default()
+            };
+            save_account_metadata(dir, &account);
+        }
+        if let Some(saved) = load_cloud_session(dir) {
+            let refresh_opt = Some(saved.refresh_token.clone()).filter(|s| !s.is_empty());
+            if saved.lease.is_valid_at(now_epoch_ms()) {
+                account.signed_in = true;
+                account.user_id = Some(saved.lease.user_id.clone());
+                account.email = Some(saved.lease.email.clone());
+                if account
+                    .display_name
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty())
+                {
+                    account.display_name = Some(saved.lease.display_name.clone());
+                }
+                account.cloud_url = Some(saved.cloud_base_url);
+                account.access_token = Some(saved.access_token);
+                account.refresh_token = refresh_opt;
+                account.policy = saved.lease.policy.clone();
+                account.lease = Some(saved.lease);
+                set_active_cloud_lease(account.lease.clone());
+            } else if refresh_opt.is_some() {
+                account.signed_in = false;
+                account.email = Some(saved.lease.email);
+                account.cloud_url = Some(saved.cloud_base_url);
+                account.refresh_token = refresh_opt;
+            }
+        }
+        account
+    }
 }
 
 fn resolve_local_browse_dir(path: Option<&str>, files_dir: &Path) -> PathBuf {
@@ -910,6 +1039,7 @@ fn resolve_local_browse_dir(path: Option<&str>, files_dir: &Path) -> PathBuf {
     }
 }
 
+#[cfg(feature = "cloud")]
 type OhosMeshHostTuple = (
     u16,
     Vec<String>,
@@ -946,9 +1076,38 @@ impl OhosRemoteRuntime {
         let effective_name = resolve_device_name(&meta.files_dir, &meta.device_name);
         let bookmarks = load_bookmarks(&meta.files_dir);
         let account = hydrate_account_from_disk(&meta.files_dir, &device_id);
-        let standby_sh_config = load_standby_self_hosted(&meta.files_dir);
-        let has_sh =
-            standby_sh_config.is_some() || !load_self_hosted_relays(&meta.files_dir).is_empty();
+        ohos_migrate_legacy_standby_into_relays(&meta.files_dir);
+        let is_mobile_enforced = !meta.device_type.trim().eq_ignore_ascii_case("2in1")
+            && option_env!("KUKU_COMMUNITY_MOBILE_HOST_UNLOCKED") != Some("1");
+        let standby_sh_config = if is_mobile_enforced {
+            None
+        } else {
+            let list = load_self_hosted_relays(&meta.files_dir);
+            let prefs = load_ui_preferences(&meta.files_dir);
+            list.iter()
+                .find(|n| {
+                    prefs
+                        .preferred_self_hosted_relay_id
+                        .as_deref()
+                        .is_some_and(|p| p.trim() == n.id)
+                })
+                .or_else(|| {
+                    (prefs.preferred_self_hosted_relay_id.as_deref().map(str::trim)
+                        != Some(OFFICIAL_RELAY_OVERRIDE_ID))
+                    .then(|| {
+                        list.iter()
+                            .find(|n| {
+                                n.access_token
+                                    .as_deref()
+                                    .is_some_and(|t| !t.trim().is_empty())
+                            })
+                            .or_else(|| list.first())
+                    })
+                    .flatten()
+                })
+                .and_then(|n| ohos_relay_node_to_standby_cfg(&device_id, n))
+        };
+        let has_sh = standby_sh_config.is_some();
 
         let events = Arc::new(OhosEventSink::new());
         let agent_backend = Arc::new(OhosAgentHostBackend::new(
@@ -979,19 +1138,24 @@ impl OhosRemoteRuntime {
             connect_locks: Mutex::new(HashMap::new()),
             silent_upgrade_backoff: Mutex::new(HashMap::new()),
             last_net_reset_nic_hash: AtomicU64::new(compute_local_nic_hash_uncached()),
+            #[cfg(feature = "cloud")]
             last_feedback_rev: AtomicU64::new(0),
             frame_ws_port: AtomicU16::new(ws_port),
             frame_ws_tickets: tickets,
             bookmarks: RwLock::new(bookmarks),
             account: RwLock::new(account),
+            #[cfg(feature = "cloud")]
             cloud_handle: Mutex::new(None),
+            #[cfg(feature = "cloud")]
             qr_challenge: Arc::new(Mutex::new(None)),
             standby_sh_config: RwLock::new(standby_sh_config),
+            standby_sh_telemetry: Arc::new(RwLock::new(SelfHostedStandbyLiveState::default())),
             standby_sh_shutdown: Mutex::new(None),
             pending_launch: Mutex::new(None),
             pending_packages: Mutex::new(Vec::new()),
             staged_uploads: Mutex::new(HashMap::new()),
             pointer_locked: AtomicBool::new(false),
+            #[cfg(feature = "cloud")]
             cached_update_check: RwLock::new(None),
             events,
             agent_backend,
@@ -1151,6 +1315,7 @@ impl OhosRemoteRuntime {
         }
     }
 
+    #[cfg(feature = "cloud")]
     pub(crate) fn active_cloud_url(&self) -> String {
         self.account
             .read()
@@ -1160,6 +1325,7 @@ impl OhosRemoteRuntime {
             .unwrap_or_else(|| DEFAULT_OFFICIAL_CLOUD_URL.to_owned())
     }
 
+    #[cfg(feature = "cloud")]
     fn official_update_cloud_url(&self) -> String {
         let raw = self.active_cloud_url();
         let clean = raw.trim().trim_end_matches('/').to_ascii_lowercase();
@@ -1193,6 +1359,7 @@ impl OhosRemoteRuntime {
             .unwrap_or_default()
     }
 
+    #[cfg(feature = "cloud")]
     pub(crate) fn current_device_pubkey_hex(&self) -> String {
         self.device_pubkey_hex
             .read()
@@ -1211,11 +1378,14 @@ impl OhosRemoteRuntime {
     }
 
     pub(crate) fn snapshot_account(&self) -> AccountSessionView {
+        #[cfg(feature = "cloud")]
         let live_prefs = self
             .cloud_handle
             .lock()
             .ok()
             .and_then(|g| g.as_ref().and_then(CloudMeshHandle::latest_client_prefs_json));
+        #[cfg(not(feature = "cloud"))]
+        let live_prefs: Option<String> = None;
         let mut snap = self
             .account
             .read()
@@ -1232,29 +1402,35 @@ impl OhosRemoteRuntime {
         snap
     }
 
+    pub(crate) fn ohos_is_mobile_self_account_only_enforced(&self) -> bool {
+        self.node_kind() == RemoteNodeKind::HarmonyOsMobile
+            && option_env!("KUKU_COMMUNITY_MOBILE_HOST_UNLOCKED") != Some("1")
+    }
+
     pub(crate) fn resolve_preferred_self_hosted_relay(
         &self,
         explicit_relay_id: Option<&str>,
     ) -> Option<SelfHostedRelayNode> {
         let dir = self.current_files_dir();
         let sh_list = load_self_hosted_relays(&dir);
-        let standby_sh = self
-            .standby_sh_config
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-            .or_else(|| load_standby_self_hosted(&dir))
-            .map(ohos_standby_cfg_to_relay_node);
         let explicit_clean = explicit_relay_id.map(str::trim).filter(|s| !s.is_empty());
         if explicit_clean == Some(OFFICIAL_RELAY_OVERRIDE_ID) {
             return None;
         }
         if let Some(req_id) = explicit_clean {
-            if req_id == "private-cloud" && standby_sh.is_some() {
-                return standby_sh;
-            }
             if let Some(found) = sh_list.iter().find(|n| n.id == req_id).cloned() {
                 return Some(found);
+            }
+            if req_id == "private-cloud" {
+                return sh_list
+                    .iter()
+                    .find(|n| {
+                        n.access_token
+                            .as_deref()
+                            .is_some_and(|t| !t.trim().is_empty())
+                    })
+                    .cloned()
+                    .or_else(|| sh_list.first().cloned());
             }
         }
         let prefs = load_ui_preferences(&dir);
@@ -1266,13 +1442,10 @@ impl OhosRemoteRuntime {
         if pref_clean == Some(OFFICIAL_RELAY_OVERRIDE_ID) {
             return None;
         }
-        if let Some(pid) = pref_clean {
-            if pid == "private-cloud" && standby_sh.is_some() {
-                return standby_sh;
-            }
-            if let Some(found) = sh_list.iter().find(|n| n.id == pid).cloned() {
-                return Some(found);
-            }
+        if let Some(pid) = pref_clean
+            && let Some(found) = sh_list.iter().find(|n| n.id == pid).cloned()
+        {
+            return Some(found);
         }
         sh_list
             .iter()
@@ -1283,7 +1456,6 @@ impl OhosRemoteRuntime {
             })
             .cloned()
             .or_else(|| sh_list.first().cloned())
-            .or(standby_sh)
     }
 
     pub(crate) fn os_platform_tag(&self) -> String {
@@ -1313,23 +1485,63 @@ impl OhosRemoteRuntime {
     }
 
     fn current_private_cloud_status(&self) -> PrivateCloudStatusView {
-        let dir = self.current_files_dir();
         let dev_id = self.current_device_id();
-        let cfg = self
-            .standby_sh_config
+        let active_node = self.resolve_preferred_self_hosted_relay(None);
+        let telemetry = self
+            .standby_sh_telemetry
             .read()
             .ok()
-            .and_then(|g| g.clone())
-            .or_else(|| load_standby_self_hosted(&dir));
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mobile_controller_only = self.ohos_is_mobile_self_account_only_enforced();
+        let shield_paused = self.agent_backend.is_shield_paused();
+        let has_key = active_node
+            .as_ref()
+            .and_then(|n| n.access_token.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
+        let enabled = active_node.is_some() && has_key;
+        let pubkey_pinned = active_node
+            .as_ref()
+            .and_then(|n| n.server_pubkey_hex.as_deref())
+            .is_some_and(|s| !s.trim().is_empty());
+        let connection_state = if active_node.is_none() {
+            "disabled"
+        } else if mobile_controller_only {
+            "mobile_controller_only"
+        } else if shield_paused {
+            "paused_shield"
+        } else if !has_key {
+            "degraded"
+        } else if telemetry.signal_online || telemetry.announce_ok {
+            "online"
+        } else if telemetry.last_error.is_some() {
+            "degraded"
+        } else {
+            "connecting"
+        }
+        .to_owned();
         PrivateCloudStatusView {
-            enabled: cfg.is_some(),
-            ws_url: cfg.as_ref().map(|c| c.ws_url.clone()).unwrap_or_default(),
-            has_key: cfg
+            enabled,
+            ws_url: active_node
                 .as_ref()
-                .and_then(|c| c.access_token.as_deref())
-                .is_some_and(|s| !s.trim().is_empty()),
+                .map(|n| n.ws_url.clone())
+                .unwrap_or_default(),
+            has_key,
             peer_code: kuku_proto::derive_peer_code(&dev_id),
             device_id: dev_id,
+            relay_node_id: active_node.as_ref().map(|n| n.id.clone()),
+            node_name: active_node.as_ref().map(|n| n.name.clone()),
+            connection_state,
+            last_error: telemetry.last_error,
+            server_version: telemetry.server_version,
+            server_pubkey_hex: telemetry.server_pubkey_hex.or_else(|| {
+                active_node
+                    .as_ref()
+                    .and_then(|n| n.server_pubkey_hex.clone())
+            }),
+            pubkey_pinned,
+            rtt_ms: telemetry.rtt_ms,
+            mobile_controller_only,
         }
     }
 
@@ -1339,40 +1551,47 @@ impl OhosRemoteRuntime {
         {
             let _ = prev.send(true);
         }
-        let dir = self.current_files_dir();
-        let cfg_opt = self
-            .standby_sh_config
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-            .or_else(|| load_standby_self_hosted(&dir));
-        let any_sh = cfg_opt.is_some() || !load_self_hosted_relays(&dir).is_empty();
-        self.agent_backend.set_self_hosted_enforced(any_sh);
-
-        let has_cloud_lease = self
-            .account
-            .read()
-            .ok()
-            .is_some_and(|a| a.lease.is_some());
-        if !has_cloud_lease {
-            if let Some(ref cfg) = cfg_opt {
-                let key = cfg.access_token.as_deref().map(str::trim).unwrap_or("");
-                self.agent_backend.set_bound_user_id(if key.is_empty() {
-                    None
-                } else {
-                    Some(kuku_proto::private_node_scope_id(Some(key)))
-                });
-            } else {
-                self.agent_backend.set_bound_user_id(None);
+        let dev_id = self.current_device_id();
+        let active_node = self.resolve_preferred_self_hosted_relay(None);
+        if self.ohos_is_mobile_self_account_only_enforced() {
+            self.agent_backend.set_self_hosted_enforced(false);
+            if let Ok(mut g) = self.standby_sh_config.write() {
+                *g = None;
             }
+            if let Ok(mut t) = self.standby_sh_telemetry.write() {
+                *t = SelfHostedStandbyLiveState {
+                    last_error: active_node
+                        .as_ref()
+                        .map(|_| "官方手机端仅支持作为自建中继控制端；受控端请登录同账号".to_owned()),
+                    server_pubkey_hex: active_node
+                        .as_ref()
+                        .and_then(|n| n.server_pubkey_hex.clone()),
+                    ..Default::default()
+                };
+            }
+            return;
         }
+
+        let cfg_opt = active_node
+            .as_ref()
+            .and_then(|n| ohos_relay_node_to_standby_cfg(&dev_id, n));
+        if let Ok(mut g) = self.standby_sh_config.write() {
+            *g = cfg_opt.clone();
+        }
+        self.agent_backend.set_self_hosted_enforced(cfg_opt.is_some());
 
         if !self.agent_backend.is_shield_paused()
             && self.agent_backend.krp_port() > 0
             && let Some(cfg) = cfg_opt
         {
+            if let Ok(mut t) = self.standby_sh_telemetry.write() {
+                *t = SelfHostedStandbyLiveState {
+                    server_pubkey_hex: cfg.server_pubkey_hex.clone(),
+                    ..Default::default()
+                };
+            }
             let rt_guard = self.rt.enter();
-            let tx = spawn_private_node_standby_worker(
+            let tx = spawn_private_node_standby_worker_with_telemetry(
                 cfg,
                 PrivateNodeAnnounceMeta {
                     node_kind: self.node_kind(),
@@ -1380,14 +1599,18 @@ impl OhosRemoteRuntime {
                     krp_port: self.agent_backend.krp_port(),
                 },
                 Arc::clone(&self.agent_backend) as Arc<dyn RemoteHostBackend>,
+                Arc::clone(&self.standby_sh_telemetry),
             );
             drop(rt_guard);
             if let Ok(mut guard) = self.standby_sh_shutdown.lock() {
                 *guard = Some(tx);
             }
+        } else if let Ok(mut t) = self.standby_sh_telemetry.write() {
+            *t = SelfHostedStandbyLiveState::default();
         }
     }
 
+    #[cfg(feature = "cloud")]
     fn respawn_cloud_mesh_if_signed_in(&self) {
         if let Ok(mut prev) = self.cloud_handle.lock()
             && let Some(h) = prev.take()
@@ -1470,6 +1693,10 @@ impl OhosRemoteRuntime {
         }
     }
 
+    #[cfg(not(feature = "cloud"))]
+    fn respawn_cloud_mesh_if_signed_in(&self) {}
+
+    #[cfg(feature = "cloud")]
     pub(crate) fn activate_login_response(
         &self,
         resp: CloudLoginResponse,
@@ -1534,6 +1761,7 @@ impl OhosRemoteRuntime {
     }
 
     fn force_sign_out_state(&self, reason: &str) -> AccountSessionView {
+        #[cfg(feature = "cloud")]
         if let Ok(mut prev) = self.cloud_handle.lock()
             && let Some(h) = prev.take()
         {
@@ -1542,6 +1770,7 @@ impl OhosRemoteRuntime {
         self.agent_backend.set_bound_user_id(None);
         let _ = self.agent_backend.emergency_stop(reason);
         let dir = self.current_files_dir();
+        #[cfg(feature = "cloud")]
         clear_cloud_session(&dir);
         let reset = AccountSessionView {
             device_id: self.current_device_id(),
@@ -1639,11 +1868,11 @@ impl OhosRemoteRuntime {
                     kuku_proto::init_diagnostic_logger("kuku-remote", &disp_ver, &dir);
                     let _ = kuku_proto::init_in_process_crash_hooks("kuku-remote", &disp_ver, &dir);
 
+                    ohos_migrate_legacy_standby_into_relays(&dir);
                     let (dev_id, pubkey) = load_or_create_device_identity(&dir);
                     let eff_name = resolve_device_name(&dir, &hw_device_name);
                     let bms = load_bookmarks(&dir);
                     let hydrated_acc = hydrate_account_from_disk(&dir, &dev_id);
-                    let standby_sh = load_standby_self_hosted(&dir);
 
                     if let Ok(mut m) = self.meta.write() {
                         m.files_dir = dir.clone();
@@ -1659,9 +1888,6 @@ impl OhosRemoteRuntime {
                     }
                     if let Ok(mut bg) = self.bookmarks.write() {
                         *bg = bms;
-                    }
-                    if let Ok(mut sh) = self.standby_sh_config.write() {
-                        *sh = standby_sh;
                     }
                     if let Ok(mut acc) = self.account.write() {
                         *acc = hydrated_acc.clone();
@@ -1729,6 +1955,7 @@ impl OhosRemoteRuntime {
                                 }
                             });
                         }
+                        #[cfg(feature = "cloud")]
                         if let Ok(g) = self.cloud_handle.lock()
                             && let Some(ref h) = *g
                         {
@@ -1758,6 +1985,7 @@ impl OhosRemoteRuntime {
                     "application_id": "com.kukuvm.remote.hm",
                     "supports_controller_ui": true,
                     "supports_agent_target": self.agent_backend.is_runtime_capture_ready(),
+                    "supports_cloud": kuku_remote::CLOUD_ENABLED,
                     "supports_trackpad_gestures": true,
                     "os_platform": os_platform,
                     "policy": policy,
@@ -1840,59 +2068,71 @@ impl OhosRemoteRuntime {
             // 2. Account, Profile, Password Reset & Dual-Transport QR Login
             // ================================================================
             "get_account_session" => {
+                #[cfg(feature = "cloud")]
                 let mut snap = self.snapshot_account();
-                let mut prof_changed = false;
-                if let Ok(ch) = self.cloud_handle.lock()
-                    && let Some(ref h) = *ch
+                #[cfg(not(feature = "cloud"))]
+                let snap = self.snapshot_account();
+                #[cfg(feature = "cloud")]
                 {
-                    snap.cloud_online = h.is_online();
-                    snap.cloud_error = h.last_error();
-                    let next_pol = h.current_policy();
-                    if snap.policy != next_pol {
-                        snap.policy = next_pol;
-                        prof_changed = true;
-                    }
-                    if snap.signed_in
-                        && let Some((_, disp_name, avatar)) = h.latest_profile()
+                    let mut prof_changed = false;
+                    if let Ok(ch) = self.cloud_handle.lock()
+                        && let Some(ref h) = *ch
                     {
-                        let clean_name = disp_name.trim().to_owned();
-                        if !clean_name.is_empty()
-                            && snap.display_name.as_deref() != Some(clean_name.as_str())
+                        snap.cloud_online = h.is_online();
+                        snap.cloud_error = h.last_error();
+                        let next_pol = h.current_policy();
+                        if snap.policy != next_pol {
+                            snap.policy = next_pol;
+                            prof_changed = true;
+                        }
+                        if snap.signed_in
+                            && let Some((_, disp_name, avatar)) = h.latest_profile()
                         {
-                            snap.display_name = Some(clean_name);
-                            prof_changed = true;
+                            let clean_name = disp_name.trim().to_owned();
+                            if !clean_name.is_empty()
+                                && snap.display_name.as_deref() != Some(clean_name.as_str())
+                            {
+                                snap.display_name = Some(clean_name);
+                                prof_changed = true;
+                            }
+                            let next_avatar = if avatar.trim().is_empty() {
+                                None
+                            } else {
+                                Some(avatar.trim().to_owned())
+                            };
+                            if snap.avatar != next_avatar {
+                                snap.avatar = next_avatar;
+                                prof_changed = true;
+                            }
                         }
-                        let next_avatar = if avatar.trim().is_empty() {
-                            None
-                        } else {
-                            Some(avatar.trim().to_owned())
-                        };
-                        if snap.avatar != next_avatar {
-                            snap.avatar = next_avatar;
-                            prof_changed = true;
+                        let (fb_rev, fb_ev_opt) = h.feedback_event_snapshot();
+                        let prev_fb_rev = self.last_feedback_rev.load(Ordering::SeqCst);
+                        if fb_rev > prev_fb_rev
+                            && self
+                                .last_feedback_rev
+                                .compare_exchange(prev_fb_rev, fb_rev, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                            && let Some(ev) = fb_ev_opt
+                        {
+                            self.events.emit("feedback-updated", ev);
                         }
                     }
-                    let (fb_rev, fb_ev_opt) = h.feedback_event_snapshot();
-                    let prev_fb_rev = self.last_feedback_rev.load(Ordering::SeqCst);
-                    if fb_rev > prev_fb_rev
-                        && self
-                            .last_feedback_rev
-                            .compare_exchange(prev_fb_rev, fb_rev, Ordering::SeqCst, Ordering::SeqCst)
-                            .is_ok()
-                        && let Some(ev) = fb_ev_opt
-                    {
-                        self.events.emit("feedback-updated", ev);
+                    if prof_changed {
+                        if let Ok(mut acc) = self.account.write() {
+                            *acc = snap.clone();
+                        }
+                        save_account_metadata(&self.current_files_dir(), &snap);
                     }
-                }
-                if prof_changed {
-                    if let Ok(mut acc) = self.account.write() {
-                        *acc = snap.clone();
-                    }
-                    save_account_metadata(&self.current_files_dir(), &snap);
                 }
                 serde_json::to_value(snap).map_err(|e| e.to_string())
             }
             "refresh_cloud_session" => {
+                #[cfg(not(feature = "cloud"))]
+                {
+                    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+                }
+                #[cfg(feature = "cloud")]
+                {
                 let snap = self.snapshot_account();
                 let url_opt = snap.cloud_url.clone().filter(|s| !s.trim().is_empty());
                 let refresh_opt = snap.refresh_token.clone().filter(|s| !s.trim().is_empty());
@@ -1945,8 +2185,15 @@ impl OhosRemoteRuntime {
                 save_account_metadata(&dir, &view);
                 self.respawn_cloud_mesh_if_signed_in();
                 serde_json::to_value(view).map_err(|e| e.to_string())
+                }
             }
             "refresh_cloud_policy" => {
+                #[cfg(not(feature = "cloud"))]
+                {
+                    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+                }
+                #[cfg(feature = "cloud")]
+                {
                 let snap = self.snapshot_account();
                 let (Some(url), Some(tok)) = (
                     snap.cloud_url.clone().filter(|s| !s.trim().is_empty()),
@@ -1978,6 +2225,7 @@ impl OhosRemoteRuntime {
                 );
                 save_account_metadata(&dir, &updated);
                 serde_json::to_value(updated).map_err(|e| e.to_string())
+                }
             }
             "update_account_profile" => {
                 let display_name = args
@@ -1990,10 +2238,13 @@ impl OhosRemoteRuntime {
                     .and_then(Value::as_str)
                     .map(str::to_owned);
                 let mut updated = self.snapshot_account();
-                if let (Some(url), Some(tok)) = (
+                #[cfg(feature = "cloud")]
+                let cloud_creds = (
                     updated.cloud_url.clone().filter(|s| !s.trim().is_empty()),
                     updated.access_token.clone().filter(|s| !s.trim().is_empty()),
-                ) {
+                );
+                #[cfg(feature = "cloud")]
+                if let (Some(url), Some(tok)) = cloud_creds {
                     let client_prefs_json = args
                         .get("clientPrefsJson")
                         .or_else(|| args.get("client_prefs_json"))
@@ -2039,6 +2290,31 @@ impl OhosRemoteRuntime {
                         };
                     }
                 }
+                #[cfg(not(feature = "cloud"))]
+                {
+                    if let Some(name) = display_name
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                    {
+                        updated.display_name = Some(name);
+                    }
+                    if let Some(av) = avatar {
+                        let clean = av.trim().to_owned();
+                        updated.avatar = if clean.is_empty() { None } else { Some(clean) };
+                    }
+                    if let Some(cp) = args
+                        .get("clientPrefsJson")
+                        .or_else(|| args.get("client_prefs_json"))
+                        .and_then(Value::as_str)
+                    {
+                        let clean_cp = cp.trim().to_owned();
+                        updated.client_prefs_json = if clean_cp.is_empty() {
+                            None
+                        } else {
+                            Some(clean_cp)
+                        };
+                    }
+                }
                 if let Ok(mut acc) = self.account.write() {
                     *acc = updated.clone();
                 }
@@ -2050,6 +2326,16 @@ impl OhosRemoteRuntime {
                 serde_json::to_value(updated).map_err(|e| e.to_string())
             }
             "sign_in_pioneer_account" => {
+                let mode = args
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("login")
+                    .trim()
+                    .to_ascii_lowercase();
+                #[cfg(not(feature = "cloud"))]
+                if mode != "lan" {
+                    return Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned());
+                }
                 let email = args
                     .get("email")
                     .and_then(Value::as_str)
@@ -2059,23 +2345,12 @@ impl OhosRemoteRuntime {
                 if !email.contains('@') || email.len() < 5 {
                     return Err("please enter a valid email address".into());
                 }
-                let password = args
-                    .get("password")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
                 let display_name = args
                     .get("displayName")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                let mode = args
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .unwrap_or("login")
-                    .trim()
-                    .to_ascii_lowercase();
 
                 if mode == "lan" {
                     let dev_id = self.current_device_id();
@@ -2108,6 +2383,13 @@ impl OhosRemoteRuntime {
                     return serde_json::to_value(view).map_err(|e| e.to_string());
                 }
 
+                #[cfg(feature = "cloud")]
+                {
+                let password = args
+                    .get("password")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
                 if mode == "register" && password.chars().count() < 6 {
                     return Err("password must be at least 6 characters".into());
                 }
@@ -2165,13 +2447,19 @@ impl OhosRemoteRuntime {
                     30,
                 );
                 serde_json::to_value(view).map_err(|e| e.to_string())
+                }
+                #[cfg(not(feature = "cloud"))]
+                unreachable!("non-lan sign-in returned CLOUD_DISABLED_ERR above")
             }
             "sign_out_account" => {
+                #[cfg(feature = "cloud")]
                 let snap = self.snapshot_account();
+                #[cfg(feature = "cloud")]
                 let did = self.current_device_id();
                 let reset = self.force_sign_out_state("account_signed_out");
                 self.events
                     .emit("account-remotely-signed-out", json!({ "by": "local_user" }));
+                #[cfg(feature = "cloud")]
                 if let (Some(url), Some(tok)) = (
                     snap.cloud_url.filter(|s| !s.trim().is_empty()),
                     snap.access_token.filter(|s| !s.trim().is_empty()),
@@ -2194,9 +2482,12 @@ impl OhosRemoteRuntime {
                     .map(|a| a.trust_mode == "temporary")
                     .unwrap_or(false);
                 let view = if is_temp {
+                    #[cfg(feature = "cloud")]
                     let snap = self.snapshot_account();
+                    #[cfg(feature = "cloud")]
                     let did = self.current_device_id();
                     let reset = self.force_sign_out_state("temporary_session_expired");
+                    #[cfg(feature = "cloud")]
                     if let (Some(url), Some(tok)) = (
                         snap.cloud_url.filter(|s| !s.trim().is_empty()),
                         snap.access_token.filter(|s| !s.trim().is_empty()),
@@ -2218,6 +2509,25 @@ impl OhosRemoteRuntime {
                 };
                 serde_json::to_value(view).map_err(|e| e.to_string())
             }
+            "delete_cloud_account"
+            | "change_cloud_password"
+            | "request_cloud_password_reset"
+            | "request_password_reset_code"
+            | "confirm_cloud_password_reset"
+            | "confirm_password_reset"
+            | "start_desktop_qr_login"
+            | "poll_desktop_qr_login"
+            | "scan_qr_login_uri"
+            | "confirm_qr_login_uri"
+            | "create_qr_login_challenge"
+            | "poll_qr_login_challenge"
+            | "confirm_qr_login_challenge"
+                if !kuku_remote::CLOUD_ENABLED =>
+            {
+                let _ = args;
+                Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+            }
+            #[cfg(feature = "cloud")]
             "delete_cloud_account" => {
                 let password = args
                     .get("password")
@@ -2234,6 +2544,7 @@ impl OhosRemoteRuntime {
                 let reset = self.force_sign_out_state("account_deleted");
                 serde_json::to_value(reset).map_err(|e| e.to_string())
             }
+            #[cfg(feature = "cloud")]
             "change_cloud_password" => {
                 let current_password = args
                     .get("currentPassword")
@@ -2260,6 +2571,7 @@ impl OhosRemoteRuntime {
                     .await?;
                 Ok(Value::Null)
             }
+            #[cfg(feature = "cloud")]
             "request_cloud_password_reset" | "request_password_reset_code" => {
                 let email = args
                     .get("email")
@@ -2282,6 +2594,7 @@ impl OhosRemoteRuntime {
                     .await?;
                 Ok(json!(res.cooldown_secs))
             }
+            #[cfg(feature = "cloud")]
             "confirm_cloud_password_reset" | "confirm_password_reset" => {
                 let email = args
                     .get("email")
@@ -2310,6 +2623,7 @@ impl OhosRemoteRuntime {
                     .await?;
                 Ok(Value::Null)
             }
+            #[cfg(feature = "cloud")]
             "start_desktop_qr_login" => {
                 let cloud_url = args
                     .get("cloudUrl")
@@ -2318,6 +2632,7 @@ impl OhosRemoteRuntime {
                 let view = qr_auth::start_qr_challenge(self, cloud_url).await?;
                 serde_json::to_value(view).map_err(|e| e.to_string())
             }
+            #[cfg(feature = "cloud")]
             "poll_desktop_qr_login" => {
                 let qr_id = args
                     .get("qrId")
@@ -2326,6 +2641,7 @@ impl OhosRemoteRuntime {
                 let view = qr_auth::poll_qr_challenge(qr_id, self).await?;
                 serde_json::to_value(view).map_err(|e| e.to_string())
             }
+            #[cfg(feature = "cloud")]
             "scan_qr_login_uri" => {
                 let qr_uri = args
                     .get("qrUri")
@@ -2334,6 +2650,7 @@ impl OhosRemoteRuntime {
                 let info = qr_auth::scan_qr_login_uri(qr_uri, self).await?;
                 serde_json::to_value(info).map_err(|e| e.to_string())
             }
+            #[cfg(feature = "cloud")]
             "confirm_qr_login_uri" => {
                 let qr_uri = args
                     .get("qrUri")
@@ -2350,6 +2667,7 @@ impl OhosRemoteRuntime {
                 qr_auth::confirm_qr_login_uri(qr_uri, trust_mode, idle_timeout_mins, self).await?;
                 Ok(Value::Null)
             }
+            #[cfg(feature = "cloud")]
             "create_qr_login_challenge" => {
                 let req = kuku_proto::CloudQrCreateRequest {
                     device_id: self.current_device_id(),
@@ -2364,6 +2682,7 @@ impl OhosRemoteRuntime {
                     .await?;
                 serde_json::to_value(created).map_err(|e| e.to_string())
             }
+            #[cfg(feature = "cloud")]
             "poll_qr_login_challenge" => {
                 let qr_id = args.get("qrId").and_then(Value::as_str).ok_or("missing qrId")?;
                 let secret = args
@@ -2375,6 +2694,7 @@ impl OhosRemoteRuntime {
                     .await?;
                 serde_json::to_value(st).map_err(|e| e.to_string())
             }
+            #[cfg(feature = "cloud")]
             "confirm_qr_login_challenge" => {
                 let qr_id = args.get("qrId").and_then(Value::as_str).ok_or("missing qrId")?;
                 let tok = self
@@ -2426,11 +2746,13 @@ impl OhosRemoteRuntime {
                     .ok()
                     .and_then(|m| m.get(&target_device_id).cloned())
                     .filter(|c| c.is_connected());
-
-                if let (Some(url), Some(tok)) = (
+                #[cfg(feature = "cloud")]
+                let cloud_creds = (
                     snap.cloud_url.filter(|s| !s.trim().is_empty()),
                     snap.access_token.filter(|s| !s.trim().is_empty()),
-                ) {
+                );
+                #[cfg(feature = "cloud")]
+                if let (Some(url), Some(tok)) = cloud_creds {
                     CloudClient::new(&url)
                         .sign_out_remote_device(&tok, "android", &target_device_id)
                         .await?;
@@ -2557,6 +2879,17 @@ impl OhosRemoteRuntime {
                     .unwrap_or_default();
                 serde_json::to_value(bytes).map_err(|e| e.to_string())
             }
+            "list_cloud_mesh_nodes" | "list_official_relay_nodes"
+                if !kuku_remote::CLOUD_ENABLED =>
+            {
+                let _ = args;
+                Ok(json!([]))
+            }
+            "connect_cloud_relay_node" if !kuku_remote::CLOUD_ENABLED => {
+                let _ = args;
+                Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+            }
+            #[cfg(feature = "cloud")]
             "list_cloud_mesh_nodes" => {
                 let snap = self.snapshot_account();
                 let Some(tok) = snap.access_token.filter(|s| !s.trim().is_empty()) else {
@@ -2589,6 +2922,7 @@ impl OhosRemoteRuntime {
                     }
                 }
             }
+            #[cfg(feature = "cloud")]
             "connect_cloud_relay_node" => {
                 let target_device_id = args
                     .get("targetDeviceId")
@@ -2651,6 +2985,7 @@ impl OhosRemoteRuntime {
                 self.hot_swap_connected_client(&cli).await;
                 serde_json::to_value(view).map_err(|e| e.to_string())
             }
+            #[cfg(feature = "cloud")]
             "list_official_relay_nodes" => {
                 let snap = self.snapshot_account();
                 let Some(tok) = snap.access_token.filter(|s| !s.trim().is_empty()) else {
@@ -2736,7 +3071,7 @@ impl OhosRemoteRuntime {
                     let mut list = load_self_hosted_relays(&dir);
                     ohos_upsert_self_hosted_relay_nodes(&mut list, decoded, now_ms);
                     save_self_hosted_relays(&dir, &list)?;
-                    self.agent_backend.set_self_hosted_enforced(true);
+                    self.reconfigure_private_cloud_standby();
                     return serde_json::to_value(list).map_err(|e| e.to_string());
                 }
 
@@ -2853,15 +3188,7 @@ impl OhosRemoteRuntime {
                 }
                 target.updated_at_ms = now_epoch_ms();
                 save_self_hosted_relays(&dir, &list)?;
-                let has_standby = self
-                    .standby_sh_config
-                    .read()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .or_else(|| load_standby_self_hosted(&dir))
-                    .is_some();
-                self.agent_backend
-                    .set_self_hosted_enforced(has_standby || !list.is_empty());
+                self.reconfigure_private_cloud_standby();
                 serde_json::to_value(list).map_err(|e| e.to_string())
             }
             "replace_self_hosted_relays" => {
@@ -2901,15 +3228,7 @@ impl OhosRemoteRuntime {
                     }
                 }
                 save_self_hosted_relays(&dir, &next_list)?;
-                let has_standby = self
-                    .standby_sh_config
-                    .read()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .or_else(|| load_standby_self_hosted(&dir))
-                    .is_some();
-                self.agent_backend
-                    .set_self_hosted_enforced(has_standby || !next_list.is_empty());
+                self.reconfigure_private_cloud_standby();
                 serde_json::to_value(next_list).map_err(|e| e.to_string())
             }
             "export_self_hosted_relay_code" => {
@@ -2942,7 +3261,7 @@ impl OhosRemoteRuntime {
                 let mut list = load_self_hosted_relays(&dir);
                 ohos_upsert_self_hosted_relay_nodes(&mut list, decoded, now_epoch_ms());
                 save_self_hosted_relays(&dir, &list)?;
-                self.agent_backend.set_self_hosted_enforced(true);
+                self.reconfigure_private_cloud_standby();
                 serde_json::to_value(list).map_err(|e| e.to_string())
             }
             "get_relay_sync_passphrase" => {
@@ -2960,16 +3279,43 @@ impl OhosRemoteRuntime {
                 let mut list = load_self_hosted_relays(&dir);
                 list.retain(|n| n.id != id);
                 save_self_hosted_relays(&dir, &list)?;
-                let has_standby = self
-                    .standby_sh_config
-                    .read()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .or_else(|| load_standby_self_hosted(&dir))
-                    .is_some();
-                self.agent_backend
-                    .set_self_hosted_enforced(has_standby || !list.is_empty());
+                self.reconfigure_private_cloud_standby();
                 serde_json::to_value(list).map_err(|e| e.to_string())
+            }
+            "probe_self_hosted_relay" => {
+                let req_id = args.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                let dir = self.current_files_dir();
+                let saved_node = req_id.and_then(|rid| {
+                    load_self_hosted_relays(&dir).into_iter().find(|n| n.id == rid)
+                });
+                let raw_ws = args
+                    .get("wsUrl")
+                    .or_else(|| args.get("ws_url"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| saved_node.as_ref().map(|n| n.ws_url.clone()))
+                    .ok_or_else(|| "missing wsUrl".to_owned())?;
+                let eff_key = args
+                    .get("accessToken")
+                    .or_else(|| args.get("access_token"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| saved_node.as_ref().and_then(|n| n.access_token.clone()));
+                let eff_pk = args
+                    .get("serverPubkeyHex")
+                    .or_else(|| args.get("server_pubkey_hex"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| saved_node.as_ref().and_then(|n| n.server_pubkey_hex.clone()));
+                let res: SelfHostedRelayProbeResult =
+                    probe_self_hosted_node(&raw_ws, eff_key.as_deref(), eff_pk.as_deref()).await?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
             }
             "connect_self_hosted_room_node" => {
                 let ws_url = args
@@ -2991,11 +3337,24 @@ impl OhosRemoteRuntime {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                let (cli, transport_kind) = smart_connect_self_hosted_peer(
-                    ws_url,
+                let clean_target_ws = kuku_proto::normalize_private_node_ws_url(ws_url)
+                    .unwrap_or_else(|_| ws_url.trim().to_owned());
+                let dir = self.current_files_dir();
+                let matched_saved = load_self_hosted_relays(&dir).into_iter().find(|n| {
+                    kuku_proto::normalize_private_node_ws_url(&n.ws_url)
+                        .unwrap_or_else(|_| n.ws_url.trim().to_owned())
+                        == clean_target_ws
+                });
+                let (cli, transport_kind) = smart_connect_self_hosted_peer_with_mode(
+                    &clean_target_ws,
                     room_id,
                     access_token,
-                    None,
+                    matched_saved
+                        .as_ref()
+                        .and_then(|r| r.server_pubkey_hex.as_deref()),
+                    matched_saved
+                        .as_ref()
+                        .and_then(|r| r.connection_mode.as_deref()),
                     &self.current_device_id(),
                     &self.current_device_name(),
                     &self.os_platform_tag(),
@@ -3028,7 +3387,7 @@ impl OhosRemoteRuntime {
                     .or_else(|| args.get("accessToken"))
                     .or_else(|| args.get("token"))
                     .and_then(Value::as_str);
-                let (effective_addr, effective_key_opt) = if node_addr
+                let (effective_addr, effective_key_opt, imported_pk, imported_cm, imported_lm, imported_name) = if node_addr
                     .trim()
                     .get(..16)
                     .is_some_and(|p| p.eq_ignore_ascii_case("kuku-relay://v1/"))
@@ -3042,57 +3401,113 @@ impl OhosRemoteRuntime {
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty())
                         .or(first.access_token);
-                    (first.ws_url, merged_key)
+                    (
+                        first.ws_url,
+                        merged_key,
+                        first.server_pubkey_hex,
+                        first.connection_mode,
+                        first.link_mode,
+                        Some(first.name),
+                    )
                 } else {
-                    (node_addr.to_owned(), access_key.map(str::to_owned))
+                    (
+                        node_addr.to_owned(),
+                        access_key.map(str::to_owned),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
                 };
                 let clean_ws = kuku_proto::normalize_private_node_ws_url(&effective_addr)?;
                 let clean_key =
                     kuku_proto::validate_self_hosted_access_key(effective_key_opt.as_deref())?;
-                probe_private_node_connection(&clean_ws, Some(&clean_key)).await?;
-
-                let cfg = StandbySelfHostedConfig {
-                    ws_url: clean_ws,
-                    room_id: kuku_proto::derive_peer_code(&self.current_device_id()),
-                    access_token: Some(clean_key),
+                let probe = probe_self_hosted_node(
+                    &clean_ws,
+                    Some(&clean_key),
+                    imported_pk.as_deref(),
+                )
+                .await?;
+                let dir = self.current_files_dir();
+                let now_ms = now_epoch_ms();
+                let mut list = load_self_hosted_relays(&dir);
+                let target_id = if let Some(existing) = list.iter_mut().find(|n| {
+                    kuku_proto::normalize_private_node_ws_url(&n.ws_url)
+                        .ok()
+                        .as_deref()
+                        == Some(clean_ws.as_str())
+                }) {
+                    existing.access_token = Some(clean_key);
+                    if existing.server_pubkey_hex.is_none() {
+                        existing.server_pubkey_hex =
+                            imported_pk.or(probe.server_pubkey_hex);
+                    }
+                    if let Some(cm) = imported_cm {
+                        existing.connection_mode = Some(cm);
+                    }
+                    if let Some(lm) = imported_lm {
+                        existing.link_mode = Some(lm);
+                    }
+                    existing.updated_at_ms = now_ms;
+                    existing.id.clone()
+                } else {
+                    let new_id = format!("sh-{}", uuid::Uuid::new_v4().simple());
+                    list.push(SelfHostedRelayNode {
+                        id: new_id.clone(),
+                        name: imported_name
+                            .filter(|n| !n.trim().is_empty())
+                            .unwrap_or_else(|| clean_ws.clone()),
+                        ws_url: clean_ws,
+                        access_token: Some(clean_key),
+                        server_pubkey_hex: imported_pk.or(probe.server_pubkey_hex),
+                        connection_mode: imported_cm,
+                        link_mode: imported_lm,
+                        updated_at_ms: now_ms,
+                    });
+                    new_id
                 };
-                save_standby_self_hosted(&self.current_files_dir(), &cfg)?;
-                if let Ok(mut g) = self.standby_sh_config.write() {
-                    *g = Some(cfg);
-                }
+                save_self_hosted_relays(&dir, &list)?;
+                let _ = save_ui_preferences(
+                    &dir,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(&target_id),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                clear_standby_self_hosted(&dir);
                 self.reconfigure_private_cloud_standby();
                 serde_json::to_value(self.current_private_cloud_status())
                     .map_err(|e| e.to_string())
             }
             "clear_private_cloud_config" => {
-                clear_standby_self_hosted(&self.current_files_dir());
-                if let Ok(mut g) = self.standby_sh_config.write() {
-                    *g = None;
-                }
+                let dir = self.current_files_dir();
+                clear_standby_self_hosted(&dir);
+                let _ = save_ui_preferences(
+                    &dir,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(OFFICIAL_RELAY_OVERRIDE_ID),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                );
                 self.reconfigure_private_cloud_standby();
                 serde_json::to_value(self.current_private_cloud_status())
                     .map_err(|e| e.to_string())
             }
-            "list_private_cloud_peers" => {
-                let dir = self.current_files_dir();
-                let cfg_opt = self
-                    .standby_sh_config
-                    .read()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .or_else(|| load_standby_self_hosted(&dir));
-                let Some(cfg) = cfg_opt else {
-                    return Ok(json!([]));
-                };
-                let peers =
-                    list_private_node_peers(&cfg.ws_url, cfg.access_token.as_deref())
-                        .await
-                        .unwrap_or_else(|_| {
-                            cached_private_node_peers(&cfg.ws_url, cfg.access_token.as_deref())
-                                .unwrap_or_default()
-                        });
-                serde_json::to_value(peers).map_err(|e| e.to_string())
-            }
+            "list_private_cloud_peers" => Ok(json!([])),
             "connect_private_cloud_peer_id" => {
                 let peer_id = args
                     .get("peerId")
@@ -3177,40 +3592,65 @@ impl OhosRemoteRuntime {
                 }
 
                 let snap = self.snapshot_account();
-                let cloud_client = snap
-                    .cloud_url
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(CloudClient::new);
+                #[cfg(feature = "cloud")]
+                let mut chosen_sh = self.resolve_preferred_self_hosted_relay(self_hosted_relay_id);
+                #[cfg(not(feature = "cloud"))]
                 let chosen_sh = self.resolve_preferred_self_hosted_relay(self_hosted_relay_id);
                 let self_uid_opt = snap
                     .lease
                     .as_ref()
                     .map(|l| l.user_id.clone())
-                    .or(snap.user_id)
-                    .or_else(|| {
-                        chosen_sh
-                            .as_ref()
-                            .filter(|_| cloud_client.is_none())
-                            .map(|sh| {
-                                kuku_proto::private_node_scope_id(sh.access_token.as_deref())
-                            })
-                    });
+                    .or(snap.user_id);
 
-                let (cli, transport_kind) = smart_connect_mesh_node_with_fallback_consent(
-                    cloud_client.as_ref(),
-                    snap.access_token.as_deref(),
-                    self_uid_opt.as_deref(),
-                    &self_dev_id,
-                    &self.current_device_name(),
-                    &self.os_platform_tag(),
-                    &node,
-                    security_pin,
-                    chosen_sh.as_ref(),
-                    preferred_official_node_id,
-                    allow_official_relay_fallback,
-                )
-                .await?;
+                #[cfg(feature = "cloud")]
+                let (cli, transport_kind) = {
+                    let is_signed_in = snap
+                        .cloud_url
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                        && snap
+                            .access_token
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty());
+                    let cloud_client = snap
+                        .cloud_url
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(CloudClient::new);
+                    if is_signed_in && is_mobile_mesh_target(&node) {
+                        chosen_sh = None;
+                    }
+                    smart_connect_mesh_node_with_fallback_consent(
+                        cloud_client.as_ref(),
+                        snap.access_token.as_deref(),
+                        self_uid_opt.as_deref(),
+                        &self_dev_id,
+                        &self.current_device_name(),
+                        &self.os_platform_tag(),
+                        &node,
+                        security_pin,
+                        chosen_sh.as_ref(),
+                        preferred_official_node_id,
+                        allow_official_relay_fallback,
+                    )
+                    .await?
+                };
+                #[cfg(not(feature = "cloud"))]
+                let (cli, transport_kind) = {
+                    let _ = (preferred_official_node_id, allow_official_relay_fallback);
+                    smart_connect_local_peer(
+                        self_uid_opt.as_deref(),
+                        &self_dev_id,
+                        &self.current_device_name(),
+                        &self.os_platform_tag(),
+                        &node,
+                        security_pin,
+                        chosen_sh.as_ref(),
+                        None,
+                        None,
+                    )
+                    .await?
+                };
                 let mut view = to_connected_host_view(&cli);
                 view.transport_kind = transport_kind;
                 self.hot_swap_connected_client(&cli).await;
@@ -3249,6 +3689,7 @@ impl OhosRemoteRuntime {
                     });
                 }
                 reset_network_transports();
+                #[cfg(feature = "cloud")]
                 if let Ok(g) = self.cloud_handle.lock()
                     && let Some(ref h) = *g
                 {
@@ -3268,23 +3709,7 @@ impl OhosRemoteRuntime {
                     .lease
                     .as_ref()
                     .map(|l| account_hint_for_user(&l.user_id))
-                    .or_else(|| snap.user_id.as_deref().map(account_hint_for_user))
-                    .or_else(|| {
-                        let dir = self.current_files_dir();
-                        self.standby_sh_config
-                            .read()
-                            .ok()
-                            .and_then(|g| g.clone())
-                            .or_else(|| load_standby_self_hosted(&dir))
-                            .and_then(|cfg| {
-                                let k = cfg.access_token.as_deref().map(str::trim).unwrap_or("");
-                                (!k.is_empty()).then(|| {
-                                    account_hint_for_user(&kuku_proto::private_node_scope_id(Some(
-                                        k,
-                                    )))
-                                })
-                            })
-                    });
+                    .or_else(|| snap.user_id.as_deref().map(account_hint_for_user));
                 let self_id = self.current_device_id();
                 let filtered: Vec<DiscoveredPeer> = raw_peers
                     .into_iter()
@@ -3408,20 +3833,7 @@ impl OhosRemoteRuntime {
                     .lease
                     .as_ref()
                     .map(|l| l.user_id.clone())
-                    .or(snap.user_id)
-                    .or_else(|| {
-                        let dir = self.current_files_dir();
-                        self.standby_sh_config
-                            .read()
-                            .ok()
-                            .and_then(|g| g.clone())
-                            .or_else(|| load_standby_self_hosted(&dir))
-                            .and_then(|cfg| {
-                                let k = cfg.access_token.as_deref().map(str::trim).unwrap_or("");
-                                (!k.is_empty())
-                                    .then(|| kuku_proto::private_node_scope_id(Some(k)))
-                            })
-                    });
+                    .or(snap.user_id);
 
                 let connect_res = KrpRemoteClient::connect_with_account(
                     &clean_addr,
@@ -3592,14 +4004,9 @@ impl OhosRemoteRuntime {
                         })
                     });
                 let dir = self.current_files_dir();
-                let cfg_opt = self
-                    .standby_sh_config
-                    .read()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .or_else(|| load_standby_self_hosted(&dir));
                 let saved_sh_nodes = load_self_hosted_relays(&dir);
-                let has_private_sh = cfg_opt.is_some() || !saved_sh_nodes.is_empty();
+                let has_private_sh = self.resolve_preferred_self_hosted_relay(None).is_some()
+                    || !saved_sh_nodes.is_empty();
                 let existing_opt = self
                     .clients
                     .lock()
@@ -3637,11 +4044,6 @@ impl OhosRemoteRuntime {
                             node.access_token.clone(),
                         ));
                     }
-                }
-                if let Some(cfg) = cfg_opt
-                    && !sh_candidates.iter().any(|(_, u, _)| u == &cfg.ws_url)
-                {
-                    sh_candidates.push(("Private Cloud".to_owned(), cfg.ws_url, cfg.access_token));
                 }
 
                 let peer_code = kuku_proto::derive_peer_code(host_id);
@@ -3699,69 +4101,74 @@ impl OhosRemoteRuntime {
                     }));
                 }
 
-                let snap = self.snapshot_account();
-                if let (Some(url), Some(tok)) = (
-                    snap.cloud_url.filter(|s| !s.trim().is_empty()),
-                    snap.access_token.filter(|s| !s.trim().is_empty()),
-                ) {
-                    if has_private_sh && !allow_official_relay_fallback {
-                        let sh_label = last_sh_name
-                            .unwrap_or_else(|| "Self-Hosted Relay".to_owned())
-                            .replace('|', "/");
-                        let sh_detail =
-                            last_sh_err.unwrap_or_else(|| "自建中继节点不可达".to_owned());
-                        return Err(format!(
-                            "{SELF_HOSTED_FALLBACK_CONSENT_PREFIX}|{sh_label}|{sh_detail}"
-                        ));
-                    }
-                    let cloud = CloudClient::new(&url);
-                    let self_dev_id = self.current_device_id();
-                    let client_name = self.current_device_name();
-                    let os_tag = self.os_platform_tag();
-                    let uid_opt = snap
-                        .lease
-                        .as_ref()
-                        .map(|l| l.user_id.clone())
-                        .or(snap.user_id);
-                    let rtts = kuku_remote::cloud::peek_or_warm_official_relay_rtts(&cloud, &tok);
-                    let ticket = cloud
-                        .open_relay_session_smart_with_controller(
-                            &tok,
-                            Some(&self_dev_id),
-                            Some(&client_name),
-                            Some(&os_tag),
-                            host_id,
-                            None,
-                            &rtts,
-                            &[],
+                #[cfg(feature = "cloud")]
+                {
+                    let snap = self.snapshot_account();
+                    if let (Some(url), Some(tok)) = (
+                        snap.cloud_url.filter(|s| !s.trim().is_empty()),
+                        snap.access_token.filter(|s| !s.trim().is_empty()),
+                    ) {
+                        if has_private_sh && !allow_official_relay_fallback {
+                            let sh_label = last_sh_name
+                                .unwrap_or_else(|| "Self-Hosted Relay".to_owned())
+                                .replace('|', "/");
+                            let sh_detail =
+                                last_sh_err.unwrap_or_else(|| "自建中继节点不可达".to_owned());
+                            return Err(format!(
+                                "{SELF_HOSTED_FALLBACK_CONSENT_PREFIX}|{sh_label}|{sh_detail}"
+                            ));
+                        }
+                        let cloud = CloudClient::new(&url);
+                        let self_dev_id = self.current_device_id();
+                        let client_name = self.current_device_name();
+                        let os_tag = self.os_platform_tag();
+                        let uid_opt = snap
+                            .lease
+                            .as_ref()
+                            .map(|l| l.user_id.clone())
+                            .or(snap.user_id);
+                        let rtts = kuku_remote::cloud::peek_or_warm_official_relay_rtts(&cloud, &tok);
+                        let ticket = cloud
+                            .open_relay_session_smart_with_controller(
+                                &tok,
+                                Some(&self_dev_id),
+                                Some(&client_name),
+                                Some(&os_tag),
+                                host_id,
+                                None,
+                                &rtts,
+                                &[],
+                            )
+                            .await?;
+                        let ctrl_ws_url = ticket.controller_ws_url();
+                        let cli = KrpRemoteClient::connect_via_relay_with_account(
+                            &ctrl_ws_url,
+                            TransportPathKind::OfficialRelay,
+                            &client_name,
+                            &os_tag,
+                            pin_opt,
+                            Some(tok),
+                            uid_opt,
                         )
                         .await?;
-                    let ctrl_ws_url = ticket.controller_ws_url();
-                    let cli = KrpRemoteClient::connect_via_relay_with_account(
-                        &ctrl_ws_url,
-                        TransportPathKind::OfficialRelay,
-                        &client_name,
-                        &os_tag,
-                        pin_opt,
-                        Some(tok),
-                        uid_opt,
-                    )
-                    .await?;
-                    if cli.host_id != host_id {
-                        cli.disconnect();
-                        return Err(format!(
-                            "relay host mismatch: expected '{host_id}', got '{}'",
-                            cli.host_id
-                        ));
+                        if cli.host_id != host_id {
+                            cli.disconnect();
+                            return Err(format!(
+                                "relay host mismatch: expected '{host_id}', got '{}'",
+                                cli.host_id
+                            ));
+                        }
+                        if let Some(ref existing) = existing_opt {
+                            cli.clone_stream_state_from(existing).await;
+                        }
+                        let mut view = to_connected_host_view(&cli);
+                        view.transport_kind = TransportPathKind::OfficialRelay;
+                        self.hot_swap_connected_client(&cli).await;
+                        return serde_json::to_value(view).map_err(|e| e.to_string());
                     }
-                    if let Some(ref existing) = existing_opt {
-                        cli.clone_stream_state_from(existing).await;
-                    }
-                    let mut view = to_connected_host_view(&cli);
-                    view.transport_kind = TransportPathKind::OfficialRelay;
-                    self.hot_swap_connected_client(&cli).await;
-                    return serde_json::to_value(view).map_err(|e| e.to_string());
                 }
+                #[cfg(not(feature = "cloud"))]
+                let _ = (has_private_sh, allow_official_relay_fallback, last_sh_name, pin_opt);
                 Err(last_sh_err.unwrap_or_else(|| {
                     "系统优先使用 P2P 直连通道，不支持手动强制切换至官方中继".into()
                 }))
@@ -5456,19 +5863,24 @@ impl OhosRemoteRuntime {
                 let resolved = persist_device_name(&self.current_files_dir(), raw_name, &hw_name);
                 self.agent_backend.set_host_name(resolved.clone());
                 self.reconfigure_private_cloud_standby();
-                let pushed_in_place = self
-                    .cloud_handle
-                    .lock()
-                    .ok()
-                    .and_then(|g| {
-                        g.as_ref().map(|h| {
-                            h.push_live_registration(&resolved, None, None);
+                #[cfg(feature = "cloud")]
+                {
+                    let pushed_in_place = self
+                        .cloud_handle
+                        .lock()
+                        .ok()
+                        .and_then(|g| {
+                            g.as_ref().map(|h| {
+                                h.push_live_registration(&resolved, None, None);
+                            })
                         })
-                    })
-                    .is_some();
-                if !pushed_in_place {
-                    self.respawn_cloud_mesh_if_signed_in();
+                        .is_some();
+                    if !pushed_in_place {
+                        self.respawn_cloud_mesh_if_signed_in();
+                    }
                 }
+                #[cfg(not(feature = "cloud"))]
+                let _ = resolved;
                 Ok(self.agent_backend.status_view())
             }
             "stop_all_agent_sessions" => {
@@ -5503,6 +5915,12 @@ impl OhosRemoteRuntime {
                     .as_ref()
                     .map(|l| l.user_id.clone())
                     .or(snap.user_id);
+                if self.ohos_is_mobile_self_account_only_enforced() && uid.is_none() {
+                    return Err(
+                        "MOBILE_SELF_ACCOUNT_ONLY: 官方手机端仅支持登录酷酷账号后受控（禁止免登录或自建中继托管）"
+                            .into(),
+                    );
+                }
                 if let Some(u) = uid {
                     self.agent_backend.set_bound_user_id(Some(u));
                 }
@@ -5803,18 +6221,37 @@ impl OhosRemoteRuntime {
             // ================================================================
             // 8. Changelogs, Announcements, Feedback, Diagnostics & Store OTA
             // ================================================================
+            "fetch_app_changelogs"
+            | "fetch_official_announcements"
+            | "fetch_public_announcements"
+                if !kuku_remote::CLOUD_ENABLED =>
+            {
+                let _ = args;
+                Ok(json!([]))
+            }
+            "submit_app_feedback"
+            | "lookup_app_feedback_tickets"
+            | "followup_app_feedback"
+                if !kuku_remote::CLOUD_ENABLED =>
+            {
+                let _ = args;
+                Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+            }
+            #[cfg(feature = "cloud")]
             "fetch_app_changelogs" => {
                 let items = CloudClient::new(&self.active_cloud_url())
                     .fetch_public_changelogs("kuku-remote")
                     .await?;
                 serde_json::to_value(items).map_err(|e| e.to_string())
             }
+            #[cfg(feature = "cloud")]
             "fetch_official_announcements" | "fetch_public_announcements" => {
                 let items = CloudClient::new(&self.active_cloud_url())
                     .fetch_public_announcements("kuku-remote")
                     .await?;
                 serde_json::to_value(items).map_err(|e| e.to_string())
             }
+            #[cfg(feature = "cloud")]
             "submit_app_feedback" => {
                 let payload: kuku_proto::CloudFeedbackSubmitRequest = serde_json::from_value(
                     args.get("payload").cloned().unwrap_or(args),
@@ -5831,6 +6268,7 @@ impl OhosRemoteRuntime {
                     .await?;
                 serde_json::to_value(res).map_err(|e| e.to_string())
             }
+            #[cfg(feature = "cloud")]
             "lookup_app_feedback_tickets" => {
                 let tickets: Vec<kuku_proto::CloudFeedbackLookupTicket> = serde_json::from_value(
                     args.get("tickets").cloned().unwrap_or_else(|| json!([])),
@@ -5842,6 +6280,7 @@ impl OhosRemoteRuntime {
                     .await?;
                 serde_json::to_value(res).map_err(|e| e.to_string())
             }
+            #[cfg(feature = "cloud")]
             "followup_app_feedback" => {
                 let feedback_id = args
                     .get("feedbackId")
@@ -5896,6 +6335,11 @@ impl OhosRemoteRuntime {
                 let rep = kuku_proto::load_pending_crash_report(None, &self.current_files_dir());
                 serde_json::to_value(rep).map_err(|e| e.to_string())
             }
+            "submit_anonymous_crash_report" if !kuku_remote::CLOUD_ENABLED => {
+                let _ = args;
+                Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+            }
+            #[cfg(feature = "cloud")]
             "submit_anonymous_crash_report" => {
                 let report_id = args.get("reportId").and_then(Value::as_str).unwrap_or("");
                 let consented_fields: Vec<String> = serde_json::from_value(
@@ -6030,6 +6474,9 @@ impl OhosRemoteRuntime {
                     allow_wan_unenc,
                     host_min_direct_enc,
                 );
+                if pref_sh_id.is_some() || prefer_official.is_some() {
+                    self.reconfigure_private_cloud_standby();
+                }
                 if let Ok(val) = serde_json::to_value(&saved) {
                     self.events.emit("kuku-ui-preferences-updated", val.clone());
                     return Ok(val);
@@ -6070,11 +6517,21 @@ impl OhosRemoteRuntime {
                 serde_json::to_value(prof).map_err(|e| e.to_string())
             }
             "sync_dynamic_network_profile" => {
+                #[cfg(feature = "cloud")]
                 let prof =
                     kuku_remote::refresh_network_profile_from_cloud(&self.active_cloud_url())
                         .await?;
+                #[cfg(not(feature = "cloud"))]
+                let prof = kuku_remote::active_network_profile();
                 serde_json::to_value(prof).map_err(|e| e.to_string())
             }
+            "check_app_update" | "download_and_install_app_update"
+                if !kuku_remote::CLOUD_ENABLED =>
+            {
+                let _ = args;
+                Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+            }
+            #[cfg(feature = "cloud")]
             "check_app_update" => {
                 let base = self.official_update_cloud_url();
                 let native_ver = kuku_proto::native_build_version();
@@ -6097,6 +6554,7 @@ impl OhosRemoteRuntime {
                 }
                 serde_json::to_value(view).map_err(|e| e.to_string())
             }
+            #[cfg(feature = "cloud")]
             "download_and_install_app_update" => {
                 let base = self.official_update_cloud_url();
                 let native_ver = kuku_proto::native_build_version();
@@ -6255,6 +6713,7 @@ impl OhosRemoteRuntime {
                     direct_conn = Some(c);
                 }
 
+                #[cfg(feature = "cloud")]
                 let connected = if let Some(c) = direct_conn {
                     c
                 } else if let (Some(url), Some(tok)) = (
@@ -6286,6 +6745,21 @@ impl OhosRemoteRuntime {
                         None,
                     )
                     .await?;
+                    c
+                } else {
+                    let fallback_addr = addr_opt.unwrap_or_else(|| launch.host.clone());
+                    KrpRemoteClient::connect_with_account(
+                        &fallback_addr,
+                        &client_name,
+                        &os_tag,
+                        pin,
+                        None,
+                        uid_opt,
+                    )
+                    .await?
+                };
+                #[cfg(not(feature = "cloud"))]
+                let connected = if let Some(c) = direct_conn {
                     c
                 } else {
                     let fallback_addr = addr_opt.unwrap_or_else(|| launch.host.clone());
@@ -6355,13 +6829,7 @@ impl OhosRemoteRuntime {
 
         let client_name = self.current_device_name();
         let os_tag = self.os_platform_tag();
-        let dir = self.current_files_dir();
-        let sh_cfg_opt = self
-            .standby_sh_config
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-            .or_else(|| load_standby_self_hosted(&dir));
+        let active_sh_opt = self.resolve_preferred_self_hosted_relay(None);
         let snap = self.snapshot_account();
         let self_uid_opt = snap
             .lease
@@ -6369,6 +6837,7 @@ impl OhosRemoteRuntime {
             .map(|l| l.user_id.clone())
             .or(snap.user_id);
 
+        #[cfg(feature = "cloud")]
         if let (Some(c_url), Some(c_tok)) = (
             snap.cloud_url.filter(|s| !s.trim().is_empty()),
             snap.access_token.filter(|s| !s.trim().is_empty()),
@@ -6383,7 +6852,11 @@ impl OhosRemoteRuntime {
                         }
                     }
                 }
-                let chosen_sh = self.resolve_preferred_self_hosted_relay(None);
+                let chosen_sh = if is_mobile_mesh_target(&matched) {
+                    None
+                } else {
+                    active_sh_opt.clone()
+                };
                 let (cli, transport_kind) = smart_connect_mesh_node(
                     Some(&cloud_client),
                     Some(&c_tok),
@@ -6405,7 +6878,7 @@ impl OhosRemoteRuntime {
                 view.transport_kind = transport_kind;
                 self.hot_swap_connected_client(&cli).await;
                 return Ok(view);
-            } else if sh_cfg_opt.is_none() {
+            } else if active_sh_opt.is_none() {
                 let lan_peers = scan_lan_peers(DEFAULT_DISCOVERY_UDP_PORT, 500).await;
                 if let Some(p) = lan_peers.into_iter().find(|p| {
                     (!clean_code.is_empty()
@@ -6432,8 +6905,10 @@ impl OhosRemoteRuntime {
                 );
             }
         }
+        #[cfg(not(feature = "cloud"))]
+        let _ = &self_uid_opt;
 
-        let Some(cfg) = sh_cfg_opt else {
+        let Some(cfg) = active_sh_opt else {
             let lan_peers = scan_lan_peers(DEFAULT_DISCOVERY_UDP_PORT, 600).await;
             if let Some(p) = lan_peers.into_iter().find(|p| {
                 (!clean_code.is_empty()
@@ -6454,7 +6929,7 @@ impl OhosRemoteRuntime {
                 self.hot_swap_connected_client(&cli).await;
                 return Ok(view);
             }
-            return Err("请先登录酷酷账号（走官方节点），或在局域网内输入 IP:Port / 配置自建节点".into());
+            return Err("请先登录酷酷账号（走官方节点），或在局域网内输入 IP:Port / 配置自建中继节点".into());
         };
 
         let room_key = if clean_code.is_empty() {
@@ -6462,11 +6937,12 @@ impl OhosRemoteRuntime {
         } else {
             clean_code.clone()
         };
-        let (cli, transport_kind) = smart_connect_self_hosted_peer(
+        let (cli, transport_kind) = smart_connect_self_hosted_peer_with_mode(
             &cfg.ws_url,
             &room_key,
             cfg.access_token.as_deref(),
-            None,
+            cfg.server_pubkey_hex.as_deref(),
+            cfg.connection_mode.as_deref(),
             &self_dev_id,
             &client_name,
             &os_tag,
@@ -6535,23 +7011,12 @@ impl OhosRemoteRuntime {
 
         let snap = self.snapshot_account();
         let dir = self.current_files_dir();
-        let standby_sh = self
-            .standby_sh_config
-            .read()
-            .ok()
-            .and_then(|g| g.clone())
-            .or_else(|| load_standby_self_hosted(&dir));
+        let active_sh = self.resolve_preferred_self_hosted_relay(None);
         let effective_uid = snap
             .lease
             .as_ref()
             .map(|l| l.user_id.clone())
-            .or(snap.user_id)
-            .or_else(|| {
-                standby_sh
-                    .as_ref()
-                    .filter(|_| snap.cloud_url.is_none())
-                    .map(|sh| kuku_proto::private_node_scope_id(sh.access_token.as_deref()))
-            });
+            .or(snap.user_id);
         let client_name = self.current_device_name();
         let os_tag = self.os_platform_tag();
 
@@ -6627,31 +7092,46 @@ impl OhosRemoteRuntime {
             return Ok(None);
         }
 
+        #[cfg(feature = "cloud")]
         let cloud_client = snap
             .cloud_url
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(CloudClient::new);
-        let mut fresh_node_opt: Option<MeshNodeSummary> = None;
-        if let (Some(cc), Some(tok)) = (
-            cloud_client.as_ref(),
-            snap.access_token.as_deref().filter(|s| !s.trim().is_empty()),
-        ) && let Ok(Ok(nodes)) = tokio::time::timeout(Duration::from_millis(1800), cc.list_nodes(tok)).await
-        {
-            fresh_node_opt = nodes.into_iter().find(|n| n.device_id == clean_hid);
-        }
-        if fresh_node_opt.is_none()
-            && let Some(ref sh) = standby_sh
-            && let Ok(Ok(peers)) = tokio::time::timeout(
-                Duration::from_millis(1500),
-                list_private_node_peers(&sh.ws_url, sh.access_token.as_deref()),
-            )
-            .await
-        {
-            fresh_node_opt = peers.into_iter().find(|n| n.device_id == clean_hid);
-        }
-
-        let probe_node = fresh_node_opt.unwrap_or_else(|| MeshNodeSummary {
+        #[cfg(feature = "cloud")]
+        let probe_node = {
+            let mut found = None;
+            if let (Some(cc), Some(tok)) = (
+                cloud_client.as_ref(),
+                snap.access_token.as_deref().filter(|s| !s.trim().is_empty()),
+            ) && let Ok(Ok(nodes)) =
+                tokio::time::timeout(Duration::from_millis(1800), cc.list_nodes(tok)).await
+            {
+                found = nodes.into_iter().find(|n| n.device_id == clean_hid);
+            }
+            found.unwrap_or_else(|| MeshNodeSummary {
+                device_id: clean_hid.to_owned(),
+                user_id: effective_uid.clone().unwrap_or_default(),
+                display_name: existing.host_name.clone(),
+                os_platform: existing.host_platform.clone(),
+                node_kind: RemoteNodeKind::WindowsDesktop,
+                apk_flavor: None,
+                public_key_hex: existing.host_identity_pubkey_hex.clone(),
+                online: true,
+                krp_port: DEFAULT_KRP_PORT,
+                lan_addrs: Vec::new(),
+                wan_addrs: Vec::new(),
+                wol_enabled: false,
+                wol_macs: Vec::new(),
+                wol_broadcast_addrs: Vec::new(),
+                requires_pin: pin_opt.is_some(),
+                targets: existing.cached_targets(),
+                last_seen_ms: 0,
+                ext: kuku_proto::KrpExtBag::new(),
+            })
+        };
+        #[cfg(not(feature = "cloud"))]
+        let probe_node = MeshNodeSummary {
             device_id: clean_hid.to_owned(),
             user_id: effective_uid.clone().unwrap_or_default(),
             display_name: existing.host_name.clone(),
@@ -6670,22 +7150,21 @@ impl OhosRemoteRuntime {
             targets: existing.cached_targets(),
             last_seen_ms: 0,
             ext: kuku_proto::KrpExtBag::new(),
-        });
+        };
 
         let active_sh_id = (existing.transport_kind == TransportPathKind::SelfHostedRelay)
             .then(|| {
                 let relays = load_self_hosted_relays(&dir);
-                let standby = standby_sh.clone().map(ohos_standby_cfg_to_relay_node);
                 kuku_remote::cloud::match_self_hosted_relay_id_by_addr(
                     &relays,
-                    standby.as_ref(),
+                    active_sh.as_ref(),
                     &existing.addr,
                 )
             })
             .flatten();
         let sh_for_punch = self
             .resolve_preferred_self_hosted_relay(active_sh_id.as_deref())
-            .or_else(|| standby_sh.as_ref().cloned().map(ohos_standby_cfg_to_relay_node));
+            .or(active_sh);
         if sh_for_punch.as_ref().is_some_and(|sh| {
             sh.connection_mode
                 .as_deref()
@@ -6694,7 +7173,8 @@ impl OhosRemoteRuntime {
             return Ok(None);
         }
 
-        let Ok(direct_client) = probe_direct_p2p_only_with_self_hosted(
+        #[cfg(feature = "cloud")]
+        let direct_probe_res = probe_direct_p2p_only_with_self_hosted(
             cloud_client.as_ref(),
             snap.access_token.as_deref(),
             effective_uid.as_deref(),
@@ -6705,7 +7185,19 @@ impl OhosRemoteRuntime {
             pin_opt,
             sh_for_punch.as_ref(),
         )
-        .await
+        .await;
+        #[cfg(not(feature = "cloud"))]
+        let direct_probe_res = probe_direct_p2p_local(
+            effective_uid.as_deref(),
+            &self.current_device_id(),
+            &client_name,
+            &os_tag,
+            &probe_node,
+            pin_opt,
+            sh_for_punch.as_ref(),
+        )
+        .await;
+        let Ok(direct_client) = direct_probe_res
         else {
             self.record_silent_upgrade_failure(clean_hid, Instant::now());
             if !existing.is_udp_active() || nic_changed {

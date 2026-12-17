@@ -13,8 +13,10 @@
 
 #[cfg(feature = "role-agent")]
 pub mod agent_host;
+#[cfg(feature = "cloud")]
 pub mod app_sso;
 pub mod autostart;
+pub mod cloud_account;
 pub mod desktop_host;
 pub mod frame_ws;
 #[cfg(any(target_os = "linux", test))]
@@ -27,6 +29,7 @@ pub mod ota_updater;
 pub mod pin_vault;
 pub mod piv_auth;
 pub mod port_mapping;
+#[cfg(feature = "cloud")]
 pub mod qr_login;
 pub mod thread_guard;
 pub mod ui_port;
@@ -96,9 +99,9 @@ use kuku_proto::{
     AndroidApkFlavor, DeviceMeshLease, EntitlementPolicy, RemoteAppLaunchUri,
     RemoteTargetSummary, TransportPathKind,
 };
-use kuku_remote::{
-    CloudMeshHandle, KrpRemoteClient, load_cloud_session, now_epoch_ms, spawn_cloud_mesh_agent,
-};
+#[cfg(feature = "cloud")]
+use kuku_remote::CloudMeshHandle;
+use kuku_remote::{KrpRemoteClient, now_epoch_ms};
 use serde::{Deserialize, Serialize};
 
 pub use kuku_remote::{SavedHostBookmark, SavedHostEndpoint, SavedHostEndpointScope};
@@ -194,6 +197,8 @@ pub struct BuildFlavorInfo {
     pub policy: EntitlementPolicy,
     #[serde(default)]
     pub is_community_build: bool,
+    #[serde(default)]
+    pub supports_cloud: bool,
     #[serde(default)]
     pub supports_trackpad_gestures: bool,
 }
@@ -353,6 +358,10 @@ pub struct AgentHostStatusView {
     pub allow_remote_terminal: bool,
     #[serde(default)]
     pub allow_guest_power_control: bool,
+    #[serde(default)]
+    pub filesystem_scope: String,
+    #[serde(default)]
+    pub all_files_access_granted: bool,
     #[serde(default)]
     pub mcp_allowed: bool,
     #[serde(default)]
@@ -663,20 +672,16 @@ pub struct RemoteAppState {
     pub recently_kicked_hosts: Mutex<HashMap<String, (std::time::Instant, String)>>,
     pub startup_handoff_armed: std::sync::atomic::AtomicBool,
     pub account: RwLock<AccountSessionView>,
-    pub cloud_handle: Mutex<Option<CloudMeshHandle>>,
-    pub cloud_handle_gen: std::sync::atomic::AtomicU64,
-    pub qr_challenge: Arc<Mutex<Option<qr_login::ActiveDesktopQrChallenge>>>,
+    pub cloud: cloud_account::CloudRuntimeState,
     pub standby_sh_config: RwLock<Option<kuku_remote::StandbySelfHostedConfig>>,
     pub standby_sh_shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    pub standby_sh_telemetry: Arc<RwLock<kuku_remote::SelfHostedStandbyLiveState>>,
     pub self_hosted_relays: RwLock<Vec<kuku_proto::SelfHostedRelayNode>>,
     pub network_proxy: RwLock<kuku_remote::system_proxy::NetworkProxySettings>,
     pub ui_preferences: RwLock<UiPreferencesView>,
     pub pending_launch: Mutex<Option<RemoteAppLaunchUri>>,
     pub pending_packages: Mutex<Vec<String>>,
     pub mobile_host_antifraud_challenge: Mutex<Option<MobileHostAntiFraudChallengeState>>,
-    #[allow(clippy::type_complexity)]
-    pub cached_update_check:
-        RwLock<Option<(String, String, kuku_remote::AppUpdateCheckView, std::time::Instant)>>,
     pub port_mapping: Arc<port_mapping::PortMappingCoordinator>,
     pub piv: Arc<piv_auth::PivSessionController>,
     pub ui_port: RwLock<Arc<dyn ui_port::UiPort>>,
@@ -719,15 +724,13 @@ impl RemoteAppState {
             true
         }
     }
+    pub fn shutdown_cloud(&self) {
+        self.cloud.shutdown();
+    }
+
+    #[cfg(feature = "cloud")]
     pub fn replace_cloud_handle(&self, next: Option<CloudMeshHandle>) {
-        if let Ok(mut ch) = self.cloud_handle.lock() {
-            if let Some(prev) = ch.take() {
-                prev.shutdown();
-            }
-            *ch = next;
-            self.cloud_handle_gen
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
+        self.cloud.replace_handle(next);
     }
 
     pub fn connect_lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1932,7 +1935,6 @@ impl RemoteAppState {
         } else {
             load_account(&data_dir)
         };
-        let mut cloud_handle = None;
 
         #[cfg(feature = "role-agent")]
         let agent_backend = Arc::new(agent_host::LocalAgentHostBackend::new(
@@ -1970,140 +1972,97 @@ impl RemoteAppState {
             }
         };
 
-        let ui_prefs_boot = load_ui_preferences(&data_dir);
+        let mut ui_prefs_boot = load_ui_preferences(&data_dir);
         apply_ui_preferences_runtime(&ui_prefs_boot);
-        let self_hosted_relays = if portable_mode || piv_locked_boot {
+        let mut self_hosted_relays = if portable_mode || piv_locked_boot {
             Vec::new()
         } else {
             kuku_remote::load_self_hosted_relays(&data_dir)
         };
-        let standby_sh_config = if portable_mode || piv_locked_boot {
+        let legacy_standby = if portable_mode || piv_locked_boot {
             None
         } else {
             kuku_remote::load_standby_self_hosted(&data_dir)
+        };
+        if let Some(legacy) = legacy_standby {
+            if let Ok(clean_ws) = kuku_proto::normalize_private_node_ws_url(&legacy.ws_url) {
+                let now_ms = kuku_remote::now_epoch_ms();
+                let matched_id = if let Some(existing) = self_hosted_relays
+                    .iter_mut()
+                    .find(|n| n.ws_url.trim_end_matches('/') == clean_ws.trim_end_matches('/'))
+                {
+                    if existing
+                        .access_token
+                        .as_deref()
+                        .is_none_or(|t| t.trim().is_empty())
+                        && legacy
+                            .access_token
+                            .as_deref()
+                            .is_some_and(|t| !t.trim().is_empty())
+                    {
+                        existing.access_token = legacy.access_token.clone();
+                        existing.updated_at_ms = existing.updated_at_ms.max(now_ms);
+                    }
+                    existing.id.clone()
+                } else {
+                    let new_id = format!("sh-{}", uuid::Uuid::new_v4().simple());
+                    self_hosted_relays.push(kuku_proto::SelfHostedRelayNode {
+                        id: new_id.clone(),
+                        name: "Self-Hosted Relay".to_owned(),
+                        ws_url: clean_ws,
+                        access_token: legacy.access_token.clone(),
+                        server_pubkey_hex: legacy.server_pubkey_hex.clone(),
+                        connection_mode: legacy.connection_mode.clone(),
+                        link_mode: None,
+                        updated_at_ms: now_ms,
+                    });
+                    new_id
+                };
+                let _ = kuku_remote::save_self_hosted_relays(&data_dir, &self_hosted_relays);
+                if ui_prefs_boot.preferred_self_hosted_relay_id.is_none()
+                    || ui_prefs_boot.preferred_self_hosted_relay_id.as_deref()
+                        == Some("private-cloud")
+                {
+                    ui_prefs_boot.preferred_self_hosted_relay_id = Some(matched_id.clone());
+                    let _ = save_ui_preferences_patch(
+                        &data_dir,
+                        &UiPreferencesPatch {
+                            preferred_self_hosted_relay_id: Some(&matched_id),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            kuku_remote::clear_standby_self_hosted(&data_dir);
+        }
+        let standby_sh_config = if portable_mode || piv_locked_boot {
+            None
+        } else {
+            crate::ops::resolve_preferred_self_hosted_relay_from_parts(
+                &self_hosted_relays,
+                None,
+                ui_prefs_boot.preferred_self_hosted_relay_id.as_deref(),
+                None,
+            )
+            .and_then(|n| crate::ops::relay_node_to_standby_cfg(&n, &device_id))
         };
         let _has_self_hosted = standby_sh_config.is_some() || !self_hosted_relays.is_empty();
         #[cfg(feature = "role-agent")]
         agent_backend.set_self_hosted_enforced(_has_self_hosted);
         let standby_sh_shutdown = None;
 
-        // Temporary & PivPortable device sessions MUST never survive an app close / restart in plaintext!
-        if account.trust_mode == "temporary"
-            || account.trust_mode == "piv_portable"
-            || piv_locked_boot
-            || portable_mode
-        {
-            kuku_remote::clear_cloud_session(&data_dir);
-            account = AccountSessionView::default();
-            if !portable_mode {
-                save_account(&data_dir, &account);
-            }
-        }
-
-        if !piv_locked_boot
-            && !portable_mode
-            && let Some(persisted) = load_cloud_session(&data_dir)
-        {
-            let refresh_opt = Some(persisted.refresh_token.clone()).filter(|s| !s.is_empty());
-            if persisted.lease.is_valid_at(now_epoch_ms()) {
-                account.signed_in = true;
-                account.email = Some(persisted.lease.email.clone());
-                account.cloud_url = Some(persisted.cloud_base_url.clone());
-                account.device_id = device_id.clone();
-                account.access_token = Some(persisted.access_token.clone());
-                account.refresh_token = refresh_opt;
-                account.policy = persisted.lease.policy.clone();
-                if account.policy.plan_id == "pioneer_free" {
-                    let latest = EntitlementPolicy::pioneer_free();
-                    account.policy.max_wan_fps = account.policy.max_wan_fps.max(latest.max_wan_fps);
-                    account.policy.max_stream_bitrate_kbps = account
-                        .policy
-                        .max_stream_bitrate_kbps
-                        .max(latest.max_stream_bitrate_kbps);
-                    account.policy.relay_rate_limit_kbps = account
-                        .policy
-                        .relay_rate_limit_kbps
-                        .max(latest.relay_rate_limit_kbps);
-                }
-                account.lease = Some(persisted.lease.clone());
-
-                #[cfg(feature = "role-agent")]
-                agent_backend.set_bound_user_id(Some(persisted.lease.user_id.clone()));
-
-                // Local host mode is OFF by default on startup (anti-spy safety): register in
-                // controller-only mode until the user completes required OS permissions and
-                // explicitly enables local host mode in Security Center.
-                let (wol_enabled, wol_macs, wol_broadcast_addrs) = {
-                    #[cfg(feature = "role-agent")]
-                    {
-                        agent_backend.wol_registration_tuple()
-                    }
-                    #[cfg(not(feature = "role-agent"))]
-                    {
-                        (false, Vec::new(), Vec::new())
-                    }
-                };
-                let reg = kuku_proto::MeshDeviceRegistration {
-                    device_id: device_id.clone(),
-                    display_name: resolve_local_device_name(&data_dir),
-                    os_platform: current_os_label().to_owned(),
-                    node_kind: crate::ops::current_node_kind(),
-                    apk_flavor: Some(active_apk_flavor()),
-                    public_key_hex: device_pubkey_hex.clone(),
-                    krp_port: 0,
-                    lan_addrs: Vec::new(),
-                    wan_addrs: Vec::new(),
-                    wol_enabled,
-                    wol_macs,
-                    wol_broadcast_addrs,
-                    requires_pin: {
-                        #[cfg(feature = "role-agent")]
-                        {
-                            agent_backend.requires_pin()
-                        }
-                        #[cfg(not(feature = "role-agent"))]
-                        {
-                            false
-                        }
-                    },
-                    targets: Vec::new(),
-                    ext: kuku_proto::KrpExtBag::new(),
-                };
-                #[cfg(feature = "role-agent")]
-                let lan_only_boot = agent_backend.is_lan_only_mode();
-                #[cfg(not(feature = "role-agent"))]
-                let lan_only_boot = false;
-                if publish_cloud_mesh && !defer_controller_cloud_mesh && !lan_only_boot {
-                    cloud_handle = Some(spawn_cloud_mesh_agent(
-                        persisted.cloud_base_url,
-                        persisted.access_token,
-                        reg,
-                        account.policy.clone(),
-                        None,
-                    ));
-                }
-            } else if refresh_opt.is_some() {
-                // Keep URL + refresh_token so client can refresh expired lease automatically.
-                account.signed_in = false;
-                account.email = Some(persisted.lease.email.clone());
-                account.cloud_url = Some(persisted.cloud_base_url.clone());
-                account.device_id = device_id.clone();
-                account.refresh_token = refresh_opt;
-            }
-        }
-
-        #[cfg(feature = "role-agent")]
-        if account.lease.is_none()
-            && !agent_host::is_mobile_self_account_only_enforced(&data_dir)
-            && let Some(ref sh_cfg) = standby_sh_config
-        {
-            let key = sh_cfg.access_token.as_deref().map(str::trim).unwrap_or("");
-            if !key.is_empty() {
-                agent_backend.set_bound_user_id(Some(kuku_proto::private_node_scope_id(Some(key))));
-            }
-        }
-
-        let initial_cloud_handle_gen = u64::from(cloud_handle.is_some());
+        let cloud = cloud_account::boot_cloud_runtime(
+            &data_dir,
+            &device_id,
+            &device_pubkey_hex,
+            portable_mode,
+            piv_locked_boot,
+            publish_cloud_mesh,
+            defer_controller_cloud_mesh,
+            &mut account,
+            #[cfg(feature = "role-agent")]
+            &agent_backend,
+        );
         let clients = Arc::new(Mutex::new(HashMap::new()));
         let port_mapping = Arc::new(port_mapping::PortMappingCoordinator::load_with_clients(
             &data_dir,
@@ -2135,18 +2094,18 @@ impl RemoteAppState {
             recently_kicked_hosts: Mutex::new(HashMap::new()),
             startup_handoff_armed: std::sync::atomic::AtomicBool::new(startup_handoff_armed),
             account: RwLock::new(account),
-            cloud_handle: Mutex::new(cloud_handle),
-            cloud_handle_gen: std::sync::atomic::AtomicU64::new(initial_cloud_handle_gen),
-            qr_challenge: Arc::new(Mutex::new(None)),
+            cloud,
             standby_sh_config: RwLock::new(standby_sh_config),
             standby_sh_shutdown: Mutex::new(standby_sh_shutdown),
+            standby_sh_telemetry: Arc::new(RwLock::new(
+                kuku_remote::SelfHostedStandbyLiveState::default(),
+            )),
             self_hosted_relays: RwLock::new(self_hosted_relays),
             network_proxy: RwLock::new(boot_proxy_settings),
             ui_preferences: RwLock::new(ui_prefs_boot),
             pending_launch: Mutex::new(None),
             pending_packages: Mutex::new(Vec::new()),
             mobile_host_antifraud_challenge: Mutex::new(None),
-            cached_update_check: RwLock::new(None),
             port_mapping,
             piv,
             ui_port: RwLock::new(Arc::new(ui_port::NoopUiPort)),
@@ -2352,24 +2311,11 @@ pub fn persist_bookmarks_in_state(state: &RemoteAppState) -> Result<(), String> 
 }
 
 pub fn load_account(data_dir: &Path) -> AccountSessionView {
-    kuku_remote::init_cloud_authority_cache_dir(data_dir);
-    let acc: AccountSessionView = fs::read_to_string(data_dir.join("account.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    kuku_remote::set_active_cloud_lease(acc.lease.clone());
-    acc
+    cloud_account::load_persisted_account(data_dir)
 }
 
 pub fn save_account(data_dir: &Path, acc: &AccountSessionView) {
-    kuku_remote::init_cloud_authority_cache_dir(data_dir);
-    kuku_remote::set_active_cloud_lease(acc.lease.clone());
-    if kuku_remote::portable::is_portable_mode() || acc.trust_mode == "piv_portable" {
-        return;
-    }
-    if let Ok(json) = serde_json::to_string_pretty(acc) {
-        let _ = fs::write(data_dir.join("account.json"), json);
-    }
+    cloud_account::save_persisted_account(data_dir, acc);
 }
 
 fn ui_pref_default_true() -> bool {

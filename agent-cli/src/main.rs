@@ -22,25 +22,34 @@ use std::time::Duration;
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
+#[cfg(feature = "cloud")]
+use kuku_proto::percent_encode;
+#[cfg(feature = "cloud")]
 use kuku_proto::{
     CloudDeviceEnrollRedeemRequest, CloudLoginRequest, CloudQrCreateRequest,
-    DEFAULT_DISCOVERY_UDP_PORT, DEFAULT_KRP_PORT, DEFAULT_OFFICIAL_CLOUD_URL,
-    KnownUserPaths, KrpInputPacket, LanDiscoveryBeacon, McpTargetCapabilities,
-    MeshDeviceRegistration, ParsedKeyAction, PortMappingTargetCapabilities, RemoteAppEntry,
-    RemoteFileEntry, RemoteNodeKind, RemoteSystemTelemetry, RemoteTargetSummary,
-    TargetCapabilities, account_hint_for_user, derive_peer_code, percent_encode,
-    private_node_scope_id,
+    DEFAULT_OFFICIAL_CLOUD_URL, MeshDeviceRegistration,
+};
+use kuku_proto::{
+    DEFAULT_DISCOVERY_UDP_PORT, DEFAULT_KRP_PORT, KnownUserPaths, KrpInputPacket,
+    LanDiscoveryBeacon, McpTargetCapabilities, ParsedKeyAction, PortMappingTargetCapabilities,
+    RemoteAppEntry, RemoteFileEntry, RemoteNodeKind, RemoteSystemTelemetry, RemoteTargetSummary,
+    TargetCapabilities, account_hint_for_user, derive_peer_code, normalize_private_node_ws_url,
+    validate_self_hosted_access_key,
+};
+#[cfg(feature = "cloud")]
+use kuku_remote::{
+    CloudClient, PersistedCloudSession, load_cloud_session, save_cloud_session,
+    spawn_cloud_mesh_agent,
 };
 use kuku_remote::{
-    CloudClient, HostIdentityKeypair, KrpRemoteClient, PersistedCloudSession,
-    PrivateNodeAnnounceMeta, PtySessionManager, RemoteHostBackend, StandbySelfHostedConfig,
-    TrustedControllerVault, append_security_audit_record, base64_decode, base64_encode,
-    clear_host_auth_brute_force_lockout, cli_local_mux_has, cli_local_mux_kill, cli_local_mux_list,
-    cli_local_mux_new_or_attach, cli_local_mux_rename, collect_host_system_telemetry,
-    detect_local_lan_ips, init_global_controller_identity, init_global_pinned_hosts,
-    load_cloud_session, load_standby_self_hosted, now_epoch_ms, rotate_host_reconnect_secret_epoch,
-    save_cloud_session, save_standby_self_hosted, spawn_cloud_mesh_agent, spawn_krp_host_server,
-    spawn_lan_discovery_responder, spawn_private_node_standby_worker,
+    HostIdentityKeypair, KrpRemoteClient, PrivateNodeAnnounceMeta, PtySessionManager,
+    RemoteHostBackend, StandbySelfHostedConfig, TrustedControllerVault,
+    append_security_audit_record, base64_decode, base64_encode, clear_host_auth_brute_force_lockout,
+    cli_local_mux_has, cli_local_mux_kill, cli_local_mux_list, cli_local_mux_new_or_attach,
+    cli_local_mux_rename, collect_host_system_telemetry, detect_local_lan_ips,
+    init_global_controller_identity, init_global_pinned_hosts, load_standby_self_hosted,
+    now_epoch_ms, rotate_host_reconnect_secret_epoch, save_standby_self_hosted,
+    spawn_krp_host_server, spawn_lan_discovery_responder, spawn_private_node_standby_worker,
     verify_exact_pin_channel_binding, zeroize_bytes, zeroize_string,
 };
 use serde::{Deserialize, Serialize};
@@ -2040,6 +2049,7 @@ fn build_systemd_unit(exe_path: &Path, data_dir: &Path, user_mode: bool) -> Stri
     )
 }
 
+#[cfg(feature = "cloud")]
 fn compute_sas_code_6(pubkey_hex: &str, qr_id: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"kuku-qr-sas-v1:");
@@ -2054,6 +2064,7 @@ fn compute_sas_code_6(pubkey_hex: &str, qr_id: &str) -> String {
 /// Computes exponential reconnect backoff (`1_000ms` base -> `30_000ms` cap) with `±20%` bounded
 /// jitter (`800ms..=36_000ms`) so server fleets never thunder-herd Cloud/Relay endpoints after
 /// transient network partitions.
+#[cfg(feature = "cloud")]
 pub fn compute_signal_backoff_ms(attempt: u32, jitter_seed: u64) -> u64 {
     const BASE_MS: u64 = 1_000;
     const MAX_CAP_MS: u64 = 30_000;
@@ -2102,6 +2113,7 @@ fn detect_systemd_unit_installed() -> Option<String> {
     None
 }
 
+#[cfg(feature = "cloud")]
 fn ensure_bootstrap_pin_sealed(data_dir: &Path, cfg: &mut AgentDaemonConfig) -> Result<(), String> {
     if cfg.pin_argon2_hash.is_none() || cfg.sealed_pin_verifier_b64.is_none() {
         let mut bootstrap_pin = generate_strong_random_pin();
@@ -2113,6 +2125,7 @@ fn ensure_bootstrap_pin_sealed(data_dir: &Path, cfg: &mut AgentDaemonConfig) -> 
     Ok(())
 }
 
+#[cfg(feature = "cloud")]
 fn notify_or_start_agent_daemon(data_dir: &Path) {
     #[cfg(unix)]
     {
@@ -2194,6 +2207,7 @@ async fn main() {
 
     let _ = init_global_controller_identity(&data_dir);
     init_global_pinned_hosts(&data_dir);
+    #[cfg(feature = "cloud")]
     kuku_remote::init_cloud_authority_cache_dir(&data_dir);
 
     let rest = args.get(1..).unwrap_or(&[]);
@@ -2309,6 +2323,13 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
             }
         }
         "bind" | "login" | "enroll" => {
+            #[cfg(not(feature = "cloud"))]
+            {
+                let _ = rest;
+                Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+            }
+            #[cfg(feature = "cloud")]
+            {
             let mut cfg = AgentDaemonConfig::load_or_init(data_dir)?;
             let host_key = HostIdentityKeypair::load_or_generate(data_dir)?;
             let mut cloud_url = DEFAULT_OFFICIAL_CLOUD_URL.to_owned();
@@ -2568,9 +2589,10 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
                 cfg.host_name, cfg.device_id, resp.lease.email
             );
             Ok(())
+            }
         }
         "private-relay" => {
-            let mut cfg = AgentDaemonConfig::load_or_init(data_dir)?;
+            let cfg = AgentDaemonConfig::load_or_init(data_dir)?;
             let mut ws_url = String::new();
             let mut access_key: Option<String> = None;
             let mut j = 0usize;
@@ -2590,27 +2612,31 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
             if ws_url.is_empty() {
                 return Err("--ws-url <ws://relay-host:port> is required".to_owned());
             }
+            let clean_ws = normalize_private_node_ws_url(&ws_url)
+                .map_err(|e| format!("invalid self-hosted relay URL ({e})"))?;
+            let clean_key = validate_self_hosted_access_key(access_key.as_deref())?;
             let peer_code = derive_peer_code(&cfg.device_id);
             let sh_cfg = StandbySelfHostedConfig {
-                ws_url: ws_url.clone(),
+                ws_url: clean_ws.clone(),
                 room_id: peer_code.clone(),
-                access_token: access_key.clone(),
+                access_token: Some(clean_key),
+                ..Default::default()
             };
             save_standby_self_hosted(data_dir, &sh_cfg)?;
-            if cfg.bound_user_id.is_none()
-                && let Some(ref k) = access_key {
-                    cfg.bound_user_id = Some(private_node_scope_id(Some(k)));
-                    cfg.save_atomic(data_dir)?;
-                }
             println!(
-                "Configured Private Self-Hosted Relay ({ws_url}) · Peer ID: {peer_code}"
+                "Configured Self-Hosted Relay ({clean_ws}) · Peer ID: {peer_code}"
             );
             Ok(())
         }
         "status" | "--status" => {
             let cfg = AgentDaemonConfig::load_or_init(data_dir)?;
             let host_key = HostIdentityKeypair::load_or_generate(data_dir)?;
+            #[cfg(feature = "cloud")]
             let cloud = load_cloud_session(data_dir);
+            #[cfg(not(feature = "cloud"))]
+            let cloud_bound_email: Option<String> = None;
+            #[cfg(feature = "cloud")]
+            let cloud_bound_email = cloud.as_ref().map(|c| c.lease.email.clone());
             let sh = load_standby_self_hosted(data_dir);
             let peer_code = derive_peer_code(&cfg.device_id);
             let daemon_pid = read_live_daemon_pid(data_dir);
@@ -2658,7 +2684,7 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
                     "file_read": cfg.mcp_allow_file_read,
                     "file_write": cfg.mcp_allow_file_write,
                 },
-                "cloud_bound_email": cloud.as_ref().map(|c| c.lease.email.clone()),
+                "cloud_bound_email": cloud_bound_email,
                 "private_relay_ws": sh.as_ref().map(|s| s.ws_url.clone()),
                 "systemd_unit_path": systemd_unit,
                 "data_dir": data_dir.display().to_string(),
@@ -2715,6 +2741,7 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
                         "disabled".to_owned()
                     }
                 );
+                #[cfg(feature = "cloud")]
                 println!(
                     "  Cloud Binding  : {}",
                     cloud
@@ -2722,6 +2749,8 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
                         .map(|c| format!("{} ({})", c.lease.email, c.cloud_base_url))
                         .unwrap_or_else(|| "unbound".to_owned())
                 );
+                #[cfg(not(feature = "cloud"))]
+                println!("  Cloud Binding  : disabled (self-hosted build)");
                 println!(
                     "  Private Relay  : {}",
                     sh.as_ref()
@@ -3124,7 +3153,13 @@ async fn run_remote_term_cli(rest: &[String], data_dir: &Path) -> Result<(), Str
         return Err("usage: kuku-remote-agent term -d <host:port> <list|new|has|kill|rename|exec>".into());
     }
     let action = positional.first().map(String::as_str).unwrap_or("list");
+    #[cfg(feature = "cloud")]
     let uid = load_cloud_session(data_dir).map(|c| c.lease.user_id);
+    #[cfg(not(feature = "cloud"))]
+    let uid: Option<String> = {
+        let _ = data_dir;
+        None
+    };
     let cli = KrpRemoteClient::connect_with_account(
         &dest_addr,
         "kuku-remote-agent-cli",
@@ -3379,13 +3414,18 @@ fn collect_doctor_checks(data_dir: &Path) -> Result<Vec<DoctorCheckItem>, String
     }
 
     // 4. Cloud Mesh or Private Relay connectivity binding
+    #[cfg(feature = "cloud")]
     let cloud = load_cloud_session(data_dir);
     let sh = load_standby_self_hosted(data_dir);
-    if let Some(ref c) = cloud {
+    #[cfg(feature = "cloud")]
+    let cloud_bound = cloud.as_ref().map(|c| (c.lease.email.as_str(), c.cloud_base_url.as_str()));
+    #[cfg(not(feature = "cloud"))]
+    let cloud_bound: Option<(&str, &str)> = None;
+    if let Some((email, cloud_base_url)) = cloud_bound {
         checks.push(DoctorCheckItem {
             id: "connectivity_binding",
             status: "pass",
-            summary: format!("Bound to Cloud account {} ({})", c.lease.email, c.cloud_base_url),
+            summary: format!("Bound to Cloud account {email} ({cloud_base_url})"),
             remediation: None,
         });
     } else if let Some(ref s) = sh {
@@ -3569,6 +3609,7 @@ fn run_doctor_cli(rest: &[String], data_dir: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(feature = "cloud")]
 fn spawn_server_cloud_mesh(
     cs: &PersistedCloudSession,
     device_id: &str,
@@ -3673,12 +3714,17 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
         cfg.save_atomic(data_dir)?;
     }
 
+    #[cfg(feature = "cloud")]
     let cloud_sess = load_cloud_session(data_dir);
     let standby_sh = load_standby_self_hosted(data_dir);
+    #[cfg(feature = "cloud")]
+    let has_cloud_binding = cloud_sess.is_some();
+    #[cfg(not(feature = "cloud"))]
+    let has_cloud_binding = false;
     // Zero Server-Trust Invariant: headless Linux servers MUST ALWAYS have a local Argon2id
     // Security Code configured so even full Cloud Signaling Server compromise cannot open a shell!
     if cfg.pin_argon2_hash.is_none() || cfg.sealed_pin_verifier_b64.is_none() {
-        if cloud_sess.is_none() && standby_sh.is_none() {
+        if !has_cloud_binding && standby_sh.is_none() {
             return Err(
                 "refusing to start unauthenticated daemon: set a PIN ('kuku-remote-agent set-pin'), bind a Cloud account ('bind'), or configure a Private Relay ('private-relay')"
                     .to_owned(),
@@ -3703,6 +3749,7 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
     let device_id = cfg.device_id.clone();
     let host_name = cfg.host_name.clone();
     let backend = Arc::new(HeadlessServerBackend::new(data_dir.to_path_buf(), cfg)?);
+    #[cfg(feature = "cloud")]
     if let Some(ref cs) = cloud_sess {
         backend.set_bound_user_id(Some(cs.lease.user_id.clone()));
     }
@@ -3747,7 +3794,9 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
         0
     };
 
+    #[cfg(feature = "cloud")]
     let mut active_cloud_sess = cloud_sess;
+    #[cfg(feature = "cloud")]
     let mut cloud_handle = active_cloud_sess.as_ref().map(|cs| {
         spawn_server_cloud_mesh(
             cs,
@@ -3795,10 +3844,14 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
 
     let kick_file = data_dir.join("kick.signal");
     let mut ticker = tokio::time::interval(Duration::from_millis(800));
+    #[cfg(feature = "cloud")]
     let mut signal_backoff_attempt: u32 = 0;
+    #[cfg(feature = "cloud")]
     let mut next_signal_retry_at = tokio::time::Instant::now() + Duration::from_secs(6);
+    #[cfg(feature = "cloud")]
     let mut revoked_access_token: Option<String> = None;
 
+    #[cfg(feature = "cloud")]
     #[allow(clippy::too_many_arguments)]
     async fn step_daemon_cloud_tick(
         data_dir: &Path,
@@ -3935,6 +3988,7 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
                         *g = reloaded;
                         append_audit_event(data_dir, "config_reloaded_sighup", "system", None);
                     }
+                    #[cfg(feature = "cloud")]
                     if let Some(cs) = load_cloud_session(data_dir) {
                         let token_changed = active_cloud_sess
                             .as_ref()
@@ -3965,6 +4019,7 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
                     }
                 }
                 _ = ticker.tick() => {
+                    #[cfg(feature = "cloud")]
                     step_daemon_cloud_tick(
                         data_dir,
                         &kick_file,
@@ -3980,6 +4035,11 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
                         &mut revoked_access_token,
                     )
                     .await;
+                    #[cfg(not(feature = "cloud"))]
+                    if kick_file.exists() {
+                        let _ = fs::remove_file(&kick_file);
+                        backend.kick_all_controllers("cli_kick_signal");
+                    }
                 }
             }
         }
@@ -3990,6 +4050,7 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
                     break "sigint";
                 }
                 _ = ticker.tick() => {
+                    #[cfg(feature = "cloud")]
                     step_daemon_cloud_tick(
                         data_dir,
                         &kick_file,
@@ -4005,6 +4066,11 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
                         &mut revoked_access_token,
                     )
                     .await;
+                    #[cfg(not(feature = "cloud"))]
+                    if kick_file.exists() {
+                        let _ = fs::remove_file(&kick_file);
+                        backend.kick_all_controllers("cli_kick_signal");
+                    }
                 }
             }
         }
@@ -4012,6 +4078,7 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
 
     eprintln!("kuku-remote-agent shutting down cleanly ({stop_reason})...");
     let _ = shutdown_tx.send(true);
+    #[cfg(feature = "cloud")]
     if let Some(ref handle) = cloud_handle {
         handle.shutdown();
     }
@@ -4027,6 +4094,7 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
 /// Pure-Rust QR Code (Model 2, Byte Mode, ECC-L, Versions 1..=12) rendered using UTF-8 half-block
 /// characters (`▀`, `▄`, `█`, ` `) so headless server operators can scan the pairing URI directly
 /// from any SSH / TTY console without external crates.
+#[cfg(feature = "cloud")]
 fn render_qr_half_blocks(payload: &str) -> Option<String> {
     let data = payload.as_bytes();
     // (version, total_codewords, ec_per_block, g1_blocks, g1_data_cw, g2_blocks, g2_data_cw, align_centers)
@@ -4365,6 +4433,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "cloud")]
     #[test]
     fn tty_half_block_qr_renders_for_pairing_uri() {
         let uri = "kukuremote://qrlogin?v=1&id=qr-123456&dev=kcsrv-abcdef123456&cloud=https%3A%2F%2Fcloud.kukuvm.com";
@@ -4417,6 +4486,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "cloud")]
     #[test]
     fn exponential_signal_backoff_scales_caps_and_jitters_cleanly() {
         for seed in 0..32u64 {

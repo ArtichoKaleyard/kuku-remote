@@ -10,11 +10,15 @@ description = "Headless Linux server & cross-platform CLI daemon for KuKu Remote
 name = "kuku-remote-agent"
 path = "src/main.rs"
 
+[features]
+default = ["cloud"]
+cloud = ["kuku-remote/cloud"]
+
 [dependencies]
 argon2.workspace = true
 ed25519-dalek.workspace = true
 kuku-proto.workspace = true
-kuku-remote.workspace = true
+kuku-remote = { path = "../crate", default-features = false }
 libc.workspace = true
 rand.workspace = true
 reqwest.workspace = true

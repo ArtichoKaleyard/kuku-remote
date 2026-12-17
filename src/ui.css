@@ -64,6 +64,10 @@
     --ui-accent: oklch(0.97 0 0);
     --accent-foreground: oklch(0.205 0 0);
     --destructive: oklch(0.577 0.245 27.325);
+    --destructive-soft: rgba(220, 38, 38, 0.10);
+    --destructive-soft-strong: rgba(220, 38, 38, 0.16);
+    --destructive-soft-hover: rgba(220, 38, 38, 0.20);
+    --destructive-border: rgba(220, 38, 38, 0.38);
     --border: oklch(0.922 0 0);
     --input: oklch(0.922 0 0);
     --ring: oklch(0.708 0 0);
@@ -99,6 +103,10 @@
     --ui-accent: oklch(0.269 0 0);
     --accent-foreground: oklch(0.985 0 0);
     --destructive: oklch(0.704 0.191 22.216);
+    --destructive-soft: rgba(248, 113, 113, 0.16);
+    --destructive-soft-strong: rgba(248, 113, 113, 0.24);
+    --destructive-soft-hover: rgba(248, 113, 113, 0.28);
+    --destructive-border: rgba(248, 113, 113, 0.42);
     --border: oklch(1 0 0 / 10%);
     --input: oklch(1 0 0 / 15%);
     --ring: oklch(0.556 0 0);

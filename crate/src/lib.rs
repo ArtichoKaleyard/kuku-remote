@@ -8,6 +8,7 @@
 pub mod bridge;
 pub mod client;
 pub mod cloud;
+pub mod cloud_gate;
 pub mod discovery;
 pub mod e2ee;
 pub mod frame_ws;
@@ -86,24 +87,32 @@ pub use client::{
     with_auto_reconnect_connect, with_connect_attempt_id, with_relay_transport_override,
 };
 pub use cloud::{
-    AppUpdateCheckView, ClientAnnouncementItem, CloudClient, CloudMeshHandle,
-    OFFICIAL_RELAY_OVERRIDE_ID, PersistedCloudSession, PrivateNodeAnnounceMeta, RelayRateLimiter,
-    SELF_HOSTED_FALLBACK_CONSENT_PREFIX, StandbySelfHostedConfig, VaultPutResult,
-    active_cloud_lease, cached_private_node_peers, clear_cloud_session, clear_standby_self_hosted,
-    connect_self_hosted_room, connect_self_hosted_room_relay_only, http_base_to_ws_signal,
-    init_cloud_authority_cache_dir,
-    list_private_node_peers, load_cloud_session,
-    load_self_hosted_relays, load_standby_self_hosted, measure_relay_rtt_ms, now_epoch_ms,
-    open_https_url_in_browser, prefer_official_relay_only, probe_direct_p2p_only,
-    probe_direct_p2p_only_with_self_hosted, probe_private_node_connection,
-    register_trusted_self_hosted_ws_urls, reset_network_transports, save_cloud_session,
-    save_self_hosted_relays, save_standby_self_hosted, select_nearest_official_relay_node,
-    set_active_cloud_lease, set_prefer_official_relay_only, set_trusted_cloud_authority_pubkey,
-    smart_connect_mesh_node, smart_connect_mesh_node_with_fallback_consent,
-    smart_connect_mesh_node_with_options, smart_connect_self_hosted_peer, spawn_cloud_mesh_agent,
-    spawn_private_node_standby_worker, spawn_standby_self_hosted_relay,
-    trusted_cloud_authority_pubkey, warmup_nearest_official_relay_nodes,
+    OFFICIAL_RELAY_OVERRIDE_ID, PrivateNodeAnnounceMeta, RelayRateLimiter,
+    SELF_HOSTED_FALLBACK_CONSENT_PREFIX, SelfHostedRelayProbeResult, SelfHostedStandbyLiveState,
+    StandbySelfHostedConfig, active_cloud_lease, cached_private_node_peers,
+    clear_standby_self_hosted, connect_self_hosted_room, connect_self_hosted_room_relay_only,
+    is_mobile_mesh_target, list_private_node_peers, load_self_hosted_relays,
+    load_standby_self_hosted, measure_relay_rtt_ms, now_epoch_ms, open_https_url_in_browser,
+    prefer_official_relay_only, probe_direct_p2p_local, probe_lan_only_direct_mesh_node,
+    probe_private_node_connection, probe_self_hosted_node, register_trusted_self_hosted_ws_urls,
+    reset_network_transports, save_self_hosted_relays, save_standby_self_hosted,
+    set_prefer_official_relay_only, smart_connect_local_peer, smart_connect_self_hosted_peer,
+    smart_connect_self_hosted_peer_with_mode, spawn_private_node_standby_worker,
+    spawn_private_node_standby_worker_with_telemetry, spawn_standby_self_hosted_relay,
+    trusted_cloud_authority_pubkey,
 };
+#[cfg(feature = "cloud")]
+pub use cloud::{
+    AppUpdateCheckView, ClientAnnouncementItem, CloudClient, CloudMeshHandle,
+    PersistedCloudSession, VaultPutResult, clear_cloud_session, http_base_to_ws_signal,
+    init_cloud_authority_cache_dir, load_cloud_session, probe_direct_p2p_only,
+    probe_direct_p2p_only_with_self_hosted, save_cloud_session,
+    select_nearest_official_relay_node, set_active_cloud_lease, set_trusted_cloud_authority_pubkey,
+    smart_connect_mesh_node, smart_connect_mesh_node_with_fallback_consent,
+    smart_connect_mesh_node_with_options, spawn_cloud_mesh_agent,
+    warmup_nearest_official_relay_nodes,
+};
+pub use cloud_gate::{CLOUD_DISABLED_ERR, CLOUD_ENABLED, is_cloud_enabled};
 pub use discovery::{
     DiscoveredPeer, detect_local_lan_ips, is_endpoint_on_local_lan, scan_lan_peers,
     scan_lan_peers_with_hints, scan_lan_peers_with_hints_excluding_self,
@@ -141,9 +150,11 @@ pub use mcp_core::{
 pub use net_profile::{
     LocalNetworkProfileOverride, active_network_profile, apply_network_profile,
     apply_verified_endpoint_directive, get_local_network_profile_override,
-    init_network_profile_cache, refresh_network_profile_from_cloud,
-    set_local_network_profile_override, shared_cloud_network_profile,
+    init_network_profile_cache, set_local_network_profile_override,
+    shared_cloud_network_profile,
 };
+#[cfg(feature = "cloud")]
+pub use net_profile::refresh_network_profile_from_cloud;
 pub use preflight::{
     LocalNatKind, UdpPreflightReport, UdpPreflightState, classify_nat_from_observed_endpoints,
     execute_udp_preflight, invalidate_udp_preflight_cache, probe_multi_edge_udp_and_nat,

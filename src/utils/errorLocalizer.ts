@@ -166,8 +166,15 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
     triggerForceOfficialUpdateModal();
     return t("errors.mobileVersionTooOldGeneric");
   }
+  if (/Command\s+[\w_]+\s+not\s+found/i.test(raw)) {
+    triggerForceOfficialUpdateModal();
+    return t("errors.nativeCoreUpgradeRequired");
+  }
   if (/AGENT_SHIELD_PAUSED|agent_shield_paused/i.test(raw)) {
     return t("errors.agentShieldPaused");
+  }
+  if (/local_lan_only_mode/i.test(raw)) {
+    return t("errors.localLanOnlyBlocked");
   }
   if (/lan_only_mode|Host is in LAN-Only Mode/i.test(raw)) {
     return t("errors.hostLanOnlyRejected");
@@ -321,6 +328,9 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   }
 
   // 5. File Transfer & Transport Errors
+  if (/FILESYSTEM_SCOPE_DENIED|@drives requires full_filesystem scope/i.test(raw)) {
+    return t("errors.filesystemScopeDenied");
+  }
   if (/path traversal|PATH_TRAVERSAL_FORBIDDEN/i.test(raw)) {
     return t("errors.pathTraversalForbidden");
   }
@@ -335,6 +345,18 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   }
   if (isPermissionDeniedError(raw)) {
     return t("errors.permissionDenied");
+  }
+  if (/SELF_HOSTED_KEY_REQUIRED/i.test(raw)) {
+    return t("errors.selfHostedKeyRequired");
+  }
+  if (/INVALID_RELAY_URL|cannot contain userinfo|official domain/i.test(raw)) {
+    return t("errors.invalidRelayUrl");
+  }
+  if (/SELF_HOSTED_PUBKEY_MISMATCH|server_pubkey_hex mismatch/i.test(raw)) {
+    return t("errors.selfHostedPubkeyMismatch");
+  }
+  if (/MOBILE_SELF_HOSTED_DISABLED/i.test(raw)) {
+    return t("errors.mobileSelfHostedDisabled");
   }
   if (/BROWSER_WSS_REQUIRED/i.test(raw)) {
     return t("webLocal.browserWssRequired");

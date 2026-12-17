@@ -261,3 +261,69 @@ describe("errorLocalizer Agent-Only Mode errors", () => {
     );
   });
 });
+
+describe("errorLocalizer native IPC command mismatch", () => {
+  it("maps Tauri missing-command errors to errors.nativeCoreUpgradeRequired", () => {
+    assert.equal(
+      localizeRemoteError("Command begin_mobile_host_antifraud_challenge not found", mockT),
+      "errors.nativeCoreUpgradeRequired"
+    );
+    assert.equal(
+      localizeRemoteError("Error: Command some_new_ipc_cmd not found", mockT),
+      "errors.nativeCoreUpgradeRequired"
+    );
+  });
+});
+
+describe("errorLocalizer filesystem scope errors", () => {
+  it("maps FILESYSTEM_SCOPE_DENIED and @drives scope errors to errors.filesystemScopeDenied", () => {
+    assert.equal(
+      localizeRemoteError(
+        "FILESYSTEM_SCOPE_DENIED: @drives requires full_filesystem scope",
+        mockT
+      ),
+      "errors.filesystemScopeDenied"
+    );
+    assert.equal(
+      localizeRemoteError("@drives requires full_filesystem scope", mockT),
+      "errors.filesystemScopeDenied"
+    );
+    assert.equal(
+      localizeRemoteError(
+        "FILESYSTEM_SCOPE_DENIED: path is outside user_home allowed directories",
+        mockT
+      ),
+      "errors.filesystemScopeDenied"
+    );
+  });
+});
+
+describe("errorLocalizer LAN-Only Mode local vs remote host separation", () => {
+  it("maps local_lan_only_mode to errors.localLanOnlyBlocked ahead of hostLanOnlyRejected", () => {
+    assert.equal(
+      localizeRemoteError(
+        "local_lan_only_mode: non-LAN connection blocked while local LAN-Only Mode is active",
+        mockT
+      ),
+      "errors.localLanOnlyBlocked"
+    );
+    assert.equal(
+      localizeRemoteError("Error: LOCAL_LAN_ONLY_MODE: outbound WAN blocked", mockT),
+      "errors.localLanOnlyBlocked"
+    );
+  });
+
+  it("keeps remote lan_only_mode and Host is in LAN-Only Mode mapped to errors.hostLanOnlyRejected", () => {
+    assert.equal(
+      localizeRemoteError(
+        "lan_only_mode: Host is in LAN-Only Mode (only local LAN connections allowed)",
+        mockT
+      ),
+      "errors.hostLanOnlyRejected"
+    );
+    assert.equal(
+      localizeRemoteError("Host is in LAN-Only Mode", mockT),
+      "errors.hostLanOnlyRejected"
+    );
+  });
+});

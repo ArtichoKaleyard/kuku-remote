@@ -10,10 +10,14 @@ description = "Official zero-GUI first-party CLI (`kuku remote` & `kuku mcp stdi
 name = "kuku"
 path = "src/main.rs"
 
+[features]
+default = ["cloud"]
+cloud = ["kuku-remote/cloud"]
+
 [dependencies]
 kuku-core.workspace = true
 kuku-proto.workspace = true
-kuku-remote.workspace = true
+kuku-remote = { path = "../crate", default-features = false }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

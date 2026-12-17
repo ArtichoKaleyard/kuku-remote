@@ -8,7 +8,9 @@ use kuku_proto::{
     OfficialRelayNodeCert, RemoteNodeKind, RemoteTargetSummary, SelfHostedRelayNode,
     TargetCapabilities, TrustedControllerEntry, app_display_version,
 };
-use kuku_remote::{AppUpdateCheckView, DiscoveredPeer, SavedHostBookmark};
+#[cfg(feature = "cloud")]
+use kuku_remote::AppUpdateCheckView;
+use kuku_remote::{DiscoveredPeer, SavedHostBookmark};
 use kuku_remote_backend::autostart::MacosPreloginStatus;
 use kuku_remote_backend::desktop_host::DesktopPermissionStatus;
 use kuku_remote_backend::ops::{self, NetworkProxySettingsView, PrivateCloudStatusView};
@@ -94,6 +96,8 @@ pub fn demo_host_status(now_ms: u64) -> AgentHostStatusView {
         launched_packages: Vec::new(),
         allow_remote_terminal: true,
         allow_guest_power_control: false,
+        filesystem_scope: "full_filesystem".to_owned(),
+        all_files_access_granted: true,
         mcp_allowed: true,
         mcp_allow_terminal_exec: true,
         mcp_allow_file_read: true,
@@ -396,6 +400,7 @@ pub fn demo_permissions() -> DesktopPermissionStatus {
     }
 }
 
+#[cfg(feature = "cloud")]
 pub fn demo_update_check() -> AppUpdateCheckView {
     let ver = app_display_version();
     let slot = ops::current_update_platform_slot().to_owned();
@@ -457,7 +462,6 @@ pub fn apply_demo_fixtures(state: &mut LiteAppState, lang: Lang, krp_port: u16) 
     state.account = demo_account();
     state.email_input = "alex.chen@example.com".to_owned();
     state.display_name_input = "Alex Chen".to_owned();
-    state.cloud_url_input = DEMO_CLOUD_URL.to_owned();
 
     let host_status = demo_host_status(now_ms);
     state.device_name_input = host_status.host_name.clone();
@@ -476,10 +480,9 @@ pub fn apply_demo_fixtures(state: &mut LiteAppState, lang: Lang, krp_port: u16) 
         has_key: false,
         peer_code: "731 664 208".to_owned(),
         device_id: DEMO_SELF_DEVICE_ID.to_owned(),
+        connection_state: "disabled".to_owned(),
+        ..Default::default()
     };
-    state.private_cloud_peers.clear();
-    state.private_cloud_url_input.clear();
-    state.private_cloud_key_input.clear();
     state.proxy_settings = NetworkProxySettingsView {
         mode: kuku_remote::system_proxy::NetworkProxyMode::System,
         custom_url: String::new(),
@@ -502,7 +505,10 @@ pub fn apply_demo_fixtures(state: &mut LiteAppState, lang: Lang, krp_port: u16) 
             authrestart_supported: false,
         });
     }
-    state.update_check = Some(demo_update_check());
+    #[cfg(feature = "cloud")]
+    {
+        state.update_check = Some(demo_update_check());
+    }
     state.update_progress = None;
     state.diag_warn_only = false;
     state.diag_snapshot = Some(demo_diag_snapshot());

@@ -658,7 +658,7 @@ export function HostWolConfigCard({
                 </span>
               </div>
             ) : verifyResult && !verifyResult.ok ? (
-              <div className="flex items-start gap-2 rounded-md bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
+              <div className="flex items-start gap-2 rounded-md bg-[var(--destructive-soft)] px-2.5 py-1.5 text-xs text-destructive">
                 <XCircle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
                 <span>{verifyResult.failure_reason || t("hostWol.verifyFailedGeneric")}</span>
               </div>

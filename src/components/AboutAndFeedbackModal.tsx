@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { isIosClient, isIpadClient, listenHostEvent, remoteApi } from "../api/remote";
+import { CLOUD_COMPILED_IN, isCloudEnabled } from "../config/cloudFeature";
 import { AppUpdateCard } from "./UpdateAndAnnouncementCenter";
 import { useBackdropClose } from "./RemoteModals";
 import { KrSelect } from "./KrSelect";
@@ -160,7 +161,10 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     hasActiveRemoteSession = false,
   } = props;
 
-  const [tab, setTab] = useState<"about" | "feedback" | "history">(initialTab);
+  const cloudEnabled = CLOUD_COMPILED_IN && isCloudEnabled(flavorInfo);
+  const [tab, setTab] = useState<"about" | "feedback" | "history">(
+    cloudEnabled ? initialTab : "about"
+  );
   const [remoteChangelogs, setRemoteChangelogs] = useState<PublicChangelogEntry[] | null>(null);
   const changelogs = useMemo<PublicChangelogEntry[]>(() => {
     if (remoteChangelogs && remoteChangelogs.length > 0) return remoteChangelogs;
@@ -248,7 +252,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
 
   useEffect(() => {
     if (!open) return;
-    setTab(initialTab);
+    setTab(cloudEnabled ? initialTab : "about");
     if (initialCategory) {
       setCategory(initialCategory);
       if (initialCategory === "bug" || initialCategory === "connection" || initialCategory === "performance") {
@@ -258,6 +262,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     if (accountEmail && !contactEmail) {
       setContactEmail(accountEmail);
     }
+    if (!cloudEnabled) return;
     remoteApi
       .fetchAppChangelogs()
       .then((list) => {
@@ -266,7 +271,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
         }
       })
       .catch(() => {});
-  }, [open, initialTab, initialCategory, accountEmail]);
+  }, [open, initialTab, initialCategory, accountEmail, cloudEnabled]);
 
   useEffect(() => {
     if (open && (tab === "about" || tab === "feedback")) {
@@ -275,6 +280,10 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
   }, [open, tab, logWarnOnly]);
 
   const refreshHistory = async (tkList = tickets) => {
+    if (!cloudEnabled) {
+      setHistoryItems([]);
+      return;
+    }
     if (!isSignedIn && tkList.length === 0) {
       setHistoryItems([]);
       return;
@@ -540,19 +549,23 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
         <Tabs className="min-h-0 flex-1 gap-4" value={tab} onValueChange={v => setTab(v as typeof tab)}>
           <TabsList className="w-full shrink-0" aria-label={t("app.aboutModalTitle")}>
             <TabsTrigger value="about">{t("app.aboutTabInfo")}</TabsTrigger>
-            <TabsTrigger value="feedback">{t("app.aboutTabFeedback")}</TabsTrigger>
-            <TabsTrigger value="history">{t("app.aboutTabHistory", { count: Math.max(historyItems.length, tickets.length) })}</TabsTrigger>
+            {cloudEnabled && <TabsTrigger value="feedback">{t("app.aboutTabFeedback")}</TabsTrigger>}
+            {cloudEnabled && (
+              <TabsTrigger value="history">{t("app.aboutTabHistory", { count: Math.max(historyItems.length, tickets.length) })}</TabsTrigger>
+            )}
           </TabsList>
           <TabsContent value={tab} key={tab} className="kr-modal-scroll kr-scroll">
           {tab === "about" && (
             <>
-              <AppUpdateCard
-                currentVersion={appVersion}
-                language={language}
-                t={t}
-                onShowToast={onShowToast}
-                hasActiveRemoteSession={hasActiveRemoteSession}
-              />
+              {cloudEnabled && (
+                <AppUpdateCard
+                  currentVersion={appVersion}
+                  language={language}
+                  t={t}
+                  onShowToast={onShowToast}
+                  hasActiveRemoteSession={hasActiveRemoteSession}
+                />
+              )}
 
               <div
                 style={{
@@ -592,13 +605,15 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                     </Button>
                   </div>
                 </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  onClick={() => setTab("feedback")}
-                >
-                  {t("app.aboutFeedbackEntryBtn")}
-                </Button>
+                {cloudEnabled && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={() => setTab("feedback")}
+                  >
+                    {t("app.aboutFeedbackEntryBtn")}
+                  </Button>
+                )}
               </div>
 
               <div
@@ -688,40 +703,44 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                 )}
               </div>
 
-              <div style={{ fontSize: 13, fontWeight: 700 }}>{t("app.aboutChangelogHeading")}</div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                {changelogs.map((cl) => {
-                  const title = isZh ? cl.title_zh : cl.title_en;
-                  const items = isZh ? cl.items_zh : cl.items_en;
-                  return (
-                    <div
-                      key={cl.version}
-                      style={{
-                        padding: "10px 12px",
-                        borderRadius: 9,
-                        background: "var(--bg-elevated)",
-                        border: "1px solid var(--border-subtle)",
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                        <span style={{ fontWeight: 700, fontSize: 13 }}>
-                          v{cl.version} · {title}
-                        </span>
-                        {cl.date && (
-                          <span style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>
-                            {cl.date}
-                          </span>
-                        )}
-                      </div>
-                      <ul style={{ margin: "6px 0 0", paddingLeft: 18, fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.6 }}>
-                        {items.map((line, idx) => (
-                          <li key={idx}>{line}</li>
-                        ))}
-                      </ul>
-                    </div>
-                  );
-                })}
-              </div>
+              {cloudEnabled && (
+                <>
+                  <div style={{ fontSize: 13, fontWeight: 700 }}>{t("app.aboutChangelogHeading")}</div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    {changelogs.map((cl) => {
+                      const title = isZh ? cl.title_zh : cl.title_en;
+                      const items = isZh ? cl.items_zh : cl.items_en;
+                      return (
+                        <div
+                          key={cl.version}
+                          style={{
+                            padding: "10px 12px",
+                            borderRadius: 9,
+                            background: "var(--bg-elevated)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                            <span style={{ fontWeight: 700, fontSize: 13 }}>
+                              v{cl.version} · {title}
+                            </span>
+                            {cl.date && (
+                              <span style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>
+                                {cl.date}
+                              </span>
+                            )}
+                          </div>
+                          <ul style={{ margin: "6px 0 0", paddingLeft: 18, fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+                            {items.map((line, idx) => (
+                              <li key={idx}>{line}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
             </>
           )}
 

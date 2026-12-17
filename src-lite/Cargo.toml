@@ -11,21 +11,22 @@ name = "kuku-remote-lite"
 path = "src/main.rs"
 
 [features]
-default = ["h264-decode"]
+default = ["h264-decode", "cloud"]
+cloud = ["kuku-remote-backend/cloud", "kuku-remote/cloud", "dep:qrcode"]
 h264-decode = ["dep:openh264"]
 community-build = ["kuku-remote-backend/community-build"]
 portable-default = []
 readme-demo = []
 
 [dependencies]
-kuku-remote-backend = { path = "../backend" }
-kuku-remote.workspace = true
+kuku-remote-backend = { path = "../backend", default-features = false, features = ["role-controller", "role-agent"] }
+kuku-remote = { path = "../crate", default-features = false, features = ["piv"] }
 kuku-proto.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.14", default-features = false, optional = true }
 openh264 = { version = "0.9", optional = true }
 cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "c226de1988683fc61b17eb7cc11edf9f394e08c5" }
 cpui-desktop = { git = "https://github.com/DEEIX-AI/cpui", rev = "c226de1988683fc61b17eb7cc11edf9f394e08c5" }

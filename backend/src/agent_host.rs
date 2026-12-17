@@ -88,7 +88,7 @@ fn default_host_filesystem_scope() -> String {
     if cfg!(any(target_os = "android", target_os = "ios")) {
         "sandbox_shared".to_owned()
     } else {
-        "user_home".to_owned()
+        "full_filesystem".to_owned()
     }
 }
 
@@ -103,7 +103,7 @@ fn normalize_host_filesystem_scope(raw: &str, os_platform: &str) -> String {
             {
                 "sandbox_shared".to_owned()
             } else {
-                "user_home".to_owned()
+                "full_filesystem".to_owned()
             }
         }
     }
@@ -139,6 +139,8 @@ pub struct PersistedHostSecuritySettings {
     pub allow_guest_power_control: bool,
     #[serde(default = "default_host_filesystem_scope")]
     pub filesystem_scope: String,
+    #[serde(default)]
+    pub filesystem_scope_explicit: bool,
     #[serde(default)]
     pub mcp_allowed: bool,
     #[serde(default = "default_true")]
@@ -281,6 +283,7 @@ impl Default for PersistedHostSecuritySettings {
             allow_remote_terminal: true,
             allow_guest_power_control: false,
             filesystem_scope: default_host_filesystem_scope(),
+            filesystem_scope_explicit: false,
             mcp_allowed: false,
             mcp_allow_terminal_exec: true,
             mcp_allow_file_read: true,
@@ -542,6 +545,7 @@ pub struct LocalAgentHostBackend {
     allow_remote_terminal: AtomicBool,
     allow_guest_power_control: AtomicBool,
     filesystem_scope: RwLock<String>,
+    filesystem_scope_explicit: AtomicBool,
     mcp_allowed: AtomicBool,
     mcp_allow_terminal_exec: AtomicBool,
     mcp_allow_file_read: AtomicBool,
@@ -581,6 +585,8 @@ pub struct LocalAgentHostBackend {
     android_status_synced: AtomicBool,
     android_capturing: AtomicBool,
     android_a11y_granted: AtomicBool,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    android_all_files_granted: AtomicBool,
     android_screen_off: AtomicBool,
     android_charging: AtomicBool,
     android_max_refresh_hz: AtomicU16,
@@ -701,9 +707,24 @@ impl LocalAgentHostBackend {
                 .and_then(|raw| serde_json::from_str(&raw).ok())
         };
         let initial_filesystem_scope = match loaded_sec_opt.as_ref() {
-            Some(s) => normalize_host_filesystem_scope(&s.filesystem_scope, &os_platform),
+            Some(s) => {
+                let norm = normalize_host_filesystem_scope(&s.filesystem_scope, &os_platform);
+                // Legacy versions had no UI toggle and silently persisted `user_home`;
+                // upgrade un-explicit desktop configs once to `full_filesystem`.
+                if !s.filesystem_scope_explicit
+                    && matches!(os_platform.as_str(), "windows" | "macos" | "linux")
+                    && norm == "user_home"
+                {
+                    "full_filesystem".to_owned()
+                } else {
+                    norm
+                }
+            }
             None => normalize_host_filesystem_scope("", &os_platform),
         };
+        let initial_filesystem_scope_explicit = loaded_sec_opt
+            .as_ref()
+            .is_some_and(|s| s.filesystem_scope_explicit);
         let mut saved_sec: PersistedHostSecuritySettings =
             loaded_sec_opt.unwrap_or_else(|| PersistedHostSecuritySettings {
                 filesystem_scope: initial_filesystem_scope.clone(),
@@ -830,6 +851,7 @@ impl LocalAgentHostBackend {
             allow_remote_terminal: AtomicBool::new(saved_sec.allow_remote_terminal),
             allow_guest_power_control: AtomicBool::new(saved_sec.allow_guest_power_control),
             filesystem_scope: RwLock::new(initial_filesystem_scope),
+            filesystem_scope_explicit: AtomicBool::new(initial_filesystem_scope_explicit),
             mcp_allowed: AtomicBool::new(saved_sec.mcp_allowed),
             require_piv_hardware_controller: AtomicBool::new(
                 saved_sec.require_piv_hardware_controller,
@@ -875,6 +897,7 @@ impl LocalAgentHostBackend {
             android_status_synced: AtomicBool::new(false),
             android_capturing: AtomicBool::new(false),
             android_a11y_granted: AtomicBool::new(false),
+            android_all_files_granted: AtomicBool::new(false),
             android_screen_off: AtomicBool::new(false),
             android_charging: AtomicBool::new(false),
             android_max_refresh_hz: AtomicU16::new(120),
@@ -1264,7 +1287,27 @@ impl LocalAgentHostBackend {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     let now = now_epoch_ms();
-                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    #[cfg(target_os = "macos")]
+                    {
+                        if desktop_host::take_user_stopped_capture() {
+                            watchdog_backend
+                                .disconnect_active_controllers("macos_user_stopped_screen_sharing");
+                            continue;
+                        }
+                        let last = watchdog_backend.desktop_last_poll_ms.load(Ordering::Relaxed);
+                        let poll_stale = last > 0 && now.saturating_sub(last) > 6_000;
+                        let orphan_stream = watchdog_backend.active_controller_count() == 0
+                            && desktop_host::has_any_active_capture_stream()
+                            && (last == 0 || now.saturating_sub(last) > 2_000);
+                        if poll_stale || orphan_stream {
+                            desktop_host::stop_capture();
+                            watchdog_backend.desktop_last_poll_ms.store(0, Ordering::Relaxed);
+                            if let Ok(mut g) = watchdog_backend.desktop_active_display.write() {
+                                *g = None;
+                            }
+                        }
+                    }
+                    #[cfg(target_os = "linux")]
                     {
                         let last = watchdog_backend.desktop_last_poll_ms.load(Ordering::Relaxed);
                         if last > 0 && now.saturating_sub(last) > 6_000 {
@@ -1376,6 +1419,7 @@ impl LocalAgentHostBackend {
             allow_remote_terminal: self.allow_remote_terminal.load(Ordering::SeqCst),
             allow_guest_power_control: self.allow_guest_power_control.load(Ordering::SeqCst),
             filesystem_scope: self.current_filesystem_scope(),
+            filesystem_scope_explicit: self.filesystem_scope_explicit.load(Ordering::SeqCst),
             mcp_allowed: self.mcp_allowed.load(Ordering::SeqCst),
             mcp_allow_terminal_exec: self.mcp_allow_terminal_exec.load(Ordering::SeqCst),
             mcp_allow_file_read: self.mcp_allow_file_read.load(Ordering::SeqCst),
@@ -1425,6 +1469,7 @@ impl LocalAgentHostBackend {
         if let Ok(mut g) = self.filesystem_scope.write() {
             *g = normalized;
         }
+        self.filesystem_scope_explicit.store(true, Ordering::SeqCst);
         self.persist_security_settings();
         self.notify_guard_ui_changed();
     }
@@ -1440,6 +1485,7 @@ impl LocalAgentHostBackend {
         mcp_allow_file_write: Option<bool>,
         mcp_allow_screen_capture: Option<bool>,
         mcp_allow_gui_input: Option<bool>,
+        filesystem_scope: Option<&str>,
     ) {
         if let Some(v) = allow_remote_terminal {
             self.allow_remote_terminal.store(v, Ordering::SeqCst);
@@ -1464,6 +1510,13 @@ impl LocalAgentHostBackend {
         }
         if let Some(v) = mcp_allow_gui_input {
             self.mcp_allow_gui_input.store(v, Ordering::SeqCst);
+        }
+        if let Some(sc) = filesystem_scope {
+            let normalized = normalize_host_filesystem_scope(sc, &self.os_platform);
+            if let Ok(mut g) = self.filesystem_scope.write() {
+                *g = normalized;
+            }
+            self.filesystem_scope_explicit.store(true, Ordering::SeqCst);
         }
         self.persist_security_settings();
         self.notify_guard_ui_changed();
@@ -3036,6 +3089,11 @@ impl LocalAgentHostBackend {
             self.android_a11y_granted.store(a11y, Ordering::Relaxed);
             self.android_status_synced.store(true, Ordering::Relaxed);
         }
+        if let Some(all_files) = st.get("allFilesAccessGranted").and_then(|v| v.as_bool()) {
+            self.android_all_files_granted
+                .store(all_files, Ordering::Relaxed);
+            self.android_status_synced.store(true, Ordering::Relaxed);
+        }
         if let Some(pct) = st.get("batteryPercent").and_then(|v| v.as_u64())
             && pct <= 100
         {
@@ -3099,6 +3157,7 @@ impl LocalAgentHostBackend {
         let (
             (screen_capture_granted, input_control_granted),
             (restricted_settings_likely, harmony_os_compat, harmony_os_version),
+            all_files_access_granted,
         ) = {
             if let Some(st) = self.query_android_plugin_status() {
                 let screen_ok = st
@@ -3109,6 +3168,10 @@ impl LocalAgentHostBackend {
                     .get("accessibilityEnabled")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let all_files_ok = st
+                    .get("allFilesAccessGranted")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or_else(|| fs::read_dir("/storage/emulated/0").is_ok());
                 let restricted = st
                     .get("restrictedSettingsLikely")
                     .and_then(|v| v.as_bool())
@@ -3123,7 +3186,11 @@ impl LocalAgentHostBackend {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                ((screen_ok, input_ok), (restricted, harmony, harmony_ver))
+                (
+                    (screen_ok, input_ok),
+                    (restricted, harmony, harmony_ver),
+                    all_files_ok,
+                )
             } else if self.android_status_synced.load(Ordering::Relaxed) {
                 (
                     (
@@ -3131,17 +3198,27 @@ impl LocalAgentHostBackend {
                         self.android_a11y_granted.load(Ordering::Relaxed),
                     ),
                     (false, false, None),
+                    self.android_all_files_granted.load(Ordering::Relaxed)
+                        || fs::read_dir("/storage/emulated/0").is_ok(),
                 )
             } else {
-                ((false, false), (false, false, None))
+                (
+                    (false, false),
+                    (false, false, None),
+                    fs::read_dir("/storage/emulated/0").is_ok(),
+                )
             }
         };
         #[cfg(not(target_os = "android"))]
-        let (
-            (screen_capture_granted, input_control_granted),
-            (restricted_settings_likely, harmony_os_compat, harmony_os_version),
-        ): ((bool, bool), (bool, bool, Option<String>)) =
-            (self.permission_grants(), (false, false, None));
+        let (screen_capture_granted, input_control_granted) = self.permission_grants();
+        #[cfg(not(target_os = "android"))]
+        let (restricted_settings_likely, harmony_os_compat, harmony_os_version): (
+            bool,
+            bool,
+            Option<String>,
+        ) = (false, false, None);
+        #[cfg(not(target_os = "android"))]
+        let all_files_access_granted = true;
         let now_ms = now_epoch_ms();
         let mobile_self_only =
             is_mobile_self_account_only_for_platform(&self.os_platform, &self.host_data_dir);
@@ -3234,6 +3311,8 @@ impl LocalAgentHostBackend {
                 .unwrap_or_default(),
             allow_remote_terminal: self.allow_remote_terminal.load(Ordering::SeqCst),
             allow_guest_power_control: self.allow_guest_power_control.load(Ordering::SeqCst),
+            filesystem_scope: self.current_filesystem_scope(),
+            all_files_access_granted,
             mcp_allowed: self.mcp_allowed.load(Ordering::SeqCst),
             mcp_allow_terminal_exec: self.mcp_allow_terminal_exec.load(Ordering::SeqCst),
             mcp_allow_file_read: self.mcp_allow_file_read.load(Ordering::SeqCst),
@@ -4745,6 +4824,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         })
                         .unwrap_or(true);
                     if still_empty {
+                        desktop_host::stop_capture();
                         #[cfg(target_os = "windows")]
                         desktop_host::restore_auto_virtual_display_if_active();
                         desktop_host::restore_all_display_resolutions();
@@ -5183,7 +5263,12 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             }
             return Ok(("/@drives".into(), None, entries));
         }
-        let (fs_dir, display_dir, parent) = self.resolve_agent_file_path(path)?;
+        let effective_path = if is_drives_virtual_path {
+            Some("/")
+        } else {
+            path
+        };
+        let (fs_dir, display_dir, parent) = self.resolve_agent_file_path(effective_path)?;
         let rd = fs::read_dir(&fs_dir)
             .map_err(|e| format!("unable to read {display_dir}: {e}"))?;
         let mut entries = Vec::new();
@@ -5789,6 +5874,11 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
                 #[cfg(target_os = "macos")]
+                if desktop_host::take_user_stopped_capture() {
+                    self.disconnect_active_controllers("macos_user_stopped_screen_sharing");
+                    return None;
+                }
+                #[cfg(target_os = "macos")]
                 if unsafe { kuku_macos_preflight_screen_capture() == 0 } {
                     handle_macos_screen_capture_denied("latest_frame_seq");
                     return None;
@@ -5837,6 +5927,11 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             let mon = self.resolve_desktop_monitor(target_id)?;
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
+                #[cfg(target_os = "macos")]
+                if desktop_host::take_user_stopped_capture() {
+                    self.disconnect_active_controllers("macos_user_stopped_screen_sharing");
+                    return None;
+                }
                 #[cfg(target_os = "macos")]
                 if unsafe { kuku_macos_preflight_screen_capture() == 0 } {
                     handle_macos_screen_capture_denied("latest_rgba_frame");
@@ -5945,6 +6040,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         #[cfg(target_os = "macos")]
         if self.is_desktop_host() {
+            if desktop_host::take_user_stopped_capture() {
+                self.disconnect_active_controllers("macos_user_stopped_screen_sharing");
+                return None;
+            }
             if unsafe { kuku_macos_preflight_screen_capture() == 0 } {
                 handle_macos_screen_capture_denied("latest_video_frame");
                 return None;
@@ -6301,6 +6400,11 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn next_audio_frame(&self, _target_id: &str, after_seq: u32) -> Option<(u32, Arc<Vec<u8>>)> {
         if self.is_shield_paused() {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        if self.is_desktop_host() && desktop_host::take_user_stopped_capture() {
+            self.disconnect_active_controllers("macos_user_stopped_screen_sharing");
             return None;
         }
         if self.is_desktop_host() {
@@ -8928,8 +9032,8 @@ fn resolve_scoped_host_file_path_with_env(
         if is_temp_virtual_or_env_prefix(trimmed) {
             return Err("FILESYSTEM_SCOPE_DENIED: @temp is outside user_home scope".into());
         }
-        let (fs_path, display, parent) =
-            resolve_host_file_path_with_env(env, fallback_root, raw_path)?;
+        let (fs_path, display, mut parent) =
+            resolve_host_file_path_with_env(env, fallback_root, raw_path, false)?;
         let ci = matches!(env.os_platform.as_str(), "windows" | "macos")
             || cfg!(any(target_os = "windows", target_os = "macos"));
         let allowed_roots = collect_user_home_allowed_roots(env, ci);
@@ -8942,6 +9046,13 @@ fn resolve_scoped_host_file_path_with_env(
             return Err(
                 "FILESYSTEM_SCOPE_DENIED: path is outside user_home allowed directories".into(),
             );
+        }
+        if env.os_platform == "windows" {
+            let clean_home = env.known.home.strip_prefix(r"\\?\").unwrap_or(&env.known.home);
+            let (home_key, _) = normalize_host_path_key_and_depth(Path::new(clean_home), true);
+            if fs_key == home_key {
+                parent = None;
+            }
         }
 
         let check_target = if for_leaf_delete
@@ -8965,7 +9076,7 @@ fn resolve_scoped_host_file_path_with_env(
 
     // 3. `full_filesystem`: full host paths allowed, while STILL strictly blocking `host_data_dir`!
     let (fs_path, display, parent) =
-        resolve_host_file_path_with_env(env, fallback_root, raw_path)?;
+        resolve_host_file_path_with_env(env, fallback_root, raw_path, true)?;
     let check_target = if for_leaf_delete
         && fs::symlink_metadata(&fs_path).is_ok_and(|m| m.file_type().is_symlink())
     {
@@ -8985,10 +9096,24 @@ fn resolve_scoped_host_file_path_with_env(
     Ok((fs_path, display, parent))
 }
 
+fn posix_display_and_parent(segs: &[String]) -> (String, Option<String>) {
+    if segs.is_empty() {
+        ("/".to_owned(), None)
+    } else if segs.len() == 1 {
+        (format!("/{}", segs[0]), Some("/".to_owned()))
+    } else {
+        (
+            format!("/{}", segs.join("/")),
+            Some(format!("/{}", segs[..segs.len() - 1].join("/"))),
+        )
+    }
+}
+
 fn resolve_host_file_path_with_env(
     env: &HostPathEnv,
     fallback_root: &Path,
     raw_path: Option<&str>,
+    full_filesystem: bool,
 ) -> Result<(PathBuf, String, Option<String>), String> {
     let raw_untrimmed = raw_path.unwrap_or("");
     if raw_untrimmed.contains('\0') {
@@ -9083,6 +9208,10 @@ fn resolve_host_file_path_with_env(
             PathBuf::from(format!("/{}", home_segs.join("/")))
         };
 
+        if full_filesystem && trimmed == "/" {
+            return Ok((PathBuf::from("/"), "/".to_owned(), None));
+        }
+
         if let Some((base, rel)) = expand_virtual_or_env_prefix(trimmed, env) {
             let mut abs_segs = split_validated_segments(&base)?;
             abs_segs.extend(split_validated_segments(&rel)?);
@@ -9091,6 +9220,10 @@ fn resolve_host_file_path_with_env(
             } else {
                 PathBuf::from(format!("/{}", abs_segs.join("/")))
             };
+            if full_filesystem {
+                let (display, parent) = posix_display_and_parent(&abs_segs);
+                return Ok((fs_path, display, parent));
+            }
             if fs_path == home_fs {
                 return Ok((fs_path, "/".to_owned(), None));
             }
@@ -9099,31 +9232,30 @@ fn resolve_host_file_path_with_env(
                     .iter()
                     .map(|c| c.to_string_lossy().into_owned())
                     .collect();
-                let display = format!("/{}", rel_parts.join("/"));
-                let parent = if rel_parts.len() <= 1 {
-                    Some("/".to_owned())
-                } else {
-                    Some(format!("/{}", rel_parts[..rel_parts.len() - 1].join("/")))
-                };
+                let (display, parent) = posix_display_and_parent(&rel_parts);
                 return Ok((fs_path, display, parent));
             }
-            let display = format!("/{}", abs_segs.join("/"));
-            let parent = if abs_segs.len() <= 1 {
-                Some("/".to_owned())
-            } else {
-                Some(format!("/{}", abs_segs[..abs_segs.len() - 1].join("/")))
-            };
+            let (display, parent) = posix_display_and_parent(&abs_segs);
             return Ok((fs_path, display, parent));
         }
 
         let raw_segs = split_validated_segments(trimmed)?;
         if raw_segs.is_empty() {
+            if full_filesystem {
+                let (display, parent) = posix_display_and_parent(&home_segs);
+                return Ok((home_fs, display, parent));
+            }
             return Ok((home_fs, "/".to_owned(), None));
         }
 
         // Already prefixed with `$HOME` (e.g. `/Users/alice/Desktop/a.txt` or `/home/alice/foo`):
         // NEVER prepend `$HOME` a second time!
         if !home_segs.is_empty() && raw_segs.starts_with(&home_segs) {
+            if full_filesystem {
+                let fs_path = PathBuf::from(format!("/{}", raw_segs.join("/")));
+                let (display, parent) = posix_display_and_parent(&raw_segs);
+                return Ok((fs_path, display, parent));
+            }
             let rel_parts = &raw_segs[home_segs.len()..];
             if rel_parts.is_empty() {
                 return Ok((home_fs, "/".to_owned(), None));
@@ -9132,32 +9264,24 @@ fn resolve_host_file_path_with_env(
             for seg in rel_parts {
                 fs_path.push(seg);
             }
-            let display = format!("/{}", rel_parts.join("/"));
-            let parent = if rel_parts.len() == 1 {
-                Some("/".to_owned())
-            } else {
-                Some(format!("/{}", rel_parts[..rel_parts.len() - 1].join("/")))
-            };
+            let (display, parent) = posix_display_and_parent(rel_parts);
             return Ok((fs_path, display, parent));
         }
 
         // Explicit Unix root-hierarchy absolute path (`/tmp/...`, `/var/...`, `/Volumes/...`, `/opt/...`, `/etc/...`)
         const UNIX_SYSTEM_ROOTS: &[&str] = &[
             "Users", "home", "root", "tmp", "private", "var", "opt", "etc", "Volumes", "usr",
-            "srv", "mnt", "media", "run", "nix", "snap",
+            "srv", "mnt", "media", "run", "nix", "snap", "Applications", "System", "Library",
+            "bin", "sbin", "dev",
         ];
         let is_unix_root_abs = trimmed.starts_with('/')
             && (UNIX_SYSTEM_ROOTS.contains(&raw_segs[0].as_str())
+                || (full_filesystem && Path::new("/").join(&raw_segs[0]).exists())
                 || (!home_fs.join(&raw_segs[0]).exists()
                     && Path::new("/").join(&raw_segs[0]).exists()));
         if is_unix_root_abs {
             let fs_path = PathBuf::from(format!("/{}", raw_segs.join("/")));
-            let display = format!("/{}", raw_segs.join("/"));
-            let parent = if raw_segs.len() == 1 {
-                Some("/".to_owned())
-            } else {
-                Some(format!("/{}", raw_segs[..raw_segs.len() - 1].join("/")))
-            };
+            let (display, parent) = posix_display_and_parent(&raw_segs);
             return Ok((fs_path, display, parent));
         }
 
@@ -9166,34 +9290,70 @@ fn resolve_host_file_path_with_env(
         for seg in &raw_segs {
             fs_path.push(seg);
         }
-        let display = format!("/{}", raw_segs.join("/"));
-        let parent = if raw_segs.len() == 1 {
-            Some("/".to_owned())
-        } else {
-            Some(format!("/{}", raw_segs[..raw_segs.len() - 1].join("/")))
-        };
+        if full_filesystem {
+            let mut full_segs = home_segs;
+            full_segs.extend(raw_segs);
+            let (display, parent) = posix_display_and_parent(&full_segs);
+            return Ok((fs_path, display, parent));
+        }
+        let (display, parent) = posix_display_and_parent(&raw_segs);
         return Ok((fs_path, display, parent));
     }
 
     // 3. Mobile / Sandbox fallback (`android`, `ios`)
+    if full_filesystem {
+        let fb_segs = split_validated_segments(&fallback_root.to_string_lossy())?;
+        if trimmed.is_empty() {
+            let (display, parent) = posix_display_and_parent(&fb_segs);
+            return Ok((fallback_root.to_path_buf(), display, parent));
+        }
+        if trimmed == "/" {
+            return Ok((PathBuf::from("/"), "/".to_owned(), None));
+        }
+        if let Some((base, rel)) = expand_virtual_or_env_prefix(trimmed, env) {
+            let mut abs_segs = split_validated_segments(&base)?;
+            abs_segs.extend(split_validated_segments(&rel)?);
+            let fs_path = if abs_segs.is_empty() {
+                PathBuf::from("/")
+            } else {
+                PathBuf::from(format!("/{}", abs_segs.join("/")))
+            };
+            let (display, parent) = posix_display_and_parent(&abs_segs);
+            return Ok((fs_path, display, parent));
+        }
+        let segs = split_validated_segments(trimmed)?;
+        if segs.is_empty() {
+            return Ok((PathBuf::from("/"), "/".to_owned(), None));
+        }
+        const ANDROID_ROOTS: &[&str] = &[
+            "storage", "sdcard", "mnt", "data", "system", "vendor", "product", "apex", "proc",
+            "sys", "dev", "etc", "tmp",
+        ];
+        if trimmed.starts_with('/')
+            && (ANDROID_ROOTS.contains(&segs[0].as_str())
+                || Path::new("/").join(&segs[0]).exists())
+        {
+            let fs_path = PathBuf::from(format!("/{}", segs.join("/")));
+            let (display, parent) = posix_display_and_parent(&segs);
+            return Ok((fs_path, display, parent));
+        }
+        let mut fs_path = fallback_root.to_path_buf();
+        for seg in &segs {
+            fs_path.push(seg);
+        }
+        let mut full_segs = fb_segs;
+        full_segs.extend(segs);
+        let (display, parent) = posix_display_and_parent(&full_segs);
+        return Ok((fs_path, display, parent));
+    }
+
     if let Some((base, rel)) = expand_virtual_or_env_prefix(trimmed, env) {
         let mut fs_path = PathBuf::from(base);
         let parts = split_validated_segments(&rel)?;
         for seg in &parts {
             fs_path.push(seg);
         }
-        let display = if parts.is_empty() {
-            "/".to_owned()
-        } else {
-            format!("/{}", parts.join("/"))
-        };
-        let parent = if parts.is_empty() {
-            None
-        } else if parts.len() == 1 {
-            Some("/".to_owned())
-        } else {
-            Some(format!("/{}", parts[..parts.len() - 1].join("/")))
-        };
+        let (display, parent) = posix_display_and_parent(&parts);
         return Ok((fs_path, display, parent));
     }
 
@@ -9206,18 +9366,7 @@ fn resolve_host_file_path_with_env(
     for seg in &parts {
         fs_path.push(seg);
     }
-    let display = if parts.is_empty() {
-        "/".to_owned()
-    } else {
-        format!("/{}", parts.join("/"))
-    };
-    let parent = if parts.is_empty() {
-        None
-    } else if parts.len() == 1 {
-        Some("/".to_owned())
-    } else {
-        Some(format!("/{}", parts[..parts.len() - 1].join("/")))
-    };
+    let (display, parent) = posix_display_and_parent(&parts);
     Ok((fs_path, display, parent))
 }
 
@@ -9534,7 +9683,9 @@ fn fallback_windows_system_power(is_reboot: bool) -> bool {
 mod tests {
     use super::*;
     use kuku_proto::{NavActionCode, VideoFrameCodec};
-    use kuku_remote::{KrpRemoteClient, LIVE_H264_PACKET_MAGIC};
+    use kuku_remote::KrpRemoteClient;
+    #[cfg(feature = "cloud")]
+    use kuku_remote::LIVE_H264_PACKET_MAGIC;
 
     static TEST_CLOUD_LEASE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -9547,6 +9698,7 @@ mod tests {
         dir
     }
 
+    #[cfg(feature = "cloud")]
     fn install_signed_test_lease(user_id: &str, device_id: &str, os_platform: &str) {
         use ed25519_dalek::SigningKey;
         use kuku_proto::{CLOUD_LEASE_TTL_MS, DeviceMeshLease, EntitlementPolicy, hex_encode};
@@ -9625,6 +9777,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "cloud")]
     #[tokio::test]
     async fn android_host_streams_preencoded_h264_and_files_to_android_or_apple_controller() {
         let _lease_guard = TEST_CLOUD_LEASE_LOCK.lock().await;
@@ -9692,6 +9845,7 @@ mod tests {
         assert!(listing.entries.iter().any(|e| e.name == "Docs" && e.is_dir));
     }
 
+    #[cfg(feature = "cloud")]
     #[tokio::test]
     async fn krp_hello_enforces_same_account_and_emergency_stop_clears_blackout() {
         let _lease_guard = TEST_CLOUD_LEASE_LOCK.lock().await;
@@ -9989,9 +10143,6 @@ mod tests {
     #[tokio::test]
     async fn signed_lease_same_account_zero_prompt_and_coexisting_credentials() {
         let _lease_guard = TEST_CLOUD_LEASE_LOCK.lock().await;
-        use ed25519_dalek::SigningKey;
-        use kuku_proto::{CLOUD_LEASE_TTL_MS, DeviceMeshLease, EntitlementPolicy, hex_encode};
-
         let root_dir = temp_staging_dir("coexisting-cred-and-lease");
         let staging = root_dir.join("staging");
         let _ = fs::create_dir_all(&staging);
@@ -10003,57 +10154,66 @@ mod tests {
             Some("user-same-77".into()),
         ));
         backend.set_self_hosted_enforced(true);
-        backend.set_security_options(None, None, Some(true));
         let port = backend.start_lan_listener(0);
         assert_ne!(port, 0);
 
-        // 1. Signed Cloud `DeviceMeshLease` under the same account ALWAYS connects with ZERO prompt
-        // across Official, LAN, AND Self-Hosted (`requires_verification_for(..., is_self_hosted=true) == false`)!
-        assert!(
-            !backend.requires_verification_for(Some("user-same-77"), true, false),
-            "same-account signed lease must bypass verification even on self-hosted relays"
-        );
-        let auth_secret = [42u8; 32];
-        let auth_secret_hex = hex_encode(&auth_secret);
-        let auth_pub_hex = hex_encode(&SigningKey::from_bytes(&auth_secret).verifying_key().to_bytes());
-        kuku_remote::set_trusted_cloud_authority_pubkey(Some(&auth_pub_hex));
+        #[cfg(feature = "cloud")]
+        {
+            backend.set_security_options(None, None, Some(true));
+            use ed25519_dalek::SigningKey;
+            use kuku_proto::{CLOUD_LEASE_TTL_MS, DeviceMeshLease, EntitlementPolicy, hex_encode};
 
-        let now_ms = now_epoch_ms();
-        let mut lease = DeviceMeshLease {
-            lease_id: "lease-same-1".into(),
-            user_id: "user-same-77".into(),
-            email: "me@kukuvm.com".into(),
-            device_id: "ctrl-phone-1".into(),
-            node_kind: RemoteNodeKind::AndroidDevice,
-            apk_flavor: None,
-            display_name: "My Android".into(),
-            os_platform: "android".into(),
-            public_key_hex: "00".repeat(32),
-            policy: EntitlementPolicy::pioneer_free(),
-            issued_at_ms: now_ms.saturating_sub(1_000),
-            expires_at_ms: now_ms + CLOUD_LEASE_TTL_MS,
-            signature_hex: String::new(),
-        };
-        lease.sign_with_secret_hex(&auth_secret_hex).unwrap();
-        kuku_remote::set_active_cloud_lease(Some(lease));
+            // 1. Signed Cloud `DeviceMeshLease` under the same account ALWAYS connects with ZERO prompt
+            // across Official, LAN, AND Self-Hosted (`requires_verification_for(..., is_self_hosted=true) == false`)!
+            assert!(
+                !backend.requires_verification_for(Some("user-same-77"), true, false),
+                "same-account signed lease must bypass verification even on self-hosted relays"
+            );
+            let auth_secret = [42u8; 32];
+            let auth_secret_hex = hex_encode(&auth_secret);
+            let auth_pub_hex =
+                hex_encode(&SigningKey::from_bytes(&auth_secret).verifying_key().to_bytes());
+            kuku_remote::set_trusted_cloud_authority_pubkey(Some(&auth_pub_hex));
 
-        // Even when caller passes `private:...` (self-hosted peer room scope), active signed lease upgrades to zero-prompt!
-        let cli_same = KrpRemoteClient::connect_with_account(
-            &format!("127.0.0.1:{port}"),
-            "My Android",
-            "android",
-            None,
-            None,
-            Some("private:room-123".into()),
-        )
-        .await
-        .expect("signed same-account lease must connect with zero prompt on official and self-hosted");
-        assert!(backend.current_pending_approval_view().is_none());
-        cli_same.disconnect();
-        kuku_remote::set_active_cloud_lease(None);
-        backend.set_security_options(None, None, Some(false));
-        backend.clear_trusted_controllers();
-        kuku_remote::rotate_host_reconnect_secret_epoch();
+            let now_ms = now_epoch_ms();
+            let mut lease = DeviceMeshLease {
+                lease_id: "lease-same-1".into(),
+                user_id: "user-same-77".into(),
+                email: "me@kukuvm.com".into(),
+                device_id: "ctrl-phone-1".into(),
+                node_kind: RemoteNodeKind::AndroidDevice,
+                apk_flavor: None,
+                display_name: "My Android".into(),
+                os_platform: "android".into(),
+                public_key_hex: "00".repeat(32),
+                policy: EntitlementPolicy::pioneer_free(),
+                issued_at_ms: now_ms.saturating_sub(1_000),
+                expires_at_ms: now_ms + CLOUD_LEASE_TTL_MS,
+                signature_hex: String::new(),
+            };
+            lease.sign_with_secret_hex(&auth_secret_hex).unwrap();
+            kuku_remote::set_active_cloud_lease(Some(lease));
+
+            // Even when caller passes `private:...` (self-hosted peer room scope), active signed lease upgrades to zero-prompt!
+            let cli_same = KrpRemoteClient::connect_with_account(
+                &format!("127.0.0.1:{port}"),
+                "My Android",
+                "android",
+                None,
+                None,
+                Some("private:room-123".into()),
+            )
+            .await
+            .expect(
+                "signed same-account lease must connect with zero prompt on official and self-hosted",
+            );
+            assert!(backend.current_pending_approval_view().is_none());
+            cli_same.disconnect();
+            kuku_remote::set_active_cloud_lease(None);
+            backend.set_security_options(None, None, Some(false));
+            backend.clear_trusted_controllers();
+            kuku_remote::rotate_host_reconnect_secret_epoch();
+        }
 
         // 2. Simultaneous Coexisting Credentials:
         // Setting a Custom Password (`KuKu#8899`) MUST keep 5-minute Dynamic Security Code enabled,
@@ -10289,7 +10449,7 @@ mod tests {
 
         // `~` -> `C:\Users\Alice`
         let (p_home, d_home, _) =
-            resolve_host_file_path_with_env(&win_env, &dummy_root, Some("~")).unwrap();
+            resolve_host_file_path_with_env(&win_env, &dummy_root, Some("~"), true).unwrap();
         assert_eq!(p_home, PathBuf::from(r"C:\Users\Alice"));
         assert_eq!(d_home, "/C:/Users/Alice");
 
@@ -10302,7 +10462,7 @@ mod tests {
             r"%USERPROFILE%\Desktop\report.xlsx",
         ] {
             let (p, disp, parent) =
-                resolve_host_file_path_with_env(&win_env, &dummy_root, Some(alias)).unwrap();
+                resolve_host_file_path_with_env(&win_env, &dummy_root, Some(alias), true).unwrap();
             assert_eq!(p, PathBuf::from(r"E:\Users\Alice\Desktop\report.xlsx"), "alias={alias}");
             assert_eq!(disp, "/E:/Users/Alice/Desktop/report.xlsx");
             assert_eq!(parent.as_deref(), Some("/E:/Users/Alice/Desktop"));
@@ -10313,6 +10473,7 @@ mod tests {
             &win_env,
             &dummy_root,
             Some(r"%USERPROFILE%\Downloads\pkg.zip"),
+            true,
         )
         .unwrap();
         assert_eq!(p_dl, PathBuf::from(r"D:\Downloads\pkg.zip"));
@@ -10321,6 +10482,7 @@ mod tests {
             &win_env,
             &dummy_root,
             Some("/C:/Users/Alice/work/main.rs"),
+            true,
         )
         .unwrap();
         assert_eq!(p_slash_c, PathBuf::from(r"C:\Users\Alice\work\main.rs"));
@@ -10330,6 +10492,7 @@ mod tests {
             &win_env,
             &dummy_root,
             Some(r"\\?\C:\Users\Alice\notes.txt"),
+            true,
         )
         .unwrap();
         assert_eq!(p_verbatim, PathBuf::from(r"C:\Users\Alice\notes.txt"));
@@ -10338,6 +10501,7 @@ mod tests {
             &win_env,
             &dummy_root,
             Some(r"$env:TEMP\diag.json"),
+            true,
         )
         .unwrap();
         assert_eq!(
@@ -10367,38 +10531,92 @@ mod tests {
             "/Desktop/a.txt",
         ] {
             let (p_mac, d_mac, _) =
-                resolve_host_file_path_with_env(&mac_env, &dummy_root, Some(mac_case)).unwrap();
+                resolve_host_file_path_with_env(&mac_env, &dummy_root, Some(mac_case), false)
+                    .unwrap();
             assert_eq!(
                 p_mac,
                 PathBuf::from("/Users/alice/Desktop/a.txt"),
                 "macOS path must never double-prefix $HOME for '{mac_case}'"
             );
             assert_eq!(d_mac, "/Desktop/a.txt");
+
+            let (p_mac_full, d_mac_full, parent_mac_full) =
+                resolve_host_file_path_with_env(&mac_env, &dummy_root, Some(mac_case), true)
+                    .unwrap();
+            assert_eq!(p_mac_full, PathBuf::from("/Users/alice/Desktop/a.txt"));
+            assert_eq!(d_mac_full, "/Users/alice/Desktop/a.txt");
+            assert_eq!(parent_mac_full.as_deref(), Some("/Users/alice/Desktop"));
         }
+        // Under `full_filesystem`, macOS starts at `/Users/alice` with parent `/Users`, and `/` resolves to root
+        let (p_mac_init, d_mac_init, parent_mac_init) =
+            resolve_host_file_path_with_env(&mac_env, &dummy_root, None, true).unwrap();
+        assert_eq!(p_mac_init, PathBuf::from("/Users/alice"));
+        assert_eq!(d_mac_init, "/Users/alice");
+        assert_eq!(parent_mac_init.as_deref(), Some("/Users"));
+
+        let (p_mac_root, d_mac_root, parent_mac_root) =
+            resolve_host_file_path_with_env(&mac_env, &dummy_root, Some("/"), true).unwrap();
+        assert_eq!(p_mac_root, PathBuf::from("/"));
+        assert_eq!(d_mac_root, "/");
+        assert_eq!(parent_mac_root, None);
+
+        let (p_mac_apps, d_mac_apps, parent_mac_apps) =
+            resolve_host_file_path_with_env(&mac_env, &dummy_root, Some("/Applications"), true)
+                .unwrap();
+        assert_eq!(p_mac_apps, PathBuf::from("/Applications"));
+        assert_eq!(d_mac_apps, "/Applications");
+        assert_eq!(parent_mac_apps.as_deref(), Some("/"));
+
         let (p_tmp, d_tmp, _) =
-            resolve_host_file_path_with_env(&mac_env, &dummy_root, Some("/tmp/probe.txt")).unwrap();
+            resolve_host_file_path_with_env(&mac_env, &dummy_root, Some("/tmp/probe.txt"), true)
+                .unwrap();
         assert_eq!(p_tmp, PathBuf::from("/tmp/probe.txt"));
         assert_eq!(d_tmp, "/tmp/probe.txt");
 
+        // Android `full_filesystem` exposes `/storage/emulated/0` with parent `/storage/emulated` and `/` root
+        let android_env = HostPathEnv {
+            os_platform: "android".into(),
+            known: KnownUserPaths {
+                home: "/storage/emulated/0".into(),
+                desktop: "/storage/emulated/0/Download".into(),
+                downloads: "/storage/emulated/0/Download".into(),
+                documents: Some("/storage/emulated/0/Documents".into()),
+                temp: "/data/local/tmp".into(),
+            },
+            appdata: None,
+            local_appdata: None,
+        };
+        let android_fb = PathBuf::from("/storage/emulated/0");
+        let (p_and_init, d_and_init, parent_and_init) =
+            resolve_host_file_path_with_env(&android_env, &android_fb, None, true).unwrap();
+        assert_eq!(p_and_init, PathBuf::from("/storage/emulated/0"));
+        assert_eq!(d_and_init, "/storage/emulated/0");
+        assert_eq!(parent_and_init.as_deref(), Some("/storage/emulated"));
+        let (p_and_root, d_and_root, parent_and_root) =
+            resolve_host_file_path_with_env(&android_env, &android_fb, Some("/"), true).unwrap();
+        assert_eq!(p_and_root, PathBuf::from("/"));
+        assert_eq!(d_and_root, "/");
+        assert_eq!(parent_and_root, None);
+
         // Traversal `..`, NUL bytes, and NTFS ADS `:` segments must always fail
         assert!(
-            resolve_host_file_path_with_env(&win_env, &dummy_root, Some(r"C:\Users\..\Windows"))
+            resolve_host_file_path_with_env(&win_env, &dummy_root, Some(r"C:\Users\..\Windows"), true)
                 .is_err()
         );
         assert!(
-            resolve_host_file_path_with_env(&mac_env, &dummy_root, Some("/Users/alice/../etc/passwd"))
+            resolve_host_file_path_with_env(&mac_env, &dummy_root, Some("/Users/alice/../etc/passwd"), true)
                 .is_err()
         );
         assert!(
-            resolve_host_file_path_with_env(&win_env, &dummy_root, Some(r"C:\Users\Alice\secret.txt:zone"))
+            resolve_host_file_path_with_env(&win_env, &dummy_root, Some(r"C:\Users\Alice\secret.txt:zone"), true)
                 .is_err()
         );
         assert!(
-            resolve_host_file_path_with_env(&mac_env, &dummy_root, Some("Desktop/secret.txt:zone"))
+            resolve_host_file_path_with_env(&mac_env, &dummy_root, Some("Desktop/secret.txt:zone"), true)
                 .is_err()
         );
         assert!(
-            resolve_host_file_path_with_env(&mac_env, &dummy_root, Some("Desktop/bad\0file.txt"))
+            resolve_host_file_path_with_env(&mac_env, &dummy_root, Some("Desktop/bad\0file.txt"), true)
                 .is_err()
         );
 
@@ -10431,7 +10649,7 @@ mod tests {
             .terminal
             .as_ref()
             .expect("desktop target must advertise terminal capabilities");
-        assert_eq!(term.filesystem_scope, "user_home");
+        assert_eq!(term.filesystem_scope, "full_filesystem");
         assert!(term.supports_tcp_tunnel);
         assert_eq!(term.tcp_tunnel_scope, "routable");
         let kp = term
@@ -10442,7 +10660,7 @@ mod tests {
         assert!(!kp.desktop.is_empty());
         assert!(!kp.downloads.is_empty());
 
-        // 2. Under default `user_home`, `@temp` is strictly denied; switching to `full_filesystem`
+        // 2. Under explicit `user_home`, `@temp` is strictly denied; switching to `full_filesystem`
         // advertises `"full_filesystem"` in `list_targets` and permits `@temp` atomic `.part` upload!
         let src_file = staging.join("staged_payload.bin");
         let payload = b"KuKu atomic .part NTFS-safe upload payload 1234567890";
@@ -10450,6 +10668,16 @@ mod tests {
 
         let sub_name = format!("kuku-atomic-{}", uuid::Uuid::new_v4().simple());
         let remote_dir = format!("@temp/{sub_name}");
+        backend.set_filesystem_scope("user_home");
+        assert_eq!(
+            backend.list_targets()[0]
+                .capabilities
+                .terminal
+                .as_ref()
+                .unwrap()
+                .filesystem_scope,
+            "user_home"
+        );
         assert!(
             backend
                 .push_staged_file_to("display-0", &src_file, "archive.tar.gz", Some(&remote_dir))
@@ -11776,5 +12004,43 @@ mod tests {
             &alt_dir
         ));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_unexplicit_user_home_upgrades_to_full_filesystem_while_explicit_choice_persists() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-fs-scope-migrate-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let staging = dir.join("staging");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(
+            dir.join("host_security.json"),
+            r#"{"filesystem_scope":"user_home"}"#,
+        )
+        .unwrap();
+
+        let upgraded = LocalAgentHostBackend::new(
+            "host-migrate".into(),
+            "Migrate Host".into(),
+            "macos".into(),
+            staging.clone(),
+            None,
+        );
+        assert_eq!(upgraded.current_filesystem_scope(), "full_filesystem");
+
+        upgraded.set_filesystem_scope("user_home");
+        assert_eq!(upgraded.current_filesystem_scope(), "user_home");
+
+        let reloaded = LocalAgentHostBackend::new(
+            "host-migrate".into(),
+            "Migrate Host".into(),
+            "macos".into(),
+            staging,
+            None,
+        );
+        assert_eq!(reloaded.current_filesystem_scope(), "user_home");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,71 +1,33 @@
-import type { RelayLinkMode, SelfHostedRelayNode } from "../types/remote";
+import type { SelfHostedRelayNode } from "../types/remote";
 
 export const WEB_OFFICIAL_RELAY_OVERRIDE_ID = "__official__";
-export const WEB_PRIVATE_CLOUD_RELAY_ID = "private-cloud";
-
-export interface PrivateCloudRelayConfigInput {
-  ws_url?: string | null;
-  https_url?: string | null;
-  link_mode?: RelayLinkMode | null;
-  access_key?: string | null;
-}
-
-/**
- * Converts the browser's Private Cloud configuration (`kuku.web.v1.private_cloud`) into a
- * synthetic `SelfHostedRelayNode` (`id = "private-cloud"`), matching desktop Rust's `standby_sh`.
- */
-export function privateCloudToSelfHostedNode(
-  cfg: PrivateCloudRelayConfigInput | null | undefined
-): SelfHostedRelayNode | null {
-  const wsUrl = typeof cfg?.ws_url === "string" ? cfg.ws_url.trim() : "";
-  if (!wsUrl) return null;
-  const httpsUrl =
-    typeof cfg?.https_url === "string" && cfg.https_url.trim()
-      ? cfg.https_url.trim()
-      : null;
-  const linkMode: RelayLinkMode =
-    cfg?.link_mode === "https_stream" || cfg?.link_mode === "https_poll"
-      ? cfg.link_mode
-      : "auto";
-  const accessToken =
-    typeof cfg?.access_key === "string" && cfg.access_key.trim()
-      ? cfg.access_key.trim()
-      : null;
-  return {
-    id: WEB_PRIVATE_CLOUD_RELAY_ID,
-    name: "Private Cloud",
-    ws_url: wsUrl,
-    https_url: httpsUrl,
-    connection_mode: "auto",
-    link_mode: linkMode,
-    access_token: accessToken,
-    server_pubkey_hex: null,
-  };
-}
 
 /**
  * Resolves the active self-hosted relay for a Web Remote cloud session, matching desktop Rust's
  * `resolve_preferred_self_hosted_relay_from_parts`:
  * 1. Explicit `"__official__"` override -> `null` (force official relay)
- * 2. Explicit `"private-cloud"` or matching saved node id
- * 3. Saved preference `"__official__"` -> `null`, else `"private-cloud"` or matching saved node id
- * 4. First saved node with non-empty `access_token`, else first saved node, else Private Cloud config.
+ * 2. Explicit matching saved node id (legacy `"private-cloud"` maps to first enabled saved node)
+ * 3. Saved preference `"__official__"` -> `null`, else matching saved node id
+ * 4. First saved node with non-empty `access_token`, else first saved node.
  */
 export function resolveActiveWebSelfHostedRelayFromParts(
   savedNodes: SelfHostedRelayNode[],
-  privateCloud: PrivateCloudRelayConfigInput | null | undefined,
+  _legacyPrivateCloud: unknown,
   explicitSelfHostedRelayId: string | null | undefined,
   preferredSelfHostedRelayId: string | null | undefined
 ): SelfHostedRelayNode | null {
-  const standbyNode = privateCloudToSelfHostedNode(privateCloud);
+  const pickDefault = (): SelfHostedRelayNode | null =>
+    savedNodes.find((n) => Boolean(n.access_token && n.access_token.trim())) ??
+    savedNodes[0] ??
+    null;
 
   const explicit = (explicitSelfHostedRelayId ?? "").trim();
   if (explicit === WEB_OFFICIAL_RELAY_OVERRIDE_ID) {
     return null;
   }
   if (explicit) {
-    if (explicit === WEB_PRIVATE_CLOUD_RELAY_ID && standbyNode) {
-      return standbyNode;
+    if (explicit === "private-cloud") {
+      return pickDefault();
     }
     const matched = savedNodes.find((n) => n.id === explicit);
     if (matched) return matched;
@@ -75,19 +37,12 @@ export function resolveActiveWebSelfHostedRelayFromParts(
   if (prefId === WEB_OFFICIAL_RELAY_OVERRIDE_ID) {
     return null;
   }
-  if (prefId) {
-    if (prefId === WEB_PRIVATE_CLOUD_RELAY_ID && standbyNode) {
-      return standbyNode;
-    }
+  if (prefId && prefId !== "private-cloud") {
     const matchedPref = savedNodes.find((n) => n.id === prefId);
     if (matchedPref) return matchedPref;
   }
 
-  return (
-    savedNodes.find((n) => Boolean(n.access_token && n.access_token.trim())) ??
-    savedNodes[0] ??
-    standbyNode
-  );
+  return pickDefault();
 }
 
 /**
@@ -151,8 +106,8 @@ export type WebPeerConnectPlan =
 /**
  * Resolves the connection strategy for a 9-digit Peer ID (or raw host ID) in the Web runtime:
  * - Signed-in users resolve via Official Cloud `/v1/mesh/peers/resolve` first, optionally falling
- *   back to a configured private/self-hosted relay if the target is not in the official mesh.
- * - Unauthenticated users can connect when a Private Cloud WSS URL or saved self-hosted relay is
+ *   back to a configured self-hosted relay if the target is not in the official mesh.
+ * - Unauthenticated users can connect when a saved self-hosted relay is
  *   configured; otherwise return `PEER_CONNECT_LOGIN_OR_RELAY_REQUIRED` for localized UI guidance.
  */
 export function resolveWebPeerConnectPlan(opts: {
@@ -160,7 +115,7 @@ export function resolveWebPeerConnectPlan(opts: {
   selfDeviceId: string;
   selfPeerCode: string;
   signedIn: boolean;
-  privateCloud: PrivateCloudRelayConfigInput | null | undefined;
+  privateCloud?: unknown;
   savedRelays: SelfHostedRelayNode[];
   preferredSelfHostedRelayId?: string | null;
 }): WebPeerConnectPlan {
@@ -178,15 +133,12 @@ export function resolveWebPeerConnectPlan(opts: {
   }
 
   const lookupKey = isHostId ? rawTrimmed : cleanCode || rawTrimmed;
-  const standbyNode = privateCloudToSelfHostedNode(opts.privateCloud);
-  const activeRelay =
-    standbyNode ??
-    resolveActiveWebSelfHostedRelayFromParts(
-      opts.savedRelays,
-      opts.privateCloud,
-      null,
-      opts.preferredSelfHostedRelayId
-    );
+  const activeRelay = resolveActiveWebSelfHostedRelayFromParts(
+    opts.savedRelays,
+    opts.privateCloud,
+    null,
+    opts.preferredSelfHostedRelayId
+  );
   const fallbackRelay = activeRelay
     ? {
         wsUrl: activeRelay.ws_url,

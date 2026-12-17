@@ -6,6 +6,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription } from "@/components/ui/empty";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { remoteApi } from "../api/remote";
+import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import {
   BookOpen, Camera, ChevronRight, CircleHelp, Copy, Download, Ellipsis, Eye, EyeOff,
   FolderOpen, History, Info, LayoutGrid, LoaderCircle, Lock, Monitor, MonitorOff,
@@ -82,6 +83,11 @@ import {
   shouldShowDesktopThumbnail,
   type HostSessionScopeMap,
 } from "../utils/hostSessionScope";
+import {
+  partitionOnlineOffline,
+  sortDevicesByPriority,
+  type DeviceSortMeta,
+} from "../utils/deviceGrouping";
 
 export type WorkbenchPlatformKind =
   | "windows"
@@ -640,6 +646,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
   }, [selectedItem.deviceId, selectedItem.remark]);
 
   useEffect(() => {
+    if (!CLOUD_COMPILED_IN) return;
     let cancelled = false;
     void remoteApi
       .fetchAppChangelogs()
@@ -870,7 +877,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
         ? t("hosts.pathSelfHosted")
         : t("hosts.pathOfficialRelay");
     }
-    return selectedItem.node.lan_addrs[0] || selectedItem.node.wan_addrs?.[0] || "Cloud Mesh";
+    return selectedItem.node.lan_addrs[0] || selectedItem.node.wan_addrs?.[0] || "Self-Hosted Mesh";
   }, [selectedItem, t]);
 
   const displayIpAddr = useMemo(() => {
@@ -1664,8 +1671,28 @@ export function WorkbenchDeviceManagerView({
     window.addEventListener(DEVICE_POWER_WEBHOOK_EVENT, handler);
     return () => window.removeEventListener(DEVICE_POWER_WEBHOOK_EVENT, handler);
   }, []);
-  const visible = items.filter(item => filter === "online" ? item.online :
-    filter === "offline" ? !item.online : filter === "fav" ? item.favorite : true);
+  const itemSortMeta = (item: WorkbenchDeviceItem): DeviceSortMeta => ({
+    online: item.online,
+    hostDisabled: item.kind === "cloud" ? item.hostDisabled : false,
+    connected: item.kind === "connected",
+    favorite: item.favorite,
+    lastSeenMs: item.kind === "cloud" ? item.lastSeenMs : undefined,
+    title: item.displayTitle,
+  });
+  const filteredVisible = items.filter((item) =>
+    filter === "online"
+      ? item.online
+      : filter === "offline"
+        ? !item.online
+        : filter === "fav"
+          ? item.favorite
+          : true
+  );
+  const visible = sortDevicesByPriority(filteredVisible, itemSortMeta);
+  const partitionedVisible =
+    filter === "all" || filter === "fav"
+      ? partitionOnlineOffline(filteredVisible, itemSortMeta)
+      : null;
   const filters = [
     ["all", t("desk.all"), items.length],
     ["online", t("proHome.statusOnline"), items.filter(i=>i.online).length],
@@ -1859,7 +1886,34 @@ export function WorkbenchDeviceManagerView({
               </Button>}
             </Empty>
             : layout === "cards" ? (
-              <div className="ku-manager-cards" role="list" aria-label={t("desk.devices")}>{visible.map(renderDevice)}</div>
+              partitionedVisible ? (
+                <div className="space-y-4">
+                  {partitionedVisible.online.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
+                        <span className="size-2 rounded-full bg-emerald-600 dark:bg-emerald-400" />
+                        <span>{t("hosts.subgroupOnline", { count: partitionedVisible.online.length })}</span>
+                      </div>
+                      <div className="ku-manager-cards" role="list" aria-label={t("desk.devices")}>
+                        {partitionedVisible.online.map(renderDevice)}
+                      </div>
+                    </div>
+                  )}
+                  {partitionedVisible.offline.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
+                        <span className="size-2 rounded-full bg-muted-foreground/65" />
+                        <span>{t("hosts.subgroupOffline", { count: partitionedVisible.offline.length })}</span>
+                      </div>
+                      <div className="ku-manager-cards opacity-85" role="list" aria-label={t("desk.devices")}>
+                        {partitionedVisible.offline.map(renderDevice)}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="ku-manager-cards" role="list" aria-label={t("desk.devices")}>{visible.map(renderDevice)}</div>
+              )
             ) : <Table className="ku-devices">
               <TableHeader>
                 <TableRow>
@@ -1870,7 +1924,38 @@ export function WorkbenchDeviceManagerView({
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {visible.map(renderDevice)}
+                {partitionedVisible ? (
+                  <>
+                    {partitionedVisible.online.length > 0 && (
+                      <>
+                        <TableRow className="bg-muted/35 hover:bg-muted/35">
+                          <TableCell colSpan={4} className="py-1.5 text-xs font-semibold text-muted-foreground">
+                            <span className="inline-flex items-center gap-1.5">
+                              <span className="size-2 rounded-full bg-emerald-600 dark:bg-emerald-400" />
+                              {t("hosts.subgroupOnline", { count: partitionedVisible.online.length })}
+                            </span>
+                          </TableCell>
+                        </TableRow>
+                        {partitionedVisible.online.map(renderDevice)}
+                      </>
+                    )}
+                    {partitionedVisible.offline.length > 0 && (
+                      <>
+                        <TableRow className="bg-muted/35 hover:bg-muted/35">
+                          <TableCell colSpan={4} className="py-1.5 text-xs font-semibold text-muted-foreground">
+                            <span className="inline-flex items-center gap-1.5">
+                              <span className="size-2 rounded-full bg-muted-foreground/65" />
+                              {t("hosts.subgroupOffline", { count: partitionedVisible.offline.length })}
+                            </span>
+                          </TableCell>
+                        </TableRow>
+                        {partitionedVisible.offline.map(renderDevice)}
+                      </>
+                    )}
+                  </>
+                ) : (
+                  visible.map(renderDevice)
+                )}
               </TableBody>
             </Table>}
         </TabsContent>

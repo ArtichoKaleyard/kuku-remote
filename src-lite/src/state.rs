@@ -7,11 +7,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cpui::Waker;
-use kuku_proto::{
-    MeshNodeSummary, OfficialRelayNodeCert, SelfHostedRelayNode, TrustedControllerEntry,
-};
+#[cfg(feature = "cloud")]
+use kuku_proto::{MeshNodeSummary, OfficialRelayNodeCert, SelfHostedRelayNode, TrustedControllerEntry};
+#[cfg(not(feature = "cloud"))]
+use kuku_proto::{MeshNodeSummary, OfficialRelayNodeCert, SelfHostedRelayNode, TrustedControllerEntry};
 use kuku_remote::system_proxy::NetworkProxyMode;
-use kuku_remote::{AppUpdateCheckView, DiscoveredPeer, SavedHostBookmark};
+#[cfg(feature = "cloud")]
+use kuku_remote::AppUpdateCheckView;
+use kuku_remote::{DiscoveredPeer, SavedHostBookmark};
+#[cfg(feature = "cloud")]
 use kuku_remote_backend::app_sso::AppSsoChallengeView;
 use kuku_remote_backend::autostart::MacosPreloginStatus;
 use kuku_remote_backend::desktop_host::DesktopPermissionStatus;
@@ -20,9 +24,10 @@ use kuku_remote_backend::ops::{
     self, NetworkProxySettingsView, NetworkProxyTestResult, PrivateCloudStatusView,
 };
 use kuku_remote_backend::ota_updater::AppUpdateProgressEvent;
-use kuku_remote_backend::piv_auth::{
-    PivDetectedCardView, PivRuntimeStatusView, PivSyncOutcome,
-};
+use kuku_remote_backend::piv_auth::{PivDetectedCardView, PivRuntimeStatusView};
+#[cfg(feature = "cloud")]
+use kuku_remote_backend::piv_auth::PivSyncOutcome;
+#[cfg(feature = "cloud")]
 use kuku_remote_backend::qr_login::DesktopQrLoginChallengeView;
 use kuku_remote_backend::ui_port::UiPort;
 use kuku_remote_backend::win_service::WindowsPreloginStatus;
@@ -53,6 +58,7 @@ impl Lang {
 pub enum Tab {
     Remote,
     Host,
+    #[cfg(feature = "cloud")]
     Account,
     Relay,
     Service,
@@ -64,6 +70,7 @@ pub enum ConnectMode {
     Relay,
 }
 
+#[cfg(feature = "cloud")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceFilter {
     All,
@@ -81,19 +88,24 @@ pub enum LiteMsg {
     RefreshAll,
     HostStatus(Result<AgentHostStatusView, String>),
     AccountUpdated(Result<AccountSessionView, String>),
+    #[cfg(feature = "cloud")]
     MeshNodes(Result<Vec<MeshNodeSummary>, String>),
+    #[cfg(feature = "cloud")]
     QrChallenge(Result<DesktopQrLoginChallengeView, String>),
+    #[cfg(feature = "cloud")]
     QrPolled(Result<DesktopQrLoginChallengeView, String>),
+    #[cfg(feature = "cloud")]
     AppSsoChallenge(Result<AppSsoChallengeView, String>),
+    #[cfg(feature = "cloud")]
     OfficialRelays(Result<Vec<OfficialRelayNodeCert>, String>),
     RelayRtts(Vec<(String, Option<u32>)>),
-    PrivateCloud(Result<PrivateCloudStatusView, String>),
-    PrivateCloudPeers(Result<Vec<MeshNodeSummary>, String>),
+    RelayProbed(String, Result<kuku_remote::SelfHostedRelayProbeResult, String>),
     ProxyTest(Result<NetworkProxyTestResult, String>),
     DesktopPermissions(Result<DesktopPermissionStatus, String>),
     MacosPrelogin(Result<MacosPreloginStatus, String>),
     WindowsPrelogin(Result<WindowsPreloginStatus, String>),
     LinuxPrelogin(Result<LinuxPreloginStatus, String>),
+    #[cfg(feature = "cloud")]
     UpdateCheck(Result<AppUpdateCheckView, String>),
     UpdateProgress(AppUpdateProgressEvent),
     IncomingApproval(Option<PendingControlApprovalView>),
@@ -117,11 +129,14 @@ pub enum LiteMsg {
     PivCard(PivDetectedCardView),
     PivStatusUpdated(PivRuntimeStatusView),
     PivUnlocked(Result<PivRuntimeStatusView, String>),
+    #[cfg(feature = "cloud")]
     PivSyncDone(Result<PivSyncOutcome, String>),
+    #[cfg(feature = "cloud")]
     PivProvisioned(Result<String, String>),
     WolReadiness(Result<kuku_remote::wol::LocalWolReadinessReport, String>),
     WolOsSetup(Result<kuku_remote::wol::LocalWolOsSetupResult, String>),
     WolVerify(Result<kuku_remote::wol::LocalWolVerifyResult, String>),
+    #[cfg(feature = "cloud")]
     WakeDeviceResult(Result<ops::WakeRemoteDeviceResult, String>),
     ShowMainWindow,
     RequestExit(i32),
@@ -242,6 +257,15 @@ impl UiPort for LiteUiPort {
                         .and_then(|v| v.as_str())
                         .unwrap_or_default()
                         .to_owned(),
+                    run_id: payload
+                        .get("runId")
+                        .or_else(|| payload.get("run_id"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    seq: payload
+                        .get("seq")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
                 };
                 self.send(LiteMsg::UpdateProgress(ev));
             }
@@ -285,45 +309,53 @@ impl UiPort for LiteUiPort {
     fn spawn_app_sso_poller(
         &self,
         ticket_id: String,
-        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        shutdown_rx: tokio::sync::watch::Receiver<bool>,
         expires_at_ms: u64,
     ) {
-        let Some(state) = self.state.get().cloned() else {
-            return;
-        };
-        let tx = self.tx.clone();
-        let waker = self.waker.lock().ok().and_then(|g| g.clone());
-        let remain_ms = expires_at_ms
-            .saturating_sub(kuku_remote::now_epoch_ms())
-            .max(5_000);
-        kuku_remote_backend::spawn_bg(async move {
-            let deadline =
-                tokio::time::Instant::now() + std::time::Duration::from_millis(remain_ms + 2_000);
-            let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1400));
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
-                    _ = tokio::time::sleep_until(deadline) => break,
-                    _ = ticker.tick() => {
-                        if let Ok(res) = kuku_remote_backend::app_sso::poll_app_sso_flow(&state, &ticket_id).await {
-                            let done = res.status != "pending";
-                            let _ = tx.send(LiteMsg::AppSsoChallenge(Ok(res)));
-                            if let Some(w) = &waker {
-                                w.wake();
-                            }
-                            if done {
+        #[cfg(not(feature = "cloud"))]
+        {
+            let _ = (ticket_id, shutdown_rx, expires_at_ms);
+        }
+        #[cfg(feature = "cloud")]
+        {
+            let mut shutdown_rx = shutdown_rx;
+            let Some(state) = self.state.get().cloned() else {
+                return;
+            };
+            let tx = self.tx.clone();
+            let waker = self.waker.lock().ok().and_then(|g| g.clone());
+            let remain_ms = expires_at_ms
+                .saturating_sub(kuku_remote::now_epoch_ms())
+                .max(5_000);
+            kuku_remote_backend::spawn_bg(async move {
+                let deadline =
+                    tokio::time::Instant::now() + std::time::Duration::from_millis(remain_ms + 2_000);
+                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(1400));
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
                                 break;
+                            }
+                        }
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        _ = ticker.tick() => {
+                            if let Ok(res) = kuku_remote_backend::app_sso::poll_app_sso_flow(&state, &ticket_id).await {
+                                let done = res.status != "pending";
+                                let _ = tx.send(LiteMsg::AppSsoChallenge(Ok(res)));
+                                if let Some(w) = &waker {
+                                    w.wake();
+                                }
+                                if done {
+                                    break;
+                                }
                             }
                         }
                     }
                 }
-            }
-        });
+            });
+        }
     }
 
     fn stop_agent_sessions(&self, stop_all: bool, reason: &str) {
@@ -390,13 +422,13 @@ pub struct LiteAppState {
     pub official_relays: Vec<OfficialRelayNodeCert>,
     pub self_hosted_relays: Vec<SelfHostedRelayNode>,
     pub private_cloud: PrivateCloudStatusView,
-    pub private_cloud_peers: Vec<MeshNodeSummary>,
     pub proxy_settings: NetworkProxySettingsView,
     pub proxy_test_result: Option<NetworkProxyTestResult>,
     pub permissions: Option<DesktopPermissionStatus>,
     pub macos_prelogin: Option<MacosPreloginStatus>,
     pub windows_prelogin: Option<WindowsPreloginStatus>,
     pub linux_prelogin: Option<LinuxPreloginStatus>,
+    #[cfg(feature = "cloud")]
     pub update_check: Option<AppUpdateCheckView>,
     pub update_progress: Option<AppUpdateProgressEvent>,
     pub diag_snapshot: Option<kuku_proto::DiagnosticLogSnapshot>,
@@ -413,6 +445,8 @@ pub struct LiteAppState {
     pub host_min_direct_encryption_mode: String,
     pub allow_terminal_toggle: bool,
     pub allow_power_toggle: bool,
+    pub filesystem_scope: String,
+    pub win_host_elevate_prompt_open: bool,
     pub mcp_allowed_toggle: bool,
     pub mcp_exec_toggle: bool,
     pub mcp_read_toggle: bool,
@@ -425,17 +459,25 @@ pub struct LiteAppState {
     pub wol_enabled_toggle: bool,
 
     // Account tab inputs
+    #[cfg(feature = "cloud")]
     pub email_input: String,
+    #[cfg(feature = "cloud")]
     pub password_input: String,
+    #[cfg(feature = "cloud")]
     pub display_name_input: String,
-    pub cloud_url_input: String,
+    #[cfg(feature = "cloud")]
     pub temporary_trust_toggle: bool,
+    #[cfg(feature = "cloud")]
     pub qr_challenge: Option<DesktopQrLoginChallengeView>,
+    #[cfg(feature = "cloud")]
     pub app_sso_challenge: Option<AppSsoChallengeView>,
+    #[cfg(feature = "cloud")]
     pub qr_poll_shutdown: Option<tokio::sync::watch::Sender<bool>>,
+    #[cfg(feature = "cloud")]
     pub qr_poll_active_id: Option<String>,
 
     // Relay & Proxy inputs
+    pub editing_relay_id: Option<String>,
     pub new_relay_name: String,
     pub new_relay_url: String,
     pub new_relay_token: String,
@@ -444,8 +486,7 @@ pub struct LiteAppState {
     pub new_relay_link_mode: String,
     pub relay_bundle_input: String,
     pub relay_passphrase_input: String,
-    pub private_cloud_url_input: String,
-    pub private_cloud_key_input: String,
+    pub relay_probe_results: HashMap<String, kuku_remote::SelfHostedRelayProbeResult>,
     pub proxy_mode_choice: usize,
     pub proxy_custom_url_input: String,
     pub proxy_control_only_toggle: bool,
@@ -476,6 +517,7 @@ pub struct LiteAppState {
     pub lan_peers: Vec<DiscoveredPeer>,
     pub connect_mode: ConnectMode,
     pub device_search_input: String,
+    #[cfg(feature = "cloud")]
     pub device_filter: DeviceFilter,
     pub direct_addr_input: String,
     pub direct_pin_input: String,
@@ -496,7 +538,9 @@ pub struct LiteAppState {
     pub piv_provision_pin_input: String,
     pub piv_force_retry: bool,
     pub piv_sync_passphrase: String,
+    #[cfg(feature = "cloud")]
     pub piv_provision_dir: String,
+    #[cfg(feature = "cloud")]
     pub piv_provision_label: String,
     pub last_piv_poll_ms: u64,
     #[cfg(feature = "readme-demo")]
@@ -554,6 +598,12 @@ impl LiteAppState {
             host_min_direct_encryption_mode: ui_prefs.host_min_direct_encryption_mode.clone(),
             allow_terminal_toggle: host_status.allow_remote_terminal,
             allow_power_toggle: host_status.allow_guest_power_control,
+            filesystem_scope: if host_status.filesystem_scope.is_empty() {
+                "full_filesystem".to_owned()
+            } else {
+                host_status.filesystem_scope.clone()
+            },
+            win_host_elevate_prompt_open: false,
             mcp_allowed_toggle: host_status.mcp_allowed,
             mcp_exec_toggle: host_status.mcp_allow_terminal_exec,
             mcp_read_toggle: host_status.mcp_allow_file_read,
@@ -565,19 +615,24 @@ impl LiteAppState {
             wol_bios_confirmed: host_status.wol_bios_confirmed,
             wol_enabled_toggle: host_status.wol_enabled,
 
+            #[cfg(feature = "cloud")]
             email_input: account.email.clone().unwrap_or_default(),
+            #[cfg(feature = "cloud")]
             password_input: String::new(),
+            #[cfg(feature = "cloud")]
             display_name_input: account.display_name.clone().unwrap_or_default(),
-            cloud_url_input: account
-                .cloud_url
-                .clone()
-                .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned()),
+            #[cfg(feature = "cloud")]
             temporary_trust_toggle: account.trust_mode == "temporary",
+            #[cfg(feature = "cloud")]
             qr_challenge: None,
+            #[cfg(feature = "cloud")]
             app_sso_challenge: None,
+            #[cfg(feature = "cloud")]
             qr_poll_shutdown: None,
+            #[cfg(feature = "cloud")]
             qr_poll_active_id: None,
 
+            editing_relay_id: None,
             new_relay_name: String::new(),
             new_relay_url: String::new(),
             new_relay_token: String::new(),
@@ -586,8 +641,7 @@ impl LiteAppState {
             new_relay_link_mode: "auto".to_owned(),
             relay_bundle_input: String::new(),
             relay_passphrase_input: ops::get_relay_sync_passphrase(&backend).unwrap_or_default(),
-            private_cloud_url_input: private_cloud.ws_url.clone(),
-            private_cloud_key_input: String::new(),
+            relay_probe_results: HashMap::new(),
             proxy_mode_choice,
             proxy_custom_url_input: proxy_settings.custom_url.clone(),
             proxy_control_only_toggle: proxy_settings.control_plane_only,
@@ -622,13 +676,13 @@ impl LiteAppState {
             official_relays: Vec::new(),
             self_hosted_relays,
             private_cloud,
-            private_cloud_peers: Vec::new(),
             proxy_settings,
             proxy_test_result: None,
             permissions: None,
             macos_prelogin: None,
             windows_prelogin: None,
             linux_prelogin: None,
+            #[cfg(feature = "cloud")]
             update_check: None,
             update_progress: None,
             diag_snapshot: None,
@@ -638,6 +692,7 @@ impl LiteAppState {
             lan_peers: Vec::new(),
             connect_mode: ConnectMode::Direct,
             device_search_input: String::new(),
+            #[cfg(feature = "cloud")]
             device_filter: DeviceFilter::All,
             direct_addr_input: String::new(),
             direct_pin_input: String::new(),
@@ -658,7 +713,9 @@ impl LiteAppState {
             piv_provision_pin_input: String::new(),
             piv_force_retry: false,
             piv_sync_passphrase: String::new(),
+            #[cfg(feature = "cloud")]
             piv_provision_dir: String::new(),
+            #[cfg(feature = "cloud")]
             piv_provision_label: String::new(),
             last_piv_poll_ms: 0,
             #[cfg(feature = "readme-demo")]
@@ -685,14 +742,9 @@ impl LiteAppState {
         kuku_remote::zeroize_string(&mut self.private_cloud.ws_url);
         kuku_remote::zeroize_string(&mut self.private_cloud.peer_code);
         kuku_remote::zeroize_string(&mut self.private_cloud.device_id);
-        self.private_cloud = PrivateCloudStatusView {
-            enabled: false,
-            ws_url: String::new(),
-            has_key: false,
-            peer_code: String::new(),
-            device_id: String::new(),
-        };
-        self.private_cloud_peers.clear();
+        self.private_cloud = PrivateCloudStatusView::default();
+        self.editing_relay_id = None;
+        self.relay_probe_results.clear();
         self.lan_peers.clear();
         kuku_remote::zeroize_string(&mut self.proxy_settings.custom_url);
         kuku_remote::zeroize_string(&mut self.proxy_settings.bypass_hosts);
@@ -714,10 +766,10 @@ impl LiteAppState {
         kuku_remote::zeroize_string(&mut self.piv_pin_input);
         kuku_remote::zeroize_string(&mut self.piv_provision_pin_input);
         kuku_remote::zeroize_string(&mut self.piv_sync_passphrase);
+        #[cfg(feature = "cloud")]
         kuku_remote::zeroize_string(&mut self.password_input);
         kuku_remote::zeroize_string(&mut self.static_pin_input);
         kuku_remote::zeroize_string(&mut self.new_relay_token);
-        kuku_remote::zeroize_string(&mut self.private_cloud_key_input);
         kuku_remote::zeroize_string(&mut self.relay_passphrase_input);
         kuku_remote::zeroize_string(&mut self.proxy_custom_url_input);
     }
@@ -740,6 +792,7 @@ impl LiteAppState {
         self.pending_toasts.push(PendingToast { message, is_error });
     }
 
+    #[cfg(feature = "cloud")]
     pub fn stop_qr_poller(&mut self) {
         if let Some(tx) = self.qr_poll_shutdown.take() {
             let _ = tx.send(true);
@@ -747,6 +800,10 @@ impl LiteAppState {
         self.qr_poll_active_id = None;
     }
 
+    #[cfg(not(feature = "cloud"))]
+    pub fn stop_qr_poller(&mut self) {}
+
+    #[cfg(feature = "cloud")]
     pub fn ensure_qr_poller(&mut self, qr_id: &str, expires_at_ms: u64, status: &str) {
         let should_poll = matches!(status, "pending" | "scanned");
         if !should_poll {
@@ -839,7 +896,6 @@ impl LiteAppState {
         resolve_effective_self_hosted_relay_id(
             &self.preferred_self_hosted_relay_id,
             &self.self_hosted_relays,
-            self.private_cloud.enabled,
         )
     }
 
@@ -850,7 +906,6 @@ impl LiteAppState {
             &self.preferred_official_relay_id,
             &self.self_hosted_relays,
             &self.official_relays,
-            self.private_cloud.enabled,
         )
     }
 
@@ -865,8 +920,10 @@ impl LiteAppState {
             &self.backend,
         );
         self.sync_relay_prefs_from_ui_prefs(&saved);
+        self.private_cloud = ops::get_private_cloud_config(&self.backend);
     }
 
+    #[cfg(feature = "cloud")]
     pub fn select_preferred_official_relay(&mut self, node_id: String) {
         let trimmed = node_id.trim().to_owned();
         let eff_sh = self.effective_self_hosted_relay_id();
@@ -912,9 +969,6 @@ impl LiteAppState {
         for node in &self.self_hosted_relays {
             endpoints.push((node.id.clone(), node.ws_url.clone()));
         }
-        if self.private_cloud.enabled && !self.private_cloud.ws_url.trim().is_empty() {
-            endpoints.push(("private-cloud".to_owned(), self.private_cloud.ws_url.clone()));
-        }
         if endpoints.is_empty() {
             self.toast(
                 self.lang.pick(
@@ -931,6 +985,7 @@ impl LiteAppState {
         });
     }
 
+    #[cfg(feature = "cloud")]
     pub fn connect_mesh_node(&mut self, node: MeshNodeSummary) {
         if self.is_busy("remote_connect") {
             return;
@@ -1021,6 +1076,9 @@ impl LiteAppState {
         self.require_piv_hardware_controller_toggle = st.require_piv_hardware_controller;
         self.allow_terminal_toggle = st.allow_remote_terminal;
         self.allow_power_toggle = st.allow_guest_power_control;
+        if !st.filesystem_scope.is_empty() {
+            self.filesystem_scope = st.filesystem_scope.clone();
+        }
         self.mcp_allowed_toggle = st.mcp_allowed;
         self.mcp_exec_toggle = st.mcp_allow_terminal_exec;
         self.mcp_read_toggle = st.mcp_allow_file_read;
@@ -1046,21 +1104,28 @@ impl LiteAppState {
         self.account = ops::get_account_session(&self.backend);
         self.self_hosted_relays = ops::list_self_hosted_relays(&self.backend);
         self.private_cloud = ops::get_private_cloud_config(&self.backend);
-        self.diag_snapshot = Some(ops::get_diagnostic_log_snapshot(
-            Some(120),
-            Some(self.diag_warn_only),
-        ));
+        if self.tab == Tab::Service {
+            self.diag_snapshot = Some(ops::get_diagnostic_log_snapshot(
+                Some(120),
+                Some(self.diag_warn_only),
+            ));
+        }
 
         let st = Arc::clone(&self.backend);
         self.spawn_backend(async move {
             LiteMsg::DesktopPermissions(ops::get_desktop_permissions().await)
         });
-        let st2 = Arc::clone(&self.backend);
-        self.spawn_backend(async move { LiteMsg::MeshNodes(ops::list_cloud_mesh_nodes(&st2).await) });
-        let st3 = Arc::clone(&self.backend);
-        self.spawn_backend(async move {
-            LiteMsg::OfficialRelays(ops::list_official_relay_nodes(&st3).await)
-        });
+        #[cfg(feature = "cloud")]
+        {
+            let st2 = Arc::clone(&self.backend);
+            self.spawn_backend(async move {
+                LiteMsg::MeshNodes(ops::list_cloud_mesh_nodes(&st2).await)
+            });
+            let st3 = Arc::clone(&self.backend);
+            self.spawn_backend(async move {
+                LiteMsg::OfficialRelays(ops::list_official_relay_nodes(&st3).await)
+            });
+        }
         if cfg!(target_os = "macos") {
             self.spawn_backend(async move {
                 LiteMsg::MacosPrelogin(ops::get_macos_prelogin_status().await)
@@ -1104,12 +1169,11 @@ impl LiteAppState {
         if self.demo_active {
             return;
         }
-        let st = Arc::clone(&self.backend);
-        self.spawn_backend(async move { LiteMsg::MeshNodes(ops::list_cloud_mesh_nodes(&st).await) });
-        if self.private_cloud.enabled {
-            let st2 = Arc::clone(&self.backend);
+        #[cfg(feature = "cloud")]
+        {
+            let st = Arc::clone(&self.backend);
             self.spawn_backend(async move {
-                LiteMsg::PrivateCloudPeers(ops::list_private_cloud_peers(&st2).await)
+                LiteMsg::MeshNodes(ops::list_cloud_mesh_nodes(&st).await)
             });
         }
         self.scan_lan();
@@ -1161,16 +1225,15 @@ impl LiteAppState {
 pub fn resolve_effective_self_hosted_relay_id(
     preferred_sh_id: &str,
     self_hosted_relays: &[SelfHostedRelayNode],
-    private_cloud_enabled: bool,
 ) -> String {
     let trimmed = preferred_sh_id.trim();
     if trimmed == kuku_remote::OFFICIAL_RELAY_OVERRIDE_ID {
         return kuku_remote::OFFICIAL_RELAY_OVERRIDE_ID.to_owned();
     }
-    if trimmed == "private-cloud" && private_cloud_enabled {
-        return "private-cloud".to_owned();
-    }
-    if !trimmed.is_empty() && self_hosted_relays.iter().any(|n| n.id == trimmed) {
+    if !trimmed.is_empty()
+        && trimmed != "private-cloud"
+        && self_hosted_relays.iter().any(|n| n.id == trimmed)
+    {
         return trimmed.to_owned();
     }
     if let Some(with_token) = self_hosted_relays.iter().find(|n| {
@@ -1183,9 +1246,6 @@ pub fn resolve_effective_self_hosted_relay_id(
     if let Some(first) = self_hosted_relays.first() {
         return first.id.clone();
     }
-    if private_cloud_enabled {
-        return "private-cloud".to_owned();
-    }
     String::new()
 }
 
@@ -1195,32 +1255,39 @@ pub fn format_active_relay_summary(
     preferred_official_id: &str,
     self_hosted_relays: &[SelfHostedRelayNode],
     official_relays: &[OfficialRelayNodeCert],
-    private_cloud_enabled: bool,
 ) -> String {
-    if !effective_sh_id.is_empty() && effective_sh_id != kuku_remote::OFFICIAL_RELAY_OVERRIDE_ID {
-        if effective_sh_id == "private-cloud" && private_cloud_enabled {
-            return lang.pick("私有云节点", "Private Cloud").to_owned();
-        }
-        if let Some(sh) = self_hosted_relays.iter().find(|n| n.id == effective_sh_id) {
-            return format!("{}: {}", lang.pick("自建中继", "Self-Hosted"), sh.name);
-        }
+    if !effective_sh_id.is_empty()
+        && effective_sh_id != kuku_remote::OFFICIAL_RELAY_OVERRIDE_ID
+        && let Some(sh) = self_hosted_relays.iter().find(|n| n.id == effective_sh_id)
+    {
+        return format!("{}: {}", lang.pick("自建中继", "Self-Hosted"), sh.name);
     }
-    let trimmed_off = preferred_official_id.trim();
-    if !trimmed_off.is_empty() {
-        if let Some(node) = official_relays.iter().find(|n| n.node_id == trimmed_off) {
-            return format!(
-                "{}: {} ({})",
-                lang.pick("官方中继", "Official"),
-                node.display_name,
-                node.region
-            );
+    #[cfg(feature = "cloud")]
+    {
+        let trimmed_off = preferred_official_id.trim();
+        if !trimmed_off.is_empty() {
+            if let Some(node) = official_relays.iter().find(|n| n.node_id == trimmed_off) {
+                return format!(
+                    "{}: {} ({})",
+                    lang.pick("官方中继", "Official"),
+                    node.display_name,
+                    node.region
+                );
+            }
+            return format!("{}: {}", lang.pick("官方中继", "Official"), trimmed_off);
         }
-        return format!("{}: {}", lang.pick("官方中继", "Official"), trimmed_off);
+        lang.pick("官方中继 · 自动选优", "Official · Auto Best")
+            .to_owned()
     }
-    lang.pick("官方中继 · 自动选优", "Official · Auto Best")
-        .to_owned()
+    #[cfg(not(feature = "cloud"))]
+    {
+        let _ = (preferred_official_id, official_relays);
+        lang.pick("自动（自建中继 / 直连）", "Auto (Self-Hosted / Direct)")
+            .to_owned()
+    }
 }
 
+#[cfg(feature = "cloud")]
 pub fn qr_status_label(lang: Lang, status: &str) -> String {
     match status.trim().to_ascii_lowercase().as_str() {
         "pending" => lang.pick("等待扫码", "Waiting for scan").to_owned(),
@@ -1407,9 +1474,11 @@ pub fn short_id(id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "cloud")]
+    use super::qr_status_label;
     use super::{
-        format_active_relay_summary, localize_lite_error, qr_status_label,
-        resolve_effective_self_hosted_relay_id, Lang,
+        format_active_relay_summary, localize_lite_error, resolve_effective_self_hosted_relay_id,
+        Lang,
     };
     use kuku_proto::{OfficialRelayNodeCert, SelfHostedRelayNode};
 
@@ -1446,50 +1515,61 @@ mod tests {
             sample_sh("sh-2", "Node Two", Some("tok-2")),
         ];
         assert_eq!(
-            resolve_effective_self_hosted_relay_id("", &relays, false),
+            resolve_effective_self_hosted_relay_id("", &relays),
             "sh-2"
         );
         assert_eq!(
-            resolve_effective_self_hosted_relay_id("sh-1", &relays, false),
+            resolve_effective_self_hosted_relay_id("sh-1", &relays),
             "sh-1"
         );
         assert_eq!(
-            resolve_effective_self_hosted_relay_id("__official__", &relays, true),
+            resolve_effective_self_hosted_relay_id("__official__", &relays),
             "__official__"
         );
         assert_eq!(
-            resolve_effective_self_hosted_relay_id("private-cloud", &relays, true),
-            "private-cloud"
+            resolve_effective_self_hosted_relay_id("private-cloud", &relays),
+            "sh-2"
         );
         assert_eq!(
-            resolve_effective_self_hosted_relay_id("missing", &[], false),
+            resolve_effective_self_hosted_relay_id("missing", &[]),
             ""
         );
     }
 
     #[test]
-    fn active_relay_summary_formats_official_self_hosted_and_private_cloud() {
+    fn active_relay_summary_formats_official_and_self_hosted() {
         let relays = vec![sample_sh("sh-1", "OfficeRelay", Some("tok"))];
         let official = vec![sample_off("hk-1", "Hong Kong 01", "HK")];
 
+        #[cfg(feature = "cloud")]
+        {
+            assert_eq!(
+                format_active_relay_summary(Lang::Zh, "", "", &relays, &official),
+                "官方中继 · 自动选优"
+            );
+            assert_eq!(
+                format_active_relay_summary(Lang::En, "__official__", "hk-1", &relays, &official),
+                "Official: Hong Kong 01 (HK)"
+            );
+        }
+        #[cfg(not(feature = "cloud"))]
+        {
+            assert_eq!(
+                format_active_relay_summary(Lang::Zh, "", "", &relays, &official),
+                "自动（自建中继 / 直连）"
+            );
+            assert_eq!(
+                format_active_relay_summary(Lang::En, "__official__", "hk-1", &relays, &official),
+                "Auto (Self-Hosted / Direct)"
+            );
+        }
         assert_eq!(
-            format_active_relay_summary(Lang::Zh, "", "", &relays, &official, false),
-            "官方中继 · 自动选优"
-        );
-        assert_eq!(
-            format_active_relay_summary(Lang::En, "__official__", "hk-1", &relays, &official, true),
-            "Official: Hong Kong 01 (HK)"
-        );
-        assert_eq!(
-            format_active_relay_summary(Lang::Zh, "sh-1", "hk-1", &relays, &official, false),
+            format_active_relay_summary(Lang::Zh, "sh-1", "hk-1", &relays, &official),
             "自建中继: OfficeRelay"
-        );
-        assert_eq!(
-            format_active_relay_summary(Lang::En, "private-cloud", "", &relays, &official, true),
-            "Private Cloud"
         );
     }
 
+    #[cfg(feature = "cloud")]
     #[test]
     fn qr_status_label_localizes_all_known_states() {
         assert_eq!(qr_status_label(Lang::Zh, "pending"), "等待扫码");

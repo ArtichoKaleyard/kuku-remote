@@ -500,6 +500,7 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 .mono()
                 .truncate();
 
+                #[cfg(feature = "cloud")]
                 ui.row().gap(8).children(|ui| {
                     if ui
                         .button(lang.pick("检查更新", "Check Updates"))
@@ -541,6 +542,10 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     }
                 });
 
+                #[cfg(not(feature = "cloud"))]
+                let _ = &backend;
+
+                #[cfg(feature = "cloud")]
                 if let Some(ref chk) = state.update_check {
                     ui.text(if chk.has_update {
                         format!(

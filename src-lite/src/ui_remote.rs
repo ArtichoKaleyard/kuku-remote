@@ -2,15 +2,23 @@
 
 use std::sync::Arc;
 
-use cpui::{Color, IconName, Place, Rect, Side, Sizing, Ui};
-use kuku_proto::{MeshNodeSummary, NavActionCode, StreamQualityPreset, TransportPathKind};
-use kuku_remote::{DirectNetwork, DiscoveredPeer, SavedHostBookmark};
+#[cfg(feature = "cloud")]
+use cpui::Color;
+use cpui::{IconName, Place, Rect, Side, Sizing, Ui};
+#[cfg(feature = "cloud")]
+use kuku_proto::MeshNodeSummary;
+use kuku_proto::{NavActionCode, StreamQualityPreset, TransportPathKind};
+#[cfg(feature = "cloud")]
+use kuku_remote::DiscoveredPeer;
+use kuku_remote::{DirectNetwork, SavedHostBookmark};
 use kuku_remote_backend::ops;
 
 use crate::remote_session::{
     self, ALL_REMOTE_KEYS, CodecPref, REMOTE_SCREEN_TAG, ScaleMode,
 };
-use crate::state::{short_id, ConnectMode, DeviceFilter, Lang, LiteAppState, LiteMsg, Tab};
+#[cfg(feature = "cloud")]
+use crate::state::{DeviceFilter, Lang};
+use crate::state::{short_id, ConnectMode, LiteAppState, LiteMsg, Tab};
 
 pub(crate) const HUD_FPS_OPTIONS: [(u32, &str); 3] =
     [(15u32, "15 FPS"), (30u32, "30 FPS"), (60u32, "60 FPS")];
@@ -63,6 +71,7 @@ fn matches_query(query: &str, fields: &[&str]) -> bool {
         .any(|f| f.to_ascii_lowercase().contains(&q_lower))
 }
 
+#[cfg(feature = "cloud")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceStatus {
     LocalSelf,
@@ -71,6 +80,7 @@ pub enum DeviceStatus {
     Offline,
 }
 
+#[cfg(feature = "cloud")]
 pub fn classify_mesh_device(
     node: &MeshNodeSummary,
     is_self: bool,
@@ -95,6 +105,7 @@ pub fn classify_mesh_device(
     (status, live_lan_addr)
 }
 
+#[cfg(feature = "cloud")]
 fn format_last_seen_ago(last_seen_ms: u64, lang: Lang) -> String {
     if last_seen_ms == 0 {
         return lang
@@ -129,6 +140,7 @@ fn format_last_seen_ago(last_seen_ms: u64, lang: Lang) -> String {
     }
 }
 
+#[cfg(feature = "cloud")]
 /// Reusable non-clipping Mesh / Private-Cloud device row with unmistakable Online vs Offline status.
 pub fn render_mesh_device_row(
     state: &mut LiteAppState,
@@ -311,6 +323,7 @@ pub fn render_mesh_device_row(
 }
 
 /// Renders a list of mesh devices partitioned cleanly into Online and Offline groups.
+#[cfg(feature = "cloud")]
 pub fn render_grouped_mesh_devices(
     state: &mut LiteAppState,
     ui: &mut Ui<'_>,
@@ -370,19 +383,27 @@ pub fn render_grouped_mesh_devices(
     }
 }
 
+#[cfg(feature = "cloud")]
 fn render_quick_relay_bar(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let lang = state.lang;
     let theme = ui.theme();
     let probing = state.is_busy("relay_probe");
     let effective_sh_id = state.effective_self_hosted_relay_id();
-    let has_sh_or_private =
-        !state.self_hosted_relays.is_empty() || state.private_cloud.enabled;
+    let has_sh_or_private = !state.self_hosted_relays.is_empty();
 
+    #[cfg(feature = "cloud")]
     let mut opts: Vec<(String, String)> = vec![(
         "official:".to_owned(),
         lang.pick("官方中继 · 自动选优", "Official · Auto Best")
             .to_owned(),
     )];
+    #[cfg(not(feature = "cloud"))]
+    let mut opts: Vec<(String, String)> = vec![(
+        "official:".to_owned(),
+        lang.pick("自动选择自建/直连", "Auto (Self-Hosted / Direct)")
+            .to_owned(),
+    )];
+    #[cfg(feature = "cloud")]
     for node in &state.official_relays {
         let rtt_txt = match state.relay_rtts.get(&node.node_id) {
             Some(Some(ms)) => format!(" · {ms} ms"),
@@ -408,17 +429,6 @@ fn render_quick_relay_bar(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         opts.push((
             format!("sh:{}", sh.id),
             format!("{}: {}{rtt_txt}", lang.pick("自建", "Self-Hosted"), sh.name),
-        ));
-    }
-    if state.private_cloud.enabled {
-        let rtt_txt = match state.relay_rtts.get("private-cloud") {
-            Some(Some(ms)) => format!(" · {ms} ms"),
-            Some(None) => format!(" · {}", lang.pick("超时", "Timeout")),
-            None => String::new(),
-        };
-        opts.push((
-            "sh:private-cloud".to_owned(),
-            format!("{}{rtt_txt}", lang.pick("私有云节点", "Private Cloud")),
         ));
     }
 
@@ -641,18 +651,7 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         });
                     }
                     ConnectMode::Relay => {
-                        let mut relays = state.self_hosted_relays.clone();
-                        if state.private_cloud.enabled
-                            && !state.private_cloud.ws_url.trim().is_empty()
-                            && !relays.iter().any(|r| r.id == "private-cloud")
-                            && let Some(cfg) = backend
-                                .standby_sh_config
-                                .read()
-                                .ok()
-                                .and_then(|g| g.clone())
-                        {
-                            relays.push(kuku_remote_backend::ops::standby_cfg_to_relay_node(cfg));
-                        }
+                        let relays = state.self_hosted_relays.clone();
                         let mut relay_opts: Vec<(usize, String)> = vec![(
                             0,
                             lang.pick("官方云端 / 自动寻址", "Official Cloud / Auto")
@@ -753,14 +752,19 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 .rounded_md()
                                 .children(|ui| {
                                     ui.column().w_fill().min_w(0).children(|ui| {
-                                        ui.text(lang.pick(
+                                        #[cfg(feature = "cloud")]
+                                        let hint = lang.pick(
                                             "未登录官方账号时仅可搜索局域网识别码；登录账号或配置自建中继后可跨网连接。",
                                             "Signed out: Peer ID lookup falls back to LAN only. Sign in or add a self-hosted relay for WAN access.",
-                                        ))
-                                        .text_sm()
-                                        .muted()
-                                        .truncate();
+                                        );
+                                        #[cfg(not(feature = "cloud"))]
+                                        let hint = lang.pick(
+                                            "尚未配置自建中继：识别码连接当前仅搜索局域网主机，添加自建中继后可跨网连接。",
+                                            "No self-hosted relay configured: Peer ID lookup searches LAN only. Add a self-hosted relay for WAN access.",
+                                        );
+                                        ui.text(hint).text_sm().muted().truncate();
                                     });
+                                    #[cfg(feature = "cloud")]
                                     if ui
                                         .button(lang.pick("去登录", "Sign In"))
                                         .outline()
@@ -794,6 +798,7 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     "Filter devices by name, OS, IP, or ID...",
                 ))
                 .w_fill();
+            #[cfg(feature = "cloud")]
             ui.segmented(&mut state.device_filter)
                 .small()
                 .children(|g| {
@@ -802,147 +807,145 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 });
         });
 
-        // Card 2: Account & Private Cloud Devices
-        let mut cloud_devices = state.mesh_nodes.clone();
-        for p in &state.private_cloud_peers {
-            if !cloud_devices.iter().any(|n| n.device_id == p.device_id) {
-                cloud_devices.push(p.clone());
-            }
-        }
-        cloud_devices.sort_by(|a, b| {
-            let a_self = a.device_id == backend.device_id;
-            let b_self = b.device_id == backend.device_id;
-            let (a_st, _) = classify_mesh_device(a, a_self, &state.lan_peers);
-            let (b_st, _) = classify_mesh_device(b, b_self, &state.lan_peers);
-            let tier = |s: DeviceStatus| match s {
-                DeviceStatus::OnlineReady => 0u8,
-                DeviceStatus::LocalSelf => 1u8,
-                DeviceStatus::OnlineHostPaused => 2u8,
-                DeviceStatus::Offline => 3u8,
-            };
-            tier(a_st)
-                .cmp(&tier(b_st))
-                .then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms))
-                .then_with(|| a.display_name.cmp(&b.display_name))
-        });
-
         let query = state.device_search_input.clone();
-        let online_only = state.device_filter == DeviceFilter::Online;
-        let filtered_cloud: Vec<MeshNodeSummary> = cloud_devices
-            .iter()
-            .filter(|n| {
-                if !online_only {
-                    return true;
-                }
-                let is_self = n.device_id == backend.device_id;
-                let (st, _) = classify_mesh_device(n, is_self, &state.lan_peers);
-                !matches!(st, DeviceStatus::Offline)
-            })
-            .filter(|n| {
-                matches_query(
-                    &query,
-                    &[
-                        &n.display_name,
-                        &n.os_platform,
-                        &n.device_id,
-                        &n.lan_addrs.join(" "),
-                    ],
-                )
-            })
-            .cloned()
-            .collect();
+        #[cfg(feature = "cloud")]
+        {
+            // Card 2: Account Cloud Devices
+            let mut cloud_devices = state.mesh_nodes.clone();
+            cloud_devices.sort_by(|a, b| {
+                let a_self = a.device_id == backend.device_id;
+                let b_self = b.device_id == backend.device_id;
+                let (a_st, _) = classify_mesh_device(a, a_self, &state.lan_peers);
+                let (b_st, _) = classify_mesh_device(b, b_self, &state.lan_peers);
+                let tier = |s: DeviceStatus| match s {
+                    DeviceStatus::OnlineReady => 0u8,
+                    DeviceStatus::LocalSelf => 1u8,
+                    DeviceStatus::OnlineHostPaused => 2u8,
+                    DeviceStatus::Offline => 3u8,
+                };
+                tier(a_st)
+                    .cmp(&tier(b_st))
+                    .then_with(|| b.last_seen_ms.cmp(&a.last_seen_ms))
+                    .then_with(|| a.display_name.cmp(&b.display_name))
+            });
 
-        ui.card().w_fill().children(|ui| {
-            ui.column().w_fill().gap(10).children(|ui| {
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.icon(IconName::Cloud).size(18).text_color(theme.accent);
-                    ui.heading(format!(
-                        "{} ({})",
-                        lang.pick("账号与私有云设备", "Account & Cloud Devices"),
-                        filtered_cloud.len()
-                    ));
-                    ui.spacer();
-                    if !state.account.signed_in
-                        && ui
-                            .button(lang.pick("登录同步设备", "Sign In"))
-                            .icon(IconName::LogIn)
+            let online_only = state.device_filter == DeviceFilter::Online;
+            let filtered_cloud: Vec<MeshNodeSummary> = cloud_devices
+                .iter()
+                .filter(|n| {
+                    if !online_only {
+                        return true;
+                    }
+                    let is_self = n.device_id == backend.device_id;
+                    let (st, _) = classify_mesh_device(n, is_self, &state.lan_peers);
+                    !matches!(st, DeviceStatus::Offline)
+                })
+                .filter(|n| {
+                    matches_query(
+                        &query,
+                        &[
+                            &n.display_name,
+                            &n.os_platform,
+                            &n.device_id,
+                            &n.lan_addrs.join(" "),
+                        ],
+                    )
+                })
+                .cloned()
+                .collect();
+
+            ui.card().w_fill().children(|ui| {
+                ui.column().w_fill().gap(10).children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.icon(IconName::Cloud).size(18).text_color(theme.accent);
+                        ui.heading(format!(
+                            "{} ({})",
+                            lang.pick("账号名下设备", "Account Devices"),
+                            filtered_cloud.len()
+                        ));
+                        ui.spacer();
+                        if !state.account.signed_in
+                            && ui
+                                .button(lang.pick("登录同步设备", "Sign In"))
+                                .icon(IconName::LogIn)
+                                .outline()
+                                .small()
+                                .clicked()
+                        {
+                            state.tab = Tab::Account;
+                        }
+                        if ui
+                            .button(lang.pick("刷新", "Refresh"))
+                            .icon(IconName::Refresh)
                             .outline()
                             .small()
                             .clicked()
-                    {
-                        state.tab = Tab::Account;
-                    }
-                    if ui
-                        .button(lang.pick("刷新", "Refresh"))
-                        .icon(IconName::Refresh)
-                        .outline()
-                        .small()
-                        .clicked()
-                    {
-                        state.refresh_devices();
-                    }
-                });
-                render_quick_relay_bar(state, ui);
+                        {
+                            state.refresh_devices();
+                        }
+                    });
+                    render_quick_relay_bar(state, ui);
 
-                if cloud_devices.is_empty() {
-                    ui.column()
-                        .w_fill()
-                        .py(18)
-                        .gap(8)
-                        .items_center()
-                        .children(|ui| {
-                            ui.icon(IconName::Monitor)
-                                .size(28)
-                                .text_color(theme.muted_foreground);
-                            ui.text(if state.account.signed_in {
-                                lang.pick("当前账号下暂无远控设备", "No devices in this account yet")
-                            } else {
-                                lang.pick(
-                                    "尚未登录账号，登录后可一键连接名下所有设备",
-                                    "Sign in to sync and connect your devices in one click",
-                                )
-                            })
-                            .font_medium();
-                            ui.text(lang.pick(
-                                "也可以使用上方「快速发起控制」或下方「局域网发现」进行直连。",
-                                "You can also connect directly via Quick Connect above or LAN discovery below.",
-                            ))
-                            .text_sm()
-                            .muted();
-                            ui.row().gap(8).children(|ui| {
-                                if !state.account.signed_in
-                                    && ui
-                                        .button(lang.pick("前往登录账号", "Go to Account"))
-                                        .icon(IconName::LogIn)
-                                        .primary()
+                    if cloud_devices.is_empty() {
+                        ui.column()
+                            .w_fill()
+                            .py(18)
+                            .gap(8)
+                            .items_center()
+                            .children(|ui| {
+                                ui.icon(IconName::Monitor)
+                                    .size(28)
+                                    .text_color(theme.muted_foreground);
+                                ui.text(if state.account.signed_in {
+                                    lang.pick("当前账号下暂无远控设备", "No devices in this account yet")
+                                } else {
+                                    lang.pick(
+                                        "尚未登录账号，登录后可一键连接名下所有设备",
+                                        "Sign in to sync and connect your devices in one click",
+                                    )
+                                })
+                                .font_medium();
+                                ui.text(lang.pick(
+                                    "也可以使用上方「快速发起控制」或下方「局域网发现」进行直连。",
+                                    "You can also connect directly via Quick Connect above or LAN discovery below.",
+                                ))
+                                .text_sm()
+                                .muted();
+                                ui.row().gap(8).children(|ui| {
+                                    if !state.account.signed_in
+                                        && ui
+                                            .button(lang.pick("前往登录账号", "Go to Account"))
+                                            .icon(IconName::LogIn)
+                                            .primary()
+                                            .small()
+                                            .clicked()
+                                    {
+                                        state.tab = Tab::Account;
+                                    }
+                                    if ui
+                                        .button(lang.pick("扫描局域网设备", "Scan LAN"))
+                                        .icon(IconName::Wifi)
+                                        .outline()
                                         .small()
                                         .clicked()
-                                {
-                                    state.tab = Tab::Account;
-                                }
-                                if ui
-                                    .button(lang.pick("扫描局域网设备", "Scan LAN"))
-                                    .icon(IconName::Wifi)
-                                    .outline()
-                                    .small()
-                                    .clicked()
-                                {
-                                    state.scan_lan();
-                                }
+                                    {
+                                        state.scan_lan();
+                                    }
+                                });
                             });
-                        });
-                } else if filtered_cloud.is_empty() {
-                    ui.text(lang.pick(
-                        "没有符合筛选条件的设备，请清空搜索词或切换为「全部设备」。",
-                        "No devices match your current search or filter.",
-                    ))
-                    .text_sm()
-                    .muted();
-                } else {
-                    render_grouped_mesh_devices(state, ui, filtered_cloud, connecting);
-                }
+                    } else if filtered_cloud.is_empty() {
+                        ui.text(lang.pick(
+                            "没有符合筛选条件的设备，请清空搜索词或切换为「全部设备」。",
+                            "No devices match your current search or filter.",
+                        ))
+                        .text_sm()
+                        .muted();
+                    } else {
+                        render_grouped_mesh_devices(state, ui, filtered_cloud, connecting);
+                    }
+                });
             });
-        });
+        }
 
         // Card 3: LAN Discovered Devices
         let filtered_lan: Vec<_> = state
@@ -1732,6 +1735,33 @@ fn render_hud_bar(
                 let _ = session.client.send_nav_action(NavActionCode::Back);
             }
 
+            if ui
+                .button(if session.use_local_ime {
+                    lang.pick("本机输入法", "Local IME")
+                } else {
+                    lang.pick("远端输入法", "Remote IME")
+                })
+                .outline()
+                .small()
+                .clicked()
+            {
+                session.use_local_ime = !session.use_local_ime;
+                state.toast(
+                    if session.use_local_ime {
+                        lang.pick(
+                            "已切换为本机输入法（文本提交至远端，候选框随点击位置对齐）",
+                            "Switched to Local IME (text commit; candidate box anchors to click)",
+                        )
+                    } else {
+                        lang.pick(
+                            "已切换为远端输入法（按键直传被控端输入法，候选框随远端光标）",
+                            "Switched to Remote IME (raw keys forwarded to remote host IME)",
+                        )
+                    },
+                    false,
+                );
+            }
+
             if state.remote_hud_hidden {
                 if ui
                     .button(lang.pick("固定顶栏", "Pin Bar"))
@@ -1853,14 +1883,15 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
             }
 
             // Interactive framebuffer custom area painted directly by App::paint()
-            let area = ui
+            let mut area_builder = ui
                 .custom_area(REMOTE_SCREEN_TAG, Sizing::FILL, Sizing::FILL)
                 .revision(video_rev)
                 .opaque()
-                .focusable()
-                .ime()
-                .keys(ALL_REMOTE_KEYS)
-                .response();
+                .focusable();
+            if session.use_local_ime {
+                area_builder = area_builder.ime();
+            }
+            let area = area_builder.keys(ALL_REMOTE_KEYS).response();
             let viewport = area.rect();
             remote_session::handle_remote_input(
                 &mut session,
@@ -1871,6 +1902,20 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 &mut state.prev_mouse_norm,
                 &mut state.remote_needs_focus,
             );
+            if session.use_local_ime && area.focused() && viewport.w > 1.0 && viewport.h > 1.0 {
+                let (cx, cy) = session
+                    .last_click_local_pos
+                    .unwrap_or((viewport.w * 0.5, viewport.h * 0.5));
+                ui.set_ime_caret(
+                    &area,
+                    cpui::Rect::new(
+                        cx.clamp(0.0, (viewport.w - 1.0).max(0.0)),
+                        cy.clamp(0.0, (viewport.h - 20.0).max(0.0)),
+                        1.0,
+                        20.0,
+                    ),
+                );
+            }
 
             if state.remote_hud_hidden {
                 let pointer = ui.input().pointer;

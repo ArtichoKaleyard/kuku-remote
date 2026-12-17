@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cpui::{IconName, Ui};
+#[cfg(feature = "cloud")]
 use kuku_proto::SyncPolicy;
-use kuku_remote_backend::piv_auth::{
-    self, PivProvisionRequest, PivUnlockRequest,
-};
+#[cfg(feature = "cloud")]
+use kuku_remote_backend::piv_auth::PivProvisionRequest;
+use kuku_remote_backend::piv_auth::{self, PivUnlockRequest};
 
 use crate::state::{Lang, LiteAppState, LiteMsg};
 
@@ -44,6 +45,7 @@ fn trigger_piv_unlock(state: &mut LiteAppState, backend: &Arc<kuku_remote_backen
     });
 }
 
+#[cfg(feature = "cloud")]
 fn format_last_sync_summary(lang: Lang, last_sync_at_ms: u64) -> String {
     if last_sync_at_ms == 0 {
         return lang.pick("尚未执行云同步", "Never synced").to_owned();
@@ -306,6 +308,7 @@ pub fn render_piv_lock_screen(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         });
 }
 
+#[cfg(feature = "cloud")]
 pub fn render_piv_portable_panel(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let lang = state.lang;
     let theme = ui.theme();

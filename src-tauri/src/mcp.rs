@@ -17,12 +17,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use kuku_proto::MeshNodeSummary;
+#[cfg(feature = "cloud")]
+use kuku_remote::{CloudClient, smart_connect_mesh_node};
 use kuku_remote::{
-    CloudClient, DEFAULT_REMOTE_MCP_PORT, KrpRemoteClient, MAX_MCP_CONCURRENT_SESSIONS,
-    MAX_MCP_JSON_DEPTH, MAX_MCP_REQUEST_BYTES, MCP_PROTOCOL_VERSION, McpAdapterEngine,
-    McpBackendHost, McpSessionTriad, McpStructuredError, build_mcp_tool_definitions,
-    check_json_depth, connect_self_hosted_room, list_private_node_peers,
-    load_standby_self_hosted, smart_connect_mesh_node, with_connect_attempt_id, zeroize_string,
+    DEFAULT_REMOTE_MCP_PORT, KrpRemoteClient, MAX_MCP_CONCURRENT_SESSIONS, MAX_MCP_JSON_DEPTH,
+    MAX_MCP_REQUEST_BYTES, MCP_PROTOCOL_VERSION, McpAdapterEngine, McpBackendHost, McpSessionTriad,
+    McpStructuredError, build_mcp_tool_definitions, check_json_depth, is_mobile_mesh_target,
+    smart_connect_local_peer, smart_connect_self_hosted_peer_with_mode, with_connect_attempt_id,
+    zeroize_string,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -235,43 +237,30 @@ impl McpBackendHost for TauriMcpBackendHost {
                 .read()
                 .map(|a| (a.cloud_url.clone(), a.access_token.clone()))
                 .unwrap_or((None, None));
-            let standby_sh = st
-                .standby_sh_config
-                .read()
-                .ok()
-                .and_then(|g| g.clone())
-                .or_else(|| load_standby_self_hosted(&st.data_dir));
 
+            #[cfg_attr(not(feature = "cloud"), allow(unused_mut))]
             let mut merged: Vec<MeshNodeSummary> = Vec::new();
-            let mut seen = HashSet::new();
-            if let (Some(url), Some(tok)) = (
-                cloud_url_opt.filter(|s| !s.trim().is_empty()),
-                token_opt.filter(|s| !s.trim().is_empty()),
-            ) {
-                let cloud = CloudClient::new(&url);
-                if let Ok(Ok(nodes)) =
-                    tokio::time::timeout(Duration::from_secs(3), cloud.list_nodes(&tok)).await
-                {
-                    for n in nodes {
-                        if n.device_id != st.device_id && seen.insert(n.device_id.clone()) {
-                            merged.push(n);
+            #[cfg(feature = "cloud")]
+            {
+                let mut seen = HashSet::new();
+                if let (Some(url), Some(tok)) = (
+                    cloud_url_opt.filter(|s| !s.trim().is_empty()),
+                    token_opt.filter(|s| !s.trim().is_empty()),
+                ) {
+                    let cloud = CloudClient::new(&url);
+                    if let Ok(Ok(nodes)) =
+                        tokio::time::timeout(Duration::from_secs(3), cloud.list_nodes(&tok)).await
+                    {
+                        for n in nodes {
+                            if n.device_id != st.device_id && seen.insert(n.device_id.clone()) {
+                                merged.push(n);
+                            }
                         }
                     }
                 }
             }
-            if let Some(sh) = standby_sh
-                && let Ok(Ok(peers)) = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    list_private_node_peers(&sh.ws_url, sh.access_token.as_deref()),
-                )
-                .await
-            {
-                for n in peers {
-                    if n.device_id != st.device_id && seen.insert(n.device_id.clone()) {
-                        merged.push(n);
-                    }
-                }
-            }
+            #[cfg(not(feature = "cloud"))]
+            let _ = (cloud_url_opt, token_opt);
             if !merged.is_empty()
                 && !kuku_remote::portable::is_portable_mode()
                 && !kuku_remote::portable::is_read_only_portable()
@@ -492,12 +481,6 @@ impl McpBackendHost for TauriMcpBackendHost {
                 })
                 .unwrap_or((None, None, None));
 
-            let standby_cfg = st
-                .standby_sh_config
-                .read()
-                .ok()
-                .and_then(|g| g.clone())
-                .or_else(|| load_standby_self_hosted(&st.data_dir));
             let chosen_sh = crate::commands::resolve_preferred_self_hosted_relay(st, None);
 
             let client_name = format!(
@@ -607,6 +590,7 @@ impl McpBackendHost for TauriMcpBackendHost {
                     //    trust, and unsealed lease/bookmark PINs to complete handshake!)
                     let clean_digits: String =
                         target_ref.chars().filter(|c| c.is_ascii_digit()).collect();
+                    #[cfg(feature = "cloud")]
                     if let (Some(url), Some(tok)) = (
                         cloud_url_opt.clone().filter(|s| !s.trim().is_empty()),
                         token_opt.clone().filter(|s| !s.trim().is_empty()),
@@ -654,6 +638,11 @@ impl McpBackendHost for TauriMcpBackendHost {
                                         .and_then(|b| b.security_pin.clone())
                                 });
                             }
+                            let node_sh = if is_mobile_mesh_target(&node) {
+                                None
+                            } else {
+                                chosen_sh.as_ref()
+                            };
                             let (cli, _) = smart_connect_mesh_node(
                                 Some(&cloud_cli),
                                 Some(&tok),
@@ -663,7 +652,7 @@ impl McpBackendHost for TauriMcpBackendHost {
                                 current_os_label(),
                                 &node,
                                 candidate_pin.clone(),
-                                chosen_sh.as_ref(),
+                                node_sh,
                                 None,
                             )
                             .await
@@ -677,52 +666,39 @@ impl McpBackendHost for TauriMcpBackendHost {
                         }
                     } else if let Some(node) = lease_opt.as_ref().and_then(|l| l.mesh_node.clone())
                     {
-                        let scope_uid = uid_opt.clone().or_else(|| {
-                            chosen_sh
-                                .as_ref()
-                                .map(|sh| kuku_proto::private_node_scope_id(sh.access_token.as_deref()))
-                        });
-                        let (cli, _) = smart_connect_mesh_node(
-                            None,
-                            None,
-                            scope_uid.as_deref(),
+                        let node_sh = if uid_opt.is_some() && is_mobile_mesh_target(&node) {
+                            None
+                        } else {
+                            chosen_sh.as_ref()
+                        };
+                        let (cli, _) = smart_connect_local_peer(
+                            uid_opt.as_deref(),
                             &st.device_id,
                             &client_name,
                             current_os_label(),
                             &node,
                             candidate_pin.clone(),
-                            chosen_sh.as_ref(),
+                            node_sh,
+                            None,
                             None,
                         )
                         .await
                         .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
                         return register_connected(cli, None, Some(node), candidate_pin.as_deref());
                     }
-
-                    // 3. Private Cloud Self-Hosted peer directory / 9-digit room
-                    if let Some(ref cfg) = standby_cfg {
-                        let scope_uid =
-                            kuku_proto::private_node_scope_id(cfg.access_token.as_deref());
-                        if let Ok(peers) =
-                            list_private_node_peers(&cfg.ws_url, cfg.access_token.as_deref()).await
-                            && let Some(node) = peers.into_iter().find(|n| {
-                                n.device_id == target_ref
-                                    || n.device_id == resolved_hid
-                                    || (!clean_digits.is_empty()
-                                        && kuku_proto::derive_peer_code(&n.device_id)
-                                            == clean_digits)
-                            })
-                        {
-                            let (cli, _) = smart_connect_mesh_node(
-                                None,
-                                None,
-                                Some(&scope_uid),
+                    #[cfg(not(feature = "cloud"))]
+                    {
+                        let _ = (&cloud_url_opt, &token_opt, is_mobile_mesh_target);
+                        if let Some(node) = lease_opt.as_ref().and_then(|l| l.mesh_node.clone()) {
+                            let (cli, _) = smart_connect_local_peer(
+                                uid_opt.as_deref(),
                                 &st.device_id,
                                 &client_name,
                                 current_os_label(),
                                 &node,
                                 candidate_pin.clone(),
                                 chosen_sh.as_ref(),
+                                None,
                                 None,
                             )
                             .await
@@ -734,11 +710,25 @@ impl McpBackendHost for TauriMcpBackendHost {
                                 candidate_pin.as_deref(),
                             );
                         }
-                        if clean_digits.len() == 9 {
-                            let cli = connect_self_hosted_room(
+                    }
+
+                    // 3. Self-Hosted Relay targeted 9-digit Peer ID dial (no directory discovery)
+                    if let Some(ref cfg) = chosen_sh {
+                        let peer_code = if clean_digits.len() == 9 {
+                            clean_digits.clone()
+                        } else if !resolved_hid.is_empty() {
+                            kuku_proto::derive_peer_code(&resolved_hid)
+                        } else {
+                            String::new()
+                        };
+                        if peer_code.len() == 9 {
+                            let (cli, _) = smart_connect_self_hosted_peer_with_mode(
                                 &cfg.ws_url,
-                                &clean_digits,
+                                &peer_code,
                                 cfg.access_token.as_deref(),
+                                cfg.server_pubkey_hex.as_deref(),
+                                cfg.connection_mode.as_deref(),
+                                &st.device_id,
                                 &client_name,
                                 current_os_label(),
                                 candidate_pin.clone(),
