@@ -1077,6 +1077,21 @@ jobs:
             exit 1
           fi
 
+          if [[ "${KUKU_ENABLE_CLOUD:-1}" != "0" && "${KUKU_ENABLE_CLOUD:-1}" != "false" ]]; then
+            python3 - "$OUT_APK" <<'PY_CLOUD_GATE'
+          import sys, zipfile
+          apk_path = sys.argv[1]
+          with zipfile.ZipFile(apk_path) as zf:
+              so_names = [n for n in zf.namelist() if n.endswith(".so") and "kuku" in n]
+              if not so_names:
+                  raise SystemExit(f"ERROR: No kuku native .so found in {apk_path}")
+              data = zf.read(so_names[0])
+          if b"/v1/auth/login" not in data or b"cloud_feature_disabled" in data:
+              raise SystemExit(f"ERROR: {apk_path} ({so_names[0]}) was compiled without feature='cloud'!")
+          print(f"Verified cloud feature compiled into {apk_path} ({so_names[0]})")
+          PY_CLOUD_GATE
+          fi
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-android-${{ matrix.flavor }}

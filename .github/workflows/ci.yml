@@ -150,6 +150,8 @@ jobs:
       - name: Android 3-Flavor zero-warning Clippy gate
         run: |
           cargo clippy -p kuku-remote -p kuku-remote-app --target aarch64-linux-android -- -D warnings
+          cargo clippy -p kuku-remote-app --target aarch64-linux-android --no-default-features --features flavor-controller,cloud,community-build -- -D warnings
+          cargo clippy -p kuku-remote-app --target aarch64-linux-android --no-default-features --features flavor-agent,cloud,community-build -- -D warnings
           cargo clippy -p kuku-remote-app --target aarch64-linux-android --no-default-features --features role-controller,community-build -- -D warnings
           cargo clippy -p kuku-remote-app --target aarch64-linux-android --no-default-features --features role-agent,community-build -- -D warnings
 

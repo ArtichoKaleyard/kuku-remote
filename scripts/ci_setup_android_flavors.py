@@ -103,6 +103,14 @@ def is_unlocked_community_mobile_host() -> bool:
     )
 
 
+def is_cloud_enabled_env() -> bool:
+    for key in ("KUKU_ENABLE_CLOUD", "VITE_KUKU_CLOUD"):
+        raw = os.environ.get(key)
+        if raw is not None and raw.strip() != "":
+            return raw.strip().lower() not in ("0", "false", "no", "off")
+    return True
+
+
 def custom_mobile_app_id_prefix() -> str:
     raw = os.environ.get("KUKU_CUSTOM_MOBILE_APP_ID", "").strip()
     if not raw:
@@ -308,15 +316,21 @@ def patch_build_task():
             )
 
 
+def resolve_android_default_features(flavor: str) -> str:
+    feat_list = [f'"flavor-{flavor}"']
+    if is_cloud_enabled_env():
+        feat_list.append('"cloud"')
+    if is_unlocked_community_mobile_host():
+        feat_list.append('"community-unrestricted-mobile-host"')
+    elif is_community_android_build():
+        feat_list.append('"community-build"')
+    return ", ".join(feat_list)
+
+
 def patch_cargo_feature(flavor: str):
     cargo_toml = REMOTE_ROOT / "src-tauri" / "Cargo.toml"
     text = cargo_toml.read_text(encoding="utf-8")
-    if is_unlocked_community_mobile_host():
-        feats = f'"flavor-{flavor}", "community-unrestricted-mobile-host"'
-    elif is_community_android_build():
-        feats = f'"flavor-{flavor}", "community-build"'
-    else:
-        feats = f'"flavor-{flavor}"'
+    feats = resolve_android_default_features(flavor)
     updated = re.sub(
         r'default\s*=\s*\[[^\]]*\]',
         f"default = [{feats}]",
