@@ -209,7 +209,7 @@ pub(crate) fn take_punched_client_socket_with_siblings(
             && !siblings.contains(p)
         {
             siblings.push(*p);
-            if siblings.len() >= 12 {
+            if siblings.len() >= 32 {
                 break;
             }
         }
@@ -2311,5 +2311,26 @@ mod tests {
             .unwrap();
         assert_eq!(got, orig);
         rx_task.abort();
+    }
+
+    #[tokio::test]
+    async fn punched_socket_siblings_cap_retains_up_to_32_candidates() {
+        let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        std_sock.set_nonblocking(true).unwrap();
+        let sock = Arc::new(UdpSocket::from_std(std_sock).unwrap());
+        let peer0: SocketAddr = "198.51.100.10:30000".parse().unwrap();
+        stash_punched_client_socket_with_token(peer0, Arc::clone(&sock), Some(99));
+        for i in 1..=20u16 {
+            let sa = SocketAddr::new(peer0.ip(), 30000 + i * 10);
+            stash_punched_client_socket_with_token(sa, Arc::clone(&sock), Some(99));
+        }
+        let (_, tok, siblings) =
+            take_punched_client_socket_with_siblings(peer0).expect("punched socket available");
+        assert_eq!(tok, Some(99));
+        assert_eq!(
+            siblings.len(),
+            20,
+            "all 20 distinct siblings must be retained under 32-sibling cap"
+        );
     }
 }

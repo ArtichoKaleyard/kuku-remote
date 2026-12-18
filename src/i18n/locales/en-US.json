@@ -921,7 +921,7 @@
     "shortcutPrefsDesc": "Triggers on standalone double-taps; chords never misfire",
     "prefSystemKeyGrabTitle": "Forward System Shortcuts",
     "prefSystemKeyGrabDesc": "Send Cmd+Tab, Win, Alt+Tab, and media keys to host",
-    "prefMacWinKeymapTitle": "Mac / Windows Key Mapping",
+    "prefMacWinKeymapTitle": "Mac → Windows / Linux Modifier Mapping",
     "prefMacWinKeymapDesc": "Map Command and Control for Windows/Linux hosts",
     "prefMacWinKeymapHybrid": "Smart Hybrid (Default: Tap ⌘=Win, ⌘+Key=Ctrl)",
     "prefMacWinKeymapDirect": "Strict Direct (⌘ ⇄ Win / ⌃ ⇄ Ctrl)",

@@ -2582,6 +2582,18 @@ pub fn run() {
         mcp::run_mcp_stdio_bridge(&resolve_remote_data_dir());
         return;
     }
+
+    #[cfg(target_os = "linux")]
+    {
+        let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        if !has_x11 && !has_wayland {
+            eprintln!(
+                "KuKu Remote GUI requires an active desktop session (DISPLAY or WAYLAND_DISPLAY). On headless Linux servers, run `kuku-remote-agent` (host daemon) or `kuku` (CLI)."
+            );
+            std::process::exit(1);
+        }
+    }
     let is_crash_dialog = cli_crash_dialog.is_some();
     if let Some(ref f) = cli_crash_dialog {
         let _ = EXPLICIT_CRASH_DIALOG_FILE.set(f.clone());

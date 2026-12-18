@@ -2008,10 +2008,19 @@ fn detect_cli_hostname() -> String {
 
 #[cfg(feature = "cloud")]
 fn load_or_create_cli_device_id(data_dir: &Path) -> String {
-    let p = data_dir.join("device_id.txt");
+    let p = data_dir.join("device-id.txt");
     if let Ok(existing) = fs::read_to_string(&p) {
         let clean = existing.trim();
         if !clean.is_empty() {
+            return clean.to_owned();
+        }
+    }
+    let legacy = data_dir.join("device_id.txt");
+    if let Ok(existing) = fs::read_to_string(&legacy) {
+        let clean = existing.trim();
+        if !clean.is_empty() {
+            let _ = fs::create_dir_all(data_dir);
+            let _ = atomic_write_bytes(&p, clean.as_bytes());
             return clean.to_owned();
         }
     }
@@ -2495,6 +2504,32 @@ async fn run_auth_command(cmd: AuthCommand) -> i32 {
                             let user_agent_dir = home.join(".config/kuku-remote-agent");
                             if let Some(cs) = kuku_remote::load_cloud_session(&user_agent_dir) {
                                 let _ = kuku_remote::save_cloud_session(&ctrl_dir, &cs);
+                            }
+                            let agent_pop_key = user_agent_dir.join("session_pop.key");
+                            if let Ok(key_bytes) = fs::read(&agent_pop_key)
+                                && !key_bytes.is_empty()
+                            {
+                                let dst_pop_key = ctrl_dir.join("session_pop.key");
+                                if atomic_write_bytes(&dst_pop_key, &key_bytes).is_ok() {
+                                    #[cfg(unix)]
+                                    {
+                                        use std::os::unix::fs::PermissionsExt;
+                                        let _ = fs::set_permissions(
+                                            &dst_pop_key,
+                                            fs::Permissions::from_mode(0o600),
+                                        );
+                                    }
+                                }
+                            }
+                            let agent_dev_id = user_agent_dir.join("device-id.txt");
+                            if let Ok(raw_did) = fs::read_to_string(&agent_dev_id) {
+                                let clean_did = raw_did.trim();
+                                if !clean_did.is_empty() {
+                                    let _ = atomic_write_bytes(
+                                        &ctrl_dir.join("device-id.txt"),
+                                        clean_did.as_bytes(),
+                                    );
+                                }
                             }
                         }
                         return code;

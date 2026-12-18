@@ -4669,6 +4669,14 @@ impl CloudClient {
             force_http_tunnel: false,
             ext: kuku_proto::KrpExtBag::new(),
         };
+        let bind_hdr = req_body
+            .controller_device_id
+            .as_deref()
+            .and_then(|ctrl_did| {
+                crate::session_pop::build_session_bind_envelope(ctrl_did.trim(), None)
+                    .encode_compact()
+                    .ok()
+            });
         for attempt in 0..3u8 {
             let dpop_tok = crate::session_pop::build_http_dpop_token(
                 "POST",
@@ -4680,16 +4688,26 @@ impl CloudClient {
                 kuku_proto::EXT_KEY_SESSION_DPOP,
                 serde_json::Value::String(dpop_tok.clone()),
             );
+            if let Some(ref b) = bind_hdr {
+                let _ = body_attempt.ext.insert_checked(
+                    kuku_proto::EXT_KEY_SESSION_BIND,
+                    serde_json::Value::String(b.clone()),
+                );
+            }
             let resp = self
                 .send_resilient(|c| {
-                    c.post(&url)
+                    let mut rb = c
+                        .post(&url)
                         .bearer_auth(access_token)
                         .header(kuku_proto::HEADER_SESSION_DPOP, &dpop_tok)
                         .header(
                             kuku_proto::HEADER_DEVICE_FP,
                             crate::hw_fingerprint::current_machine_hw_fp(),
-                        )
-                        .json(&body_attempt)
+                        );
+                    if let Some(ref b) = bind_hdr {
+                        rb = rb.header(kuku_proto::HEADER_SESSION_BIND, b);
+                    }
+                    rb.json(&body_attempt)
                 })
                 .await
                 .map_err(|e| format!("open relay session failed: {e}"))?;
@@ -10158,8 +10176,11 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     }
                 }
                 let base_nonce = rand::random::<u64>();
-                let mut ctrl_punch_udp_stashed = false;
+                let mut wan_probed_targets: Vec<std::net::SocketAddr> = Vec::new();
                 for wave in 0..2u64 {
+                    if latched_prflx.is_none() {
+                        latched_prflx = *prflx_found_rx.borrow();
+                    }
                     if wave > 0 {
                         tokio::time::sleep(Duration::from_millis(12)).await;
                     }
@@ -10169,6 +10190,9 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     );
                     let mut sent_any_wave = false;
                     for cand in &all_host_cands {
+                        if latched_prflx.is_none() {
+                            latched_prflx = *prflx_found_rx.borrow();
+                        }
                         let Some(body) = cand.strip_prefix("udp://") else {
                             continue;
                         };
@@ -10236,29 +10260,13 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                                 np,
                                             );
                                             let _ = wan_psock.send_to(&probe_pkt, neighbor).await;
-                                            if wave == 0
-                                                && !crate::discovery::is_cgnat_or_sdwan_ipv4(
-                                                    host_v4,
-                                                )
-                                            {
-                                                crate::udp_stream::stash_punched_client_socket_with_token(
-                                                    neighbor,
-                                                    Arc::clone(wan_psock),
-                                                    Some(punch_token),
-                                                );
-                                                ctrl_punch_udp_stashed = true;
-                                            }
                                         }
                                     }
                                     if wave == 0
                                         && !crate::discovery::is_cgnat_or_sdwan_ipv4(host_v4)
+                                        && !wan_probed_targets.contains(&host_udp_sa)
                                     {
-                                        crate::udp_stream::stash_punched_client_socket_with_token(
-                                            host_udp_sa,
-                                            Arc::clone(wan_psock),
-                                            Some(punch_token),
-                                        );
-                                        ctrl_punch_udp_stashed = true;
+                                        wan_probed_targets.push(host_udp_sa);
                                     }
                                 }
                             }
@@ -10284,10 +10292,34 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 if latched_prflx.is_none() {
                     latched_prflx = *prflx_found_rx.borrow();
                 }
-                let returning_rx_guard = if latched_prflx.is_none()
-                    && !ctrl_punch_udp_stashed
-                    && !target_is_loopback
-                {
+                let returning_rx_guard = if latched_prflx.is_some() {
+                    let _ = stop_rx_guard_tx.send(true);
+                    if let Some(jh) = rx_abort_guard.0.take() {
+                        let _ = jh.await;
+                    }
+                    None
+                } else if !wan_probed_targets.is_empty() {
+                    // Stop & join `rx_abort_guard` BEFORE stashing `ctrl_punch_udp` so no
+                    // concurrent `recv_from()` race can steal the host's return `SYN-ACK`.
+                    let _ = stop_rx_guard_tx.send(true);
+                    if let Some(jh) = rx_abort_guard.0.take()
+                        && let Some(sa) = jh.await.ok().flatten()
+                    {
+                        latched_prflx = Some(sa);
+                    }
+                    if latched_prflx.is_none()
+                        && let Some(ref wan_psock) = ctrl_punch_udp
+                    {
+                        for &target_sa in &wan_probed_targets {
+                            crate::udp_stream::stash_punched_client_socket_with_token(
+                                target_sa,
+                                Arc::clone(wan_psock),
+                                Some(punch_token),
+                            );
+                        }
+                    }
+                    None
+                } else if !target_is_loopback {
                     rx_abort_guard
                         .0
                         .take()
@@ -10441,8 +10473,24 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         || extra.iter().any(is_routable_wan_or_overlay_punch_cand);
                     let mut spawned_extra: HashSet<String> = HashSet::new();
                     let mut routed_rfc1918_punch_spawned = 0usize;
+                    let prflx_v4_ip = latched_prflx_addr
+                        .as_deref()
+                        .and_then(|s| s.strip_prefix("udp://"))
+                        .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+                        .and_then(|sa| match sa.ip() {
+                            std::net::IpAddr::V4(v4) => Some(v4),
+                            std::net::IpAddr::V6(_) => None,
+                        });
                     for a in extra {
                         if a.is_empty() || a.ends_with(":0") || !spawned_extra.insert(a.clone()) {
+                            continue;
+                        }
+                        if let Some(p_v4) = prflx_v4_ip
+                            && let Some(body) = a.strip_prefix("udp://")
+                            && body
+                                .parse::<std::net::SocketAddr>()
+                                .is_ok_and(|sa| sa.ip() == std::net::IpAddr::V4(p_v4))
+                        {
                             continue;
                         }
                         if !should_allow_punch_extra_candidate(

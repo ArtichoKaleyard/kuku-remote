@@ -811,6 +811,7 @@ jobs:
             -e CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-always}" \
             -e CARGO_NET_GIT_FETCH_WITH_CLI="${CARGO_NET_GIT_FETCH_WITH_CLI:-true}" \
             -e KUKU_OFFICIAL_RELEASE="${KUKU_OFFICIAL_RELEASE:-1}" \
+            -e KUKU_RELEASE_TAG_SEED \
             -e KUKU_OSS_READ_TOKEN \
             -e VER \
             -e MATRIX_ARCH \

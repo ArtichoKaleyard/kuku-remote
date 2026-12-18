@@ -921,7 +921,7 @@
     "shortcutPrefsDesc": "仅识别独立快速双击，不干扰常规组合键",
     "prefSystemKeyGrabTitle": "直通系统与妙控快捷键",
     "prefSystemKeyGrabDesc": "聚焦时将 Cmd+Tab、Win、Alt+Tab 发往远端",
-    "prefMacWinKeymapTitle": "Mac / Windows 修饰键映射",
+    "prefMacWinKeymapTitle": "Mac → Windows / Linux 修饰键映射",
     "prefMacWinKeymapDesc": "Mac 控制 Windows/Linux 时映射 Cmd 与 Ctrl",
     "prefMacWinKeymapHybrid": "智能混合（默认：点⌘=Win，⌘+键=Ctrl）",
     "prefMacWinKeymapDirect": "严格直通（⌘ ⇄ Win / ⌃ ⇄ Ctrl）",

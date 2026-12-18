@@ -345,6 +345,24 @@ pub fn classify_nat_behavior_indexed(
 
     let first_ip = first.ip();
     if valid.iter().any(|(_, sa)| sa.ip() != first_ip) {
+        if valid.len() >= 3 {
+            let mut counts: std::collections::HashMap<SocketAddr, usize> =
+                std::collections::HashMap::new();
+            for &(_, sa) in &valid {
+                *counts.entry(sa).or_insert(0) += 1;
+            }
+            if let Some((&consensus_sa, &cnt)) = counts.iter().max_by_key(|(_, c)| *c)
+                && cnt >= 2
+            {
+                if local_port > 0
+                    && consensus_sa.port() == local_port
+                    && local_ips.contains(&consensus_sa.ip())
+                {
+                    return (NatBehaviorKind::OpenInternet, 0);
+                }
+                return (NatBehaviorKind::Cone, 0);
+            }
+        }
         return (NatBehaviorKind::SymmetricHard, 0);
     }
 
@@ -1886,6 +1904,21 @@ mod tests {
                 &[lan_ip],
             ),
             (NatBehaviorKind::SymmetricHard, 0)
+        );
+        // Split-tunnel VPN leak: 2 servers agree on physical Cone IP:port while 1 server
+        // exited via a VPN IP -> consensus Cone (NOT SymmetricHard).
+        let vpn_ip: IpAddr = "198.51.100.77".parse().unwrap();
+        assert_eq!(
+            classify_nat_behavior(
+                &[
+                    SocketAddr::new(pub_ip, 45123),
+                    SocketAddr::new(vpn_ip, 52001),
+                    SocketAddr::new(pub_ip, 45123),
+                ],
+                40000,
+                &[lan_ip],
+            ),
+            (NatBehaviorKind::Cone, 0)
         );
     }
 

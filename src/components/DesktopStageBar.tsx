@@ -4628,67 +4628,69 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </Button>
                       )}
 
-                      {isDesktopTarget && isMacTarget && !isLocalMacClient() && onToggleWinToMacModifierMap ? (() => {
-                        const effMap = winToMacModifierMap ?? DEFAULT_WIN_TO_MAC_MODIFIER_MAP;
-                        const preset = detectWinToMacModifierPreset(effMap);
-                        const symbolForTarget = (target: MacModifierTarget): string =>
-                          target === "control" ? "⌃" : target === "option" ? "⌥" : "⌘";
-                        const labelKey =
-                          preset === "default"
-                            ? "stage.proWinToMacDefault"
-                            : preset === "physical_mac"
-                            ? "stage.proWinToMacPhysical"
-                            : preset === "direct"
-                            ? "stage.proWinToMacDirect"
-                            : "stage.proWinToMacCustom";
-                        const titleText =
-                          preset === "default"
-                            ? t("stage.proWinToMacDefaultDesc")
-                            : preset === "physical_mac"
-                            ? t("stage.proWinToMacPhysicalDesc")
-                            : preset === "direct"
-                            ? t("stage.proWinToMacDirectDesc")
-                            : t("stage.proWinToMacCustomDesc", {
-                                ctrl: symbolForTarget(effMap.ctrl),
-                                meta: symbolForTarget(effMap.meta),
-                                alt: symbolForTarget(effMap.alt),
-                              });
-                        return (
-                          <Button variant="ghost" size="xs"
-                            type="button"
-                            className={`kr-pro-tile-btn${preset !== "direct" ? " active" : ""}`}
-                            title={titleText}
-                            onClick={onToggleWinToMacModifierMap}
-                          >
-                            {t(labelKey)}
-                          </Button>
-                        );
-                      })() : isDesktopTarget && onToggleSmartMacWinMap ? (() => {
-                        const effKeymapMode: MacWinKeymapMode =
-                          macWinKeymapMode ?? (smartMacWinMap ? "smart_hybrid" : "direct");
-                        const keymapLabelKey =
-                          effKeymapMode === "smart_hybrid"
-                            ? "stage.proSmartKeymapHybrid"
-                            : effKeymapMode === "swap_cmd_ctrl"
-                            ? "stage.proSmartKeymapSwap"
-                            : "stage.proSmartKeymapDirect";
-                        const keymapDescKey =
-                          effKeymapMode === "smart_hybrid"
-                            ? "stage.proSmartKeymapHybridDesc"
-                            : effKeymapMode === "swap_cmd_ctrl"
-                            ? "stage.proSmartKeymapSwapDesc"
-                            : "stage.proSmartKeymapDirectDesc";
-                        return (
-                          <Button variant="ghost" size="xs"
-                            type="button"
-                            className={`kr-pro-tile-btn${effKeymapMode !== "direct" ? " active" : ""}`}
-                            title={t(keymapDescKey)}
-                            onClick={onToggleSmartMacWinMap}
-                          >
-                            {t(keymapLabelKey)}
-                          </Button>
-                        );
-                      })() : (
+                      {isDesktopTarget ? (
+                        isMacTarget && !isLocalMacClient() && onToggleWinToMacModifierMap ? (() => {
+                          const effMap = winToMacModifierMap ?? DEFAULT_WIN_TO_MAC_MODIFIER_MAP;
+                          const preset = detectWinToMacModifierPreset(effMap);
+                          const symbolForTarget = (target: MacModifierTarget): string =>
+                            target === "control" ? "⌃" : target === "option" ? "⌥" : "⌘";
+                          const labelKey =
+                            preset === "default"
+                              ? "stage.proWinToMacDefault"
+                              : preset === "physical_mac"
+                              ? "stage.proWinToMacPhysical"
+                              : preset === "direct"
+                              ? "stage.proWinToMacDirect"
+                              : "stage.proWinToMacCustom";
+                          const titleText =
+                            preset === "default"
+                              ? t("stage.proWinToMacDefaultDesc")
+                              : preset === "physical_mac"
+                              ? t("stage.proWinToMacPhysicalDesc")
+                              : preset === "direct"
+                              ? t("stage.proWinToMacDirectDesc")
+                              : t("stage.proWinToMacCustomDesc", {
+                                  ctrl: symbolForTarget(effMap.ctrl),
+                                  meta: symbolForTarget(effMap.meta),
+                                  alt: symbolForTarget(effMap.alt),
+                                });
+                          return (
+                            <Button variant="ghost" size="xs"
+                              type="button"
+                              className={`kr-pro-tile-btn${preset !== "direct" ? " active" : ""}`}
+                              title={titleText}
+                              onClick={onToggleWinToMacModifierMap}
+                            >
+                              {t(labelKey)}
+                            </Button>
+                          );
+                        })() : !isMacTarget && isLocalMacClient() && onToggleSmartMacWinMap ? (() => {
+                          const effKeymapMode: MacWinKeymapMode =
+                            macWinKeymapMode ?? (smartMacWinMap ? "smart_hybrid" : "direct");
+                          const keymapLabelKey =
+                            effKeymapMode === "smart_hybrid"
+                              ? "stage.proSmartKeymapHybrid"
+                              : effKeymapMode === "swap_cmd_ctrl"
+                              ? "stage.proSmartKeymapSwap"
+                              : "stage.proSmartKeymapDirect";
+                          const keymapDescKey =
+                            effKeymapMode === "smart_hybrid"
+                              ? "stage.proSmartKeymapHybridDesc"
+                              : effKeymapMode === "swap_cmd_ctrl"
+                              ? "stage.proSmartKeymapSwapDesc"
+                              : "stage.proSmartKeymapDirectDesc";
+                          return (
+                            <Button variant="ghost" size="xs"
+                              type="button"
+                              className={`kr-pro-tile-btn${effKeymapMode !== "direct" ? " active" : ""}`}
+                              title={t(keymapDescKey)}
+                              onClick={onToggleSmartMacWinMap}
+                            >
+                              {t(keymapLabelKey)}
+                            </Button>
+                          );
+                        })() : null
+                      ) : (
                         onToggleKeymapMaster && (
                           <Button variant="ghost" size="xs"
                             type="button"

@@ -2715,7 +2715,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     <ToggleSwitch label={t(modeLabelKey)} checked={preset !== "direct"} onChange={onToggleWinToMacModifierMap} />
                   </div>
                 );
-              })() : (() => {
+              })() : !isMacTarget && isLocalMacClient() ? (() => {
                 const effMode: MacWinKeymapMode =
                   macWinKeymapMode ?? (smartMacWinMap ? "smart_hybrid" : "direct");
                 const modeLabelKey =
@@ -2730,7 +2730,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     <ToggleSwitch label={t(modeLabelKey)} checked={effMode !== "direct"} onChange={onToggleSmartMacWinMap} />
                   </div>
                 );
-              })()}
+              })() : null}
 
               <div className="kr-kuku-row-item">
                 <div style={{ minWidth: 0, paddingRight: 8 }}>

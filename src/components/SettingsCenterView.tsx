@@ -62,6 +62,7 @@ import { OAuthProviderIcon } from "./OAuthProviderIcon";
 import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
 import { ThemePaletteControls } from "../theme/ThemePaletteControls";
 import { resolveIncomingControllerTransport } from "../utils/lanTransport";
+import { isLocalMacClient } from "../utils/hidKeyMap";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import type { ThemePreferencesV2 } from "../theme/themeEngine";
 import { CLOUD_COMPILED_IN, isCloudEnabled } from "../config/cloudFeature";
@@ -9852,73 +9853,80 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     {t("stage.shortcutPrefsTitle")}
                   </div>
 
-                  <div
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 7,
-                      padding: "9px 10px",
-                      borderRadius: 9,
-                      background: "var(--bg-elevated)",
-                      border: "1px solid var(--border-subtle)",
-                    }}
-                  >
-                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                      {t("stage.prefMacWinKeymapTitle")}
-                    </div>
-                    <div
-                      style={{
-                        display: "flex",
-                        gap: 4,
-                        padding: 3,
-                        borderRadius: 8,
-                        background: "var(--bg-muted, rgba(128,128,128,0.12))",
-                      }}
-                    >
-                      {(
-                        [
-                          {
-                            mode: "smart_hybrid" as MacWinKeymapMode,
-                            label: t("stage.prefMacWinKeymapHybrid"),
-                          },
-                          {
-                            mode: "direct" as MacWinKeymapMode,
-                            label: t("stage.prefMacWinKeymapDirect"),
-                          },
-                          {
-                            mode: "swap_cmd_ctrl" as MacWinKeymapMode,
-                            label: t("stage.prefMacWinKeymapSwap"),
-                          },
-                        ] as const
-                      ).map((opt) => {
-                        const active = stagePrefs.macWinKeymapMode === opt.mode;
-                        return (
-                          <Button
-                            key={opt.mode}
-                            type="button"
-                            aria-pressed={active} variant="ghost" size="sm" className="ku-pref-choice"
-                            onClick={() => {
-                              triggerHapticSafe("light");
-                              updateStagePrefs({ macWinKeymapMode: opt.mode });
+                  {(() => {
+                    const isMacLocalClient =
+                      isMacDesktop ||
+                      isIosMobile ||
+                      (!isWinDesktop && !isLinuxDesktop && isLocalMacClient());
+                    if (isMacLocalClient) {
+                      return (
+                        <div
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 7,
+                            padding: "9px 10px",
+                            borderRadius: 9,
+                            background: "var(--bg-elevated)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("stage.prefMacWinKeymapTitle")}
+                          </div>
+                          <div
+                            style={{
+                              display: "flex",
+                              gap: 4,
+                              padding: 3,
+                              borderRadius: 8,
+                              background: "var(--bg-muted, rgba(128,128,128,0.12))",
                             }}
                           >
-                            {opt.label}
-                          </Button>
-                        );
-                      })}
-                    </div>
-                    <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
-                      {t(
-                        stagePrefs.macWinKeymapMode === "smart_hybrid"
-                          ? "stage.prefMacWinKeymapHybridHint"
-                          : stagePrefs.macWinKeymapMode === "swap_cmd_ctrl"
-                          ? "stage.prefMacWinKeymapSwapHint"
-                          : "stage.prefMacWinKeymapDirectHint"
-                      )}
-                    </div>
-                  </div>
-
-                  {(() => {
+                            {(
+                              [
+                                {
+                                  mode: "smart_hybrid" as MacWinKeymapMode,
+                                  label: t("stage.prefMacWinKeymapHybrid"),
+                                },
+                                {
+                                  mode: "direct" as MacWinKeymapMode,
+                                  label: t("stage.prefMacWinKeymapDirect"),
+                                },
+                                {
+                                  mode: "swap_cmd_ctrl" as MacWinKeymapMode,
+                                  label: t("stage.prefMacWinKeymapSwap"),
+                                },
+                              ] as const
+                            ).map((opt) => {
+                              const active = stagePrefs.macWinKeymapMode === opt.mode;
+                              return (
+                                <Button
+                                  key={opt.mode}
+                                  type="button"
+                                  aria-pressed={active} variant="ghost" size="sm" className="ku-pref-choice"
+                                  onClick={() => {
+                                    triggerHapticSafe("light");
+                                    updateStagePrefs({ macWinKeymapMode: opt.mode });
+                                  }}
+                                >
+                                  {opt.label}
+                                </Button>
+                              );
+                            })}
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                            {t(
+                              stagePrefs.macWinKeymapMode === "smart_hybrid"
+                                ? "stage.prefMacWinKeymapHybridHint"
+                                : stagePrefs.macWinKeymapMode === "swap_cmd_ctrl"
+                                ? "stage.prefMacWinKeymapSwapHint"
+                                : "stage.prefMacWinKeymapDirectHint"
+                            )}
+                          </div>
+                        </div>
+                      );
+                    }
                     const curWinToMacMap: WinToMacModifierMap = stagePrefs.winToMacModifierMap;
                     const activePreset = detectWinToMacModifierPreset(curWinToMacMap);
                     const hasDuplicates = hasDuplicateWinToMacModifierTargets(curWinToMacMap);
