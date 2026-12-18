@@ -3128,10 +3128,11 @@ impl UacDesktopInputManager {
 
     fn ensure_worker(&mut self) -> Option<&std::sync::mpsc::SyncSender<UacInputJob>> {
         let cur_desk_opt = crate::desktop_host::query_active_input_desktop_name();
-        let need_respawn = self.tx.is_none()
-            || cur_desk_opt
-                .as_deref()
-                .is_some_and(|d| !self.bound_desktop.eq_ignore_ascii_case(d));
+        let need_respawn = crate::desktop_host::should_respawn_bound_input_worker(
+            self.tx.is_some(),
+            &self.bound_desktop,
+            cur_desk_opt.as_deref(),
+        );
         if need_respawn {
             self.tx = None;
             self.bound_desktop.clear();
@@ -3140,35 +3141,39 @@ impl UacDesktopInputManager {
             let _ = std::thread::Builder::new()
                 .name("kuku-win-uac-input".into())
                 .spawn(move || {
-                let actual_desk = crate::desktop_host::bind_fresh_thread_to_active_input_desktop()
-                    .unwrap_or_else(|| "Winlogon".to_owned());
-                let _ = bind_tx.send(Some(actual_desk));
-                let mut input_state = crate::desktop_host::DesktopInputState::default();
-                while let Ok(job) = rx.recv() {
-                    match job {
-                        UacInputJob::Dispatch {
-                            monitor,
-                            packet,
-                            reply,
-                        } => {
-                            let ok = crate::desktop_host::dispatch_input_on_bound_desktop(
-                                &monitor,
-                                &mut input_state,
-                                &packet,
-                            )
-                            .is_ok();
-                            let _ = reply.send(ok);
-                        }
-                        UacInputJob::Combo { combo, reply } => {
-                            let res = crate::desktop_host::send_key_combo(&combo);
-                            let _ = reply.send(res);
+                    let Some(actual_desk) =
+                        crate::desktop_host::bind_fresh_thread_to_active_input_desktop()
+                    else {
+                        let _ = bind_tx.send(None);
+                        return;
+                    };
+                    let _ = bind_tx.send(Some(actual_desk));
+                    let mut input_state = crate::desktop_host::DesktopInputState::default();
+                    while let Ok(job) = rx.recv() {
+                        match job {
+                            UacInputJob::Dispatch {
+                                monitor,
+                                packet,
+                                reply,
+                            } => {
+                                let ok = crate::desktop_host::dispatch_input_on_bound_desktop(
+                                    &monitor,
+                                    &mut input_state,
+                                    &packet,
+                                )
+                                .is_ok();
+                                let _ = reply.send(ok);
+                            }
+                            UacInputJob::Combo { combo, reply } => {
+                                let res = crate::desktop_host::send_key_combo(&combo);
+                                let _ = reply.send(res);
+                            }
                         }
                     }
-                }
-                crate::desktop_host::release_all_modifiers();
-            });
+                    crate::desktop_host::release_all_modifiers();
+                });
             if let Ok(Some(bound_name)) =
-                bind_rx.recv_timeout(std::time::Duration::from_millis(80))
+                bind_rx.recv_timeout(std::time::Duration::from_millis(250))
             {
                 self.bound_desktop = bound_name;
                 self.tx = Some(tx);
@@ -3182,30 +3187,35 @@ impl UacDesktopInputManager {
         monitor: crate::desktop_host::DesktopMonitorInfo,
         packet: kuku_proto::KrpInputPacket,
     ) -> bool {
-        let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
-        let Some(tx) = self.ensure_worker() else {
-            return false;
-        };
-        if tx
-            .send(UacInputJob::Dispatch {
-                monitor,
-                packet,
-                reply: rtx,
-            })
-            .is_err()
-        {
-            self.tx = None;
-            self.bound_desktop.clear();
-            return false;
-        }
-        match rrx.recv_timeout(std::time::Duration::from_millis(150)) {
-            Ok(ok) => ok,
-            Err(_) => {
+        for attempt in 0..2 {
+            let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
+            let Some(tx) = self.ensure_worker() else {
+                return false;
+            };
+            if tx
+                .send(UacInputJob::Dispatch {
+                    monitor: monitor.clone(),
+                    packet: packet.clone(),
+                    reply: rtx,
+                })
+                .is_err()
+            {
                 self.tx = None;
                 self.bound_desktop.clear();
-                false
+                continue;
+            }
+            match rrx.recv_timeout(std::time::Duration::from_millis(280)) {
+                Ok(true) => return true,
+                Ok(false) | Err(_) => {
+                    self.tx = None;
+                    self.bound_desktop.clear();
+                    if attempt == 1 {
+                        return false;
+                    }
+                }
             }
         }
+        false
     }
 
     fn send_combo(&mut self, combo: String) -> Result<String, String> {
@@ -4122,7 +4132,7 @@ pub fn uac_bridge_dispatch_input(
     req_hdr[1..5].copy_from_slice(&(total_len as u32).to_le_bytes());
     let mlen_le = (mon_bytes.len() as u32).to_le_bytes();
 
-    with_uac_bridge_stream(&UAC_INPUT_CLIENT_CONN, 160, |stream| {
+    with_uac_bridge_stream(&UAC_INPUT_CLIENT_CONN, 350, |stream| {
         stream.write_all(&req_hdr)?;
         stream.write_all(&mlen_le)?;
         stream.write_all(&mon_bytes)?;

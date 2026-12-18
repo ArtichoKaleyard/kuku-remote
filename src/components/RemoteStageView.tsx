@@ -336,6 +336,7 @@ interface RemoteStageViewProps {
   onShowStageHudToast?: (msg: string, durationMs?: number) => void;
   toolbarForceRevealed?: boolean;
   forceExitFullscreenNonce?: number;
+  toggleFullscreenNonce?: number;
   handoffHold?: { newVersion: string; reconnected: boolean } | null;
   hostUiHotPill?: { hostId: string; version: string; done: boolean } | null;
   remoteHostUpdateStatus?: RemoteHostUpdateStatus | null;
@@ -350,7 +351,7 @@ interface RemoteStageViewProps {
   stageTransferProgress?: {
     active: boolean;
     direction?: "upload" | "download";
-    phase?: "preparing" | "transferring";
+    phase?: "preparing" | "transferring" | "reconnecting";
     doneCount: number;
     totalCount: number;
     transferredBytes: number;
@@ -972,6 +973,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onShowStageHudToast,
     toolbarForceRevealed = false,
     forceExitFullscreenNonce = 0,
+    toggleFullscreenNonce = 0,
     handoffHold = null,
     hostUiHotPill = null,
     remoteHostUpdateStatus = null,
@@ -1071,6 +1073,15 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     if (forceExitFullscreenNonce <= 0) return;
     void remoteApi.setWindowFullscreen(false).then(setIsFullscreen);
   }, [forceExitFullscreenNonce]);
+
+  useEffect(() => {
+    if (toggleFullscreenNonce <= 0) return;
+    void remoteApi
+      .getWindowFullscreen()
+      .then((cur) => remoteApi.setWindowFullscreen(!cur))
+      .then(setIsFullscreen)
+      .catch(() => {});
+  }, [toggleFullscreenNonce]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -4434,6 +4445,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                 ref={stageWrapRef}
                 className="kr-stage-viewport-wrap"
                 data-desktop-cursor-mode={desktopRemoteCursorActive ? "remote" : "local"}
+                onDragStart={(e) => {
+                  e.preventDefault();
+                }}
                 style={{
                   position: "relative",
                   alignItems:
@@ -4474,6 +4488,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     targetEl?.closest("button, input, textarea, select, .kr-kuku-floating-ctl")
                   ) {
                     return;
+                  }
+                  if (desktopLockedPointerActive && e.pointerType !== "touch") {
+                    e.preventDefault();
                   }
                   if (
                     isMobile &&
@@ -6400,9 +6417,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               100
                           )
                         );
+                  const isReconnecting =
+                    stageTransferProgress.active &&
+                    stageTransferProgress.phase === "reconnecting";
                   const isPreparing =
                     stageTransferProgress.active &&
-                    (stageTransferProgress.phase === "preparing" ||
+                    (isReconnecting ||
+                      stageTransferProgress.phase === "preparing" ||
                       (stageTransferProgress.transferredBytes === 0 &&
                         stageTransferProgress.totalBytes > 0));
                   const isDone = !stageTransferProgress.active && !stageTransferProgress.error;
@@ -6425,6 +6446,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       <span>
                         {stageTransferProgress.error
                           ? stageTransferProgress.error
+                          : isReconnecting
+                          ? t("stage.transferReconnecting")
                           : stageTransferProgress.active
                           ? t(
                               stageTransferProgress.direction === "download"
@@ -6490,7 +6513,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           )}
                           {stageTransferProgress.totalBytes > 0 && (
                             <span className="kr-stage-transfer-bytes">
-                              {stageTransferProgress.phase === "preparing"
+                              {stageTransferProgress.phase === "reconnecting"
+                                ? t("drawer.fmStatusReconnecting")
+                                : stageTransferProgress.phase === "preparing"
                                 ? `${t("stage.transferPreparingLabel")} · ${formatTransferBytes(
                                     stageTransferProgress.totalBytes
                                   )}`

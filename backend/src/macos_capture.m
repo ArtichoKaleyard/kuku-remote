@@ -9359,7 +9359,7 @@ void kuku_macos_clear_local_event_suppression(void) {
     }
 }
 
-typedef void (*kuku_rel_mouse_cb)(double dx, double dy);
+typedef void (*kuku_rel_mouse_cb)(double dx, double dy, uint8_t hw_buttons, uint8_t is_button_edge);
 
 static id s_kuku_rel_mouse_monitor = nil;
 static _Atomic(kuku_rel_mouse_cb) s_kuku_rel_mouse_cb = NULL;
@@ -9382,15 +9382,54 @@ int kuku_macos_start_relative_mouse_monitor(kuku_rel_mouse_cb cb) {
                 NSEventMask mask = NSEventMaskMouseMoved
                                  | NSEventMaskLeftMouseDragged
                                  | NSEventMaskRightMouseDragged
-                                 | NSEventMaskOtherMouseDragged;
+                                 | NSEventMaskOtherMouseDragged
+                                 | NSEventMaskLeftMouseDown
+                                 | NSEventMaskLeftMouseUp
+                                 | NSEventMaskRightMouseDown
+                                 | NSEventMaskRightMouseUp
+                                 | NSEventMaskOtherMouseDown
+                                 | NSEventMaskOtherMouseUp;
                 id monitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask
                                                                    handler:^NSEvent * _Nullable(NSEvent *ev) {
                     if (ev != nil) {
+                        uint8_t hw_buttons = (uint8_t)([NSEvent pressedMouseButtons] & 0x1Fu);
+                        uint8_t is_edge = 0;
+                        NSEventType et = [ev type];
+                        if (et == NSEventTypeLeftMouseDown) {
+                            hw_buttons |= 0x01u;
+                            is_edge = 1;
+                        } else if (et == NSEventTypeLeftMouseDragged) {
+                            hw_buttons |= 0x01u;
+                        } else if (et == NSEventTypeLeftMouseUp) {
+                            hw_buttons &= (uint8_t)~0x01u;
+                            is_edge = 1;
+                        } else if (et == NSEventTypeRightMouseDown) {
+                            hw_buttons |= 0x02u;
+                            is_edge = 1;
+                        } else if (et == NSEventTypeRightMouseDragged) {
+                            hw_buttons |= 0x02u;
+                        } else if (et == NSEventTypeRightMouseUp) {
+                            hw_buttons &= (uint8_t)~0x02u;
+                            is_edge = 1;
+                        } else if (et == NSEventTypeOtherMouseDown || et == NSEventTypeOtherMouseDragged || et == NSEventTypeOtherMouseUp) {
+                            NSInteger btnNum = [ev buttonNumber];
+                            if (btnNum >= 2 && btnNum <= 4) {
+                                uint8_t bit = (uint8_t)(1u << btnNum);
+                                if (et == NSEventTypeOtherMouseUp) {
+                                    hw_buttons &= (uint8_t)~bit;
+                                } else {
+                                    hw_buttons |= bit;
+                                }
+                            }
+                            if (et != NSEventTypeOtherMouseDragged) {
+                                is_edge = 1;
+                            }
+                        }
                         double dx = [ev deltaX];
                         double dy = [ev deltaY];
                         kuku_rel_mouse_cb activeCb = atomic_load_explicit(&s_kuku_rel_mouse_cb, memory_order_acquire);
-                        if ((dx != 0.0 || dy != 0.0) && activeCb != NULL) {
-                            activeCb(dx, dy);
+                        if (activeCb != NULL && (is_edge != 0 || dx != 0.0 || dy != 0.0)) {
+                            activeCb(dx, dy, hw_buttons, is_edge);
                         }
                     }
                     return ev;

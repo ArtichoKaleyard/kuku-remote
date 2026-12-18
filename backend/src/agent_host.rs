@@ -2398,6 +2398,7 @@ impl LocalAgentHostBackend {
             "privacy_blackout" => "已开启防窥黑屏托管".to_owned(),
             "terminal_session" => "远程终端交互中".to_owned(),
             "mcp_command" => "AI MCP 指令执行中".to_owned(),
+            "idle_connected" => "后台保活连接（未观看屏幕）".to_owned(),
             _ => "正在实时观看屏幕".to_owned(),
         }
     }
@@ -5382,7 +5383,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     d.virtual_display_ready = Some(vdd_ready);
                     d.supports_multi_display_streams = true;
                 }
-                let (res, hz) = if kind == RemoteNodeKind::LinuxDesktop && !screen_ok {
+                let (res, hz) = if kind == RemoteNodeKind::LinuxDesktop
+                    && !screen_ok
+                    && !desktop_host::linux_desktop_has_capture_capability()
+                {
                     caps.media.codecs.clear();
                     caps.media.supports_yuv444 = false;
                     caps.media.max_refresh_rate = 0;

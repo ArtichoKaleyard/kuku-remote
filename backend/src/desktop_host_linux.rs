@@ -2330,6 +2330,33 @@ fn build_linux_permission_hint(screen_ok: bool, input_ok: bool) -> Option<String
 #[cfg(target_os = "linux")]
 static LINUX_INPUT_HINT_LOGGED: AtomicBool = AtomicBool::new(false);
 
+pub fn linux_desktop_has_capture_capability() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if crate::linux_service::is_linux_prelogin_service_mode() {
+            return true;
+        }
+        if !has_gui_session() {
+            return false;
+        }
+        if crate::linux::helper_ipc::is_helper_connected_or_available() {
+            return true;
+        }
+        if is_wayland_session() {
+            let portal_probe = crate::linux::portal_dbus::probe_portal_desktop_available();
+            let pw_ok = crate::linux::pipewire_dl::PipeWireLib::is_available();
+            return (portal_probe.screencast_available && pw_ok)
+                || (has_wayland_env() && command_exists("grim"));
+        }
+        let (x11_ok, _) = probe_x11_and_xtest_capabilities();
+        x11_ok || (has_wayland_env() && command_exists("grim"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 pub fn core_capture_input_permissions() -> (bool, bool) {
     #[cfg(target_os = "linux")]
     {
@@ -3418,6 +3445,9 @@ fn linux_capture_worker_loop() {
                     } else {
                         crate::linux::pipewire_capture::pause_portal_streams_idle();
                     }
+                    if crate::linux_service::is_linux_prelogin_service_mode() {
+                        crate::linux::drm_capture::release_drm_card_pool();
+                    }
                     ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
                     x11_sess = None;
                     x11_multi_sessions.clear();
@@ -3913,6 +3943,9 @@ pub fn stop_capture() {
             crate::linux::pipewire_capture::shutdown_portal_session();
         } else {
             crate::linux::pipewire_capture::pause_portal_streams_idle();
+        }
+        if crate::linux_service::is_linux_prelogin_service_mode() {
+            crate::linux::drm_capture::release_drm_card_pool();
         }
         let (lock, cvar) = capture_ctrl();
         let evicted = if let Ok(mut g) = lock.lock() {

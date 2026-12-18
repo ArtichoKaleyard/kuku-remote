@@ -22,6 +22,7 @@ import {
   isRelayTransportKind,
   resolveStreamQualityWire,
 } from "../types/remote.ts";
+import { DEFAULT_CUSTOM_STAGE_SHORTCUTS } from "./customShortcuts.ts";
 import {
   clampDesktopPullTabLeftPx,
   clampFloatingBallPosition,
@@ -825,5 +826,60 @@ void describe("stageViewportPreferences per-host & global stage display persiste
 
     store.set(STAGE_PREFS_STORAGE_KEY, JSON.stringify({ captureBareModifiers: "yes" }));
     assert.equal(loadStageShortcutPreferences().captureBareModifiers, false);
+  });
+
+  void it("defaults keepConnectionOnStageExit to false, migrates implicit legacy true, and preserves explicit true", () => {
+    const store = installMockWindow();
+    assert.equal(DEFAULT_STAGE_SHORTCUT_PREFS.keepConnectionOnStageExit, false);
+    assert.equal(loadStageShortcutPreferences().keepConnectionOnStageExit, false);
+
+    // Legacy v2 payload from older versions where `keepConnectionOnStageExit: true` was auto-saved without explicit opt-in
+    store.set(
+      STAGE_PREFS_STORAGE_KEY,
+      JSON.stringify({ keepConnectionOnStageExit: true, desktopStageWindowMode: "tabs" })
+    );
+    assert.equal(loadStageShortcutPreferences().keepConnectionOnStageExit, false);
+
+    // Explicit opt-in persists `true` across reloads and subsequent unrelated preference edits
+    const optedIn = saveStageShortcutPreferences({ keepConnectionOnStageExit: true });
+    assert.equal(optedIn.keepConnectionOnStageExit, true);
+    assert.equal(loadStageShortcutPreferences().keepConnectionOnStageExit, true);
+
+    saveStageShortcutPreferences({ captureBareModifiers: true });
+    assert.equal(loadStageShortcutPreferences().keepConnectionOnStageExit, true);
+
+    // Explicit opt-out persists `false`
+    const optedOut = saveStageShortcutPreferences({ keepConnectionOnStageExit: false });
+    assert.equal(optedOut.keepConnectionOnStageExit, false);
+    assert.equal(loadStageShortcutPreferences().keepConnectionOnStageExit, false);
+  });
+
+  void it("persists custom stage shortcuts, preserves explicit disabled slots, and keeps defaults for omitted actions", () => {
+    installMockWindow();
+    const initial = loadStageShortcutPreferences();
+    assert.deepEqual(initial.customShortcuts, DEFAULT_CUSTOM_STAGE_SHORTCUTS);
+
+    const updated = saveStageShortcutPreferences({
+      customShortcuts: {
+        ...initial.customShortcuts,
+        toggleFullscreen: "F11",
+        cycleMonitor: "",
+        toggleMouseLock: "Alt+Shift+L",
+      },
+    });
+    assert.equal(updated.customShortcuts.toggleFullscreen, "F11");
+    assert.equal(updated.customShortcuts.cycleMonitor, "");
+    assert.equal(updated.customShortcuts.toggleMouseLock, "Alt+Shift+L");
+    assert.equal(
+      updated.customShortcuts.toggleTopBarLock,
+      DEFAULT_CUSTOM_STAGE_SHORTCUTS.toggleTopBarLock
+    );
+
+    // Unrelated save must not overwrite customShortcuts
+    saveStageShortcutPreferences({ doubleTapCtrlUnlock: false });
+    const reloaded = loadStageShortcutPreferences();
+    assert.equal(reloaded.customShortcuts.toggleFullscreen, "F11");
+    assert.equal(reloaded.customShortcuts.cycleMonitor, "");
+    assert.equal(reloaded.customShortcuts.toggleMouseLock, "Alt+Shift+L");
   });
 });

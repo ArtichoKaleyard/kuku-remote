@@ -3912,7 +3912,8 @@ export const remoteApi = {
     targetId: string | undefined,
     remotePaths: string[],
     localDir?: string,
-    hostId?: string | null
+    hostId?: string | null,
+    transferId?: string | null
   ): Promise<RemoteClipboardSyncedFiles> {
     if (!hasNativeRuntime() || remotePaths.length === 0) {
       return { stagedPaths: [], totalBytes: 0, seq: 0 };
@@ -3929,6 +3930,7 @@ export const remoteApi = {
         targetId: targetId ?? null,
         remotePaths,
         localDir: localDir ?? null,
+        transferId: transferId ?? null,
       });
       const stagedPaths = Array.isArray(raw?.stagedPaths)
         ? raw.stagedPaths

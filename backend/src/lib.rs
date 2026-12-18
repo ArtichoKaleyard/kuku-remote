@@ -1314,7 +1314,7 @@ impl RemoteAppState {
         host_id: &str,
         client: &KrpRemoteClient,
     ) -> bool {
-        if !client.list_local_port_forwards().is_empty() {
+        if client.has_disruptive_live_workloads() || !client.list_local_port_forwards().is_empty() {
             return true;
         }
         self.mcp_engine
@@ -2360,7 +2360,7 @@ pub struct UiPreferencesView {
     pub theme: Option<String>,
     #[serde(default)]
     pub prefer_official_relay_only: bool,
-    #[serde(default = "ui_pref_default_true")]
+    #[serde(default)]
     pub keep_connection_on_stage_exit: bool,
     #[serde(default = "ui_pref_default_true")]
     pub mobile_auto_pip_on_background: bool,
@@ -2406,7 +2406,7 @@ impl Default for UiPreferencesView {
             language: None,
             theme: None,
             prefer_official_relay_only: false,
-            keep_connection_on_stage_exit: true,
+            keep_connection_on_stage_exit: false,
             mobile_auto_pip_on_background: true,
             preferred_self_hosted_relay_id: None,
             preferred_official_relay_id: None,
@@ -3217,6 +3217,36 @@ mod tests {
         assert!(!saved_off.clipboard_file_sync_enabled);
         assert!(!load_ui_preferences(&dir).clipboard_file_sync_enabled);
         assert!(!is_clipboard_file_sync_enabled());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keep_connection_on_stage_exit_defaults_false_and_persists_explicit_toggle() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-backend-keep-conn-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        assert!(!UiPreferencesView::default().keep_connection_on_stage_exit);
+
+        fs::write(
+            dir.join("ui_preferences.json"),
+            serde_json::json!({ "language": "zh-CN" }).to_string(),
+        )
+        .expect("write legacy ui_preferences.json");
+        assert!(!load_ui_preferences(&dir).keep_connection_on_stage_exit);
+
+        let saved_on = save_ui_preferences_patch(
+            &dir,
+            &UiPreferencesPatch {
+                keep_connection_on_stage_exit: Some(true),
+                ..Default::default()
+            },
+        );
+        assert!(saved_on.keep_connection_on_stage_exit);
+        assert!(load_ui_preferences(&dir).keep_connection_on_stage_exit);
 
         let _ = fs::remove_dir_all(&dir);
     }

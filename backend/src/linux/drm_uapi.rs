@@ -274,6 +274,7 @@ pub struct DmaBufSync {
 
 pub const DRM_IOCTL_GEM_CLOSE: u32 = linux_iow::<DrmGemClose>(b'd', 0x09);
 pub const DRM_IOCTL_SET_CLIENT_CAP: u32 = linux_iow::<DrmSetClientCap>(b'd', 0x0d);
+pub const DRM_IOCTL_DROP_MASTER: u32 = linux_ioc(0, b'd', 0x1f, 0);
 pub const DRM_IOCTL_PRIME_HANDLE_TO_FD: u32 = linux_iowr::<DrmPrimeHandle>(b'd', 0x2d);
 
 #[cfg(target_os = "linux")]
@@ -360,6 +361,7 @@ mod tests {
     fn drm_and_dmabuf_ioctl_numbers_match_linux_uapi() {
         assert_eq!(DRM_IOCTL_GEM_CLOSE, 0x4008_6409);
         assert_eq!(DRM_IOCTL_SET_CLIENT_CAP, 0x4010_640d);
+        assert_eq!(DRM_IOCTL_DROP_MASTER, 0x0000_641f);
         assert_eq!(DRM_IOCTL_PRIME_HANDLE_TO_FD, 0xc00c_642d);
         assert_eq!(DRM_IOCTL_MODE_GETFB2, 0xc068_64ce);
         assert_eq!(DMA_BUF_IOCTL_SYNC, 0x4008_6200);

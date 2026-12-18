@@ -918,10 +918,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         onControlTarget(item.host.host_id, chosenTarget.id, "start");
         return;
       }
-      if (
-        chosenTarget.capabilities.node_kind === "linux_server" ||
-        chosenTarget.resolution[0] === 0
-      ) {
+      if (chosenTarget.capabilities.node_kind === "linux_server") {
         onOpenTerminalForTarget(item.host.host_id, chosenTarget.id);
         return;
       }
@@ -1077,7 +1074,10 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       style={isOffline ? { opacity: 0.72 } : undefined}
       className="kr-pro-dev-cell"
       disabled={connecting}
-      onClick={() => connectSavedBookmark(item.bookmark)}
+      onClick={() => {
+        onChangeSection("devices");
+        connectSavedBookmark(item.bookmark);
+      }}
       onContextMenu={(e) => {
         e.preventDefault();
         setMgrRemarkModal({
@@ -1920,10 +1920,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       onEnterDisplayTarget={(item, disp, viewOnly) => {
                         const vo = viewOnly ?? false;
                         if (item.kind === "connected") {
-                          if (
-                            disp.capabilities.node_kind === "linux_server" ||
-                            disp.resolution[0] === 0
-                          ) {
+                          if (disp.capabilities.node_kind === "linux_server") {
                             onOpenTerminalForTarget(item.host.host_id, disp.id);
                             return;
                           }

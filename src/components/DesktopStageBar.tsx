@@ -79,6 +79,10 @@ import {
   resolveStageTransportBadge,
 } from "../utils/lanTransport";
 import {
+  compactTransportBadgeLabel,
+  resolveDesktopStageBarLayout,
+} from "../utils/desktopStageBarLayout";
+import {
   computeMatchedSecondDisplayResolution,
   shouldAutoEnableHiDpi,
 } from "./WirelessSecondDisplayModal";
@@ -686,7 +690,6 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   const isMacClient =
     typeof navigator !== "undefined" && /macintosh|mac os x/i.test(navigator.userAgent);
   const macTrafficLightInset = singleWindowMode && isMacClient && !isFullscreen ? 76 : 10;
-  const isCompactBar = viewportSize.w > 0 && viewportSize.w < 680;
 
   const activeSessionKey =
     activeHost && activeTarget && activeHost.connected
@@ -1663,6 +1666,13 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   }, [activeHost, cycleMonitors, activeCycleIndex, onSelectTarget]);
 
   const transportBadge = activeHost ? resolveTransportBadge(t, activeHost, udpFastActive) : null;
+  const activeTabCount = useHostTabMode ? stageHostTabs.length : tabs.length;
+  const barLayout = resolveDesktopStageBarLayout(
+    viewportSize.w,
+    activeTabCount,
+    macTrafficLightInset > 20
+  );
+  const isCompactBar = barLayout.isCompact;
   const targetResW = activeTarget?.resolution?.[0] || 0;
   const targetResH = activeTarget?.resolution?.[1] || 0;
   const streamResW = streamStats.w || 0;
@@ -1838,7 +1848,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         }}
       >
         <header
-          className={`kr-pro-topbar ku-stage-toolbar${isCompactBar ? " is-compact" : ""}`}
+          className={`kr-pro-topbar ku-stage-toolbar is-tier-${barLayout.tier}${isCompactBar ? " is-compact" : ""}`}
           onKeyDown={containPanelNavigation} onKeyUp={containPanelNavigation}
           style={{ paddingLeft: macTrafficLightInset }}
           data-tauri-drag-region={relativeMouseLocked ? undefined : true}
@@ -2177,7 +2187,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             </svg>
                           )}
                           <span className="kr-pro-tab-title">{hostName}</span>
-                          {displayBadge && (
+                          {displayBadge && barLayout.showTabDisplayBadge && (
                             <span className="kr-pro-tab-disp-badge">{displayBadge}</span>
                           )}
                         </Button>
@@ -2639,7 +2649,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
 
             {/* Live Transport Badge + FPS + RTT + Resolution + Elapsed Timer */}
             {activeHost && activeTarget && transportBadge && (
-              <div style={{ position: "relative", display: "flex", alignItems: "center", flexShrink: 0 }}>
+              <div style={{ position: "relative", display: "flex", alignItems: "center", minWidth: 0, flex: "0 1 auto" }}>
                 <Button variant="ghost" size="xs"
                   type="button"
                   aria-expanded={openMenu === "signal"}
@@ -2679,9 +2689,11 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     className={`kr-pro-transport-chip ${transportBadge.tone}`}
                     title={transportBadge.tooltip}
                   >
-                    {transportBadge.label}
+                    {barLayout.useShortTransportLabel
+                      ? compactTransportBadgeLabel(transportBadge.label)
+                      : transportBadge.label}
                   </span>
-                  {activeHost.connected && (
+                  {activeHost.connected && barLayout.showHudInline && (
                     <span className="kr-pro-hud-inline">
                       <span
                         className="kr-pro-hud-metric"
@@ -2702,7 +2714,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       >
                         {effRtt > 0 ? `${effRtt}ms` : "1ms"}
                       </span>
-                      {liveResW > 0 && liveResH > 0 && (
+                      {liveResW > 0 && liveResH > 0 && barLayout.showHudRes && (
                         <>
                           <span className="kr-pro-hud-sep">·</span>
                           <span
@@ -2719,7 +2731,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           </span>
                         </>
                       )}
-                      {showHudStats && liveSpeedKbps > 1 && (
+                      {showHudStats && liveSpeedKbps > 1 && barLayout.showHudSpeed && (
                         <span className="kr-pro-hud-speed">· {liveSpeedText}</span>
                       )}
                       {dataSaver && (
@@ -2743,9 +2755,11 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       )}
                     </span>
                   )}
-                  <span className="kr-pro-timer-wrap">
-                    <SessionElapsedClock activeSessionKey={activeSessionKey} />
-                  </span>
+                  {barLayout.showElapsedTimer && (
+                    <span className="kr-pro-timer-wrap">
+                      <SessionElapsedClock activeSessionKey={activeSessionKey} />
+                    </span>
+                  )}
                 </Button>
 
                 {openMenu === "signal" && (

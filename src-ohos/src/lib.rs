@@ -173,7 +173,7 @@ pub struct UiPreferencesView {
     pub theme: Option<String>,
     #[serde(default)]
     pub prefer_official_relay_only: bool,
-    #[serde(default = "ui_pref_default_true")]
+    #[serde(default)]
     pub keep_connection_on_stage_exit: bool,
     #[serde(default = "ui_pref_default_true")]
     pub mobile_auto_pip_on_background: bool,
@@ -197,7 +197,7 @@ impl Default for UiPreferencesView {
             language: None,
             theme: None,
             prefer_official_relay_only: false,
-            keep_connection_on_stage_exit: true,
+            keep_connection_on_stage_exit: false,
             mobile_auto_pip_on_background: true,
             preferred_self_hosted_relay_id: None,
             relay_sync_enabled: false,

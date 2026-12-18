@@ -805,7 +805,8 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
   const fpsVal = activeDisplay?.refresh_rate ?? 60;
   const isHeadless =
     (selectedItem.kind === "connected" &&
-      (selectedItem.target.capabilities.node_kind === "linux_server" || resTuple[0] === 0)) ||
+      (selectedItem.target.capabilities.node_kind === "linux_server" ||
+        (resTuple[0] === 0 && selectedItem.target.capabilities.media.codecs.length === 0))) ||
     (selectedItem.kind === "cloud" && selectedItem.node.node_kind === "linux_server");
   const isVm = selectedItem.platformKind === "vm";
   const isAndroidOrVm =

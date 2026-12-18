@@ -2735,6 +2735,7 @@ impl MacSystemKeyFilter {
             )
             || any_cmd
             || (any_ctrl && !any_cmd && (keycode == 0x31 || matches!(keycode, 0x7B..=0x7E)))
+            || (any_alt && !any_cmd && keycode == 0x31)
             || (any_ctrl && !any_alt && !any_cmd && keycode == 0x30);
 
         self.phys_mods = next_mods;
@@ -4181,5 +4182,26 @@ mod tests {
             (true, Some(("CapsLock", false, 0)))
         );
         assert!(!f.has_any_swallowed());
+    }
+
+    #[test]
+    fn mac_option_plus_space_swallowed_and_paired_cleanly() {
+        let mut f = MacSystemKeyFilter::new();
+        // Press Option/AltLeft (0x3A) -> local pass-through, tracked in phys_mods
+        assert_eq!(f.process_key(0x3A, 0x0008_0000, true, false, true), (false, None));
+        // Press Space (0x31) with Alt held -> swallowed and emitted so remote uTools receives Alt+Space
+        assert_eq!(
+            f.process_key(0x31, 0x0008_0000, true, false, true),
+            (true, Some(("Space", false, MOD_LALT)))
+        );
+        // Release Space -> swallowed and emitted
+        assert_eq!(
+            f.process_key(0x31, 0x0008_0000, false, false, true),
+            (true, Some(("Space", false, MOD_LALT)))
+        );
+        // Release Option -> local pass-through
+        assert_eq!(f.process_key(0x3A, 0, false, false, true), (false, None));
+        assert!(!f.has_any_swallowed());
+        assert_eq!(f.phys_mods, 0);
     }
 }

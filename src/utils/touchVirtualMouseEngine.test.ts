@@ -22,6 +22,7 @@ import {
   CURSOR_TIP_OFFSET_X_PX,
   CURSOR_TIP_OFFSET_Y_PX,
   DEFAULT_TOUCH_VMOUSE_LAYOUT,
+  DIRECT_WHEEL_DRAG_SLOP_PX,
   MOUSE_BODY_HEIGHT_PX,
   MOUSE_BODY_WIDTH_PX,
   SILENT_FAB_SIZE_PX,
@@ -30,6 +31,7 @@ import {
   clampExpandedMousePos,
   clampMousePanelPos,
   clampSilentButtonPos,
+  computeDirectWheelDragDelta,
   computePalmQuickDragDelta,
   computeToggleMoveDelta,
   computeVirtualMouseEdgePan,
@@ -1390,5 +1392,17 @@ describe("fb_afe10faa regressions - 4-edge blank margins, zero bounce & 104x120 
       dx: 0,
       dy: 0,
     });
+  });
+
+  it("computes direct wheel drag deltas immediately without press-in cross mode", () => {
+    assert.equal(DIRECT_WHEEL_DRAG_SLOP_PX, 3);
+    assert.deepEqual(computeDirectWheelDragDelta(0.2, 0.2, false), { wheelDx: 0, wheelDy: 0 });
+    assert.deepEqual(computeDirectWheelDragDelta(1, 10, false), { wheelDx: 0, wheelDy: -26 });
+    assert.deepEqual(computeDirectWheelDragDelta(0, -10, false), { wheelDx: 0, wheelDy: 26 });
+    assert.deepEqual(computeDirectWheelDragDelta(10, 2, false), { wheelDx: -24, wheelDy: 0 });
+    // +90deg rotation: screen +X -> local -Y -> wheelDy > 0
+    assert.deepEqual(computeDirectWheelDragDelta(10, 0, 90), { wheelDx: 0, wheelDy: 26 });
+    // -90deg rotation: screen +X -> local +Y -> wheelDy < 0
+    assert.deepEqual(computeDirectWheelDragDelta(10, 0, -90), { wheelDx: 0, wheelDy: -26 });
   });
 });

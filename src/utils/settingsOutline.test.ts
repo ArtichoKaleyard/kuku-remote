@@ -59,14 +59,12 @@ void describe("buildDesktopSettingsOutline", () => {
       [
         "sec-general-appearance",
         "sec-general-session",
-        "sec-general-shortcuts",
-        "sec-general-bosskey",
         "sec-general-network-profile",
       ]
     );
   });
 
-  void it("includes web state and omits boss key in web controller runtime", () => {
+  void it("includes web state in general and puts shortcut cards in shortcuts tab", () => {
     const items = buildDesktopSettingsOutline("general", {
       ...desktopNativeFlags,
       isWebRuntime: true,
@@ -76,10 +74,24 @@ void describe("buildDesktopSettingsOutline", () => {
       [
         "sec-general-appearance",
         "sec-general-session",
-        "sec-general-shortcuts",
         "sec-general-network-profile",
         "sec-general-web-state",
       ]
+    );
+
+    const desktopShortcuts = buildDesktopSettingsOutline("shortcuts", desktopNativeFlags);
+    assert.deepEqual(
+      desktopShortcuts.map((i) => i.id),
+      ["sec-shortcuts-custom", "sec-general-shortcuts", "sec-general-bosskey"]
+    );
+
+    const webShortcuts = buildDesktopSettingsOutline("shortcuts", {
+      ...desktopNativeFlags,
+      isWebRuntime: true,
+    });
+    assert.deepEqual(
+      webShortcuts.map((i) => i.id),
+      ["sec-shortcuts-custom", "sec-general-shortcuts"]
     );
   });
 
@@ -190,6 +202,7 @@ void describe("buildDesktopSettingsOutline", () => {
   void it("assigns a non-empty icon identifier to every outline item across all tabs", () => {
     const menus: SettingsOutlineMenuSection[] = [
       "general",
+      "shortcuts",
       "private_net",
       "security",
       "permissions",
@@ -298,6 +311,14 @@ void describe("searchSettingsCatalog", () => {
     const dataSaverHits = searchSettingsCatalog("\u7701\u6d41", desktopNativeFlags, mockT);
     assert.equal(dataSaverHits[0]?.id, "sec-general-data-saver");
     assert.equal(dataSaverHits[0]?.menu, "general");
+
+    const fullscreenHits = searchSettingsCatalog("fullscreen", desktopNativeFlags, mockT);
+    assert.equal(fullscreenHits[0]?.id, "sec-shortcuts-custom");
+    assert.equal(fullscreenHits[0]?.menu, "shortcuts");
+
+    const fullscreenZhHits = searchSettingsCatalog("\u5168\u5c4f", desktopNativeFlags, mockT);
+    assert.equal(fullscreenZhHits[0]?.id, "sec-shortcuts-custom");
+    assert.equal(fullscreenZhHits[0]?.menu, "shortcuts");
   });
 
   void it("filters out hidden sections based on platform and cloud flags", () => {

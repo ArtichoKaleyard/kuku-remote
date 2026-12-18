@@ -1,3 +1,5 @@
+import type { ActiveControllerSessionView } from "../types/remote.ts";
+
 export const HOST_GUARD_EXPANDED_WIDTH_THRESHOLD = 300;
 export const HOST_GUARD_COLLAPSE_RESIZE_GRACE_MS = 600;
 
@@ -116,4 +118,76 @@ export function resolveGuardCollapseFromViewport(
     nextCollapsed: input.collapsed,
     nextCollapsePendingUntilMs: input.collapsePendingUntilMs,
   };
+}
+
+export type GuardActivityTranslateFn = (
+  key: string,
+  params?: Record<string, string | number>
+) => string;
+
+/**
+ * Maps a connected controller's latest activity kind/detail onto the localized status string
+ * displayed in the Host Guard banner.
+ */
+export function formatControllerActivityText(
+  t: GuardActivityTranslateFn,
+  sess: ActiveControllerSessionView
+): string {
+  const rawDetail = (sess.last_activity_detail ?? "").trim();
+  const shortDetail = rawDetail ? rawDetail.split(/[\\/]/).pop() ?? rawDetail : "";
+  switch (sess.last_activity_kind) {
+    case "mouse_click":
+      return t("kuku.guardActMouseClick");
+    case "mouse_move":
+      return t("kuku.guardActMouseMove");
+    case "mouse_scroll":
+      return t("kuku.guardActMouseScroll");
+    case "keyboard_input":
+      return t("kuku.guardActKeyboard");
+    case "shortcut_combo":
+      return shortDetail
+        ? t("kuku.guardActShortcutWith", { key: shortDetail })
+        : t("kuku.guardActShortcut");
+    case "touch_control":
+      return t("kuku.guardActTouch");
+    case "system_nav":
+      return t("kuku.guardActNav");
+    case "gamepad_input":
+      return t("kuku.guardActGamepad");
+    case "clipboard_sync":
+      return t("kuku.guardActClipboard");
+    case "file_upload":
+      return shortDetail
+        ? t("kuku.guardActFileUploadWith", { name: shortDetail })
+        : t("kuku.guardActFileUpload");
+    case "apk_install":
+      return shortDetail
+        ? t("kuku.guardActApkInstallWith", { name: shortDetail })
+        : t("kuku.guardActApkInstall");
+    case "file_download":
+      return shortDetail
+        ? t("kuku.guardActFileDownloadWith", { name: shortDetail })
+        : t("kuku.guardActFileDownload");
+    case "launch_app":
+      return shortDetail
+        ? t("kuku.guardActLaunchAppWith", { name: shortDetail })
+        : t("kuku.guardActLaunchApp");
+    case "privacy_blackout":
+      return t("kuku.guardActBlackout");
+    case "terminal_open":
+    case "mcp_terminal_open":
+      return t("terminal.toolRemoteTerminal");
+    case "exec_command":
+    case "mcp_exec_command":
+      return shortDetail ? `CLI: ${shortDetail}` : "CLI";
+    case "mcp_screen_capture":
+    case "mcp_ui_tree":
+      return "MCP";
+    case "tcp_tunnel_open":
+      return t("portMapping.entryBtn");
+    case "idle_connected":
+      return t("kuku.guardActIdleConnected");
+    default:
+      return t("kuku.guardActViewing");
+  }
 }

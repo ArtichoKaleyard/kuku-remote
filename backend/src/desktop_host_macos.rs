@@ -302,7 +302,7 @@ unsafe extern "C" {
     ) -> i32;
     fn kuku_macos_activate_app();
     fn kuku_macos_clear_local_event_suppression();
-    fn kuku_macos_start_relative_mouse_monitor(cb: extern "C" fn(f64, f64)) -> i32;
+    fn kuku_macos_start_relative_mouse_monitor(cb: extern "C" fn(f64, f64, u8, u8)) -> i32;
     fn kuku_macos_stop_relative_mouse_monitor();
     #[cfg(test)]
     fn kuku_macos_selftest_audio_planar_f32_decode(
@@ -1934,7 +1934,7 @@ pub fn clear_local_event_suppression() {
     }
 }
 
-pub fn start_relative_mouse_monitor(cb: extern "C" fn(f64, f64)) -> bool {
+pub fn start_relative_mouse_monitor(cb: extern "C" fn(f64, f64, u8, u8)) -> bool {
     if cfg!(test) {
         return false;
     }

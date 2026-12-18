@@ -53,6 +53,7 @@ export interface RemoteTerminalViewProps {
   softKeyboardVisible?: boolean;
   onBack: () => void;
   onSwitchToDesktopStage?: () => void;
+  onAllTerminalsClosed?: (hostId: string) => void;
   onOpenFileTransfer?: () => void;
   onOpenPortMapping?: (prefill?: { targetPort?: number; name?: string }) => void;
   portMappingActiveCount?: number;
@@ -173,6 +174,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     keyboardInsetPx = 0,
     onBack,
     onSwitchToDesktopStage,
+    onAllTerminalsClosed,
     onOpenFileTransfer,
     onOpenPortMapping,
     portMappingActiveCount = 0,
@@ -283,10 +285,9 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
   const supportsScreenStage = useMemo(
     () =>
       target.capabilities.node_kind !== "linux_server" &&
-      target.resolution[0] > 0 &&
-      target.resolution[1] > 0 &&
+      (target.resolution[0] > 0 || target.capabilities.media.codecs.length > 0) &&
       Boolean(onSwitchToDesktopStage),
-    [target.capabilities.node_kind, target.resolution, onSwitchToDesktopStage]
+    [target.capabilities.node_kind, target.capabilities.media.codecs.length, target.resolution, onSwitchToDesktopStage]
   );
 
   const measureGrid = useCallback((grid: HTMLDivElement | null) => {
@@ -1043,11 +1044,14 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             setActiveTermId(null);
           }
         }
+        if (remaining.length === 0) {
+          onAllTerminalsClosed?.(host.host_id);
+        }
       } catch (err) {
         onShowToast(localizeRemoteError(err, t));
       }
     },
-    [activeTermId, handleAttachExisting, host.host_id, onShowToast, splitTermId, t, target.id]
+    [activeTermId, handleAttachExisting, host.host_id, onAllTerminalsClosed, onShowToast, splitTermId, t, target.id]
   );
 
   const handleDetachSingleSession = useCallback(

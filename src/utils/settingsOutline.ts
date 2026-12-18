@@ -3,6 +3,7 @@ export type SettingsOutlineMenuSection =
   | "private_net"
   | "security"
   | "permissions"
+  | "shortcuts"
   | "general"
   | "about";
 
@@ -105,20 +106,6 @@ export function buildDesktopSettingsOutline(
           icon: "sliders",
         },
       ];
-      if (!flags.isNativeMobilePlatform) {
-        items.push({
-          id: "sec-general-shortcuts",
-          labelKey: "desk.secGeneralShortcuts",
-          icon: "keyboard",
-        });
-      }
-      if (!flags.isNativeMobilePlatform && !flags.isWebRuntime) {
-        items.push({
-          id: "sec-general-bosskey",
-          labelKey: "desk.secGeneralBossKey",
-          icon: "eye-off",
-        });
-      }
       items.push({
         id: "sec-general-network-profile",
         labelKey: "desk.secGeneralNetProfile",
@@ -129,6 +116,32 @@ export function buildDesktopSettingsOutline(
           id: "sec-general-web-state",
           labelKey: "desk.secWebLocalState",
           icon: "database",
+        });
+      }
+      return items;
+    }
+
+    case "shortcuts": {
+      if (flags.isNativeMobilePlatform) {
+        return [];
+      }
+      const items: SettingsOutlineItem[] = [
+        {
+          id: "sec-shortcuts-custom",
+          labelKey: "desk.secShortcutsCustom",
+          icon: "keyboard",
+        },
+        {
+          id: "sec-general-shortcuts",
+          labelKey: "desk.secGeneralShortcuts",
+          icon: "sliders",
+        },
+      ];
+      if (!flags.isWebRuntime) {
+        items.push({
+          id: "sec-general-bosskey",
+          labelKey: "desk.secGeneralBossKey",
+          icon: "eye-off",
         });
       }
       return items;
@@ -313,6 +326,7 @@ export function resolveActiveOutlineSection(
 
 const MENU_LABEL_KEYS: Record<SettingsOutlineMenuSection, string> = {
   general: "desk.gen",
+  shortcuts: "desk.shortcuts",
   private_net: "desk.net",
   security: "desk.sec",
   permissions: "desk.perm",
@@ -350,21 +364,32 @@ export function buildVisibleSettingsSearchCatalog(
   ];
 
   if (!flags.isNativeMobilePlatform) {
-    entries.push({
-      id: "sec-general-shortcuts",
-      menu: "general",
-      labelKey: "desk.secGeneralShortcuts",
-      keywordsKey: "desk.searchKwGeneralShortcuts",
-      icon: "keyboard",
-      keywords:
-        "minimap shortcut keymap modifier system keys trackpad gesture double tap esc spacebar hand pan",
-    });
+    entries.push(
+      {
+        id: "sec-shortcuts-custom",
+        menu: "shortcuts",
+        labelKey: "desk.secShortcutsCustom",
+        keywordsKey: "desk.searchKwShortcutsCustom",
+        icon: "keyboard",
+        keywords:
+          "custom shortcut hotkey fullscreen toggle topbar monitor mouse lock exit stage keybinding",
+      },
+      {
+        id: "sec-general-shortcuts",
+        menu: "shortcuts",
+        labelKey: "desk.secGeneralShortcuts",
+        keywordsKey: "desk.searchKwGeneralShortcuts",
+        icon: "sliders",
+        keywords:
+          "minimap shortcut keymap modifier system keys trackpad gesture double tap esc spacebar hand pan",
+      }
+    );
   }
 
   if (!flags.isNativeMobilePlatform && !flags.isWebRuntime) {
     entries.push({
       id: "sec-general-bosskey",
-      menu: "general",
+      menu: "shortcuts",
       labelKey: "desk.secGeneralBossKey",
       keywordsKey: "desk.searchKwGeneralBosskey",
       icon: "eye-off",

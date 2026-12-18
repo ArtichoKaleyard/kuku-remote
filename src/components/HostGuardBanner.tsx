@@ -4,10 +4,12 @@ import { Button } from "@/components/ui/button";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { capturePointerSafe, listenHostEvent as listen, remoteApi } from "../api/remote";
 import {
+  formatControllerActivityText,
   HOST_GUARD_COLLAPSE_RESIZE_GRACE_MS,
   resolveGuardCollapseFromViewport,
   resolveGuardCollapseOnStatusUpdate,
 } from "../utils/hostGuardCollapseState";
+export { formatControllerActivityText };
 import {
   HOST_GUARD_HIDE_PAUSE_BTN_STORAGE_KEY,
   HOST_GUARD_PREFS_EVENT,
@@ -33,67 +35,6 @@ function formatElapsedClock(connectedAtMs: number, nowMs: number): string {
     return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
   }
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-}
-
-export function formatControllerActivityText(
-  t: TranslateFn,
-  sess: ActiveControllerSessionView
-): string {
-  const rawDetail = (sess.last_activity_detail ?? "").trim();
-  const shortDetail = rawDetail ? rawDetail.split(/[\\/]/).pop() ?? rawDetail : "";
-  switch (sess.last_activity_kind) {
-    case "mouse_click":
-      return t("kuku.guardActMouseClick");
-    case "mouse_move":
-      return t("kuku.guardActMouseMove");
-    case "mouse_scroll":
-      return t("kuku.guardActMouseScroll");
-    case "keyboard_input":
-      return t("kuku.guardActKeyboard");
-    case "shortcut_combo":
-      return shortDetail
-        ? t("kuku.guardActShortcutWith", { key: shortDetail })
-        : t("kuku.guardActShortcut");
-    case "touch_control":
-      return t("kuku.guardActTouch");
-    case "system_nav":
-      return t("kuku.guardActNav");
-    case "gamepad_input":
-      return t("kuku.guardActGamepad");
-    case "clipboard_sync":
-      return t("kuku.guardActClipboard");
-    case "file_upload":
-      return shortDetail
-        ? t("kuku.guardActFileUploadWith", { name: shortDetail })
-        : t("kuku.guardActFileUpload");
-    case "apk_install":
-      return shortDetail
-        ? t("kuku.guardActApkInstallWith", { name: shortDetail })
-        : t("kuku.guardActApkInstall");
-    case "file_download":
-      return shortDetail
-        ? t("kuku.guardActFileDownloadWith", { name: shortDetail })
-        : t("kuku.guardActFileDownload");
-    case "launch_app":
-      return shortDetail
-        ? t("kuku.guardActLaunchAppWith", { name: shortDetail })
-        : t("kuku.guardActLaunchApp");
-    case "privacy_blackout":
-      return t("kuku.guardActBlackout");
-    case "terminal_open":
-    case "mcp_terminal_open":
-      return t("terminal.toolRemoteTerminal");
-    case "exec_command":
-    case "mcp_exec_command":
-      return shortDetail ? `CLI: ${shortDetail}` : "CLI";
-    case "mcp_screen_capture":
-    case "mcp_ui_tree":
-      return "MCP";
-    case "tcp_tunnel_open":
-      return t("portMapping.entryBtn");
-    default:
-      return t("kuku.guardActViewing");
-  }
 }
 
 function stripLeadingEmoji(text: string): string {

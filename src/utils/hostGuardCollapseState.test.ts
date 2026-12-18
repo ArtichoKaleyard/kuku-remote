@@ -17,6 +17,7 @@ const assert: NodeAssertStrict = (
 ).default;
 
 import {
+  formatControllerActivityText,
   HOST_GUARD_COLLAPSE_RESIZE_GRACE_MS,
   resolveGuardCollapseFromViewport,
   resolveGuardCollapseOnStatusUpdate,
@@ -124,5 +125,34 @@ await describe("hostGuardCollapseState reconciliation", async () => {
       nextCollapsed: true,
       nextCollapsePendingUntilMs: 0,
     });
+  });
+
+  await it("labels idle_connected sessions distinctly from live screen viewing", () => {
+    const t = (key: string) => `key:${key}`;
+    const idleText = formatControllerActivityText(t, {
+      session_id: "s-idle",
+      client_name: "Controller A",
+      client_platform: "windows",
+      peer_addr: "192.168.1.5",
+      is_relay: false,
+      is_lan: true,
+      connected_at_ms: 1000,
+      last_activity_kind: "idle_connected",
+      last_activity_at_ms: 2000,
+    });
+    assert.equal(idleText, "key:kuku.guardActIdleConnected");
+
+    const viewingText = formatControllerActivityText(t, {
+      session_id: "s-view",
+      client_name: "Controller B",
+      client_platform: "macos",
+      peer_addr: "192.168.1.6",
+      is_relay: false,
+      is_lan: true,
+      connected_at_ms: 1000,
+      last_activity_kind: "stream_view",
+      last_activity_at_ms: 2000,
+    });
+    assert.equal(viewingText, "key:kuku.guardActViewing");
   });
 });

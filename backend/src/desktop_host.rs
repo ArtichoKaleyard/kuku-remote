@@ -374,6 +374,46 @@ pub(crate) fn resolve_win_ccd_target_rel(min_rel: i32, max_rel: i32, target_perc
     ((best_idx as i32) - (summary.rec_idx as i32)).clamp(min_rel, max_rel)
 }
 
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn win_input_desktop_access_masks(write_access: bool) -> &'static [u32] {
+    if write_access {
+        // Prefer full access, then fall back to progressive minimal bind/input masks
+        // (`DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_HOOKCONTROL = 0x0089`,
+        // `DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS = 0x0081`) when Winlogon ACLs restrict GENERIC_ALL.
+        const WRITE_MASKS: [u32; 4] = [0x1000_0000, 0x01FF, 0x0089, 0x0081];
+        &WRITE_MASKS
+    } else {
+        // Querying desktop name only needs `DESKTOP_READOBJECTS (0x0001)` before wider fallbacks.
+        const READ_MASKS: [u32; 3] = [0x0001, 0x01FF, 0x1000_0000];
+        &READ_MASKS
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn should_emit_winlogon_click_wake_pulse(
+    is_system_worker: bool,
+    relative: bool,
+    btn_flags: u32,
+) -> bool {
+    const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+    is_system_worker && !relative && (btn_flags & MOUSEEVENTF_LEFTDOWN) != 0
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn should_respawn_bound_input_worker(
+    has_worker: bool,
+    bound_desktop: &str,
+    active_desktop: Option<&str>,
+) -> bool {
+    !has_worker
+        || bound_desktop.is_empty()
+        || active_desktop
+            .is_some_and(|d| !d.is_empty() && !bound_desktop.eq_ignore_ascii_case(d))
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DesktopInputState {
     pub last_buttons: u8,
@@ -2425,6 +2465,17 @@ pub fn shutdown_linux_portal_session() {
     }
 }
 
+pub fn linux_desktop_has_capture_capability() -> bool {
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        platform::linux_desktop_has_capture_capability()
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        true
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct CursorCloakReasons {
     explicit: bool,
@@ -4255,5 +4306,72 @@ mod tests {
         assert_eq!(right_g, 150);
         assert_eq!(out[2], 100);
         assert_eq!(out[3], 255);
+    }
+
+    #[test]
+    fn windows_lockscreen_input_helpers_cover_fallback_masks_pulse_and_respawn() {
+        let write_masks = super::win_input_desktop_access_masks(true);
+        assert_eq!(write_masks, &[0x1000_0000, 0x01FF, 0x0089, 0x0081]);
+        let read_masks = super::win_input_desktop_access_masks(false);
+        assert_eq!(read_masks, &[0x0001, 0x01FF, 0x1000_0000]);
+
+        const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+        const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+        assert!(super::should_emit_winlogon_click_wake_pulse(
+            true,
+            false,
+            MOUSEEVENTF_LEFTDOWN
+        ));
+        assert!(!super::should_emit_winlogon_click_wake_pulse(
+            true,
+            true,
+            MOUSEEVENTF_LEFTDOWN
+        ));
+        assert!(!super::should_emit_winlogon_click_wake_pulse(
+            true,
+            false,
+            MOUSEEVENTF_LEFTUP
+        ));
+        assert!(!super::should_emit_winlogon_click_wake_pulse(
+            true,
+            false,
+            0
+        ));
+        assert!(!super::should_emit_winlogon_click_wake_pulse(
+            false,
+            false,
+            MOUSEEVENTF_LEFTDOWN
+        ));
+
+        assert!(super::should_respawn_bound_input_worker(
+            false,
+            "Winlogon",
+            Some("Winlogon")
+        ));
+        assert!(super::should_respawn_bound_input_worker(
+            true,
+            "",
+            Some("Winlogon")
+        ));
+        assert!(super::should_respawn_bound_input_worker(
+            true,
+            "Default",
+            Some("Winlogon")
+        ));
+        assert!(super::should_respawn_bound_input_worker(
+            true,
+            "Winlogon",
+            Some("Default")
+        ));
+        assert!(!super::should_respawn_bound_input_worker(
+            true,
+            "Winlogon",
+            Some("winlogon")
+        ));
+        assert!(!super::should_respawn_bound_input_worker(
+            true,
+            "Winlogon",
+            None
+        ));
     }
 }

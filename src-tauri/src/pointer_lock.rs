@@ -74,6 +74,19 @@ pub(crate) fn accumulate_macos_relative_delta(
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn resolve_macos_relative_buttons(hw_buttons: u8, js_buttons: u8) -> u8 {
+    let hw = hw_buttons & 0x1f;
+    let js = js_buttons & 0x1f;
+    if hw == 0 {
+        return 0;
+    }
+    if hw == 0x01 && js == 0x02 {
+        return 0x02;
+    }
+    hw
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use std::ffi::c_void;
@@ -117,6 +130,8 @@ mod imp {
     static MAC_REL_DISPATCH: OnceLock<Mutex<Option<MacRelDispatch>>> = OnceLock::new();
     static MAC_REL_MONITOR_ACTIVE: AtomicBool = AtomicBool::new(false);
     static MAC_REL_ACTIVE_BUTTONS: AtomicU8 = AtomicU8::new(0);
+    static MAC_REL_HW_BUTTONS: AtomicU8 = AtomicU8::new(0);
+    static MAC_REL_LAST_SENT_BUTTONS: AtomicU8 = AtomicU8::new(0);
 
     fn saved_pos_slot() -> &'static Mutex<Option<(f64, f64)>> {
         SAVED_ENTRY_POS.get_or_init(|| Mutex::new(None))
@@ -126,30 +141,50 @@ mod imp {
         MAC_REL_DISPATCH.get_or_init(|| Mutex::new(None))
     }
 
-    extern "C" fn on_macos_rel_mouse_delta(dx: f64, dy: f64) {
+    extern "C" fn on_macos_rel_mouse_delta(
+        dx: f64,
+        dy: f64,
+        hw_buttons: u8,
+        is_button_edge: u8,
+    ) {
         if !super::POINTER_LOCKED.load(Ordering::Acquire) {
             return;
         }
-        let dispatch_pair = {
+        let clean_hw = hw_buttons & 0x1f;
+        MAC_REL_HW_BUTTONS.store(clean_hw, Ordering::Release);
+        let js_buttons = MAC_REL_ACTIVE_BUTTONS.load(Ordering::Acquire);
+        let effective_buttons = super::resolve_macos_relative_buttons(clean_hw, js_buttons);
+
+        let (client_only, dispatch_pair) = {
             let Ok(mut guard) = mac_rel_dispatch_slot().lock() else {
                 return;
             };
             let Some(st) = guard.as_mut() else {
                 return;
             };
-            super::accumulate_macos_relative_delta(
-                dx,
-                dy,
-                st.scale_factor,
-                st.pointer_speed,
-                &mut st.rem_x,
-                &mut st.rem_y,
-            )
-            .map(|(ix, iy)| (Arc::clone(&st.client), ix, iy))
+            let delta = if is_button_edge == 0 || dx != 0.0 || dy != 0.0 {
+                super::accumulate_macos_relative_delta(
+                    dx,
+                    dy,
+                    st.scale_factor,
+                    st.pointer_speed,
+                    &mut st.rem_x,
+                    &mut st.rem_y,
+                )
+                .map(|(ix, iy)| (Arc::clone(&st.client), ix, iy))
+            } else {
+                None
+            };
+            (Arc::clone(&st.client), delta)
         };
         if let Some((client, ix, iy)) = dispatch_pair {
-            let buttons = MAC_REL_ACTIVE_BUTTONS.load(Ordering::Acquire);
-            let _ = client.send_pointer_mouse(true, buttons, ix, iy);
+            MAC_REL_LAST_SENT_BUTTONS.store(effective_buttons, Ordering::Release);
+            let _ = client.send_pointer_mouse(true, effective_buttons, ix, iy);
+        } else {
+            let prev = MAC_REL_LAST_SENT_BUTTONS.swap(effective_buttons, Ordering::AcqRel);
+            if effective_buttons != prev {
+                let _ = client_only.send_pointer_mouse(true, effective_buttons, 0, 0);
+            }
         }
     }
 
@@ -161,6 +196,8 @@ mod imp {
         let Some(client) = client else {
             MAC_REL_MONITOR_ACTIVE.store(false, Ordering::Release);
             MAC_REL_ACTIVE_BUTTONS.store(0, Ordering::Release);
+            MAC_REL_HW_BUTTONS.store(0, Ordering::Release);
+            MAC_REL_LAST_SENT_BUTTONS.store(0, Ordering::Release);
             if let Ok(mut guard) = mac_rel_dispatch_slot().lock() {
                 *guard = None;
             }
@@ -171,6 +208,8 @@ mod imp {
         };
         if !MAC_REL_MONITOR_ACTIVE.load(Ordering::Acquire) {
             MAC_REL_ACTIVE_BUTTONS.store(0, Ordering::Release);
+            MAC_REL_HW_BUTTONS.store(0, Ordering::Release);
+            MAC_REL_LAST_SENT_BUTTONS.store(0, Ordering::Release);
         }
         if let Ok(mut guard) = mac_rel_dispatch_slot().lock() {
             *guard = Some(MacRelDispatch {
@@ -209,8 +248,17 @@ mod imp {
             && MAC_REL_MONITOR_ACTIVE.load(Ordering::Acquire)
     }
 
-    pub fn note_macos_relative_buttons(buttons: u8) {
-        MAC_REL_ACTIVE_BUTTONS.store(buttons, Ordering::Release);
+    pub fn note_macos_relative_buttons(buttons: u8) -> u8 {
+        let clean_js = buttons & 0x1f;
+        MAC_REL_ACTIVE_BUTTONS.store(clean_js, Ordering::Release);
+        let eff = if is_native_relative_delta_active() {
+            let hw = MAC_REL_HW_BUTTONS.load(Ordering::Acquire);
+            super::resolve_macos_relative_buttons(hw, clean_js)
+        } else {
+            clean_js
+        };
+        MAC_REL_LAST_SENT_BUTTONS.store(eff, Ordering::Release);
+        eff
     }
 
     fn current_quartz_mouse_pos() -> Option<(f64, f64)> {
@@ -279,6 +327,8 @@ mod imp {
         super::POINTER_LOCKED.store(false, Ordering::Release);
         MAC_REL_MONITOR_ACTIVE.store(false, Ordering::Release);
         MAC_REL_ACTIVE_BUTTONS.store(0, Ordering::Release);
+        MAC_REL_HW_BUTTONS.store(0, Ordering::Release);
+        MAC_REL_LAST_SENT_BUTTONS.store(0, Ordering::Release);
         if let Ok(mut guard) = mac_rel_dispatch_slot().lock() {
             *guard = None;
         }
@@ -687,7 +737,9 @@ pub fn is_native_relative_delta_active() -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn note_macos_relative_buttons(_buttons: u8) {}
+pub fn note_macos_relative_buttons(buttons: u8) -> u8 {
+    buttons & 0x1f
+}
 
 #[cfg(test)]
 mod tests {
@@ -746,6 +798,18 @@ mod tests {
         );
         assert!((rem_x - 0.5).abs() < 1e-9);
         assert!((rem_y + 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn macos_relative_button_resolution_preserves_hardware_holds_and_chords() {
+        // Stale JS (0) while hardware holds Left (0x01), Right (0x02), or Left+Right (0x03)
+        assert_eq!(resolve_macos_relative_buttons(0x01, 0x00), 0x01);
+        assert_eq!(resolve_macos_relative_buttons(0x02, 0x00), 0x02);
+        assert_eq!(resolve_macos_relative_buttons(0x03, 0x01), 0x03);
+        // Hardware release back to 0 overrides stale JS bits
+        assert_eq!(resolve_macos_relative_buttons(0x00, 0x03), 0x00);
+        // Software right-click mode remapping physical Left -> Right is preserved
+        assert_eq!(resolve_macos_relative_buttons(0x01, 0x02), 0x02);
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]

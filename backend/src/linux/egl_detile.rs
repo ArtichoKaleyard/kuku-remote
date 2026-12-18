@@ -977,6 +977,13 @@ impl EglContextState {
         if fd < 0 {
             return None;
         }
+        if std::path::Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("card"))
+        {
+            super::drm_capture::drop_drm_master_best_effort(fd, path);
+        }
         let dev = unsafe { gbm_create(fd) };
         if dev.is_null() {
             unsafe { libc::close(fd) };

@@ -154,6 +154,15 @@ import {
   type SettingsSearchResult,
 } from "../utils/settingsOutline";
 import {
+  captureCustomShortcutFromEvent,
+  CUSTOM_STAGE_SHORTCUT_ACTIONS,
+  DEFAULT_CUSTOM_STAGE_SHORTCUTS,
+  findCustomShortcutConflict,
+  formatCustomShortcutForDisplay,
+  hasCustomStageShortcutChanges,
+  type CustomStageShortcutAction,
+} from "../utils/customShortcuts";
+import {
   HOST_GUARD_HIDE_PAUSE_BTN_STORAGE_KEY,
   HOST_GUARD_PREFS_EVENT,
   HOST_GUARD_PREFS_LOCAL_EVENT,
@@ -167,6 +176,7 @@ export type SettingsMenuSection =
   | "private_net"
   | "security"
   | "permissions"
+  | "shortcuts"
   | "general"
   | "about";
 
@@ -634,8 +644,13 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   } = props;
 
   const cloudEnabled = CLOUD_COMPILED_IN && isCloudEnabled(flavorInfo);
+  const isNativeMobilePlatform = isMobileClientPlatform(flavorInfo);
   const safeInitialMenu =
-    initialMenuSection === "account" && !cloudEnabled ? "private_net" : initialMenuSection;
+    initialMenuSection === "account" && !cloudEnabled
+      ? "private_net"
+      : initialMenuSection === "shortcuts" && isNativeMobilePlatform
+      ? "general"
+      : initialMenuSection;
   const [activeMenu, setActiveMenu] = useState<SettingsMenuSection>(safeInitialMenu);
   const [addSelfHostedModalOpen, setAddSelfHostedModalOpen] = useState(false);
   const [importRelayModalOpen, setImportRelayModalOpen] = useState(false);
@@ -664,6 +679,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     isMobile && props.initialMenuSection
       ? props.initialMenuSection === "account" && !cloudEnabled
         ? "private_net"
+        : props.initialMenuSection === "shortcuts" && isNativeMobilePlatform
+        ? "general"
         : props.initialMenuSection
       : null
   );
@@ -852,6 +869,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [bossKeyStatus, setBossKeyStatus] = useState<BossKeyStatusView | null>(null);
   const [bossKeyRecording, setBossKeyRecording] = useState(false);
   const bossKeyRecordingRef = useRef(false);
+  const [recordingCustomAction, setRecordingCustomAction] =
+    useState<CustomStageShortcutAction | null>(null);
+  const recordingCustomActionRef = useRef<CustomStageShortcutAction | null>(null);
+  recordingCustomActionRef.current = recordingCustomAction;
+  const [customShortcutFeedback, setCustomShortcutFeedback] = useState<string | null>(null);
   const [customP2pPortDraft, setCustomP2pPortDraft] = useState("");
   const [externalWanHostDraft, setExternalWanHostDraft] = useState("");
   const [externalWanPortDraft, setExternalWanPortDraft] = useState("");
@@ -1023,8 +1045,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     setHideDockWhenInTray(Boolean(prefs.hide_dock_when_in_tray ?? false));
   }, []);
 
-  const isNativeMobilePlatform = isMobileClientPlatform(flavorInfo);
-
   const refreshBossKeyStatus = useCallback(() => {
     if (isNativeMobilePlatform || isWebControllerRuntime()) return;
     void remoteApi
@@ -1046,21 +1066,30 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   }, [applyUiPrefsToState, refreshBossKeyStatus]);
 
   useEffect(() => {
-    if (activeMenu === "general") {
+    if (activeMenu === "shortcuts") {
       refreshBossKeyStatus();
-    } else if (bossKeyRecordingRef.current) {
-      bossKeyRecordingActive = false;
-      bossKeyRecordingRef.current = false;
-      setBossKeyRecording(false);
-      void remoteApi.setBossKeyRecording(false).catch(() => {});
+    } else {
+      if (bossKeyRecordingRef.current) {
+        bossKeyRecordingActive = false;
+        bossKeyRecordingRef.current = false;
+        setBossKeyRecording(false);
+        void remoteApi.setBossKeyRecording(false).catch(() => {});
+      }
+      if (recordingCustomActionRef.current !== null) {
+        recordingCustomActionRef.current = null;
+        setRecordingCustomAction(null);
+        setCustomShortcutFeedback(null);
+        void remoteApi.setBossKeyRecording(false).catch(() => {});
+      }
     }
   }, [activeMenu, refreshBossKeyStatus]);
 
   useEffect(() => {
     return () => {
-      if (bossKeyRecordingRef.current) {
+      if (bossKeyRecordingRef.current || recordingCustomActionRef.current !== null) {
         bossKeyRecordingActive = false;
         bossKeyRecordingRef.current = false;
+        recordingCustomActionRef.current = null;
         void remoteApi.setBossKeyRecording(false).catch(() => {});
       }
     };
@@ -1190,7 +1219,38 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     [applyUiPrefsToState, onShowToast, refreshBossKeyStatus]
   );
 
+  const handleStopCustomShortcutRecording = useCallback(() => {
+    if (recordingCustomActionRef.current === null) return;
+    recordingCustomActionRef.current = null;
+    setRecordingCustomAction(null);
+    if (!bossKeyRecordingRef.current && !isWebControllerRuntime()) {
+      void remoteApi.setBossKeyRecording(false).catch(() => {});
+    }
+  }, []);
+
+  const handleStartCustomShortcutRecording = useCallback(
+    (action: CustomStageShortcutAction) => {
+      if (bossKeyRecordingRef.current) {
+        bossKeyRecordingActive = false;
+        bossKeyRecordingRef.current = false;
+        setBossKeyRecording(false);
+      }
+      recordingCustomActionRef.current = action;
+      setRecordingCustomAction(action);
+      setCustomShortcutFeedback(null);
+      if (!isWebControllerRuntime()) {
+        void remoteApi.setBossKeyRecording(true).catch(() => {});
+      }
+    },
+    []
+  );
+
   const handleStartBossKeyRecording = useCallback(() => {
+    if (recordingCustomActionRef.current !== null) {
+      recordingCustomActionRef.current = null;
+      setRecordingCustomAction(null);
+      setCustomShortcutFeedback(null);
+    }
     bossKeyRecordingActive = true;
     bossKeyRecordingRef.current = true;
     setBossKeyRecording(true);
@@ -1707,6 +1767,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       key: "general",
       label: t("mobile.settingsMenuGeneral"),
     },
+    ...(!isNativeMobilePlatform
+      ? [
+          {
+            key: "shortcuts" as const,
+            label: t("mobile.settingsMenuShortcuts"),
+          },
+        ]
+      : []),
     {
       key: "private_net",
       label: t("mobile.settingsMenuPrivateNet"),
@@ -1741,6 +1809,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     private_net: t("desk.net"),
     security: t("desk.sec"),
     permissions: t("desk.perm"),
+    shortcuts: t("desk.shortcuts"),
     general: t("desk.gen"),
     about: t("desk.about"),
   };
@@ -1804,6 +1873,106 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const updateStagePrefs = useCallback((patch: Partial<StageShortcutPreferences>) => {
     setStagePrefs((prev) => saveStageShortcutPreferences({ ...prev, ...patch }));
   }, []);
+
+  useEffect(() => {
+    if (recordingCustomAction === null) return;
+    const isMacDisplay =
+      desktopPermissions?.platform === "macos" ||
+      flavorInfo?.os_platform === "macos" ||
+      isLocalMacClient();
+    const actionLabelMap: Record<CustomStageShortcutAction, string> = {
+      toggleFullscreen: t("shortcutsPage.actionToggleFullscreenTitle"),
+      toggleTopBarLock: t("shortcutsPage.actionToggleTopBarLockTitle"),
+      cycleMonitor: t("shortcutsPage.actionCycleMonitorTitle"),
+      toggleMouseLock: t("shortcutsPage.actionToggleMouseLockTitle"),
+      exitStage: t("shortcutsPage.actionExitStageTitle"),
+    };
+    const handler = (ev: KeyboardEvent) => {
+      const targetAction = recordingCustomActionRef.current;
+      if (!targetAction) return;
+      ev.preventDefault();
+      ev.stopImmediatePropagation();
+
+      const res = captureCustomShortcutFromEvent(ev);
+      if (res.status === "ignore") {
+        return;
+      }
+      if (res.status === "cancel") {
+        handleStopCustomShortcutRecording();
+        return;
+      }
+      if (res.status === "clear") {
+        updateStagePrefs({
+          customShortcuts: {
+            ...stagePrefs.customShortcuts,
+            [targetAction]: "",
+          },
+        });
+        setCustomShortcutFeedback(null);
+        handleStopCustomShortcutRecording();
+        onShowToast?.(t("shortcutsPage.clearedToast"));
+        return;
+      }
+      if (res.status === "error") {
+        const msg =
+          res.code === "requires_modifier"
+            ? t("shortcutsPage.errRequiresModifier")
+            : res.code === "reserved_os_shortcut"
+            ? t("shortcutsPage.errReservedOs")
+            : t("shortcutsPage.errUnsupportedKey");
+        setCustomShortcutFeedback(msg);
+        onShowToast?.(msg);
+        return;
+      }
+
+      const conflict = findCustomShortcutConflict(
+        targetAction,
+        res.shortcut,
+        stagePrefs.customShortcuts,
+        !isWebControllerRuntime() && bossKeyEnabled ? bossKeyShortcut : null
+      );
+      if (conflict) {
+        const msg =
+          conflict.kind === "boss_key"
+            ? t("shortcutsPage.errConflictBossKey")
+            : t("shortcutsPage.errConflictAction", {
+                action: actionLabelMap[conflict.action],
+              });
+        setCustomShortcutFeedback(msg);
+        onShowToast?.(msg);
+        return;
+      }
+
+      updateStagePrefs({
+        customShortcuts: {
+          ...stagePrefs.customShortcuts,
+          [targetAction]: res.shortcut,
+        },
+      });
+      setCustomShortcutFeedback(null);
+      handleStopCustomShortcutRecording();
+      onShowToast?.(
+        t("shortcutsPage.savedToast", {
+          shortcut: formatCustomShortcutForDisplay(res.shortcut, isMacDisplay),
+        })
+      );
+    };
+    window.addEventListener("keydown", handler, true);
+    return () => {
+      window.removeEventListener("keydown", handler, true);
+    };
+  }, [
+    bossKeyEnabled,
+    bossKeyShortcut,
+    desktopPermissions?.platform,
+    flavorInfo?.os_platform,
+    handleStopCustomShortcutRecording,
+    onShowToast,
+    recordingCustomAction,
+    stagePrefs.customShortcuts,
+    t,
+    updateStagePrefs,
+  ]);
 
   const settingsScrollRef = useRef<HTMLDivElement | null>(null);
   const scrollLockUntilRef = useRef<number>(0);
@@ -9939,638 +10108,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   })()}
                 </Card>
 
-                {!isNativeMobilePlatform && (
-                <Card
-                  id="sec-general-shortcuts"
-                  data-settings-anchor="sec-general-shortcuts"
-                  data-flash={flashingAnchor === "sec-general-shortcuts" ? "true" : undefined}
-                  className="overflow-visible p-5 shadow-none"
-                  style={{ display: "flex", flexDirection: "column", gap: 12 }}
-                >
-                  <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
-                    {t("stage.shortcutPrefsTitle")}
-                  </div>
-
-                  {(() => {
-                    const isMacLocalClient =
-                      isMacDesktop ||
-                      isIosMobile ||
-                      (!isWinDesktop && !isLinuxDesktop && isLocalMacClient());
-                    if (isMacLocalClient) {
-                      return (
-                        <div
-                          style={{
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: 7,
-                            padding: "9px 10px",
-                            borderRadius: 9,
-                            background: "var(--bg-elevated)",
-                            border: "1px solid var(--border-subtle)",
-                          }}
-                        >
-                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                            {t("stage.prefMacWinKeymapTitle")}
-                          </div>
-                          <div
-                            style={{
-                              display: "flex",
-                              gap: 4,
-                              padding: 3,
-                              borderRadius: 8,
-                              background: "var(--bg-muted, rgba(128,128,128,0.12))",
-                            }}
-                          >
-                            {(
-                              [
-                                {
-                                  mode: "smart_hybrid" as MacWinKeymapMode,
-                                  label: t("stage.prefMacWinKeymapHybrid"),
-                                },
-                                {
-                                  mode: "direct" as MacWinKeymapMode,
-                                  label: t("stage.prefMacWinKeymapDirect"),
-                                },
-                                {
-                                  mode: "swap_cmd_ctrl" as MacWinKeymapMode,
-                                  label: t("stage.prefMacWinKeymapSwap"),
-                                },
-                              ] as const
-                            ).map((opt) => {
-                              const active = stagePrefs.macWinKeymapMode === opt.mode;
-                              return (
-                                <Button
-                                  key={opt.mode}
-                                  type="button"
-                                  aria-pressed={active} variant="ghost" size="sm" className="ku-pref-choice"
-                                  onClick={() => {
-                                    triggerHapticSafe("light");
-                                    updateStagePrefs({ macWinKeymapMode: opt.mode });
-                                  }}
-                                >
-                                  {opt.label}
-                                </Button>
-                              );
-                            })}
-                          </div>
-                          <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
-                            {t(
-                              stagePrefs.macWinKeymapMode === "smart_hybrid"
-                                ? "stage.prefMacWinKeymapHybridHint"
-                                : stagePrefs.macWinKeymapMode === "swap_cmd_ctrl"
-                                ? "stage.prefMacWinKeymapSwapHint"
-                                : "stage.prefMacWinKeymapDirectHint"
-                            )}
-                          </div>
-                        </div>
-                      );
-                    }
-                    const curWinToMacMap: WinToMacModifierMap = stagePrefs.winToMacModifierMap;
-                    const activePreset = detectWinToMacModifierPreset(curWinToMacMap);
-                    const hasDuplicates = hasDuplicateWinToMacModifierTargets(curWinToMacMap);
-                    const presetBadgeKey =
-                      activePreset === "default"
-                        ? "stage.prefWinToMacBadgeDefault"
-                        : activePreset === "physical_mac"
-                        ? "stage.prefWinToMacBadgePhysical"
-                        : activePreset === "direct"
-                        ? "stage.prefWinToMacBadgeDirect"
-                        : "stage.prefWinToMacBadgeCustom";
-                    const activeHintKey =
-                      activePreset === "default"
-                        ? "stage.prefWinToMacHintDefault"
-                        : activePreset === "physical_mac"
-                        ? "stage.prefWinToMacHintPhysical"
-                        : activePreset === "direct"
-                        ? "stage.prefWinToMacHintDirect"
-                        : "stage.prefWinToMacHintCustom";
-                    const macTargetOptions: ReadonlyArray<{
-                      target: MacModifierTarget;
-                      label: string;
-                    }> = [
-                      { target: "control", label: t("stage.prefWinToMacTargetControl") },
-                      { target: "option", label: t("stage.prefWinToMacTargetOption") },
-                      { target: "command", label: t("stage.prefWinToMacTargetCommand") },
-                    ];
-                    const physicalRows: ReadonlyArray<{
-                      key: keyof WinToMacModifierMap;
-                      keyLabel: string;
-                      posHint: string;
-                    }> = [
-                      {
-                        key: "ctrl",
-                        keyLabel: "Ctrl",
-                        posHint: t("stage.prefWinToMacPosLeft"),
-                      },
-                      {
-                        key: "meta",
-                        keyLabel: "Win",
-                        posHint: t("stage.prefWinToMacPosMiddle"),
-                      },
-                      {
-                        key: "alt",
-                        keyLabel: "Alt",
-                        posHint: t("stage.prefWinToMacPosSpace"),
-                      },
-                    ];
-                    return (
-                      <div
-                        style={{
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 8,
-                          padding: "9px 10px",
-                          borderRadius: 9,
-                          background: "var(--bg-elevated)",
-                          border: "1px solid var(--border-subtle)",
-                        }}
-                      >
-                        <div
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 8,
-                            flexWrap: "wrap",
-                          }}
-                        >
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                            <span style={{ fontSize: 12.5, fontWeight: 600 }}>
-                              {t("stage.prefWinToMacKeymapTitle")}
-                            </span>
-                            <Badge variant="secondary" style={{ fontSize: 10, padding: "1px 6px", lineHeight: 1.25 }}>
-                              {t(presetBadgeKey)}
-                            </Badge>
-                          </div>
-                          {activePreset !== "default" && (
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="xs"
-                              onClick={() => {
-                                triggerHapticSafe("light");
-                                updateStagePrefs({
-                                  winToMacModifierMap: { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP },
-                                });
-                              }}
-                            >
-                              {t("stage.prefWinToMacResetBtn")}
-                            </Button>
-                          )}
-                        </div>
-
-                        <div
-                          style={{
-                            display: "flex",
-                            flexWrap: "wrap",
-                            gap: 4,
-                            padding: 3,
-                            borderRadius: 8,
-                            background: "var(--bg-muted, rgba(128,128,128,0.12))",
-                          }}
-                        >
-                          {(
-                            [
-                              {
-                                preset: "default" as const,
-                                label: t("stage.prefWinToMacPresetDefault"),
-                              },
-                              {
-                                preset: "physical_mac" as const,
-                                label: t("stage.prefWinToMacPresetPhysical"),
-                              },
-                              {
-                                preset: "direct" as const,
-                                label: t("stage.prefWinToMacPresetDirect"),
-                              },
-                            ] as const
-                          ).map((opt) => {
-                            const active = activePreset === opt.preset;
-                            return (
-                              <Button
-                                key={opt.preset}
-                                type="button"
-                                aria-pressed={active}
-                                variant="ghost"
-                                size="sm"
-                                className="ku-pref-choice"
-                                onClick={() => {
-                                  triggerHapticSafe("light");
-                                  updateStagePrefs({
-                                    winToMacModifierMap: { ...WIN_TO_MAC_MODIFIER_PRESETS[opt.preset] },
-                                  });
-                                }}
-                              >
-                                {opt.label}
-                              </Button>
-                            );
-                          })}
-                        </div>
-
-                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                          {physicalRows.map((row) => {
-                            const currentTarget = curWinToMacMap[row.key];
-                            return (
-                              <div
-                                key={row.key}
-                                style={{
-                                  display: "flex",
-                                  alignItems: "center",
-                                  justifyContent: "space-between",
-                                  gap: 8,
-                                  flexWrap: "wrap",
-                                }}
-                              >
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    gap: 6,
-                                    minWidth: 120,
-                                  }}
-                                >
-                                  <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-strong)" }}>
-                                    {row.keyLabel}
-                                  </span>
-                                  <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                    {row.posHint}
-                                  </span>
-                                  <span style={{ fontSize: 11, color: "var(--text-muted)" }}>→</span>
-                                </div>
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    flex: 1,
-                                    minWidth: 230,
-                                    gap: 4,
-                                    padding: 2,
-                                    borderRadius: 7,
-                                    background: "var(--bg-muted, rgba(128,128,128,0.10))",
-                                  }}
-                                >
-                                  {macTargetOptions.map((opt) => {
-                                    const selected = currentTarget === opt.target;
-                                    return (
-                                      <Button
-                                        key={opt.target}
-                                        type="button"
-                                        aria-pressed={selected}
-                                        variant="ghost"
-                                        size="xs"
-                                        className="ku-pref-choice"
-                                        onClick={() => {
-                                          triggerHapticSafe("light");
-                                          updateStagePrefs({
-                                            winToMacModifierMap: {
-                                              ...curWinToMacMap,
-                                              [row.key]: opt.target,
-                                            },
-                                          });
-                                        }}
-                                      >
-                                        {opt.label}
-                                      </Button>
-                                    );
-                                  })}
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-
-                        {hasDuplicates && (
-                          <div style={{ fontSize: 11, color: "#d97706", lineHeight: 1.4 }}>
-                            {t("stage.prefWinToMacDuplicateWarn")}
-                          </div>
-                        )}
-
-                        <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
-                          {t(activeHintKey)}
-                        </div>
-                      </div>
-                    );
-                  })()}
-
-                  <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
-                    {!isWebControllerRuntime() && (
-                      <label style={desktopToggleTileStyle}>
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                            {t("stage.prefSystemKeyGrabTitle")}
-                          </div>
-                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                            {t("stage.prefSystemKeyGrabDesc")}
-                          </div>
-                        </div>
-                        <Switch
-                          checked={stagePrefs.captureSystemShortcuts}
-                          onCheckedChange={(checked) =>
-                            updateStagePrefs({ captureSystemShortcuts: checked })
-                          }
-                        />
-                      </label>
-                    )}
-
-                    {!isWebControllerRuntime() && (
-                      <label
-                        style={{
-                          ...desktopToggleTileStyle,
-                          opacity: stagePrefs.captureSystemShortcuts ? 1 : 0.55,
-                          cursor: stagePrefs.captureSystemShortcuts ? "pointer" : "not-allowed",
-                        }}
-                      >
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                            {t("stage.prefCaptureBareModifiersTitle")}
-                          </div>
-                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                            {t("stage.prefCaptureBareModifiersDesc")}
-                          </div>
-                        </div>
-                        <Switch
-                          checked={Boolean(stagePrefs.captureBareModifiers)}
-                          disabled={!stagePrefs.captureSystemShortcuts}
-                          onCheckedChange={(checked) =>
-                            updateStagePrefs({ captureBareModifiers: checked })
-                          }
-                        />
-                      </label>
-                    )}
-
-                    <label style={desktopToggleTileStyle}>
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                          {t("stage.prefTrackpadPassthroughTitle")}
-                        </div>
-                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                          {t("stage.prefTrackpadPassthroughDesc")}
-                        </div>
-                      </div>
-                      <Switch
-                        checked={stagePrefs.trackpadGesturePassthrough}
-                        onCheckedChange={(checked) =>
-                          updateStagePrefs({ trackpadGesturePassthrough: checked })
-                        }
-                      />
-                    </label>
-
-                    <label style={desktopToggleTileStyle}>
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                          {t("stage.prefDoubleTapCtrlTitle")}
-                        </div>
-                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                          {t("stage.prefDoubleTapCtrlDesc")}
-                        </div>
-                      </div>
-                      <Switch
-                        checked={stagePrefs.doubleTapCtrlUnlock}
-                        onCheckedChange={(checked) => updateStagePrefs({ doubleTapCtrlUnlock: checked })}
-                      />
-                    </label>
-
-                    <label style={desktopToggleTileStyle}>
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                          {t("stage.prefDoubleTapEscTitle")}
-                        </div>
-                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                          {t("stage.prefDoubleTapEscDesc")}
-                        </div>
-                      </div>
-                      <Switch
-                        checked={stagePrefs.doubleTapEscExit}
-                        onCheckedChange={(checked) => updateStagePrefs({ doubleTapEscExit: checked })}
-                      />
-                    </label>
-                  </div>
-
-                  <div
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 5,
-                      padding: "8px 10px",
-                      borderRadius: 9,
-                      background: "var(--bg-elevated)",
-                      border: "1px solid var(--border-subtle)",
-                    }}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                      <span style={{ fontSize: 12, fontWeight: 600 }}>
-                        {t("stage.prefDoubleTapIntervalLabel")}
-                      </span>
-                      <span style={{ fontSize: 11.5, fontVariantNumeric: "tabular-nums", color: "var(--accent-text)", fontWeight: 700 }}>
-                        {stagePrefs.doubleTapIntervalMs} ms
-                      </span>
-                    </div>
-                    <Slider
-                      aria-label={t("stage.prefDoubleTapIntervalLabel")}
-                      min={200}
-                      max={500}
-                      step={10}
-                      value={[stagePrefs.doubleTapIntervalMs]}
-                      onValueChange={([next]) =>
-                        updateStagePrefs({
-                          doubleTapIntervalMs: next,
-                          customIntervalAdjusted: true,
-                        })
-                      }
-                      style={{ width: "100%" }}
-                    />
-                  </div>
-
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("stage.prefSpaceHandPanTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {t("stage.prefSpaceHandPanDesc")}
-                      </div>
-                    </div>
-                    <Switch
-                      checked={stagePrefs.spacebarHandPan}
-                      onCheckedChange={(checked) => updateStagePrefs({ spacebarHandPan: checked })}
-                    />
-                  </label>
-                </Card>
-                )}
-
-                {!isNativeMobilePlatform && !isWebControllerRuntime() && (
-                  <Card
-                    id="sec-general-bosskey"
-                    data-settings-anchor="sec-general-bosskey"
-                    data-flash={flashingAnchor === "sec-general-bosskey" ? "true" : undefined}
-                    className="overflow-visible p-5 shadow-none"
-                    style={{ display: "flex", flexDirection: "column", gap: 11 }}
-                  >
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-                          <EyeOff size={15} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                              <span style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
-                                {t("bossKey.sectionTitle")}
-                              </span>
-                              {bossKeyEnabled && bossKeyStatus && (
-                                <Badge variant={bossKeyStatus.registered ? "secondary" : "destructive"}>
-                                  {bossKeyStatus.registered
-                                    ? t("bossKey.statusActive")
-                                    : bossKeyStatus.errorCode === "hotkey_conflict"
-                                    ? t("bossKey.statusConflict")
-                                    : bossKeyStatus.errorCode === "wayland_unsupported"
-                                    ? t("bossKey.statusWayland")
-                                    : t("bossKey.statusInactive")}
-                                </Badge>
-                              )}
-                            </div>
-                            <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                              {t("bossKey.sectionDesc")}
-                            </div>
-                          </div>
-                        </div>
-                        <Switch
-                          checked={bossKeyEnabled}
-                          onCheckedChange={(checked) =>
-                            void handleSaveBossKeyPrefs({ bossKeyEnabled: checked })
-                          }
-                        />
-                      </div>
-
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 10,
-                          flexWrap: "wrap",
-                          padding: "9px 11px",
-                          borderRadius: 9,
-                          background: "var(--bg-elevated)",
-                          border: "1px solid var(--border-subtle)",
-                        }}
-                      >
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                            {t("bossKey.shortcutLabel")}
-                          </div>
-                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                            {bossKeyRecording
-                              ? t("bossKey.recorderPrompt")
-                              : t("bossKey.recorderIdleHint")}
-                          </div>
-                        </div>
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                          <Button
-                            type="button"
-                            variant={bossKeyRecording ? "default" : "outline"}
-                            size="sm"
-                            style={{
-                              minWidth: 148,
-                              fontFamily: "ui-monospace, SFMono-Regular, monospace",
-                            }}
-                            onClick={(e) => {
-                              if (bossKeyRecording) {
-                                handleStopBossKeyRecording();
-                              } else {
-                                e.currentTarget.focus();
-                                handleStartBossKeyRecording();
-                              }
-                            }}
-                            onBlur={() => handleStopBossKeyRecording()}
-                          >
-                            {bossKeyRecording
-                              ? t("bossKey.recorderListening")
-                              : bossKeyStatus?.shortcut || bossKeyShortcut}
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            disabled={
-                              !bossKeyEnabled ||
-                              (bossKeyStatus != null && !bossKeyStatus.registered)
-                            }
-                            onClick={() => {
-                              void remoteApi.triggerBossKey().catch(() => {});
-                            }}
-                          >
-                            {t("bossKey.testBtn")}
-                          </Button>
-                        </div>
-                      </div>
-
-                      {bossKeyEnabled &&
-                        bossKeyStatus &&
-                        !bossKeyStatus.registered &&
-                        bossKeyStatus.errorCode && (
-                          <div
-                            role="alert"
-                            className="rounded-lg border border-[var(--destructive-border)] bg-[var(--destructive-soft)] px-3 py-2 text-xs text-destructive"
-                          >
-                            {bossKeyStatus.errorCode === "hotkey_conflict"
-                              ? t("bossKey.errConflict")
-                              : bossKeyStatus.errorCode === "wayland_unsupported"
-                              ? t("bossKey.errWayland")
-                              : bossKeyStatus.errorCode === "hotkey_backend_unavailable"
-                              ? t("bossKey.errBackendUnavailable")
-                              : bossKeyStatus.errorCode === "hotkey_backend_timeout"
-                              ? t("bossKey.errBackendTimeout")
-                              : bossKeyStatus.errorCode === "shortcut_requires_modifier"
-                              ? t("bossKey.errRequiresModifier")
-                              : bossKeyStatus.errorCode === "unsupported_shortcut_key"
-                              ? t("bossKey.errUnsupportedKey")
-                              : bossKeyStatus.errorCode}
-                          </div>
-                        )}
-
-                      <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
-                        <label style={desktopToggleTileStyle}>
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                              {t("bossKey.muteAudioTitle")}
-                            </div>
-                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                              {t("bossKey.muteAudioDesc")}
-                            </div>
-                          </div>
-                          <Switch
-                            checked={bossKeyMuteAudio}
-                            onCheckedChange={(checked) =>
-                              void handleSaveBossKeyPrefs({ bossKeyMuteAudio: checked })
-                            }
-                          />
-                        </label>
-
-                        <label style={desktopToggleTileStyle}>
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                              {t("bossKey.hideTrayTitle")}
-                            </div>
-                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                              {t("bossKey.hideTrayDesc")}
-                            </div>
-                          </div>
-                          <Switch
-                            checked={bossKeyHideTray}
-                            onCheckedChange={(checked) =>
-                              void handleSaveBossKeyPrefs({ bossKeyHideTray: checked })
-                            }
-                          />
-                        </label>
-                      </div>
-                    </Card>
-                  )}
-
               <Card
                 id="sec-general-data-saver"
                 data-settings-anchor="sec-general-data-saver"
@@ -10831,6 +10368,815 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 >
                   <WebLocalStateCard t={t} onAfterWipe={onSignOut} />
                 </div>
+              )}
+            </>
+          )}
+
+          {/* ================= 4b. SHORTCUTS & KEYBINDINGS ================= */}
+          {!isNativeMobilePlatform && activeMenu === "shortcuts" && (
+            <>
+              <Card
+                id="sec-shortcuts-custom"
+                data-settings-anchor="sec-shortcuts-custom"
+                data-flash={flashingAnchor === "sec-shortcuts-custom" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "flex-start",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "flex-start", gap: 8, minWidth: 0 }}>
+                    <Keyboard size={16} style={{ color: "var(--accent-text)", flexShrink: 0, marginTop: 2 }} />
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                        {t("shortcutsPage.customCardTitle")}
+                      </div>
+                      <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("shortcutsPage.customCardDesc")}
+                      </div>
+                    </div>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={!hasCustomStageShortcutChanges(stagePrefs.customShortcuts)}
+                    onClick={() => {
+                      triggerHapticSafe("light");
+                      handleStopCustomShortcutRecording();
+                      setCustomShortcutFeedback(null);
+                      updateStagePrefs({ customShortcuts: { ...DEFAULT_CUSTOM_STAGE_SHORTCUTS } });
+                      onShowToast?.(t("shortcutsPage.resetDefaultsToast"));
+                    }}
+                  >
+                    {t("shortcutsPage.resetDefaultsBtn")}
+                  </Button>
+                </div>
+
+                {(() => {
+                  const isMacDisplay =
+                    isMacDesktop ||
+                    isIosMobile ||
+                    (!isWinDesktop && !isLinuxDesktop && isLocalMacClient());
+                  const actionMeta: Record<
+                    CustomStageShortcutAction,
+                    { title: string; desc: string }
+                  > = {
+                    toggleFullscreen: {
+                      title: t("shortcutsPage.actionToggleFullscreenTitle"),
+                      desc: t("shortcutsPage.actionToggleFullscreenDesc"),
+                    },
+                    toggleTopBarLock: {
+                      title: t("shortcutsPage.actionToggleTopBarLockTitle"),
+                      desc: t("shortcutsPage.actionToggleTopBarLockDesc"),
+                    },
+                    cycleMonitor: {
+                      title: t("shortcutsPage.actionCycleMonitorTitle"),
+                      desc: t("shortcutsPage.actionCycleMonitorDesc"),
+                    },
+                    toggleMouseLock: {
+                      title: t("shortcutsPage.actionToggleMouseLockTitle"),
+                      desc: t("shortcutsPage.actionToggleMouseLockDesc"),
+                    },
+                    exitStage: {
+                      title: t("shortcutsPage.actionExitStageTitle"),
+                      desc: t("shortcutsPage.actionExitStageDesc"),
+                    },
+                  };
+                  return (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                      {CUSTOM_STAGE_SHORTCUT_ACTIONS.map((action) => {
+                        const isRecording = recordingCustomAction === action;
+                        const binding = stagePrefs.customShortcuts[action];
+                        const formatted = binding
+                          ? formatCustomShortcutForDisplay(binding, isMacDisplay)
+                          : "";
+                        return (
+                          <div
+                            key={action}
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 10,
+                              flexWrap: "wrap",
+                              padding: "9px 11px",
+                              borderRadius: 9,
+                              background: "var(--bg-elevated)",
+                              border: isRecording
+                                ? "1px solid var(--accent-border, var(--border-subtle))"
+                                : "1px solid var(--border-subtle)",
+                            }}
+                          >
+                            <div style={{ flex: "1 1 220px", minWidth: 0 }}>
+                              <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-strong)" }}>
+                                {actionMeta[action].title}
+                              </div>
+                              <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.4, marginTop: 1 }}>
+                                {actionMeta[action].desc}
+                              </div>
+                            </div>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                              <Button
+                                type="button"
+                                variant={isRecording ? "default" : "outline"}
+                                size="sm"
+                                style={{
+                                  minWidth: 148,
+                                  fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                                }}
+                                onClick={(e) => {
+                                  if (isRecording) {
+                                    handleStopCustomShortcutRecording();
+                                  } else {
+                                    e.currentTarget.focus();
+                                    handleStartCustomShortcutRecording(action);
+                                  }
+                                }}
+                                onBlur={() => handleStopCustomShortcutRecording()}
+                              >
+                                {isRecording
+                                  ? t("shortcutsPage.listening")
+                                  : formatted || t("shortcutsPage.unbound")}
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-sm"
+                                disabled={!binding || isRecording}
+                                aria-label={t("shortcutsPage.clearBtn")}
+                                title={t("shortcutsPage.clearBtn")}
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => {
+                                  triggerHapticSafe("light");
+                                  setCustomShortcutFeedback(null);
+                                  updateStagePrefs({
+                                    customShortcuts: {
+                                      ...stagePrefs.customShortcuts,
+                                      [action]: "",
+                                    },
+                                  });
+                                  onShowToast?.(t("shortcutsPage.clearedToast"));
+                                }}
+                              >
+                                <X className="size-3.5" />
+                              </Button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
+
+                {customShortcutFeedback && (
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-[var(--destructive-border)] bg-[var(--destructive-soft)] px-3 py-2 text-xs text-destructive"
+                  >
+                    {customShortcutFeedback}
+                  </div>
+                )}
+
+                <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                  {t("shortcutsPage.recorderTip")}
+                </div>
+              </Card>
+
+              <Card
+                id="sec-general-shortcuts"
+                data-settings-anchor="sec-general-shortcuts"
+                data-flash={flashingAnchor === "sec-general-shortcuts" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              >
+                <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                  {t("stage.shortcutPrefsTitle")}
+                </div>
+
+                {(() => {
+                  const isMacLocalClient =
+                    isMacDesktop ||
+                    isIosMobile ||
+                    (!isWinDesktop && !isLinuxDesktop && isLocalMacClient());
+                  if (isMacLocalClient) {
+                    return (
+                      <div
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 7,
+                          padding: "9px 10px",
+                          borderRadius: 9,
+                          background: "var(--bg-elevated)",
+                          border: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("stage.prefMacWinKeymapTitle")}
+                        </div>
+                        <div
+                          style={{
+                            display: "flex",
+                            gap: 4,
+                            padding: 3,
+                            borderRadius: 8,
+                            background: "var(--bg-muted, rgba(128,128,128,0.12))",
+                          }}
+                        >
+                          {(
+                            [
+                              {
+                                mode: "smart_hybrid" as MacWinKeymapMode,
+                                label: t("stage.prefMacWinKeymapHybrid"),
+                              },
+                              {
+                                mode: "direct" as MacWinKeymapMode,
+                                label: t("stage.prefMacWinKeymapDirect"),
+                              },
+                              {
+                                mode: "swap_cmd_ctrl" as MacWinKeymapMode,
+                                label: t("stage.prefMacWinKeymapSwap"),
+                              },
+                            ] as const
+                          ).map((opt) => {
+                            const active = stagePrefs.macWinKeymapMode === opt.mode;
+                            return (
+                              <Button
+                                key={opt.mode}
+                                type="button"
+                                aria-pressed={active} variant="ghost" size="sm" className="ku-pref-choice"
+                                onClick={() => {
+                                  triggerHapticSafe("light");
+                                  updateStagePrefs({ macWinKeymapMode: opt.mode });
+                                }}
+                              >
+                                {opt.label}
+                              </Button>
+                            );
+                          })}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                          {t(
+                            stagePrefs.macWinKeymapMode === "smart_hybrid"
+                              ? "stage.prefMacWinKeymapHybridHint"
+                              : stagePrefs.macWinKeymapMode === "swap_cmd_ctrl"
+                              ? "stage.prefMacWinKeymapSwapHint"
+                              : "stage.prefMacWinKeymapDirectHint"
+                          )}
+                        </div>
+                      </div>
+                    );
+                  }
+                  const curWinToMacMap: WinToMacModifierMap = stagePrefs.winToMacModifierMap;
+                  const activePreset = detectWinToMacModifierPreset(curWinToMacMap);
+                  const hasDuplicates = hasDuplicateWinToMacModifierTargets(curWinToMacMap);
+                  const presetBadgeKey =
+                    activePreset === "default"
+                      ? "stage.prefWinToMacBadgeDefault"
+                      : activePreset === "physical_mac"
+                      ? "stage.prefWinToMacBadgePhysical"
+                      : activePreset === "direct"
+                      ? "stage.prefWinToMacBadgeDirect"
+                      : "stage.prefWinToMacBadgeCustom";
+                  const activeHintKey =
+                    activePreset === "default"
+                      ? "stage.prefWinToMacHintDefault"
+                      : activePreset === "physical_mac"
+                      ? "stage.prefWinToMacHintPhysical"
+                      : activePreset === "direct"
+                      ? "stage.prefWinToMacHintDirect"
+                      : "stage.prefWinToMacHintCustom";
+                  const macTargetOptions: ReadonlyArray<{
+                    target: MacModifierTarget;
+                    label: string;
+                  }> = [
+                    { target: "control", label: t("stage.prefWinToMacTargetControl") },
+                    { target: "option", label: t("stage.prefWinToMacTargetOption") },
+                    { target: "command", label: t("stage.prefWinToMacTargetCommand") },
+                  ];
+                  const physicalRows: ReadonlyArray<{
+                    key: keyof WinToMacModifierMap;
+                    keyLabel: string;
+                    posHint: string;
+                  }> = [
+                    {
+                      key: "ctrl",
+                      keyLabel: "Ctrl",
+                      posHint: t("stage.prefWinToMacPosLeft"),
+                    },
+                    {
+                      key: "meta",
+                      keyLabel: "Win",
+                      posHint: t("stage.prefWinToMacPosMiddle"),
+                    },
+                    {
+                      key: "alt",
+                      keyLabel: "Alt",
+                      posHint: t("stage.prefWinToMacPosSpace"),
+                    },
+                  ];
+                  return (
+                    <div
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                        padding: "9px 10px",
+                        borderRadius: 9,
+                        background: "var(--bg-elevated)",
+                        border: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("stage.prefWinToMacKeymapTitle")}
+                          </span>
+                          <Badge variant="secondary" style={{ fontSize: 10, padding: "1px 6px", lineHeight: 1.25 }}>
+                            {t(presetBadgeKey)}
+                          </Badge>
+                        </div>
+                        {activePreset !== "default" && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="xs"
+                            onClick={() => {
+                              triggerHapticSafe("light");
+                              updateStagePrefs({
+                                winToMacModifierMap: { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP },
+                              });
+                            }}
+                          >
+                            {t("stage.prefWinToMacResetBtn")}
+                          </Button>
+                        )}
+                      </div>
+
+                      <div
+                        style={{
+                          display: "flex",
+                          flexWrap: "wrap",
+                          gap: 4,
+                          padding: 3,
+                          borderRadius: 8,
+                          background: "var(--bg-muted, rgba(128,128,128,0.12))",
+                        }}
+                      >
+                        {(
+                          [
+                            {
+                              preset: "default" as const,
+                              label: t("stage.prefWinToMacPresetDefault"),
+                            },
+                            {
+                              preset: "physical_mac" as const,
+                              label: t("stage.prefWinToMacPresetPhysical"),
+                            },
+                            {
+                              preset: "direct" as const,
+                              label: t("stage.prefWinToMacPresetDirect"),
+                            },
+                          ] as const
+                        ).map((opt) => {
+                          const active = activePreset === opt.preset;
+                          return (
+                            <Button
+                              key={opt.preset}
+                              type="button"
+                              aria-pressed={active}
+                              variant="ghost"
+                              size="sm"
+                              className="ku-pref-choice"
+                              onClick={() => {
+                                triggerHapticSafe("light");
+                                updateStagePrefs({
+                                  winToMacModifierMap: { ...WIN_TO_MAC_MODIFIER_PRESETS[opt.preset] },
+                                });
+                              }}
+                            >
+                              {opt.label}
+                            </Button>
+                          );
+                        })}
+                      </div>
+
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        {physicalRows.map((row) => {
+                          const currentTarget = curWinToMacMap[row.key];
+                          return (
+                            <div
+                              key={row.key}
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                  minWidth: 120,
+                                }}
+                              >
+                                <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-strong)" }}>
+                                  {row.keyLabel}
+                                </span>
+                                <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {row.posHint}
+                                </span>
+                                <span style={{ fontSize: 11, color: "var(--text-muted)" }}>→</span>
+                              </div>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  flex: 1,
+                                  minWidth: 230,
+                                  gap: 4,
+                                  padding: 2,
+                                  borderRadius: 7,
+                                  background: "var(--bg-muted, rgba(128,128,128,0.10))",
+                                }}
+                              >
+                                {macTargetOptions.map((opt) => {
+                                  const selected = currentTarget === opt.target;
+                                  return (
+                                    <Button
+                                      key={opt.target}
+                                      type="button"
+                                      aria-pressed={selected}
+                                      variant="ghost"
+                                      size="xs"
+                                      className="ku-pref-choice"
+                                      onClick={() => {
+                                        triggerHapticSafe("light");
+                                        updateStagePrefs({
+                                          winToMacModifierMap: {
+                                            ...curWinToMacMap,
+                                            [row.key]: opt.target,
+                                          },
+                                        });
+                                      }}
+                                    >
+                                      {opt.label}
+                                    </Button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {hasDuplicates && (
+                        <div style={{ fontSize: 11, color: "#d97706", lineHeight: 1.4 }}>
+                          {t("stage.prefWinToMacDuplicateWarn")}
+                        </div>
+                      )}
+
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                        {t(activeHintKey)}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
+                  {!isWebControllerRuntime() && (
+                    <label style={desktopToggleTileStyle}>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("stage.prefSystemKeyGrabTitle")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {t("stage.prefSystemKeyGrabDesc")}
+                        </div>
+                      </div>
+                      <Switch
+                        checked={stagePrefs.captureSystemShortcuts}
+                        onCheckedChange={(checked) =>
+                          updateStagePrefs({ captureSystemShortcuts: checked })
+                        }
+                      />
+                    </label>
+                  )}
+
+                  {!isWebControllerRuntime() && (
+                    <label
+                      style={{
+                        ...desktopToggleTileStyle,
+                        opacity: stagePrefs.captureSystemShortcuts ? 1 : 0.55,
+                        cursor: stagePrefs.captureSystemShortcuts ? "pointer" : "not-allowed",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("stage.prefCaptureBareModifiersTitle")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {t("stage.prefCaptureBareModifiersDesc")}
+                        </div>
+                      </div>
+                      <Switch
+                        checked={Boolean(stagePrefs.captureBareModifiers)}
+                        disabled={!stagePrefs.captureSystemShortcuts}
+                        onCheckedChange={(checked) =>
+                          updateStagePrefs({ captureBareModifiers: checked })
+                        }
+                      />
+                    </label>
+                  )}
+
+                  <label style={desktopToggleTileStyle}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("stage.prefTrackpadPassthroughTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {t("stage.prefTrackpadPassthroughDesc")}
+                      </div>
+                    </div>
+                    <Switch
+                      checked={stagePrefs.trackpadGesturePassthrough}
+                      onCheckedChange={(checked) =>
+                        updateStagePrefs({ trackpadGesturePassthrough: checked })
+                      }
+                    />
+                  </label>
+
+                  <label style={desktopToggleTileStyle}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("stage.prefDoubleTapCtrlTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {t("stage.prefDoubleTapCtrlDesc")}
+                      </div>
+                    </div>
+                    <Switch
+                      checked={stagePrefs.doubleTapCtrlUnlock}
+                      onCheckedChange={(checked) => updateStagePrefs({ doubleTapCtrlUnlock: checked })}
+                    />
+                  </label>
+
+                  <label style={desktopToggleTileStyle}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("stage.prefDoubleTapEscTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {t("stage.prefDoubleTapEscDesc")}
+                      </div>
+                    </div>
+                    <Switch
+                      checked={stagePrefs.doubleTapEscExit}
+                      onCheckedChange={(checked) => updateStagePrefs({ doubleTapEscExit: checked })}
+                    />
+                  </label>
+                </div>
+
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 5,
+                    padding: "8px 10px",
+                    borderRadius: 9,
+                    background: "var(--bg-elevated)",
+                    border: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <span style={{ fontSize: 12, fontWeight: 600 }}>
+                      {t("stage.prefDoubleTapIntervalLabel")}
+                    </span>
+                    <span style={{ fontSize: 11.5, fontVariantNumeric: "tabular-nums", color: "var(--accent-text)", fontWeight: 700 }}>
+                      {stagePrefs.doubleTapIntervalMs} ms
+                    </span>
+                  </div>
+                  <Slider
+                    aria-label={t("stage.prefDoubleTapIntervalLabel")}
+                    min={200}
+                    max={500}
+                    step={10}
+                    value={[stagePrefs.doubleTapIntervalMs]}
+                    onValueChange={([next]) =>
+                      updateStagePrefs({
+                        doubleTapIntervalMs: next,
+                        customIntervalAdjusted: true,
+                      })
+                    }
+                    style={{ width: "100%" }}
+                  />
+                </div>
+
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    cursor: "pointer",
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                      {t("stage.prefSpaceHandPanTitle")}
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                      {t("stage.prefSpaceHandPanDesc")}
+                    </div>
+                  </div>
+                  <Switch
+                    checked={stagePrefs.spacebarHandPan}
+                    onCheckedChange={(checked) => updateStagePrefs({ spacebarHandPan: checked })}
+                  />
+                </label>
+              </Card>
+
+              {!isWebControllerRuntime() && (
+                <Card
+                  id="sec-general-bosskey"
+                  data-settings-anchor="sec-general-bosskey"
+                  data-flash={flashingAnchor === "sec-general-bosskey" ? "true" : undefined}
+                  className="overflow-visible p-5 shadow-none"
+                  style={{ display: "flex", flexDirection: "column", gap: 11 }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                      <EyeOff size={15} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                            {t("bossKey.sectionTitle")}
+                          </span>
+                          {bossKeyEnabled && bossKeyStatus && (
+                            <Badge variant={bossKeyStatus.registered ? "secondary" : "destructive"}>
+                              {bossKeyStatus.registered
+                                ? t("bossKey.statusActive")
+                                : bossKeyStatus.errorCode === "hotkey_conflict"
+                                ? t("bossKey.statusConflict")
+                                : bossKeyStatus.errorCode === "wayland_unsupported"
+                                ? t("bossKey.statusWayland")
+                                : t("bossKey.statusInactive")}
+                            </Badge>
+                          )}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                          {t("bossKey.sectionDesc")}
+                        </div>
+                      </div>
+                    </div>
+                    <Switch
+                      checked={bossKeyEnabled}
+                      onCheckedChange={(checked) =>
+                        void handleSaveBossKeyPrefs({ bossKeyEnabled: checked })
+                      }
+                    />
+                  </div>
+
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      flexWrap: "wrap",
+                      padding: "9px 11px",
+                      borderRadius: 9,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("bossKey.shortcutLabel")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {bossKeyRecording
+                          ? t("bossKey.recorderPrompt")
+                          : t("bossKey.recorderIdleHint")}
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <Button
+                        type="button"
+                        variant={bossKeyRecording ? "default" : "outline"}
+                        size="sm"
+                        style={{
+                          minWidth: 148,
+                          fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                        }}
+                        onClick={(e) => {
+                          if (bossKeyRecording) {
+                            handleStopBossKeyRecording();
+                          } else {
+                            e.currentTarget.focus();
+                            handleStartBossKeyRecording();
+                          }
+                        }}
+                        onBlur={() => handleStopBossKeyRecording()}
+                      >
+                        {bossKeyRecording
+                          ? t("bossKey.recorderListening")
+                          : bossKeyStatus?.shortcut || bossKeyShortcut}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={
+                          !bossKeyEnabled ||
+                          (bossKeyStatus != null && !bossKeyStatus.registered)
+                        }
+                        onClick={() => {
+                          void remoteApi.triggerBossKey().catch(() => {});
+                        }}
+                      >
+                        {t("bossKey.testBtn")}
+                      </Button>
+                    </div>
+                  </div>
+
+                  {bossKeyEnabled &&
+                    bossKeyStatus &&
+                    !bossKeyStatus.registered &&
+                    bossKeyStatus.errorCode && (
+                      <div
+                        role="alert"
+                        className="rounded-lg border border-[var(--destructive-border)] bg-[var(--destructive-soft)] px-3 py-2 text-xs text-destructive"
+                      >
+                        {bossKeyStatus.errorCode === "hotkey_conflict"
+                          ? t("bossKey.errConflict")
+                          : bossKeyStatus.errorCode === "wayland_unsupported"
+                          ? t("bossKey.errWayland")
+                          : bossKeyStatus.errorCode === "hotkey_backend_unavailable"
+                          ? t("bossKey.errBackendUnavailable")
+                          : bossKeyStatus.errorCode === "hotkey_backend_timeout"
+                          ? t("bossKey.errBackendTimeout")
+                          : bossKeyStatus.errorCode === "shortcut_requires_modifier"
+                          ? t("bossKey.errRequiresModifier")
+                          : bossKeyStatus.errorCode === "unsupported_shortcut_key"
+                          ? t("bossKey.errUnsupportedKey")
+                          : bossKeyStatus.errorCode}
+                      </div>
+                    )}
+
+                  <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
+                    <label style={desktopToggleTileStyle}>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("bossKey.muteAudioTitle")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {t("bossKey.muteAudioDesc")}
+                        </div>
+                      </div>
+                      <Switch
+                        checked={bossKeyMuteAudio}
+                        onCheckedChange={(checked) =>
+                          void handleSaveBossKeyPrefs({ bossKeyMuteAudio: checked })
+                        }
+                      />
+                    </label>
+
+                    <label style={desktopToggleTileStyle}>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("bossKey.hideTrayTitle")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {t("bossKey.hideTrayDesc")}
+                        </div>
+                      </div>
+                      <Switch
+                        checked={bossKeyHideTray}
+                        onCheckedChange={(checked) =>
+                          void handleSaveBossKeyPrefs({ bossKeyHideTray: checked })
+                        }
+                      />
+                    </label>
+                  </div>
+                </Card>
               )}
             </>
           )}

@@ -9637,6 +9637,27 @@ fn serialize_rpc_reply(msg: &KrpRpcMessage, req_id: Option<u64>) -> Result<Strin
     }
 }
 
+fn promote_staged_upload_file(temp_path: &Path, final_path: &Path) -> std::io::Result<()> {
+    match fs::rename(temp_path, final_path) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            if final_path.exists() {
+                let _ = fs::remove_file(final_path);
+                if fs::rename(temp_path, final_path).is_ok() {
+                    return Ok(());
+                }
+            }
+            if temp_path.exists() {
+                fs::copy(temp_path, final_path)?;
+                let _ = fs::remove_file(temp_path);
+                Ok(())
+            } else {
+                Err(rename_err)
+            }
+        }
+    }
+}
+
 fn is_safe_upload_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -11453,7 +11474,20 @@ async fn handle_rpc_text(
                         ));
                         return;
                     }
-                    let _ = fs::rename(&up.temp_path, &up.final_path);
+                    if let Err(err) = promote_staged_upload_file(&up.temp_path, &up.final_path) {
+                        let _ = fs::remove_file(&up.temp_path);
+                        let _ = tx.send((
+                            req_id,
+                            vec![KrpRpcMessage::InstallStatus {
+                                upload_id,
+                                target_id: up.target_id,
+                                package_name: None,
+                                status: "failed".into(),
+                                detail: format!("unable to finalize staged package: {err}"),
+                            }],
+                        ));
+                        return;
+                    }
                 }
 
                 let tid = up.target_id.clone();
@@ -26164,5 +26198,28 @@ mod tests {
             "clean zero-queue ACK must not pull target_bps down toward poisoned btl_bw (got {})",
             qos.target_bps
         );
+    }
+
+    #[test]
+    fn promote_staged_upload_file_overwrites_existing_destination() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-server-promote-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let temp_path = dir.join("part-123.bin");
+        let final_path = dir.join("abc.bin");
+        fs::write(&final_path, b"stale-payload").expect("write existing final file");
+        fs::write(&temp_path, b"fresh-payload").expect("write temp file");
+
+        promote_staged_upload_file(&temp_path, &final_path)
+            .expect("promote should replace existing final_path");
+        assert_eq!(
+            fs::read(&final_path).expect("read finalized file"),
+            b"fresh-payload"
+        );
+        assert!(!temp_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

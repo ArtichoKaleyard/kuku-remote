@@ -8346,8 +8346,22 @@ fn wake_sleeping_windows_display() {
     unsafe {
         // Power on DPMS-sleeping monitors (`lparam = -1`) without blocking if any top-level HWND is hung.
         let _ = SendNotifyMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, -1);
-        if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) && !is_secure_desktop_active_cached()
-        {
+        let wake_pkt = KrpInputPacket::PointerMouse {
+            relative: true,
+            buttons: 0,
+            x_or_dx: 0,
+            y_or_dy: 0,
+        };
+        if IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
+            if let Some(mon) = list_monitors().into_iter().next() {
+                let mut wake_state = DesktopInputState::default();
+                let _ = dispatch_input(&mon, &mut wake_state, &wake_pkt);
+            }
+        } else if is_secure_desktop_active_cached() {
+            if let Some(mon) = list_monitors().into_iter().next() {
+                let _ = crate::win_service::uac_bridge_dispatch_input(&mon, &wake_pkt);
+            }
+        } else {
             // Zero-delta relative mouse pulse wakes Windows 10/11 Modern Standby / DPMS display pipeline
             // without shifting the cursor by even 1 pixel.
             let pulse = INPUT {
@@ -9088,14 +9102,19 @@ pub fn is_secure_desktop_active() -> bool {
     active
 }
 
-pub fn query_active_input_desktop_name() -> Option<String> {
-    const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
-    const DESKTOP_ALL_STD: u32 = 0x01FF;
-    unsafe {
-        let mut h = OpenInputDesktop(0, 0, GENERIC_ALL_ACCESS);
-        if h.is_null() {
-            h = OpenInputDesktop(0, 0, DESKTOP_ALL_STD);
+unsafe fn open_active_input_desktop_with_fallback(write_access: bool) -> *mut c_void {
+    for &mask in super::win_input_desktop_access_masks(write_access) {
+        let h = unsafe { OpenInputDesktop(0, 0, mask) };
+        if !h.is_null() {
+            return h;
         }
+    }
+    ptr::null_mut()
+}
+
+pub fn query_active_input_desktop_name() -> Option<String> {
+    unsafe {
+        let h = open_active_input_desktop_with_fallback(false);
         if h.is_null() {
             return None;
         }
@@ -9108,13 +9127,8 @@ pub fn query_active_input_desktop_name() -> Option<String> {
 /// Binds a freshly spawned OS thread (zero HWNDs / zero hooks, immune to `ERROR_BUSY 170`)
 /// to the active Windows input desktop (`WinSta0\Default` or `WinSta0\Winlogon`).
 pub fn bind_fresh_thread_to_active_input_desktop() -> Option<String> {
-    const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
-    const DESKTOP_ALL_STD: u32 = 0x01FF;
     let name = unsafe {
-        let mut h = OpenInputDesktop(0, 0, GENERIC_ALL_ACCESS);
-        if h.is_null() {
-            h = OpenInputDesktop(0, 0, DESKTOP_ALL_STD);
-        }
+        let h = open_active_input_desktop_with_fallback(true);
         if h.is_null() {
             return None;
         }
@@ -9432,14 +9446,187 @@ impl UacBoundCaptureState {
     }
 }
 
+thread_local! {
+    static IN_BOUND_DESKTOP_INPUT_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct BoundDesktopInputThreadGuard(bool);
+
+impl BoundDesktopInputThreadGuard {
+    fn enter() -> Self {
+        let prev = IN_BOUND_DESKTOP_INPUT_THREAD.with(|c| {
+            let old = c.get();
+            c.set(true);
+            old
+        });
+        Self(prev)
+    }
+}
+
+impl Drop for BoundDesktopInputThreadGuard {
+    fn drop(&mut self) {
+        IN_BOUND_DESKTOP_INPUT_THREAD.with(|c| c.set(self.0));
+    }
+}
+
+enum SystemInputJob {
+    Dispatch {
+        monitor: DesktopMonitorInfo,
+        packet: KrpInputPacket,
+        reply: std::sync::mpsc::SyncSender<(bool, u8, u8)>,
+    },
+}
+
+struct SystemDesktopInputDispatcher {
+    bound_desktop: String,
+    tx: Option<std::sync::mpsc::SyncSender<SystemInputJob>>,
+}
+
+static WIN_SYSTEM_INPUT_DISPATCHER: std::sync::OnceLock<
+    std::sync::Mutex<SystemDesktopInputDispatcher>,
+> = std::sync::OnceLock::new();
+
+impl SystemDesktopInputDispatcher {
+    fn new() -> Self {
+        Self {
+            bound_desktop: String::new(),
+            tx: None,
+        }
+    }
+
+    fn ensure_worker(&mut self) -> Option<&std::sync::mpsc::SyncSender<SystemInputJob>> {
+        let cur_desk_opt = query_active_input_desktop_name();
+        let need_respawn = super::should_respawn_bound_input_worker(
+            self.tx.is_some(),
+            &self.bound_desktop,
+            cur_desk_opt.as_deref(),
+        );
+        if need_respawn {
+            self.tx = None;
+            self.bound_desktop.clear();
+            let (tx, rx) = std::sync::mpsc::sync_channel::<SystemInputJob>(32);
+            let (bind_tx, bind_rx) = std::sync::mpsc::sync_channel::<Option<String>>(1);
+            let _ = std::thread::Builder::new()
+                .name("kuku-win-sys-input".into())
+                .spawn(move || {
+                    let _guard = BoundDesktopInputThreadGuard::enter();
+                    let Some(actual_desk) = bind_fresh_thread_to_active_input_desktop() else {
+                        let _ = bind_tx.send(None);
+                        return;
+                    };
+                    let _ = bind_tx.send(Some(actual_desk));
+                    let mut worker_state = DesktopInputState::default();
+                    while let Ok(job) = rx.recv() {
+                        match job {
+                            SystemInputJob::Dispatch {
+                                monitor,
+                                packet,
+                                reply,
+                            } => {
+                                let _ = sync_calling_thread_to_input_desktop();
+                                let live_mon = resolve_live_monitor_on_current_desktop(&monitor);
+                                let ok = dispatch_input_inner(
+                                    &live_mon,
+                                    &mut worker_state,
+                                    &packet,
+                                    true,
+                                )
+                                .is_ok();
+                                let _ = reply.send((
+                                    ok,
+                                    worker_state.last_buttons,
+                                    worker_state.held_modifier_mask,
+                                ));
+                            }
+                        }
+                    }
+                    let _ = release_all_modifiers_with_state(None);
+                });
+            if let Ok(Some(bound_name)) =
+                bind_rx.recv_timeout(std::time::Duration::from_millis(250))
+            {
+                self.bound_desktop = bound_name;
+                self.tx = Some(tx);
+            }
+        }
+        self.tx.as_ref()
+    }
+
+    fn dispatch(
+        &mut self,
+        monitor: &DesktopMonitorInfo,
+        packet: &KrpInputPacket,
+    ) -> Result<(u8, u8), String> {
+        for attempt in 0..2 {
+            let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
+            let Some(tx) = self.ensure_worker() else {
+                return Err("win_system_input_worker_bind_failed".into());
+            };
+            if tx
+                .send(SystemInputJob::Dispatch {
+                    monitor: monitor.clone(),
+                    packet: packet.clone(),
+                    reply: rtx,
+                })
+                .is_err()
+            {
+                self.tx = None;
+                self.bound_desktop.clear();
+                continue;
+            }
+            match rrx.recv_timeout(std::time::Duration::from_millis(280)) {
+                Ok((true, buttons, mods)) => return Ok((buttons, mods)),
+                Ok((false, _, _)) | Err(_) => {
+                    self.tx = None;
+                    self.bound_desktop.clear();
+                    if attempt == 1 {
+                        return Err("win_system_input_worker_failed".into());
+                    }
+                }
+            }
+        }
+        Err("win_system_input_worker_failed".into())
+    }
+}
+
+fn dispatch_via_system_desktop_input_worker(
+    monitor: &DesktopMonitorInfo,
+    state: &mut DesktopInputState,
+    packet: &KrpInputPacket,
+) -> Result<(), String> {
+    let lock = WIN_SYSTEM_INPUT_DISPATCHER
+        .get_or_init(|| std::sync::Mutex::new(SystemDesktopInputDispatcher::new()));
+    let mut guard = lock
+        .lock()
+        .map_err(|_| "win_system_input_lock_poisoned".to_owned())?;
+    match guard.dispatch(monitor, packet) {
+        Ok((buttons, mods)) => {
+            state.last_buttons = buttons;
+            state.held_modifier_mask = mods;
+            Ok(())
+        }
+        Err(err) => {
+            drop(guard);
+            let _ = sync_calling_thread_to_input_desktop();
+            let live_mon = resolve_live_monitor_on_current_desktop(monitor);
+            if dispatch_input_inner(&live_mon, state, packet, true).is_ok() {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
 pub fn dispatch_input_on_bound_desktop(
     req_mon: &DesktopMonitorInfo,
     state: &mut DesktopInputState,
     packet: &KrpInputPacket,
 ) -> Result<(), String> {
+    let _guard = BoundDesktopInputThreadGuard::enter();
     let _ = sync_calling_thread_to_input_desktop();
     let mon = resolve_live_monitor_on_current_desktop(req_mon);
-    dispatch_input(&mon, state, packet)
+    dispatch_input_inner(&mon, state, packet, true)
 }
 
 fn query_desktop_name_win32(hdesk: *mut c_void) -> Option<String> {
@@ -9469,27 +9656,25 @@ fn query_desktop_name_win32(hdesk: *mut c_void) -> Option<String> {
 /// (`WinSta0\Default` <-> `WinSta0\Winlogon`) when running as `SYSTEM` pre-login agent or
 /// across desktop transitions. Returns `(can_access_input_desktop, desktop_switched)`.
 fn sync_calling_thread_to_input_desktop() -> (bool, bool) {
-    const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
-    const DESKTOP_ALL_STD: u32 = 0x01FF;
     unsafe {
-        let mut h_input = OpenInputDesktop(0, 0, GENERIC_ALL_ACCESS);
-        if h_input.is_null() {
-            h_input = OpenInputDesktop(0, 0, DESKTOP_ALL_STD);
-        }
+        let h_input = open_active_input_desktop_with_fallback(true);
         if h_input.is_null() {
             return (false, false);
         }
         let input_name = query_desktop_name_win32(h_input).unwrap_or_default();
         let cur_desk = GetThreadDesktop(GetCurrentThreadId());
         let cur_name = query_desktop_name_win32(cur_desk).unwrap_or_default();
-        if !input_name.is_empty() && !input_name.eq_ignore_ascii_case(&cur_name) {
-            release_all_modifiers_with_state(None);
-            let _ = SetThreadDesktop(h_input);
-        }
+        let switched_thread_ok =
+            if !input_name.is_empty() && !input_name.eq_ignore_ascii_case(&cur_name) {
+                release_all_modifiers_with_state(None);
+                SetThreadDesktop(h_input) != 0
+            } else {
+                true
+            };
         let _ = CloseDesktop(h_input);
 
         let mut global_switched = false;
-        if !input_name.is_empty() {
+        if switched_thread_ok && !input_name.is_empty() {
             let lock =
                 WIN_LAST_DESKTOP_NAME.get_or_init(|| std::sync::Mutex::new(String::new()));
             if let Ok(mut prev) = lock.lock() {
@@ -9501,7 +9686,7 @@ fn sync_calling_thread_to_input_desktop() -> (bool, bool) {
                 }
             }
         }
-        (true, global_switched)
+        (switched_thread_ok, global_switched)
     }
 }
 
@@ -12646,12 +12831,39 @@ fn is_visual_mutating_input_packet(packet: &KrpInputPacket, prev_buttons: u8) ->
     }
 }
 
+fn poke_winlogon_display_wake_if_needed(packet: &KrpInputPacket, prev_buttons: u8) {
+    if cfg!(test) || !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
+        return;
+    }
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+    let should_wake = is_visual_mutating_input_packet(packet, prev_buttons)
+        || matches!(packet, KrpInputPacket::PointerMouse { .. });
+    if !should_wake {
+        return;
+    }
+    static LAST_WINLOGON_WAKE_MS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let now_ms = win_monotonic_ms().max(1);
+    let prev = LAST_WINLOGON_WAKE_MS.load(Ordering::Relaxed);
+    if prev > 0 && now_ms.saturating_sub(prev) < 1_500 {
+        return;
+    }
+    if LAST_WINLOGON_WAKE_MS
+        .compare_exchange(prev, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+        .is_ok()
+    {
+        unsafe {
+            let _ = SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        }
+    }
+}
+
 pub fn dispatch_input(
     monitor: &DesktopMonitorInfo,
     state: &mut DesktopInputState,
     packet: &KrpInputPacket,
 ) -> Result<(), String> {
-    enter_per_monitor_dpi_v2_thread();
     if !matches!(packet, KrpInputPacket::ReleaseAll) {
         let now_in_ms = win_monotonic_ms();
         WIN_LAST_INPUT_AT_MS.store(now_in_ms, Ordering::Relaxed);
@@ -12659,6 +12871,23 @@ pub fn dispatch_input(
             WIN_LAST_VISUAL_INPUT_AT_MS.store(now_in_ms, Ordering::Relaxed);
         }
     }
+    if IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed)
+        && !IN_BOUND_DESKTOP_INPUT_THREAD.with(|c| c.get())
+        && !cfg!(test)
+    {
+        return dispatch_via_system_desktop_input_worker(monitor, state, packet);
+    }
+    dispatch_input_inner(monitor, state, packet, false)
+}
+
+fn dispatch_input_inner(
+    monitor: &DesktopMonitorInfo,
+    state: &mut DesktopInputState,
+    packet: &KrpInputPacket,
+    fail_on_send_blocked: bool,
+) -> Result<(), String> {
+    enter_per_monitor_dpi_v2_thread();
+    poke_winlogon_display_wake_if_needed(packet, state.last_buttons);
     if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
         if is_current_session_wts_disconnected() {
             if !WIN_INPUT_WAS_SECURE_DESKTOP.load(Ordering::Acquire) {
@@ -12888,7 +13117,7 @@ pub fn dispatch_input(
                 };
             }
             state.last_buttons = cur;
-            let mut batch = Vec::with_capacity(4);
+            let mut batch = Vec::with_capacity(5);
             if !*relative && btn_flags != 0 {
                 // Separate absolute pointer positioning from button down/up so XAML / WinUI
                 // controls (such as `consent.exe` UAC prompts) update hover hit-testing before click!
@@ -12905,6 +13134,25 @@ pub fn dispatch_input(
                         },
                     },
                 });
+                if super::should_emit_winlogon_click_wake_pulse(
+                    IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed),
+                    *relative,
+                    btn_flags,
+                ) {
+                    batch.push(INPUT {
+                        r#type: INPUT_MOUSE,
+                        u: INPUT_UNION {
+                            mi: MOUSEINPUT {
+                                dx: 0,
+                                dy: 0,
+                                mouse_data: 0,
+                                dw_flags: MOUSEEVENTF_MOVE,
+                                time: 0,
+                                dw_extra_info: 0,
+                            },
+                        },
+                    });
+                }
                 batch.push(INPUT {
                     r#type: INPUT_MOUSE,
                     u: INPUT_UNION {
@@ -12973,7 +13221,7 @@ pub fn dispatch_input(
             if let Some(synthetic) =
                 super::translate_desktop_multitouch_packet(monitor, state, *normalized, slots)
             {
-                return dispatch_input(monitor, state, &synthetic);
+                return dispatch_input_inner(monitor, state, &synthetic, fail_on_send_blocked);
             }
         }
         KrpInputPacket::WheelScroll {
@@ -13384,6 +13632,9 @@ pub fn dispatch_input(
         }
         _ => {}
     }
+    if send_blocked && fail_on_send_blocked {
+        return Err("win_send_input_blocked".into());
+    }
     if send_blocked && !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
         WIN_SECURE_DESK_CACHE_MS.store(0, Ordering::Relaxed);
         if !crate::win_service::uac_bridge_dispatch_input(monitor, packet) {
@@ -13580,6 +13831,15 @@ fn release_all_modifiers_with_state(state: Option<&mut DesktopInputState>) -> bo
 /// Unconditionally releases all held Win32 keyboard modifiers (`Ctrl`, `Shift`, `Alt`, `Win`)
 /// and mouse buttons (`docs/11` §8.4).
 pub fn release_all_modifiers() {
+    if IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed)
+        && !IN_BOUND_DESKTOP_INPUT_THREAD.with(|c| c.get())
+        && !cfg!(test)
+        && let Some(mon) = list_monitors().into_iter().next()
+    {
+        let mut st = DesktopInputState::default();
+        let _ = dispatch_via_system_desktop_input_worker(&mon, &mut st, &KrpInputPacket::ReleaseAll);
+        return;
+    }
     enter_per_monitor_dpi_v2_thread();
     if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) && is_secure_desktop_active_cached() {
         if let Some(mon) = list_monitors().into_iter().next() {

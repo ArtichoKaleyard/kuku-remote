@@ -77,6 +77,27 @@ export function removeHostSessionScope(
   return next;
 }
 
+/** Clears a single channel flag (`desktop` / `terminal` / `transfer`) and deletes the entry if idle. */
+export function clearHostSessionChannel(
+  scopes: HostSessionScopeMap,
+  hostId: string,
+  channel: "desktop" | "terminal" | "transfer"
+): HostSessionScopeMap {
+  const prev = scopes[hostId];
+  if (!prev || !prev[channel]) return scopes;
+  const nextScope: HostSessionScope = {
+    ...prev,
+    [channel]: false,
+  };
+  if (!nextScope.desktop && !nextScope.terminal && !nextScope.transfer) {
+    return removeHostSessionScope(scopes, hostId);
+  }
+  return {
+    ...scopes,
+    [hostId]: nextScope,
+  };
+}
+
 /** Prunes entries whose host ID is not in `retainHostIds`, preserving identity on no-op. */
 export function pruneHostSessionScopes(
   scopes: HostSessionScopeMap,

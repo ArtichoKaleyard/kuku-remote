@@ -5,6 +5,11 @@
 
 import type { StreamQualityPreset } from "../types/remote.ts";
 import {
+  DEFAULT_CUSTOM_STAGE_SHORTCUTS,
+  normalizeCustomStageShortcuts,
+  type CustomStageShortcutsMap,
+} from "./customShortcuts.ts";
+import {
   normalizeSmartClipboardWindowMinutes,
   type SmartClipboardWindowMinutes,
 } from "./smartClipboard.ts";
@@ -150,6 +155,8 @@ export interface StageShortcutPreferences {
   mobileAutoVddOnAspectMismatch: boolean;
   /** Target display strategy for "Fit Window Resolution" (`"physical"` default mutates the current monitor temporarily; `"virtual_experimental"` never mutates physical monitors and uses a session virtual display when ready). */
   fitWindowDisplayTarget: FitWindowDisplayTarget;
+  /** User-configurable exclusive stage hotkeys (Ctrl+Alt+F fullscreen toggle, topbar lock, monitor switch, mouse lock, exit stage). */
+  customShortcuts: CustomStageShortcutsMap;
 }
 
 export const STAGE_PREFS_STORAGE_KEY = "kuku.remote.stagePrefs.v2";
@@ -163,7 +170,7 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   customIntervalAdjusted: false,
   spacebarHandPan: false,
   showMinimapOnOverflow: true,
-  keepConnectionOnStageExit: true,
+  keepConnectionOnStageExit: false,
   mobileAutoPipOnBackground: true,
   captureSystemShortcuts: true,
   captureBareModifiers: false,
@@ -193,6 +200,7 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   mobileShowMicInQuickBar: false,
   mobileAutoVddOnAspectMismatch: false,
   fitWindowDisplayTarget: "physical",
+  customShortcuts: { ...DEFAULT_CUSTOM_STAGE_SHORTCUTS },
 };
 
 function getStorageSafe(): Storage | null {
@@ -540,8 +548,34 @@ export function resolveDesiredMobileStageOrientation(params: {
   return params.isDesktopTarget ? "auto_landscape" : "auto";
 }
 
+type StoredStageShortcutPreferences = Partial<StageShortcutPreferences> & {
+  keepConnectionOnStageExitExplicit?: boolean;
+};
+
+function readRawStoredStagePrefsMeta(storage: Storage | null): {
+  keepConnectionOnStageExitExplicit: boolean;
+} {
+  if (!storage) {
+    return { keepConnectionOnStageExitExplicit: false };
+  }
+  try {
+    const raw = storage.getItem(STAGE_PREFS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as StoredStageShortcutPreferences;
+      if (parsed && typeof parsed === "object") {
+        return {
+          keepConnectionOnStageExitExplicit: parsed.keepConnectionOnStageExitExplicit === true,
+        };
+      }
+    }
+  } catch {
+    // ignore malformed storage JSON
+  }
+  return { keepConnectionOnStageExitExplicit: false };
+}
+
 function normalizeStageShortcutPreferences(
-  parsed: Partial<StageShortcutPreferences>,
+  parsed: StoredStageShortcutPreferences,
   preserveSpacebarHandPan: boolean
 ): StageShortcutPreferences {
   const macWinKeymapMode = normalizeMacWinKeymapMode(
@@ -581,7 +615,9 @@ function normalizeStageShortcutPreferences(
         : DEFAULT_STAGE_SHORTCUT_PREFS.showMinimapOnOverflow,
     keepConnectionOnStageExit:
       typeof parsed.keepConnectionOnStageExit === "boolean"
-        ? parsed.keepConnectionOnStageExit
+        ? parsed.keepConnectionOnStageExitExplicit === true
+          ? parsed.keepConnectionOnStageExit
+          : false
         : DEFAULT_STAGE_SHORTCUT_PREFS.keepConnectionOnStageExit,
     mobileAutoPipOnBackground:
       typeof parsed.mobileAutoPipOnBackground === "boolean"
@@ -699,6 +735,7 @@ function normalizeStageShortcutPreferences(
       parsed.fitWindowDisplayTarget,
       DEFAULT_STAGE_SHORTCUT_PREFS.fitWindowDisplayTarget
     ),
+    customShortcuts: normalizeCustomStageShortcuts(parsed.customShortcuts),
   };
 }
 
@@ -708,6 +745,7 @@ export function loadStageShortcutPreferences(): StageShortcutPreferences {
     return {
       ...DEFAULT_STAGE_SHORTCUT_PREFS,
       winToMacModifierMap: { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP },
+      customShortcuts: { ...DEFAULT_CUSTOM_STAGE_SHORTCUTS },
     };
   }
   try {
@@ -727,6 +765,7 @@ export function loadStageShortcutPreferences(): StageShortcutPreferences {
       return {
         ...DEFAULT_STAGE_SHORTCUT_PREFS,
         winToMacModifierMap: { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP },
+        customShortcuts: { ...DEFAULT_CUSTOM_STAGE_SHORTCUTS },
       };
     }
     const legacyParsed = JSON.parse(legacyRaw) as Partial<StageShortcutPreferences>;
@@ -734,6 +773,7 @@ export function loadStageShortcutPreferences(): StageShortcutPreferences {
       return {
         ...DEFAULT_STAGE_SHORTCUT_PREFS,
         winToMacModifierMap: { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP },
+        customShortcuts: { ...DEFAULT_CUSTOM_STAGE_SHORTCUTS },
       };
     }
     return normalizeStageShortcutPreferences(legacyParsed, false);
@@ -741,6 +781,7 @@ export function loadStageShortcutPreferences(): StageShortcutPreferences {
     return {
       ...DEFAULT_STAGE_SHORTCUT_PREFS,
       winToMacModifierMap: { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP },
+      customShortcuts: { ...DEFAULT_CUSTOM_STAGE_SHORTCUTS },
     };
   }
 }
@@ -764,6 +805,10 @@ export function saveStageShortcutPreferences(
       patch.winToMacModifierMap !== undefined
         ? normalizeWinToMacModifierMap(patch.winToMacModifierMap, current.winToMacModifierMap)
         : { ...current.winToMacModifierMap },
+    customShortcuts:
+      patch.customShortcuts !== undefined
+        ? normalizeCustomStageShortcuts({ ...current.customShortcuts, ...patch.customShortcuts })
+        : { ...current.customShortcuts },
     doubleTapIntervalMs:
       patch.doubleTapIntervalMs !== undefined
         ? clampInterval(patch.doubleTapIntervalMs, current.doubleTapIntervalMs)
@@ -902,9 +947,17 @@ export function saveStageShortcutPreferences(
         : current.fitWindowDisplayTarget,
   };
   const storage = getStorageSafe();
+  const prevMeta = readRawStoredStagePrefsMeta(storage);
+  const keepConnectionOnStageExitExplicit =
+    patch.keepConnectionOnStageExit !== undefined
+      ? true
+      : prevMeta.keepConnectionOnStageExitExplicit;
   if (storage) {
     try {
-      storage.setItem(STAGE_PREFS_STORAGE_KEY, JSON.stringify(next));
+      const persisted: StoredStageShortcutPreferences = keepConnectionOnStageExitExplicit
+        ? { ...next, keepConnectionOnStageExitExplicit: true }
+        : next;
+      storage.setItem(STAGE_PREFS_STORAGE_KEY, JSON.stringify(persisted));
     } catch {
       // ignore storage quota errors
     }

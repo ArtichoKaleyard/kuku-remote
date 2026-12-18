@@ -21,6 +21,7 @@ import type { RemoteTargetSummary } from "../types/remote.ts";
 import {
   isTerminalOnlyConnected,
   isTransferOnlyConnected,
+  clearHostSessionChannel,
   pruneHostSessionScopes,
   pruneHostThumbnails,
   recordHostSessionChannel,
@@ -167,5 +168,22 @@ describe("hostSessionScope", () => {
     const prunedThumbs = pruneHostThumbnails(thumbs, retain);
     assert.deepEqual(prunedThumbs, { "h2:display-0": "data:image/png;base64,ccc" });
     assert.strictEqual(pruneHostThumbnails(prunedThumbs, retain), prunedThumbs);
+  });
+
+  it("clears terminal-only flag cleanly when all terminal tabs are closed", () => {
+    let scopes: HostSessionScopeMap = {};
+    scopes = recordHostSessionChannel(scopes, "h-term", "terminal");
+    assert.equal(isTerminalOnlyConnected("h-term", scopes), true);
+    assert.strictEqual(clearHostSessionChannel(scopes, "h-term", "desktop"), scopes);
+
+    const cleared = clearHostSessionChannel(scopes, "h-term", "terminal");
+    assert.equal(isTerminalOnlyConnected("h-term", cleared), false);
+    assert.equal("h-term" in cleared, false);
+
+    let mixed = recordHostSessionChannel({}, "h-mix", "terminal");
+    mixed = recordHostSessionChannel(mixed, "h-mix", "transfer");
+    const afterTerm = clearHostSessionChannel(mixed, "h-mix", "terminal");
+    assert.equal(isTerminalOnlyConnected("h-mix", afterTerm), false);
+    assert.equal(isTransferOnlyConnected("h-mix", afterTerm), true);
   });
 });

@@ -1033,16 +1033,24 @@ export interface RemoteFilesListing {
 
 export interface FileTransferJob {
   id: string;
+  transferId?: string;
+  hostId?: string;
+  targetId?: string;
   direction: "upload" | "download";
   fileName: string;
   sizeBytes: number;
+  transferredBytes?: number;
+  totalBytes?: number;
+  percent?: number;
+  phase?: "preparing" | "transferring" | "reconnecting";
   fromPath: string;
   toPath: string;
-  status: "running" | "done" | "error";
+  status: "queued" | "running" | "reconnecting" | "done" | "error";
   detail?: string;
   dedupHit?: boolean;
   speedBps?: number;
   elapsedMs?: number;
+  startedAtMs?: number;
 }
 
 export interface BuiltinKeymapSummary {

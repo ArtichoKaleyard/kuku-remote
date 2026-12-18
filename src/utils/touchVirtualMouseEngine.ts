@@ -15,6 +15,26 @@ export const CURSOR_TIP_OFFSET_Y_PX = -2;
 export const CROSS_PAD_SIZE_PX = 132;
 export const CROSS_PUCK_MAX_RADIUS_PX = 36;
 export const CROSS_DEADZONE_PX = 5;
+export const DIRECT_WHEEL_DRAG_SLOP_PX = 3;
+
+/** Computes incremental 2D wheel deltas directly while dragging the virtual mouse scroll wheel. */
+export function computeDirectWheelDragDelta(
+  rawDx: number,
+  rawDy: number,
+  cssRotated90: boolean | 0 | 90 | 180 | -90
+): { wheelDx: number; wheelDy: number } {
+  const { dx, dy } = computeToggleMoveDelta(rawDx, rawDy, cssRotated90);
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
+    return { wheelDx: 0, wheelDy: 0 };
+  }
+  if (Math.abs(dx) < 0.35 && Math.abs(dy) < 0.35) {
+    return { wheelDx: 0, wheelDy: 0 };
+  }
+  if (Math.abs(dx) > Math.abs(dy) * 1.45) {
+    return { wheelDx: -dx * 2.4, wheelDy: 0 };
+  }
+  return { wheelDx: 0, wheelDy: -dy * 2.6 };
+}
 
 export const TOUCH_VMOUSE_ENABLED_KEY = "kuku.remote.touchVirtualMouseEnabled.v1";
 export const TOUCH_VMOUSE_LAYOUT_KEY = "kuku.remote.touchVirtualMouseLayout.v1";

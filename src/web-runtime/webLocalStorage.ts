@@ -276,7 +276,7 @@ export function loadWebUiPreferences(): WebUiPreferences {
     keep_connection_on_stage_exit:
       typeof parsed?.keep_connection_on_stage_exit === "boolean"
         ? parsed.keep_connection_on_stage_exit
-        : true,
+        : false,
     mobile_auto_pip_on_background:
       typeof parsed?.mobile_auto_pip_on_background === "boolean"
         ? parsed.mobile_auto_pip_on_background

@@ -1778,6 +1778,54 @@ impl TrustedControllerVault {
         removed
     }
 
+    /// Merges extra trusted entries without losing keys enrolled in another data directory
+    /// (e.g. Linux `SystemHost` pre-login enrollments vs user GUI profile).
+    pub fn merge_entries(&self, extra: &[kuku_proto::TrustedControllerEntry], now_ms: u64) -> bool {
+        if extra.is_empty() {
+            return false;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        let prev_len = guard.entries.len();
+        guard.entries.retain(|e| now_ms < e.expires_at_ms);
+        let mut changed = guard.entries.len() != prev_len;
+
+        for candidate in extra {
+            if now_ms >= candidate.expires_at_ms {
+                continue;
+            }
+            let clean_pk = candidate.pubkey_hex.trim().to_ascii_lowercase();
+            if clean_pk.len() != 64 || !clean_pk.chars().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            if let Some(existing) = guard
+                .entries
+                .iter_mut()
+                .find(|e| constant_time_eq_str(&e.pubkey_hex, &clean_pk))
+            {
+                if candidate.last_used_at_ms > existing.last_used_at_ms {
+                    *existing = candidate.clone();
+                    existing.pubkey_hex = clean_pk;
+                    changed = true;
+                }
+            } else {
+                if guard.entries.len() >= 64 {
+                    guard.entries.sort_by_key(|e| e.last_used_at_ms);
+                    guard.entries.remove(0);
+                }
+                let mut inserted = candidate.clone();
+                inserted.pubkey_hex = clean_pk;
+                guard.entries.push(inserted);
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_locked(&mut guard, now_ms);
+        }
+        changed
+    }
+
     pub fn clear_all(&self, now_ms: u64) -> usize {
         let Ok(mut guard) = self.inner.lock() else {
             return 0;

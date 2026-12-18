@@ -1,4 +1,4 @@
-//! Multi-card / multi-CRTC Linux DRM/KMS scanout capturer (`O_RDONLY | O_CLOEXEC`, never DRM Master).
+//! Multi-card / multi-CRTC Linux DRM/KMS scanout capturer (`O_RDONLY | O_CLOEXEC`, dropping any implicitly acquired DRM Master immediately).
 //!
 //! Captures both `DRM_PLANE_TYPE_PRIMARY` and `DRM_PLANE_TYPE_CURSOR` planes via `GETFB2` (or `GETFB`
 //! fallback), exports DMA-BUF FDs via `PRIME_HANDLE_TO_FD`, guarantees zero GEM handle leaks via RAII
@@ -27,7 +27,7 @@ use crate::desktop_host::{
 #[cfg(target_os = "linux")]
 use super::drm_uapi::{
     DRM_CLIENT_CAP_ATOMIC, DRM_CLIENT_CAP_UNIVERSAL_PLANES, DRM_CLOEXEC,
-    DRM_FORMAT_MOD_INVALID, DRM_FORMAT_XRGB8888, DRM_IOCTL_MODE_GETCONNECTOR,
+    DRM_FORMAT_MOD_INVALID, DRM_FORMAT_XRGB8888, DRM_IOCTL_DROP_MASTER, DRM_IOCTL_MODE_GETCONNECTOR,
     DRM_IOCTL_MODE_GETCRTC, DRM_IOCTL_MODE_GETENCODER, DRM_IOCTL_MODE_GETFB,
     DRM_IOCTL_MODE_GETFB2, DRM_IOCTL_MODE_GETPLANE, DRM_IOCTL_MODE_GETPLANERESOURCES,
     DRM_IOCTL_MODE_GETPROPERTY, DRM_IOCTL_MODE_GETRESOURCES, DRM_IOCTL_MODE_OBJ_GETPROPERTIES,
@@ -119,6 +119,23 @@ static DRM_CARD_POOL: OnceLock<Mutex<HashMap<String, CachedDrmCard>>> = OnceLock
 #[cfg(target_os = "linux")]
 static DRM_TOPO_CACHE: OnceLock<Mutex<(Option<Instant>, Vec<DrmMonitorDesc>)>> = OnceLock::new();
 
+/// Drops any DRM Master status that the kernel implicitly grants when opening a primary
+/// `/dev/dri/card*` node while `!dev->master` (even with `O_RDONLY`), preventing GDM/Plymouth/DE
+/// from failing `TakeDevice`/`DRM_IOCTL_SET_MASTER` and freezing on the boot splash.
+#[cfg(target_os = "linux")]
+pub(crate) fn drop_drm_master_best_effort(fd: c_int, device_path: &str) {
+    let rc = drm_ioctl_retry(fd, DRM_IOCTL_DROP_MASTER, c_void_null());
+    if rc == 0 {
+        tracing::info!(device = %device_path, "Dropped implicitly acquired DRM master on device open");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn c_void_null() -> *mut c_void {
+    std::ptr::null_mut()
+}
+
 #[cfg(target_os = "linux")]
 fn open_drm_card_ro(path: &str) -> Option<OwnedFd> {
     let cpath = CString::new(path).ok()?;
@@ -127,6 +144,7 @@ fn open_drm_card_ro(path: &str) -> Option<OwnedFd> {
         return None;
     }
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    drop_drm_master_best_effort(owned.as_raw_fd(), path);
     let mut cap_univ = DrmSetClientCap {
         capability: DRM_CLIENT_CAP_UNIVERSAL_PLANES,
         value: 1,
@@ -163,6 +181,20 @@ fn with_cached_drm_card<T>(card_path: &str, f: impl FnOnce(&mut CachedDrmCard) -
         );
     }
     g.get_mut(card_path).map(f)
+}
+
+#[cfg(target_os = "linux")]
+pub fn release_drm_card_pool() {
+    if let Some(pool) = DRM_CARD_POOL.get()
+        && let Ok(mut g) = pool.lock()
+    {
+        g.clear();
+    }
+    if let Some(lk) = DRM_TOPO_CACHE.get()
+        && let Ok(mut g) = lk.lock()
+    {
+        g.0 = None;
+    }
 }
 
 #[cfg(target_os = "linux")]

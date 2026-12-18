@@ -4473,11 +4473,13 @@ pub fn send_remote_pointer(
     y_or_dy: i32,
     state: State<'_, RemoteAppState>,
 ) -> Result<(), String> {
-    if relative {
-        crate::pointer_lock::note_macos_relative_buttons(buttons);
-    }
+    let effective_buttons = if relative {
+        crate::pointer_lock::note_macos_relative_buttons(buttons)
+    } else {
+        buttons
+    };
     let client = get_client(&state, &host_id)?;
-    client.send_pointer_mouse(relative, buttons, x_or_dx, y_or_dy)
+    client.send_pointer_mouse(relative, effective_buttons, x_or_dx, y_or_dy)
 }
 
 #[tauri::command]
@@ -6174,6 +6176,7 @@ async fn plan_remote_tree_pull(
 struct RemoteDragProgressGuard<'a> {
     window: &'a tauri::WebviewWindow,
     host_id: &'a str,
+    transfer_id: Option<String>,
     enabled: bool,
     phase: &'static str,
     total_files: usize,
@@ -6196,6 +6199,7 @@ impl<'a> RemoteDragProgressGuard<'a> {
         Self {
             window,
             host_id,
+            transfer_id: None,
             enabled,
             phase: "preparing",
             total_files,
@@ -6206,6 +6210,15 @@ impl<'a> RemoteDragProgressGuard<'a> {
             last_emit: None,
             finished: false,
         }
+    }
+
+    fn with_transfer_id(mut self, transfer_id: Option<String>) -> Self {
+        self.transfer_id = transfer_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self
     }
 
     fn set_planned(&mut self, total_files: usize, planned_bytes: u64) {
@@ -6236,6 +6249,7 @@ impl<'a> RemoteDragProgressGuard<'a> {
             return;
         }
         self.last_emit = Some(now);
+        let effective_total = self.planned_bytes.max(self.transferred_bytes);
         let _ = self.window.emit(
             "remote-drag-download-progress",
             serde_json::json!({
@@ -6245,10 +6259,22 @@ impl<'a> RemoteDragProgressGuard<'a> {
                 "done_count": self.done_files,
                 "total_count": self.total_files.max(1),
                 "transferred_bytes": self.transferred_bytes,
-                "total_bytes": self.planned_bytes.max(self.transferred_bytes),
+                "total_bytes": effective_total,
                 "active_file_name": self.active_file_name,
             }),
         );
+        if let Some(tid) = self.transfer_id.as_deref() {
+            emit_file_transfer_progress(
+                self.window,
+                tid,
+                self.host_id,
+                "download",
+                self.phase,
+                self.transferred_bytes,
+                effective_total,
+                true,
+            );
+        }
     }
 
     fn finish(&mut self) {
@@ -6259,6 +6285,7 @@ impl<'a> RemoteDragProgressGuard<'a> {
         if !self.enabled {
             return;
         }
+        let final_total = self.transferred_bytes.max(self.planned_bytes);
         let _ = self.window.emit(
             "remote-drag-download-progress",
             serde_json::json!({
@@ -6268,10 +6295,22 @@ impl<'a> RemoteDragProgressGuard<'a> {
                 "done_count": self.done_files,
                 "total_count": self.total_files.max(1),
                 "transferred_bytes": self.transferred_bytes,
-                "total_bytes": self.transferred_bytes.max(self.planned_bytes),
+                "total_bytes": final_total,
                 "active_file_name": "",
             }),
         );
+        if let Some(tid) = self.transfer_id.as_deref() {
+            emit_file_transfer_progress(
+                self.window,
+                tid,
+                self.host_id,
+                "download",
+                "transferring",
+                self.transferred_bytes,
+                final_total,
+                false,
+            );
+        }
     }
 }
 
@@ -6723,6 +6762,7 @@ pub fn pull_remote_drag_files_to_local<'a>(
     target_id: Option<String>,
     remote_paths: Vec<String>,
     local_dir: Option<String>,
+    transfer_id: Option<String>,
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<SyncRemoteClipboardResult, String>> + Send + 'a>,
 > {
@@ -6765,7 +6805,8 @@ pub fn pull_remote_drag_files_to_local<'a>(
             true,
             unique_paths.len(),
             0,
-        );
+        )
+        .with_transfer_id(transfer_id);
         progress.emit_active(true);
 
         let (top_level_paths, ops, planned_bytes, total_files) = plan_remote_tree_pull(
@@ -12248,7 +12289,7 @@ mod ipc_stack_budget_tests {
             ),
             (
                 "pull_remote_drag_files_to_local",
-                ret_sz_6::<tauri::WebviewWindow, St, _, _, _, _, _>(pull_remote_drag_files_to_local),
+                ret_sz_7::<tauri::WebviewWindow, St, _, _, _, _, _, _>(pull_remote_drag_files_to_local),
             ),
             (
                 "start_native_file_drag",

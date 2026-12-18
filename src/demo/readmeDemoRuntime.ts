@@ -296,7 +296,7 @@ export function seedDemoLocalStorage(): void {
     ls.setItem(
       "kuku.remote.stagePrefs.v2",
       JSON.stringify({
-        keepConnectionOnStageExit: true,
+        keepConnectionOnStageExit: false,
         desktopStageWindowMode: "tabs",
         desktopSeparateStageWindow: true,
         stageTopBarMode: "auto",
@@ -328,7 +328,7 @@ let uiPrefsState: UiPreferencesView = {
   language: demoLanguageTag(),
   theme: demoThemeMode(),
   prefer_official_relay_only: false,
-  keep_connection_on_stage_exit: true,
+  keep_connection_on_stage_exit: false,
   mobile_auto_pip_on_background: true,
   preferred_self_hosted_relay_id: null,
   relay_sync_enabled: true,

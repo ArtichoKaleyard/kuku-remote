@@ -600,6 +600,21 @@ install_binary_file() {
   fi
 }
 
+refresh_kuku_prelogin_service_if_installed() {
+  local unit="/etc/systemd/system/kuku-remote.service"
+  [[ "$USER_MODE" -eq 0 && -f "$unit" ]] || return 0
+  command -v systemctl >/dev/null 2>&1 || return 0
+  if ! grep -q "plymouth-quit-wait.service" "$unit" 2>/dev/null; then
+    $SUDO sed -i.bak -E 's|^After=network-online\.target systemd-logind\.service display-manager\.service$|After=network-online.target systemd-logind.service display-manager.service plymouth-quit.service plymouth-quit-wait.service|' "$unit" 2>/dev/null || true
+    $SUDO rm -f "${unit}.bak" 2>/dev/null || true
+  fi
+  $SUDO systemctl daemon-reload 2>/dev/null || true
+  if $SUDO systemctl is-active --quiet kuku-remote.service 2>/dev/null || $SUDO systemctl is-enabled --quiet kuku-remote.service 2>/dev/null; then
+    $SUDO systemctl try-restart kuku-remote.service 2>/dev/null || true
+    log_ok "Refreshed and restarted systemd pre-login service: kuku-remote.service"
+  fi
+}
+
 # 1. Desktop GUI Installation (.deb or .AppImage)
 if [[ "$MODE" == "deb" ]]; then
   DEB_FILE="KuKu-Remote-linux-${DEB_ARCH}.deb"
@@ -625,6 +640,7 @@ if [[ "$MODE" == "deb" ]]; then
     fi
     if [[ "$DEB_OK" -eq 1 ]] && command -v kuku-remote-app >/dev/null 2>&1 && kuku-remote-app --version >/dev/null 2>&1; then
       log_ok "Installed KuKu Remote Desktop (.deb)."
+      refresh_kuku_prelogin_service_if_installed
     else
       log_warn "Desktop GUI (.deb) lacks compatible GTK/WebKit/GLIBC libraries on this host; rolling back partial dpkg entry and continuing with static musl kuku-remote-agent + systemd service."
       $SUDO dpkg --purge kuku-remote-app >/dev/null 2>&1 || true
@@ -671,6 +687,7 @@ EOF
       $SUDO install -m 0644 "$DESKTOP_TMP" "${DESKTOP_DIR}/kuku-remote.desktop"
     fi
     log_ok "Installed KuKu Remote AppImage to ${OPT_DIR}/KuKu-Remote.AppImage (${BIN_DIR}/kuku-remote)."
+    refresh_kuku_prelogin_service_if_installed
   fi
 elif [[ "$MODE" == "lite-deb" ]]; then
   LITE_DEB_FILE="KuKu-Remote-Lite-linux-${DEB_ARCH}.deb"
@@ -694,6 +711,7 @@ elif [[ "$MODE" == "lite-deb" ]]; then
     fi
     if [[ "$LITE_DEB_OK" -eq 1 ]] && command -v kuku-remote-lite >/dev/null 2>&1; then
       log_ok "Installed KuKu Remote Lite (.deb)."
+      refresh_kuku_prelogin_service_if_installed
     else
       log_warn "KuKu Remote Lite (.deb) failed dependency check; rolling back partial entry and falling back to kuku-remote-agent."
       $SUDO dpkg --purge kuku-remote-lite >/dev/null 2>&1 || true
@@ -736,6 +754,7 @@ EOF
       $SUDO install -m 0644 "$DESKTOP_LITE_TMP" "${DESKTOP_DIR}/kuku-remote-lite.desktop"
     fi
     log_ok "Installed KuKu Remote Lite to ${BIN_DIR}/kuku-remote-lite."
+    refresh_kuku_prelogin_service_if_installed
   fi
 fi
 

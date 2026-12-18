@@ -63,7 +63,7 @@ pub fn format_linux_systemd_unit(exe_path: &str) -> String {
     format!(
         "[Unit]\n\
 Description=KuKu Remote Pre-Login DRM/KMS & Lockscreen Host Service\n\
-After=network-online.target systemd-logind.service display-manager.service\n\
+After=network-online.target systemd-logind.service display-manager.service plymouth-quit.service plymouth-quit-wait.service\n\
 Wants=network-online.target\n\
 \n\
 [Service]\n\
@@ -156,6 +156,10 @@ fn copy_host_profile_files(src_dir: &Path, dst_dir: &Path) {
     let _ = fs::create_dir_all(dst_dir);
     for fname in [
         "cloud_session.json",
+        "cloud_authority_pubkey.txt",
+        "session_pop.key",
+        "session_pop.jkt",
+        "session_hw_attest.json",
         "account.json",
         "host_ed25519.key",
         "host_security.json",
@@ -358,19 +362,7 @@ pub fn install_linux_prelogin_service(user_data_dir: &Path) -> Result<LinuxPrelo
         let _ = fs::write(stage_data.join(OWNER_UID_FILE), owner_uid.to_string().as_bytes());
 
         // Ensure hosting_remembered + silent_autostart are active in SystemHost
-        let sec_path = stage_data.join("host_security.json");
-        let mut sec_json: serde_json::Value = fs::read_to_string(&sec_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
-        if let Some(obj) = sec_json.as_object_mut() {
-            obj.insert("hosting_remembered".into(), serde_json::Value::Bool(true));
-            obj.insert("remember_hosting_state".into(), serde_json::Value::Bool(true));
-            obj.insert("silent_autostart".into(), serde_json::Value::Bool(true));
-        }
-        if let Ok(serialized) = serde_json::to_string_pretty(&sec_json) {
-            let _ = fs::write(&sec_path, serialized);
-        }
+        ensure_prelogin_host_security_flags(&stage_data);
 
         let stage_unit = stage_dir.join(LINUX_SERVICE_NAME);
         fs::write(&stage_unit, format_linux_systemd_unit(&exe))
@@ -513,6 +505,46 @@ pub fn clear_linux_system_host_cloud_session(user_data_dir: &Path) {
 #[cfg(not(target_os = "linux"))]
 pub fn clear_linux_system_host_cloud_session(_user_data_dir: &Path) {}
 
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn current_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn ensure_prelogin_host_security_flags(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sec_path = dir.join("host_security.json");
+    let mut sec_json: serde_json::Value = fs::read_to_string(&sec_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let Some(obj) = sec_json.as_object_mut() {
+        obj.insert("hosting_remembered".into(), serde_json::Value::Bool(true));
+        obj.insert("remember_hosting_state".into(), serde_json::Value::Bool(true));
+        obj.insert("silent_autostart".into(), serde_json::Value::Bool(true));
+    }
+    if let Ok(serialized) = serde_json::to_string_pretty(&sec_json)
+        && fs::write(&sec_path, serialized).is_ok()
+    {
+        let _ = fs::set_permissions(&sec_path, fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn merge_trusted_controllers_across_dirs(preserve_from: &[kuku_proto::TrustedControllerEntry], target_dir: &Path) {
+    if preserve_from.is_empty() {
+        return;
+    }
+    let now_ms = current_unix_ms();
+    if let Ok(vault) = kuku_remote::e2ee::TrustedControllerVault::load_or_create(target_dir) {
+        let _ = vault.merge_entries(preserve_from, now_ms);
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn sync_from_registered_user_dir_to_system(sys_dir: &Path) {
     let Ok(raw) = fs::read_to_string(sys_dir.join(SOURCE_USER_DIR_FILE)) else {
@@ -520,7 +552,14 @@ fn sync_from_registered_user_dir_to_system(sys_dir: &Path) {
     };
     let user_dir = PathBuf::from(raw.trim());
     if user_dir.is_dir() && user_dir != sys_dir {
+        let now_ms = current_unix_ms();
+        let existing_sys_trusted = kuku_remote::e2ee::TrustedControllerVault::load_or_create(sys_dir)
+            .ok()
+            .map(|v| v.list_active(now_ms))
+            .unwrap_or_default();
         copy_host_profile_files(&user_dir, sys_dir);
+        ensure_prelogin_host_security_flags(sys_dir);
+        merge_trusted_controllers_across_dirs(&existing_sys_trusted, sys_dir);
     }
 }
 
@@ -603,10 +642,34 @@ fn sync_cloud_session_back_to_user_dir(sys_dir: &Path) {
         let owner_gid: u32 = fs::metadata(&user_dir)
             .map(|m| m.gid())
             .unwrap_or(owner_uid);
-        for fname in ["cloud_session.json", "account.json"] {
+        for fname in [
+            "cloud_session.json",
+            "cloud_authority_pubkey.txt",
+            "account.json",
+        ] {
             let from = sys_dir.join(fname);
             if fs::symlink_metadata(&from).is_ok_and(|m| m.file_type().is_file()) {
                 atomic_copy_to_user_file(&from, &user_dir.join(fname), owner_uid, owner_gid);
+            }
+        }
+        let now_ms = current_unix_ms();
+        if let Ok(sys_vault) = kuku_remote::e2ee::TrustedControllerVault::load_or_create(sys_dir) {
+            let sys_trusted = sys_vault.list_active(now_ms);
+            merge_trusted_controllers_across_dirs(&sys_trusted, &user_dir);
+            if owner_uid != 0 {
+                let tc_path = user_dir.join("trusted_controllers.json");
+                if tc_path.is_file() {
+                    let c_path = std::ffi::CString::new(tc_path.to_string_lossy().as_bytes()).ok();
+                    if let Some(cp) = c_path {
+                        let _ = unsafe {
+                            libc::chown(
+                                cp.as_ptr(),
+                                owner_uid as libc::uid_t,
+                                owner_gid as libc::gid_t,
+                            )
+                        };
+                    }
+                }
             }
         }
     }
@@ -802,6 +865,8 @@ pub fn run_linux_prelogin_service() {
             if yielded {
                 if prelogin_hosting_active {
                     sync_cloud_session_back_to_user_dir(&sys_dir);
+                    crate::desktop_host::stop_capture();
+                    crate::linux::drm_capture::release_drm_card_pool();
                     crate::desktop_host::release_all_modifiers();
                     state.shutdown_cloud();
                     if let Ok(mut sh) = state.standby_sh_shutdown.lock()
@@ -873,6 +938,7 @@ mod tests {
         assert!(unit.contains("CAP_SYS_ADMIN"));
         assert!(unit.contains("NoNewPrivileges=yes"));
         assert!(unit.contains("WantedBy=multi-user.target"));
+        assert!(unit.contains("plymouth-quit.service plymouth-quit-wait.service"));
     }
 
     #[test]
@@ -903,6 +969,10 @@ mod tests {
 
         std::fs::write(src.join("trusted_controllers.json"), br#"[{"id":"c1"}]"#).unwrap();
         std::fs::write(src.join("host_security.json"), br#"{"pin":"1234"}"#).unwrap();
+        std::fs::write(src.join("cloud_authority_pubkey.txt"), b"00112233").unwrap();
+        std::fs::write(src.join("session_pop.key"), b"aa".repeat(32)).unwrap();
+        std::fs::write(src.join("session_pop.jkt"), b"test-jkt").unwrap();
+        std::fs::write(src.join("session_hw_attest.json"), br#"{"jkt":"test-jkt"}"#).unwrap();
         std::fs::write(src.join("device-name.txt"), b"MyLinuxBox").unwrap();
         std::fs::write(src.join("pinned_hosts.json"), br#"[]"#).unwrap();
         std::fs::write(src.join("self_hosted_relays.json"), br#"[]"#).unwrap();
@@ -921,12 +991,63 @@ mod tests {
             std::fs::read(dst.join("host_security.json")).unwrap(),
             br#"{"pin":"1234"}"#
         );
+        assert_eq!(std::fs::read(dst.join("cloud_authority_pubkey.txt")).unwrap(), b"00112233");
+        assert_eq!(std::fs::read(dst.join("session_pop.key")).unwrap(), b"aa".repeat(32));
+        assert!(dst.join("session_pop.jkt").is_file());
+        assert!(dst.join("session_hw_attest.json").is_file());
         assert_eq!(std::fs::read(dst.join("device-name.txt")).unwrap(), b"MyLinuxBox");
         assert!(dst.join("pinned_hosts.json").is_file());
         assert!(dst.join("self_hosted_relays.json").is_file());
         assert!(dst.join("ui_preferences.json").is_file());
         assert!(!dst.join("trusted_devices.json").exists());
         assert!(!dst.join("cloud_session.json").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trusted_controller_merge_preserves_prelogin_enrollments_and_security_flags() {
+        let root = std::env::temp_dir().join(format!(
+            "kuku-linux-svc-merge-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let user_dir = root.join("user");
+        let sys_dir = root.join("sys");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(&sys_dir).unwrap();
+
+        let kp1 = kuku_remote::e2ee::HostIdentityKeypair::generate_ephemeral();
+        let kp2 = kuku_remote::e2ee::HostIdentityKeypair::generate_ephemeral();
+        let pk1_hex = kp1.pubkey_hex();
+        let pk2_hex = kp2.pubkey_hex();
+        let now_ms = current_unix_ms();
+
+        let user_vault = kuku_remote::e2ee::TrustedControllerVault::load_or_create(&user_dir).unwrap();
+        user_vault.enroll("ctrl-user", &pk1_hex, "UserCtrl", "windows", vec![], now_ms).unwrap();
+
+        let sys_vault = kuku_remote::e2ee::TrustedControllerVault::load_or_create(&sys_dir).unwrap();
+        sys_vault.enroll("ctrl-prelogin", &pk2_hex, "PreloginCtrl", "android", vec![], now_ms).unwrap();
+        let existing_sys = sys_vault.list_active(now_ms);
+        drop(sys_vault);
+
+        std::fs::write(user_dir.join("host_security.json"), br#"{"require_pin":false}"#).unwrap();
+        copy_host_profile_files(&user_dir, &sys_dir);
+        ensure_prelogin_host_security_flags(&sys_dir);
+        merge_trusted_controllers_across_dirs(&existing_sys, &sys_dir);
+
+        let merged_sys = kuku_remote::e2ee::TrustedControllerVault::load_or_create(&sys_dir)
+            .unwrap()
+            .list_active(now_ms);
+        assert_eq!(merged_sys.len(), 2);
+        assert!(merged_sys.iter().any(|e| e.controller_id == "ctrl-user"));
+        assert!(merged_sys.iter().any(|e| e.controller_id == "ctrl-prelogin"));
+
+        let sec: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(sys_dir.join("host_security.json")).unwrap()).unwrap();
+        assert_eq!(sec.get("hosting_remembered").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(sec.get("silent_autostart").and_then(|v| v.as_bool()), Some(true));
 
         let _ = std::fs::remove_dir_all(&root);
     }

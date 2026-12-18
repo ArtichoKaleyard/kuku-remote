@@ -1,7 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { DragEvent as ReactDragEvent, RefObject } from "react";
-import { remoteApi } from "../api/remote";
+import { listenHostEvent, remoteApi } from "../api/remote";
 import { isPermissionDeniedError, localizeRemoteError } from "../utils/errorLocalizer";
+import {
+  clearFinishedFileTransferJobs,
+  enqueueFileTransferTasks,
+  ensureFileTransferProgressListener,
+  getRememberedLocalDir,
+  getRememberedLocalHistory,
+  getRememberedRemoteDir,
+  getRememberedRemoteHistory,
+  setRememberedLocalDir,
+  setRememberedRemoteDir,
+  updateFileTransferRunnerHooks,
+  useFileTransferJobs,
+  type FileTransferTaskSpec,
+} from "../utils/fileTransferStore";
 import { resolveHostTransportSummary } from "../utils/lanTransport";
 import {
   buildTransferDevicePickerGroups,
@@ -20,7 +34,6 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import type {
   BuiltinKeymapSummary,
   ConnectedHostView,
-  FileTransferJob,
   KeymapProfile,
   LocalPackagePreview,
   MeshNodeSummary,
@@ -177,6 +190,7 @@ interface FileBrowserPaneProps {
   onRefresh: () => void;
   onNavigate: (path: string) => void;
   onToggleSelect: (entry: RemoteFileEntry, multi: boolean) => void;
+  onToggleSelectAll: (paths: string[], selectAll: boolean) => void;
   onCreateDir: (folderName: string) => Promise<void>;
   onDeleteSelected: () => Promise<void>;
   onTransferSelected: () => void;
@@ -214,6 +228,7 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
     onRefresh,
     onNavigate,
     onToggleSelect,
+    onToggleSelectAll,
     onCreateDir,
     onDeleteSelected,
     onTransferSelected,
@@ -254,6 +269,18 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
   }, [listing?.entries, filterText]);
 
   const selectedCount = selectedPaths.size;
+  const selectableEntryPaths = useMemo(
+    () => (atDrivesRoot ? [] : filteredEntries.map((e) => e.path)),
+    [atDrivesRoot, filteredEntries]
+  );
+  const selectedInViewCount = useMemo(
+    () => selectableEntryPaths.filter((p) => selectedPaths.has(p)).length,
+    [selectableEntryPaths, selectedPaths]
+  );
+  const allFilteredSelected =
+    selectableEntryPaths.length > 0 && selectedInViewCount === selectableEntryPaths.length;
+  const someFilteredSelected =
+    selectedInViewCount > 0 && selectedInViewCount < selectableEntryPaths.length;
   const expectedPeerSide = side === "local" ? "remote" : "local";
   const canAcceptDrop = Boolean(
     (onDropUploadFiles || onDropPeerPaths) && !disabled && !atDrivesRoot
@@ -493,7 +520,15 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
       </div>
       {/* Column Headers */}
       <div className="kr-fm-table-head">
-        <span>{t("drawer.fmColName")}</span>
+        <div className="flex min-w-0 items-center gap-2">
+          <Checkbox
+            aria-label={t("drawer.fmSelectAll")}
+            disabled={Boolean(disabled) || atDrivesRoot || selectableEntryPaths.length === 0}
+            checked={allFilteredSelected ? true : someFilteredSelected ? "indeterminate" : false}
+            onCheckedChange={(checked) => onToggleSelectAll(selectableEntryPaths, Boolean(checked))}
+          />
+          <span className="truncate">{t("drawer.fmColName")}</span>
+        </div>
         <span>{t("drawer.fmColModified")}</span>
         <span style={{ textAlign: "right" }}>{t("drawer.fmColSize")}</span>
       </div>
@@ -612,7 +647,10 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
                   );
                   e.dataTransfer.setData("text/plain", entry.name);
                 }}
-                onClick={(e) => onToggleSelect(entry, e.metaKey || e.ctrlKey || e.shiftKey)}
+                onClick={(e) => {
+                  const hasMultiModifier = e.metaKey || e.ctrlKey || e.shiftKey;
+                  onToggleSelect(entry, hasMultiModifier);
+                }}
                 onDoubleClick={() => {
                   if (entry.is_dir) {
                     onNavigate(entry.path);
@@ -687,7 +725,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
   const [localLoading, setLocalLoading] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const [localPermDenied, setLocalPermDenied] = useState(false);
-  const [localHistory, setLocalHistory] = useState<string[]>([]);
+  const [localHistory, setLocalHistory] = useState<string[]>(() => getRememberedLocalHistory());
   const [localSelected, setLocalSelected] = useState<Set<string>>(new Set());
 
   // Remote pane state
@@ -695,14 +733,28 @@ export function TransferToolsView(props: TransferToolsViewProps) {
   const [remoteLoading, setRemoteLoading] = useState(false);
   const [remoteError, setRemoteError] = useState<string | null>(null);
   const [remotePermDenied, setRemotePermDenied] = useState(false);
-  const [remoteHistory, setRemoteHistory] = useState<string[]>([]);
+  const [remoteHistory, setRemoteHistory] = useState<string[]>(() =>
+    getRememberedRemoteHistory(
+      activeHost && activeTarget ? `${activeHost.host_id}:${activeTarget.id}` : null
+    )
+  );
   const [remoteSelected, setRemoteSelected] = useState<Set<string>>(new Set());
   const [apkDragOver, setApkDragOver] = useState(false);
 
-  // Transfer queue
-  const [jobs, setJobs] = useState<FileTransferJob[]>([]);
+  // Persistent Transfer queue (survives tab switches)
+  const jobs = useFileTransferJobs();
+  const [queueOpen, setQueueOpen] = useState(() => jobs.length > 0);
+  const prevJobsCountRef = useRef(jobs.length);
   const quickUploadInputRef = useRef<HTMLInputElement | null>(null);
   const [offlineNoticeNode, setOfflineNoticeNode] = useState<MeshNodeSummary | null>(null);
+  const hostsRef = useRef(hosts);
+  hostsRef.current = hosts;
+  const localListingPathRef = useRef<string | null>(localListing?.current_path ?? null);
+  localListingPathRef.current = localListing?.current_path ?? null;
+  const remoteListingPathRef = useRef<string | null>(remoteListing?.current_path ?? null);
+  remoteListingPathRef.current = remoteListing?.current_path ?? null;
+  const lastRemoteTargetKeyRef = useRef<string | null>(null);
+  const prevIsTargetLiveRef = useRef<boolean>(false);
 
   const pickerGroups = useMemo(
     () => buildTransferDevicePickerGroups(hosts, cloudNodes, activeHost, activeTarget),
@@ -745,6 +797,9 @@ export function TransferToolsView(props: TransferToolsViewProps) {
         ? "bg-sky-600"
         : "bg-amber-500";
 
+  const remoteTargetKey =
+    activeHost && activeTarget ? `${activeHost.host_id}:${activeTarget.id}` : null;
+
   const loadLocalDir = useCallback(
     async (path?: string | null, pushHistory = true) => {
       setLocalLoading(true);
@@ -752,9 +807,12 @@ export function TransferToolsView(props: TransferToolsViewProps) {
       setLocalPermDenied(false);
       try {
         const res = await remoteApi.listLocalFiles(path ?? null);
+        let nextHistory = localHistory;
         if (pushHistory && localListing?.current_path && localListing.current_path !== res.current_path) {
-          setLocalHistory((prev) => [...prev.slice(-24), localListing.current_path]);
+          nextHistory = [...localHistory.slice(-24), localListing.current_path];
+          setLocalHistory(nextHistory);
         }
+        setRememberedLocalDir(res.current_path, nextHistory);
         setLocalListing(res);
         setLocalSelected(new Set());
       } catch (err) {
@@ -764,12 +822,13 @@ export function TransferToolsView(props: TransferToolsViewProps) {
         setLocalLoading(false);
       }
     },
-    [localListing?.current_path, t]
+    [localHistory, localListing?.current_path, t]
   );
 
   const loadRemoteDir = useCallback(
     async (path?: string | null, pushHistory = true) => {
       if (!activeHost || !activeTarget) return;
+      const targetKey = `${activeHost.host_id}:${activeTarget.id}`;
       setRemoteLoading(true);
       setRemoteError(null);
       setRemotePermDenied(false);
@@ -794,9 +853,12 @@ export function TransferToolsView(props: TransferToolsViewProps) {
             throw firstErr;
           }
         }
+        let nextHistory = remoteHistory;
         if (pushHistory && remoteListing?.current_path && remoteListing.current_path !== res.current_path) {
-          setRemoteHistory((prev) => [...prev.slice(-24), remoteListing.current_path]);
+          nextHistory = [...remoteHistory.slice(-24), remoteListing.current_path];
+          setRemoteHistory(nextHistory);
         }
+        setRememberedRemoteDir(targetKey, res.current_path, nextHistory);
         setRemoteListing(res);
         setRemoteSelected(new Set());
       } catch (err) {
@@ -806,12 +868,23 @@ export function TransferToolsView(props: TransferToolsViewProps) {
         setRemoteLoading(false);
       }
     },
-    [activeHost, activeTarget, onReconnectHost, remoteListing?.current_path, t]
+    [activeHost, activeTarget, onReconnectHost, remoteHistory, remoteListing?.current_path, t]
   );
 
   useEffect(() => {
+    ensureFileTransferProgressListener(listenHostEvent);
+  }, []);
+
+  useEffect(() => {
+    if (jobs.length > prevJobsCountRef.current) {
+      setQueueOpen(true);
+    }
+    prevJobsCountRef.current = jobs.length;
+  }, [jobs.length]);
+
+  useEffect(() => {
     if (mode !== "apps-only") {
-      void loadLocalDir(null, false);
+      void loadLocalDir(getRememberedLocalDir(), false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode]);
@@ -831,15 +904,32 @@ export function TransferToolsView(props: TransferToolsViewProps) {
   }, [effectiveSubTab, isTargetLive, activeTarget?.id]);
 
   useEffect(() => {
-    setRemoteListing(null);
-    setRemoteHistory([]);
-    setRemoteSelected(new Set());
-    setRemoteError(null);
-    if (isTargetLive && activeHost && activeTarget) {
-      void loadRemoteDir(null, false);
+    const prevTargetKey = lastRemoteTargetKeyRef.current;
+    const prevLive = prevIsTargetLiveRef.current;
+    prevIsTargetLiveRef.current = isTargetLive;
+
+    if (remoteTargetKey !== prevTargetKey) {
+      lastRemoteTargetKeyRef.current = remoteTargetKey;
+      const restoredHistory = getRememberedRemoteHistory(remoteTargetKey);
+      const restoredPath = getRememberedRemoteDir(remoteTargetKey);
+      setRemoteListing(null);
+      setRemoteHistory(restoredHistory);
+      setRemoteSelected(new Set());
+      setRemoteError(null);
+      if (isTargetLive && activeHost && activeTarget) {
+        void loadRemoteDir(restoredPath, false);
+      }
+      return;
+    }
+
+    // Same target reconnected or initialized: preserve current directory instead of resetting to root.
+    if (isTargetLive && activeHost && activeTarget && (!prevLive || !remoteListingPathRef.current)) {
+      const preservedPath =
+        remoteListingPathRef.current ?? getRememberedRemoteDir(remoteTargetKey);
+      void loadRemoteDir(preservedPath, false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeHost?.host_id, activeHost?.connected, activeTarget?.id, isTargetLive]);
+  }, [remoteTargetKey, activeHost?.connected, isTargetLive]);
 
   const toggleSelection = (
     setter: React.Dispatch<React.SetStateAction<Set<string>>>,
@@ -857,82 +947,153 @@ export function TransferToolsView(props: TransferToolsViewProps) {
     });
   };
 
+  const toggleSelectAll = (
+    setter: React.Dispatch<React.SetStateAction<Set<string>>>,
+    paths: string[],
+    selectAll: boolean
+  ) => {
+    setter((prev) => {
+      const next = new Set(prev);
+      if (selectAll) {
+        for (const p of paths) next.add(p);
+      } else {
+        for (const p of paths) next.delete(p);
+      }
+      return next;
+    });
+  };
+
+  const waitForHostReconnect = useCallback(
+    async (hostId: string): Promise<boolean> => {
+      if (hostsRef.current.some((h) => h.host_id === hostId && h.connected)) {
+        return true;
+      }
+      if (onReconnectHost) {
+        try {
+          if (await onReconnectHost(hostId)) {
+            return true;
+          }
+        } catch {
+          // Fall through to poll existing auto-reconnect loop
+        }
+      }
+      const deadline = Date.now() + 20_000;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        if (hostsRef.current.some((h) => h.host_id === hostId && h.connected)) {
+          return true;
+        }
+      }
+      return false;
+    },
+    [onReconnectHost]
+  );
+
+  const buildRunnerHooks = useCallback(
+    () => ({
+      createRemoteDir: (hostId: string, targetId: string, remoteDir: string) =>
+        remoteApi.createRemoteDir(hostId, targetId, remoteDir),
+      pushLocalFile: (
+        hostId: string,
+        targetId: string,
+        localPath: string,
+        destDir: string | null,
+        transferId: string
+      ) => remoteApi.pushLocalFileToRemote(hostId, targetId, localPath, destDir, transferId),
+      pullRemoteFile: (
+        hostId: string,
+        targetId: string,
+        remotePath: string,
+        localDest: string,
+        transferId: string
+      ) => remoteApi.pullRemoteFileToLocal(hostId, targetId, remotePath, localDest, transferId),
+      pullRemoteDir: (
+        targetId: string,
+        remotePaths: string[],
+        localDest: string,
+        hostId: string,
+        transferId: string
+      ) =>
+        remoteApi.pullRemoteDragFilesToLocal(targetId, remotePaths, localDest, hostId, transferId),
+      stageLocalFile: (file: File) => remoteApi.stageLocalPackageFile(file),
+      waitForHostReconnect,
+      onBatchFinished: ({
+        side,
+        hostId,
+        targetId,
+        destDir,
+      }: {
+        side: "local" | "remote";
+        hostId: string;
+        targetId: string;
+        destDir: string | null;
+      }) => {
+        if (side === "local") {
+          void loadLocalDir(localListingPathRef.current ?? destDir, false);
+        } else if (activeHost?.host_id === hostId && activeTarget?.id === targetId) {
+          void loadRemoteDir(remoteListingPathRef.current ?? destDir, false);
+        }
+      },
+      onToast: onShowToast,
+      formatUploadDoneToast: (detail: string) => t("drawer.fileSentToast", { detail }),
+      formatDownloadDoneToast: (detail: string) => t("drawer.filePulledToast", { detail }),
+      localizeError: (err: unknown) => localizeRemoteError(err, t),
+    }),
+    [activeHost?.host_id, activeTarget?.id, loadLocalDir, loadRemoteDir, onShowToast, t, waitForHostReconnect]
+  );
+
+  useEffect(() => {
+    updateFileTransferRunnerHooks(buildRunnerHooks());
+  }, [buildRunnerHooks]);
+
   const uploadLocalPathsToRemoteCurrentDir = useCallback(
     async (rawPaths: string[]) => {
       if (!activeHost || !activeTarget || !remoteListing || rawPaths.length === 0) return;
       const baseDest = remoteListing.current_path;
       if (isVirtualDrivesRoot(baseDest)) return;
+      const hostIdSnapshot = activeHost.host_id;
+      const targetIdSnapshot = activeTarget.id;
       try {
         const expanded = await remoteApi.expandLocalDropPaths(rawPaths);
         if (expanded.length === 0) return;
+        const tasks: FileTransferTaskSpec[] = [];
         for (const item of expanded) {
           const normRel = item.relativePath.replace(/\\/g, "/");
           const slashIdx = normRel.lastIndexOf("/");
           const subDir = slashIdx > 0 ? normRel.slice(0, slashIdx) : "";
           const targetDir = subDir ? joinChildPath(baseDest, subDir) : baseDest;
           if (item.isDir) {
-            await remoteApi.createRemoteDir(
-              activeHost.host_id,
-              activeTarget.id,
-              joinChildPath(baseDest, normRel)
-            );
-            continue;
-          }
-          const jobId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-          const startedAt = performance.now();
-          setJobs((prev) => [
-            {
-              id: jobId,
-              direction: "upload",
+            tasks.push({
+              kind: "create_remote_dir",
+              hostId: hostIdSnapshot,
+              targetId: targetIdSnapshot,
+              remoteDir: joinChildPath(baseDest, normRel),
+              batchDestDir: baseDest,
+            });
+          } else {
+            tasks.push({
+              kind: "upload_local",
+              hostId: hostIdSnapshot,
+              targetId: targetIdSnapshot,
+              localPath: item.localPath,
               fileName: item.fileName,
               sizeBytes: item.sizeBytes,
-              fromPath: item.localPath,
-              toPath: targetDir,
-              status: "running",
-            },
-            ...prev,
-          ]);
-          try {
-            const out = await remoteApi.pushLocalFileToRemote(
-              activeHost.host_id,
-              activeTarget.id,
-              item.localPath,
-              targetDir
-            );
-            const elapsedMs = Math.max(1, Math.round(performance.now() - startedAt));
-            const speedBps =
-              !out.instant_dedup_hit && item.sizeBytes > 0
-                ? Math.round((item.sizeBytes * 1000) / elapsedMs)
-                : undefined;
-            setJobs((prev) =>
-              prev.map((j) =>
-                j.id === jobId
-                  ? {
-                      ...j,
-                      status: "done",
-                      detail: out.detail,
-                      dedupHit: out.instant_dedup_hit,
-                      elapsedMs,
-                      speedBps,
-                    }
-                  : j
-              )
-            );
-            onShowToast(t("drawer.fileSentToast", { detail: out.detail }));
-          } catch (err) {
-            const msg = localizeRemoteError(err, t);
-            setJobs((prev) =>
-              prev.map((j) => (j.id === jobId ? { ...j, status: "error", detail: msg } : j))
-            );
-            onShowToast(msg);
+              destDir: targetDir,
+              batchDestDir: baseDest,
+            });
           }
         }
-        void loadRemoteDir(baseDest, false);
+        const { hadActiveJobs } = enqueueFileTransferTasks(tasks, buildRunnerHooks());
+        setQueueOpen(true);
+        if (hadActiveJobs && tasks.some((it) => it.kind !== "create_remote_dir")) {
+          const fileCount = tasks.filter((it) => it.kind !== "create_remote_dir").length;
+          onShowToast(t("stage.transferAddedToQueueToast", { count: fileCount }));
+        }
       } catch (err) {
         onShowToast(localizeRemoteError(err, t));
       }
     },
-    [activeHost, activeTarget, loadRemoteDir, onShowToast, remoteListing, t]
+    [activeHost, activeTarget, buildRunnerHooks, onShowToast, remoteListing, t]
   );
 
   const downloadRemotePathsToLocalCurrentDir = useCallback(
@@ -941,84 +1102,39 @@ export function TransferToolsView(props: TransferToolsViewProps) {
       const localDest = localListing.current_path;
       if (isVirtualDrivesRoot(localDest)) return;
       const entryByPath = new Map((remoteListing?.entries ?? []).map((e) => [e.path, e]));
-
-      for (const rp of remotePaths) {
+      const tasks: FileTransferTaskSpec[] = remotePaths.map((rp) => {
         const meta = entryByPath.get(rp);
         const leafName = meta?.name ?? (rp.split(/[/\\]/).pop() || "file");
         const isDir = Boolean(meta?.is_dir);
         const sizeHint = meta?.size_bytes ?? 0;
-        const jobId = `dl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        const startedAt = performance.now();
-        setJobs((prev) => [
-          {
-            id: jobId,
-            direction: "download",
+        if (isDir) {
+          return {
+            kind: "download_dir",
+            hostId: activeHost.host_id,
+            targetId: activeTarget.id,
+            remotePath: rp,
             fileName: leafName,
             sizeBytes: sizeHint,
-            fromPath: rp,
-            toPath: localDest,
-            status: "running",
-          },
-          ...prev,
-        ]);
-        try {
-          if (isDir) {
-            const res = await remoteApi.pullRemoteDragFilesToLocal(
-              activeTarget.id,
-              [rp],
-              localDest
-            );
-            const elapsedMs = Math.max(1, Math.round(performance.now() - startedAt));
-            const detailPath = res.stagedPaths[0] ?? localDest;
-            const speedBps =
-              res.totalBytes > 0 ? Math.round((res.totalBytes * 1000) / elapsedMs) : undefined;
-            setJobs((prev) =>
-              prev.map((j) =>
-                j.id === jobId
-                  ? {
-                      ...j,
-                      sizeBytes: res.totalBytes || sizeHint,
-                      status: "done",
-                      detail: detailPath,
-                      elapsedMs,
-                      speedBps,
-                    }
-                  : j
-              )
-            );
-            onShowToast(t("drawer.filePulledToast", { detail: detailPath }));
-          } else {
-            const out = await remoteApi.pullRemoteFileToLocal(
-              activeHost.host_id,
-              activeTarget.id,
-              rp,
-              localDest
-            );
-            const elapsedMs = Math.max(1, Math.round(performance.now() - startedAt));
-            const speedBps =
-              !out.instant_dedup_hit && sizeHint > 0
-                ? Math.round((sizeHint * 1000) / elapsedMs)
-                : undefined;
-            setJobs((prev) =>
-              prev.map((j) =>
-                j.id === jobId
-                  ? { ...j, status: "done", detail: out.detail, elapsedMs, speedBps }
-                  : j
-              )
-            );
-            onShowToast(t("drawer.filePulledToast", { detail: out.detail }));
-          }
-        } catch (err) {
-          const msg = localizeRemoteError(err, t);
-          setJobs((prev) =>
-            prev.map((j) => (j.id === jobId ? { ...j, status: "error", detail: msg } : j))
-          );
-          onShowToast(msg);
+            localDest,
+          };
         }
+        return {
+          kind: "download_file",
+          hostId: activeHost.host_id,
+          targetId: activeTarget.id,
+          remotePath: rp,
+          fileName: leafName,
+          sizeBytes: sizeHint,
+          localDest,
+        };
+      });
+      const { hadActiveJobs } = enqueueFileTransferTasks(tasks, buildRunnerHooks());
+      setQueueOpen(true);
+      if (hadActiveJobs && tasks.length > 0) {
+        onShowToast(t("stage.transferAddedToQueueToast", { count: tasks.length }));
       }
-      void loadLocalDir(localDest, false);
     },
-    [activeHost, activeTarget, loadLocalDir, localListing, onShowToast, remoteListing?.entries, t]
+    [activeHost, activeTarget, buildRunnerHooks, localListing, onShowToast, remoteListing?.entries, t]
   );
 
   const handleSendSelectedToRemote = async () => {
@@ -1037,68 +1153,24 @@ export function TransferToolsView(props: TransferToolsViewProps) {
     await downloadRemotePathsToLocalCurrentDir(selected);
   };
 
-  const handleQuickUploadFile = async (file: File, refreshAfter = true) => {
-    if (!activeHost || !activeTarget) return;
-    const rawDest = remoteListing?.current_path ?? null;
-    const destDir = rawDest && !isVirtualDrivesRoot(rawDest) ? rawDest : null;
-    const jobId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const startedAt = performance.now();
-    setJobs((prev) => [
-      {
-        id: jobId,
-        direction: "upload",
-        fileName: file.name,
-        sizeBytes: file.size,
-        fromPath: file.name,
-        toPath: destDir ?? "/sdcard/Download/KukuShare",
-        status: "running",
-      },
-      ...prev,
-    ]);
-    try {
-      const staged = await remoteApi.stageLocalPackageFile(file);
-      const pushStartedAt = performance.now();
-      const out = await remoteApi.pushLocalFileToRemote(
-        activeHost.host_id,
-        activeTarget.id,
-        staged,
-        destDir
-      );
-      const elapsedMs = Math.max(1, Math.round(performance.now() - Math.min(startedAt, pushStartedAt)));
-      const netElapsedMs = Math.max(1, Math.round(performance.now() - pushStartedAt));
-      const speedBps =
-        !out.instant_dedup_hit && file.size > 0
-          ? Math.round((file.size * 1000) / netElapsedMs)
-          : undefined;
-      setJobs((prev) =>
-        prev.map((j) =>
-          j.id === jobId
-            ? {
-                ...j,
-                status: "done",
-                detail: out.detail,
-                dedupHit: out.instant_dedup_hit,
-                elapsedMs,
-                speedBps,
-              }
-            : j
-        )
-      );
-      onShowToast(t("drawer.fileSentToast", { detail: out.detail }));
-      if (refreshAfter && destDir) void loadRemoteDir(destDir, false);
-    } catch (err) {
-      const msg = localizeRemoteError(err, t);
-      setJobs((prev) =>
-        prev.map((j) => (j.id === jobId ? { ...j, status: "error", detail: msg } : j))
-      );
-      onShowToast(msg);
-    }
-  };
-
   const handleDropUploadBatch = async (files: File[]) => {
     if (!activeHost || !activeTarget || files.length === 0) return;
-    for (let i = 0; i < files.length; i++) {
-      await handleQuickUploadFile(files[i], i === files.length - 1);
+    const rawDest = remoteListing?.current_path ?? null;
+    const destDir = rawDest && !isVirtualDrivesRoot(rawDest) ? rawDest : null;
+    const tasks: FileTransferTaskSpec[] = files.map((file) => ({
+      kind: "upload_web_file",
+      hostId: activeHost.host_id,
+      targetId: activeTarget.id,
+      file,
+      fileName: file.name,
+      sizeBytes: file.size,
+      destDir,
+      batchDestDir: destDir,
+    }));
+    const { hadActiveJobs } = enqueueFileTransferTasks(tasks, buildRunnerHooks());
+    setQueueOpen(true);
+    if (hadActiveJobs && tasks.length > 0) {
+      onShowToast(t("stage.transferAddedToQueueToast", { count: tasks.length }));
     }
   };
 
@@ -1175,7 +1247,9 @@ export function TransferToolsView(props: TransferToolsViewProps) {
   const remoteDropDestFallback =
     remoteNodeKind === "kuku_vm_instance" ? "/sdcard/Download/KukuShare" : "@downloads";
 
-  const runningCount = jobs.filter(job => job.status === "running").length;
+  const runningCount = jobs.filter(
+    (job) => job.status === "running" || job.status === "queued" || job.status === "reconnecting"
+  ).length;
   const hasSelectablePickerDevices = pickerGroups.online.length > 0 || pickerGroups.offline.length > 0;
   const devicePicker = (
     <div className="ku-transfer-dest">
@@ -1255,7 +1329,9 @@ export function TransferToolsView(props: TransferToolsViewProps) {
         onBack={() => {
           const prev = localHistory[localHistory.length - 1];
           if (!prev) return;
-          setLocalHistory((h) => h.slice(0, -1));
+          const nextHistory = localHistory.slice(0, -1);
+          setLocalHistory(nextHistory);
+          setRememberedLocalDir(prev, nextHistory);
           void loadLocalDir(prev, false);
         }}
         onUp={() => {
@@ -1266,6 +1342,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
         onRefresh={() => void loadLocalDir(localListing?.current_path ?? null, false)}
         onNavigate={(p) => void loadLocalDir(p, true)}
         onToggleSelect={(entry, multi) => toggleSelection(setLocalSelected, entry, multi)}
+        onToggleSelectAll={(paths, selectAll) => toggleSelectAll(setLocalSelected, paths, selectAll)}
         onCreateDir={async (name) => {
           if (!localListing) return;
           try {
@@ -1331,7 +1408,11 @@ export function TransferToolsView(props: TransferToolsViewProps) {
         onBack={() => {
           const prev = remoteHistory[remoteHistory.length - 1];
           if (!prev) return;
-          setRemoteHistory((h) => h.slice(0, -1));
+          const nextHistory = remoteHistory.slice(0, -1);
+          setRemoteHistory(nextHistory);
+          if (remoteTargetKey) {
+            setRememberedRemoteDir(remoteTargetKey, prev, nextHistory);
+          }
           void loadRemoteDir(prev, false);
         }}
         onUp={() => {
@@ -1342,6 +1423,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
         onRefresh={() => void loadRemoteDir(remoteListing?.current_path ?? null, false)}
         onNavigate={(p) => void loadRemoteDir(p, true)}
         onToggleSelect={(entry, multi) => toggleSelection(setRemoteSelected, entry, multi)}
+        onToggleSelectAll={(paths, selectAll) => toggleSelectAll(setRemoteSelected, paths, selectAll)}
         onCreateDir={async (name) => {
           if (!activeHost || !activeTarget || !remoteListing) return;
           try {
@@ -1386,6 +1468,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
       <input
         ref={quickUploadInputRef}
         type="file"
+        multiple
         tabIndex={-1}
         aria-hidden="true"
         style={{
@@ -1398,14 +1481,15 @@ export function TransferToolsView(props: TransferToolsViewProps) {
           pointerEvents: "none",
         }}
         onChange={(e) => {
-          const f = e.target.files?.[0];
+          const files = Array.from(e.target.files ?? []);
           e.target.value = "";
-          if (f) void handleQuickUploadFile(f);
+          if (files.length > 0) void handleDropUploadBatch(files);
         }}
       />
       <input
         ref={genericFileInputRef}
         type="file"
+        multiple
         tabIndex={-1}
         aria-hidden="true"
         style={{
@@ -1418,9 +1502,9 @@ export function TransferToolsView(props: TransferToolsViewProps) {
           pointerEvents: "none",
         }}
         onChange={(e) => {
-          const f = e.target.files?.[0];
+          const files = Array.from(e.target.files ?? []);
           e.target.value = "";
-          if (f) void handleQuickUploadFile(f);
+          if (files.length > 0) void handleDropUploadBatch(files);
         }}
       />
 
@@ -1608,7 +1692,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
         <div className="kr-fm-shell">
           {renderFilePanes()}
 
-          <Collapsible className="ku-queue" defaultOpen={jobs.length > 0}>
+          <Collapsible className="ku-queue" open={queueOpen} onOpenChange={setQueueOpen}>
             <CollapsibleTrigger asChild>
               <Button type="button" variant="ghost" className="group h-11 w-full justify-start gap-2.5 px-3.5">
                 <ArrowUpDown />{t("drawer.fmQueueTitle")}
@@ -1621,70 +1705,117 @@ export function TransferToolsView(props: TransferToolsViewProps) {
             <CollapsibleContent className="max-h-56 overflow-y-auto border-t p-3">
               {jobs.length > 0 && (
                 <Button type="button" variant="outline" size="sm" className="mb-2"
-                  onClick={() => setJobs(prev => prev.filter(j => j.status === "running"))}>
+                  onClick={() => clearFinishedFileTransferJobs()}>
                   {t("drawer.fmQueueClearBtn")}
                 </Button>
               )}
               {jobs.length === 0 ? (
                 <p className="p-2 text-center text-sm text-muted-foreground">{t("drawer.fmQueueEmpty")}</p>
               ) : (
-                jobs.map((job) => (
-                  <div
-                    key={job.id}
-                    style={{
-                      padding: 9,
-                      borderRadius: 9,
-                      border: "1px solid var(--border-subtle)",
-                      background: "var(--bg-subbox)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 4,
-                      fontSize: 12,
-                    }}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                      <span style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {job.direction === "upload" ? "→" : "←"} {job.fileName}
-                      </span>
-                      <span
+                <div className="flex flex-col gap-2">
+                  {jobs.map((job) => {
+                    const effectiveTotal = Math.max(job.sizeBytes || 0, job.totalBytes ?? 0);
+                    const doneBytes = Math.max(0, job.transferredBytes ?? 0);
+                    const pct =
+                      job.status === "done"
+                        ? 100
+                        : typeof job.percent === "number"
+                          ? job.percent
+                          : effectiveTotal > 0
+                            ? Math.min(100, Math.round((doneBytes / effectiveTotal) * 100))
+                            : 0;
+                    const isActiveJob =
+                      job.status === "running" ||
+                      job.status === "reconnecting" ||
+                      job.status === "queued";
+                    const isIndeterminate =
+                      job.status === "reconnecting" ||
+                      (job.status === "running" &&
+                        (job.phase === "preparing" || (doneBytes === 0 && effectiveTotal > 0)));
+                    const statusLabel =
+                      job.status === "done"
+                        ? job.dedupHit
+                          ? `${t("drawer.fmStatusDone")} · ${t("drawer.fmDedupBadge")}`
+                          : t("drawer.fmStatusDone")
+                        : job.status === "error"
+                          ? t("drawer.fmStatusError")
+                          : job.status === "queued"
+                            ? t("drawer.fmStatusQueued")
+                            : job.status === "reconnecting"
+                              ? t("drawer.fmStatusReconnecting")
+                              : job.phase === "preparing" && doneBytes === 0
+                                ? t("drawer.fmStatusPreparing")
+                                : effectiveTotal > 0
+                                  ? `${t("drawer.fmStatusRunning").replace(/\.+$/, "")} ${pct}%`
+                                  : t("drawer.fmStatusRunning");
+                    return (
+                      <div
+                        key={job.id}
                         style={{
-                          fontSize: 10.5,
-                          fontWeight: 600,
-                          color:
-                            job.status === "done"
-                              ? "var(--online-text)"
-                              : job.status === "error"
-                              ? "var(--danger-text)"
-                              : "var(--accent-text)",
-                          flexShrink: 0,
+                          padding: 9,
+                          borderRadius: 9,
+                          border: "1px solid var(--border-subtle)",
+                          background: "var(--bg-subbox)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 5,
+                          fontSize: 12,
                         }}
                       >
-                        {job.status === "done"
-                          ? job.dedupHit
-                            ? `${t("drawer.fmStatusDone")} · ${t("drawer.fmDedupBadge")}`
-                            : t("drawer.fmStatusDone")
-                          : job.status === "error"
-                          ? t("drawer.fmStatusError")
-                          : t("drawer.fmStatusRunning")}
-                      </span>
-                    </div>
-                    <div
-                      style={{
-                        fontSize: 11,
-                        color: "var(--text-muted)",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                        fontVariantNumeric: "tabular-nums",
-                      }}
-                      title={job.detail ?? job.toPath}
-                    >
-                      {formatBytes(job.sizeBytes)}
-                      {formatSpeed(job.speedBps) ? ` · ${formatSpeed(job.speedBps)}` : ""} ·{" "}
-                      {job.detail ?? job.toPath}
-                    </div>
-                  </div>
-                ))
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                          <span style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {job.direction === "upload" ? "→" : "←"} {job.fileName}
+                          </span>
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              fontWeight: 600,
+                              fontVariantNumeric: "tabular-nums",
+                              color:
+                                job.status === "done"
+                                  ? "var(--online-text)"
+                                  : job.status === "error"
+                                    ? "var(--danger-text)"
+                                    : "var(--accent-text)",
+                              flexShrink: 0,
+                            }}
+                          >
+                            {statusLabel}
+                          </span>
+                        </div>
+                        {(job.status === "running" || job.status === "reconnecting") && (
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                            <div
+                              className={
+                                isIndeterminate
+                                  ? "h-full w-2/5 animate-pulse rounded-full bg-primary transition-all duration-150"
+                                  : "h-full rounded-full bg-primary transition-all duration-150"
+                              }
+                              style={isIndeterminate ? undefined : { width: `${pct}%` }}
+                            />
+                          </div>
+                        )}
+                        <div
+                          style={{
+                            fontSize: 11,
+                            color: "var(--text-muted)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                            fontVariantNumeric: "tabular-nums",
+                          }}
+                          title={job.detail ?? job.toPath}
+                        >
+                          {isActiveJob && effectiveTotal > 0
+                            ? `${formatBytes(doneBytes)} / ${formatBytes(effectiveTotal)}`
+                            : formatBytes(effectiveTotal)}
+                          {formatSpeed(job.speedBps) ? ` · ${formatSpeed(job.speedBps)}` : ""} ·{" "}
+                          {job.detail ?? job.toPath}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               )}
             </CollapsibleContent>
           </Collapsible>
