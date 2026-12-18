@@ -860,6 +860,12 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn clipboard_change_seq(&self, _target_id: &str) -> Option<u64> {
         None
     }
+    /// Returns `true` when passive 550ms auto-clipboard polling is safe and fast on this host.
+    /// Subprocess-backed hosts (e.g. Linux Wayland `wl-paste`) return `false` to avoid spawning
+    /// clipboard processes every 550ms.
+    fn supports_passive_clipboard_poll(&self) -> bool {
+        true
+    }
     /// Queries full unified clipboard snapshot (including optional lossless PNG bitmap) from the host OS.
     fn get_clipboard_bundle_full(&self, target_id: &str) -> Option<HostClipboardSnapshot> {
         self.get_clipboard_bundle_with_meta(target_id)
@@ -1323,6 +1329,8 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     }
     /// Lifecycle hook fired unconditionally when the controller's KRP session disconnects.
     fn on_controller_disconnected(&self, _session_id: &str) {}
+    /// Configures whether an abrupt disconnect of `session_id` should lock the host OS screen.
+    fn set_session_lock_on_disconnect(&self, _session_id: &str, _enabled: bool) {}
     /// Optional persistent `Ed25519` host identity keypair (`docs/11` §4.1).
     fn host_identity_keypair(&self) -> Option<&crate::e2ee::HostIdentityKeypair> {
         None
@@ -1494,16 +1502,8 @@ impl Drop for AtomicFlagResetGuard {
     }
 }
 
-fn probe_written_clipboard_seq(b: &dyn RemoteHostBackend, tid: &str) -> u64 {
-    b.clipboard_change_seq(tid)
-        .filter(|&s| s != 0)
-        .or_else(|| {
-            b.get_clipboard_bundle_with_meta(tid)
-                .map(|(_, _, seq, _)| seq)
-                .filter(|&s| s != 0)
-        })
-        .or_else(|| b.get_clipboard_bundle_full_ex(tid, false).map(|s| s.seq))
-        .unwrap_or(0)
+fn probe_written_clipboard_seq(b: &dyn RemoteHostBackend, tid: &str) -> Option<u64> {
+    b.clipboard_change_seq(tid).filter(|&s| s != 0)
 }
 
 const PNG_MAGIC_HEADER: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -7860,7 +7860,10 @@ async fn serve_krp_ws_stream(
                 }
             }
             if let Some(ref tid) = subscribed_target {
-                if auto_clipboard_enabled && last_clipboard_poll.elapsed() >= Duration::from_millis(550) {
+                if auto_clipboard_enabled
+                    && backend.supports_passive_clipboard_poll()
+                    && last_clipboard_poll.elapsed() >= Duration::from_millis(550)
+                {
                     last_clipboard_poll = Instant::now();
                     let skip_for_inflight_write = last_pushed_clipboard
                         .lock()
@@ -7925,8 +7928,15 @@ async fn serve_krp_ws_stream(
                                                 && g.write_epoch == epoch_before
                                                 && g.fingerprint != next_fp
                                             {
+                                                let same_content_untracked_seq =
+                                                    g.fingerprint.seq == 0
+                                                        && next_fp.seq != 0
+                                                        && g.fingerprint.text == next_fp.text
+                                                        && g.fingerprint.files == next_fp.files
+                                                        && g.fingerprint.image_hash
+                                                            == next_fp.image_hash;
                                                 g.fingerprint = next_fp;
-                                                true
+                                                !same_content_untracked_seq
                                             } else {
                                                 false
                                             }
@@ -9689,6 +9699,7 @@ fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
         | KrpRpcRequest::GetClipboardBundle { .. }
         | KrpRpcRequest::StageClipboardFiles { .. }
         | KrpRpcRequest::SetAutoClipboard { .. }
+        | KrpRpcRequest::SetLockOnDisconnect { .. }
         | KrpRpcRequest::SetHostCursorHidden { .. }
         | KrpRpcRequest::SendKeyCombo { .. }
         | KrpRpcRequest::HostPowerControl { .. }
@@ -10871,7 +10882,7 @@ async fn handle_rpc_text(
                         Duration::from_micros((1_000_000 / eff_fps.max(1) as u64).max(4_500));
                     *subscribed_target = Some(target_id.clone());
                     *active_input_target = Some(target_id.clone());
-                    if *auto_clipboard_enabled {
+                    if *auto_clipboard_enabled && backend.supports_passive_clipboard_poll() {
                         let b_seed = Arc::clone(backend);
                         let tid_seed = target_id.clone();
                         let cache_seed = Arc::clone(last_pushed_clipboard);
@@ -11523,53 +11534,58 @@ async fn handle_rpc_text(
         KrpRpcRequest::GetClipboard { target_id } => {
             backend.on_controller_activity(session_id, "clipboard_sync", None);
             let b = Arc::clone(backend);
-            let tid = target_id.clone();
-            match tokio::task::spawn_blocking(move || {
-                if let Some((text, files, seq, updated_at_ms)) =
-                    b.get_clipboard_bundle_with_meta(&tid)
-                {
-                    Ok(HostClipboardSnapshot {
-                        text,
-                        files,
-                        image_png: None,
-                        seq,
-                        updated_at_ms,
-                    })
-                } else {
-                    b.get_clipboard(&tid).map(|text| HostClipboardSnapshot {
-                        text: Some(text),
-                        ..Default::default()
-                    })
-                }
-            })
-            .await
-            {
-                Ok(Ok(snap)) => {
-                    let text = snap.text.unwrap_or_default();
-                    let now_ms = now_ms_u64();
-                    let age_ms =
-                        (snap.updated_at_ms > 0).then(|| now_ms.saturating_sub(snap.updated_at_ms));
-                    let kind = Some(infer_clipboard_kind(&text, &snap.files, false));
-                    vec![KrpRpcMessage::ClipboardData {
-                        target_id,
-                        text,
-                        files: snap.files,
-                        kind,
-                        seq: snap.seq,
-                        updated_at_ms: snap.updated_at_ms,
-                        age_ms,
-                        image_png_base64: None,
-                    }]
-                }
-                Ok(Err(e)) => vec![KrpRpcMessage::Error {
-                    code: "clipboard_get_failed".into(),
-                    message: e,
-                }],
-                Err(e) => vec![KrpRpcMessage::Error {
-                    code: "internal".into(),
-                    message: e.to_string(),
-                }],
-            }
+            let tx = async_rpc_tx.clone();
+            tokio::spawn(async move {
+                let tid = target_id.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    if let Some((text, files, seq, updated_at_ms)) =
+                        b.get_clipboard_bundle_with_meta(&tid)
+                    {
+                        Ok(HostClipboardSnapshot {
+                            text,
+                            files,
+                            image_png: None,
+                            seq,
+                            updated_at_ms,
+                        })
+                    } else {
+                        b.get_clipboard(&tid).map(|text| HostClipboardSnapshot {
+                            text: Some(text),
+                            ..Default::default()
+                        })
+                    }
+                })
+                .await;
+                let msg = match res {
+                    Ok(Ok(snap)) => {
+                        let text = snap.text.unwrap_or_default();
+                        let now_ms = now_ms_u64();
+                        let age_ms = (snap.updated_at_ms > 0)
+                            .then(|| now_ms.saturating_sub(snap.updated_at_ms));
+                        let kind = Some(infer_clipboard_kind(&text, &snap.files, false));
+                        KrpRpcMessage::ClipboardData {
+                            target_id,
+                            text,
+                            files: snap.files,
+                            kind,
+                            seq: snap.seq,
+                            updated_at_ms: snap.updated_at_ms,
+                            age_ms,
+                            image_png_base64: None,
+                        }
+                    }
+                    Ok(Err(e)) => KrpRpcMessage::Error {
+                        code: "clipboard_get_failed".into(),
+                        message: e,
+                    },
+                    Err(e) => KrpRpcMessage::Error {
+                        code: "internal".into(),
+                        message: e.to_string(),
+                    },
+                };
+                let _ = tx.send((req_id, vec![msg]));
+            });
+            Vec::new()
         }
         KrpRpcRequest::SetClipboard { target_id, text } => {
             backend.on_controller_activity(session_id, "clipboard_sync", None);
@@ -11578,41 +11594,45 @@ async fn handle_rpc_text(
                 g.write_epoch = g.write_epoch.wrapping_add(1);
             }
             let b = Arc::clone(backend);
-            let tid = target_id.clone();
-            let txt = text.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                b.set_clipboard(&tid, &txt)?;
-                Ok::<u64, String>(probe_written_clipboard_seq(b.as_ref(), &tid))
-            })
-            .await;
-            if let Ok(mut g) = last_pushed_clipboard.lock() {
-                g.write_in_flight = g.write_in_flight.saturating_sub(1);
-                g.write_epoch = g.write_epoch.wrapping_add(1);
-                if let Ok(Ok(next_seq)) = res {
-                    g.fingerprint = ClipboardFingerprint {
-                        seq: next_seq,
-                        text: text.clone(),
-                        files: Vec::new(),
-                        image_hash: None,
-                    };
+            let clip_cache = Arc::clone(last_pushed_clipboard);
+            let tx = async_rpc_tx.clone();
+            tokio::spawn(async move {
+                let tid = target_id;
+                let txt = text.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    b.set_clipboard(&tid, &txt)?;
+                    Ok::<u64, String>(probe_written_clipboard_seq(b.as_ref(), &tid).unwrap_or(0))
+                })
+                .await;
+                if let Ok(mut g) = clip_cache.lock() {
+                    g.write_in_flight = g.write_in_flight.saturating_sub(1);
+                    g.write_epoch = g.write_epoch.wrapping_add(1);
+                    if let Ok(Ok(next_seq)) = res {
+                        g.fingerprint = ClipboardFingerprint {
+                            seq: next_seq,
+                            text: text.clone(),
+                            files: Vec::new(),
+                            image_hash: None,
+                        };
+                    }
                 }
-            }
-            match res {
-                Ok(Ok(_)) => {
-                    vec![KrpRpcMessage::ActionOk {
+                let msg = match res {
+                    Ok(Ok(_)) => KrpRpcMessage::ActionOk {
                         action: "set_clipboard".into(),
                         detail: format!("len={}", text.len()),
-                    }]
-                }
-                Ok(Err(e)) => vec![KrpRpcMessage::Error {
-                    code: "clipboard_set_failed".into(),
-                    message: e,
-                }],
-                Err(e) => vec![KrpRpcMessage::Error {
-                    code: "internal".into(),
-                    message: e.to_string(),
-                }],
-            }
+                    },
+                    Ok(Err(e)) => KrpRpcMessage::Error {
+                        code: "clipboard_set_failed".into(),
+                        message: e,
+                    },
+                    Err(e) => KrpRpcMessage::Error {
+                        code: "internal".into(),
+                        message: e.to_string(),
+                    },
+                };
+                let _ = tx.send((req_id, vec![msg]));
+            });
+            Vec::new()
         }
         KrpRpcRequest::SetClipboardImage {
             target_id,
@@ -11641,65 +11661,62 @@ async fn handle_rpc_text(
                     false,
                 );
             }
-            let Some(png_bytes) = base64_decode(trimmed) else {
-                return (
-                    vec![KrpRpcMessage::Error {
-                        code: "invalid_clipboard_image".into(),
-                        message: "INVALID_CLIPBOARD_PNG_BASE64".into(),
-                    }],
-                    false,
-                );
-            };
-            if let Err(err) = validate_clipboard_png_bytes(&png_bytes) {
-                return (
-                    vec![KrpRpcMessage::Error {
-                        code: extract_error_code_or_default(&err, "invalid_clipboard_image"),
-                        message: err,
-                    }],
-                    false,
-                );
-            }
-            let img_hash = sha256_bytes_32(&png_bytes);
-            let byte_len = png_bytes.len();
             if let Ok(mut g) = last_pushed_clipboard.lock() {
                 g.write_in_flight = g.write_in_flight.saturating_add(1);
                 g.write_epoch = g.write_epoch.wrapping_add(1);
             }
             let b = Arc::clone(backend);
-            let tid = target_id.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                b.set_clipboard_image(&tid, &png_bytes)?;
-                Ok::<u64, String>(probe_written_clipboard_seq(b.as_ref(), &tid))
-            })
-            .await;
-            if let Ok(mut g) = last_pushed_clipboard.lock() {
-                g.write_in_flight = g.write_in_flight.saturating_sub(1);
-                g.write_epoch = g.write_epoch.wrapping_add(1);
-                if let Ok(Ok(next_seq)) = res {
-                    g.fingerprint = ClipboardFingerprint {
-                        seq: next_seq,
-                        text: String::new(),
-                        files: Vec::new(),
-                        image_hash: Some(img_hash),
-                    };
+            let clip_cache = Arc::clone(last_pushed_clipboard);
+            let tx = async_rpc_tx.clone();
+            tokio::spawn(async move {
+                let tid = target_id;
+                let res = tokio::task::spawn_blocking(move || {
+                    let png_bytes = base64_decode(image_png_base64.trim())
+                        .ok_or_else(|| "INVALID_CLIPBOARD_PNG_BASE64".to_owned())?;
+                    validate_clipboard_png_bytes(&png_bytes)?;
+                    let img_hash = sha256_bytes_32(&png_bytes);
+                    let byte_len = png_bytes.len();
+                    b.set_clipboard_image(&tid, &png_bytes)?;
+                    let seq = probe_written_clipboard_seq(b.as_ref(), &tid).unwrap_or(0);
+                    Ok::<(usize, [u8; 32], u64), String>((byte_len, img_hash, seq))
+                })
+                .await;
+                if let Ok(mut g) = clip_cache.lock() {
+                    g.write_in_flight = g.write_in_flight.saturating_sub(1);
+                    g.write_epoch = g.write_epoch.wrapping_add(1);
+                    if let Ok(Ok((_, img_hash, next_seq))) = res {
+                        g.fingerprint = ClipboardFingerprint {
+                            seq: next_seq,
+                            text: String::new(),
+                            files: Vec::new(),
+                            image_hash: Some(img_hash),
+                        };
+                    }
                 }
-            }
-            match res {
-                Ok(Ok(_)) => {
-                    vec![KrpRpcMessage::ActionOk {
+                let msg = match res {
+                    Ok(Ok((byte_len, _, _))) => KrpRpcMessage::ActionOk {
                         action: "set_clipboard_image".into(),
                         detail: format!("bytes={byte_len}"),
-                    }]
-                }
-                Ok(Err(message)) => vec![KrpRpcMessage::Error {
-                    code: extract_error_code_or_default(&message, "clipboard_set_image_failed"),
-                    message,
-                }],
-                Err(e) => vec![KrpRpcMessage::Error {
-                    code: "internal".into(),
-                    message: e.to_string(),
-                }],
-            }
+                    },
+                    Ok(Err(message)) => {
+                        let default_code = if message == "INVALID_CLIPBOARD_PNG_BASE64" {
+                            "invalid_clipboard_image"
+                        } else {
+                            "clipboard_set_image_failed"
+                        };
+                        KrpRpcMessage::Error {
+                            code: extract_error_code_or_default(&message, default_code),
+                            message,
+                        }
+                    }
+                    Err(e) => KrpRpcMessage::Error {
+                        code: "internal".into(),
+                        message: e.to_string(),
+                    },
+                };
+                let _ = tx.send((req_id, vec![msg]));
+            });
+            Vec::new()
         }
         KrpRpcRequest::GetClipboardBundle {
             target_id,
@@ -11707,44 +11724,49 @@ async fn handle_rpc_text(
         } => {
             backend.on_controller_activity(session_id, "clipboard_sync", None);
             let b = Arc::clone(backend);
-            let tid = target_id.clone();
+            let tx = async_rpc_tx.clone();
             let want_files = include_files.unwrap_or(false);
-            match tokio::task::spawn_blocking(move || {
-                b.get_clipboard_bundle_full_ex(&tid, want_files)
-            })
-            .await
-            {
-                Ok(snap_opt) => {
-                    let snap = snap_opt.unwrap_or_default();
-                    let text = snap.text.unwrap_or_default();
-                    let valid_image = snap
-                        .image_png
-                        .filter(|bytes| validate_clipboard_png_bytes(bytes).is_ok());
-                    let now_ms = now_ms_u64();
-                    let age_ms =
-                        (snap.updated_at_ms > 0).then(|| now_ms.saturating_sub(snap.updated_at_ms));
-                    let kind = Some(infer_clipboard_kind(
-                        &text,
-                        &snap.files,
-                        valid_image.is_some(),
-                    ));
-                    let image_png_base64 = valid_image.as_deref().map(base64_encode);
-                    vec![KrpRpcMessage::ClipboardData {
-                        target_id,
-                        text,
-                        files: snap.files,
-                        kind,
-                        seq: snap.seq,
-                        updated_at_ms: snap.updated_at_ms,
-                        age_ms,
-                        image_png_base64,
-                    }]
-                }
-                Err(e) => vec![KrpRpcMessage::Error {
-                    code: "internal".into(),
-                    message: e.to_string(),
-                }],
-            }
+            tokio::spawn(async move {
+                let tid = target_id.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    b.get_clipboard_bundle_full_ex(&tid, want_files)
+                })
+                .await;
+                let msg = match res {
+                    Ok(snap_opt) => {
+                        let snap = snap_opt.unwrap_or_default();
+                        let text = snap.text.unwrap_or_default();
+                        let valid_image = snap
+                            .image_png
+                            .filter(|bytes| validate_clipboard_png_bytes(bytes).is_ok());
+                        let now_ms = now_ms_u64();
+                        let age_ms = (snap.updated_at_ms > 0)
+                            .then(|| now_ms.saturating_sub(snap.updated_at_ms));
+                        let kind = Some(infer_clipboard_kind(
+                            &text,
+                            &snap.files,
+                            valid_image.is_some(),
+                        ));
+                        let image_png_base64 = valid_image.as_deref().map(base64_encode);
+                        KrpRpcMessage::ClipboardData {
+                            target_id,
+                            text,
+                            files: snap.files,
+                            kind,
+                            seq: snap.seq,
+                            updated_at_ms: snap.updated_at_ms,
+                            age_ms,
+                            image_png_base64,
+                        }
+                    }
+                    Err(e) => KrpRpcMessage::Error {
+                        code: "internal".into(),
+                        message: e.to_string(),
+                    },
+                };
+                let _ = tx.send((req_id, vec![msg]));
+            });
+            Vec::new()
         }
         KrpRpcRequest::StageClipboardFiles {
             target_id,
@@ -11757,51 +11779,61 @@ async fn handle_rpc_text(
             }
             let count = remote_paths.len();
             let b = Arc::clone(backend);
-            let tid = target_id.clone();
-            let res = tokio::task::spawn_blocking(move || {
-                b.stage_clipboard_files(&tid, &remote_paths)?;
-                let meta = b
-                    .get_clipboard_bundle_with_meta(&tid)
-                    .filter(|(txt, files, seq, _)| {
-                        *seq != 0
-                            || !files.is_empty()
-                            || txt.as_deref().is_some_and(|s| !s.is_empty())
-                    })
-                    .or_else(|| {
-                        b.get_clipboard_bundle_full(&tid)
-                            .map(|s| (s.text, s.files, s.seq, s.updated_at_ms))
-                    });
-                Ok::<_, String>(meta)
-            })
-            .await;
-            if let Ok(mut g) = last_pushed_clipboard.lock() {
-                g.write_in_flight = g.write_in_flight.saturating_sub(1);
-                g.write_epoch = g.write_epoch.wrapping_add(1);
-                if let Ok(Ok(Some((text_opt, files, seq, _)))) = &res {
-                    g.fingerprint = ClipboardFingerprint {
-                        seq: *seq,
-                        text: text_opt.clone().unwrap_or_default(),
-                        files: files.clone(),
-                        image_hash: None,
+            let clip_cache = Arc::clone(last_pushed_clipboard);
+            let tx = async_rpc_tx.clone();
+            tokio::spawn(async move {
+                let tid = target_id;
+                let res = tokio::task::spawn_blocking(move || {
+                    b.stage_clipboard_files(&tid, &remote_paths)?;
+                    let meta = if b.supports_passive_clipboard_poll() {
+                        b.get_clipboard_bundle_with_meta(&tid)
+                            .filter(|(txt, files, seq, _)| {
+                                *seq != 0
+                                    || !files.is_empty()
+                                    || txt.as_deref().is_some_and(|s| !s.is_empty())
+                            })
+                            .or_else(|| {
+                                b.get_clipboard_bundle_full(&tid)
+                                    .map(|s| (s.text, s.files, s.seq, s.updated_at_ms))
+                            })
+                    } else {
+                        None
                     };
+                    Ok::<_, String>(meta)
+                })
+                .await;
+                if let Ok(mut g) = clip_cache.lock() {
+                    g.write_in_flight = g.write_in_flight.saturating_sub(1);
+                    g.write_epoch = g.write_epoch.wrapping_add(1);
+                    if let Ok(Ok(Some((text_opt, files, seq, _)))) = &res {
+                        g.fingerprint = ClipboardFingerprint {
+                            seq: *seq,
+                            text: text_opt.clone().unwrap_or_default(),
+                            files: files.clone(),
+                            image_hash: None,
+                        };
+                    }
                 }
-            }
-            match res {
-                Ok(Ok(_)) => {
-                    vec![KrpRpcMessage::ActionOk {
+                let msg = match res {
+                    Ok(Ok(_)) => KrpRpcMessage::ActionOk {
                         action: "stage_clipboard_files".into(),
                         detail: format!("staged {count}"),
-                    }]
-                }
-                Ok(Err(message)) => vec![KrpRpcMessage::Error {
-                    code: extract_error_code_or_default(&message, "stage_clipboard_files_failed"),
-                    message,
-                }],
-                Err(e) => vec![KrpRpcMessage::Error {
-                    code: "internal".into(),
-                    message: e.to_string(),
-                }],
-            }
+                    },
+                    Ok(Err(message)) => KrpRpcMessage::Error {
+                        code: extract_error_code_or_default(
+                            &message,
+                            "stage_clipboard_files_failed",
+                        ),
+                        message,
+                    },
+                    Err(e) => KrpRpcMessage::Error {
+                        code: "internal".into(),
+                        message: e.to_string(),
+                    },
+                };
+                let _ = tx.send((req_id, vec![msg]));
+            });
+            Vec::new()
         }
         KrpRpcRequest::SetHostCursorHidden { target_id, hidden } => {
             let b = Arc::clone(backend);
@@ -12377,6 +12409,7 @@ async fn handle_rpc_text(
         KrpRpcRequest::SetAutoClipboard { enabled } => {
             *auto_clipboard_enabled = enabled;
             if enabled
+                && backend.supports_passive_clipboard_poll()
                 && let Some(ref tid) = *subscribed_target
             {
                 let b_seed = Arc::clone(backend);
@@ -12407,6 +12440,13 @@ async fn handle_rpc_text(
             }
             vec![KrpRpcMessage::ActionOk {
                 action: "set_auto_clipboard".into(),
+                detail: if enabled { "enabled" } else { "disabled" }.into(),
+            }]
+        }
+        KrpRpcRequest::SetLockOnDisconnect { enabled } => {
+            backend.set_session_lock_on_disconnect(session_id, enabled);
+            vec![KrpRpcMessage::ActionOk {
+                action: "lock_on_disconnect_updated".into(),
                 detail: if enabled { "enabled" } else { "disabled" }.into(),
             }]
         }

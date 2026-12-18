@@ -4638,6 +4638,8 @@ struct MacClipboardBundleJson {
     #[serde(default)]
     paths: Vec<String>,
     #[serde(default)]
+    has_files: bool,
+    #[serde(default)]
     text: String,
     #[serde(default)]
     image_png_base64: String,
@@ -4670,7 +4672,7 @@ pub fn read_local_clipboard_bundle_ex(
     } else {
         Vec::new()
     };
-    if !files.is_empty() {
+    if !files.is_empty() || (!include_files && parsed.has_files) {
         return Ok(super::LocalClipboardBundle {
             kind: "files".into(),
             text: String::new(),
@@ -5352,13 +5354,14 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
     }
 }
 
-pub fn set_privacy_blackout(enabled: bool) {
+pub fn set_privacy_blackout(enabled: bool) -> Result<(), String> {
     if cfg!(test) {
-        return;
+        return Ok(());
     }
     unsafe {
         kuku_macos_set_privacy_blackout(if enabled { 1 } else { 0 });
     }
+    Ok(())
 }
 
 #[unsafe(no_mangle)]

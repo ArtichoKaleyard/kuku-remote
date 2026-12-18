@@ -911,8 +911,8 @@ pub fn should_prefer_uinput_first(
 }
 
 /// Builds a concise remediation hint when screen capture or GUI input injection is unavailable.
-/// Surfaces `sudo usermod -aG input $USER` ONLY when `!input_ok` (i.e. neither XTest, `/dev/uinput`,
-/// nor `ydotool`/`xdotool` is available).
+/// Prioritizes privilege-isolated `xdg-desktop-portal` on Wayland and optional isolated systemd Root
+/// DRM/KMS daemon for lockscreen/unattended use rather than adding the user to the global `input` group.
 #[cfg(any(target_os = "linux", test))]
 pub fn format_linux_permission_hint(
     has_gui: bool,
@@ -932,10 +932,10 @@ pub fn format_linux_permission_hint(
     if is_wayland {
         let mut missing = Vec::new();
         if !screen_ok {
-            missing.push("click \"Grant Wayland Screen & Input\" to authorize xdg-desktop-portal + PipeWire (with persistent RestoreToken), or install grim on wlroots / Root DRM service for unattended capture");
+            missing.push("click \"Grant Wayland Screen & Input\" to authorize xdg-desktop-portal + PipeWire (with persistent RestoreToken, no root or input group needed), or install the optional isolated systemd Root DRM/KMS pre-login service for unattended / lockscreen control");
         }
         if !input_ok {
-            missing.push("authorize Wayland RemoteDesktop portal input, or grant /dev/uinput access via `sudo usermod -aG input $USER` (then re-login) or install ydotool");
+            missing.push("authorize Wayland RemoteDesktop portal input via xdg-desktop-portal (no input group needed), or install the optional isolated systemd Root DRM/KMS pre-login service");
         }
         return Some(format!(
             "Wayland session missing permissions/tools: {}",
@@ -948,7 +948,7 @@ pub fn format_linux_permission_hint(
     }
     if !input_ok {
         missing.push(
-            "install libXtst.so.6 (libxtst6), grant /dev/uinput access (`sudo usermod -aG input $USER` and re-login), or install xdotool",
+            "install libXtst.so.6 (libxtst6), install the optional isolated systemd Root pre-login service, or install xdotool",
         );
     }
     Some(format!(
@@ -1663,7 +1663,7 @@ fn run_command_stdout_bounded_inner(
             let _ = tx.send(buf);
         });
 
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + timeout.min(Duration::from_millis(60));
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -1745,7 +1745,7 @@ fn run_command_stdin_detached_safe(bin: &str, args: &[&str], stdin_bytes: &[u8],
         }
     }
 
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now() + timeout.min(Duration::from_millis(60));
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
@@ -2523,6 +2523,14 @@ fn invalidate_permission_status_cache() {
     }
 }
 
+pub fn invalidate_linux_capture_caches() {
+    #[cfg(target_os = "linux")]
+    {
+        invalidate_permission_status_cache();
+        invalidate_monitor_cache();
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub fn is_screen_capture_granted_fast() -> bool {
     if LINUX_CAPTURE_SEQ.load(Ordering::Acquire) > 0 {
@@ -2579,6 +2587,17 @@ pub fn request_permission(kind: &str) -> bool {
         let wants_input = matches!(kind, "accessibility" | "input" | "all");
         let wants_screen = matches!(kind, "screen" | "capture" | "all");
         if is_wayland_session() && !crate::linux_service::is_linux_prelogin_service_mode() {
+            if super::is_linux_prefer_drm_capture()
+                && crate::linux::helper_ipc::is_helper_connected_or_available()
+            {
+                invalidate_linux_capture_caches();
+                let st = permission_status();
+                return match kind {
+                    "screen" | "capture" => st.screen_capture_granted,
+                    "accessibility" | "input" => st.input_control_granted,
+                    _ => st.screen_capture_granted && st.input_control_granted,
+                };
+            }
             invalidate_permission_status_cache();
             crate::linux::portal_dbus::invalidate_portal_probe_cache();
             let probe = crate::linux::portal_dbus::probe_portal_desktop_available();
@@ -2591,14 +2610,14 @@ pub fn request_permission(kind: &str) -> bool {
                     remote_desktop_available = probe.remote_desktop_available,
                     pipewire_available = pw_ok,
                     "Wayland Portal/PipeWire unavailable for interactive permission request; \
-                     for input control configure /dev/uinput (sudo usermod -aG input $USER), ydotool, or the Root DRM pre-login service"
+                     install the optional isolated systemd Root DRM pre-login service for unattended / lockscreen control"
                 );
             } else {
                 if wants_input && !probe.remote_desktop_available {
                     tracing::warn!(
                         kind,
                         "Wayland org.freedesktop.portal.RemoteDesktop is unavailable on this compositor; \
-                         grant /dev/uinput access (sudo usermod -aG input $USER), install ydotool, or install the Root DRM pre-login service for input control"
+                         install the optional isolated systemd Root DRM pre-login service for input control"
                     );
                 }
                 if let Err(err) = crate::linux::pipewire_capture::ensure_portal_session(true) {
@@ -2628,7 +2647,7 @@ pub fn request_permission(kind: &str) -> bool {
                 kind,
                 input_backend = ?st.input_backend,
                 hint = ?st.permission_hint,
-                "Linux input control permission remains unavailable after request (requires Wayland RemoteDesktop Portal, /dev/uinput in input group, ydotool, or Root DRM pre-login service)"
+                "Linux input control permission remains unavailable after request (requires Wayland RemoteDesktop Portal, X11 libXtst, or optional isolated systemd Root DRM pre-login service)"
             );
         }
         match kind {
@@ -3392,8 +3411,13 @@ fn linux_capture_worker_loop() {
                     g.active = false;
                     drop(g);
                     // Tear down X11 MIT-SHM segment & connection immediately on idle/stop (0% CPU).
-                    // Keep Wayland Portal Session open and pause PipeWire streams (`set_active(false)`).
-                    crate::linux::pipewire_capture::pause_portal_streams_idle();
+                    // Close the Wayland Portal Session by default when idle so GNOME/KDE's screencast
+                    // indicator disappears, or keep it open with paused PipeWire streams if disabled.
+                    if super::is_linux_close_portal_on_idle() {
+                        crate::linux::pipewire_capture::shutdown_portal_session();
+                    } else {
+                        crate::linux::pipewire_capture::pause_portal_streams_idle();
+                    }
                     ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
                     x11_sess = None;
                     x11_multi_sessions.clear();
@@ -3885,7 +3909,11 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
 pub fn stop_capture() {
     #[cfg(target_os = "linux")]
     {
-        crate::linux::pipewire_capture::pause_portal_streams_idle();
+        if super::is_linux_close_portal_on_idle() {
+            crate::linux::pipewire_capture::shutdown_portal_session();
+        } else {
+            crate::linux::pipewire_capture::pause_portal_streams_idle();
+        }
         let (lock, cvar) = capture_ctrl();
         let evicted = if let Ok(mut g) = lock.lock() {
             g.active = false;
@@ -5309,7 +5337,7 @@ fn dispatch_input_cli_fallback(
     if !has_xdotool && !has_ydotool {
         let hint = build_linux_permission_hint(permission_status().screen_capture_granted, false)
             .unwrap_or_else(|| {
-                "Linux desktop GUI input injection unavailable; grant /dev/uinput (`sudo usermod -aG input $USER`) or install libxtst6 / ydotool".into()
+                "Linux desktop GUI input injection unavailable; authorize Wayland RemoteDesktop Portal, install libxtst6 (X11), or install the optional isolated systemd Root DRM pre-login service".into()
             });
         return Err(format!("CAPABILITY_UNSUPPORTED: {hint}"));
     }
@@ -6512,23 +6540,59 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                     if cfg!(test) {
                         return Ok("locked Linux session".into());
                     }
-                    let locked_specific = non_empty_env("XDG_SESSION_ID").is_some()
-                        && run_command_stdout_bounded(
+                    let locked_session = if let Some(sid) = non_empty_env("XDG_SESSION_ID") {
+                        run_command_stdout_bounded(
+                            "loginctl",
+                            &["lock-session", sid.as_str()],
+                            Duration::from_millis(900),
+                            1024,
+                        )
+                        .is_some()
+                    } else {
+                        run_command_stdout_bounded(
                             "loginctl",
                             &["lock-session"],
                             Duration::from_millis(900),
                             1024,
                         )
-                        .is_some();
-                    if locked_specific
-                        || run_command_stdout_bounded(
-                            "loginctl",
-                            &["lock-sessions"],
-                            Duration::from_millis(900),
-                            1024,
-                        )
                         .is_some()
-                        || spawn_fire_and_forget("xdg-screensaver", &["lock"])
+                    };
+                    let locked_dbus = !locked_session
+                        && ((command_exists("gdbus")
+                            && run_command_stdout_bounded(
+                                "gdbus",
+                                &[
+                                    "call",
+                                    "--session",
+                                    "--dest",
+                                    "org.gnome.ScreenSaver",
+                                    "--object-path",
+                                    "/org/gnome/ScreenSaver",
+                                    "--method",
+                                    "org.gnome.ScreenSaver.Lock",
+                                ],
+                                Duration::from_millis(900),
+                                1024,
+                            )
+                            .is_some())
+                            || (command_exists("dbus-send")
+                                && run_command_stdout_bounded(
+                                    "dbus-send",
+                                    &[
+                                        "--session",
+                                        "--type=method_call",
+                                        "--dest=org.freedesktop.ScreenSaver",
+                                        "/ScreenSaver",
+                                        "org.freedesktop.ScreenSaver.Lock",
+                                    ],
+                                    Duration::from_millis(900),
+                                    1024,
+                                )
+                                .is_some()));
+                    if locked_session
+                        || locked_dbus
+                        || (command_exists("xdg-screensaver")
+                            && spawn_fire_and_forget("xdg-screensaver", &["lock"]))
                     {
                         return Ok("locked Linux session".into());
                     }
@@ -6911,28 +6975,39 @@ pub fn get_clipboard() -> Result<String, String> {
         if !has_gui_session() {
             return Err("CAPABILITY_UNSUPPORTED: no active Linux X11 or Wayland display session".into());
         }
-        let candidates: &[(&str, &[&str])] = if has_wayland_env() {
+        let has_wl_paste = command_exists("wl-paste");
+        let has_xclip = command_exists("xclip");
+        let has_xsel = command_exists("xsel");
+        let wayland_env = has_wayland_env();
+        let use_wl_paste = if wayland_env {
+            has_wl_paste
+        } else {
+            !(has_xclip || has_xsel)
+        };
+        let candidates: &[(&str, &[&str])] = if use_wl_paste {
             &[
                 ("wl-paste", &["--no-newline", "--type", "text/plain;charset=utf-8"]),
                 ("wl-paste", &["--no-newline", "--type", "text/plain"]),
-                ("xclip", &["-selection", "clipboard", "-o"]),
-                ("xsel", &["--clipboard", "--output"]),
             ]
         } else {
             &[
                 ("xclip", &["-selection", "clipboard", "-o"]),
                 ("xsel", &["--clipboard", "--output"]),
-                ("wl-paste", &["--no-newline", "--type", "text/plain;charset=utf-8"]),
-                ("wl-paste", &["--no-newline", "--type", "text/plain"]),
             ]
         };
         const MAX_CLIP_BYTES: usize = 4 * 1024 * 1024;
         for &(bin, args) in candidates {
-            if !command_exists(bin) {
+            let exists = match bin {
+                "wl-paste" => has_wl_paste,
+                "xclip" => has_xclip,
+                "xsel" => has_xsel,
+                _ => command_exists(bin),
+            };
+            if !exists {
                 continue;
             }
             if let Some(out) =
-                run_command_stdout_bounded(bin, args, Duration::from_millis(850), MAX_CLIP_BYTES)
+                run_command_stdout_bounded(bin, args, Duration::from_millis(350), MAX_CLIP_BYTES)
             {
                 return Ok(String::from_utf8_lossy(&out).into_owned());
             }
@@ -7054,6 +7129,166 @@ pub fn poll_clipboard_seq_probe() -> u64 {
     0
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub fn is_wayland_data_control_interface(iface: &str) -> bool {
+    matches!(
+        iface.trim(),
+        "zwlr_data_control_manager_v1" | "ext_data_control_manager_v1"
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn classify_passive_clipboard_poll_support(
+    is_wayland: bool,
+    wayland_data_control_ok: bool,
+) -> bool {
+    !is_wayland || wayland_data_control_ok
+}
+
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+fn probe_wayland_data_control_protocol() -> bool {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union WlArgument {
+        _u: u32,
+        o: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct WlRegistryListener {
+        global: Option<
+            unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *const c_char, u32),
+        >,
+        global_remove: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, u32)>,
+    }
+
+    unsafe extern "C" fn on_wl_registry_global(
+        data: *mut c_void,
+        _registry: *mut c_void,
+        _name: u32,
+        interface: *const c_char,
+        _version: u32,
+    ) {
+        if data.is_null() || interface.is_null() {
+            return;
+        }
+        let Ok(iface_name) = unsafe { CStr::from_ptr(interface) }.to_str() else {
+            return;
+        };
+        if is_wayland_data_control_interface(iface_name) {
+            let found = unsafe { &*(data.cast::<AtomicBool>()) };
+            found.store(true, Ordering::Release);
+        }
+    }
+
+    unsafe {
+        let h = sys_dl::open_any(&[c"libwayland-client.so.0", c"libwayland-client.so"]);
+        if h.is_null() {
+            return false;
+        }
+        let Some(wl_display_connect) = sys_dl::load_sym::<
+            unsafe extern "C" fn(*const c_char) -> *mut c_void,
+        >(h, c"wl_display_connect") else {
+            return false;
+        };
+        let Some(wl_display_disconnect) =
+            sys_dl::load_sym::<unsafe extern "C" fn(*mut c_void)>(h, c"wl_display_disconnect")
+        else {
+            return false;
+        };
+        let Some(wl_display_roundtrip) = sys_dl::load_sym::<unsafe extern "C" fn(*mut c_void) -> c_int>(
+            h,
+            c"wl_display_roundtrip",
+        ) else {
+            return false;
+        };
+        let Some(wl_proxy_marshal_array_constructor) = sys_dl::load_sym::<
+            unsafe extern "C" fn(*mut c_void, u32, *mut WlArgument, *const c_void) -> *mut c_void,
+        >(h, c"wl_proxy_marshal_array_constructor") else {
+            return false;
+        };
+        let Some(wl_proxy_add_listener) = sys_dl::load_sym::<
+            unsafe extern "C" fn(*mut c_void, *mut *const c_void, *mut c_void) -> c_int,
+        >(h, c"wl_proxy_add_listener") else {
+            return false;
+        };
+        let Some(wl_proxy_destroy) =
+            sys_dl::load_sym::<unsafe extern "C" fn(*mut c_void)>(h, c"wl_proxy_destroy")
+        else {
+            return false;
+        };
+        let Some(wl_registry_interface) =
+            sys_dl::load_sym::<*const c_void>(h, c"wl_registry_interface")
+        else {
+            return false;
+        };
+        if wl_registry_interface.is_null() {
+            return false;
+        }
+
+        let explicit_disp = if non_empty_env("WAYLAND_DISPLAY").is_some() {
+            None
+        } else if let Some(orig) = non_empty_env("KUKU_ORIG_WAYLAND_DISPLAY") {
+            CString::new(orig).ok()
+        } else {
+            return false;
+        };
+        let disp_ptr = explicit_disp.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        let display = wl_display_connect(disp_ptr);
+        if display.is_null() {
+            return false;
+        }
+
+        const WL_DISPLAY_GET_REGISTRY: u32 = 1;
+        let mut args = [WlArgument { o: ptr::null_mut() }];
+        let registry = wl_proxy_marshal_array_constructor(
+            display,
+            WL_DISPLAY_GET_REGISTRY,
+            args.as_mut_ptr(),
+            wl_registry_interface,
+        );
+        if registry.is_null() {
+            wl_display_disconnect(display);
+            return false;
+        }
+
+        let found = AtomicBool::new(false);
+        let listener = WlRegistryListener {
+            global: Some(on_wl_registry_global),
+            global_remove: None,
+        };
+        let listener_ptr = (&raw const listener).cast::<*const c_void>().cast_mut();
+        let data_ptr = (&raw const found).cast_mut().cast::<c_void>();
+        if wl_proxy_add_listener(registry, listener_ptr, data_ptr) == 0 {
+            let _ = wl_display_roundtrip(display);
+        }
+        wl_proxy_destroy(registry);
+        wl_display_disconnect(display);
+        found.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+fn probe_wayland_data_control_protocol() -> bool {
+    false
+}
+
+pub fn supports_passive_clipboard_poll() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if !is_wayland_session() {
+            return classify_passive_clipboard_poll_support(false, false);
+        }
+        static WAYLAND_DATA_CONTROL_PROBE: OnceLock<bool> = OnceLock::new();
+        let ok = *WAYLAND_DATA_CONTROL_PROBE.get_or_init(probe_wayland_data_control_protocol);
+        classify_passive_clipboard_poll_support(true, ok)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct LinuxClipboardSeqState {
@@ -7090,6 +7325,52 @@ fn bump_or_read_linux_clip_seq(fingerprint: &str, force_bump: bool) -> (u64, u64
     (g.seq, g.updated_at_ms)
 }
 
+#[cfg(any(target_os = "linux", test))]
+enum LinuxUriProbeOutcome {
+    Empty,
+    Cut,
+    Files {
+        fingerprint: String,
+        files: Vec<super::LocalClipboardFileEntry>,
+    },
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn classify_linux_uri_probe_outcome(
+    include_files: bool,
+    raw: &str,
+    is_gnome: bool,
+) -> LinuxUriProbeOutcome {
+    let (is_cut, decoded_paths) = parse_linux_clipboard_uris(raw, is_gnome);
+    if is_cut {
+        return LinuxUriProbeOutcome::Cut;
+    }
+    if decoded_paths.is_empty() {
+        return LinuxUriProbeOutcome::Empty;
+    }
+    if include_files {
+        let files = super::build_clipboard_file_entries(&decoded_paths, 64);
+        if files.is_empty() {
+            return LinuxUriProbeOutcome::Empty;
+        }
+        let fingerprint = format!(
+            "files:{}",
+            files
+                .iter()
+                .map(|f| f.local_path.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        LinuxUriProbeOutcome::Files { fingerprint, files }
+    } else {
+        let fingerprint = format!("files:{}", decoded_paths.join("\n"));
+        LinuxUriProbeOutcome::Files {
+            fingerprint,
+            files: Vec::new(),
+        }
+    }
+}
+
 #[cfg_attr(test, allow(unreachable_code))]
 pub fn read_local_clipboard_bundle_ex(
     include_files: bool,
@@ -7105,45 +7386,41 @@ pub fn read_local_clipboard_bundle_ex(
         if !has_gui_session() {
             return Err("CAPABILITY_UNSUPPORTED: no active Linux X11 or Wayland display session".into());
         }
-        if include_files {
-            let uri_candidates: &[(&str, &[&str], bool)] = if has_wayland_env() {
-                &[
-                    ("wl-paste", &["--no-newline", "--type", "x-special/gnome-copied-files"], true),
-                    ("wl-paste", &["--no-newline", "--type", "text/uri-list"], false),
-                    ("xclip", &["-selection", "clipboard", "-o", "-t", "x-special/gnome-copied-files"], true),
-                    ("xclip", &["-selection", "clipboard", "-o", "-t", "text/uri-list"], false),
-                ]
-            } else {
-                &[
-                    ("xclip", &["-selection", "clipboard", "-o", "-t", "x-special/gnome-copied-files"], true),
-                    ("xclip", &["-selection", "clipboard", "-o", "-t", "text/uri-list"], false),
-                    ("wl-paste", &["--no-newline", "--type", "x-special/gnome-copied-files"], true),
-                    ("wl-paste", &["--no-newline", "--type", "text/uri-list"], false),
-                ]
+        let has_wl_paste = command_exists("wl-paste");
+        let has_xclip = command_exists("xclip");
+        let has_xsel = command_exists("xsel");
+        let wayland_env = has_wayland_env();
+        let use_wl_paste = if wayland_env { has_wl_paste } else { !has_xclip };
+        let uri_candidates: &[(&str, &[&str], bool)] = if use_wl_paste {
+            &[
+                ("wl-paste", &["--no-newline", "--type", "x-special/gnome-copied-files"], true),
+                ("wl-paste", &["--no-newline", "--type", "text/uri-list"], false),
+            ]
+        } else {
+            &[
+                ("xclip", &["-selection", "clipboard", "-o", "-t", "x-special/gnome-copied-files"], true),
+                ("xclip", &["-selection", "clipboard", "-o", "-t", "text/uri-list"], false),
+            ]
+        };
+        for &(bin, args, is_gnome) in uri_candidates {
+            let exists = match bin {
+                "wl-paste" => has_wl_paste,
+                "xclip" => has_xclip,
+                _ => command_exists(bin),
             };
-            for &(bin, args, is_gnome) in uri_candidates {
-                if !command_exists(bin) {
-                    continue;
-                }
-                if let Some(out) =
-                    run_command_stdout_bounded(bin, args, Duration::from_millis(650), 256 * 1024)
-                {
-                    let raw = String::from_utf8_lossy(&out);
-                    let (is_cut, decoded_paths) = parse_linux_clipboard_uris(&raw, is_gnome);
-                    if is_cut {
-                        break;
-                    }
-                    let files = super::build_clipboard_file_entries(&decoded_paths, 64);
-                    if !files.is_empty() {
-                        let fp = format!(
-                            "files:{}",
-                            files
-                                .iter()
-                                .map(|f| f.local_path.as_str())
-                                .collect::<Vec<_>>()
-                                .join("\n")
-                        );
-                        let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
+            if !exists {
+                continue;
+            }
+            if let Some(out) =
+                run_command_stdout_bounded(bin, args, Duration::from_millis(350), 256 * 1024)
+            {
+                let raw = String::from_utf8_lossy(&out);
+                match classify_linux_uri_probe_outcome(include_files, &raw, is_gnome) {
+                    LinuxUriProbeOutcome::Cut => break,
+                    LinuxUriProbeOutcome::Empty => {}
+                    LinuxUriProbeOutcome::Files { fingerprint, files } => {
+                        let (seq, updated_at_ms) =
+                            bump_or_read_linux_clip_seq(&fingerprint, false);
                         let age_ms = super::clipboard_age_ms(updated_at_ms);
                         return Ok(super::LocalClipboardBundle {
                             kind: "files".into(),
@@ -7160,7 +7437,7 @@ pub fn read_local_clipboard_bundle_ex(
             }
         }
 
-        let has_tool = command_exists("wl-paste") || command_exists("xclip") || command_exists("xsel");
+        let has_tool = has_wl_paste || has_xclip || has_xsel;
         match get_clipboard() {
             Ok(text) if !text.is_empty() => {
                 let fp = format!("text:{:x}", super::fast_hash_frame_u64(text.as_bytes()));
@@ -7327,23 +7604,36 @@ pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
 
 #[cfg(target_os = "linux")]
 fn read_linux_clipboard_image_png() -> Option<Vec<u8>> {
-    let probes: &[(&str, &[&str], &str, &[&str])] = if has_wayland_env() {
-        &[
-            ("wl-paste", &["--list-types"], "wl-paste", &["--no-newline", "--type", "image/png"]),
-            ("xclip", &["-selection", "clipboard", "-o", "-t", "TARGETS"], "xclip", &["-selection", "clipboard", "-o", "-t", "image/png"]),
-        ]
+    let has_wl_paste = command_exists("wl-paste");
+    let has_xclip = command_exists("xclip");
+    let wayland_env = has_wayland_env();
+    let use_wl_paste = if wayland_env { has_wl_paste } else { !has_xclip };
+    let probes: &[(&str, &[&str], &str, &[&str])] = if use_wl_paste {
+        &[(
+            "wl-paste",
+            &["--list-types"],
+            "wl-paste",
+            &["--no-newline", "--type", "image/png"],
+        )]
     } else {
-        &[
-            ("xclip", &["-selection", "clipboard", "-o", "-t", "TARGETS"], "xclip", &["-selection", "clipboard", "-o", "-t", "image/png"]),
-            ("wl-paste", &["--list-types"], "wl-paste", &["--no-newline", "--type", "image/png"]),
-        ]
+        &[(
+            "xclip",
+            &["-selection", "clipboard", "-o", "-t", "TARGETS"],
+            "xclip",
+            &["-selection", "clipboard", "-o", "-t", "image/png"],
+        )]
     };
     for &(list_bin, list_args, read_bin, read_args) in probes {
-        if !command_exists(list_bin) {
+        let exists = match list_bin {
+            "wl-paste" => has_wl_paste,
+            "xclip" => has_xclip,
+            _ => command_exists(list_bin),
+        };
+        if !exists {
             continue;
         }
         let Some(types_raw) =
-            run_command_stdout_bounded(list_bin, list_args, Duration::from_millis(450), 64 * 1024)
+            run_command_stdout_bounded(list_bin, list_args, Duration::from_millis(350), 64 * 1024)
         else {
             continue;
         };
@@ -8385,21 +8675,40 @@ pub fn inspect_ui_tree(
 #[cfg(target_os = "linux")]
 static LINUX_DIMMED_OUTPUTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
+#[cfg(any(target_os = "linux", test))]
+pub fn check_linux_privacy_blackout_support(enabled: bool, is_wayland: bool) -> Result<(), String> {
+    if enabled && is_wayland {
+        return Err("CAPABILITY_UNSUPPORTED: Linux Wayland 桌面暂不支持隐私防窥屏（XWayland 下无法通过 xrandr 屏蔽物理显示器输出）".to_owned());
+    }
+    Ok(())
+}
+
 /// Linux X11 Privacy Screen Blackout via hardware CRTC LUT brightness (`xrandr --brightness 0.0`):
 /// Dims physical connected outputs to pure black while keeping the X11 framebuffer 100% visible
 /// to remote capture and mouse/keyboard input completely unaffected.
-pub fn set_privacy_blackout(enabled: bool) {
+pub fn set_privacy_blackout(enabled: bool) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        if cfg!(test) || !has_x11_env() {
+        if cfg!(test) {
+            return Ok(());
+        }
+        let wayland = is_wayland_session();
+        if let Err(err) = check_linux_privacy_blackout_support(enabled, wayland) {
+            super::set_blackout_cursor_cloak(false);
+            return Err(err);
+        }
+        if !enabled && wayland {
+            return Ok(());
+        }
+        if !has_x11_env() {
             if enabled {
                 super::set_blackout_cursor_cloak(false);
             }
-            return;
+            return Ok(());
         }
         if enabled && list_monitors().is_empty() {
             super::set_blackout_cursor_cloak(false);
-            return;
+            return Ok(());
         }
         let store = LINUX_DIMMED_OUTPUTS.get_or_init(|| Mutex::new(Vec::new()));
         if enabled {
@@ -8456,10 +8765,12 @@ pub fn set_privacy_blackout(enabled: bool) {
                 }
             }
         }
+        Ok(())
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = enabled;
+        Ok(())
     }
 }
 
@@ -8748,17 +9059,22 @@ DP-2 disconnected (normal left inverted right x axis y axis)
             map_monitor_point_to_uinput_abs(&m1, &[m0, m1.clone()], 65_535, 65_535);
         assert_eq!((right_x, right_y), (65_535, 65_535));
 
-        // Hint surfaces `sudo usermod -aG input $USER` ONLY when `!input_ok`
+        // Wayland & X11 hints prioritize Portal / libXtst / optional isolated Root DRM service (never input group exposure)
         assert!(format_linux_permission_hint(true, true, true, true, true).is_none());
         let wayland_screen_missing =
             format_linux_permission_hint(true, true, false, false, true).expect("missing wayland screen hint");
         assert!(wayland_screen_missing.contains("xdg-desktop-portal"));
+        assert!(!wayland_screen_missing.contains("usermod -aG input"));
         let wayland_missing =
             format_linux_permission_hint(true, true, false, true, false).expect("missing input hint");
-        assert!(wayland_missing.contains("sudo usermod -aG input $USER"));
+        assert!(wayland_missing.contains("RemoteDesktop") || wayland_missing.contains("xdg-desktop-portal"));
+        assert!(wayland_missing.contains("Root DRM"));
+        assert!(!wayland_missing.contains("usermod -aG input"));
         let x11_missing =
             format_linux_permission_hint(true, false, true, true, false).expect("missing x11 input hint");
-        assert!(x11_missing.contains("sudo usermod -aG input $USER"));
+        assert!(x11_missing.contains("libXtst"));
+        assert!(x11_missing.contains("Root"));
+        assert!(!x11_missing.contains("usermod -aG input"));
     }
 
     #[test]
@@ -8819,5 +9135,63 @@ DP-2 disconnected (normal left inverted right x axis y axis)
             encode_file_uri("/home/user/My Doc#1.pdf"),
             "file:///home/user/My%20Doc%231.pdf"
         );
+    }
+
+    #[test]
+    fn linux_wayland_data_control_and_passive_poll_classification_are_exact() {
+        assert!(is_wayland_data_control_interface("zwlr_data_control_manager_v1"));
+        assert!(is_wayland_data_control_interface("ext_data_control_manager_v1"));
+        assert!(!is_wayland_data_control_interface("wl_data_device_manager"));
+        assert!(!is_wayland_data_control_interface("zwp_primary_selection_device_manager_v1"));
+
+        // X11 always supports passive polling
+        assert!(classify_passive_clipboard_poll_support(false, false));
+        assert!(classify_passive_clipboard_poll_support(false, true));
+        // Wayland requires zwlr/ext_data_control_manager_v1
+        assert!(!classify_passive_clipboard_poll_support(true, false));
+        assert!(classify_passive_clipboard_poll_support(true, true));
+    }
+
+    #[test]
+    fn linux_privacy_blackout_rejects_wayland_enable_and_allows_disable_or_x11() {
+        let err = check_linux_privacy_blackout_support(true, true).unwrap_err();
+        assert!(err.starts_with("CAPABILITY_UNSUPPORTED:"));
+        assert!(check_linux_privacy_blackout_support(false, true).is_ok());
+        assert!(check_linux_privacy_blackout_support(true, false).is_ok());
+        assert!(check_linux_privacy_blackout_support(false, false).is_ok());
+    }
+
+    #[test]
+    fn linux_clipboard_uri_probe_reports_files_even_when_include_files_is_false() {
+        let tmp = std::env::temp_dir().join(format!(
+            "kuku-clip-uri-test-{}-{}.txt",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&tmp, b"hello").unwrap();
+        let uri = encode_file_uri(&tmp.to_string_lossy());
+        let raw = format!("copy\n{uri}\n");
+
+        match classify_linux_uri_probe_outcome(false, &raw, true) {
+            LinuxUriProbeOutcome::Files { fingerprint, files } => {
+                assert!(fingerprint.starts_with("files:"));
+                assert!(files.is_empty());
+            }
+            _ => panic!("expected Files outcome when include_files == false"),
+        }
+
+        match classify_linux_uri_probe_outcome(true, &raw, true) {
+            LinuxUriProbeOutcome::Files { files, .. } => {
+                assert_eq!(files.len(), 1);
+            }
+            _ => panic!("expected populated Files outcome when include_files == true"),
+        }
+
+        assert!(matches!(
+            classify_linux_uri_probe_outcome(false, "cut\nfile:///tmp/a\n", true),
+            LinuxUriProbeOutcome::Cut
+        ));
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -18,8 +18,11 @@ pub(crate) mod vaapi_abi;
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinuxBackendKind {
+    #[cfg(not(target_env = "musl"))]
     InProcessNvenc,
+    #[cfg(not(target_env = "musl"))]
     InProcessVaapi,
+    #[cfg(not(target_env = "musl"))]
     InProcessLibavcodec,
     ExternalFfmpegCli,
 }
@@ -31,6 +34,7 @@ pub(crate) struct LinuxEncodeParams {
     pub height: u32,
     pub fps: u32,
     pub bitrate_bps: u32,
+    #[cfg(not(target_env = "musl"))]
     pub qp_bounds: Option<(u8, u8)>,
     pub prefer_hevc: bool,
     pub stream_tag: &'static str,
@@ -80,9 +84,10 @@ pub(crate) trait LinuxVideoEncoderBackend: Send {
     }
 }
 
+#[cfg(any(all(target_os = "linux", not(target_env = "musl")), test))]
 const IN_PROCESS_DEMOTION_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(300);
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(target_os = "linux", not(target_env = "musl")), test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DemotedBackendSlot {
     tag: u8,
@@ -90,11 +95,13 @@ struct DemotedBackendSlot {
     demoted_at: std::time::Instant,
 }
 
+#[cfg(any(all(target_os = "linux", not(target_env = "musl")), test))]
 #[derive(Default)]
 struct InProcessBackendDemotions {
     entries: Vec<DemotedBackendSlot>,
 }
 
+#[cfg(any(all(target_os = "linux", not(target_env = "musl")), test))]
 impl InProcessBackendDemotions {
     fn prune(&mut self, now: std::time::Instant) {
         self.entries.retain(|e| {
@@ -127,7 +134,7 @@ impl InProcessBackendDemotions {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
 const fn backend_demotion_tag(kind: LinuxBackendKind) -> u8 {
     match kind {
         LinuxBackendKind::InProcessNvenc => 1,
@@ -366,11 +373,14 @@ impl LinuxVideoEncoder {
         let even_h = (height & !1).clamp(16, 4096);
         let eff_fps = fps.clamp(5, 144);
         let eff_bps = bitrate_bps.clamp(150_000, 100_000_000);
+        #[cfg(target_env = "musl")]
+        let _ = explicit_qp;
         let params = LinuxEncodeParams {
             width: even_w,
             height: even_h,
             fps: eff_fps,
             bitrate_bps: eff_bps,
+            #[cfg(not(target_env = "musl"))]
             qp_bounds: explicit_qp,
             prefer_hevc,
             stream_tag,
@@ -388,7 +398,9 @@ impl LinuxVideoEncoder {
     }
 
     pub fn supports_hevc() -> bool {
-        use dl_loader::{LinuxBackendPreference, active_backend_preference};
+        #[cfg(not(target_env = "musl"))]
+        use dl_loader::LinuxBackendPreference;
+        use dl_loader::active_backend_preference;
         let pref = active_backend_preference();
         #[cfg(not(target_env = "musl"))]
         match pref {
@@ -604,16 +616,19 @@ impl LinuxVideoEncoder {
                 Ok((au, is_key, out_w, out_h))
             }
             Err(err) => {
+                let kind = self.backend.backend_kind();
+                #[cfg(target_env = "musl")]
+                let _ = kind == LinuxBackendKind::ExternalFfmpegCli;
                 #[cfg(not(target_env = "musl"))]
                 if matches!(
-                    self.backend.backend_kind(),
+                    kind,
                     LinuxBackendKind::InProcessNvenc
                         | LinuxBackendKind::InProcessVaapi
                         | LinuxBackendKind::InProcessLibavcodec
                 ) && self.frames_emitted == 0
                 {
                     demote_backend(
-                        self.backend.backend_kind(),
+                        kind,
                         self.backend.is_hevc(),
                         &err,
                     );

@@ -3936,6 +3936,19 @@ export async function webInvoke<T>(
         detail: null,
       } satisfies LinuxPreloginStatus as unknown as T;
 
+    case "set_linux_close_portal_on_idle": {
+      const dev = getOrCreateWebDeviceIdentity();
+      return {
+        ...UNSUPPORTED_AGENT_STATUS,
+        host_id: dev.device_id,
+        host_name: dev.device_name,
+        linux_close_portal_on_idle: Boolean(args.enabled),
+      } satisfies AgentHostStatusView as unknown as T;
+    }
+
+    case "set_native_system_key_capture":
+      return false as unknown as T;
+
     case "reset_linux_wayland_portal_token":
       return {
         supported: false,

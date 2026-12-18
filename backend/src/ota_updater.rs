@@ -4867,6 +4867,97 @@ impl crate::ui_port::UiPort for RemoteOtaForwardingUiPort {
     }
 }
 
+#[cfg(any(test, feature = "cloud"))]
+pub(crate) fn extract_artifact_basename_from_url(download_url: &str) -> Option<String> {
+    let no_frag = download_url.trim().split('#').next().unwrap_or("");
+    let no_query = no_frag.split('?').next().unwrap_or("");
+    let base = no_query.rsplit('/').next().unwrap_or("").trim();
+    if base.is_empty() {
+        None
+    } else {
+        Some(base.to_owned())
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "cloud",
+        not(target_os = "ios"),
+        any(feature = "role-agent", not(target_os = "android"))
+    )
+))]
+pub(crate) fn resolve_ota_artifact_safe_name(
+    file_name: &str,
+    download_url: &str,
+    version: &str,
+) -> String {
+    let candidate = if !file_name.trim().is_empty() {
+        Some(file_name.trim().to_owned())
+    } else {
+        extract_artifact_basename_from_url(download_url)
+    };
+    if let Some(raw) = candidate
+        && let Some(base) = Path::new(&raw).file_name().and_then(|n| n.to_str())
+        && !base.trim().is_empty()
+    {
+        return base.trim().to_owned();
+    }
+    #[cfg(target_os = "android")]
+    {
+        format!("kuku-remote-update-{version}.apk")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        format!("kuku-remote-update-{version}")
+    }
+}
+
+#[cfg(any(test, feature = "cloud"))]
+pub(crate) fn is_native_full_installer_artifact_for_os(
+    file_name: &str,
+    download_url: &str,
+    target_os: &str,
+) -> bool {
+    let url_base = extract_artifact_basename_from_url(download_url)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let fn_lower = Path::new(file_name.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let effective = if !fn_lower.is_empty() {
+        fn_lower.as_str()
+    } else {
+        url_base.as_str()
+    };
+    if effective.is_empty() {
+        return false;
+    }
+    if effective.starts_with("ui-bundle-")
+        || effective.starts_with("kuku-remote-core-")
+        || url_base.starts_with("ui-bundle-")
+        || url_base.starts_with("kuku-remote-core-")
+    {
+        return false;
+    }
+    match target_os {
+        "linux" => effective.ends_with(".deb") || effective.ends_with(".appimage"),
+        "windows" => effective.ends_with(".exe") || effective.ends_with(".msi"),
+        "macos" => effective.ends_with(".dmg") || effective.ends_with(".pkg"),
+        "android" => effective.ends_with(".apk"),
+        "ios" => effective.ends_with(".ipa"),
+        _ => false,
+    }
+}
+
+#[cfg(any(test, feature = "cloud"))]
+pub(crate) fn is_native_full_installer_artifact(file_name: &str, download_url: &str) -> bool {
+    is_native_full_installer_artifact_for_os(file_name, download_url, std::env::consts::OS)
+}
+
 /// Triggers an in-session remote host self-update (`ui_hot` 0ms / `core_silent` <=1.5s handoff /
 /// Tier 3 installer handoff) from a connected controller (`docs/18`).
 #[cfg(feature = "role-agent")]
@@ -5061,7 +5152,9 @@ pub async fn remote_trigger_host_self_update(
             let core_patch_allowed = !cfg!(target_os = "linux")
                 || crate::ops::is_linux_core_patch_eligible(crate::ops::detect_linux_install_kind());
             if !core_patch_allowed {
-                if !info.download_url.trim().is_empty() {
+                if !info.download_url.trim().is_empty()
+                    && is_native_full_installer_artifact(&info.file_name, &info.download_url)
+                {
                     if let Ok(mut meta) = progress_meta.write() {
                         meta.update_mode = "full_installer".to_owned();
                         meta.file_size_bytes = info.file_size_bytes;
@@ -5166,22 +5259,8 @@ pub async fn remote_trigger_host_self_update(
             ));
         }
 
-        let safe_name = if info.file_name.trim().is_empty() {
-            #[cfg(target_os = "android")]
-            {
-                format!("kuku-remote-update-{clean_latest}.apk")
-            }
-            #[cfg(not(target_os = "android"))]
-            {
-                format!("kuku-remote-update-{clean_latest}")
-            }
-        } else {
-            Path::new(info.file_name.trim())
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("kuku-remote-update.bin")
-                .to_owned()
-        };
+        let safe_name =
+            resolve_ota_artifact_safe_name(&info.file_name, &info.download_url, &clean_latest);
         let dest = data_dir.join("updates").join(&safe_name);
         let ver_for_prog = clean_latest.clone();
         let ui_for_prog = forwarded_ui.clone();
@@ -6205,5 +6284,46 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_full_installer_artifact_rejects_ui_and_core_bundles_and_preserves_url_ext() {
+        for os in ["linux", "windows", "macos", "android", "ios"] {
+            assert!(!is_native_full_installer_artifact_for_os(
+                "ui-bundle-0.1.9.014.tar.gz",
+                "https://downloads.kukuvm.com/ota/ui-bundle-0.1.9.014.tar.gz",
+                os,
+            ));
+            assert!(!is_native_full_installer_artifact_for_os(
+                "kuku-remote-core-linux-x64-0.1.9.014.gz",
+                "https://downloads.kukuvm.com/ota/kuku-remote-core-linux-x64-0.1.9.014.gz?v=1",
+                os,
+            ));
+            assert!(!is_native_full_installer_artifact_for_os("", "", os));
+        }
+
+        assert!(is_native_full_installer_artifact_for_os(
+            "kuku-remote_0.1.9.014_amd64.deb",
+            "https://downloads.kukuvm.com/dl/kuku-remote_0.1.9.014_amd64.deb?sig=abc",
+            "linux",
+        ));
+        assert!(is_native_full_installer_artifact_for_os(
+            "",
+            "https://downloads.kukuvm.com/dl/kuku-remote_0.1.9.014_amd64.AppImage?sig=abc#top",
+            "linux",
+        ));
+        assert!(!is_native_full_installer_artifact_for_os(
+            "kuku-remote_0.1.9.014_amd64.tar.gz",
+            "https://downloads.kukuvm.com/dl/kuku-remote_0.1.9.014_amd64.tar.gz",
+            "linux",
+        ));
+        assert_eq!(
+            resolve_ota_artifact_safe_name(
+                "",
+                "https://downloads.kukuvm.com/releases/kuku-remote_0.1.9.014_amd64.deb?token=xyz#frag",
+                "0.1.9.014",
+            ),
+            "kuku-remote_0.1.9.014_amd64.deb"
+        );
     }
 }

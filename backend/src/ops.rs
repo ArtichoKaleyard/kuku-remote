@@ -1094,6 +1094,36 @@ async fn refresh_cloud_policy_inner(
 }
 
 #[cfg(feature = "cloud")]
+pub const PROACTIVE_SESSION_REFRESH_LEAD_MS: u64 = 36 * 60 * 60 * 1000;
+#[cfg(feature = "cloud")]
+pub const BACKGROUND_SESSION_REFRESH_COOLDOWN_MS: u64 = 5 * 60 * 1000;
+#[cfg(feature = "cloud")]
+pub const EXPIRED_SESSION_REFRESH_COOLDOWN_MS: u64 = 30 * 1000;
+
+#[cfg(feature = "cloud")]
+pub fn is_permanent_refresh_rejection(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("invalid refresh token")
+        || lower.contains("refresh token expired")
+        || lower.contains("refresh token device mismatch")
+        || lower.contains("device not registered or revoked")
+        || lower.contains("user not found")
+        || lower.contains("cannot refresh")
+        || lower.contains("no cloud refresh token available")
+        || lower.contains("http 401")
+        || lower.contains("http 403")
+}
+
+#[cfg(feature = "cloud")]
+#[derive(Debug, Clone)]
+pub enum CloudSessionHealthAction {
+    Unchanged,
+    Refreshed(AccountSessionView),
+    SignedOut(AccountSessionView),
+    TransientFailure(String),
+}
+
+#[cfg(feature = "cloud")]
 pub async fn refresh_cloud_session(
     state: &RemoteAppState,
 ) -> Result<AccountSessionView, String> {
@@ -1104,6 +1134,27 @@ pub async fn refresh_cloud_session(
 async fn refresh_cloud_session_inner(
     state: &RemoteAppState,
 ) -> Result<AccountSessionView, String> {
+    let prev_access_token = state
+        .account
+        .read()
+        .ok()
+        .and_then(|a| a.access_token.clone())
+        .filter(|s| !s.trim().is_empty());
+    let _refresh_guard = state.cloud.refresh_lock.lock().await;
+    if let Some(ref prev_tok) = prev_access_token
+        && let Ok(cur) = state.account.read()
+        && cur.signed_in
+        && cur
+            .access_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty() && t != prev_tok)
+        && cur.lease.as_ref().is_some_and(|l| {
+            l.expires_at_ms
+                > kuku_remote::now_epoch_ms().saturating_add(PROACTIVE_SESSION_REFRESH_LEAD_MS)
+        })
+    {
+        return Ok(cur.clone());
+    }
     let (url_opt, refresh_opt) = state
         .account
         .read()
@@ -1169,6 +1220,153 @@ async fn refresh_cloud_session_inner(
     try_auto_restore_agent_hosting(state);
     sync_cloud_mesh_registration_inner(state);
     Ok(view)
+}
+
+#[cfg(feature = "cloud")]
+fn session_maintenance_inputs(state: &RemoteAppState) -> (bool, bool) {
+    state
+        .cloud
+        .handle
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref()
+                .map(|h| (h.is_remote_signout(), h.is_auth_expired()))
+        })
+        .unwrap_or((false, false))
+}
+
+#[cfg(feature = "cloud")]
+fn is_trusted_refreshable_account(acc: &AccountSessionView) -> bool {
+    acc.trust_mode != "temporary"
+        && acc.trust_mode != "piv_portable"
+        && !kuku_remote::portable::is_portable_mode()
+        && acc
+            .cloud_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+        && acc
+            .refresh_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+}
+
+#[cfg(feature = "cloud")]
+pub fn cloud_session_needs_maintenance(state: &RemoteAppState) -> bool {
+    let (remote_signout, auth_expired) = session_maintenance_inputs(state);
+    if remote_signout {
+        return true;
+    }
+    let now = kuku_remote::now_epoch_ms();
+    let last_attempt = state
+        .cloud
+        .last_refresh_attempt_ms
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let acc = state.account.read().map(|g| g.clone()).unwrap_or_default();
+    let refreshable = is_trusted_refreshable_account(&acc);
+    if auth_expired {
+        if !refreshable {
+            return true;
+        }
+        return now.saturating_sub(last_attempt) >= EXPIRED_SESSION_REFRESH_COOLDOWN_MS;
+    }
+    if state.is_lan_only_mode() || !refreshable {
+        return false;
+    }
+    if !acc.signed_in {
+        return now.saturating_sub(last_attempt) >= EXPIRED_SESSION_REFRESH_COOLDOWN_MS;
+    }
+    if acc.lease.as_ref().is_some_and(|l| {
+        l.expires_at_ms <= now.saturating_add(PROACTIVE_SESSION_REFRESH_LEAD_MS)
+    }) {
+        return now.saturating_sub(last_attempt) >= BACKGROUND_SESSION_REFRESH_COOLDOWN_MS;
+    }
+    false
+}
+
+#[cfg(feature = "cloud")]
+pub async fn maintain_cloud_session_health(state: &RemoteAppState) -> CloudSessionHealthAction {
+    let (remote_signout, auth_expired) = session_maintenance_inputs(state);
+    if remote_signout {
+        let signed_out = force_sign_out_state(state, "cloud_remote_signout");
+        return CloudSessionHealthAction::SignedOut(signed_out);
+    }
+    let now = kuku_remote::now_epoch_ms();
+    let acc = state.account.read().map(|g| g.clone()).unwrap_or_default();
+    let refreshable = is_trusted_refreshable_account(&acc);
+
+    if auth_expired {
+        if !refreshable {
+            let signed_out = force_sign_out_state(state, "cloud_auth_expired");
+            return CloudSessionHealthAction::SignedOut(signed_out);
+        }
+        state
+            .cloud
+            .last_refresh_attempt_ms
+            .store(now, std::sync::atomic::Ordering::SeqCst);
+        return match refresh_cloud_session(state).await {
+            Ok(refreshed) => {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "cloud.auth",
+                    "recovered expired access_token via refresh_cloud_session",
+                );
+                CloudSessionHealthAction::Refreshed(refreshed)
+            }
+            Err(err) => {
+                if is_permanent_refresh_rejection(&err) {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "cloud.auth",
+                        &format!("refresh_cloud_session permanently rejected: {err}"),
+                    );
+                    let signed_out = force_sign_out_state(state, "cloud_refresh_rejected");
+                    CloudSessionHealthAction::SignedOut(signed_out)
+                } else {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "cloud.auth",
+                        &format!("transient refresh_cloud_session failure after auth_expired (credentials preserved): {err}"),
+                    );
+                    CloudSessionHealthAction::TransientFailure(err)
+                }
+            }
+        };
+    }
+
+    if state.is_lan_only_mode() || !refreshable {
+        return CloudSessionHealthAction::Unchanged;
+    }
+    let due_for_proactive_renew = !acc.signed_in
+        || acc.lease.as_ref().is_some_and(|l| {
+            l.expires_at_ms <= now.saturating_add(PROACTIVE_SESSION_REFRESH_LEAD_MS)
+        });
+    if !due_for_proactive_renew {
+        return CloudSessionHealthAction::Unchanged;
+    }
+
+    state
+        .cloud
+        .last_refresh_attempt_ms
+        .store(now, std::sync::atomic::Ordering::SeqCst);
+    match refresh_cloud_session(state).await {
+        Ok(refreshed) => {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "cloud.auth",
+                "proactively refreshed cloud session",
+            );
+            CloudSessionHealthAction::Refreshed(refreshed)
+        }
+        Err(err) => {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "cloud.auth",
+                &format!("proactive refresh_cloud_session failed (session preserved): {err}"),
+            );
+            CloudSessionHealthAction::TransientFailure(err)
+        }
+    }
 }
 
 
@@ -2533,6 +2731,7 @@ pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusVie
             silent_autostart: true,
             headless_virtual_display: true,
             linux_prefer_drm_capture: false,
+            linux_close_portal_on_idle: true,
             active_controllers: Vec::new(),
             bound_account_user_id: None,
             blackout_enabled: false,
@@ -2986,6 +3185,7 @@ fn sync_cloud_mesh_registration_inner_cloud(state: &RemoteAppState) {
 
     if let Ok(ch) = state.cloud.handle.lock()
         && let Some(ref existing_handle) = *ch
+        && !existing_handle.is_auth_expired()
         && existing_handle.matches_session(&url, &tok)
         && existing_handle.matches_registration_endpoint(krp_port, host_backend.is_some())
     {
@@ -3192,6 +3392,7 @@ pub fn stop_all_agent_sessions_inner(
             silent_autostart: true,
             headless_virtual_display: true,
             linux_prefer_drm_capture: false,
+            linux_close_portal_on_idle: true,
             active_controllers: Vec::new(),
             bound_account_user_id: None,
             blackout_enabled: false,
@@ -3804,9 +4005,40 @@ pub async fn set_linux_prefer_drm_capture(
         let _ = state;
         crate::desktop_host::set_linux_prefer_drm_capture(enabled);
     }
+    #[cfg(target_os = "linux")]
+    if enabled {
+        crate::desktop_host::platform::invalidate_linux_capture_caches();
+        if crate::linux::helper_ipc::is_helper_connected_or_available() {
+            crate::linux::pipewire_capture::shutdown_portal_session();
+        }
+    }
     tokio::task::spawn_blocking(crate::linux_service::get_linux_prelogin_status)
         .await
         .map_err(|e| e.to_string())
+}
+
+pub async fn set_linux_close_portal_on_idle(
+    state: &RemoteAppState,
+    enabled: bool,
+) -> Result<AgentHostStatusView, String> {
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.set_linux_close_portal_on_idle(enabled);
+        #[cfg(target_os = "linux")]
+        if enabled && state.agent_backend.active_controller_count() == 0 {
+            crate::linux::pipewire_capture::shutdown_portal_session();
+        }
+        Ok(state.agent_backend.status_view())
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        crate::desktop_host::set_linux_close_portal_on_idle(enabled);
+        #[cfg(target_os = "linux")]
+        if enabled {
+            crate::linux::pipewire_capture::shutdown_portal_session();
+        }
+        Ok(get_agent_host_status_inner(state))
+    }
 }
 
 pub async fn reset_linux_wayland_portal_token(
@@ -4267,6 +4499,7 @@ fn build_rollback_feedback_request(
         app_version: Some(to_version.to_owned()),
         system_info,
         contact_email: None,
+        email_notify: Some(false),
         screenshots: Vec::new(),
         diagnostic_log: diag_log,
         consented_fields,
@@ -4604,7 +4837,9 @@ async fn downgrade_ui_hot_view_fallback(
         }
     }
 
-    if !view.download_url.trim().is_empty() {
+    if !view.download_url.trim().is_empty()
+        && crate::ota_updater::is_native_full_installer_artifact(&view.file_name, &view.download_url)
+    {
         view.update_mode = "full_installer".to_owned();
         return;
     }
@@ -4677,19 +4912,38 @@ async fn check_app_update_inner(
     Ok(view)
 }
 
+#[cfg(any(feature = "cloud", test))]
+fn resolve_force_official_update_flags(
+    latest_version: &str,
+    native_version: &str,
+    is_community: bool,
+) -> (bool, &'static str) {
+    if !is_community && !kuku_proto::is_newer_semver(latest_version, native_version) {
+        (false, "none")
+    } else {
+        (true, "full_installer")
+    }
+}
+
 #[cfg(feature = "cloud")]
 pub async fn force_official_update_check(
     state: &RemoteAppState,
 ) -> Result<kuku_remote::AppUpdateCheckView, String> {
     let slot = current_update_platform_slot();
+    let native_ver = kuku_proto::native_build_version();
     let effective_ver = kuku_proto::app_display_version();
     let base = official_update_cloud_base_url(state);
     let mut view = CloudClient::new(&base)
         .check_latest_release("kuku-remote", slot, "0.0.0.000")
         .await?;
     view.current_version = effective_ver.clone();
-    view.has_update = true;
-    view.update_mode = "full_installer".to_owned();
+    let (has_update, update_mode) = resolve_force_official_update_flags(
+        &view.latest_version,
+        &native_ver,
+        crate::ota_updater::is_community_build(),
+    );
+    view.has_update = has_update;
+    view.update_mode = update_mode.to_owned();
     view.ota_ui_bundle = None;
     view.ota_core_patch = None;
     if let Ok(mut guard) = state.cloud.cached_update_check.write() {
@@ -5322,7 +5576,12 @@ async fn download_and_install_app_update_inner(
         let core_patch_allowed = !cfg!(target_os = "linux")
             || is_linux_core_patch_eligible(detect_linux_install_kind());
         if !core_patch_allowed {
-            if !info.download_url.trim().is_empty() {
+            if !info.download_url.trim().is_empty()
+                && crate::ota_updater::is_native_full_installer_artifact(
+                    &info.file_name,
+                    &info.download_url,
+                )
+            {
                 info
             } else if let Ok(full_fallback) = CloudClient::new(&base)
                 .check_latest_release("kuku-remote", slot, &native_ver)
@@ -5407,22 +5666,11 @@ async fn download_and_install_app_update_inner(
         all(target_os = "android", not(feature = "role-agent"))
     )))]
     {
-        let safe_name: String = if info.file_name.trim().is_empty() {
-            #[cfg(target_os = "android")]
-            {
-                format!("kuku-remote-update-{}.apk", info.latest_version)
-            }
-            #[cfg(not(target_os = "android"))]
-            {
-                format!("kuku-remote-update-{}", info.latest_version)
-            }
-        } else {
-            std::path::Path::new(info.file_name.trim())
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("kuku-remote-update.apk")
-                .to_owned()
-        };
+        let safe_name: String = crate::ota_updater::resolve_ota_artifact_safe_name(
+            &info.file_name,
+            &info.download_url,
+            &info.latest_version,
+        );
         let expected_sha = info.sha256.trim();
         let dl_lower = info.download_url.trim().to_ascii_lowercase();
         let is_loopback =
@@ -7137,6 +7385,94 @@ mod tests {
         );
         let status_after = super::get_agent_host_status_inner(&state);
         assert!(!status_after.mobile_antifraud_acked);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn force_official_update_check_suppresses_same_or_older_native_version() {
+        assert_eq!(
+            super::resolve_force_official_update_flags("0.1.9.014", "0.1.9.014", false),
+            (false, "none")
+        );
+        assert_eq!(
+            super::resolve_force_official_update_flags("0.1.9.013", "0.1.9.014", false),
+            (false, "none")
+        );
+        assert_eq!(
+            super::resolve_force_official_update_flags("0.1.9.015", "0.1.9.014", false),
+            (true, "full_installer")
+        );
+        assert_eq!(
+            super::resolve_force_official_update_flags("0.1.9.014", "0.1.9.014", true),
+            (true, "full_installer")
+        );
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn is_permanent_refresh_rejection_classifies_auth_vs_network_errors() {
+        assert!(super::is_permanent_refresh_rejection("invalid refresh token"));
+        assert!(super::is_permanent_refresh_rejection("Refresh Token Expired"));
+        assert!(super::is_permanent_refresh_rejection("refresh token device mismatch"));
+        assert!(super::is_permanent_refresh_rejection("device not registered or revoked"));
+        assert!(super::is_permanent_refresh_rejection("HTTP 401 Unauthorized"));
+        assert!(super::is_permanent_refresh_rejection("HTTP 403 Forbidden"));
+        assert!(!super::is_permanent_refresh_rejection("tls handshake eof"));
+        assert!(!super::is_permanent_refresh_rejection("HTTP 502 Bad Gateway"));
+        assert!(!super::is_permanent_refresh_rejection("connection timed out"));
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn cloud_session_needs_maintenance_triggers_proactively_within_36h_and_skips_temporary() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-maint-test-{}-{}",
+            std::process::id(),
+            kuku_remote::now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        let now = kuku_remote::now_epoch_ms();
+
+        // Trusted session with >36h lease remaining -> no maintenance needed.
+        if let Ok(mut acc) = state.account.write() {
+            acc.signed_in = true;
+            acc.trust_mode = "trusted".into();
+            acc.cloud_url = Some("https://control-remote.kukuvm.com".into());
+            acc.access_token = Some("ku_test".into());
+            acc.refresh_token = Some("kur_test".into());
+            acc.lease = Some(kuku_proto::DeviceMeshLease {
+                lease_id: "lease-maint-1".into(),
+                user_id: "usr-maint-1".into(),
+                email: "maint@kukuvm.com".into(),
+                device_id: state.device_id.clone(),
+                node_kind: kuku_proto::RemoteNodeKind::WindowsDesktop,
+                apk_flavor: None,
+                display_name: "MaintWin".into(),
+                os_platform: "windows".into(),
+                public_key_hex: String::new(),
+                policy: kuku_proto::EntitlementPolicy::default(),
+                issued_at_ms: now,
+                expires_at_ms: now + super::PROACTIVE_SESSION_REFRESH_LEAD_MS + 3_600_000,
+                signature_hex: String::new(),
+            });
+        }
+        assert!(!super::cloud_session_needs_maintenance(&state));
+
+        // Lease expires within 36h -> triggers proactive refresh.
+        if let Ok(mut acc) = state.account.write()
+            && let Some(ref mut l) = acc.lease
+        {
+            l.expires_at_ms = now + super::PROACTIVE_SESSION_REFRESH_LEAD_MS - 60_000;
+        }
+        assert!(super::cloud_session_needs_maintenance(&state));
+
+        // Temporary trust mode never refreshes proactively even if lease is near expiry.
+        if let Ok(mut acc) = state.account.write() {
+            acc.trust_mode = "temporary".into();
+        }
+        assert!(!super::cloud_session_needs_maintenance(&state));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -5,6 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Switch } from "@/components/ui/switch";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { isIosClient, isIpadClient, listenHostEvent, remoteApi } from "../api/remote";
 import { CLOUD_COMPILED_IN, isCloudEnabled } from "../config/cloudFeature";
@@ -204,6 +205,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
   const [consentSystem, setConsentSystem] = useState(false);
   const [consentLogs, setConsentLogs] = useState(true);
   const [consentEmail, setConsentEmail] = useState(false);
+  const [emailNotify, setEmailNotify] = useState(false);
   const [consentAccount, setConsentAccount] = useState(true);
   const [contactEmail, setContactEmail] = useState(accountEmail ?? "");
   const [submitting, setSubmitting] = useState(false);
@@ -387,9 +389,26 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     }
   };
 
+  const handleToggleEmailNotify = (next: boolean) => {
+    setEmailNotify(next);
+    if (next) {
+      setConsentEmail(true);
+      if (!contactEmail.trim() && accountEmail) {
+        setContactEmail(accountEmail);
+      }
+    } else {
+      setConsentEmail(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!description.trim() || submitting) return;
+    const trimmedEmail = contactEmail.trim();
+    if (emailNotify && (!trimmedEmail || !trimmedEmail.includes("@"))) {
+      onShowToast(t("app.fbEmailNotifyMissingEmailToast"));
+      return;
+    }
     setSubmitting(true);
     try {
       const latestSnap = consentLogs
@@ -397,11 +416,13 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
         : null;
       const diagText = consentLogs && latestSnap?.log_text?.trim() ? latestSnap.log_text : null;
 
+      const shouldShareEmail = (emailNotify || consentEmail) && trimmedEmail.length > 0;
       const consented: string[] = [];
       if (consentVersion) consented.push("app_version");
       if (consentSystem) consented.push("system_info");
       if (diagText) consented.push("diagnostic_log");
-      if (consentEmail && contactEmail.trim()) consented.push("contact_email");
+      if (shouldShareEmail) consented.push("contact_email");
+      if (emailNotify) consented.push("email_notify");
       if (screenshots.length > 0) consented.push("screenshots");
       if (isSignedIn && consentAccount) consented.push("account_identity");
 
@@ -413,7 +434,8 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
         // Strictly omit any field the user did not consent to share
         app_version: consentVersion ? appVersion : null,
         system_info: consentSystem ? sysPreview : null,
-        contact_email: consentEmail && contactEmail.trim() ? contactEmail.trim() : null,
+        contact_email: shouldShareEmail ? trimmedEmail : null,
+        email_notify: emailNotify,
         screenshots,
         diagnostic_log: diagText,
         consented_fields: consented,
@@ -427,6 +449,8 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
       setTickets(updatedTickets);
       setDescription("");
       setScreenshots([]);
+      setEmailNotify(false);
+      setConsentEmail(false);
       onShowToast(t("app.fbSubmittedToast"));
       setTab("history");
       void refreshHistory(updatedTickets);
@@ -863,6 +887,59 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                 )}
               </div>
 
+              {/* Email Reply Notification Opt-In (Off by default) */}
+              <div
+                style={{
+                  padding: "10px 12px",
+                  borderRadius: 9,
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border-subtle)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                  <label
+                    htmlFor="ku-fb-email-notify"
+                    style={{ display: "flex", flexDirection: "column", gap: 2, cursor: "pointer", flex: 1 }}
+                  >
+                    <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-primary)" }}>
+                      {t("app.fbEmailNotifyLabel")}
+                    </span>
+                    <span id="ku-fb-email-notify-hint" style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.4 }}>
+                      {t("app.fbEmailNotifyHint")}
+                    </span>
+                  </label>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                    <span
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 600,
+                        color: emailNotify ? "var(--accent, var(--primary))" : "var(--text-muted)",
+                      }}
+                    >
+                      {emailNotify ? t("app.fbEmailNotifyStatusOn") : t("app.fbEmailNotifyStatusOff")}
+                    </span>
+                    <Switch
+                      id="ku-fb-email-notify"
+                      aria-describedby="ku-fb-email-notify-hint"
+                      checked={emailNotify}
+                      onCheckedChange={handleToggleEmailNotify}
+                    />
+                  </div>
+                </div>
+                {emailNotify && (
+                  <Input
+                    type="email"
+                    aria-label={t("app.fbEmailPlaceholder")}
+                    value={contactEmail}
+                    onChange={(e) => setContactEmail(e.target.value)}
+                    placeholder={t("app.fbEmailPlaceholder")}
+                  />
+                )}
+              </div>
+
               {/* Explicit Granular User Consent Box */}
               <div
                 style={{
@@ -970,12 +1047,16 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                 <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
                   <Checkbox
                     checked={consentEmail}
-                    onCheckedChange={(checked) => setConsentEmail(checked === true)}
+                    onCheckedChange={(checked) => {
+                      const next = checked === true;
+                      setConsentEmail(next);
+                      if (!next) setEmailNotify(false);
+                    }}
                   />
                   <span>{t("app.fbConsentEmail")}</span>
                 </label>
 
-                {consentEmail && (
+                {consentEmail && !emailNotify && (
                   <Input
                     type="email"
                     aria-label={t("app.fbEmailPlaceholder")}

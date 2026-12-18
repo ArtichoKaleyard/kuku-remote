@@ -4,7 +4,7 @@
 //! remote connections at SDDM/GDM/LightDM/greetd login screens and lockscreens via DRM/KMS +
 //! `/dev/uinput`, and cleanly yield KRP Host ownership to the unprivileged user GUI upon login.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 use std::fs;
 use std::path::Path;
 #[cfg(target_os = "linux")]
@@ -149,7 +149,7 @@ fn resolve_persistent_linux_exe_path() -> Result<String, String> {
     Ok(raw)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn copy_host_profile_files(src_dir: &Path, dst_dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -161,11 +161,15 @@ fn copy_host_profile_files(src_dir: &Path, dst_dir: &Path) {
         "host_security.json",
         ".host_pin_master.key",
         "device-id.txt",
+        "device-name.txt",
         "network_proxy.json",
         "mcp_policy.json",
         "host_policy.json",
-        "trusted_devices.json",
+        "trusted_controllers.json",
         "device_acl.json",
+        "pinned_hosts.json",
+        "self_hosted_relays.json",
+        "ui_preferences.json",
         "portable_mode.json",
     ] {
         let src = src_dir.join(fname);
@@ -616,44 +620,19 @@ async fn refresh_linux_headless_session_if_needed(state: &crate::RemoteAppState)
     }
     #[cfg(feature = "cloud")]
     {
-        let needs_refresh = state
-            .account
-            .read()
-            .map(|a| !a.signed_in && a.refresh_token.is_some())
-            .unwrap_or(false);
-        if !needs_refresh {
+        if !crate::ops::cloud_session_needs_maintenance(state) {
             return;
         }
-        let Some(persisted) = kuku_remote::load_cloud_session(&state.data_dir) else {
+        let Some(_maint_guard) = state.cloud.try_begin_session_maintenance() else {
             return;
         };
-        if persisted.refresh_token.trim().is_empty() {
-            return;
-        }
-        let client = kuku_remote::CloudClient::new(&persisted.cloud_base_url);
-        if let Ok(res) = client
-            .refresh_session(&persisted.refresh_token, &state.device_id)
-            .await
-        {
-            let updated = kuku_remote::PersistedCloudSession {
-                cloud_base_url: persisted.cloud_base_url.clone(),
-                access_token: res.access_token.clone(),
-                refresh_token: res.refresh_token.clone(),
-                lease: res.lease.clone(),
-            };
-            let _ = kuku_remote::save_cloud_session(&state.data_dir, &updated);
-            if let Ok(mut acc) = state.account.write() {
-                acc.signed_in = true;
-                acc.email = Some(res.lease.email.clone());
-                acc.display_name = Some(res.lease.display_name.clone());
-                acc.cloud_url = Some(persisted.cloud_base_url);
-                acc.device_id = state.device_id.clone();
-                acc.access_token = Some(res.access_token);
-                acc.refresh_token = Some(res.refresh_token);
-                acc.lease = Some(res.lease);
-                acc.policy = res.policy;
+        match crate::ops::maintain_cloud_session_health(state).await {
+            crate::ops::CloudSessionHealthAction::Refreshed(_)
+            | crate::ops::CloudSessionHealthAction::SignedOut(_) => {
+                sync_cloud_session_back_to_user_dir(&state.data_dir);
             }
-            sync_cloud_session_back_to_user_dir(&state.data_dir);
+            crate::ops::CloudSessionHealthAction::Unchanged
+            | crate::ops::CloudSessionHealthAction::TransientFailure(_) => {}
         }
     }
 }
@@ -846,6 +825,14 @@ pub fn run_linux_prelogin_service() {
                     ipc_state.gui_yielded.store(false, Ordering::Release);
                     ipc_state.disconnected_at_ms.store(0, Ordering::Release);
                     sync_from_registered_user_dir_to_system(&sys_dir);
+                    #[cfg(feature = "role-agent")]
+                    state.agent_backend.reload_security_and_trust_from_disk();
+                    let reloaded_account = crate::load_account(&sys_dir);
+                    if let Ok(mut acc) = state.account.write() {
+                        *acc = reloaded_account;
+                    }
+                    kuku_remote::init_global_pinned_hosts(&sys_dir);
+                    crate::apply_ui_preferences_runtime(&crate::load_ui_preferences(&sys_dir));
                     tracing::info!("User GUI disconnected >1.5s; resuming Linux pre-login host");
                 }
                 continue;
@@ -863,6 +850,8 @@ pub fn run_linux_prelogin_service() {
                 if state.agent_backend.krp_port() == 0 {
                     refresh_linux_headless_session_if_needed(&state).await;
                     crate::ops::force_start_loginwindow_hosting(&state);
+                } else if tick.is_multiple_of(375) {
+                    refresh_linux_headless_session_if_needed(&state).await;
                 }
             }
         }
@@ -897,5 +886,48 @@ mod tests {
             Some("gdm3")
         );
         assert_eq!(parse_display_manager_from_target(""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_host_profile_files_copies_trusted_controllers_and_security_configs() {
+        let root = std::env::temp_dir().join(format!(
+            "kuku-linux-svc-copy-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+
+        std::fs::write(src.join("trusted_controllers.json"), br#"[{"id":"c1"}]"#).unwrap();
+        std::fs::write(src.join("host_security.json"), br#"{"pin":"1234"}"#).unwrap();
+        std::fs::write(src.join("device-name.txt"), b"MyLinuxBox").unwrap();
+        std::fs::write(src.join("pinned_hosts.json"), br#"[]"#).unwrap();
+        std::fs::write(src.join("self_hosted_relays.json"), br#"[]"#).unwrap();
+        std::fs::write(src.join("ui_preferences.json"), br#"{"theme":"dark"}"#).unwrap();
+        // Legacy typo file must NOT be copied, and stale cloud_session.json in dst must be purged.
+        std::fs::write(src.join("trusted_devices.json"), br#"[{"id":"stale"}]"#).unwrap();
+        std::fs::write(dst.join("cloud_session.json"), br#"{"stale":true}"#).unwrap();
+
+        copy_host_profile_files(&src, &dst);
+
+        assert_eq!(
+            std::fs::read(dst.join("trusted_controllers.json")).unwrap(),
+            br#"[{"id":"c1"}]"#
+        );
+        assert_eq!(
+            std::fs::read(dst.join("host_security.json")).unwrap(),
+            br#"{"pin":"1234"}"#
+        );
+        assert_eq!(std::fs::read(dst.join("device-name.txt")).unwrap(), b"MyLinuxBox");
+        assert!(dst.join("pinned_hosts.json").is_file());
+        assert!(dst.join("self_hosted_relays.json").is_file());
+        assert!(dst.join("ui_preferences.json").is_file());
+        assert!(!dst.join("trusted_devices.json").exists());
+        assert!(!dst.join("cloud_session.json").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

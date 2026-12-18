@@ -1104,6 +1104,7 @@ export interface AgentHostStatusView {
   silent_autostart?: boolean;
   headless_virtual_display?: boolean;
   linux_prefer_drm_capture?: boolean;
+  linux_close_portal_on_idle?: boolean;
   active_controllers?: ActiveControllerSessionView[];
   requires_pin?: boolean;
   has_static_pin?: boolean;
@@ -1321,6 +1322,7 @@ export interface CloudFeedbackSubmitRequest {
   app_version?: string | null;
   system_info?: FeedbackSystemDiagnostics | null;
   contact_email?: string | null;
+  email_notify?: boolean | null;
   screenshots: FeedbackScreenshotUpload[];
   diagnostic_log?: string | null;
   consented_fields: string[];

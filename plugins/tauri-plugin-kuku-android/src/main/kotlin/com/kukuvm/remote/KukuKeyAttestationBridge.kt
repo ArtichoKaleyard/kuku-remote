@@ -127,10 +127,11 @@ object KukuKeyAttestationBridge {
     private fun runAttestationSyncLoop(context: Context) {
         val dirs = resolveCandidateDirs(context)
         if (dirs.isEmpty()) {
+            Log.w(TAG, "Hardware attestation skipped: no writable app data directory resolved")
             return
         }
         var jkt = ""
-        for (_attempt in 0 until 80) {
+        for (attempt in 0 until 96) {
             for (dir in dirs) {
                 jkt = runCatching { File(dir, JKT_FILENAME).readText(Charsets.UTF_8).trim() }
                     .getOrDefault("")
@@ -141,9 +142,15 @@ object KukuKeyAttestationBridge {
             if (jkt.length >= 16) {
                 break
             }
-            runCatching { Thread.sleep(150L) }
+            val sleepMs = when {
+                attempt < 8 -> 25L
+                attempt < 24 -> 50L
+                else -> 150L
+            }
+            runCatching { Thread.sleep(sleepMs) }
         }
         if (jkt.length < 16) {
+            Log.w(TAG, "Hardware attestation deferred: $JKT_FILENAME not ready after cold-start wait")
             return
         }
 
@@ -173,13 +180,19 @@ object KukuKeyAttestationBridge {
         }
         if (existingMatch != null) {
             val primaryAttest = File(dirs[0], ATTEST_FILENAME)
-            if (!primaryAttest.isFile || primaryAttest.readText(Charsets.UTF_8) != existingMatch.toString()) {
+            val currentPrimaryText = runCatching {
+                if (primaryAttest.isFile) primaryAttest.readText(Charsets.UTF_8) else null
+            }.getOrNull()
+            if (currentPrimaryText != existingMatch.toString()) {
                 writeAttestPayloadAtomically(dirs, existingMatch.toString())
             }
             return
         }
 
         val certsB64 = generateAttestationCertChain(jkt)
+        if (certsB64.isEmpty()) {
+            Log.w(TAG, "AndroidKeyStore returned empty attestation cert chain (device/emulator may lack hardware attestation)")
+        }
         val payload = JSONObject().apply {
             put("jkt", jkt)
             put("package_name", pkgName)

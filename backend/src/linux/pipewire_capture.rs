@@ -14,11 +14,13 @@ use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_int, c_void};
 #[cfg(target_os = "linux")]
 use std::ptr;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
+use std::sync::Mutex;
+#[cfg(any(target_os = "linux", test))]
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[cfg(target_os = "linux")]
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-#[cfg(target_os = "linux")]
+use std::sync::{Arc, Condvar, OnceLock};
+#[cfg(any(target_os = "linux", test))]
 use std::time::{Duration, Instant};
 
 use crate::desktop_host::DesktopMonitorInfo;
@@ -40,17 +42,19 @@ use super::egl_detile::{
     CursorOverlayDesc, DmaBufDesc, blend_rgba_cursor_scaled, detile_dmabuf_to_rgba,
     is_egl_detile_available, query_supported_dmabuf_modifiers,
 };
+#[cfg(any(target_os = "linux", test))]
+use super::pipewire_dl::NegotiatedVideoFormat;
 #[cfg(target_os = "linux")]
 use super::pipewire_dl::{
-    NegotiatedVideoFormat, PW_DIRECTION_INPUT, PW_STREAM_FLAG_AUTOCONNECT,
-    PW_STREAM_FLAG_MAP_BUFFERS, PW_STREAM_STATE_ERROR, PW_STREAM_STATE_PAUSED,
-    PW_STREAM_STATE_UNCONNECTED, PipeWireLib, PwBuffer, PwStreamEvents, SPA_DATA_DMABUF,
-    SPA_DATA_MEMFD, SPA_DATA_MEMPTR, SPA_META_CURSOR, SPA_META_HEADER, SPA_PARAM_FORMAT,
-    SPA_VIDEO_FORMAT_ABGR, SPA_VIDEO_FORMAT_ARGB, SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_BGRX,
-    SPA_VIDEO_FORMAT_RGBA, SPA_VIDEO_FORMAT_RGBX, SPA_VIDEO_FORMAT_XBGR, SPA_VIDEO_FORMAT_XRGB,
-    SpaHook, SpaMetaBitmap, SpaMetaCursor, SpaPod, build_enum_video_format_dmabuf_pod_single,
-    build_enum_video_format_pod, build_param_buffers_pod, build_param_meta_pod,
-    build_param_meta_range_pod, parse_negotiated_video_format_ptr,
+    PW_DIRECTION_INPUT, PW_STREAM_FLAG_AUTOCONNECT, PW_STREAM_FLAG_MAP_BUFFERS,
+    PW_STREAM_STATE_ERROR, PW_STREAM_STATE_PAUSED, PW_STREAM_STATE_UNCONNECTED, PipeWireLib,
+    PwBuffer, PwStreamEvents, SPA_DATA_DMABUF, SPA_DATA_MEMFD, SPA_DATA_MEMPTR, SPA_META_CURSOR,
+    SPA_META_HEADER, SPA_PARAM_FORMAT, SPA_VIDEO_FORMAT_ABGR, SPA_VIDEO_FORMAT_ARGB,
+    SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_BGRX, SPA_VIDEO_FORMAT_RGBA, SPA_VIDEO_FORMAT_RGBX,
+    SPA_VIDEO_FORMAT_XBGR, SPA_VIDEO_FORMAT_XRGB, SpaHook, SpaMetaBitmap, SpaMetaCursor, SpaPod,
+    build_enum_video_format_dmabuf_pod_single, build_enum_video_format_pod,
+    build_param_buffers_pod, build_param_meta_pod, build_param_meta_range_pod,
+    parse_negotiated_video_format_ptr,
 };
 use super::portal_dbus::PortalStreamInfo;
 #[cfg(target_os = "linux")]
@@ -102,6 +106,148 @@ struct CachedCursorBitmap {
     visible: bool,
 }
 
+#[cfg(any(target_os = "linux", test))]
+const PW_STREAM_STATE_PAUSED_VAL: i32 = 2;
+#[cfg(any(target_os = "linux", test))]
+const PW_STREAM_STATE_STREAMING_VAL: i32 = 3;
+#[cfg(any(target_os = "linux", test))]
+const PW_UNFIXATED_SHM_FALLBACK_MS: u64 = 800;
+#[cfg(any(target_os = "linux", test))]
+const PW_STREAM_STALL_RECREATE_MS: u64 = 2_000;
+
+#[cfg(any(target_os = "linux", test))]
+fn reset_stream_format_on_param_null(
+    negotiated: &Mutex<Option<NegotiatedVideoFormat>>,
+    unfixated_since: &Mutex<Option<Instant>>,
+    shm_fallback_sent: &AtomicBool,
+    dmabuf_fail_streak: &AtomicU32,
+    renegotiating_since: &Mutex<Option<Instant>>,
+    now: Instant,
+) {
+    if let Ok(mut g) = negotiated.lock() {
+        *g = None;
+    }
+    if let Ok(mut u) = unfixated_since.lock() {
+        *u = None;
+    }
+    shm_fallback_sent.store(false, Ordering::Release);
+    dmabuf_fail_streak.store(0, Ordering::Release);
+    if let Ok(mut r) = renegotiating_since.lock() {
+        *r = Some(now);
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn handle_unfixated_modifier_format(
+    negotiated: &Mutex<Option<NegotiatedVideoFormat>>,
+    unfixated_since: &Mutex<Option<Instant>>,
+    shm_fallback_sent: &AtomicBool,
+    renegotiating_since: &Mutex<Option<Instant>>,
+    now: Instant,
+) {
+    let had_negotiated = negotiated
+        .lock()
+        .ok()
+        .map(|mut g| g.take().is_some())
+        .unwrap_or(false);
+    let newly_unfixated = unfixated_since
+        .lock()
+        .ok()
+        .map(|mut u| {
+            let was_none = u.is_none();
+            u.get_or_insert(now);
+            was_none
+        })
+        .unwrap_or(false);
+    if had_negotiated || newly_unfixated {
+        shm_fallback_sent.store(false, Ordering::Release);
+    }
+    if let Ok(mut r) = renegotiating_since.lock() {
+        r.get_or_insert(now);
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn apply_concrete_negotiated_format(
+    negotiated: &Mutex<Option<NegotiatedVideoFormat>>,
+    unfixated_since: &Mutex<Option<Instant>>,
+    renegotiating_since: &Mutex<Option<Instant>>,
+    negotiated_width: &AtomicU32,
+    negotiated_height: &AtomicU32,
+    fmt: NegotiatedVideoFormat,
+) -> bool {
+    if let Ok(mut u) = unfixated_since.lock() {
+        *u = None;
+    }
+    if let Ok(mut r) = renegotiating_since.lock() {
+        *r = None;
+    }
+    let mut dims_changed = false;
+    if fmt.width > 0 && fmt.height > 0 {
+        let prev_w = negotiated_width.swap(fmt.width, Ordering::AcqRel);
+        let prev_h = negotiated_height.swap(fmt.height, Ordering::AcqRel);
+        if (prev_w > 0 && prev_w != fmt.width) || (prev_h > 0 && prev_h != fmt.height) {
+            dims_changed = true;
+        }
+    }
+    if let Ok(mut g) = negotiated.lock() {
+        *g = Some(fmt);
+    }
+    dims_changed
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn update_unexpected_pause_on_state_change(
+    idle_paused: &AtomicBool,
+    unexpected_pause_since: &Mutex<Option<Instant>>,
+    old_state: i32,
+    new_state: i32,
+    now: Instant,
+) {
+    if new_state == PW_STREAM_STATE_STREAMING_VAL || idle_paused.load(Ordering::Acquire) {
+        if let Ok(mut p) = unexpected_pause_since.lock() {
+            *p = None;
+        }
+    } else if old_state == PW_STREAM_STATE_STREAMING_VAL && new_state == PW_STREAM_STATE_PAUSED_VAL
+        && let Ok(mut p) = unexpected_pause_since.lock()
+    {
+        p.get_or_insert(now);
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_stream_stalled_without_fresh_frame(
+    now: Instant,
+    unexpected_pause_since: Option<Instant>,
+    renegotiating_since: Option<Instant>,
+    last_video_frame_at: Option<Instant>,
+    stall_threshold: Duration,
+) -> bool {
+    let stalled_from = |since: Option<Instant>| -> bool {
+        let Some(ts) = since else {
+            return false;
+        };
+        let no_fresh_frame = last_video_frame_at.is_none_or(|f_ts| f_ts < ts);
+        no_fresh_frame && now.saturating_duration_since(ts) >= stall_threshold
+    };
+    stalled_from(unexpected_pause_since) || stalled_from(renegotiating_since)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn should_trigger_shm_fallback(
+    stream_broken: bool,
+    has_negotiated: bool,
+    unfixated_since: Option<Instant>,
+    shm_fallback_sent: bool,
+    now: Instant,
+    threshold: Duration,
+) -> bool {
+    !stream_broken
+        && !has_negotiated
+        && !shm_fallback_sent
+        && unfixated_since.is_some_and(|t| now.saturating_duration_since(t) >= threshold)
+}
+
 #[cfg(target_os = "linux")]
 struct StreamFrameSlot {
     src_width: u32,
@@ -109,6 +255,7 @@ struct StreamFrameSlot {
     width: u32,
     height: u32,
     seq: u32,
+    captured_at: Instant,
     rgba: Arc<Vec<u8>>,
     cursor: Option<CachedCursorBitmap>,
 }
@@ -132,7 +279,12 @@ struct StreamCallbackCtx {
     stream: *mut c_void,
     negotiated: Mutex<Option<NegotiatedVideoFormat>>,
     unfixated_since: Mutex<Option<Instant>>,
+    renegotiating_since: Mutex<Option<Instant>>,
     shm_fallback_sent: AtomicBool,
+    idle_paused: AtomicBool,
+    unexpected_pause_since: Mutex<Option<Instant>>,
+    negotiated_width: AtomicU32,
+    negotiated_height: AtomicU32,
     cursor_cache: Mutex<CachedCursorBitmap>,
     latest_frame: Mutex<Option<StreamFrameSlot>>,
     frame_cond: Condvar,
@@ -275,6 +427,13 @@ unsafe extern "C" fn on_pw_state_changed(
         return;
     }
     let ctx = unsafe { &*(data.cast::<StreamCallbackCtx>()) };
+    update_unexpected_pause_on_state_change(
+        &ctx.idle_paused,
+        &ctx.unexpected_pause_since,
+        old,
+        state,
+        Instant::now(),
+    );
     if state == PW_STREAM_STATE_ERROR || (old >= PW_STREAM_STATE_PAUSED && state == PW_STREAM_STATE_UNCONNECTED) {
         ctx.stream_broken.store(true, Ordering::Release);
         let msg = if error.is_null() {
@@ -299,10 +458,26 @@ unsafe extern "C" fn on_pw_param_changed(
     id: u32,
     param: *const SpaPod,
 ) {
-    if data.is_null() || id != SPA_PARAM_FORMAT || param.is_null() {
+    if data.is_null() || id != SPA_PARAM_FORMAT {
         return;
     }
     let ctx = unsafe { &*(data.cast::<StreamCallbackCtx>()) };
+    if param.is_null() {
+        reset_stream_format_on_param_null(
+            &ctx.negotiated,
+            &ctx.unfixated_since,
+            &ctx.shm_fallback_sent,
+            &ctx.dmabuf_fail_streak,
+            &ctx.renegotiating_since,
+            Instant::now(),
+        );
+        tracing::info!(
+            node_id = ctx.node_id,
+            "PipeWire SPA_PARAM_FORMAT cleared; awaiting stream renegotiation"
+        );
+        ctx.frame_cond.notify_all();
+        return;
+    }
     let Some(fmt) = (unsafe { parse_negotiated_video_format_ptr(param) }) else {
         return;
     };
@@ -310,9 +485,13 @@ unsafe extern "C" fn on_pw_param_changed(
     // Consumer must NOT push `SPA_PARAM_EnumFormat` from `param_changed`: let the PipeWire
     // producer (Mutter/KWin/xdpw) fixate `SPA_FORMAT_VIDEO_MODIFIER` or fall back to SHM.
     if fmt.modifier.is_some() && !fmt.modifier_fixated {
-        if let Ok(mut u) = ctx.unfixated_since.lock() {
-            u.get_or_insert_with(Instant::now);
-        }
+        handle_unfixated_modifier_format(
+            &ctx.negotiated,
+            &ctx.unfixated_since,
+            &ctx.shm_fallback_sent,
+            &ctx.renegotiating_since,
+            Instant::now(),
+        );
         tracing::info!(
             node_id = ctx.node_id,
             spa_format = fmt.spa_format,
@@ -324,9 +503,6 @@ unsafe extern "C" fn on_pw_param_changed(
         return;
     }
 
-    if let Ok(mut u) = ctx.unfixated_since.lock() {
-        *u = None;
-    }
     let allow_dmabuf = fmt.modifier.is_some();
     tracing::info!(
         node_id = ctx.node_id,
@@ -338,8 +514,16 @@ unsafe extern "C" fn on_pw_param_changed(
         "PipeWire negotiated video format"
     );
 
-    if let Ok(mut g) = ctx.negotiated.lock() {
-        *g = Some(fmt);
+    let dims_changed = apply_concrete_negotiated_format(
+        &ctx.negotiated,
+        &ctx.unfixated_since,
+        &ctx.renegotiating_since,
+        &ctx.negotiated_width,
+        &ctx.negotiated_height,
+        fmt,
+    );
+    if dims_changed {
+        crate::desktop_host::platform::invalidate_monitor_cache();
     }
 
     let bufs_pod = build_param_buffers_pod(allow_dmabuf);
@@ -652,6 +836,12 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
 
             if let Some((fw, fh)) = converted_dims {
                 ctx.dmabuf_fail_streak.store(0, Ordering::Release);
+                if let Ok(mut r) = ctx.renegotiating_since.lock() {
+                    *r = None;
+                }
+                if let Ok(mut p) = ctx.unexpected_pause_since.lock() {
+                    *p = None;
+                }
                 if !ctx.first_frame_logged.swap(true, Ordering::AcqRel) {
                     tracing::info!(
                         node_id = ctx.node_id,
@@ -677,6 +867,7 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
                         width: fw,
                         height: fh,
                         seq,
+                        captured_at: Instant::now(),
                         rgba: out_arc,
                         cursor: cursor_snapshot,
                     });
@@ -864,7 +1055,12 @@ impl ActivePortalContext {
                 stream,
                 negotiated: Mutex::new(None),
                 unfixated_since: Mutex::new(None),
+                renegotiating_since: Mutex::new(None),
                 shm_fallback_sent: AtomicBool::new(false),
+                idle_paused: AtomicBool::new(false),
+                unexpected_pause_since: Mutex::new(None),
+                negotiated_width: AtomicU32::new(0),
+                negotiated_height: AtomicU32::new(0),
                 cursor_cache: Mutex::new(CachedCursorBitmap::default()),
                 latest_frame: Mutex::new(None),
                 frame_cond: Condvar::new(),
@@ -996,21 +1192,45 @@ impl ActivePortalContext {
         for (&nid, slot) in &mut self.streams {
             let want = active_nodes.contains(&nid);
             if slot.active != want {
+                slot.ctx.idle_paused.store(!want, Ordering::Release);
+                if !want
+                    && let Ok(mut p) = slot.ctx.unexpected_pause_since.lock()
+                {
+                    *p = None;
+                }
                 let rc = unsafe { set_active(slot.stream, want) };
                 if rc >= 0 {
                     slot.active = want;
+                } else if !want {
+                    slot.ctx.idle_paused.store(false, Ordering::Release);
                 }
             }
         }
         unsafe { (self.lib.pw_thread_loop_unlock)(self.pw_loop) };
     }
 
+    fn current_monitors(&self) -> Vec<DesktopMonitorInfo> {
+        let mut mons = portal_streams_to_monitors(&self.portal.streams);
+        for (mon, s) in mons.iter_mut().zip(self.portal.streams.iter()) {
+            if let Some(slot) = self.streams.get(&s.node_id) {
+                let nw = slot.ctx.negotiated_width.load(Ordering::Acquire);
+                let nh = slot.ctx.negotiated_height.load(Ordering::Acquire);
+                if nw > 0 && nh > 0 {
+                    mon.width = nw;
+                    mon.height = nh;
+                }
+            }
+        }
+        mons
+    }
+
     fn is_healthy(&self) -> bool {
         self.portal.session_alive.load(Ordering::Acquire)
+            && !self.streams.is_empty()
             && !self
                 .streams
                 .values()
-                .all(|s| s.ctx.stream_broken.load(Ordering::Acquire))
+                .any(|s| s.ctx.stream_broken.load(Ordering::Acquire))
     }
 }
 
@@ -1110,7 +1330,7 @@ pub fn list_portal_monitors() -> Vec<DesktopMonitorInfo> {
     if !ctx.is_healthy() {
         return Vec::new();
     }
-    portal_streams_to_monitors(&ctx.portal.streams)
+    ctx.current_monitors()
 }
 
 #[cfg(target_os = "linux")]
@@ -1164,15 +1384,44 @@ fn lock_or_wait_stream_frame(
             .ok()?;
         fg = guard;
     }
-    if fg.is_none()
-        && !sctx.stream_broken.load(Ordering::Acquire)
-        && sctx.negotiated.lock().ok().is_some_and(|n| n.is_none())
-        && sctx
-            .unfixated_since
-            .lock()
-            .ok()
-            .is_some_and(|u| u.is_some_and(|t| t.elapsed() >= Duration::from_millis(800)))
-        && !sctx.shm_fallback_sent.swap(true, Ordering::AcqRel)
+
+    let now = Instant::now();
+    let last_frame_at = fg.as_ref().map(|f| f.captured_at);
+    let unexp_pause = sctx.unexpected_pause_since.lock().ok().and_then(|g| *g);
+    let reneg_since = sctx.renegotiating_since.lock().ok().and_then(|g| *g);
+    if !sctx.stream_broken.load(Ordering::Acquire)
+        && is_stream_stalled_without_fresh_frame(
+            now,
+            unexp_pause,
+            reneg_since,
+            last_frame_at,
+            Duration::from_millis(PW_STREAM_STALL_RECREATE_MS),
+        )
+    {
+        tracing::warn!(
+            node_id = sctx.node_id,
+            unexpected_pause_ms = unexp_pause.map(|t| now.saturating_duration_since(t).as_millis() as u64),
+            renegotiating_ms = reneg_since.map(|t| now.saturating_duration_since(t).as_millis() as u64),
+            "PipeWire stream stalled >2000ms without fresh frame; marking stream broken for non-interactive portal recovery"
+        );
+        sctx.stream_broken.store(true, Ordering::Release);
+        sctx.frame_cond.notify_all();
+        return None;
+    }
+    if sctx.stream_broken.load(Ordering::Acquire) {
+        return None;
+    }
+
+    let has_negotiated = sctx.negotiated.lock().ok().is_some_and(|n| n.is_some());
+    let unfixated_since = sctx.unfixated_since.lock().ok().and_then(|u| *u);
+    if should_trigger_shm_fallback(
+        sctx.stream_broken.load(Ordering::Acquire),
+        has_negotiated,
+        unfixated_since,
+        sctx.shm_fallback_sent.load(Ordering::Acquire),
+        now,
+        Duration::from_millis(PW_UNFIXATED_SHM_FALLBACK_MS),
+    ) && !sctx.shm_fallback_sent.swap(true, Ordering::AcqRel)
     {
         // Drop `latest_frame` before taking `pw_thread_loop_lock` to preserve strict lock order.
         drop(fg);
@@ -1188,8 +1437,20 @@ fn lock_or_wait_stream_frame(
             (sctx.lib.pw_thread_loop_unlock)(sctx.pw_loop);
         }
         fg = sctx.latest_frame.lock().ok()?;
+        if sctx.stream_broken.load(Ordering::Acquire) {
+            return None;
+        }
     }
     Some(fg)
+}
+
+#[cfg(target_os = "linux")]
+fn drop_broken_portal_session_and_invalidate() {
+    PORTAL_SESSION_HEALTHY.store(false, Ordering::Release);
+    if let Ok(mut g) = portal_mgr().lock() {
+        *g = None;
+    }
+    crate::desktop_host::platform::invalidate_monitor_cache();
 }
 
 #[cfg(target_os = "linux")]
@@ -1199,151 +1460,179 @@ pub fn capture_portal_monitor_arc(
     include_cursor: bool,
     force_refresh: bool,
 ) -> Option<PortalCaptureOutcome> {
-    let mut g = portal_mgr().lock().ok()?;
-    if let Some(ref ctx) = *g
-        && !ctx.is_healthy()
-    {
-        *g = None;
-    }
-    if g.is_none() {
-        drop(g);
-        if ensure_portal_session(false).is_err() {
+    for attempt in 0..2 {
+        let mut g = portal_mgr().lock().ok()?;
+        if let Some(ref ctx) = *g
+            && !ctx.is_healthy()
+        {
+            PORTAL_SESSION_HEALTHY.store(false, Ordering::Release);
+            *g = None;
+        }
+        if g.is_none() {
+            drop(g);
+            if ensure_portal_session(false).is_err() {
+                return None;
+            }
+            g = portal_mgr().lock().ok()?;
+        }
+        let ctx = g.as_mut()?;
+        if !ctx.is_healthy() {
+            PORTAL_SESSION_HEALTHY.store(false, Ordering::Release);
+            *g = None;
             return None;
         }
-        g = portal_mgr().lock().ok()?;
-    }
-    let ctx = g.as_mut()?;
-    if !ctx.is_healthy() {
-        *g = None;
-        return None;
-    }
 
-    if monitor.id == crate::desktop_host::ALL_MONITORS_TARGET_ID {
-        let all_ids: Vec<u32> = ctx.portal.streams.iter().take(4).map(|s| s.node_id).collect();
-        ctx.set_active_streams(&all_ids);
-        let mons = portal_streams_to_monitors(&ctx.portal.streams);
-        let vbounds = compute_virtual_desktop_bounds(&mons)?;
-        let (cw, ch) = compute_all_monitors_canvas_dims(vbounds.width, vbounds.height, max_short_edge);
-        let cursor_is_metadata = ctx.portal.cursor_mode_used == PORTAL_CURSOR_METADATA;
-        let stream_ctxs: Vec<(usize, Arc<StreamCallbackCtx>)> = ctx
+        if monitor.id == crate::desktop_host::ALL_MONITORS_TARGET_ID {
+            let all_ids: Vec<u32> = ctx.portal.streams.iter().take(4).map(|s| s.node_id).collect();
+            ctx.set_active_streams(&all_ids);
+            let mons = ctx.current_monitors();
+            let vbounds = compute_virtual_desktop_bounds(&mons)?;
+            let (cw, ch) =
+                compute_all_monitors_canvas_dims(vbounds.width, vbounds.height, max_short_edge);
+            let cursor_is_metadata = ctx.portal.cursor_mode_used == PORTAL_CURSOR_METADATA;
+            let stream_ctxs: Vec<(usize, Arc<StreamCallbackCtx>)> = ctx
+                .portal
+                .streams
+                .iter()
+                .take(4)
+                .enumerate()
+                .filter_map(|(idx, s)| {
+                    ctx.streams.get(&s.node_id).map(|slot| {
+                        slot.ctx.max_short_edge.store(0, Ordering::Relaxed);
+                        (idx, Arc::clone(&slot.ctx))
+                    })
+                })
+                .collect();
+            drop(g);
+
+            let mut any_broken = false;
+            let mut per_frames: Vec<(usize, u32, u32, Vec<u8>)> = Vec::with_capacity(mons.len());
+            for (idx, sctx) in stream_ctxs {
+                let Some(fg) = lock_or_wait_stream_frame(&sctx) else {
+                    if sctx.stream_broken.load(Ordering::Acquire) {
+                        any_broken = true;
+                        break;
+                    }
+                    return None;
+                };
+                if let Some(ref f) = *fg {
+                    let mut rgba = (*f.rgba).clone();
+                    let (sw, sh, fw, fh, cur) = (
+                        f.src_width,
+                        f.src_height,
+                        f.width,
+                        f.height,
+                        if include_cursor && cursor_is_metadata {
+                            f.cursor.clone()
+                        } else {
+                            None
+                        },
+                    );
+                    sctx.last_consumed_seq.store(f.seq, Ordering::Release);
+                    drop(fg);
+                    if let Some(ref cur_bmp) = cur {
+                        blend_cursor_onto_rgba(sw, sh, fw, fh, Some(cur_bmp), &mut rgba);
+                    }
+                    per_frames.push((idx, fw, fh, rgba));
+                }
+            }
+            if any_broken {
+                drop_broken_portal_session_and_invalidate();
+                if attempt == 0 {
+                    continue;
+                }
+                return None;
+            }
+            if per_frames.is_empty() {
+                return None;
+            }
+            let mut sources = Vec::with_capacity(per_frames.len());
+            for (idx, sw, sh, buf) in &per_frames {
+                sources.push(MonitorRgbaSource {
+                    monitor: &mons[*idx],
+                    src_w: *sw,
+                    src_h: *sh,
+                    rgba: buf,
+                });
+            }
+            let mut out_rgba = crate::desktop_host::take_pooled_rgba_vec(0);
+            if composite_monitors_into_rgba_canvas(&vbounds, cw, ch, &sources, &mut out_rgba) {
+                return Some(PortalCaptureOutcome::NewFrame {
+                    width: cw,
+                    height: ch,
+                    rgba: Arc::new(out_rgba),
+                });
+            }
+            return None;
+        }
+
+        let stream_info = ctx
             .portal
             .streams
             .iter()
-            .take(4)
-            .enumerate()
-            .filter_map(|(idx, s)| {
-                ctx.streams.get(&s.node_id).map(|slot| {
-                    slot.ctx.max_short_edge.store(0, Ordering::Relaxed);
-                    (idx, Arc::clone(&slot.ctx))
-                })
-            })
-            .collect();
+            .find(|s| u64::from(s.node_id) == monitor.native_id)
+            .or_else(|| ctx.portal.streams.first())?
+            .clone();
+        ctx.set_active_streams(&[stream_info.node_id]);
+
+        let cursor_is_metadata = ctx.portal.cursor_mode_used == PORTAL_CURSOR_METADATA;
+        let sctx = {
+            let slot = ctx.streams.get(&stream_info.node_id)?;
+            slot.ctx
+                .max_short_edge
+                .store(max_short_edge, Ordering::Relaxed);
+            Arc::clone(&slot.ctx)
+        };
         drop(g);
 
-        let mut per_frames: Vec<(usize, u32, u32, Vec<u8>)> = Vec::with_capacity(mons.len());
-        for (idx, sctx) in stream_ctxs {
-            let fg = lock_or_wait_stream_frame(&sctx)?;
-            if let Some(ref f) = *fg {
-                let mut rgba = (*f.rgba).clone();
-                let (sw, sh, fw, fh, cur) = (
-                    f.src_width,
-                    f.src_height,
-                    f.width,
-                    f.height,
-                    if include_cursor && cursor_is_metadata {
-                        f.cursor.clone()
-                    } else {
-                        None
-                    },
-                );
-                sctx.last_consumed_seq.store(f.seq, Ordering::Release);
-                drop(fg);
-                if let Some(ref cur_bmp) = cur {
-                    blend_cursor_onto_rgba(sw, sh, fw, fh, Some(cur_bmp), &mut rgba);
+        let Some(fg) = lock_or_wait_stream_frame(&sctx) else {
+            if sctx.stream_broken.load(Ordering::Acquire) {
+                drop_broken_portal_session_and_invalidate();
+                if attempt == 0 {
+                    continue;
                 }
-                per_frames.push((idx, fw, fh, rgba));
             }
-        }
-        if per_frames.is_empty() {
             return None;
+        };
+        let frame = fg.as_ref()?;
+        if !force_refresh && sctx.last_consumed_seq.load(Ordering::Acquire) == frame.seq {
+            return Some(PortalCaptureOutcome::Unchanged);
         }
-        let mut sources = Vec::with_capacity(per_frames.len());
-        for (idx, sw, sh, buf) in &per_frames {
-            sources.push(MonitorRgbaSource {
-                monitor: &mons[*idx],
-                src_w: *sw,
-                src_h: *sh,
-                rgba: buf,
-            });
-        }
-        let mut out_rgba = crate::desktop_host::take_pooled_rgba_vec(0);
-        if composite_monitors_into_rgba_canvas(&vbounds, cw, ch, &sources, &mut out_rgba) {
+        sctx.last_consumed_seq.store(frame.seq, Ordering::Release);
+
+        let w = frame.width;
+        let h = frame.height;
+        let src_w = frame.src_width;
+        let src_h = frame.src_height;
+        let rgba_arc = Arc::clone(&frame.rgba);
+        let cur = if include_cursor && cursor_is_metadata {
+            frame.cursor.clone()
+        } else {
+            None
+        };
+        drop(fg);
+
+        if let Some(ref cur_bmp) = cur
+            && cur_bmp.width > 0
+            && cur_bmp.height > 0
+        {
+            let mut blended = crate::desktop_host::take_pooled_rgba_vec(rgba_arc.len());
+            blended.copy_from_slice(&rgba_arc);
+            blend_cursor_onto_rgba(src_w, src_h, w, h, Some(cur_bmp), &mut blended);
             return Some(PortalCaptureOutcome::NewFrame {
-                width: cw,
-                height: ch,
-                rgba: Arc::new(out_rgba),
+                width: w,
+                height: h,
+                rgba: Arc::new(blended),
             });
         }
-        return None;
-    }
 
-    let stream_info = ctx
-        .portal
-        .streams
-        .iter()
-        .find(|s| u64::from(s.node_id) == monitor.native_id)
-        .or_else(|| ctx.portal.streams.first())?
-        .clone();
-    ctx.set_active_streams(&[stream_info.node_id]);
-
-    let cursor_is_metadata = ctx.portal.cursor_mode_used == PORTAL_CURSOR_METADATA;
-    let sctx = {
-        let slot = ctx.streams.get(&stream_info.node_id)?;
-        slot.ctx
-            .max_short_edge
-            .store(max_short_edge, Ordering::Relaxed);
-        Arc::clone(&slot.ctx)
-    };
-    drop(g);
-
-    let fg = lock_or_wait_stream_frame(&sctx)?;
-    let frame = fg.as_ref()?;
-    if !force_refresh && sctx.last_consumed_seq.load(Ordering::Acquire) == frame.seq {
-        return Some(PortalCaptureOutcome::Unchanged);
-    }
-    sctx.last_consumed_seq.store(frame.seq, Ordering::Release);
-
-    let w = frame.width;
-    let h = frame.height;
-    let src_w = frame.src_width;
-    let src_h = frame.src_height;
-    let rgba_arc = Arc::clone(&frame.rgba);
-    let cur = if include_cursor && cursor_is_metadata {
-        frame.cursor.clone()
-    } else {
-        None
-    };
-    drop(fg);
-
-    if let Some(ref cur_bmp) = cur
-        && cur_bmp.width > 0
-        && cur_bmp.height > 0
-    {
-        let mut blended = crate::desktop_host::take_pooled_rgba_vec(rgba_arc.len());
-        blended.copy_from_slice(&rgba_arc);
-        blend_cursor_onto_rgba(src_w, src_h, w, h, Some(cur_bmp), &mut blended);
         return Some(PortalCaptureOutcome::NewFrame {
             width: w,
             height: h,
-            rgba: Arc::new(blended),
+            rgba: rgba_arc,
         });
     }
-
-    Some(PortalCaptureOutcome::NewFrame {
-        width: w,
-        height: h,
-        rgba: rgba_arc,
-    })
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -1431,5 +1720,155 @@ mod tests {
         assert_eq!(mons[0].native_id, 77);
         assert_eq!(mons[0].width, 2560);
         assert!(mons[0].name.contains("eDP-1"));
+    }
+
+    #[test]
+    fn param_null_and_unfixated_renegotiation_reset_state_and_allow_shm_fallback() {
+        let now = Instant::now();
+        let old_fmt = NegotiatedVideoFormat {
+            spa_format: 8,
+            width: 1024,
+            height: 600,
+            modifier: Some(0x00ff_0001),
+            modifier_fixated: true,
+            candidate_modifiers: vec![0x00ff_0001],
+        };
+        let negotiated = Mutex::new(Some(old_fmt));
+        let unfixated_since = Mutex::new(None);
+        let shm_fallback_sent = AtomicBool::new(true);
+        let dmabuf_fail_streak = AtomicU32::new(2);
+        let renegotiating_since = Mutex::new(None);
+        let negotiated_width = AtomicU32::new(1024);
+        let negotiated_height = AtomicU32::new(600);
+
+        // 1. PipeWire clears SPA_PARAM_FORMAT on mode switch (1024x600 -> 1920x1080)
+        reset_stream_format_on_param_null(
+            &negotiated,
+            &unfixated_since,
+            &shm_fallback_sent,
+            &dmabuf_fail_streak,
+            &renegotiating_since,
+            now,
+        );
+        assert!(negotiated.lock().unwrap().is_none());
+        assert!(unfixated_since.lock().unwrap().is_none());
+        assert!(!shm_fallback_sent.load(Ordering::Acquire));
+        assert_eq!(dmabuf_fail_streak.load(Ordering::Acquire), 0);
+        assert_eq!(*renegotiating_since.lock().unwrap(), Some(now));
+
+        // 2. Unfixated DMA-BUF format arrives; SHM fallback should trigger at >=800ms even if old frame exists
+        handle_unfixated_modifier_format(
+            &negotiated,
+            &unfixated_since,
+            &shm_fallback_sent,
+            &renegotiating_since,
+            now + Duration::from_millis(50),
+        );
+        assert!(negotiated.lock().unwrap().is_none());
+        assert!(!should_trigger_shm_fallback(
+            false,
+            false,
+            *unfixated_since.lock().unwrap(),
+            shm_fallback_sent.load(Ordering::Acquire),
+            now + Duration::from_millis(500),
+            Duration::from_millis(PW_UNFIXATED_SHM_FALLBACK_MS),
+        ));
+        assert!(should_trigger_shm_fallback(
+            false,
+            false,
+            *unfixated_since.lock().unwrap(),
+            shm_fallback_sent.load(Ordering::Acquire),
+            now + Duration::from_millis(900),
+            Duration::from_millis(PW_UNFIXATED_SHM_FALLBACK_MS),
+        ));
+
+        // 3. Concrete 1920x1080 format arrives -> clears renegotiating/unfixated and signals dim change
+        let new_fmt = NegotiatedVideoFormat {
+            spa_format: 8,
+            width: 1920,
+            height: 1080,
+            modifier: None,
+            modifier_fixated: false,
+            candidate_modifiers: Vec::new(),
+        };
+        let changed = apply_concrete_negotiated_format(
+            &negotiated,
+            &unfixated_since,
+            &renegotiating_since,
+            &negotiated_width,
+            &negotiated_height,
+            new_fmt.clone(),
+        );
+        assert!(changed);
+        assert_eq!(negotiated_width.load(Ordering::Acquire), 1920);
+        assert_eq!(negotiated_height.load(Ordering::Acquire), 1080);
+        assert!(unfixated_since.lock().unwrap().is_none());
+        assert!(renegotiating_since.lock().unwrap().is_none());
+        assert_eq!(negotiated.lock().unwrap().as_ref(), Some(&new_fmt));
+    }
+
+    #[test]
+    fn unexpected_pause_and_renegotiation_stall_detection_respects_idle_and_fresh_frames() {
+        let t0 = Instant::now();
+        let idle_paused = AtomicBool::new(false);
+        let unexpected_pause_since = Mutex::new(None);
+
+        // Unexpected STREAMING -> PAUSED sets timestamp
+        update_unexpected_pause_on_state_change(
+            &idle_paused,
+            &unexpected_pause_since,
+            PW_STREAM_STATE_STREAMING_VAL,
+            PW_STREAM_STATE_PAUSED_VAL,
+            t0,
+        );
+        assert_eq!(*unexpected_pause_since.lock().unwrap(), Some(t0));
+
+        // Before 2000ms: not stalled
+        assert!(!is_stream_stalled_without_fresh_frame(
+            t0 + Duration::from_millis(1999),
+            *unexpected_pause_since.lock().unwrap(),
+            None,
+            Some(t0 - Duration::from_millis(100)),
+            Duration::from_millis(PW_STREAM_STALL_RECREATE_MS),
+        ));
+
+        // At >=2000ms with stale frame before pause: stalled
+        assert!(is_stream_stalled_without_fresh_frame(
+            t0 + Duration::from_millis(2000),
+            *unexpected_pause_since.lock().unwrap(),
+            None,
+            Some(t0 - Duration::from_millis(100)),
+            Duration::from_millis(PW_STREAM_STALL_RECREATE_MS),
+        ));
+
+        // Fresh frame arriving after pause timestamp clears stall
+        assert!(!is_stream_stalled_without_fresh_frame(
+            t0 + Duration::from_millis(2500),
+            *unexpected_pause_since.lock().unwrap(),
+            None,
+            Some(t0 + Duration::from_millis(500)),
+            Duration::from_millis(PW_STREAM_STALL_RECREATE_MS),
+        ));
+
+        // Resuming STREAMING clears unexpected_pause_since
+        update_unexpected_pause_on_state_change(
+            &idle_paused,
+            &unexpected_pause_since,
+            PW_STREAM_STATE_PAUSED_VAL,
+            PW_STREAM_STATE_STREAMING_VAL,
+            t0 + Duration::from_millis(300),
+        );
+        assert!(unexpected_pause_since.lock().unwrap().is_none());
+
+        // Intentional idle pause does NOT trigger unexpected_pause_since
+        idle_paused.store(true, Ordering::Release);
+        update_unexpected_pause_on_state_change(
+            &idle_paused,
+            &unexpected_pause_since,
+            PW_STREAM_STATE_STREAMING_VAL,
+            PW_STREAM_STATE_PAUSED_VAL,
+            t0 + Duration::from_millis(400),
+        );
+        assert!(unexpected_pause_since.lock().unwrap().is_none());
     }
 }

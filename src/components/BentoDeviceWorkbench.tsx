@@ -5,7 +5,7 @@ import { Table, TableBody, TableCell, TableHeader, TableHead, TableRow } from "@
 import { Skeleton } from "@/components/ui/skeleton";
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription } from "@/components/ui/empty";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { remoteApi } from "../api/remote";
+import { copyTextSafe, remoteApi } from "../api/remote";
 import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import {
   BookOpen, Camera, ChevronRight, CircleHelp, Copy, Download, Ellipsis, Eye, EyeOff,
@@ -56,6 +56,7 @@ import { KukuLogo } from "./Icons";
 import {
   formatCleanPeerAddr,
   isHostOnLan,
+  isLanEndpointAddr,
   isOverlayMeshAddr,
   resolveHostTransportSummary,
 } from "../utils/lanTransport";
@@ -893,21 +894,76 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     selectedItem.kind === "connected" ? selectedItem.host.host_platform : selectedItem.node.os_platform,
   );
 
-  const rawIpAddr = useMemo(() => {
+  const networkAddressEntries = useMemo(() => {
+    const stripHostOnly = (raw: string): string => {
+      const clean = formatCleanPeerAddr(raw);
+      if (!clean) return "";
+      if (clean.startsWith("[")) {
+        const end = clean.indexOf("]");
+        return end > 1 ? clean.slice(1, end) : clean;
+      }
+      const firstColon = clean.indexOf(":");
+      const lastColon = clean.lastIndexOf(":");
+      if (firstColon > 0 && firstColon === lastColon) {
+        return clean.slice(0, firstColon);
+      }
+      return clean;
+    };
+
+    const entries: Array<{ addr: string; kind: "active" | "lan" | "overlay" | "wan" }> = [];
+    const seen = new Set<string>();
+    const pushEntry = (
+      raw: string | null | undefined,
+      kind: "active" | "lan" | "overlay" | "wan"
+    ) => {
+      if (!raw) return;
+      const addr = stripHostOnly(raw);
+      if (!addr) return;
+      const key = addr.toLowerCase();
+      if (seen.has(key)) return;
+      seen.add(key);
+      entries.push({ addr, kind });
+    };
+
     if (selectedItem.kind === "connected") {
-      const addr = selectedItem.host.addr || "";
-      const clean = formatCleanPeerAddr(addr);
+      const rawAddr = selectedItem.host.addr || "";
+      const clean = formatCleanPeerAddr(rawAddr);
       if (
         clean &&
-        !addr.toLowerCase().includes("/v1/relay") &&
-        !addr.toLowerCase().includes("/v1/self-relay") &&
+        !rawAddr.toLowerCase().includes("/v1/relay") &&
+        !rawAddr.toLowerCase().includes("/v1/self-relay") &&
         !clean.includes("kukuvm.com") &&
         !clean.startsWith("relay")
       ) {
-        return clean.startsWith("[")
-          ? clean.slice(1, clean.indexOf("]") > 1 ? clean.indexOf("]") : undefined)
-          : clean.split(":")[0] || clean;
+        pushEntry(clean, "active");
       }
+    }
+
+    const addrSourceNode =
+      selectedItem.kind === "cloud" ? selectedItem.node : matchedCloudNode;
+    if (addrSourceNode) {
+      const lanList: string[] = [];
+      const overlayList: string[] = [];
+      for (const raw of addrSourceNode.lan_addrs ?? []) {
+        if (isOverlayMeshAddr(raw)) {
+          overlayList.push(raw);
+        } else {
+          lanList.push(raw);
+        }
+      }
+      for (const raw of lanList) pushEntry(raw, "lan");
+      for (const raw of overlayList) pushEntry(raw, "overlay");
+      for (const raw of addrSourceNode.wan_addrs ?? []) pushEntry(raw, "wan");
+    }
+
+    return entries;
+  }, [selectedItem, matchedCloudNode]);
+
+  const rawIpAddr = useMemo(() => {
+    if (networkAddressEntries.length > 0) {
+      return networkAddressEntries[0].addr;
+    }
+    if (selectedItem.kind === "connected") {
       return selectedItem.host.transport_kind === "direct_p2p"
         ? isHostOnLan(selectedItem.host)
           ? t("hosts.pathLanDirect")
@@ -916,17 +972,23 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
         ? t("hosts.pathSelfHosted")
         : t("hosts.pathOfficialRelay");
     }
-    return selectedItem.node.lan_addrs[0] || selectedItem.node.wan_addrs?.[0] || "Self-Hosted Mesh";
-  }, [selectedItem, t]);
+    return "Self-Hosted Mesh";
+  }, [networkAddressEntries, selectedItem, t]);
 
-  const displayIpAddr = useMemo(() => {
-    if (!maskIp) return rawIpAddr;
-    if (/^\d+\.\d+\.\d+\.\d+$/.test(rawIpAddr)) {
-      const parts = rawIpAddr.split(".");
+  const formatMaskedIpAddr = (addr: string): string => {
+    if (!maskIp) return addr;
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(addr)) {
+      const parts = addr.split(".");
       return `${parts[0]}.${parts[1]}.*.*`;
     }
     return "•••.•••.•••";
-  }, [maskIp, rawIpAddr]);
+  };
+
+  const displayIpAddr = useMemo(
+    () => formatMaskedIpAddr(rawIpAddr),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [maskIp, rawIpAddr]
+  );
 
   const isTerminalOnly =
     selectedItem.kind === "connected" &&
@@ -1249,8 +1311,10 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
               <DropdownMenuItem onSelect={editRemark}><Pencil />{t("bento.remarkBtn")}</DropdownMenuItem>
               <DropdownMenuItem onSelect={() => onRefreshDevice(selectedItem)}><RefreshCw />{t("desk.refresh")}</DropdownMenuItem>
               {hasAddress && <DropdownMenuItem onSelect={() => {
-                if (!navigator.clipboard) return onShowToast(t("desk.copyFailed"));
-                void navigator.clipboard.writeText(rawIpAddr).then(() => onShowToast(t("desk.copied")), () => onShowToast(t("desk.copyFailed")));
+                void copyTextSafe(rawIpAddr).then(
+                  (ok) => onShowToast(ok ? t("desk.copied") : t("desk.copyFailed")),
+                  () => onShowToast(t("desk.copyFailed"))
+                );
               }}><Copy />{t("bento.copyDeviceAddr")}</DropdownMenuItem>}
               {!isVm && Boolean(selectedItem.deviceId) && (
                 <DropdownMenuItem
@@ -1465,8 +1529,61 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
               <div><dt>{t("bento.specRefreshRate")}</dt><dd>{activeDisplay && selectedItem.target && fpsVal ? fpsVal+" Hz" : "—"}</dd></div>
             </>}
             {hasAddress ? <div><dt>{t("bento.specNetworkAddr")}</dt><dd>
-              <Button variant="ghost" size="sm" className="-mx-2 font-normal" title={t("bento.toggleIpMaskTitle")}
-                aria-pressed={maskIp} onClick={()=>setMaskIp(v=>!v)}>{displayIpAddr}{maskIp?<Eye/>:<EyeOff/>}</Button>
+              {networkAddressEntries.length >= 2 ? (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {networkAddressEntries.map((entry) => {
+                    const routeLabel =
+                      entry.kind === "overlay"
+                        ? "Overlay"
+                        : entry.kind === "wan"
+                        ? "WAN"
+                        : entry.kind === "lan"
+                        ? "LAN"
+                        : isOverlayMeshAddr(entry.addr)
+                        ? "Overlay"
+                        : isLanEndpointAddr(entry.addr)
+                        ? "LAN"
+                        : "WAN";
+                    return (
+                      <Button
+                        key={`${entry.kind}:${entry.addr}`}
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-6 px-2 text-xs font-normal gap-1.5"
+                        title={t("bento.copyDeviceAddr")}
+                        onClick={() => {
+                          void copyTextSafe(entry.addr).then(
+                            (ok) => onShowToast(ok ? t("desk.copied") : t("desk.copyFailed")),
+                            () => onShowToast(t("desk.copyFailed"))
+                          );
+                        }}
+                      >
+                        <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                          {routeLabel}
+                        </span>
+                        <span className="tabular-nums">{formatMaskedIpAddr(entry.addr)}</span>
+                        <Copy className="size-3 opacity-60" />
+                      </Button>
+                    );
+                  })}
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    className="size-6"
+                    title={t("bento.toggleIpMaskTitle")}
+                    aria-label={t("bento.toggleIpMaskTitle")}
+                    aria-pressed={maskIp}
+                    onClick={() => setMaskIp((v) => !v)}
+                  >
+                    {maskIp ? <Eye /> : <EyeOff />}
+                  </Button>
+                </div>
+              ) : (
+                <Button variant="ghost" size="sm" className="-mx-2 font-normal" title={t("bento.toggleIpMaskTitle")}
+                  aria-pressed={maskIp} onClick={()=>setMaskIp(v=>!v)}>{displayIpAddr}{maskIp?<Eye/>:<EyeOff/>}</Button>
+              )}
             </dd></div> : <div><dt>{t("desk.currentConnection")}</dt><dd>{t("desk.cloud")}</dd></div>}
             {transport && <div><dt>{t("desk.currentConnection")}</dt><dd>{transport}
               {selectedItem.kind==="connected" && selectedItem.host.rtt_ms>0 && " · "+selectedItem.host.rtt_ms+" ms"}</dd></div>}

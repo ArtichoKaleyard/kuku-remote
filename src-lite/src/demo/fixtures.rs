@@ -72,6 +72,7 @@ pub fn demo_host_status(now_ms: u64) -> AgentHostStatusView {
         silent_autostart: false,
         headless_virtual_display: false,
         linux_prefer_drm_capture: false,
+        linux_close_portal_on_idle: true,
         active_controllers: Vec::new(),
         requires_pin: true,
         has_static_pin: true,

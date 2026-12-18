@@ -191,6 +191,15 @@ object KukuNativeBridge {
         KukuAccessibilityService.refreshShieldState()
     }
 
+    @JvmStatic
+    fun setH264Active(active: Boolean) {
+        if (!ensureLoaded()) return
+        try {
+            nativeSetH264Active(active)
+        } catch (_: Throwable) {
+        }
+    }
+
     // =========================================================================
     // JNI Exports Implemented in `kuku-remote/src-tauri/src/agent_host.rs`
     // =========================================================================
@@ -223,4 +232,7 @@ object KukuNativeBridge {
         charging: Boolean,
         maxRefreshHz: Int,
     )
+
+    @JvmStatic
+    private external fun nativeSetH264Active(active: Boolean)
 }

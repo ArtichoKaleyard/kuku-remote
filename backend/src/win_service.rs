@@ -177,11 +177,11 @@ pub fn notify_prelogin_agent_yield_on_windows() {
     let _ = fs::create_dir_all(&dir);
     let yield_flag = dir.join("user_session_yield.flag");
     let _ = fs::write(&yield_flag, b"yield");
-    for _ in 0..96 {
+    for _ in 0..160 {
         if !prelogin_flag.exists() {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::thread::sleep(std::time::Duration::from_millis(15));
     }
     let _ = fs::remove_file(&yield_flag);
 }
@@ -965,13 +965,25 @@ pub fn run_headless_loginwindow_agent() {
                         }
                     }
                 }
+                if tick.is_multiple_of(750)
+                    && refresh_headless_session_if_needed(&state).await
+                {
+                    crate::ops::force_start_loginwindow_hosting(&state);
+                }
             }
 
             sync_cloud_session_back_to_user_dir(&sys_dir);
-            crate::desktop_host::set_privacy_blackout(false);
+            let _ = crate::desktop_host::set_privacy_blackout(false);
             crate::desktop_host::restore_all_display_resolutions();
             crate::desktop_host::release_all_modifiers();
-            let _ = crate::ops::stop_all_agent_sessions_inner(&state, "user_session_takeover");
+            state.shutdown_cloud();
+            if let Ok(mut sh) = state.standby_sh_shutdown.lock()
+                && let Some(prev) = sh.take()
+            {
+                let _ = prev.send(true);
+            }
+            #[cfg(feature = "role-agent")]
+            state.agent_backend.emergency_stop("user_session_takeover");
             let _ = fs::remove_file(&listening_flag);
             let _ = fs::remove_file(&yield_flag);
         });
@@ -996,47 +1008,24 @@ async fn refresh_headless_session_if_needed(state: &crate::RemoteAppState) -> bo
     }
     #[cfg(feature = "cloud")]
     {
-        let needs_refresh = state
-            .account
-            .read()
-            .map(|a| !a.signed_in && a.refresh_token.is_some())
-            .unwrap_or(false);
-        if !needs_refresh {
+        if !crate::ops::cloud_session_needs_maintenance(state) {
             return false;
         }
-        let Some(persisted) = kuku_remote::load_cloud_session(&state.data_dir) else {
+        let Some(_maint_guard) = state.cloud.try_begin_session_maintenance() else {
             return false;
         };
-        if persisted.refresh_token.trim().is_empty() {
-            return false;
-        }
-        let client = kuku_remote::CloudClient::new(&persisted.cloud_base_url);
-        if let Ok(res) = client
-            .refresh_session(&persisted.refresh_token, &state.device_id)
-            .await
-        {
-            let updated = kuku_remote::PersistedCloudSession {
-                cloud_base_url: persisted.cloud_base_url.clone(),
-                access_token: res.access_token.clone(),
-                refresh_token: res.refresh_token.clone(),
-                lease: res.lease.clone(),
-            };
-            let _ = kuku_remote::save_cloud_session(&state.data_dir, &updated);
-            if let Ok(mut acc) = state.account.write() {
-                acc.signed_in = true;
-                acc.email = Some(res.lease.email.clone());
-                acc.display_name = Some(res.lease.display_name.clone());
-                acc.cloud_url = Some(persisted.cloud_base_url);
-                acc.device_id = state.device_id.clone();
-                acc.access_token = Some(res.access_token);
-                acc.refresh_token = Some(res.refresh_token);
-                acc.lease = Some(res.lease);
-                acc.policy = res.policy;
+        match crate::ops::maintain_cloud_session_health(state).await {
+            crate::ops::CloudSessionHealthAction::Refreshed(_) => {
+                sync_cloud_session_back_to_user_dir(&state.data_dir);
+                true
             }
-            sync_cloud_session_back_to_user_dir(&state.data_dir);
-            return true;
+            crate::ops::CloudSessionHealthAction::SignedOut(_) => {
+                sync_cloud_session_back_to_user_dir(&state.data_dir);
+                false
+            }
+            crate::ops::CloudSessionHealthAction::Unchanged
+            | crate::ops::CloudSessionHealthAction::TransientFailure(_) => false,
         }
-        false
     }
 }
 

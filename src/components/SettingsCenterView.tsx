@@ -1421,7 +1421,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   }, []);
 
   useEffect(() => {
-    if (isMobile) return;
+    if (isNativeMobilePlatform) return;
     const syncPauseState = () => {
       void remoteApi
         .getMcpControlStates()
@@ -1433,7 +1433,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     syncPauseState();
     window.addEventListener("kuku-mcp-pause-changed", syncPauseState);
     return () => window.removeEventListener("kuku-mcp-pause-changed", syncPauseState);
-  }, [isMobile]);
+  }, [isNativeMobilePlatform]);
   const [macPrelogin, setMacPrelogin] = useState<MacosPreloginStatus | null>(null);
   const [macPreloginBusy, setMacPreloginBusy] = useState(false);
   const [macPreloginMsg, setMacPreloginMsg] = useState<string | null>(null);
@@ -1443,6 +1443,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [linuxPrelogin, setLinuxPrelogin] = useState<LinuxPreloginStatus | null>(null);
   const [linuxPreloginBusy, setLinuxPreloginBusy] = useState(false);
   const [linuxPreloginMsg, setLinuxPreloginMsg] = useState<string | null>(null);
+  const [linuxClosePortalBusy, setLinuxClosePortalBusy] = useState(false);
   const [vddStatus, setVddStatus] = useState<VirtualDisplayHostStatus | null>(null);
   const [vddBusy, setVddBusy] = useState(false);
   const [vddMsg, setVddMsg] = useState<string | null>(null);
@@ -1456,7 +1457,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const isLinuxDesktop =
     !isNativeMobilePlatform &&
     (desktopPermissions?.platform === "linux" || flavorInfo?.os_platform === "linux");
-  const isIosMobile = isMobile && (flavorInfo?.os_platform === "ios" || isIosClient());
+  const isIosMobile = isNativeMobilePlatform && (flavorInfo?.os_platform === "ios" || isIosClient());
 
   const renderFilesystemScopePicker = () => {
     if (!agentHostStatus || !props.onUpdateTerminalAndMcpOptions) return null;
@@ -1556,7 +1557,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   }, [applyLocalNetOverrideState]);
 
   useEffect(() => {
-    if (!isMobile && activeMenu === "security") {
+    if (!isNativeMobilePlatform && activeMenu === "security") {
       void remoteApi
         .getMcpGatewayStatus()
         .then((st) => setMcpGateway(st))
@@ -1590,7 +1591,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         .then((st) => setVddStatus(st))
         .catch(() => {});
     }
-  }, [activeMenu, isMobile, isMacDesktop, isWinDesktop, isLinuxDesktop]);
+  }, [activeMenu, isNativeMobilePlatform, isMacDesktop, isWinDesktop, isLinuxDesktop]);
 
   const handleSyncDynamicNetworkProfile = async () => {
     if (syncingNetProfile) return;
@@ -1753,6 +1754,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   };
 
   const [remoteChangelogs, setRemoteChangelogs] = useState<PublicChangelogEntry[] | null>(null);
+  const [changelogsLoading, setChangelogsLoading] = useState(false);
+  const [changelogVisibleCount, setChangelogVisibleCount] = useState(10);
+  const changelogsLoadedRef = useRef(false);
   const [stagePrefs, setStagePrefs] = useState<StageShortcutPreferences>(() =>
     loadStageShortcutPreferences()
   );
@@ -2174,21 +2178,53 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     [searchResults, activeSearchIndex, handleSelectSearchResult]
   );
 
+  const refreshChangelogs = useCallback(
+    async (force = false) => {
+      if (!cloudEnabled) return;
+      if (!force && changelogsLoadedRef.current) return;
+      setChangelogsLoading(true);
+      try {
+        const list = await remoteApi.fetchAppChangelogs();
+        if (Array.isArray(list) && list.length > 0) {
+          changelogsLoadedRef.current = true;
+          setRemoteChangelogs(list);
+        }
+      } catch {
+        // Keep existing cached changelogs or fallback on transient failure.
+      } finally {
+        setChangelogsLoading(false);
+      }
+    },
+    [cloudEnabled]
+  );
+
   useEffect(() => {
-    if (!cloudEnabled) return;
+    if (!cloudEnabled || activeMenu !== "about") return;
+    if (changelogsLoadedRef.current) return;
     let cancelled = false;
+    setChangelogsLoading(true);
     remoteApi
       .fetchAppChangelogs()
       .then((list) => {
         if (!cancelled && Array.isArray(list) && list.length > 0) {
+          changelogsLoadedRef.current = true;
           setRemoteChangelogs(list);
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setChangelogsLoading(false);
+      });
     return () => {
       cancelled = true;
     };
-  }, [cloudEnabled, activeMenu === "about"]);
+  }, [cloudEnabled, activeMenu]);
+
+  useEffect(() => {
+    if (activeMenu !== "about") {
+      setChangelogVisibleCount(10);
+    }
+  }, [activeMenu]);
 
   const [oauthSnapshot, setOauthSnapshot] = useState<OAuthIdentitiesSnapshotCompat | null>(null);
   const [oauthLoading, setOauthLoading] = useState(false);
@@ -2433,6 +2469,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       },
     ];
   }, [remoteChangelogs, isZhLocale, flavorInfo?.app_version, t]);
+
+  const visibleChangelogs = useMemo(
+    () => changelogPreview.slice(0, changelogVisibleCount),
+    [changelogPreview, changelogVisibleCount]
+  );
 
   if (isMobile && mobileSubpage === null) {
     const totalBoundCount = (cloudNodes ?? []).length;
@@ -5795,7 +5836,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   if (!screenGranted) missingPerms.push(screenPermLabel);
                   if (!inputGranted) missingPerms.push(inputPermLabel);
                   const desktopTerminalReady =
-                    !isMobile && agentHostStatus.allow_remote_terminal !== false;
+                    !isNativeMobilePlatform && agentHostStatus.allow_remote_terminal !== false;
                   const permissionsReady = missingPerms.length === 0 || desktopTerminalReady;
                   const missingSeparator = language.startsWith("zh") ? "\u3001" : ", ";
 
@@ -6066,7 +6107,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           !inputGranted ||
                           desktopPermissions.session_type === "wayland" ||
                           Boolean(desktopPermissions.wayland_restore_token_saved) ||
-                          Boolean(desktopPermissions.permission_hint)) && (
+                          Boolean(desktopPermissions.permission_hint)) && (() => {
+                          const isLinuxDrmActive =
+                            desktopPermissions.capture_backend === "linux_helper_drm";
+                          return (
                           <div
                             style={{
                               display: "flex",
@@ -6121,17 +6165,23 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     {desktopPermissions.input_backend}
                                   </span>
                                 )}
-                                {desktopPermissions.session_type === "wayland" && (
-                                  <span
-                                    className={`kr-status-pill ${
-                                      desktopPermissions.wayland_restore_token_saved ? "online" : ""
-                                    }`}
-                                    style={{ fontSize: 10.5 }}
-                                  >
-                                    {desktopPermissions.wayland_restore_token_saved
-                                      ? t("agentShield.linuxWaylandTokenSaved")
-                                      : t("agentShield.linuxWaylandTokenMissing")}
+                                {isLinuxDrmActive ? (
+                                  <span className="kr-status-pill online" style={{ fontSize: 10.5 }}>
+                                    {t("agentShield.linuxDrmActiveBadge")}
                                   </span>
+                                ) : (
+                                  desktopPermissions.session_type === "wayland" && (
+                                    <span
+                                      className={`kr-status-pill ${
+                                        desktopPermissions.wayland_restore_token_saved ? "online" : ""
+                                      }`}
+                                      style={{ fontSize: 10.5 }}
+                                    >
+                                      {desktopPermissions.wayland_restore_token_saved
+                                        ? t("agentShield.linuxWaylandTokenSaved")
+                                        : t("agentShield.linuxWaylandTokenMissing")}
+                                    </span>
+                                  )
                                 )}
                               </div>
                             </div>
@@ -6148,7 +6198,52 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             {!inputGranted && (
                               <div>{t("agentShield.linuxInputMissingDesc")}</div>
                             )}
-                            {(desktopPermissions.session_type === "wayland" ||
+                            {isLinuxDesktop && desktopPermissions.session_type === "wayland" && (
+                              <div
+                                style={{
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 10,
+                                  paddingTop: 6,
+                                  marginTop: 2,
+                                  borderTop: "1px solid var(--border-subtle)",
+                                }}
+                              >
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-strong)" }}>
+                                    {t("agentShield.linuxClosePortalOnIdleTitle")}
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45, marginTop: 2 }}>
+                                    {t("agentShield.linuxClosePortalOnIdleDesc")}
+                                  </div>
+                                </div>
+                                <Switch
+                                  checked={agentHostStatus?.linux_close_portal_on_idle ?? true}
+                                  disabled={linuxClosePortalBusy}
+                                  onCheckedChange={(checked) => {
+                                    setLinuxClosePortalBusy(true);
+                                    void remoteApi
+                                      .setLinuxClosePortalOnIdle(checked)
+                                      .then(() => {
+                                        onRefreshAgentStatus();
+                                        onShowToast?.(
+                                          t(
+                                            checked
+                                              ? "agentShield.linuxClosePortalOnIdleOnToast"
+                                              : "agentShield.linuxClosePortalOnIdleOffToast"
+                                          )
+                                        );
+                                      })
+                                      .catch((err: unknown) =>
+                                        onShowToast?.(localizeRemoteError(err, t))
+                                      )
+                                      .finally(() => setLinuxClosePortalBusy(false));
+                                  }}
+                                />
+                              </div>
+                            )}
+                            {((!isLinuxDrmActive && desktopPermissions.session_type === "wayland") ||
                               Boolean(desktopPermissions.wayland_restore_token_saved)) && (
                               <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 2 }}>
                                 <Button
@@ -6168,18 +6263,21 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 >
                                   {t("agentShield.linuxWaylandPortalResetBtn")}
                                 </Button>
-                                <Button
-                                  type="button"
-                                  variant="outline"
-                                  size="sm"
-                                  onClick={onRequestCapturePerm}
-                                >
-                                  {t("agentShield.linuxWaylandPortalReauthBtn")}
-                                </Button>
+                                {!isLinuxDrmActive && (
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={onRequestCapturePerm}
+                                  >
+                                    {t("agentShield.linuxWaylandPortalReauthBtn")}
+                                  </Button>
+                                )}
                               </div>
                             )}
                           </div>
-                        )}
+                          );
+                        })()}
 
                       {desktopPermissions?.platform === "windows" && (
                         <div
@@ -6991,7 +7089,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </div>
                     </Card>
 
-                      {!isMobile &&
+                      {!isNativeMobilePlatform &&
                         (props.onUpdateTerminalAndMcpOptions ||
                           props.onUpdatePortMappingOptions) && (
                         <Card
@@ -7317,7 +7415,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             </div>
                           )}
 
-                        {!isMobile ? (
+                        {!isNativeMobilePlatform ? (
                           <>
                             <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
                               <label style={desktopToggleTileStyle}>
@@ -8425,7 +8523,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       {t("desk.secRemotePower")}
                     </span>
                   </div>
-                  {!isMobile && agentHostStatus?.supported && (
+                  {!isNativeMobilePlatform && agentHostStatus?.supported && (
                     <HostWolConfigCard
                       agentHostStatus={agentHostStatus}
                       onRefreshAgentStatus={onRefreshAgentStatus}
@@ -8440,12 +8538,12 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     hosts={hosts}
                     selfDeviceId={selfDeviceId}
                     onShowToast={onShowToast}
-                    hasHostWolAbove={!isMobile && Boolean(agentHostStatus?.supported)}
+                    hasHostWolAbove={!isNativeMobilePlatform && Boolean(agentHostStatus?.supported)}
                   />
                 </Card>
               )}
 
-              {!isMobile && mcpGateway && (
+              {!isNativeMobilePlatform && mcpGateway && (
                 <Card
                   id="sec-sec-mcp-gateway"
                   data-settings-anchor="sec-sec-mcp-gateway"
@@ -8768,7 +8866,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   );
                 })()}
 
-                {!isMobile &&
+                {!isNativeMobilePlatform &&
                   (isMacDesktop ||
                     (typeof navigator !== "undefined" &&
                       /mac/i.test(navigator.platform || navigator.userAgent))) && (
@@ -9690,7 +9788,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     );
                   })()}
 
-                  {!isMobile && !isWebControllerRuntime() && (() => {
+                  {!isNativeMobilePlatform && !isWebControllerRuntime() && (() => {
                     const currentWindowMode: DesktopStageWindowMode =
                       stagePrefs.desktopStageWindowMode ?? "tabs";
                     const windowModeOptions: Array<{
@@ -9770,7 +9868,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     );
                   })()}
 
-                  {!isMobile && (() => {
+                  {!isNativeMobilePlatform && (() => {
                     const currentFitTarget: FitWindowDisplayTarget =
                       stagePrefs.fitWindowDisplayTarget ?? "physical";
                     return (
@@ -10168,6 +10266,32 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           checked={stagePrefs.captureSystemShortcuts}
                           onCheckedChange={(checked) =>
                             updateStagePrefs({ captureSystemShortcuts: checked })
+                          }
+                        />
+                      </label>
+                    )}
+
+                    {!isWebControllerRuntime() && (
+                      <label
+                        style={{
+                          ...desktopToggleTileStyle,
+                          opacity: stagePrefs.captureSystemShortcuts ? 1 : 0.55,
+                          cursor: stagePrefs.captureSystemShortcuts ? "pointer" : "not-allowed",
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("stage.prefCaptureBareModifiersTitle")}
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {t("stage.prefCaptureBareModifiersDesc")}
+                          </div>
+                        </div>
+                        <Switch
+                          checked={Boolean(stagePrefs.captureBareModifiers)}
+                          disabled={!stagePrefs.captureSystemShortcuts}
+                          onCheckedChange={(checked) =>
+                            updateStagePrefs({ captureBareModifiers: checked })
                           }
                         />
                       </label>
@@ -10802,8 +10926,22 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   className="overflow-visible p-5 shadow-none"
                   style={{ display: "flex", flexDirection: "column", gap: 10 }}
                 >
-                  <div style={{ fontSize: 14, fontWeight: 700 }}>{t("app.aboutChangelogHeading")}</div>
-                  {changelogPreview.map((cl) => (
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <div style={{ fontSize: 14, fontWeight: 700 }}>{t("app.aboutChangelogHeading")}</div>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      disabled={changelogsLoading}
+                      onClick={() => void refreshChangelogs(true)}
+                      aria-label={t("desk.refresh")}
+                      style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 11.5, gap: 4 }}
+                    >
+                      <RefreshCw className={`size-3.5 ${changelogsLoading ? "animate-spin" : ""}`} />
+                      <span>{t("desk.refresh")}</span>
+                    </Button>
+                  </div>
+                  {visibleChangelogs.map((cl) => (
                     <div
                       key={cl.version}
                       style={{
@@ -10834,6 +10972,19 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </ul>
                     </div>
                   ))}
+                  {changelogPreview.length > visibleChangelogs.length && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setChangelogVisibleCount((n) => n + 15)}
+                      style={{ alignSelf: "center", marginTop: 4 }}
+                    >
+                      {t("app.aboutShowMoreChangelogs", {
+                        count: changelogPreview.length - visibleChangelogs.length,
+                      })}
+                    </Button>
+                  )}
                 </Card>
               )}
             </>

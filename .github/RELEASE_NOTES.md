@@ -1,31 +1,62 @@
-# KuKu Remote `v0.1.9.014` (2026-12-18)
+# KuKu Remote `v0.1.9.015` (2026-12-18)
 
-**Cross-Platform Smoothness, Android Keep-Alive & Input Upgrade: Windows DXGI/MFT 60FPS+, Dual-GPU Linux EGL & 2K Pacing, Collapsible Android Guard, Wireless Display & Custom Mac Modifiers**  
-*全端流畅度、安卓保活锁屏与输入体验升级：修复 Windows DXGI/MFT 30FPS 瓶颈、Linux 双显卡 EGL 与 2K 帧节拍、安卓折叠保活悬浮窗、无线副屏及修饰键映射自定义*
+**Fix NAT1-NAT4 P2P regression, CLI/Linux Lite official attestation & headless Linux guard, Scope cross-OS modifier mapping settings and stage toggles by client/target OS, Fix critical cross-platform bugs (Wayland/prelogin/clipboard/OTA/MuMu/update loop & abrupt disconnect auto-lock) & 5 More Updates**  
+*修复 NAT1-NAT4 P2P 打洞回归、CLI/Linux Lite 官方校验与无桌面端崩溃、按本机平台隔离跨系统修饰键映射设置项避免混淆、批量修复多端关键缺陷（Wayland/预登录/剪贴板/OTA/MuMu/强制更新误判与断连自动锁屏）等 8 项更新*
 
 ### 🐛 Bug Fixes
-- **`linux-egl-and-udp`**: Fix two follow-up regressions/bugs reported on v0.1.9.013 (#32): 1) On dual-GPU Linux hosts (e.g. Intel iGPU + NVIDIA), prefer the connected non-NVIDIA display GPU and GBM render node (plus KUKU_EGL_DRM_DEVICE override) instead of letting glvnd pick NVIDIA EGL for i915 DMA-BUFs; route explicit LINEAR(0) DMA-BUFs through zero-EGL mmap + SIMD BGRA swizzle; isolate EGL detile + modifier queries onto a dedicated worker with 500ms/1500ms timeout poisoning and immediate PipeWire SHM fallback; and eliminate main-thread/capture mutex deadlocks via atomic is_portal_session_active and no-op early return in set_active_streams. 2) Fix Tailscale/cross-NAT KRP-UDP reactivation deadlock when TCP fallback is active: allow IPv6 ULA in preflight under LoopbackOnly, widen host flow window to 5000ms, keep 2s recovery UDP probes active during TCP reliable video, reply rx_confirmed=1 upon PROBE_ACK when outside demotion cooldown without falsely flipping udp_active, and broaden direct-UDP failure diagnostics.
-- **`desktop-perf-and-compat`**: 1. Fix macOS used memory calculation counting file-backed cache by switching to Mach host_statistics64(HOST_VM_INFO64) matching Activity Monitor; 2. Fix Linux 2560x1440 NVENC frame pacing stutter: cache permission_status off the hot frame path, replace xrandr --query with --current, add deferred Arc recycling for LINUX_RGBA_POOL to prevent 14.74MB/frame page faults, fix lost PipeWire worker wakeups, coalesce NVENC live reconfigure calls with rejected-param memoization, and accumulate sub-ms UDP pacing sleep buckets; 3. Default WEBKIT_DISABLE_DMABUF_RENDERER=1 on Linux aarch64.
-- **`remote`**: Fixed duplicate wireless virtual display creation, macOS teardown race leaving ghost displays, and close/toggle-off behavior on mobile/tablet; upgraded Windows 2D canvas scaling to high-quality resampling with exact device-pixel backing size; fixed pure mouse hover falsely triggering LAN UDP drought demotion and relaxed software encoder Auto FPS cap and MFT thread/slice-coalescing limits
-- **`remote`**: 1) Fixed Windows DXGI false 580ms silent-stall rebinds and 3s idle teardowns, released DXGI frames right after CopyResource before CPU readback, and tuned 60Hz VBlank pacing to break the 30 FPS wall; 2) Fixed Intel QSV/NVIDIA async HW MFT 3ms credit-starvation drops and lowered HW QualityVsSpeed overhead; 3) Fixed host-side single-frame/static-screen UDP unacked false TCP demotions and WAN P2P BtlBw downward FPS spiral
-- **`remote`**: 1) Replaced misleading perpetual 'Connecting to Cloud...' status in Account & Devices with explicit LAN-Only paused status and a 1-click disable button; 2) Auto-refreshed expired 401 tokens via refresh_token and retried cloud node listing cleanly; 3) Auto-recovered Linux XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS (/run/user/<uid>/bus), and GTK_IM_MODULE (fcitx/ibus) before GTK init to fix missing dbus-launch tray warnings and CJK input
-- **`android-remote`**: Add collapsible mini-orb and keep-alive mini-orb modes for Android controlled guard overlay and fix vertical disconnect wrapping; prevent portrait bottom bar overlap and restore desktop drag strip in narrow non-fullscreen windows; allow remembering mobile anti-fraud confirmation per signed-in account and narrow Android Accessibility event filter; improve post-lock MediaCodec recovery, stale video cache cleanup, reconnect auto-wake, and tap-to-reauth notifications.
+- **`net`**: Fix NAT1→NAT4 P2P regression caused by mid-wave wan_psock re-stashing/competing extra probe theft after prflx arrival, and recognize Cone consensus under split-tunnel VPN STUN responses
+- **`cli`**: Unify kuku CLI device ID storage to device-id.txt, sync session_pop.key/device-id.txt on headless Linux agent delegation, and attach live X-KuKu-Session-Bind on /v1/mesh/relay/session
+- **`linux`**: Guard Linux GUI startup when both DISPLAY and WAYLAND_DISPLAY are absent, printing an actionable CLI/agent hint instead of panicking inside GTK initialization
+- **`remote-input`**: Scope Settings modifier mapping cards by local client OS (Windows/Linux shows only Windows/Linux -> Mac mapping; macOS shows only Mac -> Windows/Linux mapping), clarify the Mac-side card title, and show cross-OS modifier toggles in the stage bar and mobile control center only for cross-OS sessions.
+- **`remote`**: Fix missing host auto-lock after abrupt disconnects (e.g. force-killing Android) via session-level SetLockOnDisconnect sync (#36)
+- **`linux`**: Fix GNOME Wayland taskbar flashing on passive clipboard poll (#40), clipboard RPC stalls (#41), and local file clipboard overwrite rollback (#45)
+- **`linux`**: Fix PipeWire freeze on Linux resolution switch (#51), redundant Wayland prompts under DRM (#37), prelogin trusted_controllers.json sync & Polkit prompt (#52), and Wayland blackout false-OK (#48)
+- **`ota`**: Fix Linux Split-OTA fallback passing UI/core archives to native installer (#47) and prevent false forced-update loops on latest builds or outdated target hosts (#53/#55)
+- **`android`**: Fix infinite video loading on Android emulator hosts such as MuMu via bare-minimal MediaCodec fallback, 0-frame watchdog & JNI RGBA gate sync (#54)
+- **`ui`**: Fix Settings -> About compositing lag/blanking on NVIDIA Linux hosts (#43) and keep desktop prelogin & QR login visible on 1024x600 viewports (#50)
+- **`android`**: Fix JValue::Object(&j_level/&j_title/&j_body) deref coercion error in Android JNI bridge
+- **`auth`**: Remove required constraint on current password input and clarify placeholder in Account & Security modal so passwordless OAuth users can set an initial password directly from the client
+- **`auth`**: Fixed Desktop (Tauri / Lite) and Windows/Linux pre-login services failing to proactively renew access tokens/leases and clearing valid refresh tokens when signaling returned unauthorized; added 36h proactive background renewal, serialized single-use refresh deduplication, and transient network/TLS tolerance.
 
 ### ✨ Improvements & Architecture
-- **`macos-tray`**: Added a native macOS monochrome template menu bar icon (derived from the KuKu Remote K-bolt brand mark) for both KuKu Remote Full and Lite, automatically adapting to light/dark menu bars and highlight states.
-- **`remote-input`**: Added customizable Windows/Linux -> macOS physical modifier key mapping in Settings (General -> Remote Shortcuts & Gestures) and the remote stage bar. Preserves the existing scheme (Ctrl->Command, Win->Control, Alt->Option) as default, adds one-click Physical Mac Layout (Ctrl->Control, Win->Option, Alt->Command) and Direct presets plus per-key customization for Ctrl/Win/Alt, and adapts primary clipboard copy/paste shortcut detection (e.g. Alt+C/V/X) when Command is remapped.
+- **`linux`**: Implement privilege-isolated Wayland permissions in kuku-remote-lite & backend: unified 1-click xdg-desktop-portal Screen+Input grant (PipeWire + RemoteDesktop + ConnectToEIS + RestoreToken) as default alongside a direct 1-click install CTA for the optional isolated systemd Root DRM/KMS daemon (SO_PEERCRED IPC), removing usermod -aG input exposure guidance
+- **`ui`**: Display deduplicated LAN / Overlay(Tailscale) / WAN network addresses with masking and one-click copy in device details (#46)
+- **`input`**: Add optional Strict Passthrough (Ctrl / Shift / CapsLock) toggle (default off) to strictly forward bare Ctrl, Shift, and CapsLock to the remote host while preventing local double-Ctrl hotkeys and CapsLock lock-sync overwrites (#44)
+- **`clipboard`**: Keep file clipboard sync off by default and show a non-intrusive one-click guided enablement prompt when local files are copied (#45)
+- **`linux`**: Add linux_close_portal_on_idle setting (default on) to release Wayland Portal sessions while idle (#38)
+- **`client`**: 1. Added an opt-in Email Notifications toggle (OFF by default to prevent inbox clutter; ticket progress always syncs in Feedback History) across KuKu Remote, KuKuVM, and kuku-proto, enforced server-side before dispatching reply emails; 2. Fixed the 3-5s prelogin-to-desktop handoff disconnect on Windows 11 by deferring loginwindow-agent yield until host takeover setup, removing competing krp_port=0 teardown registration, and smoothing controller transient-offline reconnect backoff; 3. Added 65s backoff on HTTP 401/403/429 across self-hosted relay standby, signal, and announce workers so stale-key background devices stop keeping kuku-relay's 60s brute-force limiter locked.
+
+### 🔧 Build, Signing & Release Pipeline
+- **`linux`**: Pass KUKU_RELEASE_TAG_SEED into the build-linux-lite Debian container in release.yml so Linux x64/ARM64 Lite builds embed official release provenance
 
 ### 📋 中文更新说明
-- **[修复 · `linux-egl-and-udp`]** 修复 v0.1.9.013 实测反馈的两个核心问题：1) 双显卡（如 Intel i915 + NVIDIA）Linux 下无头 EGL DMA-BUF 自动优先绑定主显连线非 NVIDIA 显卡（支持 EGL_DRM_RENDER_NODE_FILE_EXT 与渲染节点直接 GBM 回退，并开放 KUKU_EGL_DRM_DEVICE 环境变量），显式 LINEAR(modifier=0) 优先走零 EGL mmap+SIMD 转换，新增 kuku-egl-detile 独立工作线程及 500ms/1500ms 超时熔断并自动触发 PipeWire SHM 回退，同步将 is_portal_session_active 改为无锁原子读取、为 set_active_streams 增加无变化早退与 active_portal_input_backend_label 非阻塞锁防止主线程与采集线程互锁卡死；2) 修复 Tailscale/跨 NAT 路径下 KRP-UDP 退化回 TCP 后因无恢复探测导致的激活死锁：扩大客户端直连 UDP 预检对 IPv6 ULA 支持、Host 流控窗放宽至 5s、TCP 视频流期间每 2s 发送轻量恢复探针并在收到 PROBE_ACK 且未激活/未冷却时回传 rx_confirmed=1 确认包，同时扩展非中继直连未激活诊断日志。
-- **[修复 · `desktop-perf-and-compat`]** 1. 修复 Mac 运行内存统计将 File-backed 已缓存文件算入已用内存的问题，改用 Mach host_statistics64(HOST_VM_INFO64) 对齐活动监视器口径；2. 修复 Linux 高分辨率远控一顿一顿：剥离帧采集热路径权限检查与 XOpenDisplay、将 xrandr --query 改为 --current 并延长缓存 TTL、新增 LINUX_RGBA_POOL 延迟回收消除 14.74MB/帧缺页风暴、修复 PipeWire 唤醒丢失、批处理去抖 NVENC nvEncReconfigureEncoder、并修复 UDP 亚毫秒睡眠被 Tokio 1ms 定时器量化放大的问题；3. 为 Linux ARM64 默认启用 WEBKIT_DISABLE_DMABUF_RENDERER=1 避免国产 GPU 崩溃。
-- **[修复 · `remote`]** 修复平板/手机端连接 macOS 时无线副屏自动创建重复实例、关闭后残留及取消自动适配无效的问题；修复 Windows 150% 缩放下 2D 渲染强制低质量双线性采样导致的文字模糊；修复纯鼠标悬停误触局域网 UDP 降级及软件编码自动模式 30FPS/低帧率上限
-- **[优化 · `macos-tray`]** 为 KuKu 远程 macOS 完整版与 Lite 版新增原生单色模板托盘图标（基于品牌 K-闪电标志轮廓），自动适配系统浅色/深色菜单栏与点击高亮，视觉风格与系统菜单栏图标保持一致。
-- **[修复 · `remote`]** 1) 修复 Windows DXGI 采集每 360+220ms 误判静默停顿重绑及 3s 静默回收导致每数秒重建采集会话的问题，改在 CopyResource 后立即 ReleaseFrame、放宽 VBlank 等待与节拍器消除 60Hz 折半 30FPS；2) 修复 Intel QSV/NVIDIA 异步硬件 MFT 3ms 信用等待丢帧与高负载预设导致的帧率折半；3) 修复宿主侧单帧/静态画面 UDP 无 ACK 误降级 TCP 及公网 P2P BtlBw 速率螺旋掉帧
-- **[优化 · `remote-input`]** 在「设置 → 通用 → 远控快捷键与手势」及远控顶栏新增 Windows/Linux → Mac 物理修饰键映射自定义。保留现有方案（Ctrl→Command ⌘、Win→Control ⌃、Alt→Option ⌥）作为默认方案，新增「物理位置一致（Ctrl→Control ⌃、Win→Option ⌥、Alt→Command ⌘）」与「严格直通」一键预设及 Ctrl/Win/Alt 逐键独立自定义，并同步适配自定义映射到 Command 后的复制/粘贴剪贴板快捷键（如 Alt+C/V/X）。
-- **[修复 · `remote`]** 1) 修复开启“仅局域网模式”后“账号与设备”一直显示“正在连接云端...”误导用户的问题，改为明确提示“已暂停连接云端（仅局域网模式已开启）”并提供一键关闭按钮；2) 云端设备列表请求遇到 401 凭证过期时自动调用 refresh_token 刷新并重试；3) 修复 Linux 通过 sudo/精简环境启动缺失 DBUS_SESSION_BUS_ADDRESS 与 GTK_IM_MODULE 导致托盘报错 dbus-launch 失败及 Fcitx/IBus 中文输入法失效的问题
-- **[修复 · `android-remote`]** 安卓被控悬浮守护条支持一键收起与后台保活悬浮球模式，修复断开按钮竖排换行；修复竖屏远程控屏底部栏与被控画面重叠及桌面窄窗顶部无法拖动窗口；官方同账号移动端首次完成防诈确认后支持按账号记住，减少重开 App 重复声明与无障碍被系统频繁回收；优化安卓锁屏后 MediaCodec/VirtualDisplay 恢复、自动清黑帧缓存、重连自动唤醒与重新授权通知引导。
+- **[修复 · `net`]** 修复 NAT1→NAT4 场景下 prflx 到包后 UDP Socket 重复暂存/竞态抢占导致无法建立 P2P 的回归，并支持分流 VPN 下的多 STUN Cone 共识识别
+- **[修复 · `cli`]** 修复 kuku CLI 设备 ID 路径分裂（统一至 device-id.txt）及无桌面 Linux 委托绑定未同步 session_pop.key 的问题，并在 /v1/mesh/relay/session 附带实时 X-KuKu-Session-Bind 校验
+- **[构建 · `linux`]** 修复 GitHub Actions release.yml 中 build-linux-lite Docker 构建遗漏 KUKU_RELEASE_TAG_SEED 导致 Linux x64/ARM64 Lite 官方构建标签缺失的问题
+- **[修复 · `linux`]** 为 Linux GUI 入口增加无 DISPLAY/WAYLAND_DISPLAY 环境变量前置拦截与清晰指引，避免无图形环境直接启动报 GTK 初始化 Panic
+- **[修复 · `remote-input`]** 在「设置 → 通用 → 远控快捷键与手势」按本机系统自动仅展示对应方向的跨系统修饰键映射（Windows/Linux 仅展示 Windows/Linux → Mac 物理修饰键映射，macOS 仅展示 Mac → Windows/Linux 修饰键映射），并在远控顶栏与外设面板仅于跨系统会话时展示对应映射切换开关，消除双配置项重叠观感。
+- **[修复 · `remote`]** 修复强杀移动端等异常断连后不触发被控端自动锁屏的问题，新增会话级 SetLockOnDisconnect 指令同步断连锁屏策略（#36）
+- **[修复 · `linux`]** 修复 GNOME Wayland 剪贴板轮询导致任务栏图标闪烁（#40）、剪贴板 RPC 阻塞远控循环导致卡顿（#41）及复制本地文件后切换窗口被旧文本覆盖回退（#45）的问题
+- **[修复 · `linux`]** 修复 Ubuntu 切换分辨率后 PipeWire 卡死（#51）、启用 DRM 捕获仍弹 Wayland 授权窗（#37）、prelogin 预登录 trusted_controllers.json 同步拼写与 Polkit 弹窗（#52）及 Wayland 防窥屏静默假成功问题（#48）
+- **[修复 · `ota`]** 修复 Linux Split-OTA 回退误将 ui-bundle-*.tar.gz/core 补丁传给原生安装器（#47），以及最新官方版/目标被控端过期触发无限强更循环的问题（#53/#55）
+- **[修复 · `android`]** 修复 MuMu 等安卓模拟器被控端因 MediaCodec 高阶低延迟参数及 RGBA 回退状态门控失效导致视频加载卡死的问题（#54）
+- **[修复 · `ui`]** 修复 Linux AMD+NVIDIA 设置关于页卡顿白屏（#43）及 1024x600 窄屏隐藏桌面预登录与扫码登录入口的问题（#50）
+- **[优化 · `linux`]** Linux Wayland 会话在 kuku-remote-lite 被控端默认优先一键引导 xdg-desktop-portal（PipeWire + RemoteDesktop + ConnectToEIS + RestoreToken，零 root / 免加 input 组），并在权限横幅内直接提供可选隔离 systemd Root DRM/KMS 守护服务（SO_PEERCRED 本地 IPC）一键安装按钮，移除 sudo usermod -aG input 指引
+- **[修复 · `android`]** 顺带修复 kuku-remote-backend Android JNI try_show_session_safety_notice_jni 中 JValue::Object(&j_level) 类型转换编译错误
+- **[修复 · `auth`]** 移除客户端「账号与安全管理 -> 修改登录密码」当前密码输入框的强制必填校验，并更新占位提示，配合云端支持 OAuth 无密码账号直接在客户端首次设置密码
+- **[优化 · `ui`]** 在设备详情卡「网络地址」中汇总展示 LAN / Overlay(Tailscale) / WAN 多网卡地址，支持逐条脱敏与一键复制（#46）
+- **[优化 · `input`]** 新增可选「严格透传（Ctrl / Shift / CapsLock）」开关（默认关闭），开启后将裸 Ctrl / Shift / CapsLock 拦截并严格透传至远端，同时抑制本地双击 Ctrl 与 CapsLock 状态回写（#44）
+- **[优化 · `clipboard`]** 维持「文件剪贴板同步」默认关闭，并在检测到本机文件剪贴板未开启同步时展示不打扰的一键引导开启横幅（#45）
+- **[优化 · `linux`]** 新增 linux_close_portal_on_idle 开关（默认开启），空闲无控制会话时自动关闭 Wayland Portal 会话以减少与其它工具并发冲突（#38）
+- **[修复 · `auth`]** 修复桌面端（Tauri / Lite）及 Windows / Linux 锁屏前置服务在长期在线运行下未主动续期 access_token 与租约、且在信令返回 unauthorized 时直接清空有效 refresh_token 的问题；新增提前 36 小时后台静默续期、并发刷新去重与弱网/TLS 抖动容错，确保活跃设备不再无故掉登录。
+- **[优化 · `client`]** 1. KuKu Remote 与 KuKuVM 提交工单页新增显式「接收工单回复邮件通知」开关（默认关闭，不发邮件打扰，处理进度均在「历史反馈」同步），云端严格门禁仅在用户主动勾选开启时发送客服回复邮件；2. 修复 Windows 11 开机登录前（Winlogon 桌面）输入密码进入桌面时因 GUI 过早要求预登录后台退让及退出时清理信号注册导致 3–5 秒短暂断连的问题，延迟交接至 WebView2 就绪且保活切换，同时平滑主控重连节拍；3. 为自建中继后台待命、信令与宣告循环接入对 401/403/429 响应严格大于 60 秒限流窗口的 65 秒退避保护，防止单台密钥不一致的后台设备持续触发节点 429 限流锁死“测速验签”。
 
 ### 📦 Official Build Artifacts & Verification
 
-- **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, `kuku-remote-core-linux-x64-0.1.9.014.gz`, static `kuku-remote-agent-*`, `kuku-linux-*`
+- **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`
+- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.015-arm64.dmg`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
+- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.015-x64.dmg`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
+- **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, static `kuku-remote-agent-*`, `kuku-linux-*`
+- **Android (`arm64-v8a`, fixed release keystore SHA-256)**: `full`, `controller`, `agent` APKs
+- **iOS / iPadOS 14+ (`arm64`)**: `KuKu-Remote-ios-arm64-unsigned.ipa`
 - **Verification**: Every binary and Split OTA archive is accompanied by `.sha256`, `SHA256SUMS.txt`, and GitHub Build Provenance Attestation.

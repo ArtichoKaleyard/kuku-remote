@@ -90,6 +90,8 @@ export interface StageShortcutPreferences {
   mobileAutoPipOnBackground: boolean;
   /** Intercept OS-level shortcuts (`Win`, `Alt+Tab`, `Cmd+Tab`, `Cmd+Space`, `Ctrl+Arrows`) while the remote desktop window is focused. */
   captureSystemShortcuts: boolean;
+  /** Strictly intercept bare modifier taps/holds (`Ctrl` / `Shift`) when `captureSystemShortcuts` is enabled so local tools (e.g. double-tap Ctrl launchers) never see them; temporarily disables local double-tap Ctrl unlock. */
+  captureBareModifiers: boolean;
   /** Cross-OS Command / Win / Ctrl modifier mapping mode (`"smart_hybrid"` [default]: single-tap Command = Win, chords/clicks Command+... = Ctrl+..., Control = Win; `"direct"`: 1:1 Command <-> Win & Control <-> Ctrl; `"swap_cmd_ctrl"`: full Command <-> Ctrl swap). */
   macWinKeymapMode: MacWinKeymapMode;
   /** Windows / Linux -> macOS physical modifier mapping (`ctrl`, `meta`/`Win`, `alt` -> `control` | `option` | `command`). */
@@ -164,6 +166,7 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   keepConnectionOnStageExit: true,
   mobileAutoPipOnBackground: true,
   captureSystemShortcuts: true,
+  captureBareModifiers: false,
   macWinKeymapMode: "smart_hybrid",
   winToMacModifierMap: { ...DEFAULT_WIN_TO_MAC_MODIFIER_MAP },
   trackpadGesturePassthrough: true,
@@ -588,6 +591,10 @@ function normalizeStageShortcutPreferences(
       typeof parsed.captureSystemShortcuts === "boolean"
         ? parsed.captureSystemShortcuts
         : DEFAULT_STAGE_SHORTCUT_PREFS.captureSystemShortcuts,
+    captureBareModifiers:
+      typeof parsed.captureBareModifiers === "boolean"
+        ? parsed.captureBareModifiers
+        : DEFAULT_STAGE_SHORTCUT_PREFS.captureBareModifiers,
     macWinKeymapMode,
     winToMacModifierMap,
     trackpadGesturePassthrough:
@@ -745,6 +752,10 @@ export function saveStageShortcutPreferences(
   const next: StageShortcutPreferences = {
     ...current,
     ...patch,
+    captureBareModifiers:
+      patch.captureBareModifiers !== undefined
+        ? Boolean(patch.captureBareModifiers)
+        : current.captureBareModifiers,
     macWinKeymapMode:
       patch.macWinKeymapMode !== undefined
         ? normalizeMacWinKeymapMode(patch.macWinKeymapMode, current.macWinKeymapMode)

@@ -8047,7 +8047,7 @@ unsafe extern "system" fn win_console_ctrl_cleanup_handler(ctrl_type: u32) -> i3
     if matches!(ctrl_type, 0 | 1 | 2 | 5 | 6) {
         ensure_headless_virtual_mouse_present(false);
         let _ = set_host_cursor_hidden("all", false);
-        set_privacy_blackout(false);
+        let _ = set_privacy_blackout(false);
         restore_all_display_resolutions();
         release_all_modifiers();
     }
@@ -15811,7 +15811,8 @@ pub fn read_local_clipboard_bundle_ex(
         clip_guard.open()?;
 
         let mut raw_paths: Vec<String> = Vec::new();
-        if include_files && IsClipboardFormatAvailable(CF_HDROP) != 0 {
+        let mut has_copy_files = false;
+        if IsClipboardFormatAvailable(CF_HDROP) != 0 {
             let mut is_move_only = false;
             let drop_eff_name = wide_z("Preferred DropEffect");
             let cf_drop_eff = RegisterClipboardFormatW(drop_eff_name.as_ptr());
@@ -15833,26 +15834,41 @@ pub fn read_local_clipboard_bundle_ex(
             }
 
             if !is_move_only {
-                let h_drop = GetClipboardData(CF_HDROP);
-                if !h_drop.is_null() {
-                    let count = DragQueryFileW(h_drop, 0xFFFF_FFFF, ptr::null_mut(), 0);
-                    let capped = count.min(64);
-                    for i in 0..capped {
-                        let req_len = DragQueryFileW(h_drop, i, ptr::null_mut(), 0);
-                        if req_len == 0 || req_len > 32_768 {
-                            continue;
-                        }
-                        let mut buf = vec![0u16; (req_len as usize) + 1];
-                        let copied = DragQueryFileW(h_drop, i, buf.as_mut_ptr(), req_len + 1);
-                        if copied > 0 {
-                            raw_paths.push(String::from_utf16_lossy(&buf[..copied as usize]));
+                has_copy_files = true;
+                if include_files {
+                    let h_drop = GetClipboardData(CF_HDROP);
+                    if !h_drop.is_null() {
+                        let count = DragQueryFileW(h_drop, 0xFFFF_FFFF, ptr::null_mut(), 0);
+                        let capped = count.min(64);
+                        for i in 0..capped {
+                            let req_len = DragQueryFileW(h_drop, i, ptr::null_mut(), 0);
+                            if req_len == 0 || req_len > 32_768 {
+                                continue;
+                            }
+                            let mut buf = vec![0u16; (req_len as usize) + 1];
+                            let copied = DragQueryFileW(h_drop, i, buf.as_mut_ptr(), req_len + 1);
+                            if copied > 0 {
+                                raw_paths.push(String::from_utf16_lossy(&buf[..copied as usize]));
+                            }
                         }
                     }
                 }
             }
         }
 
-        let bundle = if !raw_paths.is_empty() {
+        let bundle = if !include_files && has_copy_files {
+            clip_guard.close_clipboard();
+            super::LocalClipboardBundle {
+                kind: "files".into(),
+                text: String::new(),
+                files: Vec::new(),
+                seq,
+                updated_at_ms,
+                age_ms,
+                image_png_base64: None,
+                image_sha256: None,
+            }
+        } else if !raw_paths.is_empty() {
             clip_guard.close_clipboard();
             let files = super::build_clipboard_file_entries(&raw_paths, 64);
             if !files.is_empty() {
@@ -17718,9 +17734,9 @@ pub fn is_privacy_blackout_local_active() -> bool {
 /// curtain to the UIAccess helper (`CreateWindowInBand(..., ZBID_UIACCESS)`) so even UIAccess
 /// IMEs (such as Doubao IME) stay strictly beneath the curtain, falling back seamlessly to the
 /// in-process `SetWinEventHook` + `WM_WINDOWPOSCHANGING`-hardened curtain when unavailable.
-pub fn set_privacy_blackout(enabled: bool) {
+pub fn set_privacy_blackout(enabled: bool) -> Result<(), String> {
     if cfg!(test) {
-        return;
+        return Ok(());
     }
     WIN_BLACKOUT_MANAGE_CURSOR.store(true, Ordering::SeqCst);
     WIN_BLACKOUT_WANTED.store(enabled, Ordering::SeqCst);
@@ -17728,9 +17744,10 @@ pub fn set_privacy_blackout(enabled: bool) {
         if WIN_BLACKOUT_DELEGATED.swap(false, Ordering::SeqCst) {
             let _ = crate::win_service::try_set_privacy_blackout_via_uac_helper(false);
         }
-        return;
+        return Ok(());
     }
     spawn_blackout_worker_thread_if_needed(true);
+    Ok(())
 }
 
 type WinUipiFilesDroppedCb = std::sync::Arc<dyn Fn(Vec<String>, i32, i32) + Send + Sync>;

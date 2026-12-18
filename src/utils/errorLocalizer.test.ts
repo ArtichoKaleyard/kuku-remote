@@ -15,7 +15,11 @@ const assert: NodeAssertStrict = (
   (await import(NODE_ASSERT_SPEC)) as { default: NodeAssertStrict }
 ).default;
 
-import { localizeRemoteError } from "./errorLocalizer.ts";
+import {
+  FORCE_OFFICIAL_UPDATE_EVENT,
+  isForceOfficialUpdateError,
+  localizeRemoteError,
+} from "./errorLocalizer.ts";
 
 const mockT = (key: string, params?: Record<string, string | number>): string =>
   params ? `${key}:${JSON.stringify(params)}` : key;
@@ -340,5 +344,34 @@ describe("errorLocalizer LAN-Only Mode local vs remote host separation", () => {
       localizeRemoteError("Host is in LAN-Only Mode", mockT),
       "errors.hostLanOnlyRejected"
     );
+  });
+});
+
+describe("errorLocalizer CN relay target-host vs local-client official update", () => {
+  it("does not treat target-host CN relay rejections as local forced update errors", () => {
+    const targetHostSamples = [
+      "OFFICIAL_CLIENT_REQUIRED_FOR_CN_RELAY: \u76ee\u6807\u88ab\u63a7\u7aef\u7248\u672c\u8fc7\u4f4e\u6216\u672a\u901a\u8fc7\u5b98\u65b9\u6784\u5efa\u6821\u9a8c",
+      "OFFICIAL_CLIENT_REQUIRED_FOR_CN_RELAY: host_tier_below_cn_threshold",
+      "OFFICIAL_CLIENT_REQUIRED_FOR_CN_RELAY: host_oracle_flagged",
+    ];
+    for (const sample of targetHostSamples) {
+      assert.equal(isForceOfficialUpdateError(sample), false);
+      assert.equal(localizeRemoteError(sample, mockT), "errors.targetHostOfficialUpdateRequired");
+    }
+  });
+
+  it("still treats local controller CN relay rejections as forced official update errors", () => {
+    const localControllerSamples = [
+      "OFFICIAL_CLIENT_REQUIRED_FOR_CN_RELAY: controller_tier_below_cn_threshold",
+      "OFFICIAL_CLIENT_REQUIRED_FOR_CN_RELAY",
+    ];
+    for (const sample of localControllerSamples) {
+      assert.equal(isForceOfficialUpdateError(sample), true);
+      assert.equal(
+        localizeRemoteError(sample, mockT),
+        "errors.controllerOfficialUpdateRequiredForCnRelay"
+      );
+    }
+    assert.equal(typeof FORCE_OFFICIAL_UPDATE_EVENT, "string");
   });
 });

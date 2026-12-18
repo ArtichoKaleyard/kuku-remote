@@ -2636,14 +2636,6 @@ pub fn run() {
         // Give the non-elevated instance time to release its KRP socket and WebView2 profile lock.
         std::thread::sleep(std::time::Duration::from_millis(650));
     }
-    #[cfg(target_os = "windows")]
-    if !is_crash_dialog
-        && !kuku_remote::portable::is_portable_mode()
-        && (!is_fast_handoff_boot
-            || Path::new(r"C:\Users\Public\KuKuRemote\prelogin_listening.flag").exists())
-    {
-        win_service::notify_prelogin_agent_yield_on_windows();
-    }
     #[cfg(not(mobile))]
     {
         #[cfg(target_os = "linux")]
@@ -2740,19 +2732,31 @@ pub fn run() {
             let allow_dmabuf = std::env::var("KUKU_ALLOW_WEBKIT_DMABUF")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
+            let has_nvidia = Path::new("/sys/module/nvidia").exists()
+                || Path::new("/proc/driver/nvidia/version").exists();
             if !allow_dmabuf && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
                 let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
                     || std::env::var("XDG_SESSION_TYPE")
                         .map(|s| s.eq_ignore_ascii_case("wayland"))
                         .unwrap_or(false);
-                let has_nvidia = Path::new("/sys/module/nvidia").exists()
-                    || Path::new("/proc/driver/nvidia/version").exists();
                 let is_arm64 = cfg!(target_arch = "aarch64");
                 if is_wayland || has_nvidia || is_arm64 {
                     // SAFETY: Single-threaded before GTK / WebKitGTK / Tokio initialization.
                     unsafe {
                         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
                     }
+                }
+            }
+            let allow_compositing = std::env::var("KUKU_ALLOW_WEBKIT_COMPOSITING")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if has_nvidia
+                && !allow_compositing
+                && std::env::var_os("WEBKIT_DISABLE_COMPOSITING_MODE").is_none()
+            {
+                // SAFETY: Single-threaded before GTK / WebKitGTK / Tokio initialization.
+                unsafe {
+                    std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
                 }
             }
         }
@@ -3405,6 +3409,10 @@ pub fn run() {
             app.manage(state);
             // Bind KRP 17582 and `/v1/signal` BEFORE initializing MCP HTTP, tray, or heavy WebView2
             // windows so `--handoff` restarts reach session readiness in <250ms.
+            #[cfg(target_os = "windows")]
+            if !is_crash_dialog && !cli_loginwindow_agent && !kuku_remote::portable::is_portable_mode() {
+                win_service::notify_prelogin_agent_yield_on_windows();
+            }
             if let Some(st) = app.try_state::<RemoteAppState>() {
                 if cli_loginwindow_agent {
                     commands::force_start_loginwindow_hosting(&st);
@@ -3755,6 +3763,7 @@ pub fn run() {
             commands::set_remote_host_cursor_hidden,
             commands::release_remote_modifiers,
             commands::set_remote_auto_clipboard,
+            commands::set_remote_lock_on_disconnect,
             commands::poll_remote_live_meta,
             commands::send_remote_domain_event,
             commands::send_remote_nav,
@@ -3846,6 +3855,7 @@ pub fn run() {
             commands::install_linux_prelogin_service,
             commands::uninstall_linux_prelogin_service,
             commands::set_linux_prefer_drm_capture,
+            commands::set_linux_close_portal_on_idle,
             commands::reset_linux_wayland_portal_token,
             commands::get_virtual_display_host_status,
             commands::set_headless_virtual_display_pref,
@@ -3972,7 +3982,7 @@ pub fn run() {
                 }
                 kuku_remote_backend::piv_auth::lock_and_zeroize(&st, "process_exit");
             }
-            desktop_host::set_privacy_blackout(false);
+            let _ = desktop_host::set_privacy_blackout(false);
             desktop_host::restore_all_display_resolutions();
             let _ = crate::desktop_host::set_host_cursor_hidden("all", false);
             #[cfg(target_os = "windows")]

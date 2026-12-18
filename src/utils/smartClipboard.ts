@@ -67,7 +67,7 @@ export function computeClipboardContentSignature(bundle: {
 }): string {
   if (bundle.files.length > 0 || bundle.kind === "files") {
     const sig = computeFileSetSignature(bundle.files);
-    return sig ? `files:${sig}` : "empty";
+    return sig ? `files:${sig}` : "files:opaque";
   }
   if (bundle.text.length > 0) {
     return `text:${fastStringDigest(bundle.text)}`;
@@ -157,7 +157,8 @@ export type SmartClipboardEntryDecision =
         | "both_empty"
         | "already_equal"
         | "already_synced_signature"
-        | "outside_freshness_window";
+        | "outside_freshness_window"
+        | "local_files_preserved";
       signature?: string;
     }
   | {
@@ -232,12 +233,15 @@ export function evaluateSmartClipboardEntrySync(
     params.supportsFileClipboard &&
     (params.local.kind === "files" || params.local.files.length > 0) &&
     params.local.files.length > 0;
-  const localHasText = !localHasFiles && params.local.text.length > 0;
+  const localHasOpaqueFiles = !localHasFiles && params.local.kind === "files";
+  const localHasText = !localHasFiles && !localHasOpaqueFiles && params.local.text.length > 0;
   const localHasImage =
     !localHasFiles &&
+    !localHasOpaqueFiles &&
     !localHasText &&
     Boolean(params.local.imagePngBase64 && params.local.imagePngBase64.length > 0);
-  const localHasPayload = localHasFiles || localHasText || localHasImage;
+  const localHasPayload =
+    localHasFiles || localHasOpaqueFiles || localHasText || localHasImage;
 
   const remoteHasFiles =
     params.supportsFileClipboard &&
@@ -256,7 +260,7 @@ export function evaluateSmartClipboardEntrySync(
 
   const localSig = localHasPayload
     ? computeClipboardContentSignature({
-        kind: localHasFiles ? "files" : localHasText ? "text" : "image",
+        kind: localHasFiles || localHasOpaqueFiles ? "files" : localHasText ? "text" : "image",
         text: localHasText ? params.local.text : "",
         files: localHasFiles ? params.local.files : [],
         imagePngBase64: localHasImage ? params.local.imagePngBase64 : null,
@@ -344,6 +348,13 @@ export function evaluateSmartClipboardEntrySync(
         files: params.local.files,
         totalBytes,
         ageMs: localAgeMs,
+        signature: decisionSig,
+      };
+    }
+    if (localHasOpaqueFiles) {
+      return {
+        action: "none",
+        reason: "local_files_preserved",
         signature: decisionSig,
       };
     }

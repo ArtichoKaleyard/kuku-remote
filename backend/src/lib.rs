@@ -320,6 +320,8 @@ pub struct AgentHostStatusView {
     pub headless_virtual_display: bool,
     #[serde(default)]
     pub linux_prefer_drm_capture: bool,
+    #[serde(default = "default_linux_close_portal_on_idle_true")]
+    pub linux_close_portal_on_idle: bool,
     #[serde(default)]
     pub active_controllers: Vec<ActiveControllerSessionView>,
     #[serde(default)]
@@ -2319,6 +2321,10 @@ pub fn save_account(data_dir: &Path, acc: &AccountSessionView) {
 }
 
 fn ui_pref_default_true() -> bool {
+    true
+}
+
+fn default_linux_close_portal_on_idle_true() -> bool {
     true
 }
 

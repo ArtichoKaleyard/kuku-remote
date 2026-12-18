@@ -264,24 +264,31 @@ function createCoalescedBooleanToggleInvoker(
   command: string,
   warnPrefix: string,
   includeReason = false
-): (enabled: boolean, reason?: string) => Promise<boolean> {
+): (enabled: boolean, reason?: string, captureBareModifiers?: boolean) => Promise<boolean> {
   let desiredState: boolean | null = null;
   let desiredReason: string | undefined = undefined;
+  let desiredCaptureBareModifiers = false;
   let inFlightPromise: Promise<boolean> | null = null;
   let hasWarnedFailure = false;
 
-  return (enabled: boolean, reason?: string): Promise<boolean> => {
+  return (
+    enabled: boolean,
+    reason?: string,
+    captureBareModifiers?: boolean
+  ): Promise<boolean> => {
     if (!hasNativeRuntime()) {
       return Promise.resolve(false);
     }
     if (!enabled) {
       desiredReason = undefined;
+      desiredCaptureBareModifiers = false;
     } else if (includeReason) {
       const cleanReason = reason?.trim() || undefined;
       desiredReason =
         desiredState === true
           ? pickHigherPriorityReason(desiredReason, cleanReason)
           : cleanReason;
+      desiredCaptureBareModifiers = Boolean(captureBareModifiers);
     }
     desiredState = enabled;
     if (inFlightPromise) {
@@ -294,11 +301,16 @@ function createCoalescedBooleanToggleInvoker(
         while (desiredState !== null) {
           const target = desiredState;
           const targetReason = desiredReason;
+          const targetBareModifiers = desiredCaptureBareModifiers;
           desiredState = null;
           desiredReason = undefined;
           try {
             const args = includeReason
-              ? { enabled: target, reason: targetReason ?? null }
+              ? {
+                  enabled: target,
+                  reason: targetReason ?? null,
+                  captureBareModifiers: targetBareModifiers,
+                }
               : { enabled: target };
             const ok = await invoke<boolean>(command, args);
             lastApplied = Boolean(ok);
@@ -721,6 +733,10 @@ export const remoteApi = {
       hostMinDirectEncryptionMode: null,
       clipboardFileSyncEnabled: null,
     });
+  },
+
+  setClipboardFileSyncEnabled(enabled: boolean): Promise<UiPreferencesView> {
+    return remoteApi.syncUiPreferences({ clipboardFileSyncEnabled: enabled });
   },
 
   getBossKeyStatus(): Promise<BossKeyStatusView> {
@@ -1306,8 +1322,12 @@ export const remoteApi = {
     return invoke<void>("wake_cloud_signal").catch(() => {});
   },
 
-  setNativeSystemKeyCapture(enabled: boolean, reason?: string): Promise<boolean> {
-    return invokeCoalescedSystemKeyCapture(enabled, reason);
+  setNativeSystemKeyCapture(
+    enabled: boolean,
+    reason?: string,
+    captureBareModifiers?: boolean
+  ): Promise<boolean> {
+    return invokeCoalescedSystemKeyCapture(enabled, reason, captureBareModifiers);
   },
 
   setNativeTrackpadCapture(enabled: boolean): Promise<boolean> {
@@ -2289,6 +2309,13 @@ export const remoteApi = {
 
   setRemoteAutoClipboard(hostId: string, enabled: boolean): Promise<void> {
     return invoke<void>("set_remote_auto_clipboard", {
+      hostId,
+      enabled,
+    });
+  },
+
+  setRemoteLockOnDisconnect(hostId: string, enabled: boolean): Promise<void> {
+    return invoke<void>("set_remote_lock_on_disconnect", {
       hostId,
       enabled,
     });
@@ -3358,6 +3385,11 @@ export const remoteApi = {
       "set_linux_prefer_drm_capture",
       { enabled }
     );
+  },
+  setLinuxClosePortalOnIdle(enabled: boolean): Promise<AgentHostStatusView> {
+    return invoke<AgentHostStatusView>("set_linux_close_portal_on_idle", {
+      enabled,
+    });
   },
   resetLinuxWaylandPortalToken(): Promise<import("../types/remote").DesktopPermissionStatus> {
     return invoke<import("../types/remote").DesktopPermissionStatus>(

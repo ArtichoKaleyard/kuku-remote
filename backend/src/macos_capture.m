@@ -7402,6 +7402,7 @@ char *kuku_macos_read_clipboard_bundle_json(int include_files) {
         __block NSInteger ccAfter = -1;
         __block uint64_t seq = 0;
         __block BOOL isRemoteContinuity = NO;
+        __block BOOL hasFiles = NO;
         __block NSArray *rawUrls = nil;
         __block NSString *rawText = nil;
         __block NSData *rawPngData = nil;
@@ -7434,16 +7435,21 @@ char *kuku_macos_read_clipboard_bundle_json(int include_files) {
 
             // When `wantFiles == NO` (passive polling / opt-out), completely skip `NSFilenamesPboardType`
             // / `NSURL` file enumeration / `fileExistsAtPath:` so macOS never triggers Desktop/Documents/
-            // Downloads TCC prompts.
+            // Downloads TCC prompts, while still flagging `hasFiles` from `[pb types]` so callers know
+            // the clipboard holds files rather than `"empty"`.
             if (!isRemoteContinuity && wantFiles) {
                 NSDictionary *opts = @{ NSPasteboardURLReadingFileURLsOnlyKey : @YES };
                 NSArray *urls = [pb readObjectsForClasses:@[[NSURL class]] options:opts];
                 if (urls && urls.count > 0) {
                     rawUrls = [urls copy];
                 }
+            } else if (!isRemoteContinuity && !wantFiles && types &&
+                       ([types containsObject:NSPasteboardTypeFileURL] ||
+                        [types containsObject:@"NSFilenamesPboardType"])) {
+                hasFiles = YES;
             }
 
-            if (!isRemoteContinuity && (!rawUrls || rawUrls.count == 0)) {
+            if (!isRemoteContinuity && !hasFiles && (!rawUrls || rawUrls.count == 0)) {
                 NSString *s = [pb stringForType:NSPasteboardTypeString];
                 if (!s) {
 #pragma clang diagnostic push
@@ -7503,7 +7509,7 @@ char *kuku_macos_read_clipboard_bundle_json(int include_files) {
 
             NSString *text = @"";
             NSString *imagePngBase64 = @"";
-            if (paths.count == 0 && !isRemoteContinuity) {
+            if (paths.count == 0 && !hasFiles && !isRemoteContinuity) {
                 if (rawText.length > 0) {
                     if (rawText.length > 2 * 1024 * 1024) {
                         text = [rawText substringToIndex:(2 * 1024 * 1024)];
@@ -7543,6 +7549,7 @@ char *kuku_macos_read_clipboard_bundle_json(int include_files) {
             NSDictionary *payload = @{
                 @"seq": @(seq),
                 @"paths": paths,
+                @"has_files": @(hasFiles || paths.count > 0),
                 @"text": text ?: @"",
                 @"image_png_base64": imagePngBase64 ?: @""
             };

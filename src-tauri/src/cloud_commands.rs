@@ -16,7 +16,7 @@ use kuku_proto::{MeshNodeSummary, OfficialRelayNodeCert, TransportPathKind};
 use kuku_remote::{CloudClient, KrpRemoteClient};
 use tauri::{AppHandle, State};
 #[cfg(feature = "cloud")]
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 
 #[cfg(feature = "cloud")]
 use crate::commands::{
@@ -243,21 +243,30 @@ pub(crate) fn tick_cloud_watchers(
         if hosts_changed {
             let _ = watcher_app.emit("connected-hosts-updated", ());
         }
-        if tick.is_multiple_of(4) {
-            let expired = st
-                .cloud
-                .handle
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|h| h.is_auth_expired()))
-                .unwrap_or(false);
-            if expired {
-                force_sign_out_state(st, "cloud_remote_signout");
-                let _ = watcher_app.emit(
-                    "account-remotely-signed-out",
-                    serde_json::json!({ "by": "cloud" }),
-                );
-            }
+        if tick.is_multiple_of(4)
+            && kuku_remote_backend::ops::cloud_session_needs_maintenance(st)
+            && let Some(maint_guard) = st.cloud.try_begin_session_maintenance()
+        {
+            let app_for_maint = watcher_app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _guard = maint_guard;
+                let Some(st) = app_for_maint.try_state::<RemoteAppState>() else {
+                    return;
+                };
+                match kuku_remote_backend::ops::maintain_cloud_session_health(&st).await {
+                    kuku_remote_backend::ops::CloudSessionHealthAction::Refreshed(acc) => {
+                        let _ = app_for_maint.emit("account-profile-updated", &acc);
+                    }
+                    kuku_remote_backend::ops::CloudSessionHealthAction::SignedOut(_) => {
+                        let _ = app_for_maint.emit(
+                            "account-remotely-signed-out",
+                            serde_json::json!({ "by": "cloud" }),
+                        );
+                    }
+                    kuku_remote_backend::ops::CloudSessionHealthAction::Unchanged
+                    | kuku_remote_backend::ops::CloudSessionHealthAction::TransientFailure(_) => {}
+                }
+            });
         }
     }
 

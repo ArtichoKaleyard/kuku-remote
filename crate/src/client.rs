@@ -7437,6 +7437,16 @@ impl KrpRemoteClient {
         }
     }
 
+    pub async fn set_lock_on_disconnect(&self, enabled: bool) -> Result<(), String> {
+        match self
+            .call_rpc(KrpRpcRequest::SetLockOnDisconnect { enabled }, 5)
+            .await?
+        {
+            KrpRpcMessage::ActionOk { .. } => Ok(()),
+            other => Err(format!("unexpected SetLockOnDisconnect reply: {other:?}")),
+        }
+    }
+
     pub fn send_text_commit(&self, text: &str) -> Result<(), String> {
         if text.is_empty() {
             return Ok(());

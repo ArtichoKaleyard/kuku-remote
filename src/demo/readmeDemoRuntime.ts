@@ -1478,6 +1478,16 @@ export async function demoInvoke<T>(
         detail: "Demo mode",
       } satisfies LinuxPreloginStatus as unknown as T;
 
+    case "set_linux_close_portal_on_idle":
+      agentStatusState = {
+        ...agentStatusState,
+        linux_close_portal_on_idle: Boolean(args.enabled),
+      };
+      return { ...agentStatusState } as unknown as T;
+
+    case "set_native_system_key_capture":
+      return false as unknown as T;
+
     case "reset_linux_wayland_portal_token":
       return {
         supported: true,

@@ -251,6 +251,23 @@ impl KuKuLiteApp {
             }
             LiteMsg::AccountUpdated(Err(err)) => self.state.toast(err, true),
             #[cfg(feature = "cloud")]
+            LiteMsg::SessionSignedOutRemotely(signed_out) => {
+                self.state.account = signed_out;
+                self.state.mesh_nodes.clear();
+                if let Some(prev) = self.state.active_remote.take() {
+                    prev.shutdown();
+                }
+                self.state.toast(
+                    self.state.lang.pick(
+                        "当前设备已被移出账号，登录状态已失效",
+                        "This device was signed out remotely",
+                    ),
+                    true,
+                );
+            }
+            #[cfg(feature = "cloud")]
+            LiteMsg::SessionMaintenanceIdle => {}
+            #[cfg(feature = "cloud")]
             LiteMsg::MeshNodes(Ok(nodes)) => self.state.mesh_nodes = nodes,
             #[cfg(feature = "cloud")]
             LiteMsg::MeshNodes(Err(err)) => {
@@ -405,8 +422,8 @@ impl KuKuLiteApp {
                         } else {
                             let msg = if p.platform == "linux" {
                                 lang.pick(
-                                    "辅助输入权限未就绪：Portal 不可用或未授权输入；请将用户加入 input 组 (sudo usermod -aG input $USER) 并配置 Root DRM 预登录服务",
-                                    "Input control unavailable: RemoteDesktop Portal declined or unavailable; add user to input group (sudo usermod -aG input $USER) and configure the Root DRM pre-login service",
+                                    "辅助输入权限未就绪：Wayland 请点击授权 RemoteDesktop Portal，或安装隔离的 Root DRM/KMS 系统级守护服务（无需加入 input 组）",
+                                    "Input control unavailable: authorize Wayland RemoteDesktop Portal or install the isolated Root DRM/KMS systemd service (no input group needed)",
                                 )
                             } else {
                                 lang.pick(
@@ -429,8 +446,8 @@ impl KuKuLiteApp {
                         } else if p.screen_capture_granted {
                             self.state.toast(
                                 lang.pick(
-                                    "录屏已就绪，但辅助输入权限未就绪：请将用户加入 input 组并配置 Root DRM 预登录服务",
-                                    "Screen ready, but input control unavailable: add user to input group and configure the Root DRM pre-login service",
+                                    "录屏已就绪，但辅助输入权限未就绪：请授权 Wayland RemoteDesktop Portal，或安装隔离的 Root DRM/KMS 系统级守护服务（无需加入 input 组）",
+                                    "Screen ready, but input control unavailable: authorize Wayland RemoteDesktop Portal or install the isolated Root DRM/KMS systemd service (no input group needed)",
                                 ),
                                 true,
                             );
@@ -1737,30 +1754,26 @@ impl App for KuKuLiteApp {
             self.last_tick_refresh_ms = now;
             #[cfg(feature = "cloud")]
             {
-                let auth_expired = self
-                    .state
-                    .backend
-                    .cloud
-                    .handle
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|h| h.is_auth_expired()))
-                    .unwrap_or(false);
-                if auth_expired {
-                    let signed_out =
-                        ops::force_sign_out_state(&self.state.backend, "cloud_remote_signout");
-                    self.state.account = signed_out;
-                    self.state.mesh_nodes.clear();
-                    if let Some(prev) = self.state.active_remote.take() {
-                        prev.shutdown();
-                    }
-                    self.state.toast(
-                        self.state.lang.pick(
-                            "当前设备已被移出账号，登录状态已失效",
-                            "This device was signed out remotely",
-                        ),
-                        true,
-                    );
+                if ops::cloud_session_needs_maintenance(&self.state.backend)
+                    && let Some(maint_guard) =
+                        self.state.backend.cloud.try_begin_session_maintenance()
+                {
+                    let b = std::sync::Arc::clone(&self.state.backend);
+                    self.state.spawn_backend(async move {
+                        let _guard = maint_guard;
+                        match ops::maintain_cloud_session_health(&b).await {
+                            ops::CloudSessionHealthAction::Refreshed(acc) => {
+                                LiteMsg::AccountUpdated(Ok(acc))
+                            }
+                            ops::CloudSessionHealthAction::SignedOut(acc) => {
+                                LiteMsg::SessionSignedOutRemotely(acc)
+                            }
+                            ops::CloudSessionHealthAction::Unchanged
+                            | ops::CloudSessionHealthAction::TransientFailure(_) => {
+                                LiteMsg::SessionMaintenanceIdle
+                            }
+                        }
+                    });
                 }
                 let prev_cloud_online = self.state.account.cloud_online;
                 self.state.account = ops::get_account_session(&self.state.backend);
@@ -2429,10 +2442,6 @@ fn main() -> Result<(), cpui::Error> {
 
     kuku_remote_backend::desktop_host::init_process_dpi_awareness();
     kuku_remote_backend::desktop_host::startup_recover_host_cursor_cloak();
-    #[cfg(target_os = "windows")]
-    if !kuku_remote::portable::is_portable_mode() {
-        kuku_remote_backend::win_service::notify_prelogin_agent_yield_on_windows();
-    }
     #[cfg(target_os = "linux")]
     if !kuku_remote::portable::is_portable_mode() {
         kuku_remote_backend::linux_service::notify_prelogin_service_user_gui_ready(&data_dir);
@@ -2487,6 +2496,10 @@ fn main() -> Result<(), cpui::Error> {
     backend.set_ui_port(Arc::clone(&dyn_ui));
     backend.agent_backend.attach_ui_port(dyn_ui);
 
+    #[cfg(target_os = "windows")]
+    if !kuku_remote::portable::is_portable_mode() {
+        kuku_remote_backend::win_service::notify_prelogin_agent_yield_on_windows();
+    }
     if kuku_remote::portable::portable_allow_host_mode() {
         ops::try_auto_restore_agent_hosting(&backend);
     }

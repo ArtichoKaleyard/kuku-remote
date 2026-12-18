@@ -4851,11 +4851,13 @@ pub fn set_native_system_key_capture(
     window: tauri::WebviewWindow,
     enabled: bool,
     reason: Option<String>,
+    capture_bare_modifiers: Option<bool>,
 ) -> Result<bool, String> {
-    crate::system_key_hook::set_system_key_capture_with_reason(
+    crate::system_key_hook::set_system_key_capture_with_options(
         &window,
         enabled,
         reason.as_deref(),
+        capture_bare_modifiers.unwrap_or(false),
     )
 }
 
@@ -5029,6 +5031,16 @@ pub async fn set_remote_auto_clipboard(
 ) -> Result<(), String> {
     let client = get_client(&state, &host_id)?;
     client.set_auto_clipboard(enabled).await
+}
+
+#[tauri::command]
+pub async fn set_remote_lock_on_disconnect(
+    host_id: String,
+    enabled: bool,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    let client = get_client(&state, &host_id)?;
+    client.set_lock_on_disconnect(enabled).await
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -9092,6 +9104,17 @@ pub async fn set_linux_prefer_drm_capture(
 ) -> Result<crate::linux_service::LinuxPreloginStatus, String> {
     Box::pin(kuku_remote_backend::ops::set_linux_prefer_drm_capture(
         enabled, &state,
+    ))
+    .await
+}
+
+#[tauri::command]
+pub async fn set_linux_close_portal_on_idle(
+    enabled: bool,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::AgentHostStatusView, String> {
+    Box::pin(kuku_remote_backend::ops::set_linux_close_portal_on_idle(
+        &state, enabled,
     ))
     .await
 }

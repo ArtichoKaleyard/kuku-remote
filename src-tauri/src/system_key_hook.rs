@@ -297,6 +297,7 @@ pub(crate) struct WinSystemKeyFilter {
     pub(crate) phys_mods: u8,
     swallowed_vks: [u64; 4],
     held_vks: [u64; 4],
+    capture_bare_modifiers: bool,
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -317,7 +318,12 @@ impl WinSystemKeyFilter {
             phys_mods: 0,
             swallowed_vks: [0; 4],
             held_vks: [0; 4],
+            capture_bare_modifiers: false,
         }
+    }
+
+    pub(crate) fn set_capture_bare_modifiers(&mut self, enabled: bool) {
+        self.capture_bare_modifiers = enabled;
     }
 
     pub(crate) fn reset(&mut self) {
@@ -356,7 +362,7 @@ impl WinSystemKeyFilter {
                 Self::clear_bit(&mut self.held_vks, vk);
             }
         }
-        if !self.has_any_swallowed() {
+        if !self.has_any_swallowed() && !self.capture_bare_modifiers {
             const PASSIVE_MASK: u8 = MOD_LCTRL | MOD_RCTRL | MOD_LSHIFT | MOD_RSHIFT;
             let passive_up = os_mods & PASSIVE_MASK;
             self.phys_mods |= passive_up;
@@ -471,13 +477,16 @@ impl WinSystemKeyFilter {
     }
 
     #[inline]
-    fn is_system_chord(canon_vk: u32, mods: u8) -> bool {
+    fn is_system_chord(canon_vk: u32, mods: u8, capture_bare_modifiers: bool) -> bool {
         let any_win = (mods & (MOD_LWIN | MOD_RWIN)) != 0;
         let any_alt = (mods & (MOD_LALT | MOD_RALT)) != 0;
         let any_ctrl = (mods & (MOD_LCTRL | MOD_RCTRL)) != 0;
+        let bare_ctrl_or_shift_or_caps =
+            capture_bare_modifiers && matches!(canon_vk, 0xA0..=0xA3 | 0x10 | 0x11 | 0x14);
         matches!(canon_vk, 0x5B | 0x5C | 0xA4 | 0xA5 | 0x2C | 0x70..=0x7B)
             || any_win
             || any_alt
+            || bare_ctrl_or_shift_or_caps
             || (any_ctrl && !Self::is_modifier_vk(canon_vk))
     }
 
@@ -502,7 +511,7 @@ impl WinSystemKeyFilter {
             return false;
         }
         let next_mods = self.phys_mods | modifier_bit_for_vk(canon_vk, scan_code, flags);
-        was_swallowed || Self::is_system_chord(canon_vk, next_mods)
+        was_swallowed || Self::is_system_chord(canon_vk, next_mods, self.capture_bare_modifiers)
     }
 
     /// Evaluates an incoming `WH_KEYBOARD_LL` event and returns:
@@ -567,7 +576,8 @@ impl WinSystemKeyFilter {
             return (false, None);
         };
 
-        let should_swallow = was_swallowed || Self::is_system_chord(canon_vk, next_mods);
+        let should_swallow = was_swallowed
+            || Self::is_system_chord(canon_vk, next_mods, self.capture_bare_modifiers);
 
         self.phys_mods = next_mods;
         if should_swallow {
@@ -858,6 +868,7 @@ mod imp {
     }
 
     static ARMED_COUNT: AtomicUsize = AtomicUsize::new(0);
+    static CAPTURE_BARE_MODIFIERS: AtomicBool = AtomicBool::new(false);
     static LAST_ACTIVE_TOP_HWND: AtomicIsize = AtomicIsize::new(0);
     static ARMED_TOP_HWNDS: [AtomicIsize; MAX_ARMED_WINDOWS] = [
         AtomicIsize::new(0),
@@ -877,9 +888,28 @@ mod imp {
         AtomicIsize::new(0),
         AtomicIsize::new(0),
     ];
+    static ARMED_BARE_MODIFIERS: [AtomicBool; MAX_ARMED_WINDOWS] = [
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+        AtomicBool::new(false),
+    ];
 
     static ARMED_WINDOWS: OnceLock<Mutex<HashMap<String, (isize, tauri::WebviewWindow)>>> =
         OnceLock::new();
+    static ARMED_BARE_FLAGS: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
     /// Retains `(window_label -> (top_hwnd, window))` until `clear_window_capture` so synthetic
     /// key-up releases drained when disarming the hook still reach the webview reliably.
     static RELEASE_FALLBACK_WINDOWS: OnceLock<
@@ -1292,6 +1322,20 @@ mod imp {
         ARMED_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
+    fn armed_bare_flags_map() -> &'static Mutex<HashMap<String, bool>> {
+        ARMED_BARE_FLAGS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    #[inline]
+    fn capture_bare_modifiers_for_hwnd(hwnd: isize) -> bool {
+        for (idx, slot) in ARMED_TOP_HWNDS.iter().enumerate() {
+            if slot.load(Ordering::Acquire) == hwnd {
+                return ARMED_BARE_MODIFIERS[idx].load(Ordering::Acquire);
+            }
+        }
+        CAPTURE_BARE_MODIFIERS.load(Ordering::Acquire)
+    }
+
     fn release_fallback_windows_map()
     -> &'static Mutex<HashMap<String, (isize, tauri::WebviewWindow)>> {
         RELEASE_FALLBACK_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1569,8 +1613,10 @@ mod imp {
             }
         }
 
+        let bare_mods = fg_hwnd.is_some_and(capture_bare_modifiers_for_hwnd);
         let (swallow, emit_opt) = unsafe {
             let filter = &mut *ptr::addr_of_mut!(THREAD_LOCAL_FILTER);
+            filter.set_capture_bare_modifiers(bare_mods);
             if fg_hwnd.is_some() {
                 sync_unswallowed_os_modifiers(filter);
             }
@@ -1891,6 +1937,7 @@ mod imp {
                             let filter = &mut *ptr::addr_of_mut!(THREAD_LOCAL_FILTER);
                             emit_drained_swallowed_releases(filter);
                             filter.reset();
+                            filter.set_capture_bare_modifiers(false);
                         }
                         continue;
                     }
@@ -2052,16 +2099,28 @@ mod imp {
     fn refresh_atomic_armed_hwnds_locked(
         map: &HashMap<String, (isize, tauri::WebviewWindow)>,
     ) -> usize {
+        let bare_guard = armed_bare_flags_map().lock().ok();
         let mut idx = 0usize;
-        for &(hwnd, _) in map.values() {
+        let mut any_bare = false;
+        for (lbl, &(hwnd, _)) in map.iter() {
             if hwnd != 0 && idx < MAX_ARMED_WINDOWS {
+                let bare = bare_guard
+                    .as_ref()
+                    .and_then(|g| g.get(lbl).copied())
+                    .unwrap_or(false);
+                any_bare |= bare;
                 ARMED_TOP_HWNDS[idx].store(hwnd, Ordering::Release);
+                ARMED_BARE_MODIFIERS[idx].store(bare, Ordering::Release);
                 idx += 1;
             }
         }
         for slot in &ARMED_TOP_HWNDS[idx..] {
             slot.store(0, Ordering::Release);
         }
+        for slot in &ARMED_BARE_MODIFIERS[idx..] {
+            slot.store(false, Ordering::Release);
+        }
+        CAPTURE_BARE_MODIFIERS.store(any_bare && idx > 0, Ordering::Release);
         ARMED_COUNT.store(idx, Ordering::Release);
         idx
     }
@@ -2070,6 +2129,7 @@ mod imp {
         window: &tauri::WebviewWindow,
         enabled: bool,
         reason: Option<&str>,
+        capture_bare_modifiers: bool,
     ) -> Result<bool, String> {
         if cfg!(test) {
             return Ok(enabled);
@@ -2095,12 +2155,20 @@ mod imp {
                     return Ok(false);
                 };
                 map.insert(label.clone(), (top_hwnd, window.clone()));
+                if let Ok(mut bare_map) = armed_bare_flags_map().lock() {
+                    bare_map.insert(label.clone(), capture_bare_modifiers);
+                }
                 if let Ok(mut fb) = release_fallback_windows_map().lock() {
                     fb.insert(label, (top_hwnd, window.clone()));
                 }
                 armed_hwnd = Some(top_hwnd);
-            } else if let Some((old_hwnd, _)) = map.remove(&label) {
-                removed = Some(old_hwnd);
+            } else {
+                if let Ok(mut bare_map) = armed_bare_flags_map().lock() {
+                    bare_map.remove(&label);
+                }
+                if let Some((old_hwnd, _)) = map.remove(&label) {
+                    removed = Some(old_hwnd);
+                }
             }
             (
                 existed,
@@ -2232,6 +2300,9 @@ mod imp {
             let Ok(mut map) = armed_windows_map().lock() else {
                 return;
             };
+            if let Ok(mut bare_map) = armed_bare_flags_map().lock() {
+                bare_map.remove(trimmed);
+            }
             let armed_entry = map.remove(trimmed);
             let fb_entry = release_fallback_windows_map()
                 .lock()
@@ -2428,6 +2499,7 @@ pub(crate) struct MacSystemKeyFilter {
     pub(crate) phys_mods: u8,
     swallowed_kcs: [u64; 4],
     held_kcs: [u64; 4],
+    capture_bare_modifiers: bool,
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -2437,7 +2509,12 @@ impl MacSystemKeyFilter {
             phys_mods: 0,
             swallowed_kcs: [0; 4],
             held_kcs: [0; 4],
+            capture_bare_modifiers: false,
         }
+    }
+
+    pub(crate) fn set_capture_bare_modifiers(&mut self, enabled: bool) {
+        self.capture_bare_modifiers = enabled;
     }
 
     pub(crate) fn reset(&mut self) {
@@ -2570,6 +2647,14 @@ impl MacSystemKeyFilter {
         if keycode >= 256 {
             return (false, None);
         }
+        // Physical CapsLock on macOS fires one `kCGEventFlagsChanged` toggle per tap; when strict
+        // passthrough is armed while focused, swallow it before WindowServer toggles local CapsLock
+        // and emit a synthetic press+release pair (see `on_mac_key_hook`).
+        if keycode == 0x39 && stage_focused && self.capture_bare_modifiers {
+            Self::clear_bit(&mut self.held_kcs, 0x39);
+            Self::clear_bit(&mut self.swallowed_kcs, 0x39);
+            return (true, Some(("CapsLock", false, self.phys_mods)));
+        }
         let kc = keycode as usize;
         let mod_bit = modifier_bit_for_macos_keycode(keycode);
         let was_held = Self::is_bit_set(&self.held_kcs, kc);
@@ -2619,8 +2704,11 @@ impl MacSystemKeyFilter {
         let any_cmd = (next_mods & (MOD_LMETA_ALIAS | MOD_RMETA_ALIAS)) != 0;
         let any_ctrl = (next_mods & (MOD_LCTRL | MOD_RCTRL)) != 0;
         let any_alt = (next_mods & (MOD_LALT | MOD_RALT)) != 0;
+        let bare_ctrl_or_shift =
+            self.capture_bare_modifiers && matches!(keycode, 0x3B | 0x3E | 0x38 | 0x3C);
 
         let should_swallow = was_swallowed
+            || bare_ctrl_or_shift
             || matches!(
                 keycode,
                 0x36
@@ -2703,6 +2791,7 @@ mod imp {
         window: tauri::WebviewWindow,
         sys_keys: bool,
         trackpad: bool,
+        bare_modifiers: bool,
     }
 
     enum MacEmitEvent {
@@ -2825,14 +2914,33 @@ mod imp {
                 });
             }
             if let Some((code, repeat, mods)) = emit_opt {
-                let _ = tx.try_send(MacEmitEvent::Key {
-                    ns_win: ns_window_ptr,
-                    code,
-                    down: is_down != 0,
-                    repeat,
-                    mods,
-                    caps_lock,
-                });
+                if mac_keycode == 0x39 && code == "CapsLock" {
+                    let _ = tx.try_send(MacEmitEvent::Key {
+                        ns_win: ns_window_ptr,
+                        code,
+                        down: true,
+                        repeat: false,
+                        mods,
+                        caps_lock,
+                    });
+                    let _ = tx.try_send(MacEmitEvent::Key {
+                        ns_win: ns_window_ptr,
+                        code,
+                        down: false,
+                        repeat: false,
+                        mods,
+                        caps_lock,
+                    });
+                } else {
+                    let _ = tx.try_send(MacEmitEvent::Key {
+                        ns_win: ns_window_ptr,
+                        code,
+                        down: is_down != 0,
+                        repeat,
+                        mods,
+                        caps_lock,
+                    });
+                }
             }
         }
         i32::from(swallow)
@@ -3008,6 +3116,7 @@ mod imp {
         window: &tauri::WebviewWindow,
         sys_keys_patch: Option<bool>,
         trackpad_patch: Option<bool>,
+        bare_modifiers_patch: Option<bool>,
     ) -> Result<bool, String> {
         if cfg!(test) {
             return Ok(sys_keys_patch.or(trackpad_patch).unwrap_or(false));
@@ -3019,14 +3128,20 @@ mod imp {
         ensure_mac_input_bridge_started();
 
         let label = window.label().to_owned();
-        let (was_sys_keys, sys_keys, trackpad, remaining_sys) = {
+        let (was_sys_keys, sys_keys, trackpad, bare_modifiers, remaining_sys) = {
             let mut map = mac_windows_map()
                 .lock()
                 .map_err(|_| "mac_windows_map poisoned".to_owned())?;
             let cur_sys = map.get(&label).is_some_and(|e| e.sys_keys);
             let cur_tp = map.get(&label).is_some_and(|e| e.trackpad);
+            let cur_bare = map.get(&label).is_some_and(|e| e.bare_modifiers);
             let next_sys = sys_keys_patch.unwrap_or(cur_sys);
             let next_tp = trackpad_patch.unwrap_or(cur_tp);
+            let next_bare = if next_sys {
+                bare_modifiers_patch.unwrap_or(cur_bare)
+            } else {
+                false
+            };
             if !next_sys && !next_tp {
                 map.remove(&label);
             } else {
@@ -3037,34 +3152,34 @@ mod imp {
                         window: window.clone(),
                         sys_keys: next_sys,
                         trackpad: next_tp,
+                        bare_modifiers: next_bare,
                     },
                 );
             }
             let rem_sys = map.values().filter(|e| e.sys_keys).count();
-            (cur_sys, next_sys, next_tp, rem_sys)
+            (cur_sys, next_sys, next_tp, next_bare, rem_sys)
         };
 
-        if was_sys_keys
-            && !sys_keys
-            && remaining_sys == 0
-            && let Ok(mut filter) = mac_key_filter().lock()
-        {
-            let releases = filter.drain_swallowed_releases();
-            if !releases.is_empty()
-                && let Some(tx) = MAC_EMIT_TX.get()
-            {
-                for (code, mods) in releases {
-                    let _ = tx.try_send(MacEmitEvent::DirectKey {
-                        label: label.clone(),
-                        window: Box::new(window.clone()),
-                        code,
-                        down: false,
-                        repeat: false,
-                        mods,
-                        caps_lock: false,
-                    });
+        if let Ok(mut filter) = mac_key_filter().lock() {
+            if was_sys_keys && !sys_keys && remaining_sys == 0 {
+                let releases = filter.drain_swallowed_releases();
+                if !releases.is_empty()
+                    && let Some(tx) = MAC_EMIT_TX.get()
+                {
+                    for (code, mods) in releases {
+                        let _ = tx.try_send(MacEmitEvent::DirectKey {
+                            label: label.clone(),
+                            window: Box::new(window.clone()),
+                            code,
+                            down: false,
+                            repeat: false,
+                            mods,
+                            caps_lock: false,
+                        });
+                    }
                 }
             }
+            filter.set_capture_bare_modifiers(sys_keys && bare_modifiers);
         }
 
         unsafe {
@@ -3080,26 +3195,33 @@ mod imp {
         window: &tauri::WebviewWindow,
         enabled: bool,
         _reason: Option<&str>,
+        capture_bare_modifiers: bool,
     ) -> Result<bool, String> {
-        update_window_flags(window, Some(enabled), None)
+        update_window_flags(window, Some(enabled), None, Some(enabled && capture_bare_modifiers))
     }
 
     pub fn set_trackpad_capture(
         window: &tauri::WebviewWindow,
         enabled: bool,
     ) -> Result<bool, String> {
-        update_window_flags(window, None, Some(enabled))
+        update_window_flags(window, None, Some(enabled), None)
     }
 
     pub fn on_window_focused(window_label: &str) {
         if cfg!(test) {
             return;
         }
-        let ns_win = mac_windows_map()
+        let (ns_win, bare_modifiers) = mac_windows_map()
             .lock()
             .ok()
-            .and_then(|map| map.get(window_label.trim()).map(|entry| entry.ns_win))
-            .unwrap_or(0);
+            .and_then(|map| {
+                map.get(window_label.trim())
+                    .map(|entry| (entry.ns_win, entry.sys_keys && entry.bare_modifiers))
+            })
+            .unwrap_or((0, false));
+        if let Ok(mut filter) = mac_key_filter().lock() {
+            filter.set_capture_bare_modifiers(bare_modifiers);
+        }
         unsafe {
             kuku_macos_refresh_window_focus(ns_win);
         }
@@ -3133,6 +3255,7 @@ mod imp {
                 && remaining_sys == 0
                 && let Ok(mut filter) = mac_key_filter().lock()
             {
+                filter.set_capture_bare_modifiers(false);
                 let releases = filter.drain_swallowed_releases();
                 if !releases.is_empty()
                     && let Some(tx) = MAC_EMIT_TX.get()
@@ -3170,6 +3293,7 @@ mod imp {
         _window: &tauri::WebviewWindow,
         enabled: bool,
         _reason: Option<&str>,
+        _capture_bare_modifiers: bool,
     ) -> Result<bool, String> {
         if !cfg!(test) {
             unsafe {
@@ -3215,6 +3339,7 @@ mod imp {
         window: &tauri::WebviewWindow,
         enabled: bool,
         _reason: Option<&str>,
+        _capture_bare_modifiers: bool,
     ) -> Result<bool, String> {
         let _ = (window, enabled);
         Ok(false)
@@ -3248,7 +3373,7 @@ pub fn set_system_key_capture(
     window: &tauri::WebviewWindow,
     enabled: bool,
 ) -> Result<bool, String> {
-    imp::set_system_key_capture(window, enabled, None)
+    set_system_key_capture_with_options(window, enabled, None, false)
 }
 
 /// Same as [`set_system_key_capture`], with an optional telemetry/refresh `reason`
@@ -3258,7 +3383,19 @@ pub fn set_system_key_capture_with_reason(
     enabled: bool,
     reason: Option<&str>,
 ) -> Result<bool, String> {
-    imp::set_system_key_capture(window, enabled, reason)
+    set_system_key_capture_with_options(window, enabled, reason, false)
+}
+
+/// Same as [`set_system_key_capture_with_reason`], with `capture_bare_modifiers` to also
+/// intercept bare `Ctrl` / `Shift` presses on Windows (`WH_KEYBOARD_LL`) so local utilities
+/// cannot react to double-tap `Ctrl` while the remote stage is focused.
+pub fn set_system_key_capture_with_options(
+    window: &tauri::WebviewWindow,
+    enabled: bool,
+    reason: Option<&str>,
+    capture_bare_modifiers: bool,
+) -> Result<bool, String> {
+    imp::set_system_key_capture(window, enabled, reason, capture_bare_modifiers)
 }
 
 /// Arms (`enabled == true`) or disarms (`enabled == false`) native trackpad multi-touch gesture &
@@ -3919,5 +4056,130 @@ mod tests {
         assert!(det.observe(4, true, true, 12));
         // Subsequent zero-delta leaks do not re-emit.
         assert!(!det.observe(4, true, true, 12));
+    }
+
+    #[test]
+    fn win_capture_bare_modifiers_option_controls_ctrl_and_shift_interception() {
+        // Default (`capture_bare_modifiers == false`) lets bare Ctrl, Shift, and CapsLock pass through locally.
+        let mut f = WinSystemKeyFilter::new();
+        assert!(!f.is_system_key_candidate(0xA2, 0x1D, 0, 0));
+        assert!(!f.is_system_key_candidate(0xA3, 0x1D, LLKHF_EXTENDED, 0));
+        assert!(!f.is_system_key_candidate(0xA0, 0x2A, 0, 0));
+        assert!(!f.is_system_key_candidate(0xA1, 0x36, 0, 0));
+        assert!(!f.is_system_key_candidate(0x14, 0x3A, 0, 0));
+        assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, false, true), (false, None));
+        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0xA0, 0x2A, 0, 0, false, true), (false, None));
+        assert_eq!(f.process_key(0x14, 0x3A, 0, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0x14, 0x3A, 0, 0, false, true), (false, None));
+        assert!(!f.has_any_swallowed());
+
+        // With `capture_bare_modifiers == true`, bare Left/Right Ctrl, Shift & CapsLock are swallowed down+up.
+        f.set_capture_bare_modifiers(true);
+        assert!(f.is_system_key_candidate(0xA2, 0x1D, 0, 0));
+        assert!(f.is_system_key_candidate(0xA3, 0x1D, LLKHF_EXTENDED, 0));
+        assert!(f.is_system_key_candidate(0xA0, 0x2A, 0, 0));
+        assert!(f.is_system_key_candidate(0xA1, 0x36, 0, 0));
+        assert!(f.is_system_key_candidate(0x14, 0x3A, 0, 0));
+
+        assert_eq!(
+            f.process_key(0x14, 0x3A, 0, 0, true, true),
+            (true, Some(("CapsLock", false, 0)))
+        );
+        assert_eq!(
+            f.process_key(0x14, 0x3A, 0, 0, false, true),
+            (true, Some(("CapsLock", false, 0)))
+        );
+
+        assert_eq!(
+            f.process_key(0xA2, 0x1D, 0, 0, true, true),
+            (true, Some(("ControlLeft", false, MOD_LCTRL)))
+        );
+        assert_eq!(
+            f.process_key(0xA2, 0x1D, 0, 0, false, true),
+            (true, Some(("ControlLeft", false, 0)))
+        );
+
+        assert_eq!(
+            f.process_key(0xA3, 0x1D, LLKHF_EXTENDED, 0, true, true),
+            (true, Some(("ControlRight", false, MOD_RCTRL)))
+        );
+        assert_eq!(
+            f.process_key(0xA3, 0x1D, LLKHF_EXTENDED, 0, false, true),
+            (true, Some(("ControlRight", false, 0)))
+        );
+
+        assert_eq!(
+            f.process_key(0xA0, 0x2A, 0, 0, true, true),
+            (true, Some(("ShiftLeft", false, MOD_LSHIFT)))
+        );
+        assert_eq!(
+            f.process_key(0xA0, 0x2A, 0, 0, false, true),
+            (true, Some(("ShiftLeft", false, 0)))
+        );
+
+        assert_eq!(
+            f.process_key(0xA1, 0x36, 0, 0, true, true),
+            (true, Some(("ShiftRight", false, MOD_RSHIFT)))
+        );
+        assert_eq!(
+            f.process_key(0xA1, 0x36, 0, 0, false, true),
+            (true, Some(("ShiftRight", false, 0)))
+        );
+        assert!(!f.has_any_swallowed());
+
+        // Stale GetAsyncKeyState after a swallowed release must NOT resurrect MOD_LCTRL or break next press.
+        f.reconcile_os_modifiers(MOD_LCTRL);
+        assert_eq!(f.phys_mods, 0);
+        assert_eq!(f.process_key(0x46, 0x21, 0, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0x46, 0x21, 0, 0, false, true), (false, None));
+
+        // Key held before focus entry (`stage_focused == false`) must NOT swallow mid-hold repeats.
+        assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, true, false), (false, None));
+        assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, true, true), (false, None));
+        assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, false, true), (false, None));
+        assert!(!f.has_any_swallowed());
+        assert_eq!(f.phys_mods, 0);
+    }
+
+    #[test]
+    fn mac_capture_bare_modifiers_option_controls_ctrl_shift_and_capslock_passthrough() {
+        let mut f = MacSystemKeyFilter::new();
+        // Default: bare ControlLeft (0x3B), ShiftLeft (0x38), and CapsLock (0x39) pass through locally.
+        assert_eq!(f.process_key(0x3B, 0x0004_0000, true, false, true), (false, None));
+        assert_eq!(f.process_key(0x3B, 0, false, false, true), (false, None));
+        assert_eq!(f.process_key(0x38, 0x0002_0000, true, false, true), (false, None));
+        assert_eq!(f.process_key(0x38, 0, false, false, true), (false, None));
+        assert_eq!(f.process_key(0x39, 0x0001_0000, true, false, true), (false, None));
+        assert!(!f.has_any_swallowed());
+
+        // Enabled: bare Ctrl, Shift, and CapsLock are swallowed and forwarded.
+        f.set_capture_bare_modifiers(true);
+        assert_eq!(
+            f.process_key(0x3B, 0x0004_0000, true, false, true),
+            (true, Some(("ControlLeft", false, MOD_LCTRL)))
+        );
+        assert_eq!(
+            f.process_key(0x3B, 0, false, false, true),
+            (true, Some(("ControlLeft", false, 0)))
+        );
+        assert_eq!(
+            f.process_key(0x38, 0x0002_0000, true, false, true),
+            (true, Some(("ShiftLeft", false, MOD_LSHIFT)))
+        );
+        assert_eq!(
+            f.process_key(0x38, 0, false, false, true),
+            (true, Some(("ShiftLeft", false, 0)))
+        );
+        assert_eq!(
+            f.process_key(0x39, 0x0001_0000, true, false, true),
+            (true, Some(("CapsLock", false, 0)))
+        );
+        assert_eq!(
+            f.process_key(0x39, 0, false, false, true),
+            (true, Some(("CapsLock", false, 0)))
+        );
+        assert!(!f.has_any_swallowed());
     }
 }

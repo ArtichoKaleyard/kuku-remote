@@ -7,8 +7,19 @@ export const FORCE_OFFICIAL_UPDATE_EVENT = "kuku:force-official-update";
 
 let lastForceUpdateDispatchMs = 0;
 
+function isTargetHostOfficialRelayUpdateError(err: unknown): boolean {
+  const raw = String(err ?? "");
+  return (
+    /OFFICIAL_CLIENT_REQUIRED_FOR_CN_RELAY/i.test(raw) &&
+    /\u76ee\u6807\u88ab\u63a7\u7aef|host_tier_below_cn_threshold|host_oracle_flagged/i.test(raw)
+  );
+}
+
 export function isForceOfficialUpdateError(err: unknown): boolean {
   const raw = String(err ?? "");
+  if (isTargetHostOfficialRelayUpdateError(raw)) {
+    return false;
+  }
   return /OFFICIAL_CLIENT_REQUIRED|UNOFFICIAL_MOBILE_BLOCKED|LEGACY_MOBILE_DISABLED|MOBILE_VERSION_TOO_OLD|unofficial_client_disconnected|CLIENT_UPDATE_REQUIRED/i.test(
     raw
   );
@@ -167,6 +178,13 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   }
   if (/MOBILE_CROSS_ACCOUNT_FORBIDDEN/i.test(raw)) {
     return t("errors.mobileCrossAccountForbidden");
+  }
+  if (isTargetHostOfficialRelayUpdateError(raw)) {
+    return t("errors.targetHostOfficialUpdateRequired");
+  }
+  if (/OFFICIAL_CLIENT_REQUIRED_FOR_CN_RELAY/i.test(raw)) {
+    triggerForceOfficialUpdateModal();
+    return t("errors.controllerOfficialUpdateRequiredForCnRelay");
   }
   if (isForceOfficialUpdateError(raw)) {
     triggerForceOfficialUpdateModal();

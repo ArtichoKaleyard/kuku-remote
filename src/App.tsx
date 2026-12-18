@@ -791,7 +791,7 @@ export default function App() {
   const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
   const [localAvatar, setLocalAvatar] = useState<string>(() => loadLocalAvatar());
   const [authMode, setAuthMode] = useState<"qr" | "login" | "register">(() =>
-    isMobileClient() ? "login" : "qr"
+    isNativeMobilePlatform() ? "login" : "qr"
   );
   const [qrScannerOpen, setQrScannerOpen] = useState(false);
   const [appLockConfig, setAppLockConfig] = useState<AppLockConfig>(() => loadAppLockConfig());
@@ -987,7 +987,10 @@ export default function App() {
     buttons: number;
   }>({ active: false, localViewX: 0, localViewY: 0, buttons: 0 });
   const wakeEdgePanRef = useRef<(() => void) | null>(null);
-  const lastSentSystemKeyGrabRef = useRef<boolean | null>(null);
+  const lastSentSystemKeyGrabRef = useRef<{
+    allowDesktopGrab: boolean;
+    captureBareModifiers: boolean;
+  } | null>(null);
   const lastLeakedWinKeyRecoverAtRef = useRef<number>(0);
   const lastSentTrackpadGrabRef = useRef<boolean | null>(null);
   const windowBlurredForGrabRef = useRef<boolean>(
@@ -1695,6 +1698,12 @@ export default function App() {
     fingerprint?: string;
     ageLabel?: string;
   } | null>(null);
+  const [pendingFileClipGuide, setPendingFileClipGuide] = useState<{
+    seq: number;
+    hostId: string;
+  } | null>(null);
+  const pendingFileSyncGuideDismissedRef = useRef<boolean>(false);
+  const lastFileClipGuideSeqRef = useRef<number>(-1);
   const lastSyncedRemoteClipSeqRef = useRef<number>(0);
   const lastSyncedRemoteClipSeqByHostRef = useRef<Map<string, number>>(new Map());
   const lastAppliedRemoteTextByHostRef = useRef<Map<string, { seq: number; hash: string }>>(
@@ -4786,6 +4795,7 @@ export default function App() {
         });
 
         let ownsAutoConnectToken = false;
+        let sawTransientOffline = false;
         try {
           if (autoConnectingIdsRef.current.has(hostId)) {
             await new Promise((r) => window.setTimeout(r, 400));
@@ -4825,6 +4835,8 @@ export default function App() {
               )
             ) {
               kickedOrPausedByHost = err;
+            } else if (/target_offline_signaling|TARGET_OFFLINE_SIGNALING/i.test(msg)) {
+              sawTransientOffline = true;
             }
             return null;
           };
@@ -4950,9 +4962,20 @@ export default function App() {
           }
         }
 
-        if (attempt >= 3 && attempt < MAX_ATTEMPTS && !cancelled) {
+        if (attempt < MAX_ATTEMPTS && !cancelled && (attempt >= 3 || sawTransientOffline)) {
           await new Promise((r) =>
-            window.setTimeout(r, attempt === 3 ? 250 : attempt <= 5 ? 500 : 1100)
+            window.setTimeout(
+              r,
+              attempt === 1
+                ? 350
+                : attempt === 2
+                ? 450
+                : attempt === 3
+                ? 250
+                : attempt <= 5
+                ? 500
+                : 1100
+            )
           );
         }
       }
@@ -5984,6 +6007,17 @@ export default function App() {
         });
 
         if (decision.action === "none") {
+          if (
+            decision.reason === "local_files_preserved" &&
+            !clipboardFileSyncEnabledRef.current &&
+            !pendingFileSyncGuideDismissedRef.current &&
+            local.seq !== lastFileClipGuideSeqRef.current
+          ) {
+            lastFileClipGuideSeqRef.current = local.seq;
+            setPendingFileClipGuide({ seq: local.seq, hostId: host.host_id });
+          } else if (decision.reason !== "local_files_preserved") {
+            setPendingFileClipGuide(null);
+          }
           if (decision.reason === "already_equal" && decision.signature) {
             lastSmartReconciledSigRef.current = decision.signature;
             if (local.kind === "text" && local.text) {
@@ -6716,6 +6750,24 @@ export default function App() {
     setPendingRemoteClipboardBanner(null);
     setPendingLocalClipboardBanner(null);
     showToast(tFuncRef.current("stage.clipboardFilePromptDisabledToast"));
+  }, [showToast]);
+
+  const handleEnableFileClipGuide = useCallback(async () => {
+    setPendingFileClipGuide(null);
+    setClipboardFileSyncEnabled(true);
+    clipboardFileSyncEnabledRef.current = true;
+    try {
+      const prefs = await remoteApi.setClipboardFileSyncEnabled(true);
+      if (typeof prefs?.clipboard_file_sync_enabled === "boolean") {
+        setClipboardFileSyncEnabled(prefs.clipboard_file_sync_enabled);
+        clipboardFileSyncEnabledRef.current = prefs.clipboard_file_sync_enabled;
+      }
+      showToast(tFuncRef.current("stage.fileClipGuideEnabledToast"));
+    } catch (err) {
+      setClipboardFileSyncEnabled(false);
+      clipboardFileSyncEnabledRef.current = false;
+      showToast(localizeRemoteError(err, tFuncRef.current));
+    }
   }, [showToast]);
 
   tFuncRef.current = t;
@@ -7600,9 +7652,14 @@ export default function App() {
           ? knownClientOs === "windows" || knownClientOs === "macos" || knownClientOs === "linux"
           : !isMobileClient();
       if (isDesktopInputClient && activeIsDesktop) {
+        const effectiveQuickExitPrefs =
+          stageShortcutPrefsRef.current.captureSystemShortcuts &&
+          stageShortcutPrefsRef.current.captureBareModifiers
+            ? { ...stageShortcutPrefsRef.current, doubleTapCtrlUnlock: false }
+            : stageShortcutPrefsRef.current;
         const quickAction = quickExitRef.current.handleKeyDown(e, {
           relativeMouseLocked: relativeMouseLockedRef.current,
-          prefs: stageShortcutPrefsRef.current,
+          prefs: effectiveQuickExitPrefs,
         });
         if (quickAction.kind === "unlock_ctrl") {
           e.preventDefault();
@@ -7718,10 +7775,17 @@ export default function App() {
 
       if (viewOnlyModeRef.current) return;
 
+      const strictPassthrough =
+        stageShortcutPrefsRef.current.captureSystemShortcuts &&
+        stageShortcutPrefsRef.current.captureBareModifiers;
       const resolvedKey = resolveKeyboardEventHid(e);
       const effCode = resolvedKey?.code ?? e.code;
       const hybridActive = isHybridMetaActive(targetNow.capabilities.node_kind);
-      const preLockFlags = activeIsDesktop ? keyboardEventLockFlags(e) : 0;
+      const preLockFlags = activeIsDesktop
+        ? strictPassthrough
+          ? keyboardEventLockFlags(e) & ~(HID_LOCK_CAPS_SYNC | HID_LOCK_CAPS_ON)
+          : keyboardEventLockFlags(e)
+        : 0;
       if (hybridActive) {
         if (
           effCode === "MetaLeft" ||
@@ -7800,7 +7864,11 @@ export default function App() {
         const rawMods = activeIsDesktop
           ? keyboardEventModifiersMask(e) | stickyMask
           : 0;
-        const lockFlags = activeIsDesktop ? keyboardEventLockFlags(e) : 0;
+        const lockFlags = activeIsDesktop
+          ? strictPassthrough
+            ? keyboardEventLockFlags(e) & ~(HID_LOCK_CAPS_SYNC | HID_LOCK_CAPS_ON)
+            : keyboardEventLockFlags(e)
+          : 0;
         const adapted = activeIsDesktop
           ? adaptHidForTargetDesktop(
               rawUsage,
@@ -7875,13 +7943,20 @@ export default function App() {
           !isLocalMacClient() &&
           typeof navigator !== "undefined" &&
           /win/i.test(`${navigator.platform || ""} ${navigator.userAgent || ""}`) &&
-          lastSentSystemKeyGrabRef.current === true &&
+          lastSentSystemKeyGrabRef.current?.allowDesktopGrab === true &&
           isLeakedWinSysKey
         ) {
           const nowRecover = performance.now();
           if (nowRecover - lastLeakedWinKeyRecoverAtRef.current >= 2000) {
             lastLeakedWinKeyRecoverAtRef.current = nowRecover;
-            void remoteApi.setNativeSystemKeyCapture(true, "leak");
+            void remoteApi.setNativeSystemKeyCapture(
+              true,
+              "leak",
+              Boolean(
+                stageShortcutPrefsRef.current.captureSystemShortcuts &&
+                  stageShortcutPrefsRef.current.captureBareModifiers
+              )
+            );
           }
         }
         void remoteApi.sendRemoteHidKey(
@@ -7957,7 +8032,12 @@ export default function App() {
           effUpCode === "OSLeft" ||
           effUpCode === "OSRight")
       ) {
-        const lockFlagsUp = activeIsDesktop ? keyboardEventLockFlags(e) : 0;
+        const lockFlagsUp = activeIsDesktop
+          ? stageShortcutPrefsRef.current.captureSystemShortcuts &&
+            stageShortcutPrefsRef.current.captureBareModifiers
+            ? keyboardEventLockFlags(e) & ~(HID_LOCK_CAPS_SYNC | HID_LOCK_CAPS_ON)
+            : keyboardEventLockFlags(e)
+          : 0;
         const hybridOutcome = hybridMetaCtrlRef.current.onMetaKeyUp(effUpCode, lockFlagsUp);
         if (hybridOutcome !== null) {
           e.preventDefault();
@@ -8020,7 +8100,12 @@ export default function App() {
               stickyMask
             )
           : 0;
-        const lockFlags = activeIsDesktop ? keyboardEventLockFlags(e) : 0;
+        const lockFlags = activeIsDesktop
+          ? stageShortcutPrefsRef.current.captureSystemShortcuts &&
+            stageShortcutPrefsRef.current.captureBareModifiers
+            ? keyboardEventLockFlags(e) & ~(HID_LOCK_CAPS_SYNC | HID_LOCK_CAPS_ON)
+            : keyboardEventLockFlags(e)
+          : 0;
         const adapted =
           rawUsage !== undefined && activeIsDesktop
             ? adaptHidForTargetDesktop(
@@ -8255,7 +8340,12 @@ export default function App() {
       }
       let lockFlags = 0;
       if (activeIsDesktop) {
-        lockFlags = HID_LOCK_CAPS_SYNC | (capsLock ? HID_LOCK_CAPS_ON : 0);
+        const strictPassthrough =
+          stageShortcutPrefsRef.current.captureSystemShortcuts &&
+          stageShortcutPrefsRef.current.captureBareModifiers;
+        if (!strictPassthrough) {
+          lockFlags = HID_LOCK_CAPS_SYNC | (capsLock ? HID_LOCK_CAPS_ON : 0);
+        }
         if (typeof numLock === "boolean") {
           lockFlags |= HID_LOCK_NUM_SYNC | (numLock ? HID_LOCK_NUM_ON : 0);
         }
@@ -8925,14 +9015,24 @@ export default function App() {
             !isEditableElement(activeEl))
       );
       const forceReason = options?.forceReason;
+      const wantBareModifiers = Boolean(
+        allowDesktopGrab && stageShortcutPrefs.captureBareModifiers
+      );
+      const prevGrab = lastSentSystemKeyGrabRef.current;
       if (
-        lastSentSystemKeyGrabRef.current !== allowDesktopGrab ||
+        !prevGrab ||
+        prevGrab.allowDesktopGrab !== allowDesktopGrab ||
+        prevGrab.captureBareModifiers !== wantBareModifiers ||
         (allowDesktopGrab && Boolean(forceReason))
       ) {
-        lastSentSystemKeyGrabRef.current = allowDesktopGrab;
+        lastSentSystemKeyGrabRef.current = {
+          allowDesktopGrab,
+          captureBareModifiers: wantBareModifiers,
+        };
         void remoteApi.setNativeSystemKeyCapture(
           allowDesktopGrab,
-          allowDesktopGrab ? forceReason : undefined
+          allowDesktopGrab ? forceReason : undefined,
+          wantBareModifiers
         );
       }
 
@@ -8959,7 +9059,8 @@ export default function App() {
     };
     const onPointerDownForGrab = () => {
       if (
-        (windowBlurredForGrabRef.current || lastSentSystemKeyGrabRef.current === false) &&
+        (windowBlurredForGrabRef.current ||
+          lastSentSystemKeyGrabRef.current?.allowDesktopGrab === false) &&
         !document.hidden
       ) {
         windowBlurredForGrabRef.current = false;
@@ -9064,6 +9165,7 @@ export default function App() {
     activeIsDesktop,
     viewOnlyMode,
     stageShortcutPrefs.captureSystemShortcuts,
+    stageShortcutPrefs.captureBareModifiers,
     stageShortcutPrefs.trackpadGesturePassthrough,
     flavorInfo?.os_platform,
     windowView.kind,
@@ -9080,7 +9182,7 @@ export default function App() {
         __KUKU_ANDROID_UI__?: { setRemoteStageCaptureActive?: (active: boolean) => void };
       };
       winAny.__KUKU_ANDROID_UI__?.setRemoteStageCaptureActive?.(false);
-      void remoteApi.setNativeSystemKeyCapture(false);
+      void remoteApi.setNativeSystemKeyCapture(false, undefined, false);
       void remoteApi.setNativeTrackpadCapture(false);
     };
   }, []);
@@ -9273,6 +9375,26 @@ export default function App() {
     activeHostConnected,
     activeSupportsHideHostCursor,
     streamShouldRun,
+  ]);
+
+  // Sync per-host lock-on-disconnect flag to the host session (silently ignored on older cores)
+  useEffect(() => {
+    if (!activeHostConnected || !activeHostId) {
+      return;
+    }
+    const isAndroidTarget =
+      activeTarget?.capabilities?.node_kind === "android_device" ||
+      (activeHost?.host_platform ?? "").toLowerCase().includes("android");
+    if (isAndroidTarget) {
+      return;
+    }
+    void remoteApi.setRemoteLockOnDisconnect(activeHostId, lockHostOnExit).catch(() => {});
+  }, [
+    activeHostConnected,
+    activeHostId,
+    activeHost?.host_platform,
+    activeTarget?.capabilities?.node_kind,
+    lockHostOnExit,
   ]);
 
   // Smart Clipboard: automatically register host-side `auto_clipboard` & reconcile timestamps on stage entry / focus / visibility
@@ -15980,7 +16102,8 @@ export default function App() {
   }, [isMobileUi, applyMobileStageOrientation]);
 
   const renderStageView = (singleWindow: boolean) => (
-    <RemoteStageView
+    <>
+      <RemoteStageView
       t={t}
       isMobile={isStageMobile}
       account={account}
@@ -16852,6 +16975,54 @@ export default function App() {
         void syncLocalClipboardBeforePaste(activeHost, activeTarget, pasteMods, true);
       }}
     />
+      {pendingFileClipGuide &&
+        !clipboardFileSyncEnabled &&
+        !pendingRemoteClipboardBanner &&
+        !pendingLocalClipboardBanner &&
+        (!pendingFileClipGuide.hostId ||
+          pendingFileClipGuide.hostId === activeHost?.host_id) && (
+          <div
+            className="kr-stage-clipboard-banner kr-kuku-floating-ctl"
+            role="status"
+            style={{
+              position: "fixed",
+              zIndex: 39,
+              bottom: isStageMobile
+                ? "calc(62px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)))"
+                : 16,
+            }}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <span className="kr-stage-clipboard-text">
+              {t("stage.fileClipGuideBanner")}
+            </span>
+            <Button
+              variant="default"
+              size="sm"
+              type="button"
+              className="kr-btn primary"
+              style={{ height: 28, minHeight: 28, fontSize: 11.5, padding: "0 10px", flexShrink: 0 }}
+              onClick={() => {
+                void handleEnableFileClipGuide();
+              }}
+            >
+              {t("stage.fileClipGuideEnableBtn")}
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              type="button"
+              style={{ height: 28, minHeight: 28, fontSize: 11, padding: "0 8px", opacity: 0.85, flexShrink: 0 }}
+              onClick={() => {
+                pendingFileSyncGuideDismissedRef.current = true;
+                setPendingFileClipGuide(null);
+              }}
+            >
+              {t("stage.fileClipGuideDismissBtn")}
+            </Button>
+          </div>
+        )}
+    </>
   );
 
   const missingMacScreenCapture = Boolean(
@@ -17598,7 +17769,7 @@ export default function App() {
           >
             <header className="flex items-center justify-between gap-3">
               <h2 id="ku-account-title" className="text-lg font-semibold">
-                {!isMobileUi && authMode === "qr" ? t("kuku.modeQrTab") :
+                {!isNativeMobilePlatform() && authMode === "qr" ? t("kuku.modeQrTab") :
                   authMode === "register" ? t("desk.accountCreate") :
                   forgotPasswordOpen ? t("app.forgotPasswordTitle") : t("desk.accountLabel")}
               </h2>
@@ -17608,7 +17779,7 @@ export default function App() {
 
             <WebLoginPersistenceToggle t={t} />
 
-            {!isMobileUi && authMode === "qr" ? (
+            {!isNativeMobilePlatform() && authMode === "qr" ? (
               <DesktopQrLoginPanel
                 t={t}
                 onSwitchOtherMethods={() => setAuthMode("login")}
@@ -17635,7 +17806,7 @@ export default function App() {
             ) : (
               <>
                 <div className="ku-auth-methods" role="group" aria-label={t("desk.accountMoreWays")}>
-                  {!isMobileUi && (
+                  {!isNativeMobilePlatform() && (
                     <Button type="button" variant="ghost" size="sm"
                       onClick={() => setAuthMode("qr")}>{t("desk.accountQR")}</Button>
                   )}
@@ -17853,7 +18024,6 @@ export default function App() {
                       <Label htmlFor="ku-auth-currentPwdInput" className="text-[13px]">{t("desk.accountCurrentPwd")}</Label>
                       <Input id="ku-auth-currentPwdInput"
                 type="password"
-                required
                 value={currentPwdInput}
                 onChange={(e) => setCurrentPwdInput(e.target.value)}
                 placeholder={t("app.currentPasswordPlaceholder")}

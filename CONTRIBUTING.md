@@ -78,6 +78,12 @@ pnpm run i18n:check
 pnpm run build
 ```
 
+### Pull Request Quality Bar (`Pull Request 质量要求`)
+
+To keep our commit history clean and review bandwidth focused on meaningful improvements, every Pull Request is expected to deliver **substantive engineering value** — such as a concrete feature or enhancement, a verified bugfix, security hardening, or systematic documentation improvements.
+
+Trivial or cosmetic single-line PRs with no real functional impact (for example, minor template tweaks, arbitrary whitespace/formatting churn, or zero-value commit-farming edits) **will not be merged**. If you have a small suggestion, template question, or minor wording notice, please open a GitHub Issue instead of submitting a PR.
+
 ## 8. Building Without KuKu Cloud (Self-Hosted / Offline Unified Compile Switch)
 
 Every Rust crate in `kuku-remote` gates KuKu Cloud features behind the `cloud` Cargo feature (enabled in `default`), and the Vite frontend gates all cloud UI and RPC callers behind `KUKU_ENABLE_CLOUD=0` (or `VITE_KUKU_CLOUD=0`), which sets `__KUKU_CLOUD_ENABLED__=false` for Rollup dead-code elimination.

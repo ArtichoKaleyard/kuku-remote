@@ -1200,7 +1200,18 @@ pub fn is_linux_prefer_drm_capture() -> bool {
 pub fn set_linux_prefer_drm_capture(enabled: bool) {
     LINUX_PREFER_DRM_CAPTURE.store(enabled, std::sync::atomic::Ordering::Release);
     #[cfg(target_os = "linux")]
-    platform::invalidate_monitor_cache();
+    platform::invalidate_linux_capture_caches();
+}
+
+static LINUX_CLOSE_PORTAL_ON_IDLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+pub fn is_linux_close_portal_on_idle() -> bool {
+    LINUX_CLOSE_PORTAL_ON_IDLE.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn set_linux_close_portal_on_idle(enabled: bool) {
+    LINUX_CLOSE_PORTAL_ON_IDLE.store(enabled, std::sync::atomic::Ordering::Release);
 }
 
 /// Fast 4-lane ILP 64-bit word hash over a raw BGRA/RGBA frame buffer for zero-waste static-screen detection.
@@ -2112,6 +2123,20 @@ pub fn poll_clipboard_seq_probe() -> u64 {
     platform::poll_clipboard_seq_probe()
 }
 
+/// Returns `true` when background clipboard polling can run passively without spawning helper
+/// windows or stealing compositor focus (always `true` on macOS/Windows and X11; on Wayland
+/// requires `zwlr_data_control_manager_v1` or `ext_data_control_manager_v1`).
+pub fn supports_passive_clipboard_poll() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        platform::supports_passive_clipboard_poll()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LocalDropTargetHint {
     pub target_kind: String,
@@ -2572,8 +2597,8 @@ pub(crate) fn force_clear_all_cursor_cloak() {
     state.effective_applied = false;
 }
 
-pub fn set_privacy_blackout(enabled: bool) {
-    platform::set_privacy_blackout(enabled);
+pub fn set_privacy_blackout(enabled: bool) -> Result<(), String> {
+    platform::set_privacy_blackout(enabled)?;
     #[cfg(target_os = "windows")]
     if !enabled {
         // Windows blackout enable transitions cloak asynchronously inside the curtain thread once
@@ -2584,6 +2609,7 @@ pub fn set_privacy_blackout(enabled: bool) {
     {
         set_blackout_cursor_cloak(enabled);
     }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]

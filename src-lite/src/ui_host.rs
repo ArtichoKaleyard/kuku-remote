@@ -40,11 +40,14 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 });
             });
         }
-        // OS Permission & Elevation Alert Banner (macOS TCC / Windows UIPI)
+        // OS Permission & Elevation Alert Banner (macOS TCC / Windows UIPI / Linux Portal Isolation)
         if let Some(ref perm) = state.permissions {
             let needs_screen = !perm.screen_capture_granted;
             let needs_input = !perm.input_control_granted;
             let needs_admin = cfg!(target_os = "windows") && !perm.is_elevated;
+            let is_linux_wayland =
+                perm.platform == "linux" && perm.session_type.as_deref() == Some("wayland");
+            let linux_prelogin_snap = state.linux_prelogin.clone();
             if needs_screen || needs_input || needs_admin {
                 ui.card().w_fill().children(|ui| {
                     ui.column().w_fill().gap(8).children(|ui| {
@@ -75,15 +78,15 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                     }
                                 });
                                 ui.text(perm.permission_hint.as_deref().unwrap_or_else(|| {
-                                    if perm.session_type.as_deref() == Some("wayland") {
+                                    if is_linux_wayland {
                                         lang.pick(
-                                            "当前为 Linux Wayland 会话：支持 xdg-desktop-portal + PipeWire + ConnectToEIS（授权后自动保存 RestoreToken 免二次弹窗），也可安装系统级 Root DRM/KMS 登录前服务。",
-                                            "Linux Wayland supports xdg-desktop-portal + PipeWire + ConnectToEIS (RestoreToken persisted to skip repeat prompts), or the Root DRM/KMS pre-login daemon.",
+                                            "当前为 Linux Wayland 安全隔离会话：① 默认优先使用 xdg-desktop-portal（PipeWire + RemoteDesktop + ConnectToEIS，保存 RestoreToken 免二次弹窗，无需 root 与 input 组）；② 如需无人值守/锁屏/开机前控制，可安装权限隔离的 systemd Root DRM/KMS 守护服务（仅通过 SO_PEERCRED 本地 IPC 通信，UI 保持普通用户权限）。",
+                                            "Linux Wayland privilege-isolated modes: (1) default xdg-desktop-portal (PipeWire + RemoteDesktop + ConnectToEIS with RestoreToken, no root or input group needed); (2) optional isolated systemd Root DRM/KMS daemon (SO_PEERCRED local IPC, UI stays unprivileged) for lockscreen / unattended control.",
                                         )
                                     } else {
                                         lang.pick(
-                                            "当前为 Linux 会话：请检查 X11/Wayland 录屏与输入权限，或在服务页安装系统级 Root DRM/KMS 登录前服务。",
-                                            "Linux session: check X11/Wayland capture & input access, or install the Root DRM/KMS pre-login daemon in Service.",
+                                            "当前为 Linux 会话：请检查 X11/Wayland 录屏与输入权限，或安装隔离的 systemd Root DRM/KMS 登录前守护服务（无需将用户加入 input 组）。",
+                                            "Linux session: check X11/Wayland capture & input access, or install the optional isolated systemd Root DRM/KMS pre-login service (no input group needed).",
                                         )
                                     }
                                 }))
@@ -107,38 +110,79 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             .muted();
                         }
                         ui.row().gap(8).flex_wrap().children(|ui| {
-                            if needs_screen
-                                && ui
-                                    .button(lang.pick("请求录屏权限", "Grant Screen"))
-                                    .primary()
-                                    .small()
-                                    .clicked()
-                            {
-                                let b = Arc::clone(&backend);
-                                state.spawn_backend(async move {
-                                    LiteMsg::DesktopPermissions(
-                                        ops::request_desktop_permission("screen".to_owned(), &b)
-                                            .await,
-                                    )
-                                });
-                            }
-                            if needs_input
-                                && ui
-                                    .button(lang.pick("请求辅助输入权限", "Grant Input"))
-                                    .primary()
-                                    .small()
-                                    .clicked()
-                            {
-                                let b = Arc::clone(&backend);
-                                state.spawn_backend(async move {
-                                    LiteMsg::DesktopPermissions(
-                                        ops::request_desktop_permission(
-                                            "accessibility".to_owned(),
-                                            &b,
+                            if is_linux_wayland {
+                                if (needs_screen || needs_input)
+                                    && ui
+                                        .button(lang.pick(
+                                            "授权 Wayland 屏幕与输入 (Portal)",
+                                            "Grant Wayland Screen & Input (Portal)",
+                                        ))
+                                        .primary()
+                                        .small()
+                                        .clicked()
+                                {
+                                    let b = Arc::clone(&backend);
+                                    state.spawn_backend(async move {
+                                        LiteMsg::DesktopPermissions(
+                                            ops::request_desktop_permission("all".to_owned(), &b)
+                                                .await,
                                         )
-                                        .await,
-                                    )
-                                });
+                                    });
+                                }
+                                if let Some(ref ls) = linux_prelogin_snap
+                                    && ls.supported
+                                    && !ls.service_installed
+                                    && !ls.is_appimage
+                                    && ui
+                                        .button(lang.pick(
+                                            "安装隔离 Root 守护服务（锁屏/无人值守）",
+                                            "Install Isolated Root Service (Lockscreen)",
+                                        ))
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                {
+                                    let b = Arc::clone(&backend);
+                                    state.spawn_backend(async move {
+                                        LiteMsg::LinuxPrelogin(
+                                            ops::install_linux_prelogin_service(&b).await,
+                                        )
+                                    });
+                                }
+                            } else {
+                                if needs_screen
+                                    && ui
+                                        .button(lang.pick("请求录屏权限", "Grant Screen"))
+                                        .primary()
+                                        .small()
+                                        .clicked()
+                                {
+                                    let b = Arc::clone(&backend);
+                                    state.spawn_backend(async move {
+                                        LiteMsg::DesktopPermissions(
+                                            ops::request_desktop_permission("screen".to_owned(), &b)
+                                                .await,
+                                        )
+                                    });
+                                }
+                                if needs_input
+                                    && ui
+                                        .button(lang.pick("请求辅助输入权限", "Grant Input"))
+                                        .primary()
+                                        .small()
+                                        .clicked()
+                                {
+                                    let b = Arc::clone(&backend);
+                                    state.spawn_backend(async move {
+                                        LiteMsg::DesktopPermissions(
+                                            ops::request_desktop_permission(
+                                                "accessibility".to_owned(),
+                                                &b,
+                                            )
+                                            .await,
+                                        )
+                                    });
+                                }
                             }
                             if needs_admin
                                 && ui
@@ -156,8 +200,7 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 });
                             }
                             if perm.platform == "linux"
-                                && (perm.session_type.as_deref() == Some("wayland")
-                                    || perm.wayland_restore_token_saved == Some(true))
+                                && (is_linux_wayland || perm.wayland_restore_token_saved == Some(true))
                             {
                                 if ui
                                     .button(lang.pick("重置 Wayland 屏幕授权", "Reset Wayland Auth"))
@@ -172,14 +215,15 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                         )
                                     });
                                 }
-                                if ui
-                                    .button(lang.pick(
-                                        "重新弹窗授权 Wayland Portal",
-                                        "Re-authorize Wayland Portal",
-                                    ))
-                                    .outline()
-                                    .small()
-                                    .clicked()
+                                if !(is_linux_wayland && (needs_screen || needs_input))
+                                    && ui
+                                        .button(lang.pick(
+                                            "重新弹窗授权 Wayland Portal",
+                                            "Re-authorize Wayland Portal",
+                                        ))
+                                        .outline()
+                                        .small()
+                                        .clicked()
                                 {
                                     let b = Arc::clone(&backend);
                                     state.spawn_backend(async move {

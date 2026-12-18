@@ -89,6 +89,10 @@ pub enum LiteMsg {
     HostStatus(Result<AgentHostStatusView, String>),
     AccountUpdated(Result<AccountSessionView, String>),
     #[cfg(feature = "cloud")]
+    SessionSignedOutRemotely(AccountSessionView),
+    #[cfg(feature = "cloud")]
+    SessionMaintenanceIdle,
+    #[cfg(feature = "cloud")]
     MeshNodes(Result<Vec<MeshNodeSummary>, String>),
     #[cfg(feature = "cloud")]
     QrChallenge(Result<DesktopQrLoginChallengeView, String>),

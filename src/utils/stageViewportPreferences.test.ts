@@ -808,4 +808,22 @@ void describe("stageViewportPreferences per-host & global stage display persiste
     assert.equal(resolveIsStageMobile(false, false, true), true);
     assert.equal(resolveIsStageMobile(false, false, false), false);
   });
+
+  void it("defaults captureBareModifiers to false, persists toggles, and ignores invalid payloads", () => {
+    const store = installMockWindow();
+    const initial = loadStageShortcutPreferences();
+    assert.equal(DEFAULT_STAGE_SHORTCUT_PREFS.captureBareModifiers, false);
+    assert.equal(initial.captureBareModifiers, false);
+
+    const enabled = saveStageShortcutPreferences({ captureBareModifiers: true });
+    assert.equal(enabled.captureBareModifiers, true);
+    assert.equal(loadStageShortcutPreferences().captureBareModifiers, true);
+
+    const disabled = saveStageShortcutPreferences({ captureBareModifiers: false });
+    assert.equal(disabled.captureBareModifiers, false);
+    assert.equal(loadStageShortcutPreferences().captureBareModifiers, false);
+
+    store.set(STAGE_PREFS_STORAGE_KEY, JSON.stringify({ captureBareModifiers: "yes" }));
+    assert.equal(loadStageShortcutPreferences().captureBareModifiers, false);
+  });
 });

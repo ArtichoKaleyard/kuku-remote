@@ -621,7 +621,7 @@ export function StartupUpdateAndAnnouncementPopups({
       .forceOfficialUpdateCheck()
       .catch(() => remoteApi.checkAppUpdate().catch(() => null))
       .then((info) => {
-        if (!info || (!info.download_url && !info.has_update)) return;
+        if (!info || !info.has_update || !info.download_url) return;
         setForcedOfficialUpdate(true);
         setDismissedUpdateVer(null);
         setUpdatePrompt(info);

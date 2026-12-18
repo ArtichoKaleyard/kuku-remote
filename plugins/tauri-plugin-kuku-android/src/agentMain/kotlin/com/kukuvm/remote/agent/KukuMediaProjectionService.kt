@@ -103,8 +103,12 @@ class KukuMediaProjectionService : Service() {
     private var cachedSpsPps: ByteArray? = null
 
     private val runningEncoder = AtomicBoolean(false)
+    private val h264RuntimeStalled = AtomicBoolean(false)
     private val lastVclEmittedAtMs = AtomicLong(0L)
     private val lastStaticNudgeAtMs = AtomicLong(0L)
+
+    private fun shouldUseH264ForSession(): Boolean =
+        preferH264.get() && !h264RuntimeStalled.get()
 
     @Volatile
     private var captureStartedAtMs: Long = 0L
@@ -114,7 +118,7 @@ class KukuMediaProjectionService : Service() {
         if (!isDisplayInteractiveAndOn()) return@Runnable
         if (h264Sequence.get() == seqAtScreenOn.get()) {
             Log.i(TAG, "Post-wake MediaCodec recovery: rebuilding encoder onto existing VirtualDisplay")
-            reconfigureSurfaceImmediate(currentWidth, currentHeight, currentDpi, preferH264.get())
+            reconfigureSurfaceImmediate(currentWidth, currentHeight, currentDpi, shouldUseH264ForSession())
         }
     }
 
@@ -131,14 +135,14 @@ class KukuMediaProjectionService : Service() {
         val (newW, newH, newDpi) = computeEvenCaptureBounds()
         if (newW != currentWidth || newH != currentHeight || newDpi != currentDpi) {
             lastShapeReconfigMs = SystemClock.uptimeMillis()
-            reconfigureSurfaceImmediate(newW, newH, newDpi, preferH264.get())
+            reconfigureSurfaceImmediate(newW, newH, newDpi, shouldUseH264ForSession())
         }
     }
 
     private val deferredShapeReconfigRunnable = Runnable {
         if (!capturing.get() || !isDisplayInteractiveAndOn()) return@Runnable
         val (newW, newH, newDpi) = computeEvenCaptureBounds()
-        val wantH264 = preferH264.get()
+        val wantH264 = shouldUseH264ForSession()
         if (newW != currentWidth || newH != currentHeight || newDpi != currentDpi || h264Active.get() != wantH264) {
             lastShapeReconfigMs = SystemClock.uptimeMillis()
             reconfigureSurfaceImmediate(newW, newH, newDpi, wantH264)
@@ -233,6 +237,7 @@ class KukuMediaProjectionService : Service() {
         dpi: Int,
     ) {
         stopCaptureInternal()
+        h264RuntimeStalled.set(false)
         userRequestedStop.set(false)
         cancelReauthRequiredNotification()
         val manager = getSystemService(MediaProjectionManager::class.java) ?: run {
@@ -274,7 +279,7 @@ class KukuMediaProjectionService : Service() {
         mediaProjectionCallback = callback
         mediaProjection.registerCallback(callback, handler)
 
-        val surface = setupActiveCaptureSurface(currentWidth, currentHeight, preferH264.get())
+        val surface = setupActiveCaptureSurface(currentWidth, currentHeight, shouldUseH264ForSession())
             ?: run {
                 abortForegroundStartup()
                 return
@@ -516,10 +521,12 @@ class KukuMediaProjectionService : Service() {
             val h264Surface = startHardwareVideoEncoder(width, height, preferHevc.get())
             if (h264Surface != null) {
                 h264Active.set(true)
+                KukuNativeBridge.setH264Active(true)
                 return h264Surface
             }
         }
         h264Active.set(false)
+        KukuNativeBridge.setH264Active(false)
         return startImageReaderCapture(width, height)
     }
 
@@ -771,16 +778,31 @@ class KukuMediaProjectionService : Service() {
                         codec.configure(noProfileFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                     } catch (_: Throwable) {
                         runCatching { codec.reset() }
-                        val compatFmt = MediaFormat.createVideoFormat(mime, width, height).apply {
-                            applyLowLatencyVideoFlags(
-                                this,
-                                bps,
-                                maxFps,
-                                includeSyncHeaderPrepend = false,
-                                includeZeroLatencyKey = false,
-                            )
+                        try {
+                            val compatFmt = MediaFormat.createVideoFormat(mime, width, height).apply {
+                                applyLowLatencyVideoFlags(
+                                    this,
+                                    bps,
+                                    maxFps,
+                                    includeSyncHeaderPrepend = false,
+                                    includeZeroLatencyKey = false,
+                                )
+                            }
+                            codec.configure(compatFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        } catch (_: Throwable) {
+                            runCatching { codec.reset() }
+                            val bareMinimalFmt = MediaFormat.createVideoFormat(mime, width, height).apply {
+                                setInteger(
+                                    MediaFormat.KEY_COLOR_FORMAT,
+                                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+                                )
+                                setInteger(MediaFormat.KEY_BIT_RATE, bps)
+                                setInteger(MediaFormat.KEY_FRAME_RATE, maxFps.coerceAtMost(30))
+                                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
+                            }
+                            codec.configure(bareMinimalFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                         }
-                        codec.configure(compatFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                     }
                 }
             }
@@ -834,6 +856,7 @@ class KukuMediaProjectionService : Service() {
     private fun drainMediaCodecLoop(codec: MediaCodec, width: Int, height: Int, isHevc: Boolean) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
         val info = MediaCodec.BufferInfo()
+        val startedAtMs = SystemClock.uptimeMillis()
         var emittedAnyVcl = false
         while (runningEncoder.get()) {
             val outIndex = try {
@@ -849,6 +872,13 @@ class KukuMediaProjectionService : Service() {
                             cachedSpsPps = csd
                         }
                     }
+                if (runningEncoder.get() &&
+                    lastVclEmittedAtMs.get() == 0L &&
+                    (SystemClock.uptimeMillis() - startedAtMs) >= 2_500L
+                ) {
+                    triggerH264RuntimeStallFallback(startedAtMs)
+                    break
+                }
                 continue
             }
             if (outIndex >= 0) {
@@ -891,6 +921,27 @@ class KukuMediaProjectionService : Service() {
                     }
                 } finally {
                     runCatching { codec.releaseOutputBuffer(outIndex, false) }
+                }
+            } else if (runningEncoder.get() &&
+                lastVclEmittedAtMs.get() == 0L &&
+                (SystemClock.uptimeMillis() - startedAtMs) >= 2_500L
+            ) {
+                triggerH264RuntimeStallFallback(startedAtMs)
+                break
+            }
+        }
+    }
+
+    private fun triggerH264RuntimeStallFallback(startedAtMs: Long) {
+        val elapsedMs = SystemClock.uptimeMillis() - startedAtMs
+        if (h264RuntimeStalled.compareAndSet(false, true)) {
+            Log.w(
+                TAG,
+                "MediaCodec 0-frame stall watchdog triggered after ${elapsedMs}ms; switching VirtualDisplay to RGBA ImageReader",
+            )
+            captureHandler?.post {
+                if (capturing.get()) {
+                    reconfigureSurfaceImmediate(currentWidth, currentHeight, currentDpi, useH264 = false)
                 }
             }
         }
@@ -1035,6 +1086,7 @@ class KukuMediaProjectionService : Service() {
         imageReader = null
         cachedSpsPps = null
         h264Active.set(false)
+        KukuNativeBridge.setH264Active(false)
     }
 
     private fun stopAudioPlaybackCaptureOnly() {
@@ -1229,7 +1281,7 @@ class KukuMediaProjectionService : Service() {
                 if (newW != currentWidth || newH != currentHeight || hevcChanged) {
                     lastShapeReconfigMs = now
                     handler?.post {
-                        reconfigureSurfaceImmediate(newW, newH, newDpi, preferH264.get())
+                        reconfigureSurfaceImmediate(newW, newH, newDpi, shouldUseH264ForSession())
                     }
                 }
             } else if (handler != null) {
@@ -1243,8 +1295,9 @@ class KukuMediaProjectionService : Service() {
     private fun setCaptureModeInternal(useH264: Boolean) {
         val prev = preferH264.getAndSet(useH264)
         if (!capturing.get()) return
-        if (prev == useH264 && h264Active.get() == useH264) return
-        reconfigureSurfaceForSize(currentWidth, currentHeight, useH264)
+        val effective = useH264 && !h264RuntimeStalled.get()
+        if (prev == useH264 && h264Active.get() == effective) return
+        reconfigureSurfaceForSize(currentWidth, currentHeight, effective)
     }
 
     private fun extractLatestFrame(image: Image, width: Int, height: Int) {

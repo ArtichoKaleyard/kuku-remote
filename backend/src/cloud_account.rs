@@ -7,7 +7,7 @@
 
 use std::path::Path;
 #[cfg(feature = "cloud")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(feature = "cloud")]
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -28,6 +28,16 @@ pub const fn is_cloud_enabled() -> bool {
     kuku_remote::is_cloud_enabled()
 }
 
+#[cfg(feature = "cloud")]
+pub struct SessionMaintenanceGuard(Arc<AtomicBool>);
+
+#[cfg(feature = "cloud")]
+impl Drop for SessionMaintenanceGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Encapsulates all mutable KuKu Cloud runtime handles stored on `RemoteAppState`.
 #[cfg(feature = "cloud")]
 pub struct CloudRuntimeState {
@@ -37,6 +47,9 @@ pub struct CloudRuntimeState {
     #[allow(clippy::type_complexity)]
     pub cached_update_check:
         RwLock<Option<(String, String, kuku_remote::AppUpdateCheckView, std::time::Instant)>>,
+    pub refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    pub refresh_in_flight: Arc<AtomicBool>,
+    pub last_refresh_attempt_ms: AtomicU64,
 }
 
 #[cfg(feature = "cloud")]
@@ -61,6 +74,22 @@ impl CloudRuntimeState {
             handle_gen: AtomicU64::new(initial_gen),
             qr_challenge: Arc::new(Mutex::new(None)),
             cached_update_check: RwLock::new(None),
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            refresh_in_flight: Arc::new(AtomicBool::new(false)),
+            last_refresh_attempt_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// Acquires a non-overlapping guard for background/reactive session maintenance.
+    pub fn try_begin_session_maintenance(&self) -> Option<SessionMaintenanceGuard> {
+        if self
+            .refresh_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            Some(SessionMaintenanceGuard(Arc::clone(&self.refresh_in_flight)))
+        } else {
+            None
         }
     }
 

@@ -971,7 +971,10 @@ pub async fn probe_self_hosted_node(
         return Err("该中继节点未开启自建模式（403 Forbidden）".into());
     }
     if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return Err("密钥错误尝试过于频繁，已被节点临时限流，请稍后再试".into());
+        return Err(
+            "密钥错误尝试过于频繁，已被节点临时限流，请核对本机及同网后台设备填写的访问密钥并在 60 秒后重试（若经反代请开启 --trust-proxy）"
+                .into(),
+        );
     }
     if !resp.status().is_success() {
         let status = resp.status();
@@ -1194,6 +1197,42 @@ fn spawn_tcp_simul_open_towards(
     }
 }
 
+/// Computes the reconnect/retry backoff in milliseconds for self-hosted relay background workers
+/// (`standby`, `signal`, `announce`).
+///
+/// Auth, policy, and rate-limit rejections (`401`/`403`/`429`) back off for `65s` so `kuku-relay`'s
+/// `60s` per-IP brute-force window (`IP_AUTH_FAIL_WINDOW`) clears completely before the next retry.
+pub(crate) fn compute_self_hosted_worker_backoff_ms(err: &str, prev_backoff_ms: u64) -> u64 {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("429")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("too many requests")
+        || lower.contains("invalid access key")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || err.contains("访问密钥错误")
+        || err.contains("临时限流")
+        || err.contains("密钥错误")
+    {
+        return 65_000;
+    }
+    if lower.contains("404") || lower.contains("405") {
+        // Older `kuku-relay` without `/v1/self-hosted/signal`: rely on HTTP `/announce`.
+        return 45_000;
+    }
+    if prev_backoff_ms > 0 {
+        prev_backoff_ms
+            .max(1_200)
+            .saturating_mul(2)
+            .clamp(1_200, 30_000)
+    } else {
+        1_200
+    }
+}
+
 /// Keeps a host persistently standby on a customer self-hosted `kuku-relay` node, maintains a
 /// real-time zero-login P2P hole-punch signaling WebSocket (`/v1/self-hosted/signal`), and falls
 /// back automatically to `/v1/self-hosted/announce` for older `kuku-relay` deployments.
@@ -1337,6 +1376,7 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
         let host_url = format!(
             "{clean_ws_for_relay}/v1/relay/{clean_room_for_relay}?role=host&token={ws_token_encoded}"
         );
+        let mut fail_backoff_ms = 0u64;
         loop {
             if *shut_rx_ws.borrow() {
                 break;
@@ -1385,6 +1425,7 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                 }
                 _ = paired_rx => {
                     // Paired and active: loop immediately without delay to keep a warm standby socket ready.
+                    fail_backoff_ms = 0;
                     if let Ok(mut t) = tel_ws.write() {
                         t.last_connected_at_ms = now_epoch_ms();
                         t.last_error = None;
@@ -1393,14 +1434,17 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                 res = &mut done_rx => {
                     match res {
                         Ok(Ok(())) => {
+                            fail_backoff_ms = 0;
                             retry_delay_ms = 50;
                         }
                         Ok(Err(err)) => {
+                            let delay = compute_self_hosted_worker_backoff_ms(&err, fail_backoff_ms);
+                            fail_backoff_ms = delay;
                             if let Ok(mut t) = tel_ws.write() {
                                 t.relay_slot_ready = false;
                                 t.last_error = Some(err);
                             }
-                            retry_delay_ms = 1200;
+                            retry_delay_ms = delay;
                         }
                         Err(_) => {
                             retry_delay_ms = 500;
@@ -1443,7 +1487,7 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
             let extra_stun = crate::preflight::ws_url_to_stun_host_port(&clean_ws_sig);
             let relay_is_private_or_local = is_ws_endpoint_private_or_local(&clean_ws_sig);
             let relay_is_loopback = is_ws_endpoint_loopback(&clean_ws_sig);
-            let mut backoff_ms = 800u64;
+            let mut backoff_ms = 0u64;
 
             loop {
                 if *shut_rx_sig.borrow() {
@@ -1486,14 +1530,7 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                             t.signal_online = false;
                             t.last_error = Some(err_s.clone());
                         }
-                        if err_s.contains("404") || err_s.contains("405") {
-                            // Older `kuku-relay` without `/v1/self-hosted/signal`: rely on HTTP `/announce`.
-                            backoff_ms = 45_000;
-                        } else if err_s.contains("401") || err_s.contains("403") {
-                            backoff_ms = 15_000;
-                        } else {
-                            backoff_ms = (backoff_ms * 2).clamp(800, 10_000);
-                        }
+                        backoff_ms = compute_self_hosted_worker_backoff_ms(&err_s, backoff_ms);
                     }
                     Ok((stream, mut rx_buf)) => {
                         if *power_suspend_rx.borrow() {
@@ -1502,7 +1539,7 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                             continue;
                         }
                         let _active_ws_guard = ActiveSignalWsGuard::enter();
-                        backoff_ms = 800;
+                        backoff_ms = 0;
                         let (mut reader, mut writer) = tokio::io::split(stream);
                         let (device_id, display_name, os_platform) = backend_sig.host_identity();
                         let pubkey_hex = backend_sig
@@ -1606,12 +1643,19 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                                                         message = %message,
                                                         "self-hosted signal server error"
                                                     );
+                                                    let combined = format!("{code}: {message}");
+                                                    let err_backoff =
+                                                        compute_self_hosted_worker_backoff_ms(
+                                                            &combined, 0,
+                                                        );
                                                     if matches!(
                                                         code.as_str(),
                                                         "peer_not_registered"
                                                             | "peer_re_register_failed"
                                                             | "invalid_registration"
-                                                    ) {
+                                                    ) || (err_backoff >= 45_000
+                                                        && code != "rate_limited")
+                                                    {
                                                         signal_online_ws.store(
                                                             false,
                                                             std::sync::atomic::Ordering::SeqCst,
@@ -1620,7 +1664,11 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                                                             t.signal_online = false;
                                                             t.last_error = Some(message.clone());
                                                         }
-                                                        backoff_ms = 200;
+                                                        backoff_ms = if err_backoff >= 45_000 {
+                                                            err_backoff
+                                                        } else {
+                                                            200
+                                                        };
                                                         break 'ws_loop;
                                                     }
                                                 }
@@ -1899,6 +1947,9 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                         if let Ok(mut t) = tel_sig.write() {
                             t.signal_online = false;
                         }
+                        if backoff_ms == 0 && !*power_suspend_rx.borrow() {
+                            backoff_ms = 800;
+                        }
                     }
                 }
 
@@ -1922,6 +1973,8 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
     let pin_ann = pin_node_for_verify;
     crate::spawn_detached("kuku-self-hosted-announce", async move {
         let mut iv = tokio::time::interval(Duration::from_secs(12));
+        let mut fail_backoff_ms = 0u64;
+        let mut retry_after: Option<Instant> = None;
         loop {
             tokio::select! {
                 _ = shut_rx.changed() => {
@@ -1933,6 +1986,11 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                     if signal_online.load(std::sync::atomic::Ordering::SeqCst)
                         || is_host_power_suspended()
                     {
+                        fail_backoff_ms = 0;
+                        retry_after = None;
+                        continue;
+                    }
+                    if retry_after.is_some_and(|until| Instant::now() < until) {
                         continue;
                     }
                     if let Some(ref pin_node) = pin_ann
@@ -1970,7 +2028,7 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                         Some(ref k) => format!("{http_base}/v1/self-hosted/announce?token={}", percent_encode(k)),
                         None => format!("{http_base}/v1/self-hosted/announce"),
                     };
-                    match send_private_node_resilient(|client| {
+                    let announce_err = match send_private_node_resilient(|client| {
                         let mut req = client
                             .post(&announce_url)
                             .timeout(Duration::from_secs(6))
@@ -1983,6 +2041,8 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                     .await
                     {
                         Ok(resp) if resp.status().is_success() => {
+                            fail_backoff_ms = 0;
+                            retry_after = None;
                             if let Ok(mut t) = tel_ann.write() {
                                 t.announce_ok = true;
                                 t.last_connected_at_ms = now_epoch_ms();
@@ -1993,19 +2053,25 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                             {
                                 record_self_hosted_observed_ip(obs);
                             }
+                            None
                         }
-                        Ok(resp) => {
-                            let status = resp.status();
-                            if let Ok(mut t) = tel_ann.write() {
-                                t.announce_ok = false;
-                                t.last_error = Some(format!("HTTP {status} on /v1/self-hosted/announce"));
-                            }
-                        }
-                        Err(err) => {
-                            if let Ok(mut t) = tel_ann.write() {
-                                t.announce_ok = false;
-                                t.last_error = Some(format_reqwest_error(&err));
-                            }
+                        Ok(resp) => Some(format!(
+                            "HTTP {} on /v1/self-hosted/announce",
+                            resp.status()
+                        )),
+                        Err(err) => Some(format_reqwest_error(&err)),
+                    };
+                    if let Some(err_msg) = announce_err {
+                        let delay_ms = compute_self_hosted_worker_backoff_ms(
+                            &err_msg,
+                            fail_backoff_ms,
+                        );
+                        fail_backoff_ms = delay_ms;
+                        retry_after =
+                            Some(Instant::now() + Duration::from_millis(delay_ms));
+                        if let Ok(mut t) = tel_ann.write() {
+                            t.announce_ok = false;
+                            t.last_error = Some(err_msg);
                         }
                     }
                 }
@@ -10980,6 +11046,7 @@ pub struct CloudMeshHandle {
     pub connected: Arc<std::sync::atomic::AtomicBool>,
     pub last_error: Arc<RwLock<Option<String>>>,
     pub auth_expired: Arc<std::sync::atomic::AtomicBool>,
+    pub remote_signout: Arc<std::sync::atomic::AtomicBool>,
     session_cloud_url: String,
     session_access_token: String,
     has_host_backend: bool,
@@ -11157,6 +11224,10 @@ impl CloudMeshHandle {
         self.auth_expired.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    pub fn is_remote_signout(&self) -> bool {
+        self.remote_signout.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Forces the `/v1/signal` WebSocket to immediately drop any blackholed socket and reconnect
     /// over the newly active OS network route (e.g. cellular <-> Wi-Fi switch).
     pub fn reconnect_now(&self) {
@@ -11263,6 +11334,7 @@ fn spawn_cloud_mesh_agent_inner(
     let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let last_error = Arc::new(RwLock::new(None));
     let auth_expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let remote_signout = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let session_cloud_url = cloud_base_url.clone();
     let session_access_token = access_token.clone();
     let has_host_backend = host_backend.is_some();
@@ -11285,6 +11357,7 @@ fn spawn_cloud_mesh_agent_inner(
     let connected_task = Arc::clone(&connected);
     let last_error_task = Arc::clone(&last_error);
     let auth_expired_task = Arc::clone(&auth_expired);
+    let remote_signout_task = Arc::clone(&remote_signout);
     let registration_task = Arc::clone(&registration_state);
     let reregister_tx_bg = reregister_tx.clone();
     let shutdown_rx_bg = shutdown_tx.subscribe();
@@ -11718,6 +11791,10 @@ fn spawn_cloud_mesh_agent_inner(
                                             if target_device_id == reg_now.device_id {
                                                 connected_task.store(
                                                     false,
+                                                    std::sync::atomic::Ordering::SeqCst,
+                                                );
+                                                remote_signout_task.store(
+                                                    true,
                                                     std::sync::atomic::Ordering::SeqCst,
                                                 );
                                                 auth_expired_task.store(
@@ -12228,6 +12305,16 @@ fn spawn_cloud_mesh_agent_inner(
                                                     | "register_denied"
                                                     | "unofficial_client_disconnected"
                                             ) {
+                                                if matches!(
+                                                    code.as_str(),
+                                                    "register_denied"
+                                                        | "unofficial_client_disconnected"
+                                                ) {
+                                                    remote_signout_task.store(
+                                                        true,
+                                                        std::sync::atomic::Ordering::SeqCst,
+                                                    );
+                                                }
                                                 auth_expired_task.store(true, std::sync::atomic::Ordering::SeqCst);
                                                 let _ = tokio::time::timeout(
                                                     Duration::from_millis(250),
@@ -12658,6 +12745,7 @@ fn spawn_cloud_mesh_agent_inner(
         connected,
         last_error,
         auth_expired,
+        remote_signout,
         session_cloud_url,
         session_access_token,
         has_host_backend,
@@ -15311,6 +15399,7 @@ mod tests {
             connected: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             last_error: Arc::new(std::sync::RwLock::new(None)),
             auth_expired: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            remote_signout: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             session_cloud_url: "https://control-remote.kukuvm.com".into(),
             session_access_token: "tok".into(),
             has_host_backend: false,
@@ -16266,5 +16355,58 @@ mod tests {
             &empty_v6,
             true,
         ));
+    }
+
+    #[test]
+    fn self_hosted_worker_backoff_halts_401_403_429_storms_above_60s_window() {
+        for auth_or_rate_err in [
+            "failed to dial relay tunnel: WebSocket upgrade rejected: HTTP/1.1 401 Unauthorized",
+            "WebSocket upgrade rejected: HTTP/1.1 403 Forbidden",
+            "HTTP 429 Too Many Requests on /v1/self-hosted/announce",
+            "UNAUTHORIZED access",
+            "FORBIDDEN relay mode",
+            "Too Many Requests",
+            "Invalid Access Key",
+            "rate limit exceeded",
+            "rate_limit",
+            "自建中继访问密钥错误（Access Key 不匹配）",
+            "密钥错误尝试过于频繁，已被节点临时限流，请稍后再试",
+            "密钥错误",
+        ] {
+            assert_eq!(
+                compute_self_hosted_worker_backoff_ms(auth_or_rate_err, 0),
+                65_000,
+                "expected 65s backoff (> 60s relay window) for: {auth_or_rate_err}"
+            );
+            assert_eq!(
+                compute_self_hosted_worker_backoff_ms(auth_or_rate_err, 1_200),
+                65_000,
+                "expected 65s backoff (> 60s relay window) for: {auth_or_rate_err}"
+            );
+        }
+
+        for old_relay_err in [
+            "WebSocket upgrade rejected: HTTP/1.1 404 Not Found",
+            "WebSocket upgrade rejected: HTTP/1.1 405 Method Not Allowed",
+        ] {
+            assert_eq!(
+                compute_self_hosted_worker_backoff_ms(old_relay_err, 0),
+                45_000
+            );
+            assert_eq!(
+                compute_self_hosted_worker_backoff_ms(old_relay_err, 1_200),
+                45_000
+            );
+        }
+
+        let transient = "connection reset by peer";
+        let d1 = compute_self_hosted_worker_backoff_ms(transient, 0);
+        let d2 = compute_self_hosted_worker_backoff_ms(transient, d1);
+        let d3 = compute_self_hosted_worker_backoff_ms(transient, d2);
+        let d4 = compute_self_hosted_worker_backoff_ms(transient, d3);
+        let d5 = compute_self_hosted_worker_backoff_ms(transient, d4);
+        let d6 = compute_self_hosted_worker_backoff_ms(transient, d5);
+        let d7 = compute_self_hosted_worker_backoff_ms(transient, d6);
+        assert_eq!((d1, d2, d3, d4, d5, d6, d7), (1_200, 2_400, 4_800, 9_600, 19_200, 30_000, 30_000));
     }
 }
