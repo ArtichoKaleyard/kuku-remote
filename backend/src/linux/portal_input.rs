@@ -24,7 +24,7 @@ use tokio::sync::mpsc;
 #[cfg(target_os = "linux")]
 use zbus::zvariant::Value;
 
-use super::portal_dbus::PortalStreamInfo;
+use super::portal_dbus::{PORTAL_SOURCE_MONITOR, PortalStreamInfo};
 #[cfg(target_os = "linux")]
 use super::portal_dbus::{IFACE_REMOTE_DESKTOP, PORTAL_OBJECT_PATH, build_uncached_portal_proxy};
 use crate::desktop_host::{DesktopMonitorInfo, map_pointer_to_monitor};
@@ -67,6 +67,64 @@ pub fn map_monitor_point_to_portal_logical(
     (lx, ly)
 }
 
+pub(crate) fn extract_connector_from_monitor_name(name: &str) -> Option<&str> {
+    let after_dot = name.split("·").nth(1)?.trim();
+    let conn = after_dot.split_whitespace().next()?.trim();
+    if conn.is_empty() || conn.eq_ignore_ascii_case("X11") || conn.eq_ignore_ascii_case("Wayland") {
+        None
+    } else {
+        Some(conn)
+    }
+}
+
+// Portal mapping IDs can be opaque (for example libei region names). Do not let a
+// rectangle override an ID that explicitly names a different DRM connector.
+fn is_drm_connector_mapping(mapping_id: &str) -> bool {
+    [
+        "DP-", "eDP-", "HDMI-A-", "HDMI-B-", "DVI-I-", "DVI-D-", "DVI-A-", "VGA-", "LVDS-",
+        "DSI-", "DIN-", "TV-", "SVIDEO-", "Composite-", "Component-", "Writeback-", "SPI-",
+        "USB-", "Virtual-", "HEADLESS-",
+    ]
+    .iter()
+    .any(|p| {
+        mapping_id.strip_prefix(p).is_some_and(|indices| {
+            indices.split('-').all(|index| {
+                !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit())
+            })
+        })
+    })
+}
+
+/// Keep capture and input on the same portal stream. During niri startup a
+/// selected connector can predate the PipeWire node assignment.
+pub(super) fn select_portal_stream_for_monitor<'a>(
+    streams: &'a [PortalStreamInfo],
+    monitor: &DesktopMonitorInfo,
+) -> Option<&'a PortalStreamInfo> {
+    if !monitor.name.contains(" [niri]") {
+        return streams
+            .iter()
+            .find(|s| u64::from(s.node_id) == monitor.native_id)
+            .or_else(|| streams.first());
+    }
+    let connector = extract_connector_from_monitor_name(&monitor.name)?;
+    let monitor_streams = || streams.iter().filter(|s| s.source_type == PORTAL_SOURCE_MONITOR);
+    // The pre-Portal niri native_id is a connector hash, not a PipeWire node.
+    let mut by_connector = monitor_streams().filter(|s| s.mapping_id.as_deref() == Some(connector));
+    if let Some(stream) = by_connector.next() {
+        return by_connector.next().is_none().then_some(stream);
+    }
+    let mut by_rect = monitor_streams().filter(|s| {
+        !s.mapping_id.as_deref().is_some_and(is_drm_connector_mapping)
+            && s.position_reported
+            && s.size_reported
+            && (s.logical_x, s.logical_y, s.logical_w, s.logical_h)
+                == (monitor.origin_x, monitor.origin_y, monitor.width, monitor.height)
+    });
+    let stream = by_rect.next()?;
+    by_rect.next().is_none().then_some(stream)
+}
+
 /// Maps normalized `[0..=65535]` KRP coordinates (single monitor or `"desktop-all"`) into the
 /// matching `PortalStreamInfo` and its local logical `(x, y)`.
 pub fn route_point_to_portal_stream<'a>(
@@ -79,10 +137,7 @@ pub fn route_point_to_portal_stream<'a>(
         return None;
     }
     if monitor.id != crate::desktop_host::ALL_MONITORS_TARGET_ID {
-        let stream = streams
-            .iter()
-            .find(|s| u64::from(s.node_id) == monitor.native_id)
-            .or_else(|| streams.first())?;
+        let stream = select_portal_stream_for_monitor(streams, monitor)?;
         let (lx, ly) = map_monitor_point_to_portal_logical(stream, raw_x, raw_y);
         return Some((stream, lx, ly));
     }
@@ -107,6 +162,25 @@ pub fn route_point_to_portal_stream<'a>(
     let ly = (gy - f64::from(chosen.logical_y))
         .clamp(0.0, f64::from(chosen.logical_h.saturating_sub(1)));
     Some((chosen, lx, ly))
+}
+
+// A monitor selected before Portal Start may still identify a node only
+// by its original reported rectangle. Reuse that identity, not its old size.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn route_point_to_current_portal_stream<'a>(
+    streams: &'a [PortalStreamInfo],
+    original: &[PortalStreamInfo],
+    monitor: &DesktopMonitorInfo,
+    x: i32,
+    y: i32,
+) -> Option<(&'a PortalStreamInfo, f64, f64)> {
+    if monitor.id == crate::desktop_host::ALL_MONITORS_TARGET_ID {
+        return route_point_to_portal_stream(streams, monitor, x, y);
+    }
+    let selected = select_portal_stream_for_monitor(original, monitor)?;
+    let stream = streams.iter().find(|s| s.node_id == selected.node_id)?;
+    let (lx, ly) = map_monitor_point_to_portal_logical(stream, x, y);
+    Some((stream, lx, ly))
 }
 
 // ============================================================================
@@ -289,6 +363,72 @@ struct EiDeviceEntry {
 #[cfg(target_os = "linux")]
 unsafe impl Send for EiDeviceEntry {}
 
+// A stale EIS region must never redirect a click to the first unrelated
+// display after resize. Require a unique mapping ID or exact live geometry.
+#[cfg(target_os = "linux")]
+fn select_resized_eis_region<'a>(
+    devices: &'a [EiDeviceEntry],
+    stream: &PortalStreamInfo,
+) -> Option<(*mut c_void, &'a EiRegionBox)> {
+    let regions = || {
+        devices
+            .iter()
+            .filter(|dev| dev.resumed && dev.has_abs_ptr)
+            .flat_map(|dev| dev.regions.iter().map(move |reg| (dev.ptr, reg)))
+    };
+    if let Some(mapping_id) = stream.mapping_id.as_deref() {
+        let mut matches = regions().filter(|(_, region)| region.mapping_id.as_deref() == Some(mapping_id));
+        if let Some(found) = matches.next() {
+            return matches.next().is_none().then_some(found);
+        }
+    }
+    if !stream.position_reported {
+        return None;
+    }
+    let mut matches = regions().filter(|(_, region)| {
+        i64::from(region.x) == i64::from(stream.logical_x)
+            && i64::from(region.y) == i64::from(stream.logical_y)
+            && region.w == stream.logical_w
+            && region.h == stream.logical_h
+            && !matches!((&stream.mapping_id, &region.mapping_id), (Some(expected), Some(actual)) if expected != actual)
+    });
+    let found = matches.next()?;
+    matches.next().is_none().then_some(found)
+}
+
+#[cfg(target_os = "linux")]
+fn select_previously_proven_eis_region<'a>(
+    devices: &'a [EiDeviceEntry],
+    stream: &PortalStreamInfo,
+    original: &PortalStreamInfo,
+    proven: Option<&(*mut c_void, EiRegionBox)>,
+) -> Option<(*mut c_void, &'a EiRegionBox)> {
+    let (device, old_region) = proven?;
+    // Mapping IDs must still be verified live; duplicate live rectangles
+    // must not fall through to historical identity.
+    if stream.mapping_id.is_some() || !original.position_reported || !original.size_reported {
+        return None;
+    }
+    let geometry = |r: &EiRegionBox, s: &PortalStreamInfo| {
+        i64::from(r.x) == i64::from(s.logical_x)
+            && i64::from(r.y) == i64::from(s.logical_y)
+            && (r.w, r.h) == (s.logical_w, s.logical_h)
+    };
+    if !geometry(old_region, original) {
+        return None;
+    }
+    let regions = || devices.iter().filter(|d| d.resumed && d.has_abs_ptr)
+        .flat_map(|d| d.regions.iter().map(move |r| (d.ptr, r)));
+    if regions().any(|(_, r)| geometry(r, stream)) {
+        return None;
+    }
+    let mut matches = regions().filter(|(_, r)| geometry(r, original));
+    let (matched_device, region) = matches.next()?;
+    (matches.next().is_none() && matched_device == *device
+        && region.mapping_id == old_region.mapping_id)
+        .then_some((matched_device, region))
+}
+
 #[cfg(target_os = "linux")]
 struct EisClientInner {
     lib: &'static EiLib,
@@ -298,6 +438,7 @@ struct EisClientInner {
     seats: Vec<*mut c_void>,
     devices: Vec<EiDeviceEntry>,
     emulate_seq: u32,
+    proven_abs_regions: std::collections::HashMap<u32, (*mut c_void, EiRegionBox)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -350,6 +491,7 @@ impl EisClientInner {
             seats: Vec::new(),
             devices: Vec::new(),
             emulate_seq: 1,
+            proven_abs_regions: std::collections::HashMap::new(),
         };
         // Pump initial handshake events briefly (up to 250ms) so devices are ready immediately.
         let deadline = Instant::now() + Duration::from_millis(250);
@@ -448,9 +590,11 @@ impl EisClientInner {
                         self.connected = true;
                     }
                     EI_EVENT_DISCONNECT => {
+                        self.proven_abs_regions.clear();
                         self.disconnected = true;
                     }
                     EI_EVENT_SEAT_ADDED => {
+                        self.proven_abs_regions.clear();
                         let seat = (self.lib.ei_event_get_seat)(ev);
                         if !seat.is_null() {
                             (self.lib.ei_seat_ref)(seat);
@@ -467,6 +611,7 @@ impl EisClientInner {
                         }
                     }
                     EI_EVENT_SEAT_REMOVED => {
+                        self.proven_abs_regions.clear();
                         let seat = (self.lib.ei_event_get_seat)(ev);
                         if let Some(pos) = self.seats.iter().position(|&s| s == seat) {
                             let s = self.seats.remove(pos);
@@ -474,6 +619,7 @@ impl EisClientInner {
                         }
                     }
                     EI_EVENT_DEVICE_ADDED => {
+                        self.proven_abs_regions.clear();
                         let dev = (self.lib.ei_event_get_device)(ev);
                         if !dev.is_null() {
                             (self.lib.ei_device_ref)(dev);
@@ -507,6 +653,7 @@ impl EisClientInner {
                         }
                     }
                     EI_EVENT_DEVICE_REMOVED => {
+                        self.proven_abs_regions.clear();
                         let dev = (self.lib.ei_event_get_device)(ev);
                         if let Some(pos) = self.devices.iter().position(|d| d.ptr == dev) {
                             let d = self.devices.remove(pos);
@@ -514,6 +661,7 @@ impl EisClientInner {
                         }
                     }
                     EI_EVENT_DEVICE_PAUSED => {
+                        self.proven_abs_regions.clear();
                         let dev = (self.lib.ei_event_get_device)(ev);
                         if let Some(d) = self.devices.iter_mut().find(|d| d.ptr == dev) {
                             d.resumed = false;
@@ -521,6 +669,7 @@ impl EisClientInner {
                         }
                     }
                     EI_EVENT_DEVICE_RESUMED => {
+                        self.proven_abs_regions.clear();
                         let dev = (self.lib.ei_event_get_device)(ev);
                         if let Some(d) = self.devices.iter_mut().find(|d| d.ptr == dev) {
                             d.resumed = true;
@@ -551,10 +700,10 @@ impl EisClientInner {
     }
 
     fn find_abs_target(
-        &self,
+        &mut self,
         stream: &PortalStreamInfo,
-        lx: f64,
-        ly: f64,
+        original: Option<&PortalStreamInfo>,
+        (lx, ly): (f64, f64),
     ) -> Option<(*mut c_void, f64, f64)> {
         let scale_to_region = |reg: &EiRegionBox| -> (f64, f64) {
             let rx =
@@ -563,6 +712,29 @@ impl EisClientInner {
                 f64::from(reg.y) + (ly / f64::from(stream.logical_h.max(1))) * f64::from(reg.h);
             (rx, ry)
         };
+
+        if let Some(original) = original
+            && (original.logical_w, original.logical_h) != (stream.logical_w, stream.logical_h)
+        {
+            let (device, region) = select_resized_eis_region(&self.devices, stream).or_else(|| {
+                select_previously_proven_eis_region(
+                    &self.devices, stream, original, self.proven_abs_regions.get(&stream.node_id),
+                )
+            })?;
+            let (x, y) = scale_to_region(region);
+            return Some((device, x, y));
+        }
+
+        // Only verified matching counts as history, not the legacy
+        // first-region fallback used by unchanged sessions.
+        self.proven_abs_regions.remove(&stream.node_id);
+        if let Some((device, region)) = select_resized_eis_region(&self.devices, stream)
+            && stream.position_reported && stream.size_reported
+        {
+            self.proven_abs_regions.insert(stream.node_id, (device, region.clone()));
+            let (x, y) = scale_to_region(region);
+            return Some((device, x, y));
+        }
 
         if let Some(ref map_id) = stream.mapping_id {
             for dev in self.devices.iter().filter(|d| d.resumed && d.has_abs_ptr) {
@@ -607,13 +779,13 @@ impl EisClientInner {
     fn inject_abs_and_buttons(
         &mut self,
         stream: &PortalStreamInfo,
-        lx: f64,
-        ly: f64,
+        original: Option<&PortalStreamInfo>,
+        (lx, ly): (f64, f64),
         prev_btns: u8,
         cur_btns: u8,
     ) -> bool {
         self.pump_events(0);
-        let Some((dev_ptr, ax, ay)) = self.find_abs_target(stream, lx, ly) else {
+        let Some((dev_ptr, ax, ay)) = self.find_abs_target(stream, original, (lx, ly)) else {
             return false;
         };
         let ts = self.now_us();
@@ -966,6 +1138,7 @@ impl PortalInputDispatcher {
     pub fn dispatch_packet(
         &self,
         monitor: &DesktopMonitorInfo,
+        current_streams: &[PortalStreamInfo],
         state: &mut DesktopInputState,
         packet: &KrpInputPacket,
         wheel_clicks: (i32, i32),
@@ -1014,14 +1187,15 @@ impl PortalInputDispatcher {
                     }
                     ok
                 } else {
-                    let Some((stream, lx, ly)) =
-                        route_point_to_portal_stream(&self.streams, monitor, *x_or_dx, *y_or_dy)
-                    else {
+                    let Some((stream, lx, ly)) = route_point_to_current_portal_stream(
+                        current_streams, &self.streams, monitor, *x_or_dx, *y_or_dy,
+                    ) else {
                         return false;
                     };
+                    let original = self.streams.iter().find(|s| s.node_id == stream.node_id);
                     let ok = if let Ok(mut g) = self.eis.lock()
                         && let Some(ref mut eis) = *g
-                        && eis.inject_abs_and_buttons(stream, lx, ly, prev_btns, cur_btns)
+                        && eis.inject_abs_and_buttons(stream, original, (lx, ly), prev_btns, cur_btns)
                     {
                         true
                     } else if self.eis_connected {
@@ -1047,9 +1221,8 @@ impl PortalInputDispatcher {
                         ok
                     };
                     if ok {
-                        let (gx, gy) = map_pointer_to_monitor(monitor, *x_or_dx, *y_or_dy);
-                        state.last_abs_x = gx;
-                        state.last_abs_y = gy;
+                        state.last_abs_x = f64::from(stream.logical_x) + lx;
+                        state.last_abs_y = f64::from(stream.logical_y) + ly;
                         state.seeded_abs = true;
                         state.last_buttons = cur_btns;
                     }
@@ -1168,6 +1341,65 @@ impl PortalInputDispatcher {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resized_eis_stream_never_falls_back_to_an_unrelated_region() {
+        use super::super::portal_dbus::build_portal_stream_info;
+        let mut stream = build_portal_stream_info(
+            77, Some((1920, 0)), Some((1280, 720)), None, Some("right".into()),
+        );
+        let region = |x, w, h, mapping: Option<&str>| EiRegionBox {
+            x, y: 0, w, h, mapping_id: mapping.map(str::to_owned),
+        };
+        let mut devices = [EiDeviceEntry {
+            ptr: std::ptr::null_mut(),
+            resumed: true,
+            emulating: true,
+            has_rel_ptr: false,
+            has_abs_ptr: true,
+            has_kbd: false,
+            has_btn: false,
+            has_scroll: false,
+            regions: vec![region(0, 1280, 720, Some("left")), region(1920, 1024, 600, None)],
+        }];
+        assert!(select_resized_eis_region(&devices, &stream).is_none());
+
+        let mut original = stream.clone();
+        original.logical_w = 1024;
+        original.logical_h = 600;
+        original.mapping_id = None;
+        let no_id = PortalStreamInfo { mapping_id: None, ..stream.clone() };
+        let evidence = (devices[0].ptr, devices[0].regions[1].clone());
+        let resolve = |devices: &[EiDeviceEntry]| {
+            select_previously_proven_eis_region(devices, &no_id, &original, Some(&evidence))
+                .map(|(_, r)| r.x)
+        };
+        assert_eq!(resolve(&devices), Some(1920));
+        assert!(select_previously_proven_eis_region(&devices, &no_id, &original, None).is_none());
+        devices[0].resumed = false;
+        assert_eq!(resolve(&devices), None);
+        devices[0].resumed = true;
+        devices[0].regions.push(evidence.1.clone());
+        assert_eq!(resolve(&devices), None);
+        devices[0].regions.pop();
+
+
+        // A proven mapping remains usable while the EIS region is still old.
+        devices[0].regions[1].mapping_id = Some("right".into());
+        assert_eq!(select_resized_eis_region(&devices, &stream).unwrap().1.x, 1920);
+        devices[0].regions[0].mapping_id = Some("right".into());
+        assert!(select_resized_eis_region(&devices, &stream).is_none());
+
+        // Without a mapping ID, only the unique current rectangle is safe.
+        devices[0].regions[0].mapping_id = Some("left".into());
+        devices[0].regions[1] = region(1920, 1280, 720, None);
+        stream.mapping_id = None;
+        assert_eq!(select_resized_eis_region(&devices, &stream).unwrap().1.x, 1920);
+        let duplicate = devices[0].regions[1].clone();
+        devices[0].regions.push(duplicate);
+        assert!(select_resized_eis_region(&devices, &stream).is_none());
+    }
+
     use super::*;
 
     #[test]
@@ -1180,6 +1412,8 @@ mod tests {
             logical_y: 0,
             logical_w: 2560,
             logical_h: 1440,
+            position_reported: true,
+            size_reported: true,
             source_type: 1,
             mapping_id: Some("DP-1".into()),
         };
@@ -1194,6 +1428,88 @@ mod tests {
     }
 
     #[test]
+    fn niri_capture_and_input_choose_the_matching_portal_stream() {
+        use crate::linux::portal_dbus::build_portal_stream_info;
+        let screen = DesktopMonitorInfo {
+            id: "display-2".into(),
+            name: "Display 3 · eDP-1 [niri]".into(),
+            width: 1706,
+            height: 1066,
+            origin_x: 1200,
+            origin_y: 1067,
+            refresh_rate: 165,
+            is_primary: false,
+            is_virtual: false,
+            native_id: u64::MAX,
+        };
+        let other = build_portal_stream_info(40, Some((0, 0)), Some((1200, 1920)), None, None);
+        let selected = build_portal_stream_info(41, Some((1200, 1067)), Some((1706, 1066)), None, Some("opaque-eis-id".into()));
+        let by_id = build_portal_stream_info(42, None, None, None, Some("eDP-1".into()));
+        let mixed = [other.clone(), selected.clone(), by_id];
+        assert_eq!(select_portal_stream_for_monitor(&mixed, &screen).unwrap().node_id, 42);
+        let by_rectangle = [other.clone(), selected.clone()];
+        let (stream, x, y) = route_point_to_portal_stream(&by_rectangle, &screen, 65_535, 65_535).unwrap();
+        assert_eq!((stream.node_id, x, y), (41, 1705.0, 1065.0));
+        assert!(select_portal_stream_for_monitor(std::slice::from_ref(&other), &screen).is_none());
+        assert!(select_portal_stream_for_monitor(&[other, selected.clone(), selected], &screen).is_none());
+    }
+
+    #[test]
+    fn niri_stale_target_does_not_retarget_to_single_unidentified_or_conflicting_stream() {
+        use crate::linux::pipewire_capture::portal_streams_to_monitors;
+        use crate::linux::portal_dbus::build_portal_stream_info;
+
+        let screen = DesktopMonitorInfo {
+            id: "display-0".into(),
+            name: "Display 1 · eDP-1 [niri]".into(),
+            width: 1706,
+            height: 1066,
+            origin_x: 0,
+            origin_y: 0,
+            refresh_rate: 60,
+            is_primary: true,
+            is_virtual: false,
+            native_id: u64::MAX,
+        };
+        let unidentified = build_portal_stream_info(70, None, None, None, None);
+        let streams = std::slice::from_ref(&unidentified);
+        assert!(select_portal_stream_for_monitor(streams, &screen).is_none());
+        assert!(route_point_to_portal_stream(streams, &screen, 32768, 32768).is_none());
+
+        // A fresh Portal target obtained after listing the authorized session
+        // uses the actual node instead of guessing from an old display ordinal.
+        let other = build_portal_stream_info(69, None, None, None, Some("DP-1".into()));
+        let active_streams = [other, unidentified];
+        let displays = portal_streams_to_monitors(&active_streams);
+        assert_eq!(
+            select_portal_stream_for_monitor(&active_streams, &displays[1])
+                .unwrap()
+                .node_id,
+            70,
+        );
+
+        let conflicting = build_portal_stream_info(
+            71,
+            Some((0, 0)),
+            Some((1706, 1066)),
+            None,
+            Some("DP-1".into()),
+        );
+        let streams = std::slice::from_ref(&conflicting);
+        assert!(select_portal_stream_for_monitor(streams, &screen).is_none());
+        assert!(route_point_to_portal_stream(streams, &screen, 32768, 32768).is_none());
+
+        let window = build_portal_stream_info(
+            72,
+            Some((0, 0)),
+            Some((1706, 1066)),
+            Some(2),
+            Some("eDP-1".into()),
+        );
+        assert!(select_portal_stream_for_monitor(&[window], &screen).is_none());
+    }
+
+    #[test]
     fn desktop_all_routes_normalized_krp_clicks_to_correct_portal_stream() {
         let streams = vec![
             PortalStreamInfo {
@@ -1202,6 +1518,8 @@ mod tests {
                 logical_y: 0,
                 logical_w: 1920,
                 logical_h: 1080,
+                position_reported: true,
+                size_reported: true,
                 source_type: 1,
                 mapping_id: None,
             },
@@ -1211,6 +1529,8 @@ mod tests {
                 logical_y: 0,
                 logical_w: 2560,
                 logical_h: 1440,
+                position_reported: true,
+                size_reported: true,
                 source_type: 1,
                 mapping_id: None,
             },
