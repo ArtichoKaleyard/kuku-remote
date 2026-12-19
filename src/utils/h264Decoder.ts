@@ -343,6 +343,11 @@ export interface H264CodecSupport {
   codec: string;
   hardwareAcceleration: HardwareAcceleration;
   hevcCodec?: string | null;
+  hevcHardware?: boolean;
+  av1Codec?: string | null;
+  av1Hardware?: boolean;
+  vp9Codec?: string | null;
+  vp9Hardware?: boolean;
 }
 
 let cachedCodecProbe: Promise<H264CodecSupport | null> | null = null;
@@ -362,35 +367,76 @@ export function probeWebCodecsH264(): Promise<H264CodecSupport | null> {
     }
 
     let hevcCodec: string | null = null;
-    const skipHevcProbe =
-      typeof navigator !== "undefined" && /\b(?:Windows|Android)\b/i.test(navigator.userAgent);
-    // Skip HEVC advertisement on Windows WebView2 and Android WebView:
-    // - Windows 10/11 often lacks OEM HEVC extensions or triggers D3D11VideoDecoder TDR crashes.
-    // - Android WebView `c2.qti.hevc.decoder` holds multi-frame DPB reorder pools without VUI rewrite,
-    //   whereas Constrained Baseline / VUI-restricted H.264 outputs in <2.5ms with 0-frame delay!
-    if (!skipHevcProbe) {
-      const hevcCandidates = [
-        "hvc1.1.6.L120.B0",
-        "hev1.1.6.L120.B0",
-        "hvc1.1.6.L93.B0",
-        "hev1.1.6.L93.B0",
-      ];
-      // Only advertise HEVC when hardware acceleration (`prefer-hardware`) explicitly succeeds
-      for (const candidate of hevcCandidates) {
+    let hevcHardware = false;
+    // Probe HEVC `prefer-hardware` on all platforms (including Windows WebView2 & Android WebView)
+    // instead of a hardcoded UA ban; runtime 2-error / slow-decode fallback protects faulty drivers (`docs/33` §3).
+    const hevcCandidates = [
+      "hvc1.1.6.L120.B0",
+      "hev1.1.6.L120.B0",
+      "hvc1.1.6.L93.B0",
+      "hev1.1.6.L93.B0",
+    ];
+    for (const candidate of hevcCandidates) {
+      try {
+        const res = await VideoDecoder.isConfigSupported({
+          codec: candidate,
+          hardwareAcceleration: "prefer-hardware",
+          optimizeForLatency: true,
+        });
+        if (res?.supported) {
+          hevcCodec = candidate;
+          hevcHardware = true;
+          break;
+        }
+      } catch {
+        // Try next HEVC candidate
+      }
+    }
+
+    let av1Codec: string | null = null;
+    let av1Hardware = false;
+    const av1Candidates = ["av01.0.08M.08", "av01.0.04M.08"];
+    for (const hwMode of ["prefer-hardware", "no-preference"] as HardwareAcceleration[]) {
+      for (const candidate of av1Candidates) {
         try {
           const res = await VideoDecoder.isConfigSupported({
             codec: candidate,
-            hardwareAcceleration: "prefer-hardware",
+            hardwareAcceleration: hwMode,
             optimizeForLatency: true,
           });
           if (res?.supported) {
-            hevcCodec = candidate;
+            av1Codec = candidate;
+            av1Hardware = hwMode === "prefer-hardware";
             break;
           }
         } catch {
-          // Try next HEVC candidate
+          // Try next AV1 candidate
         }
       }
+      if (av1Codec) break;
+    }
+
+    let vp9Codec: string | null = null;
+    let vp9Hardware = false;
+    const vp9Candidates = ["vp09.00.31.08", "vp09.00.10.08"];
+    for (const hwMode of ["prefer-hardware", "no-preference"] as HardwareAcceleration[]) {
+      for (const candidate of vp9Candidates) {
+        try {
+          const res = await VideoDecoder.isConfigSupported({
+            codec: candidate,
+            hardwareAcceleration: hwMode,
+            optimizeForLatency: true,
+          });
+          if (res?.supported) {
+            vp9Codec = candidate;
+            vp9Hardware = hwMode === "prefer-hardware";
+            break;
+          }
+        } catch {
+          // Try next VP9 candidate
+        }
+      }
+      if (vp9Codec) break;
     }
 
     const candidates = [
@@ -424,16 +470,59 @@ export function probeWebCodecsH264(): Promise<H264CodecSupport | null> {
                 `WebCodecs prefer-hardware unsupported; fell back to ${hardwareAcceleration} (${codec})`
               );
             }
-            return { codec, hardwareAcceleration, hevcCodec };
+            return {
+              codec,
+              hardwareAcceleration,
+              hevcCodec,
+              hevcHardware,
+              av1Codec,
+              av1Hardware,
+              vp9Codec,
+              vp9Hardware,
+            };
           }
         } catch {
           // Try next candidate
         }
       }
     }
-    return hevcCodec
-      ? { codec: hevcCodec, hardwareAcceleration: "prefer-hardware", hevcCodec }
-      : null;
+    if (hevcCodec) {
+      return {
+        codec: hevcCodec,
+        hardwareAcceleration: "prefer-hardware",
+        hevcCodec,
+        hevcHardware,
+        av1Codec,
+        av1Hardware,
+        vp9Codec,
+        vp9Hardware,
+      };
+    }
+    if (av1Codec) {
+      return {
+        codec: av1Codec,
+        hardwareAcceleration: av1Hardware ? "prefer-hardware" : "no-preference",
+        hevcCodec,
+        hevcHardware,
+        av1Codec,
+        av1Hardware,
+        vp9Codec,
+        vp9Hardware,
+      };
+    }
+    if (vp9Codec) {
+      return {
+        codec: vp9Codec,
+        hardwareAcceleration: vp9Hardware ? "prefer-hardware" : "no-preference",
+        hevcCodec,
+        hevcHardware,
+        av1Codec,
+        av1Hardware,
+        vp9Codec,
+        vp9Hardware,
+      };
+    }
+    return null;
   })();
   const wrappedProbe = probePromise.then((res) => {
     if (
@@ -1132,9 +1221,13 @@ function buildHvcCDecoderConfig(
   return { hvcC, codec };
 }
 
+export type ActiveVideoCodecKind = "h264" | "hevc" | "av1" | "vp9";
+
 export class HardwareH264StreamDecoder {
   private fallbackCodec: string;
   private hevcFallbackCodec: string | null;
+  private av1FallbackCodec: string | null = null;
+  private vp9FallbackCodec: string | null = null;
   private hardwareAcceleration: HardwareAcceleration;
   private readonly initialHardwareAcceleration: HardwareAcceleration;
   private swFallbackPixels = 0;
@@ -1142,6 +1235,7 @@ export class HardwareH264StreamDecoder {
   private configuredW = 0;
   private configuredH = 0;
   private configuredHevc = false;
+  private configuredCodecKind: ActiveVideoCodecKind = "h264";
   private activeAvcC: Uint8Array | null = null;
   private cachedAvcC: Uint8Array | null = null;
   private cachedCodec = "";
@@ -1160,7 +1254,12 @@ export class HardwareH264StreamDecoder {
   private lastKeyframeReqAt = 0;
   private errorCount = 0;
   private hevcErrorCount = 0;
+  private av1ErrorCount = 0;
+  private vp9ErrorCount = 0;
   private hevcDisabled = false;
+  private av1Disabled = false;
+  private vp9Disabled = false;
+  private lastReportedCodecKind: ActiveVideoCodecKind | null = null;
   private hasDecodedAnyFrame = false;
   private decodedFrameCount = 0;
   private fedChunksWithoutOutput = 0;
@@ -1177,6 +1276,7 @@ export class HardwareH264StreamDecoder {
     seq: number;
     isKey: boolean;
     isHevc: boolean;
+    codecKind: ActiveVideoCodecKind;
     isDualYuv444: boolean;
     chunkBytes: Uint8Array;
     auxIsKey?: boolean;
@@ -1192,6 +1292,7 @@ export class HardwareH264StreamDecoder {
       queueAtFeed: number;
       interFeedGapMs: number;
       isHevc: boolean;
+      codecKind: ActiveVideoCodecKind;
       isDualYuv444: boolean;
     }
   >();
@@ -1243,6 +1344,8 @@ export class HardwareH264StreamDecoder {
     remainingBacklog: number
   ) => void;
   public onYuv444StateChange?: (active: boolean) => void;
+  public onActiveCodecChange?: (codec: ActiveVideoCodecKind) => void;
+  public onCodecFallback?: (failedCodec: "hevc" | "av1" | "vp9") => void;
   private onNeedKeyframe: () => void;
   private onFatalFallback: () => void;
   private onHevcFallback?: () => void;
@@ -1262,10 +1365,18 @@ export class HardwareH264StreamDecoder {
     onFatalFallback: () => void,
     hardwareAcceleration: HardwareAcceleration = "prefer-hardware",
     hevcFallbackCodec: string | null = null,
-    onHevcFallback?: () => void
+    onHevcFallback?: () => void,
+    extraOptions?: {
+      av1Codec?: string | null;
+      vp9Codec?: string | null;
+      onActiveCodecChange?: (codec: ActiveVideoCodecKind) => void;
+      onCodecFallback?: (failedCodec: "hevc" | "av1" | "vp9") => void;
+    }
   ) {
     this.fallbackCodec = codec;
     this.hevcFallbackCodec = hevcFallbackCodec;
+    this.av1FallbackCodec = extraOptions?.av1Codec ?? null;
+    this.vp9FallbackCodec = extraOptions?.vp9Codec ?? null;
     this.cachedCodec = codec;
     this.cachedHevcCodec = hevcFallbackCodec || "hvc1.1.6.L120.B0";
     this.hardwareAcceleration = hardwareAcceleration;
@@ -1274,6 +1385,16 @@ export class HardwareH264StreamDecoder {
     this.onNeedKeyframe = onNeedKeyframe;
     this.onFatalFallback = onFatalFallback;
     this.onHevcFallback = onHevcFallback;
+    this.onActiveCodecChange = extraOptions?.onActiveCodecChange;
+    this.onCodecFallback = extraOptions?.onCodecFallback;
+  }
+
+  public setAlternativeCodecs(
+    av1Codec: string | null,
+    vp9Codec: string | null
+  ): void {
+    this.av1FallbackCodec = av1Codec;
+    this.vp9FallbackCodec = vp9Codec;
   }
 
   public getDecodedFrameCount(): number {
@@ -1349,7 +1470,23 @@ export class HardwareH264StreamDecoder {
     this.queueHighSince = 0;
     this.metaByTs.clear();
     this.clearPendingDualPairings();
+    this.lastReportedCodecKind = null;
     this.setLiveYuv444(false);
+  }
+
+  public reenableAltCodec(kind?: "hevc" | "av1" | "vp9"): void {
+    if (!kind || kind === "hevc") {
+      this.hevcDisabled = false;
+      this.hevcErrorCount = 0;
+    }
+    if (!kind || kind === "av1") {
+      this.av1Disabled = false;
+      this.av1ErrorCount = 0;
+    }
+    if (!kind || kind === "vp9") {
+      this.vp9Disabled = false;
+      this.vp9ErrorCount = 0;
+    }
   }
 
   private requestKeyframeThrottled() {
@@ -1391,16 +1528,51 @@ export class HardwareH264StreamDecoder {
     return false;
   }
 
+  private handleAltCodecError(
+    kind: "hevc" | "av1" | "vp9",
+    closeFirst: boolean
+  ): void {
+    if (closeFirst) {
+      this.closeDecoder();
+    }
+    this.waitingForKey = true;
+    if (kind === "hevc") {
+      this.hevcErrorCount++;
+      if (this.hevcErrorCount >= 2 && !this.hevcDisabled) {
+        this.hevcDisabled = true;
+        this.onCodecFallback?.("hevc");
+        this.onHevcFallback?.();
+        return;
+      }
+    } else if (kind === "av1") {
+      this.av1ErrorCount++;
+      if (this.av1ErrorCount >= 2 && !this.av1Disabled) {
+        this.av1Disabled = true;
+        this.onCodecFallback?.("av1");
+        return;
+      }
+    } else {
+      this.vp9ErrorCount++;
+      if (this.vp9ErrorCount >= 2 && !this.vp9Disabled) {
+        this.vp9Disabled = true;
+        this.onCodecFallback?.("vp9");
+        return;
+      }
+    }
+    this.requestKeyframeThrottled();
+  }
+
   private ensureDecoder(
     w: number,
     h: number,
     codec: string,
     description: Uint8Array | null,
-    isHevc: boolean
+    isHevc: boolean,
+    codecKind: ActiveVideoCodecKind = isHevc ? "hevc" : "h264"
   ): boolean {
     if (this.disposed) return false;
     if (
-      !isHevc &&
+      codecKind === "h264" &&
       this.hardwareAcceleration === "prefer-software" &&
       this.initialHardwareAcceleration !== "prefer-software" &&
       this.swFallbackPixels > 1920 * 1200 &&
@@ -1425,6 +1597,7 @@ export class HardwareH264StreamDecoder {
       this.configuredW === w &&
       this.configuredH === h &&
       this.configuredHevc === isHevc &&
+      this.configuredCodecKind === codecKind &&
       sameDesc
     ) {
       return true;
@@ -1467,6 +1640,7 @@ export class HardwareH264StreamDecoder {
             decodeMs = Math.min(decodeMs, 32);
           }
           const pktIsHevc = meta?.isHevc ?? isHevc;
+          const pktCodecKind: ActiveVideoCodecKind = meta?.codecKind ?? codecKind;
           const pktIsDual = meta?.isDualYuv444 ?? false;
           this.hasDecodedAnyFrame = true;
           this.decodedFrameCount += 1;
@@ -1475,8 +1649,20 @@ export class HardwareH264StreamDecoder {
           this.unansweredChunkSince = 0;
           this.queueHighSince = 0;
           this.errorCount = 0;
-          if (pktIsHevc) {
+          if (pktCodecKind === "hevc") {
             this.hevcErrorCount = 0;
+          } else if (pktCodecKind === "av1") {
+            this.av1ErrorCount = 0;
+          } else if (pktCodecKind === "vp9") {
+            this.vp9ErrorCount = 0;
+          }
+          if (this.lastReportedCodecKind !== pktCodecKind) {
+            this.lastReportedCodecKind = pktCodecKind;
+            try {
+              this.onActiveCodecChange?.(pktCodecKind);
+            } catch {
+              // ignore listener errors
+            }
           }
           const remainingBacklog =
             (dec.state === "configured" ? dec.decodeQueueSize : 0) +
@@ -1548,18 +1734,10 @@ export class HardwareH264StreamDecoder {
           logDiag(
             "warn",
             "video.decoder",
-            `${isHevc ? "HEVC" : "H264"} VideoDecoder error (${cfgW}x${cfgH}): ${errMsg}`
+            `${codecKind.toUpperCase()} VideoDecoder error (${cfgW}x${cfgH}): ${errMsg}`
           );
-          if (isHevc) {
-            this.hevcErrorCount++;
-            this.closeDecoder();
-            this.waitingForKey = true;
-            if (this.hevcErrorCount >= 2 && !this.hevcDisabled) {
-              this.hevcDisabled = true;
-              this.onHevcFallback?.();
-              return;
-            }
-            this.requestKeyframeThrottled();
+          if (codecKind === "hevc" || codecKind === "av1" || codecKind === "vp9") {
+            this.handleAltCodecError(codecKind, true);
             return;
           }
           if (this.handleH264DecoderError(cfgW, cfgH, true)) {
@@ -1568,27 +1746,50 @@ export class HardwareH264StreamDecoder {
           this.requestKeyframeThrottled();
         },
       });
-      const codecAttempts = isHevc
-        ? Array.from(
-            new Set([
-              codec,
-              codec.replace(/^hvc1\./, "hev1."),
-              this.hevcFallbackCodec || "hvc1.1.6.L120.B0",
-              "hev1.1.6.L120.B0",
-              "hvc1.1.6.L93.B0",
-            ])
-          )
-        : Array.from(
-            new Set([
-              codec,
-              codec.startsWith("avc1.64") ? "avc1.640033" : "avc1.4d4033",
-              codec.startsWith("avc1.64") ? "avc1.64002a" : "avc1.4d402a",
-              this.fallbackCodec,
-              "avc1.64002a",
-              "avc1.42e02a",
-              "avc1.42e028",
-            ])
-          );
+      const codecAttempts =
+        codecKind === "av1"
+          ? Array.from(
+              new Set(
+                [
+                  codec,
+                  this.av1FallbackCodec,
+                  "av01.0.08M.08",
+                  "av01.0.04M.08",
+                ].filter((c): c is string => Boolean(c))
+              )
+            )
+          : codecKind === "vp9"
+          ? Array.from(
+              new Set(
+                [
+                  codec,
+                  this.vp9FallbackCodec,
+                  "vp09.00.31.08",
+                  "vp09.00.10.08",
+                ].filter((c): c is string => Boolean(c))
+              )
+            )
+          : isHevc
+          ? Array.from(
+              new Set([
+                codec,
+                codec.replace(/^hvc1\./, "hev1."),
+                this.hevcFallbackCodec || "hvc1.1.6.L120.B0",
+                "hev1.1.6.L120.B0",
+                "hvc1.1.6.L93.B0",
+              ])
+            )
+          : Array.from(
+              new Set([
+                codec,
+                codec.startsWith("avc1.64") ? "avc1.640033" : "avc1.4d4033",
+                codec.startsWith("avc1.64") ? "avc1.64002a" : "avc1.4d402a",
+                this.fallbackCodec,
+                "avc1.64002a",
+                "avc1.42e02a",
+                "avc1.42e028",
+              ])
+            );
       const accelAttempts: HardwareAcceleration[] =
         this.hardwareAcceleration === "prefer-hardware"
           ? ["prefer-hardware", "no-preference"]
@@ -1633,26 +1834,20 @@ export class HardwareH264StreamDecoder {
       logDiag(
         "info",
         "video.decoder",
-        `configured ${isHevc ? "HEVC" : "H264"} codec=${chosenCodec} ${w}x${h} hw=${chosenAccel}`
+        `configured ${codecKind.toUpperCase()} codec=${chosenCodec} ${w}x${h} hw=${chosenAccel}`
       );
       this.decoder = dec;
       this.configuredW = w;
       this.configuredH = h;
       this.configuredHevc = isHevc;
+      this.configuredCodecKind = codecKind;
       this.activeAvcC = description ? new Uint8Array(description) : null;
       // A freshly configured WebCodecs `VideoDecoder` strictly requires its first chunk to be `"key"`.
       this.waitingForKey = true;
       return true;
     } catch {
-      if (isHevc) {
-        this.hevcErrorCount++;
-        this.waitingForKey = true;
-        if (this.hevcErrorCount >= 2 && !this.hevcDisabled) {
-          this.hevcDisabled = true;
-          this.onHevcFallback?.();
-          return false;
-        }
-        this.requestKeyframeThrottled();
+      if (codecKind === "hevc" || codecKind === "av1" || codecKind === "vp9") {
+        this.handleAltCodecError(codecKind, false);
         return false;
       }
       if (this.handleH264DecoderError(w, h, false)) {
@@ -1935,8 +2130,26 @@ export class HardwareH264StreamDecoder {
     const headerKey = (flags & 1) !== 0;
     const pktIsHevc = (flags & 2) !== 0;
     const pktIsYuv444Dual = (flags & 4) !== 0;
+    const pktIsAv1 = (flags & 8) !== 0;
+    const pktIsVp9 = (flags & 16) !== 0;
+    const codecKind: ActiveVideoCodecKind = pktIsAv1
+      ? "av1"
+      : pktIsVp9
+      ? "vp9"
+      : pktIsHevc
+      ? "hevc"
+      : "h264";
     if (w <= 0 || h <= 0) return false;
+    if (pktIsAv1 && this.av1Disabled) {
+      this.onCodecFallback?.("av1");
+      return true;
+    }
+    if (pktIsVp9 && this.vp9Disabled) {
+      this.onCodecFallback?.("vp9");
+      return true;
+    }
     if (pktIsHevc && this.hevcDisabled) {
+      this.onCodecFallback?.("hevc");
       this.onHevcFallback?.();
       return true;
     }
@@ -1946,7 +2159,7 @@ export class HardwareH264StreamDecoder {
     let rawAnnexB: Uint8Array = rawBody;
     let auxAnnexB: Uint8Array | null = null;
     if (pktIsYuv444Dual) {
-      if (pktIsHevc) return false;
+      if (pktIsHevc || pktIsAv1 || pktIsVp9) return false;
       const parts = parseDualYuv444Packet(rawBody);
       if (!parts) {
         this.requestKeyframeThrottled();
@@ -1962,12 +2175,20 @@ export class HardwareH264StreamDecoder {
     }
     let chunkBytes: Uint8Array = rawAnnexB;
     let isKey = headerKey;
-    let targetCodec = pktIsHevc
+    let targetCodec = pktIsAv1
+      ? this.av1FallbackCodec || "av01.0.08M.08"
+      : pktIsVp9
+      ? this.vp9FallbackCodec || "vp09.00.31.08"
+      : pktIsHevc
       ? this.hevcFallbackCodec || "hvc1.1.6.L120.B0"
       : this.fallbackCodec;
     let targetDesc: Uint8Array | null = null;
 
-    if (pktIsHevc) {
+    if (pktIsAv1 || pktIsVp9) {
+      // Raw AV1 OBU / VP9 frame payloads feed directly into WebCodecs without avcC/hvcC wrapping.
+      chunkBytes = rawAnnexB;
+      targetDesc = null;
+    } else if (pktIsHevc) {
       const parsed = parseAnnexBToHevc(rawAnnexB);
       let paramsChanged = false;
       if (parsed.vps && parsed.vps.byteLength >= 4 && !arraysEqual(this.lastHevcVps, parsed.vps)) {
@@ -2057,7 +2278,7 @@ export class HardwareH264StreamDecoder {
       }
     }
 
-    if (!this.ensureDecoder(w, h, targetCodec, targetDesc, pktIsHevc) || !this.decoder) return true;
+    if (!this.ensureDecoder(w, h, targetCodec, targetDesc, pktIsHevc, codecKind) || !this.decoder) return true;
     if (this.waitingForKey) {
       if (!isKey) {
         this.requestKeyframeThrottled();
@@ -2183,6 +2404,7 @@ export class HardwareH264StreamDecoder {
         seq,
         isKey: false,
         isHevc: pktIsHevc,
+        codecKind,
         isDualYuv444: pktIsYuv444Dual,
         chunkBytes: new Uint8Array(chunkBytes),
         auxIsKey: preparedAux?.isKey,
@@ -2200,7 +2422,8 @@ export class HardwareH264StreamDecoder {
       pktIsYuv444Dual,
       chunkBytes,
       nowFeed,
-      preparedAux
+      preparedAux,
+      codecKind
     );
   }
 
@@ -2218,7 +2441,8 @@ export class HardwareH264StreamDecoder {
       if (
         next.w !== this.configuredW ||
         next.h !== this.configuredH ||
-        next.isHevc !== this.configuredHevc
+        next.isHevc !== this.configuredHevc ||
+        next.codecKind !== this.configuredCodecKind
       ) {
         this.pendingChunks.length = 0;
         this.waitingForKey = true;
@@ -2238,7 +2462,8 @@ export class HardwareH264StreamDecoder {
           next.isDualYuv444,
           next.chunkBytes,
           performance.now(),
-          nextAux
+          nextAux,
+          next.codecKind
         )
       ) {
         break;
@@ -2255,7 +2480,8 @@ export class HardwareH264StreamDecoder {
     pktIsDualYuv444: boolean,
     chunkBytes: Uint8Array,
     nowFeed: number,
-    preparedAux: { isKey: boolean; chunkBytes: Uint8Array } | null = null
+    preparedAux: { isKey: boolean; chunkBytes: Uint8Array } | null = null,
+    codecKind: ActiveVideoCodecKind = pktIsHevc ? "hevc" : "h264"
   ): boolean {
     if (!this.decoder || this.decoder.state !== "configured") {
       this.waitingForKey = true;
@@ -2276,6 +2502,7 @@ export class HardwareH264StreamDecoder {
       queueAtFeed,
       interFeedGapMs,
       isHevc: pktIsHevc,
+      codecKind,
       isDualYuv444: pktIsDualYuv444,
     });
     try {
@@ -2294,16 +2521,8 @@ export class HardwareH264StreamDecoder {
       this.chunksSinceLastOutput += 1;
     } catch {
       this.pendingChunks.length = 0;
-      if (pktIsHevc) {
-        this.hevcErrorCount++;
-        this.closeDecoder();
-        this.waitingForKey = true;
-        if (this.hevcErrorCount >= 2 && !this.hevcDisabled) {
-          this.hevcDisabled = true;
-          this.onHevcFallback?.();
-          return true;
-        }
-        this.requestKeyframeThrottled();
+      if (codecKind === "hevc" || codecKind === "av1" || codecKind === "vp9") {
+        this.handleAltCodecError(codecKind, true);
         return true;
       }
       if (this.handleH264DecoderError(w, h, true)) {

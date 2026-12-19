@@ -164,6 +164,7 @@ fn copy_host_profile_files(src_dir: &Path, dst_dir: &Path) {
         "host_ed25519.key",
         "host_security.json",
         ".host_pin_master.key",
+        "host_totp.enc",
         "device-id.txt",
         "device-name.txt",
         "network_proxy.json",
@@ -1213,6 +1214,7 @@ mod tests {
 
         std::fs::write(src.join("trusted_controllers.json"), br#"[{"id":"c1"}]"#).unwrap();
         std::fs::write(src.join("host_security.json"), br#"{"pin":"1234"}"#).unwrap();
+        std::fs::write(src.join("host_totp.enc"), b"KHTP-enc-blob").unwrap();
         std::fs::write(src.join("cloud_authority_pubkey.txt"), b"00112233").unwrap();
         std::fs::write(src.join("session_pop.key"), b"aa".repeat(32)).unwrap();
         std::fs::write(src.join("session_pop.jkt"), b"test-jkt").unwrap();
@@ -1234,6 +1236,10 @@ mod tests {
         assert_eq!(
             std::fs::read(dst.join("host_security.json")).unwrap(),
             br#"{"pin":"1234"}"#
+        );
+        assert_eq!(
+            std::fs::read(dst.join("host_totp.enc")).unwrap(),
+            b"KHTP-enc-blob"
         );
         assert_eq!(std::fs::read(dst.join("cloud_authority_pubkey.txt")).unwrap(), b"00112233");
         assert_eq!(std::fs::read(dst.join("session_pop.key")).unwrap(), b"aa".repeat(32));

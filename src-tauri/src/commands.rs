@@ -2839,6 +2839,9 @@ pub async fn subscribe_remote_stream(
     prefer_h264: Option<bool>,
     prefer_hevc: Option<bool>,
     dedicated_slot: Option<bool>,
+    prefer_av1: Option<bool>,
+    prefer_vp9: Option<bool>,
+    preferred_codec: Option<String>,
     window: tauri::Window,
     state: State<'_, RemoteAppState>,
 ) -> Result<(), String> {
@@ -2856,39 +2859,49 @@ pub async fn subscribe_remote_stream(
         if let Ok(mut bt) = binding.bound_target.lock() {
             *bt = Some(target_id.clone());
         }
+        let pref_enum = preferred_codec
+            .as_deref()
+            .map(kuku_proto::PreferredVideoCodec::parse_lossy);
         kuku_proto::record_crash_breadcrumb(&format!(
-            "subscribe_stream(platform={}, slot={}, fps={}, h264={}, hevc={})",
+            "subscribe_stream(platform={}, slot={}, fps={}, h264={}, hevc={}, av1={}, vp9={}, pref={:?})",
             client.host_platform,
             binding.slot,
             max_fps.unwrap_or(90),
             prefer_h264.unwrap_or(false),
             prefer_hevc.unwrap_or(false),
+            prefer_av1.unwrap_or(false),
+            prefer_vp9.unwrap_or(false),
+            pref_enum,
         ));
-        let codecs = if prefer_hevc.unwrap_or(false) {
-            vec![
-                kuku_proto::VideoFrameCodec::HevcAnnexB,
-                kuku_proto::VideoFrameCodec::H264AnnexB,
-                kuku_proto::VideoFrameCodec::ZlibRgb565,
-                kuku_proto::VideoFrameCodec::ZlibRgba,
-                kuku_proto::VideoFrameCodec::RawRgba,
-            ]
-        } else if prefer_h264.unwrap_or(false) {
-            vec![
-                kuku_proto::VideoFrameCodec::H264AnnexB,
-                kuku_proto::VideoFrameCodec::ZlibRgb565,
-                kuku_proto::VideoFrameCodec::ZlibRgba,
-                kuku_proto::VideoFrameCodec::RawRgba,
-            ]
-        } else {
-            Vec::new()
-        };
+        let mut codecs = Vec::new();
+        if prefer_av1.unwrap_or(false) {
+            codecs.push(kuku_proto::VideoFrameCodec::Av1);
+        }
+        if prefer_hevc.unwrap_or(false) {
+            codecs.push(kuku_proto::VideoFrameCodec::HevcAnnexB);
+        }
+        if prefer_vp9.unwrap_or(false) {
+            codecs.push(kuku_proto::VideoFrameCodec::Vp9);
+        }
+        if prefer_h264.unwrap_or(false) || !codecs.is_empty() {
+            codecs.push(kuku_proto::VideoFrameCodec::H264AnnexB);
+            codecs.push(kuku_proto::VideoFrameCodec::ZlibRgb565);
+            codecs.push(kuku_proto::VideoFrameCodec::ZlibRgba);
+            codecs.push(kuku_proto::VideoFrameCodec::RawRgba);
+        }
         let slot_opt = if binding.slot == 0 {
             None
         } else {
             Some(binding.slot)
         };
         client
-            .subscribe_stream_for_slot(&target_id, max_fps.unwrap_or(90), codecs, slot_opt)
+            .subscribe_stream_for_slot_with_pref(
+                &target_id,
+                max_fps.unwrap_or(90),
+                codecs,
+                slot_opt,
+                pref_enum,
+            )
             .await
     })
     .await
@@ -4713,8 +4726,8 @@ pub(crate) fn parse_stream_quality_preset_arg(
     kuku_remote_backend::ops::parse_stream_quality_preset_arg(preset, max_height_px)
 }
 
-#[allow(clippy::too_many_arguments)]
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn set_remote_stream_quality(
     host_id: String,
     target_id: String,
@@ -4725,6 +4738,7 @@ pub async fn set_remote_stream_quality(
     dynamic_fps: Option<bool>,
     yuv444: Option<bool>,
     data_saver: Option<bool>,
+    preferred_codec: Option<String>,
     state: State<'_, RemoteAppState>,
 ) -> Result<(), String> {
     Box::pin(set_remote_stream_quality_inner(
@@ -4737,6 +4751,7 @@ pub async fn set_remote_stream_quality(
         dynamic_fps,
         yuv444,
         data_saver,
+        preferred_codec,
         state,
     ))
     .await
@@ -4753,9 +4768,10 @@ async fn set_remote_stream_quality_inner(
     dynamic_fps: Option<bool>,
     yuv444: Option<bool>,
     data_saver: Option<bool>,
+    preferred_codec: Option<String>,
     state: State<'_, RemoteAppState>,
 ) -> Result<(), String> {
-    kuku_remote_backend::ops::set_remote_stream_quality(
+    kuku_remote_backend::ops::set_remote_stream_quality_with_codec(
         &host_id,
         &target_id,
         &preset,
@@ -4765,6 +4781,7 @@ async fn set_remote_stream_quality_inner(
         dynamic_fps,
         yuv444,
         data_saver,
+        preferred_codec.as_deref(),
         &state,
     )
     .await
@@ -4931,17 +4948,19 @@ pub async fn submit_pending_connect_auth(
     host_id: Option<String>,
     mut security_pin: String,
     trust_device: Option<bool>,
+    totp_code: Option<String>,
     state: State<'_, RemoteAppState>,
 ) -> Result<(), String> {
     Box::pin(async move {
-        let res = kuku_remote::submit_pending_auth(
+        let res = kuku_remote::submit_pending_auth_with_totp(
             attempt_id.as_deref(),
             host_id.as_deref(),
             &security_pin,
             trust_device,
+            totp_code,
         )
         .await;
-        if res.is_ok() {
+        if res.is_ok() && !security_pin.trim().is_empty() {
             state.stage_pending_auth_pin(
                 attempt_id.as_deref(),
                 host_id.as_deref(),
@@ -9157,6 +9176,7 @@ pub async fn resume_agent_hosting(
     antifraud_declaration: Option<String>,
     auto_restore: Option<bool>,
     remember_antifraud_ack: Option<bool>,
+    locale: Option<String>,
     state: State<'_, RemoteAppState>,
 ) -> Result<AgentHostStatusView, String> {
     Box::pin(kuku_remote_backend::ops::resume_agent_hosting_with_proof(
@@ -9164,6 +9184,7 @@ pub async fn resume_agent_hosting(
         antifraud_declaration,
         auto_restore.unwrap_or(false),
         remember_antifraud_ack.unwrap_or(true),
+        locale,
         &state,
     ))
     .await
@@ -9206,6 +9227,63 @@ pub async fn set_agent_host_preferences(
         ),
     )
     .await
+}
+
+#[tauri::command]
+pub fn get_host_totp_status(
+    state: State<'_, RemoteAppState>,
+) -> kuku_remote_backend::HostTotpStatusView {
+    kuku_remote_backend::ops::get_host_totp_status(&state)
+}
+
+#[tauri::command]
+pub fn setup_host_totp(
+    current_password: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::HostTotpSetupView, String> {
+    kuku_remote_backend::ops::setup_host_totp(current_password, &state)
+}
+
+#[tauri::command]
+pub fn confirm_host_totp(
+    code: String,
+    mode: Option<kuku_proto::HostTotpMode>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::HostTotpConfirmView, String> {
+    kuku_remote_backend::ops::confirm_host_totp(code, mode, &state)
+}
+
+#[tauri::command]
+pub fn disable_host_totp(
+    current_password: Option<String>,
+    code: Option<String>,
+    recovery_code: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::HostTotpStatusView, String> {
+    kuku_remote_backend::ops::disable_host_totp(current_password, code, recovery_code, &state)
+}
+
+#[tauri::command]
+pub fn regenerate_host_totp_recovery(
+    code: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::HostTotpRecoveryCodesView, String> {
+    kuku_remote_backend::ops::regenerate_host_totp_recovery(code, &state)
+}
+
+#[tauri::command]
+pub fn set_host_totp_policy(
+    mode: Option<kuku_proto::HostTotpMode>,
+    require_totp_for_trusted: Option<bool>,
+    require_totp_even_with_piv: Option<bool>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::HostTotpStatusView, String> {
+    kuku_remote_backend::ops::set_host_totp_policy(
+        mode,
+        require_totp_for_trusted,
+        require_totp_even_with_piv,
+        &state,
+    )
 }
 
 #[tauri::command]
@@ -12199,6 +12277,223 @@ pub fn lock_piv_session(reason: Option<String>, state: State<'_, RemoteAppState>
     kuku_remote_backend::piv_auth::lock_and_zeroize(&state, why);
 }
 
+// ==================== SSH Fallback Config & Pure-Rust `russh` Terminal Commands ====================
+
+#[tauri::command]
+pub async fn get_e2ee_sync_vault_status(
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::ssh_fallback::E2eeSyncVaultStatusView, String> {
+    Ok(Box::pin(kuku_remote_backend::ssh_fallback::get_e2ee_sync_vault_status(&state)).await)
+}
+
+#[tauri::command]
+pub async fn unlock_or_init_e2ee_sync_vault(
+    passphrase: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::ssh_fallback::E2eeSyncVaultStatusView, String> {
+    Box::pin(kuku_remote_backend::ssh_fallback::unlock_or_init_e2ee_sync_vault(
+        &state,
+        passphrase.as_deref(),
+    ))
+    .await
+}
+
+#[tauri::command]
+pub async fn list_device_ssh_fallbacks(
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::ssh_fallback::DeviceSshFallbackListView, String> {
+    Box::pin(kuku_remote_backend::ssh_fallback::list_device_ssh_fallbacks(&state)).await
+}
+
+#[tauri::command]
+pub async fn get_device_ssh_fallback(
+    device_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<Option<kuku_remote::DeviceSshFallbackPublicSummary>, String> {
+    Box::pin(kuku_remote_backend::ssh_fallback::get_device_ssh_fallback(
+        &state,
+        &device_id,
+    ))
+    .await
+}
+
+#[tauri::command]
+pub async fn save_device_ssh_fallback(
+    input: kuku_remote::DeviceSshFallbackSaveInput,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote::DeviceSshFallbackPublicSummary, String> {
+    Box::pin(kuku_remote_backend::ssh_fallback::save_device_ssh_fallback(
+        &state, input,
+    ))
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_device_ssh_fallback(
+    device_id: String,
+    sync_passphrase: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    Box::pin(kuku_remote_backend::ssh_fallback::delete_device_ssh_fallback(
+        &state,
+        &device_id,
+        sync_passphrase.as_deref(),
+    ))
+    .await
+}
+
+#[tauri::command]
+pub async fn test_device_ssh_fallback(
+    input: kuku_remote::DeviceSshFallbackSaveInput,
+    accept_host_key_fingerprint: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote::SshTestConnectionResult, String> {
+    Box::pin(kuku_remote_backend::ssh_fallback::test_device_ssh_fallback(
+        &state,
+        input,
+        accept_host_key_fingerprint,
+    ))
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn open_ssh_fallback_terminal(
+    device_id: String,
+    custom_title: Option<String>,
+    cols: u16,
+    rows: u16,
+    accept_host_key_fingerprint: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<crate::RemoteTerminalAttachedView, String> {
+    Box::pin(kuku_remote_backend::ssh_fallback::open_ssh_fallback_terminal(
+        &state,
+        &device_id,
+        custom_title,
+        cols,
+        rows,
+        accept_host_key_fingerprint,
+    ))
+    .await
+}
+
+#[tauri::command]
+pub fn list_ssh_fallback_terminals(
+    device_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Vec<kuku_proto::RemoteTerminalSummary> {
+    kuku_remote_backend::ssh_fallback::list_ssh_fallback_terminals(&state, &device_id)
+}
+
+#[tauri::command]
+pub fn attach_ssh_fallback_terminal(
+    device_id: String,
+    term_id: String,
+    cols: u16,
+    rows: u16,
+    known_offset: Option<u64>,
+    state: State<'_, RemoteAppState>,
+) -> Result<crate::RemoteTerminalAttachedView, String> {
+    kuku_remote_backend::ssh_fallback::attach_ssh_fallback_terminal(
+        &state,
+        &device_id,
+        &term_id,
+        cols,
+        rows,
+        known_offset,
+    )
+}
+
+#[tauri::command]
+pub fn rename_ssh_fallback_terminal(
+    device_id: String,
+    term_id: String,
+    custom_title: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<Vec<kuku_proto::RemoteTerminalSummary>, String> {
+    kuku_remote_backend::ssh_fallback::rename_ssh_fallback_terminal(
+        &state,
+        &device_id,
+        &term_id,
+        custom_title,
+    )
+}
+
+#[tauri::command]
+pub fn close_ssh_fallback_terminal(
+    device_id: String,
+    term_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Vec<kuku_proto::RemoteTerminalSummary> {
+    kuku_remote_backend::ssh_fallback::close_ssh_fallback_terminal(&state, &device_id, &term_id)
+}
+
+#[tauri::command]
+pub fn write_ssh_fallback_terminal(
+    device_id: String,
+    term_num: u16,
+    data_base64: Option<String>,
+    text: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    kuku_remote_backend::ssh_fallback::write_ssh_fallback_terminal(
+        &state,
+        &device_id,
+        term_num,
+        data_base64.as_deref(),
+        text.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn resize_ssh_fallback_terminal(
+    device_id: String,
+    term_num: u16,
+    cols: u16,
+    rows: u16,
+    pixel_width: Option<u16>,
+    pixel_height: Option<u16>,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    kuku_remote_backend::ssh_fallback::resize_ssh_fallback_terminal(
+        &state,
+        &device_id,
+        term_num,
+        cols,
+        rows,
+        pixel_width.unwrap_or(0),
+        pixel_height.unwrap_or(0),
+    )
+}
+
+#[tauri::command]
+pub fn signal_ssh_fallback_terminal(
+    device_id: String,
+    term_num: u16,
+    signal: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    kuku_remote_backend::ssh_fallback::signal_ssh_fallback_terminal(
+        &state,
+        &device_id,
+        term_num,
+        &signal,
+    )
+}
+
+#[tauri::command]
+pub fn poll_ssh_fallback_terminal_output(
+    device_id: String,
+    term_num: u16,
+    state: State<'_, RemoteAppState>,
+) -> crate::RemoteTerminalPollView {
+    kuku_remote_backend::ssh_fallback::poll_ssh_fallback_terminal_output(
+        &state,
+        &device_id,
+        term_num,
+    )
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct MicUplinkStateReply {
     pub active: bool,
@@ -12519,7 +12814,7 @@ mod ipc_stack_budget_tests {
             ),
             (
                 "submit_pending_connect_auth",
-                ret_sz_5::<_, _, _, _, St, _>(submit_pending_connect_auth),
+                ret_sz_6::<_, _, _, _, _, St, _>(submit_pending_connect_auth),
             ),
             (
                 "set_remote_cursor_capture",
@@ -12613,7 +12908,7 @@ mod ipc_stack_budget_tests {
             ),
             (
                 "set_remote_stream_quality",
-                ret_sz_10::<_, _, _, _, _, _, _, _, _, St, _>(set_remote_stream_quality),
+                ret_sz_11::<_, _, _, _, _, _, _, _, _, _, St, _>(set_remote_stream_quality),
             ),
             (
                 "host_power_control",
@@ -12645,7 +12940,7 @@ mod ipc_stack_budget_tests {
             ),
             (
                 "subscribe_remote_stream",
-                ret_sz_8::<_, _, _, _, _, _, tauri::Window, St, _>(
+                ret_sz_11::<_, _, _, _, _, _, _, _, _, tauri::Window, St, _>(
                     subscribe_remote_stream,
                 ),
             ),
@@ -13008,6 +13303,9 @@ mod tests {
             mobile_host_antifraud_challenge: Mutex::new(None),
             port_mapping,
             piv: Arc::new(kuku_remote_backend::piv_auth::PivSessionController::new_for_data_dir(&dir)),
+            local_ssh_fallbacks: RwLock::new(std::collections::BTreeMap::new()),
+            cloud_ssh_fallbacks: RwLock::new(std::collections::BTreeMap::new()),
+            ssh_sessions: Arc::new(kuku_remote::SshFallbackSessionManager::new()),
             ui_port: std::sync::RwLock::new(Arc::new(crate::ui_port::NoopUiPort)),
             #[cfg(feature = "role-agent")]
             agent_backend: Arc::new(crate::agent_host::LocalAgentHostBackend::new(

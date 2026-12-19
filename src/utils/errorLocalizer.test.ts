@@ -19,6 +19,7 @@ import {
   FORCE_OFFICIAL_UPDATE_EVENT,
   isForceOfficialUpdateError,
   localizeRemoteError,
+  localizeSelfHostedFallbackDetail,
 } from "./errorLocalizer.ts";
 
 const mockT = (key: string, params?: Record<string, string | number>): string =>
@@ -373,5 +374,46 @@ describe("errorLocalizer CN relay target-host vs local-client official update", 
       );
     }
     assert.equal(typeof FORCE_OFFICIAL_UPDATE_EVENT, "string");
+  });
+});
+
+describe("errorLocalizer self-hosted community pool conflict errors", () => {
+  it("maps all three self-hosted pool conflict errors in both helpers", () => {
+    const unverified =
+      "self-hosted signal bridge failed (SELF_HOSTED_COMMUNITY_NODE_UNVERIFIED: not yet verified); skipping empty ephemeral room";
+    const conflict =
+      "self-hosted signal bridge failed (SELF_HOSTED_COMMUNITY_NODE_CONFLICT: already active)";
+    const pool =
+      "self-hosted signal bridge failed (official or community pool relay nodes cannot be bridged as self-hosted relays); skipping empty ephemeral room";
+
+    assert.equal(
+      localizeRemoteError(unverified, mockT),
+      "errors.selfHostedCommunityNodeUnverified"
+    );
+    assert.equal(
+      localizeSelfHostedFallbackDetail(unverified, mockT),
+      "errors.selfHostedCommunityNodeUnverified"
+    );
+    assert.equal(
+      localizeRemoteError(conflict, mockT),
+      "errors.selfHostedCommunityNodeConflict"
+    );
+    assert.equal(
+      localizeSelfHostedFallbackDetail(conflict, mockT),
+      "errors.selfHostedCommunityNodeConflict"
+    );
+    assert.equal(localizeRemoteError(pool, mockT), "errors.selfHostedPoolNodeConflict");
+    assert.equal(
+      localizeSelfHostedFallbackDetail(pool, mockT),
+      "errors.selfHostedPoolNodeConflict"
+    );
+  });
+
+  it("passes generic transport details through unchanged in fallback modal helper", () => {
+    assert.equal(
+      localizeSelfHostedFallbackDetail("  dial tcp 203.0.113.10:17690: i/o timeout  ", mockT),
+      "dial tcp 203.0.113.10:17690: i/o timeout"
+    );
+    assert.equal(localizeSelfHostedFallbackDetail("   ", mockT), "");
   });
 });

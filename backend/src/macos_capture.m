@@ -298,11 +298,13 @@ static void kuku_vt_apply_bitrate(VTCompressionSessionRef session, uint32_t bps)
         CFRelease(avgNum);
     }
     // Apple `kVTCompressionPropertyKey_DataRateLimits` takes `[bytes_per_window, window_seconds]`
-    // in BYTES (never bits!): a `1.0s` window with `2.8x` burst allowance (`>= 384 KB`, `<= 48 MB`)
-    // prevents VBV starvation on Retina IDR keyframes and trailing high-detail UI P-frames.
+    // in BYTES (never bits!): tighten burst allowance on narrowband <= 6 Mbps links (`1.6x`)
+    // so 3M–5M relays never choke on giant IDR spikes, while keeping `2.8x` headroom on fast links.
     double periodSecs = 1.0;
-    int64_t rawWindowBytes = (int64_t)llround(((double)clampedBps / 8.0) * 2.8);
-    if (rawWindowBytes < 384 * 1024) rawWindowBytes = 384 * 1024;
+    double burstMult = (clampedBps <= 6000000u) ? 1.6 : 2.8;
+    int64_t rawWindowBytes = (int64_t)llround(((double)clampedBps / 8.0) * burstMult);
+    int64_t minWindowBytes = (clampedBps <= 6000000u) ? (128 * 1024) : (384 * 1024);
+    if (rawWindowBytes < minWindowBytes) rawWindowBytes = minWindowBytes;
     if (rawWindowBytes > 48000000) rawWindowBytes = 48000000;
     int32_t burstBytes = (int32_t)rawWindowBytes;
     CFNumberRef bytesNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &burstBytes);
@@ -1183,10 +1185,10 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
         VTSessionSetProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate, fpsNum);
         CFRelease(fpsNum);
     }
-    // 12s GOP eliminates 83% of periodic IDR bandwidth spikes; instant recovery uses PLI/FIR ForceKeyFrame!
-    int32_t gop = (int32_t)(fps * 12);
-    if (gop < 90) gop = 90;
-    if (gop > 720) gop = 720;
+    // 60s GOP eliminates periodic IDR spikes on 3M–5M relays; instant recovery uses PLI/FIR ForceKeyFrame!
+    int32_t gop = (int32_t)(fps * 60);
+    if (gop < 300) gop = 300;
+    if (gop > 3600) gop = 3600;
     CFNumberRef gopNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &gop);
     if (gopNum) {
         VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, gopNum);

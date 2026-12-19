@@ -102,6 +102,8 @@ pub struct AuthPendingNotice {
     pub timeout_secs: u16,
     pub credential_accepted: bool,
     pub manual_approval_active: bool,
+    #[serde(default)]
+    pub host_totp_mode: kuku_proto::HostTotpMode,
 }
 
 /// Serializes ONLY the encrypted KRP `Hello` frame across parallel candidate dials when an
@@ -260,6 +262,7 @@ fn auth_pending_notifier() -> Option<Arc<dyn Fn(AuthPendingNotice) + Send + Sync
 enum PendingAuthCmd {
     Submit {
         pin: String,
+        totp_code: Option<String>,
         trust_device: Option<bool>,
         reply_tx: oneshot::Sender<Result<(), String>>,
     },
@@ -331,9 +334,24 @@ pub async fn submit_pending_auth(
     pin: &str,
     trust_device: Option<bool>,
 ) -> Result<(), String> {
+    submit_pending_auth_with_totp(attempt_id, host_id, pin, trust_device, None).await
+}
+
+/// Extends [`submit_pending_auth`] with an optional local Authenticator TOTP / recovery code
+/// (`docs/32` §4).
+pub async fn submit_pending_auth_with_totp(
+    attempt_id: Option<&str>,
+    host_id: Option<&str>,
+    pin: &str,
+    trust_device: Option<bool>,
+    totp_code: Option<String>,
+) -> Result<(), String> {
     let clean_pin = pin.trim().to_owned();
-    if clean_pin.is_empty() {
-        return Err("请输入安全码或连接密码".into());
+    let clean_totp = totp_code
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if clean_pin.is_empty() && clean_totp.is_none() {
+        return Err("请输入安全码、连接密码或本机验证器动态码".into());
     }
     let att_opt = attempt_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
     let hid_opt = host_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
@@ -370,6 +388,7 @@ pub async fn submit_pending_auth(
         cmd_tx
             .send(PendingAuthCmd::Submit {
                 pin: clean_pin,
+                totp_code: clean_totp,
                 trust_device,
                 reply_tx,
             })
@@ -587,6 +606,7 @@ pub(crate) struct PendingKrpHandshake {
     timeout_secs: u16,
     credential_accepted: bool,
     manual_approval_active: bool,
+    host_totp_mode: kuku_proto::HostTotpMode,
 }
 
 impl PendingKrpHandshake {
@@ -612,6 +632,7 @@ impl PendingKrpHandshake {
                 timeout_secs: self.timeout_secs.max(1),
                 credential_accepted: self.credential_accepted,
                 manual_approval_active: self.manual_approval_active,
+                host_totp_mode: self.host_totp_mode,
             });
         }
 
@@ -657,7 +678,8 @@ impl PendingKrpHandshake {
                                 }
                                 KrpRpcMessage::Error { code, message } => {
                                     let formatted = format_handshake_rpc_error(&code, &message);
-                                    if code == "invalid_pin_or_token"
+                                    if (code == "invalid_pin_or_token"
+                                        || code == "host_totp_required")
                                         && let Some(tx) = pending_submit_reply.take()
                                     {
                                         last_pin_err = Some(formatted);
@@ -704,13 +726,21 @@ impl PendingKrpHandshake {
                             }
                             return Err(cancel_err);
                         }
-                        Some(PendingAuthCmd::Submit { mut pin, trust_device, reply_tx }) => {
+                        Some(PendingAuthCmd::Submit { mut pin, mut totp_code, trust_device, reply_tx }) => {
                             last_pin_err = None;
                             let binding = crate::e2ee::compute_pin_channel_binding(&self.tid_val, pin.trim());
                             crate::e2ee::zeroize_string(&mut pin);
+                            let totp_binding = totp_code
+                                .as_deref()
+                                .map(|c| crate::e2ee::compute_host_totp_channel_binding(&self.tid_val, c))
+                                .filter(|s| !s.is_empty());
+                            if let Some(ref mut tc) = totp_code {
+                                crate::e2ee::zeroize_string(tc);
+                            }
                             let submit_req = KrpRpcRequest::SubmitAuth {
                                 pin_channel_binding_hex: binding,
                                 trust_this_device: trust_device,
+                                totp_channel_binding_hex: totp_binding,
                             };
                             let submit_json = match serde_json::to_string(&submit_req) {
                                 Ok(j) => j,
@@ -823,6 +853,8 @@ pub struct EncodedH264Frame {
     pub rotation_deg: u16,
     pub keyframe: bool,
     pub is_hevc: bool,
+    pub is_av1: bool,
+    pub is_vp9: bool,
     pub yuv444: bool,
     pub annex_b: Arc<Vec<u8>>,
 }
@@ -1678,7 +1710,9 @@ impl LatestRemoteFrameStore {
     fn build_magic_h264_header(f: &EncodedH264Frame) -> [u8; 20] {
         let pkt_flags = u32::from(f.keyframe)
             | (u32::from(f.is_hevc) << 1)
-            | (u32::from(f.yuv444) << 2);
+            | (u32::from(f.yuv444) << 2)
+            | (u32::from(f.is_av1) << 3)
+            | (u32::from(f.is_vp9) << 4);
         let mut hdr = [0u8; 20];
         hdr[0..4].copy_from_slice(&LIVE_H264_PACKET_MAGIC.to_le_bytes());
         hdr[4..8].copy_from_slice(&f.width.to_le_bytes());
@@ -3429,6 +3463,7 @@ impl KrpRemoteClient {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
+            totp_channel_binding_hex: None,
         };
         let pin_hello_gate = if has_sent_pin_proof {
             current_explicit_pin_hello_gate()
@@ -3514,6 +3549,7 @@ impl KrpRemoteClient {
                 timeout_secs,
                 credential_accepted,
                 manual_approval_active,
+                host_totp_mode,
             } => {
                 if !credential_accepted {
                     clear_cached_reconnect_ticket_if_matches(
@@ -3564,6 +3600,7 @@ impl KrpRemoteClient {
                     timeout_secs,
                     credential_accepted,
                     manual_approval_active,
+                    host_totp_mode,
                 })))
             }
             KrpRpcMessage::Error { code, message } => {
@@ -4247,7 +4284,11 @@ impl KrpRemoteClient {
                             }
                             if sub_track.strikes_for_sub < 5 {
                                 sub_track.strikes_for_sub += 1;
-                                let _ = cli_bh.request_keyframe_with_loss_hint();
+                                // Throttle pre-first-frame PLI on relays to ~1.0s instead of 330ms
+                                // so Frame-0 IDR isn't multiplied across 3M–5M pipes (`docs/33` §4).
+                                if !cli_bh.via_relay || sub_track.strikes_for_sub % 3 == 0 {
+                                    let _ = cli_bh.request_keyframe_with_loss_hint();
+                                }
                             }
                         }
                     }
@@ -4770,17 +4811,15 @@ impl KrpRemoteClient {
         let mut dead_rx_r = dead_rx_r;
         let last_rx_r = Arc::clone(&last_rx_ms);
 
-        // Adaptive Multi-Lane Striped Relay Media Pool:
-        // - `v0.1.9+` relays advertise `X-KuKu-Relay-Caps` (`protocol_version >= 2`, `max_parallel_lanes`):
-        //   pairs `N` concurrent `4 MiB`-buffered TCP WebSockets (`/v1/relay/{sid}__media`, `__media_1`..)
-        //   so cross-ISP / BGP video frames stripe across independent TCP congestion windows & CPU cores
-        //   with zero single-flow head-of-line blocking!
-        // - Legacy `v0.1.8` relays (`relay_caps.is_none()`) gracefully open lane `0` (`__media`) only.
+        // Adaptive Single-Lane-First Striped Relay Media Pool (`docs/33` §4):
+        // Open ONLY lane `0` (`__media`) at session start so 3M–5M narrowband relays avoid
+        // 10-socket TLS/TCP contention & 4× CWND overshoot while keeping video isolated from
+        // the control WebSocket. Spillover lanes `__media_1..N` can be spawned when throughput grows.
         if via_relay
             && let Some(tid) = e2ee_tid
         {
-            let effective_lanes = effective_relay_lanes;
-            for lane_idx in 0..effective_lanes {
+            let initial_lanes = effective_relay_lanes.min(1);
+            for lane_idx in 0..initial_lanes {
                 let Some(media_url) =
                     crate::e2ee::derive_media_relay_lane_ws_url(endpoint, lane_idx)
                 else {
@@ -5663,23 +5702,72 @@ impl KrpRemoteClient {
         Some(slot)
     }
 
-    /// Subscribes `target_id` on primary slot (`None` / `Some(0)`) or a secondary display slot (`1..=15`).
-    pub async fn subscribe_stream_for_slot(
+    /// Subscribes `target_id` on primary slot (`None` / `Some(0)`) or a secondary display slot (`1..=15`)
+    /// with an optional preferred codec override (`Auto` / `H264` / `Hevc` / `Av1` / `Vp9`).
+    pub async fn subscribe_stream_for_slot_with_pref(
         &self,
         target_id: &str,
         max_fps: u32,
         mut accepted_codecs: Vec<VideoFrameCodec>,
         slot: Option<u16>,
+        preferred_codec: Option<kuku_proto::PreferredVideoCodec>,
     ) -> Result<(), String> {
         if accepted_codecs.contains(&VideoFrameCodec::H264AnnexB)
             && !accepted_codecs.contains(&VideoFrameCodec::H264Yuv444Dual)
         {
             accepted_codecs.push(VideoFrameCodec::H264Yuv444Dual);
         }
+        let wire_pref = preferred_codec.filter(|p| !matches!(p, kuku_proto::PreferredVideoCodec::Auto));
         match slot {
             None | Some(0) => {
-                self.subscribe_stream_with_codecs(target_id, max_fps, accepted_codecs)
-                    .await
+                let sub_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
+                self.last_stream_sub_ms.store(sub_ms, Ordering::Relaxed);
+                if let Ok(mut lb) = self.last_bound_input_target.lock() {
+                    *lb = None;
+                }
+                if let Ok(mut sub) = self.active_stream_sub.lock() {
+                    *sub = Some((target_id.to_owned(), max_fps, accepted_codecs.clone()));
+                }
+                let expects_hw = accepted_codecs.iter().any(|c| c.is_compressed_bitstream());
+                self.frames.prepare_for_resubscribe(expects_hw);
+                let is_lan_or_private = self.is_local_lan_session()
+                    || self.transport_kind == TransportPathKind::SelfHostedRelay;
+                let clamped_fps = self
+                    .cached_policy()
+                    .effective_fps(max_fps, is_lan_or_private);
+                let res = self
+                    .call_rpc(
+                        KrpRpcRequest::SubscribeStream {
+                            target_id: target_id.to_owned(),
+                            max_fps: clamped_fps,
+                            accepted_codecs: accepted_codecs.clone(),
+                            stream_slot: None,
+                            preferred_codec: wire_pref,
+                        },
+                        10,
+                    )
+                    .await;
+                if let Err(err) = res {
+                    if wire_pref.is_some()
+                        && (err.contains("unknown field") || err.contains("preferred_codec"))
+                    {
+                        let _ = self
+                            .call_rpc(
+                                KrpRpcRequest::SubscribeStream {
+                                    target_id: target_id.to_owned(),
+                                    max_fps: clamped_fps,
+                                    accepted_codecs,
+                                    stream_slot: None,
+                                    preferred_codec: None,
+                                },
+                                10,
+                            )
+                            .await?;
+                    } else {
+                        return Err(err);
+                    }
+                }
+                Ok(())
             }
             Some(s) if (1..=15).contains(&s) => {
                 if let Ok(mut map) = self.target_slots.lock() {
@@ -5688,9 +5776,7 @@ impl KrpRemoteClient {
                 if let Ok(mut subs) = self.extra_slot_subs.lock() {
                     subs.insert(s, (target_id.to_owned(), max_fps, accepted_codecs.clone()));
                 }
-                let expects_hw = accepted_codecs.contains(&VideoFrameCodec::H264AnnexB)
-                    || accepted_codecs.contains(&VideoFrameCodec::HevcAnnexB)
-                    || accepted_codecs.contains(&VideoFrameCodec::H264Yuv444Dual);
+                let expects_hw = accepted_codecs.iter().any(|c| c.is_compressed_bitstream());
                 let multi_supported = self.supports_multi_display_streams();
                 if multi_supported {
                     if let Some(store) = self.frames_for_slot(s) {
@@ -5724,6 +5810,7 @@ impl KrpRemoteClient {
                             max_fps: clamped_fps,
                             accepted_codecs,
                             stream_slot: if multi_supported { Some(s) } else { None },
+                            preferred_codec: wire_pref,
                         },
                         10,
                     )
@@ -5732,6 +5819,18 @@ impl KrpRemoteClient {
             }
             Some(s) => Err(format!("stream slot {s} out of range (0..=15)")),
         }
+    }
+
+    /// Subscribes `target_id` on primary slot (`None` / `Some(0)`) or a secondary display slot (`1..=15`).
+    pub async fn subscribe_stream_for_slot(
+        &self,
+        target_id: &str,
+        max_fps: u32,
+        accepted_codecs: Vec<VideoFrameCodec>,
+        slot: Option<u16>,
+    ) -> Result<(), String> {
+        self.subscribe_stream_for_slot_with_pref(target_id, max_fps, accepted_codecs, slot, None)
+            .await
     }
 
     /// Unsubscribes `slot` (`slot == 0` delegates to `unsubscribe_stream`; `slot >= 1` removes the
@@ -6052,6 +6151,7 @@ impl KrpRemoteClient {
                     max_fps: clamped_fps,
                     accepted_codecs,
                     stream_slot: None,
+                    preferred_codec: None,
                 },
                 10,
             )
@@ -6970,6 +7070,33 @@ impl KrpRemoteClient {
         yuv444: Option<bool>,
         data_saver: Option<bool>,
     ) -> Result<(), String> {
+        self.set_stream_quality_with_codec(
+            target_id,
+            preset,
+            max_fps,
+            max_height_px,
+            bitrate_kbps,
+            dynamic_fps,
+            yuv444,
+            data_saver,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_stream_quality_with_codec(
+        &self,
+        target_id: &str,
+        preset: StreamQualityPreset,
+        max_fps: Option<u32>,
+        max_height_px: Option<u32>,
+        bitrate_kbps: Option<u32>,
+        dynamic_fps: Option<bool>,
+        yuv444: Option<bool>,
+        data_saver: Option<bool>,
+        preferred_codec: Option<kuku_proto::PreferredVideoCodec>,
+    ) -> Result<(), String> {
         let clean_height = max_height_px.filter(|&h| h > 0).map(|h| h.clamp(720, 4320));
         let mut eff_saver = data_saver;
         if let Ok(mut q) = self.active_quality.lock() {
@@ -6996,6 +7123,7 @@ impl KrpRemoteClient {
             Some(false) if data_saver == Some(false) => Some(false),
             _ => None,
         };
+        let wire_pref = preferred_codec.filter(|p| !matches!(p, kuku_proto::PreferredVideoCodec::Auto));
         let first_reply = self
             .call_rpc(
                 KrpRpcRequest::SetStreamQuality {
@@ -7007,10 +7135,34 @@ impl KrpRemoteClient {
                     dynamic_fps,
                     yuv444,
                     data_saver: wire_saver,
+                    preferred_codec: wire_pref,
                 },
                 5,
             )
             .await;
+        let first_reply = match first_reply {
+            Err(err)
+                if wire_pref.is_some()
+                    && (err.contains("unknown field") || err.contains("preferred_codec")) =>
+            {
+                self.call_rpc(
+                    KrpRpcRequest::SetStreamQuality {
+                        target_id: target_id.to_owned(),
+                        preset,
+                        max_fps: clamped_fps,
+                        max_height_px: clean_height,
+                        bitrate_kbps,
+                        dynamic_fps,
+                        yuv444,
+                        data_saver: wire_saver,
+                        preferred_codec: None,
+                    },
+                    5,
+                )
+                .await
+            }
+            other => other,
+        };
         let reply = match first_reply {
             Ok(msg) => msg,
             Err(err)
@@ -7047,6 +7199,7 @@ impl KrpRemoteClient {
                             dynamic_fps,
                             yuv444,
                             data_saver: None,
+                            preferred_codec: None,
                         },
                         5,
                     )
@@ -7067,6 +7220,7 @@ impl KrpRemoteClient {
                                 dynamic_fps,
                                 yuv444: None,
                                 data_saver: None,
+                                preferred_codec: None,
                             },
                             5,
                         )
@@ -7106,6 +7260,7 @@ impl KrpRemoteClient {
                         dynamic_fps,
                         yuv444: fb_yuv,
                         data_saver: None,
+                        preferred_codec: None,
                     },
                     5,
                 )
@@ -10248,8 +10403,12 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
             VideoFrameCodec::H264AnnexB
                 | VideoFrameCodec::HevcAnnexB
                 | VideoFrameCodec::H264Yuv444Dual
+                | VideoFrameCodec::Av1
+                | VideoFrameCodec::Vp9
         ) {
             let is_hevc = hdr.codec == VideoFrameCodec::HevcAnnexB;
+            let is_av1 = hdr.codec == VideoFrameCodec::Av1;
+            let is_vp9 = hdr.codec == VideoFrameCodec::Vp9;
             let yuv444 = hdr.yuv444 || hdr.codec == VideoFrameCodec::H264Yuv444Dual;
             slot_store.store_h264(EncodedH264Frame {
                 width: hdr.width,
@@ -10258,6 +10417,8 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
                 rotation_deg: hdr.rotation_deg,
                 keyframe: hdr.keyframe,
                 is_hevc,
+                is_av1,
+                is_vp9,
                 yuv444,
                 annex_b: Arc::new(body.to_vec()),
             });
@@ -10291,8 +10452,12 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
         VideoFrameCodec::H264AnnexB
             | VideoFrameCodec::HevcAnnexB
             | VideoFrameCodec::H264Yuv444Dual
+            | VideoFrameCodec::Av1
+            | VideoFrameCodec::Vp9
     ) {
         let is_hevc = hdr.codec == VideoFrameCodec::HevcAnnexB;
+        let is_av1 = hdr.codec == VideoFrameCodec::Av1;
+        let is_vp9 = hdr.codec == VideoFrameCodec::Vp9;
         let yuv444 = hdr.yuv444 || hdr.codec == VideoFrameCodec::H264Yuv444Dual;
         client.frames.store_h264(EncodedH264Frame {
             width: hdr.width,
@@ -10301,6 +10466,8 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
             rotation_deg: hdr.rotation_deg,
             keyframe: hdr.keyframe,
             is_hevc,
+            is_av1,
+            is_vp9,
             yuv444,
             annex_b: Arc::new(body.to_vec()),
         });
@@ -10561,6 +10728,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65]),
         });
@@ -10571,6 +10740,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41]),
         });
@@ -10581,6 +10752,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0xaa]),
         });
@@ -10591,6 +10764,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 0xbb]),
         });
@@ -10614,6 +10789,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65]),
         });
@@ -10628,6 +10805,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41]),
         });
@@ -10667,6 +10846,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65]),
         });
@@ -10683,6 +10864,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 22]),
         });
@@ -10698,6 +10881,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 23]),
         });
@@ -10715,6 +10900,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65]),
         });
@@ -10729,6 +10916,8 @@ mod tests {
                 rotation_deg: 0,
                 keyframe: false,
                 is_hevc: false,
+                is_av1: false,
+                is_vp9: false,
                 yuv444: false,
                 annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, s as u8]),
             });
@@ -10784,6 +10973,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(idr_with_sps_pps),
         });
@@ -10795,6 +10986,8 @@ mod tests {
                 rotation_deg: 0,
                 keyframe: false,
                 is_hevc: false,
+                is_av1: false,
+                is_vp9: false,
                 yuv444: false,
                 annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, seq as u8]),
             });
@@ -10837,6 +11030,8 @@ mod tests {
                 rotation_deg: 0,
                 keyframe: false,
                 is_hevc: false,
+                is_av1: false,
+                is_vp9: false,
                 yuv444: false,
                 annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, (seq & 0xff) as u8]),
             });
@@ -10861,6 +11056,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0x99, 0xaa]),
         });
@@ -10889,6 +11086,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![
                 0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80, 0, 0, 0,
@@ -10902,6 +11101,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 0x22]),
         });
@@ -10921,6 +11122,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0x33]),
         });
@@ -10935,6 +11138,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 0x44]),
         });
@@ -11203,6 +11408,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![
                 0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80,
@@ -11218,6 +11425,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0x88, 0x10]),
         });
@@ -11241,6 +11450,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::clone(&p_arc),
         });
@@ -11261,6 +11472,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![
                 0, 0, 0, 1, 0x67, 0x64, 0x00, 0x32, // updated SPS
@@ -11275,6 +11488,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0x55]),
         });
@@ -11348,6 +11563,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![
                 0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x28, 0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80, 0, 0, 0, 1,
@@ -11362,6 +11579,8 @@ mod tests {
                 rotation_deg: 0,
                 keyframe: false,
                 is_hevc: false,
+                is_av1: false,
+                is_vp9: false,
                 yuv444: false,
                 annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, seq as u8]),
             });
@@ -11385,6 +11604,8 @@ mod tests {
                 rotation_deg: 0,
                 keyframe: false,
                 is_hevc: false,
+                is_av1: false,
+                is_vp9: false,
                 yuv444: false,
                 annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, (seq & 0xff) as u8]),
             });
@@ -11403,6 +11624,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 0x71]),
         });
@@ -11587,6 +11810,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x65, 0x11]),
         });
@@ -11598,6 +11823,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 0x22]),
         });
@@ -11639,6 +11866,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: false,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x28]),
         });
@@ -11652,6 +11881,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0x88, 0x84]),
         });
@@ -11793,6 +12024,8 @@ mod tests {
             rotation_deg: 0,
             keyframe: true,
             is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
             yuv444: true,
             annex_b: Arc::new(payload.clone()),
         });

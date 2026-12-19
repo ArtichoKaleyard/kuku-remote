@@ -22,9 +22,14 @@ pub(crate) fn apply_rc_and_codec_params(
     qp_bounds: Option<(u8, u8)>,
     cfg: &mut NvEncConfig,
 ) {
-    let gop_len = fps.saturating_mul(10).clamp(120, 600);
+    // 60s GOP eliminates periodic IDR spikes on 3M–5M relays; recovery uses instant force-IDR (`docs/33` §3).
+    let gop_len = fps.saturating_mul(60).clamp(300, 3600);
     let bps = bitrate_bps.clamp(150_000, 100_000_000);
-    let vbv = (bps / 2).max(150_000);
+    let vbv = if bps <= 8_000_000 {
+        (bps / 4).max(150_000)
+    } else {
+        (bps / 2).max(150_000)
+    };
 
     cfg.version = profile.config_ver();
     cfg.profile_guid = if is_hevc {
@@ -1438,6 +1443,11 @@ pub(crate) mod imp {
                 bitrate_bps: self.bitrate_bps,
                 qp_bounds: self.qp_bounds,
                 prefer_hevc: self.is_hevc,
+                target_codec: if self.is_hevc {
+                    kuku_proto::VideoFrameCodec::HevcAnnexB
+                } else {
+                    kuku_proto::VideoFrameCodec::H264AnnexB
+                },
                 stream_tag: self.stream_tag,
             };
             let rebuilt = Self::new_with_runtime(self.rt, &params)
@@ -1477,7 +1487,7 @@ mod tests {
             assert_eq!(preset_cfg.preset_cfg.rc_params.average_bit_rate, 8_000_000);
             assert_eq!(preset_cfg.preset_cfg.rc_params.min_qp.qp_inter_p, 14);
             assert_eq!(preset_cfg.preset_cfg.rc_params.max_qp.qp_inter_p, 42);
-            assert_eq!(preset_cfg.preset_cfg.gop_length, 600);
+            assert_eq!(preset_cfg.preset_cfg.gop_length, 3600);
 
             let init_params = NvEncInitializeParams::new_cuda(
                 profile,

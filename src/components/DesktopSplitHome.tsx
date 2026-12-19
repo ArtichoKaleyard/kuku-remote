@@ -24,6 +24,7 @@ import type {
   AgentHostStatusView,
   ConnectedHostView,
   DesktopPermissionStatus,
+  DeviceSshFallbackSummary,
   DiscoveredPeer,
   MeshNodeSummary,
   PrivateCloudStatusView,
@@ -214,6 +215,17 @@ export interface DesktopSplitHomeProps {
   ) => void;
   portMappingActiveCountByDevice?: Record<string, number>;
   portMappingTotalActiveCount?: number;
+  sshFallbackByDevice?: Record<string, DeviceSshFallbackSummary>;
+  onOpenSshFallbackConfig?: (device: {
+    deviceId: string;
+    displayName: string;
+    defaultHostHint?: string;
+  }) => void;
+  onOpenSshFallbackTerminal?: (device: {
+    deviceId: string;
+    displayName: string;
+    osPlatform: string;
+  }) => void;
   effectiveSelfHostedRelayId?: string | null;
   selectedOfficialNodeId?: string | null;
   onWakeSuccess?: (deviceId: string) => void;
@@ -340,6 +352,9 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     onOpenPortMapping,
     portMappingActiveCountByDevice,
     portMappingTotalActiveCount = 0,
+    sshFallbackByDevice,
+    onOpenSshFallbackConfig,
+    onOpenSshFallbackTerminal,
     effectiveSelfHostedRelayId = null,
     selectedOfficialNodeId = null,
     onWakeSuccess,
@@ -2136,46 +2151,103 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                     <div className="kr-pro-device-toolbar">
                       {(isDesktop ||
                         (selectedItem.kind === "connected" &&
-                          Boolean(selectedItem.target.capabilities.terminal))) && (
-                        <Button variant="ghost" size="xs"
-                          type="button"
-                          className="kr-pro-tool-btn"
-                          disabled={
-                            connecting ||
-                            !selectedItem.online ||
-                            (selectedItem.kind === "cloud" && selectedItem.hostDisabled)
-                          }
-                          onClick={() => {
-                            if (selectedItem.kind === "connected") {
-                              onOpenTerminalForTarget(
-                                selectedItem.host.host_id,
-                                selectedItem.target.id
-                              );
-                            } else if (selectedItem.online && !selectedItem.hostDisabled) {
-                              onEnterCloudTarget(
-                                selectedItem.node,
-                                selectedItem.target?.id ?? "primary",
-                                "terminal"
-                              );
-                            }
-                          }}
-                        >
-                          <svg
-                            width="16"
-                            height="16"
-                            viewBox="0 0 24 24"
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="1.85"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                          >
-                            <polyline points="4 17 10 11 4 5" />
-                            <line x1="12" y1="19" x2="20" y2="19" />
-                          </svg>
-                          <span>{t("terminal.toolRemoteTerminal")}</span>
-                        </Button>
-                      )}
+                          Boolean(selectedItem.target.capabilities.terminal))) && (() => {
+                        const sshCfg = sshFallbackByDevice?.[selectedItem.deviceId];
+                        const canOpenOfflineSsh =
+                          (!selectedItem.online ||
+                            (selectedItem.kind === "cloud" && selectedItem.hostDisabled)) &&
+                          Boolean(sshCfg?.enabled && onOpenSshFallbackTerminal);
+                        const krpDisabled =
+                          connecting ||
+                          !selectedItem.online ||
+                          (selectedItem.kind === "cloud" && selectedItem.hostDisabled);
+                        return (
+                          <>
+                            <Button variant="ghost" size="xs"
+                              type="button"
+                              className="kr-pro-tool-btn"
+                              disabled={canOpenOfflineSsh ? false : krpDisabled}
+                              onClick={() => {
+                                if (canOpenOfflineSsh) {
+                                  onOpenSshFallbackTerminal?.({
+                                    deviceId: selectedItem.deviceId,
+                                    displayName: selectedItem.displayTitle,
+                                    osPlatform: osLabel,
+                                  });
+                                } else if (selectedItem.kind === "connected") {
+                                  onOpenTerminalForTarget(
+                                    selectedItem.host.host_id,
+                                    selectedItem.target.id
+                                  );
+                                } else if (selectedItem.online && !selectedItem.hostDisabled) {
+                                  onEnterCloudTarget(
+                                    selectedItem.node,
+                                    selectedItem.target?.id ?? "primary",
+                                    "terminal"
+                                  );
+                                }
+                              }}
+                            >
+                              <svg
+                                width="16"
+                                height="16"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="1.85"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                              >
+                                <polyline points="4 17 10 11 4 5" />
+                                <line x1="12" y1="19" x2="20" y2="19" />
+                              </svg>
+                              <span>
+                                {canOpenOfflineSsh
+                                  ? t("sshFallback.openTerminalBtn")
+                                  : t("terminal.toolRemoteTerminal")}
+                              </span>
+                            </Button>
+                            {onOpenSshFallbackConfig && (
+                              <Button variant="ghost" size="xs"
+                                type="button"
+                                className={`kr-pro-tool-btn${sshCfg?.enabled ? " selected" : ""}`}
+                                onClick={() =>
+                                  onOpenSshFallbackConfig({
+                                    deviceId: selectedItem.deviceId,
+                                    displayName: selectedItem.displayTitle,
+                                    defaultHostHint:
+                                      selectedItem.kind === "connected"
+                                        ? selectedItem.host.addr
+                                        : selectedItem.node.lan_addrs?.[0] ||
+                                          selectedItem.node.wan_addrs?.[0] ||
+                                          "",
+                                  })
+                                }
+                              >
+                                <svg
+                                  width="16"
+                                  height="16"
+                                  viewBox="0 0 24 24"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  strokeWidth="1.85"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                >
+                                  <rect x="3" y="4" width="18" height="16" rx="2" />
+                                  <polyline points="7 9 10 12 7 15" />
+                                  <line x1="12" y1="15" x2="17" y2="15" />
+                                </svg>
+                                <span>
+                                  {sshCfg?.enabled
+                                    ? `${t("sshFallback.configShortBtn")} · ✓`
+                                    : t("sshFallback.configShortBtn")}
+                                </span>
+                              </Button>
+                            )}
+                          </>
+                        );
+                      })()}
 
                       {isDesktop &&
                         onOpenWirelessSecondDisplay &&
@@ -2766,6 +2838,41 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                               >
                                 {t("desk.connectNow")}
                               </Button>
+                              {sshFallbackByDevice?.[bm.host_id]?.enabled &&
+                                onOpenSshFallbackTerminal && (
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="secondary"
+                                    onClick={() =>
+                                      onOpenSshFallbackTerminal({
+                                        deviceId: bm.host_id,
+                                        displayName: item.displayTitle,
+                                        osPlatform: item.lanPeer?.beacon.platform || "linux",
+                                      })
+                                    }
+                                  >
+                                    {t("sshFallback.openTerminalBtn")}
+                                  </Button>
+                                )}
+                              {onOpenSshFallbackConfig && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() =>
+                                    onOpenSshFallbackConfig({
+                                      deviceId: bm.host_id,
+                                      displayName: item.displayTitle,
+                                      defaultHostHint: bm.addr || item.lanPeer?.addr || "",
+                                    })
+                                  }
+                                >
+                                  {sshFallbackByDevice?.[bm.host_id]?.enabled
+                                    ? `${t("sshFallback.configShortBtn")} · ✓`
+                                    : t("sshFallback.configShortBtn")}
+                                </Button>
+                              )}
                               {onUpdateHostEndpoints && (
                                 <Button
                                   type="button"
@@ -2981,6 +3088,31 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                     type="button" variant="ghost" className="mr-auto"
                     onClick={()=>{ onSetDeviceRemark(mgrRemarkModal.deviceId,""); setMgrRemarkModal(null) }}>
                     {t("bento.remarkClearBtn")}</Button>}
+                  {onOpenSshFallbackConfig && Boolean(endpointHostId) && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => {
+                        const hint =
+                          matchedBookmark?.addr ||
+                          (matchedItem?.kind === "connected"
+                            ? matchedItem.host.addr
+                            : matchedItem?.node.lan_addrs?.[0] ||
+                              matchedItem?.node.wan_addrs?.[0] ||
+                              "");
+                        setMgrRemarkModal(null);
+                        onOpenSshFallbackConfig({
+                          deviceId: endpointHostId,
+                          displayName: endpointHostName,
+                          defaultHostHint: hint,
+                        });
+                      }}
+                    >
+                      {sshFallbackByDevice?.[endpointHostId]?.enabled
+                        ? `${t("sshFallback.configShortBtn")} · ✓`
+                        : t("sshFallback.configShortBtn")}
+                    </Button>
+                  )}
                   <Button type="button" variant="outline" onClick={()=>setMgrRemarkModal(null)}>{t("bento.cancelBtn")}</Button>
                   <Button type="submit">{t("bento.saveBtn")}</Button>
                 </DialogFooter>

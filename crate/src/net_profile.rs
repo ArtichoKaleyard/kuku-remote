@@ -292,6 +292,13 @@ pub async fn refresh_network_profile_from_cloud(
     if !resp.status().is_success() {
         return Err(format!("network profile HTTP {}", resp.status()));
     }
+    if let Some(cc) = resp
+        .headers()
+        .get(kuku_proto::HEADER_CLIENT_COUNTRY)
+        .and_then(|v| v.to_str().ok())
+    {
+        crate::mobile_antifraud::record_observed_client_country(Some(cc));
+    }
     let parsed: DynamicNetworkProfile = resp
         .json()
         .await

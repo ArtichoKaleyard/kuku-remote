@@ -1134,6 +1134,8 @@ export interface AgentHostStatusView {
   agent_only_mode_enabled?: boolean;
   mobile_self_account_only?: boolean;
   mobile_antifraud_acked?: boolean;
+  mobile_antifraud_required?: boolean;
+  observed_client_country?: string | null;
   self_hosted_security_enforced?: boolean;
   pending_approval?: PendingControlApprovalView | null;
   pending_approvals?: PendingControlApprovalView[];
@@ -1161,6 +1163,12 @@ export interface AgentHostStatusView {
   active_pty_sessions?: number;
   host_identity_pubkey_hex?: string | null;
   trusted_controller_count?: number;
+  host_totp_enabled?: boolean;
+  host_totp_mode?: HostTotpMode;
+  host_totp_pending_setup?: boolean;
+  host_totp_recovery_codes_remaining?: number;
+  require_totp_for_trusted?: boolean;
+  require_totp_even_with_piv?: boolean;
   allow_port_mapping?: boolean;
   port_mapping_scope?: string;
   active_port_mapping_streams?: number;
@@ -1483,6 +1491,35 @@ export interface AppUpdateCheckView {
   target_changelog?: PublicChangelogEntry | null;
 }
 
+export type HostTotpMode = "off" | "totp_only" | "password_and_totp";
+
+export interface HostTotpStatusView {
+  enabled: boolean;
+  mode: HostTotpMode;
+  pending_setup: boolean;
+  recovery_codes_remaining: number;
+  require_totp_for_trusted: boolean;
+  require_totp_even_with_piv: boolean;
+}
+
+export interface HostTotpSetupView {
+  secret_base32: string;
+  otpauth_uri: string;
+  digits: number;
+  period: number;
+}
+
+export interface HostTotpConfirmView {
+  enabled: boolean;
+  mode: HostTotpMode;
+  recovery_codes: string[];
+}
+
+export interface HostTotpRecoveryCodesView {
+  recovery_codes: string[];
+  recovery_codes_remaining: number;
+}
+
 export interface RemoteAuthPendingEvent {
   attempt_id: string;
   host_id: string;
@@ -1491,6 +1528,7 @@ export interface RemoteAuthPendingEvent {
   timeout_secs: number;
   credential_accepted: boolean;
   manual_approval_active: boolean;
+  host_totp_mode?: HostTotpMode;
 }
 
 export interface AppUpdateProgressEvent {
@@ -1811,4 +1849,66 @@ export interface RollbackFeedbackInput {
   userNote: string;
   includeDiagLog: boolean;
   anonymous: boolean;
+}
+
+export type SshFallbackAuthKind = "password" | "private_key";
+
+export interface DeviceSshFallbackSummary {
+  device_id: string;
+  enabled: boolean;
+  auto_fallback: boolean;
+  host: string;
+  port: number;
+  username: string;
+  auth_kind: SshFallbackAuthKind;
+  has_password: boolean;
+  has_private_key: boolean;
+  has_private_key_passphrase: boolean;
+  host_key_fingerprint_sha256?: string | null;
+  startup_command?: string | null;
+  updated_at_ms: number;
+  storage_scope: "local" | "cloud_e2ee" | string;
+}
+
+export interface DeviceSshFallbackSaveInput {
+  device_id: string;
+  enabled: boolean;
+  auto_fallback?: boolean;
+  host: string;
+  port: number;
+  username: string;
+  auth_kind: SshFallbackAuthKind;
+  password?: string | null;
+  clear_password?: boolean;
+  private_key_pem?: string | null;
+  clear_private_key?: boolean;
+  private_key_passphrase?: string | null;
+  clear_private_key_passphrase?: boolean;
+  host_key_fingerprint_sha256?: string | null;
+  clear_host_key_fingerprint?: boolean;
+  startup_command?: string | null;
+  sync_passphrase?: string | null;
+}
+
+export interface E2eeSyncVaultStatus {
+  signed_in: boolean;
+  unlocked: boolean;
+  has_remote_keyring: boolean;
+  sync_policy: "piv_or_passphrase" | "hardware_only" | string;
+  keyring_version: number;
+  last_sync_at_ms: number;
+  storage_mode: "local" | "cloud_e2ee" | string;
+  error?: string | null;
+}
+
+export interface DeviceSshFallbackListView {
+  vault_status: E2eeSyncVaultStatus;
+  items: DeviceSshFallbackSummary[];
+}
+
+export interface SshFallbackTestResult {
+  ok: boolean;
+  rtt_ms: number;
+  host_key_fingerprint_sha256: string;
+  host_key_algorithm: string;
 }

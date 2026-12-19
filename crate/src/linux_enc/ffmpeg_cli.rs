@@ -13,6 +13,7 @@ pub(crate) enum LinuxNvencProfile {
 }
 
 #[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinuxFfmpegCodec {
     H264Nvenc(LinuxNvencProfile),
@@ -22,6 +23,13 @@ pub(crate) enum LinuxFfmpegCodec {
     HevcNvenc(LinuxNvencProfile),
     HevcVaapi,
     HevcQsv,
+    Av1Nvenc(LinuxNvencProfile),
+    Av1Vaapi,
+    Av1Qsv,
+    Libsvtav1,
+    Vp9Vaapi,
+    Vp9Qsv,
+    LibvpxVp9,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -35,19 +43,54 @@ impl LinuxFfmpegCodec {
             Self::HevcNvenc(_) => "hevc_nvenc",
             Self::HevcVaapi => "hevc_vaapi",
             Self::HevcQsv => "hevc_qsv",
+            Self::Av1Nvenc(_) => "av1_nvenc",
+            Self::Av1Vaapi => "av1_vaapi",
+            Self::Av1Qsv => "av1_qsv",
+            Self::Libsvtav1 => "libsvtav1",
+            Self::Vp9Vaapi => "vp9_vaapi",
+            Self::Vp9Qsv => "vp9_qsv",
+            Self::LibvpxVp9 => "libvpx-vp9",
         }
     }
 
+    pub(crate) const fn wire_codec(self) -> kuku_proto::VideoFrameCodec {
+        match self {
+            Self::H264Nvenc(_) | Self::H264Vaapi | Self::H264Qsv | Self::Libx264 => {
+                kuku_proto::VideoFrameCodec::H264AnnexB
+            }
+            Self::HevcNvenc(_) | Self::HevcVaapi | Self::HevcQsv => {
+                kuku_proto::VideoFrameCodec::HevcAnnexB
+            }
+            Self::Av1Nvenc(_) | Self::Av1Vaapi | Self::Av1Qsv | Self::Libsvtav1 => {
+                kuku_proto::VideoFrameCodec::Av1
+            }
+            Self::Vp9Vaapi | Self::Vp9Qsv | Self::LibvpxVp9 => kuku_proto::VideoFrameCodec::Vp9,
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) const fn is_hevc(self) -> bool {
         matches!(self, Self::HevcNvenc(_) | Self::HevcVaapi | Self::HevcQsv)
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) const fn is_ivf(self) -> bool {
+        matches!(
+            self.wire_codec(),
+            kuku_proto::VideoFrameCodec::Av1 | kuku_proto::VideoFrameCodec::Vp9
+        )
+    }
+
     pub(crate) const fn is_hardware_accelerated(self) -> bool {
-        !matches!(self, Self::Libx264)
+        !matches!(self, Self::Libx264 | Self::Libsvtav1 | Self::LibvpxVp9)
     }
 
     pub(crate) const fn output_format(self) -> &'static str {
-        if self.is_hevc() { "hevc" } else { "h264" }
+        match self.wire_codec() {
+            kuku_proto::VideoFrameCodec::HevcAnnexB => "hevc",
+            kuku_proto::VideoFrameCodec::Av1 | kuku_proto::VideoFrameCodec::Vp9 => "ivf",
+            _ => "h264",
+        }
     }
 }
 
@@ -68,6 +111,25 @@ pub(crate) const LINUX_HEVC_CODEC_ORDER: [LinuxFfmpegCodec; 5] = [
     LinuxFfmpegCodec::HevcNvenc(LinuxNvencProfile::Minimal),
     LinuxFfmpegCodec::HevcVaapi,
     LinuxFfmpegCodec::HevcQsv,
+];
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const LINUX_AV1_CODEC_ORDER: [LinuxFfmpegCodec; 6] = [
+    LinuxFfmpegCodec::Av1Nvenc(LinuxNvencProfile::ModernUll),
+    LinuxFfmpegCodec::Av1Nvenc(LinuxNvencProfile::LegacyLlhp),
+    LinuxFfmpegCodec::Av1Nvenc(LinuxNvencProfile::Minimal),
+    LinuxFfmpegCodec::Av1Vaapi,
+    LinuxFfmpegCodec::Av1Qsv,
+    LinuxFfmpegCodec::Libsvtav1,
+];
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) const LINUX_VP9_CODEC_ORDER: [LinuxFfmpegCodec; 3] = [
+    LinuxFfmpegCodec::Vp9Vaapi,
+    LinuxFfmpegCodec::Vp9Qsv,
+    LinuxFfmpegCodec::LibvpxVp9,
 ];
 
 #[cfg(any(target_os = "linux", test))]
@@ -454,7 +516,10 @@ pub(crate) fn build_linux_ffmpeg_args_with_node(
     let nvenc_bufsize = (bps / 2).max(150_000);
     let is_vaapi = matches!(
         codec,
-        LinuxFfmpegCodec::H264Vaapi | LinuxFfmpegCodec::HevcVaapi
+        LinuxFfmpegCodec::H264Vaapi
+            | LinuxFfmpegCodec::HevcVaapi
+            | LinuxFfmpegCodec::Av1Vaapi
+            | LinuxFfmpegCodec::Vp9Vaapi
     );
 
     // Do NOT pass `-fflags nobuffer` before rawvideo stdin: `avformat_find_stream_info`
@@ -623,6 +688,117 @@ pub(crate) fn build_linux_ffmpeg_args_with_node(
                 "-x264-params".into(),
                 "aud=1:scenecut=0:repeat-headers=1:rc-lookahead=0:sync-lookahead=0:bframes=0"
                     .into(),
+            ]);
+        }
+        LinuxFfmpegCodec::Av1Nvenc(profile) => {
+            match profile {
+                LinuxNvencProfile::ModernUll => {
+                    args.extend([
+                        "-preset".into(),
+                        "p1".into(),
+                        "-tune".into(),
+                        "ull".into(),
+                        "-rc".into(),
+                        "cbr".into(),
+                        "-zerolatency".into(),
+                        "1".into(),
+                    ]);
+                }
+                LinuxNvencProfile::LegacyLlhp => {
+                    args.extend([
+                        "-preset".into(),
+                        "llhp".into(),
+                        "-rc".into(),
+                        "cbr".into(),
+                        "-zerolatency".into(),
+                        "1".into(),
+                    ]);
+                }
+                LinuxNvencProfile::Minimal => {
+                    args.extend(["-preset".into(), "fast".into()]);
+                }
+            }
+            args.extend([
+                "-bf".into(),
+                "0".into(),
+                "-g".into(),
+                gop.to_string(),
+                "-b:v".into(),
+                bps.to_string(),
+                "-maxrate".into(),
+                bps.to_string(),
+                "-bufsize".into(),
+                nvenc_bufsize.to_string(),
+            ]);
+        }
+        LinuxFfmpegCodec::Av1Vaapi | LinuxFfmpegCodec::Vp9Vaapi => {
+            args.extend(["-rc_mode".into(), "CBR".into()]);
+            if matches!(codec, LinuxFfmpegCodec::Av1Vaapi) {
+                args.extend(["-bf".into(), "0".into()]);
+            }
+            args.extend([
+                "-g".into(),
+                gop.to_string(),
+                "-b:v".into(),
+                bps.to_string(),
+                "-maxrate".into(),
+                bps.to_string(),
+                "-bufsize".into(),
+                bps.to_string(),
+            ]);
+        }
+        LinuxFfmpegCodec::Av1Qsv | LinuxFfmpegCodec::Vp9Qsv => {
+            args.extend([
+                "-preset".into(),
+                "veryfast".into(),
+                "-async_depth".into(),
+                "1".into(),
+                "-g".into(),
+                gop.to_string(),
+                "-b:v".into(),
+                bps.to_string(),
+                "-maxrate".into(),
+                bps.to_string(),
+                "-bufsize".into(),
+                bps.to_string(),
+            ]);
+        }
+        LinuxFfmpegCodec::Libsvtav1 => {
+            args.extend([
+                "-preset".into(),
+                "10".into(),
+                "-svtav1-params".into(),
+                "rc=1:low-delay=1:lookahead=0:pred-struct=1".into(),
+                "-g".into(),
+                gop.to_string(),
+                "-b:v".into(),
+                bps.to_string(),
+                "-maxrate".into(),
+                bps.to_string(),
+                "-bufsize".into(),
+                bps.to_string(),
+            ]);
+        }
+        LinuxFfmpegCodec::LibvpxVp9 => {
+            args.extend([
+                "-deadline".into(),
+                "realtime".into(),
+                "-cpu-used".into(),
+                "8".into(),
+                "-lag-in-frames".into(),
+                "0".into(),
+                "-row-mt".into(),
+                "1".into(),
+                "-error-resilient".into(),
+                "1".into(),
+                "-g".into(),
+                gop.to_string(),
+                "-b:v".into(),
+                bps.to_string(),
+                "-maxrate".into(),
+                bps.to_string(),
+                "-bufsize".into(),
+                bps.to_string(),
             ]);
         }
     }
@@ -812,6 +988,165 @@ pub(crate) fn parse_annex_b_aus(raw: &[u8], is_hevc: bool) -> Vec<(Vec<u8>, bool
     drain_annex_b_aus_from_buf(&mut buf, is_hevc, true, true)
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn ivf_av1_has_seq_header(raw: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let header = raw[pos];
+        let obu_type = (header >> 3) & 0x0f;
+        let has_extension = (header & 0x04) != 0;
+        let has_size_field = (header & 0x02) != 0;
+        pos += 1;
+        if has_extension {
+            if pos >= raw.len() {
+                break;
+            }
+            pos += 1;
+        }
+        if obu_type == 1 {
+            return true;
+        }
+        if !has_size_field {
+            break;
+        }
+        let mut size: u64 = 0;
+        let mut shift = 0u32;
+        let mut ok = false;
+        while pos < raw.len() && shift < 56 {
+            let b = raw[pos];
+            pos += 1;
+            size |= u64::from(b & 0x7f) << shift;
+            if (b & 0x80) == 0 {
+                ok = true;
+                break;
+            }
+            shift += 7;
+        }
+        if !ok {
+            break;
+        }
+        let Ok(step) = usize::try_from(size) else {
+            break;
+        };
+        let Some(next) = pos.checked_add(step) else {
+            break;
+        };
+        if next > raw.len() {
+            break;
+        }
+        pos = next;
+    }
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn ivf_vp9_is_keyframe(raw: &[u8]) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let b = raw[0];
+    if (b >> 6) != 0b10 {
+        return false;
+    }
+    let profile_low = (b >> 5) & 1;
+    let profile_high = (b >> 4) & 1;
+    let profile = (profile_high << 1) | profile_low;
+    if profile == 3 {
+        let show_existing = (b >> 2) & 1;
+        show_existing == 0 && ((b >> 1) & 1) == 0
+    } else {
+        let show_existing = (b >> 3) & 1;
+        show_existing == 0 && ((b >> 2) & 1) == 0
+    }
+}
+
+/// Pure-Rust streaming reader for `IVF` (`DKIF` 32B header + `[frame_len: u32 LE][pts: u64 LE]`
+/// frame packets) used by `ffmpeg -f ivf` output for exact 1-frame AV1 / VP9 access units.
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) struct IvfStreamReader {
+    header_skipped: bool,
+    is_av1: bool,
+    buf: Vec<u8>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl IvfStreamReader {
+    pub(crate) fn new(is_av1: bool) -> Self {
+        Self {
+            header_skipped: false,
+            is_av1,
+            buf: Vec::with_capacity(64 * 1024),
+        }
+    }
+
+    pub(crate) fn push_and_drain(&mut self, chunk: &[u8]) -> Vec<(Vec<u8>, bool)> {
+        if !chunk.is_empty() {
+            self.buf.extend_from_slice(chunk);
+        }
+        let mut out = Vec::new();
+        if !self.header_skipped {
+            if self.buf.len() < 32 {
+                return out;
+            }
+            if &self.buf[0..4] == b"DKIF" {
+                self.buf.drain(..32);
+                self.header_skipped = true;
+            } else if let Some(pos) = self.buf.windows(4).position(|w| w == b"DKIF") {
+                if self.buf.len() - pos < 32 {
+                    self.buf.drain(..pos);
+                    return out;
+                }
+                self.buf.drain(..pos + 32);
+                self.header_skipped = true;
+            } else {
+                if self.buf.len() > 64 * 1024 {
+                    self.buf.clear();
+                }
+                return out;
+            }
+        }
+        const MAX_IVF_FRAME_BYTES: usize = 16 * 1024 * 1024;
+        loop {
+            if self.buf.len() < 12 {
+                break;
+            }
+            let frame_len =
+                u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
+            if frame_len > MAX_IVF_FRAME_BYTES {
+                self.buf.clear();
+                break;
+            }
+            let Some(packet_end) = 12usize.checked_add(frame_len) else {
+                self.buf.clear();
+                break;
+            };
+            if self.buf.len() < packet_end {
+                break;
+            }
+            let frame = self.buf[12..packet_end].to_vec();
+            self.buf.drain(..packet_end);
+            if !frame.is_empty() {
+                let is_kf = if self.is_av1 {
+                    ivf_av1_has_seq_header(&frame)
+                } else {
+                    ivf_vp9_is_keyframe(&frame)
+                };
+                out.push((frame, is_kf));
+            }
+        }
+        out
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn parse_ivf_frames(raw: &[u8], is_av1: bool) -> Vec<(Vec<u8>, bool)> {
+    let mut reader = IvfStreamReader::new(is_av1);
+    reader.push_and_drain(raw)
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) mod imp {
     use super::super::{LinuxBackendKind, LinuxEncodeParams, LinuxVideoEncoderBackend};
@@ -837,7 +1172,10 @@ pub(crate) mod imp {
     ) -> Result<bool, std::io::Error> {
         let is_vaapi = matches!(
             codec,
-            LinuxFfmpegCodec::H264Vaapi | LinuxFfmpegCodec::HevcVaapi
+            LinuxFfmpegCodec::H264Vaapi
+                | LinuxFfmpegCodec::HevcVaapi
+                | LinuxFfmpegCodec::Av1Vaapi
+                | LinuxFfmpegCodec::Vp9Vaapi
         );
         if is_vaapi && vaapi_node.is_none() {
             return Ok(false);
@@ -922,13 +1260,20 @@ pub(crate) mod imp {
             );
             return Ok(false);
         }
-        let aus = super::parse_annex_b_aus(&out_bytes, codec.is_hevc());
+        let aus = if codec.is_ivf() {
+            super::parse_ivf_frames(
+                &out_bytes,
+                codec.wire_codec() == kuku_proto::VideoFrameCodec::Av1,
+            )
+        } else {
+            super::parse_annex_b_aus(&out_bytes, codec.is_hevc())
+        };
         if aus.is_empty() {
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Warn,
                 "video.encoder",
                 &format!(
-                    "Linux ffmpeg probe yielded no valid Annex-B AUs for {codec:?}: out={}B stderr={stderr_tail:?}",
+                    "Linux ffmpeg probe yielded no valid AUs for {codec:?}: out={}B stderr={stderr_tail:?}",
                     out_bytes.len()
                 ),
             );
@@ -944,7 +1289,10 @@ pub(crate) mod imp {
     ) -> Result<(bool, Option<String>), std::io::Error> {
         if !matches!(
             codec,
-            LinuxFfmpegCodec::H264Vaapi | LinuxFfmpegCodec::HevcVaapi
+            LinuxFfmpegCodec::H264Vaapi
+                | LinuxFfmpegCodec::HevcVaapi
+                | LinuxFfmpegCodec::Av1Vaapi
+                | LinuxFfmpegCodec::Vp9Vaapi
         ) {
             return probe_single_codec(codec, None).map(|ok| (ok, None));
         }
@@ -1025,12 +1373,63 @@ pub(crate) mod imp {
         }
     }
 
+    pub(crate) fn probe_available_codecs_excluding(
+        already_found: &[kuku_proto::VideoFrameCodec],
+    ) -> Vec<kuku_proto::VideoFrameCodec> {
+        use kuku_proto::VideoFrameCodec;
+        let mut out = Vec::new();
+        for codec in [
+            VideoFrameCodec::Av1,
+            VideoFrameCodec::HevcAnnexB,
+            VideoFrameCodec::Vp9,
+            VideoFrameCodec::H264AnnexB,
+        ] {
+            if already_found.contains(&codec) {
+                continue;
+            }
+            if select_linux_ffmpeg_encoder_for_wire_codec(codec).is_some() {
+                out.push(codec);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn select_linux_ffmpeg_encoder_for_wire_codec(
+        target_codec: kuku_proto::VideoFrameCodec,
+    ) -> Option<(LinuxFfmpegCodec, Option<String>)> {
+        let hw_only = target_codec != kuku_proto::VideoFrameCodec::H264AnnexB;
+        let candidates: &[LinuxFfmpegCodec] = match target_codec {
+            kuku_proto::VideoFrameCodec::Av1 => &super::LINUX_AV1_CODEC_ORDER,
+            kuku_proto::VideoFrameCodec::Vp9 => &super::LINUX_VP9_CODEC_ORDER,
+            kuku_proto::VideoFrameCodec::HevcAnnexB => &super::LINUX_HEVC_CODEC_ORDER,
+            _ => &super::LINUX_H264_CODEC_ORDER,
+        };
+        let lock = probe_cache_lock();
+        let mut cache = lock.lock().ok()?;
+        if cache.ffmpeg_missing {
+            return None;
+        }
+        for &cand in candidates {
+            if hw_only && !cand.is_hardware_accelerated() {
+                continue;
+            }
+            if let Some(hit) = probe_cached_codec(&mut cache, cand) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    fn probe_cache_lock() -> &'static Mutex<LinuxProbeCache> {
+        static PROBE_CACHE: OnceLock<Mutex<LinuxProbeCache>> = OnceLock::new();
+        PROBE_CACHE.get_or_init(|| Mutex::new(LinuxProbeCache::new()))
+    }
+
     pub(crate) fn select_linux_ffmpeg_encoder(
         prefer_hevc: bool,
         hevc_only: bool,
     ) -> Option<(LinuxFfmpegCodec, Option<String>)> {
-        static PROBE_CACHE: OnceLock<Mutex<LinuxProbeCache>> = OnceLock::new();
-        let lock = PROBE_CACHE.get_or_init(|| Mutex::new(LinuxProbeCache::new()));
+        let lock = probe_cache_lock();
         let mut cache = lock.lock().ok()?;
         if cache.ffmpeg_missing {
             return None;
@@ -1212,18 +1611,23 @@ pub(crate) mod imp {
 
         let shared_rx = Arc::clone(shared);
         let is_hevc = codec.is_hevc();
+        let is_ivf = codec.is_ivf();
+        let is_av1 = codec.wire_codec() == kuku_proto::VideoFrameCodec::Av1;
         let reader_thread = std::thread::Builder::new()
             .name("kuku-ffmpeg-rx".into())
             .spawn(move || {
                 let mut buf = [0u8; 64 * 1024];
                 let mut acc = Vec::with_capacity(128 * 1024);
+                let mut ivf_reader = super::IvfStreamReader::new(is_av1);
                 loop {
                     match stdout.read(&mut buf) {
                         Ok(0) => {
-                            for (au, is_kf) in
-                                super::drain_annex_b_aus_from_buf(&mut acc, is_hevc, true, true)
-                            {
-                                push_au_bounded(&shared_rx, au, is_kf, width, height);
+                            if !is_ivf {
+                                for (au, is_kf) in
+                                    super::drain_annex_b_aus_from_buf(&mut acc, is_hevc, true, true)
+                                {
+                                    push_au_bounded(&shared_rx, au, is_kf, width, height);
+                                }
                             }
                             if let Ok(mut st) = shared_rx.0.lock() {
                                 st.eof = true;
@@ -1232,17 +1636,23 @@ pub(crate) mod imp {
                             break;
                         }
                         Ok(n) => {
-                            acc.extend_from_slice(&buf[..n]);
-                            for (au, is_kf) in
-                                super::drain_annex_b_aus_from_buf(&mut acc, is_hevc, false, false)
-                            {
-                                push_au_bounded(&shared_rx, au, is_kf, width, height);
-                            }
-                            if !acc.is_empty() && !linux_fd_has_pending_read(&stdout, 1) {
+                            if is_ivf {
+                                for (au, is_kf) in ivf_reader.push_and_drain(&buf[..n]) {
+                                    push_au_bounded(&shared_rx, au, is_kf, width, height);
+                                }
+                            } else {
+                                acc.extend_from_slice(&buf[..n]);
                                 for (au, is_kf) in super::drain_annex_b_aus_from_buf(
-                                    &mut acc, is_hevc, true, false,
+                                    &mut acc, is_hevc, false, false,
                                 ) {
                                     push_au_bounded(&shared_rx, au, is_kf, width, height);
+                                }
+                                if !acc.is_empty() && !linux_fd_has_pending_read(&stdout, 1) {
+                                    for (au, is_kf) in super::drain_annex_b_aus_from_buf(
+                                        &mut acc, is_hevc, true, false,
+                                    ) {
+                                        push_au_bounded(&shared_rx, au, is_kf, width, height);
+                                    }
                                 }
                             }
                         }
@@ -1304,6 +1714,25 @@ pub(crate) mod imp {
                 select_linux_ffmpeg_encoder(params.prefer_hevc, false).ok_or_else(|| {
                     "No working ffmpeg H.264/HEVC encoder found on Linux".to_owned()
                 })?;
+            Self::spawn_with_selected(codec, vaapi_render_node, params)
+        }
+
+        pub(crate) fn new_for_wire_codec(params: &LinuxEncodeParams) -> Result<Self, String> {
+            let (codec, vaapi_render_node) =
+                select_linux_ffmpeg_encoder_for_wire_codec(params.target_codec).ok_or_else(|| {
+                    format!(
+                        "No working ffmpeg {:?} encoder found on Linux",
+                        params.target_codec
+                    )
+                })?;
+            Self::spawn_with_selected(codec, vaapi_render_node, params)
+        }
+
+        fn spawn_with_selected(
+            codec: LinuxFfmpegCodec,
+            vaapi_render_node: Option<String>,
+            params: &LinuxEncodeParams,
+        ) -> Result<Self, String> {
 
             let even_w = (params.width & !1).clamp(16, 4096);
             let even_h = (params.height & !1).clamp(16, 4096);
@@ -1631,6 +2060,10 @@ pub(crate) mod imp {
             self.codec.is_hevc()
         }
 
+        fn wire_codec(&self) -> kuku_proto::VideoFrameCodec {
+            self.codec.wire_codec()
+        }
+
         fn is_hardware_accelerated(&self) -> bool {
             self.codec.is_hardware_accelerated()
         }
@@ -1724,5 +2157,70 @@ pub(crate) mod imp {
             }
             Ok(None)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_ivf_packet(frame: &[u8], pts: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + frame.len());
+        out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        out.extend_from_slice(&pts.to_le_bytes());
+        out.extend_from_slice(frame);
+        out
+    }
+
+    #[test]
+    fn ivf_stream_reader_splits_av1_and_vp9_frames_across_chunk_boundaries() {
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"DKIF");
+        stream.extend_from_slice(&[0u8; 28]); // rest of 32-byte header
+        // AV1 frame 0: OBU_SEQUENCE_HEADER (type=1 -> 0x08 | has_size=0x02 => 0x0a), size=2, payload
+        let av1_kf = vec![0x0a, 0x02, 0xaa, 0xbb, 0x32, 0x01, 0xcc];
+        // AV1 frame 1: OBU_FRAME (type=6 -> 0x30 | has_size=0x02 => 0x32), size=2, payload
+        let av1_p = vec![0x32, 0x02, 0x11, 0x22];
+        stream.extend_from_slice(&make_ivf_packet(&av1_kf, 0));
+        stream.extend_from_slice(&make_ivf_packet(&av1_p, 1));
+
+        let mut reader = IvfStreamReader::new(true);
+        let mut parsed = Vec::new();
+        // Feed 7 bytes at a time to exercise header & frame boundary splits.
+        for chunk in stream.chunks(7) {
+            parsed.extend(reader.push_and_drain(chunk));
+        }
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0], (av1_kf, true));
+        assert_eq!(parsed[1], (av1_p, false));
+
+        // VP9 keyframes: frame_marker=0b10, profile=0, show_existing=0, frame_type=0 => 0x80
+        let mut vp9_stream = Vec::new();
+        vp9_stream.extend_from_slice(b"DKIF");
+        vp9_stream.extend_from_slice(&[0u8; 28]);
+        let vp9_kf = vec![0x80, 0x49, 0x83, 0x42];
+        // VP9 inter frame: frame_marker=0b10, profile=0, show_existing=0, frame_type=1 => 0x84
+        let vp9_p = vec![0x84, 0x00, 0x01];
+        vp9_stream.extend_from_slice(&make_ivf_packet(&vp9_kf, 0));
+        vp9_stream.extend_from_slice(&make_ivf_packet(&vp9_p, 1));
+        let vp9_parsed = parse_ivf_frames(&vp9_stream, false);
+        assert_eq!(vp9_parsed.len(), 2);
+        assert_eq!(vp9_parsed[0], (vp9_kf, true));
+        assert_eq!(vp9_parsed[1], (vp9_p, false));
+    }
+
+    #[test]
+    fn ffmpeg_args_use_ivf_for_av1_and_vp9() {
+        let av1_args = build_linux_ffmpeg_args(LinuxFfmpegCodec::Libsvtav1, 1280, 720, 30, 3_000_000);
+        assert!(av1_args.windows(2).any(|w| w == ["-f", "ivf"]));
+        assert!(av1_args.windows(2).any(|w| w == ["-preset", "10"]));
+        assert!(!av1_args.iter().any(|a| a == "-aud"));
+
+        let vp9_args = build_linux_ffmpeg_args(LinuxFfmpegCodec::LibvpxVp9, 1280, 720, 30, 3_000_000);
+        assert!(vp9_args.windows(2).any(|w| w == ["-f", "ivf"]));
+        assert!(vp9_args.windows(2).any(|w| w == ["-deadline", "realtime"]));
+        assert!(vp9_args.windows(2).any(|w| w == ["-cpu-used", "8"]));
+        assert!(vp9_args.windows(2).any(|w| w == ["-lag-in-frames", "0"]));
+        assert!(!vp9_args.iter().any(|a| a == "-aud"));
     }
 }

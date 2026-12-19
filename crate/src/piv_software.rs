@@ -290,6 +290,8 @@ pub struct PortableVaultPayload {
     #[serde(default)]
     pub self_hosted_relays: Vec<kuku_proto::SelfHostedRelayNode>,
     #[serde(default)]
+    pub ssh_fallbacks: BTreeMap<String, crate::ssh_fallback::DeviceSshFallbackConfig>,
+    #[serde(default)]
     pub standby_self_hosted: Option<StandbySelfHostedConfig>,
     #[serde(default)]
     pub network_proxy: crate::system_proxy::NetworkProxySettings,

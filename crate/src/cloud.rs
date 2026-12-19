@@ -2371,9 +2371,12 @@ pub async fn smart_connect_self_hosted_peer_with_mode(
             link_mode: None,
             updated_at_ms: 0,
         };
-        verify_self_hosted_pubkey_if_pinned(&sh_node).await?;
+        let ((), peer_lookup) = tokio::try_join!(
+            verify_self_hosted_pubkey_if_pinned(&sh_node),
+            resolve_self_hosted_peer_fast(&sh_node, &clean_ws, &clean_key, raw_target),
+        )?;
 
-        match resolve_self_hosted_peer_fast(&sh_node, &clean_ws, &clean_key, raw_target).await? {
+        match peer_lookup {
             SelfHostedPeerLookup::Found(peer) => {
                 let scope_uid = private_node_scope_id(Some(&clean_key));
                 return smart_connect_local_peer(
@@ -3624,6 +3627,13 @@ impl CloudClient {
             .and_then(|v| v.to_str().ok())
         {
             let _ = kuku_proto::calibrate_server_clock_from_http_date(date_hdr);
+        }
+        if let Some(cc) = resp
+            .headers()
+            .get(kuku_proto::HEADER_CLIENT_COUNTRY)
+            .and_then(|v| v.to_str().ok())
+        {
+            crate::mobile_antifraud::record_observed_client_country(Some(cc));
         }
         resp
     }
@@ -7261,6 +7271,46 @@ async fn connect_via_relay_paths_probe_unboxed(
                 let room_token =
                     kuku_proto::validate_self_hosted_access_key(sh.access_token.as_deref())?;
                 verify_self_hosted_pubkey_if_pinned(sh).await?;
+                let encoded_token = percent_encode(&room_token);
+                let cached_warm_room = lookup_self_hosted_peer_room(&sh.ws_url, target_device_id)
+                    .filter(|r| !r.is_empty());
+                let has_cloud_auth = cloud.is_some()
+                    && access_token.is_some_and(|s| !s.trim().is_empty());
+                // Fast warm-room shortcut: when the host already registered a pre-warmed standby
+                // WebSocket room on this self-hosted relay, dial it directly first (`~35–90ms`,
+                // zero `api.kukuvm.com` detour) before falling back to cloud signal bridge.
+                if let Some(ref peer_room) = cached_warm_room
+                    && has_cloud_auth
+                {
+                    let warm_ws_url = format!("{}/v1/relay/{peer_room}", sh.ws_url.trim_end_matches('/'));
+                    let warm_ctrl_url =
+                        format!("{warm_ws_url}?role=controller&token={encoded_token}");
+                    let warm_uid = self_user_id
+                        .map(str::to_owned)
+                        .or_else(|| Some(private_node_scope_id(sh.access_token.as_deref())));
+                    match tokio::time::timeout(
+                        Duration::from_millis(1100),
+                        crate::client::KrpRemoteClient::connect_probe_via_relay_with_account(
+                            &warm_ctrl_url,
+                            TransportPathKind::SelfHostedRelay,
+                            self_device_name,
+                            self_os,
+                            security_pin.clone(),
+                            access_token.map(str::to_owned),
+                            warm_uid,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stage)) => {
+                            return Ok((stage, TransportPathKind::SelfHostedRelay));
+                        }
+                        Ok(Err(err)) if is_terminal_host_auth_error(&err) => {
+                            return Err(err);
+                        }
+                        Ok(Err(_)) | Err(_) => {}
+                    }
+                }
                 #[allow(unused_mut)]
                 let mut bridged_via_cloud: Option<(String, Option<String>)> = None;
                 #[cfg(feature = "cloud")]
@@ -7286,10 +7336,7 @@ async fn connect_via_relay_paths_probe_unboxed(
                             bridged_via_cloud = Some((url, self_user_id.map(str::to_owned)));
                         }
                         Err(sig_err) => {
-                            if let Some(peer_room) =
-                                lookup_self_hosted_peer_room(&sh.ws_url, target_device_id)
-                                    .filter(|r| !r.is_empty())
-                            {
+                            if let Some(peer_room) = cached_warm_room.clone() {
                                 let fb_url = format!(
                                     "{}/v1/relay/{peer_room}",
                                     sh.ws_url.trim_end_matches('/')
@@ -7313,8 +7360,7 @@ async fn connect_via_relay_paths_probe_unboxed(
                 let (relay_ws_url, effective_uid) = match bridged_via_cloud {
                     Some(pair) => pair,
                     None => {
-                        let peer_room = lookup_self_hosted_peer_room(&sh.ws_url, target_device_id)
-                            .filter(|r| !r.is_empty())
+                        let peer_room = cached_warm_room
                             .unwrap_or_else(|| derive_peer_code(target_device_id));
                         let url = format!("{}/v1/relay/{peer_room}", sh.ws_url.trim_end_matches('/'));
                         let scope_uid = self_user_id
@@ -7323,7 +7369,6 @@ async fn connect_via_relay_paths_probe_unboxed(
                         (url, Some(scope_uid))
                     }
                 };
-                let encoded_token = percent_encode(&room_token);
                 let ctrl_url = format!("{relay_ws_url}?role=controller&token={encoded_token}");
                 let stage = crate::client::KrpRemoteClient::connect_probe_via_relay_with_account(
                     &ctrl_url,
@@ -10924,27 +10969,23 @@ async fn smart_connect_mesh_node_internal_unboxed(
         }
     }
 
-    // Strict 3-Tier `LAN -> P2P -> Relay` Escalation Policy:
-    // Tier 1 (Pure LAN) and Tier 2 (Active LAN/WAN P2P Hole-Punch) get a full exclusive Direct/P2P
-    // budget BEFORE Tier 3 ever calls `POST /v1/mesh/relay/session` (`connect_via_relay_paths_probe`).
-    // - Prevents nearby `<15ms` Relay nodes from stealing reachable LAN / Cone-NAT P2P sessions or
-    //   writing spurious 1–4s Relay session records into account history.
-    // - Whenever `direct_p2p_fut` exhausts all LAN + P2P candidates early, `tokio::select!` falls
-    //   through to Tier 3 Relay in `0ms` without waiting for the budget timer!
+    // Fast 3-Tier `LAN -> P2P -> Relay` Escalation Policy (`docs/33` §4):
+    // Give LAN / P2P a tight, realistic head-start (450ms LAN, 550ms WAN/IPv6) so P2P still wins
+    // healthy direct networks while Relay connects in <600ms instead of stalling 1,800ms!
     let p2p_exclusive_ms = if same_lan_subnet || has_same_subnet_v4 || has_lan_only_direct {
-        (net_prof.lan_head_start_ms as u64).max(1_300)
+        (net_prof.lan_head_start_ms as u64).clamp(260, 550)
     } else if has_ipv6_or_cgnat_candidate {
-        (net_prof.ipv6_head_start_ms as u64).max(1_100)
+        (net_prof.ipv6_head_start_ms as u64).clamp(320, 550)
     } else if has_any_direct_cands || (udp_punch_ok && (has_cloud_token || preferred_self_hosted.is_some())) {
-        (net_prof.wan_ipv4_head_start_ms as u64).max(1_400)
+        (net_prof.wan_ipv4_head_start_ms as u64).clamp(340, 550)
     } else {
-        120
+        80
     };
     let head_start = Duration::from_millis(p2p_exclusive_ms);
     let relay_tiebreak_ms = if udp_punch_ok && (has_cloud_token || preferred_self_hosted.is_some()) {
-        (net_prof.relay_p2p_tiebreak_ms as u64).max(300)
+        (net_prof.relay_p2p_tiebreak_ms as u64).clamp(80, 120)
     } else {
-        net_prof.relay_p2p_tiebreak_ms as u64
+        (net_prof.relay_p2p_tiebreak_ms as u64).min(120)
     };
     let relay_tiebreak = Duration::from_millis(relay_tiebreak_ms);
 
@@ -11919,8 +11960,12 @@ fn spawn_cloud_mesh_agent_inner(
                                             display_name,
                                             avatar,
                                             client_prefs_json: reg_prefs,
+                                            client_country_code,
                                             ..
                                         } => {
+                                            crate::mobile_antifraud::record_observed_client_country(
+                                                client_country_code.as_deref(),
+                                            );
                                             connected_task.store(true, std::sync::atomic::Ordering::SeqCst);
                                             if let Some(cp) = reg_prefs.filter(|s| !s.is_empty())
                                                 && let Ok(mut cg) = client_prefs_task.write()
@@ -14703,6 +14748,7 @@ mod tests {
                                         display_name: "Owner".into(),
                                         avatar: String::new(),
                                         client_prefs_json: None,
+                                        client_country_code: None,
                                     };
                                     let _ = crate::ws::write_ws_frame(
                                         &mut stream,
@@ -16095,6 +16141,7 @@ mod tests {
                                             display_name: "Owner".into(),
                                             avatar: String::new(),
                                             client_prefs_json: None,
+                                            client_country_code: None,
                                         };
                                         let _ = crate::ws::write_ws_frame(
                                             &mut stream,

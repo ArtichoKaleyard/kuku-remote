@@ -13,6 +13,7 @@ pub mod discovery;
 pub mod e2ee;
 pub mod frame_ws;
 pub mod h264_vt;
+pub mod host_totp;
 pub mod hw_fingerprint;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod linux_enc;
@@ -31,6 +32,9 @@ pub mod relay_bundle;
 pub mod server;
 pub mod session_pop;
 pub mod shortcut;
+#[cfg(feature = "ssh-fallback")]
+pub mod ssh_client;
+pub mod ssh_fallback;
 pub mod sync;
 pub mod system_proxy;
 pub mod udp_fast;
@@ -86,7 +90,8 @@ pub use client::{
     KrpRemoteClient, LIVE_H264_PACKET_MAGIC, LatestRemoteFrameStore, LocalPortForwardInfo,
     RemoteCapturedSnapshot, cancel_pending_auth, current_connect_attempt_id,
     is_current_connect_auto_reconnect, set_auth_pending_notifier, submit_pending_auth,
-    with_auto_reconnect_connect, with_connect_attempt_id, with_relay_transport_override,
+    submit_pending_auth_with_totp, with_auto_reconnect_connect, with_connect_attempt_id,
+    with_relay_transport_override,
 };
 pub use cloud::{
     OFFICIAL_RELAY_OVERRIDE_ID, PrivateNodeAnnounceMeta, RelayRateLimiter,
@@ -125,7 +130,8 @@ pub use e2ee::{
     E2EE_HANDSHAKE_MAGIC, E2EE_INNER_BINARY, E2EE_INNER_TEXT, E2EE_SEALED_FRAME_MAGIC,
     E2eeClientHandshake, HostIdentityKeypair, KRP_CLEAR_FRAME_MAGIC, KRP_WEAK_FRAME_MAGIC,
     KrpE2eeHalfCipher, TrustedControllerVault, accept_client_e2ee_init,
-    active_controller_identity, append_security_audit_record, compute_pin_channel_binding,
+    active_controller_identity, append_security_audit_record, compute_host_totp_channel_binding,
+    compute_pin_channel_binding,
     default_trusted_controller_scopes, ed25519_pubkey_fingerprint, get_global_pinned_host_key,
     init_global_controller_identity, init_global_pinned_hosts, is_client_e2ee_init_frame,
     is_direct_bulk_media_binary, is_relay_allowed_krp_ws_frame,
@@ -134,6 +140,12 @@ pub use e2ee::{
     verify_controller_transcript_signature, verify_dynamic_token_channel_binding,
     verify_exact_pin_channel_binding, verify_host_transcript_signature,
     verify_or_pin_global_host_key, with_controller_identity_scope, zeroize_bytes, zeroize_string,
+};
+pub use host_totp::{
+    HOST_TOTP_DIGITS, HOST_TOTP_FILE_NAME, HOST_TOTP_PERIOD_SECS, HOST_TOTP_RECOVERY_COUNT,
+    HostTotpBeginSetupResult, HostTotpVault, HostTotpVaultSnapshot, base32_decode_nopad,
+    base32_encode_nopad, build_otpauth_uri, compute_totp_for_step, host_totp_domain_string,
+    normalize_host_totp_input, now_unix_secs,
 };
 pub use pty::{
     ExecCommandOutcome, HydratedTerminalSession, KukuMuxProbeInfo, MAX_CONCURRENT_TERMINALS,
@@ -181,6 +193,13 @@ pub use shortcut::{
     create_linux_xdg_shortcut, create_macos_remote_wrapper, create_native_remote_shortcut,
     create_windows_remote_shortcut, wrap_png_in_ico,
 };
+#[cfg(feature = "ssh-fallback")]
+pub use ssh_client::SshFallbackSessionManager;
+pub use ssh_fallback::{
+    DEVICE_SSH_FALLBACKS_FILE, DeviceSshFallbackConfig, DeviceSshFallbackPublicSummary,
+    DeviceSshFallbackSaveInput, SshFallbackAuthKind, SshTestConnectionResult,
+    load_local_ssh_fallbacks, save_local_ssh_fallbacks,
+};
 pub use vault::{
     PersistedMcpLocalPolicy, SavedHostBookmark, SavedHostEndpoint, SavedHostEndpointScope,
     ZeroizingBytes, ZeroizingString, ZeroizingVec, atomic_write_bytes, atomic_write_string,
@@ -189,7 +208,7 @@ pub use vault::{
     parse_endpoint_ip, read_mcp_audit_tail, resolve_remote_data_dir, save_mcp_local_policy,
     save_saved_host_bookmarks, seal_pin, with_migrate_lock,
 };
-pub use ws::{base64_decode, base64_encode, rustls_http_client_config};
+pub use ws::{apply_tcp_notsent_lowat, base64_decode, base64_encode, rustls_http_client_config};
 
 /// Spawns `fut` onto the active Tokio runtime when present, or onto a dedicated background runtime
 /// thread so callers outside a Tokio context (e.g. AppKit main thread in Tauri `setup`) never panic.

@@ -68,6 +68,28 @@ export function isPermissionDeniedError(err: unknown): boolean {
   );
 }
 
+export function localizeSelfHostedFallbackDetail(
+  detail: string,
+  t: TranslateFn
+): string {
+  const trimmed = detail.trim();
+  if (!trimmed) return "";
+  if (/SELF_HOSTED_COMMUNITY_NODE_UNVERIFIED/i.test(trimmed)) {
+    return t("errors.selfHostedCommunityNodeUnverified");
+  }
+  if (/SELF_HOSTED_COMMUNITY_NODE_CONFLICT/i.test(trimmed)) {
+    return t("errors.selfHostedCommunityNodeConflict");
+  }
+  if (
+    /official or community pool relay nodes cannot be bridged as self-hosted relays/i.test(
+      trimmed
+    )
+  ) {
+    return t("errors.selfHostedPoolNodeConflict");
+  }
+  return trimmed;
+}
+
 export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   const raw = (err instanceof Error ? err.message : String(err ?? ""))
     .replace(/^Error:\s*/i, "")
@@ -102,6 +124,12 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   }
   if (/MANUAL_APPROVAL_REJECTED|manual_rejected|auth_manual_rejected/i.test(raw)) {
     return t("errors.manualApprovalRejected");
+  }
+  if (/HOST_PASSWORD_AND_TOTP_REQUIRED|host_password_and_totp_required/i.test(raw)) {
+    return t("errors.hostPasswordAndTotpRequired");
+  }
+  if (/HOST_TOTP_REQUIRED|host_totp_required/i.test(raw)) {
+    return t("errors.hostTotpRequired");
   }
   if (/PIN_OR_TOKEN_REQUIRED|pin_or_token_required/i.test(raw)) {
     return t("errors.pinOrTokenRequired");
@@ -172,6 +200,19 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   }
   if (/mobile_self_hosted_disabled/i.test(raw)) {
     return t("errors.mobileSelfHostedDisabled");
+  }
+  if (/SELF_HOSTED_COMMUNITY_NODE_UNVERIFIED/i.test(raw)) {
+    return t("errors.selfHostedCommunityNodeUnverified");
+  }
+  if (/SELF_HOSTED_COMMUNITY_NODE_CONFLICT/i.test(raw)) {
+    return t("errors.selfHostedCommunityNodeConflict");
+  }
+  if (
+    /official or community pool relay nodes cannot be bridged as self-hosted relays/i.test(
+      raw
+    )
+  ) {
+    return t("errors.selfHostedPoolNodeConflict");
   }
   if (/mobile_self_account_only/i.test(raw)) {
     return t("errors.mobileSelfAccountOnly");
@@ -407,6 +448,52 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
     )
   ) {
     return t("errors.peerDisconnected");
+  }
+
+  // 5b. Native SSH Fallback & Plane B E2EE Sync Vault Errors
+  if (/E2EE_SYNC_INIT_REQUIRED/i.test(raw)) {
+    return t("sshFallback.errSyncInitRequired");
+  }
+  if (/E2EE_SYNC_UNLOCK_REQUIRED/i.test(raw)) {
+    return t("sshFallback.errSyncUnlockRequired");
+  }
+  if (/SSH_CONNECT_TIMEOUT/i.test(raw)) {
+    return t("sshFallback.errConnectTimeout");
+  }
+  if (/SSH_CONNECT_FAILED/i.test(raw)) {
+    return t("sshFallback.errConnectFailed");
+  }
+  if (/SSH_HANDSHAKE_FAILED/i.test(raw)) {
+    return t("sshFallback.errHandshakeFailed");
+  }
+  if (/SSH_AUTH_TIMEOUT/i.test(raw)) {
+    return t("sshFallback.errAuthTimeout");
+  }
+  if (/SSH_AUTH_FAILED/i.test(raw)) {
+    return t("sshFallback.errAuthFailed");
+  }
+  if (/SSH_KEY_INVALID/i.test(raw)) {
+    return t("sshFallback.errKeyInvalid");
+  }
+  if (/SSH_CONFIG_MISSING/i.test(raw)) {
+    return t("sshFallback.errConfigMissing");
+  }
+  if (/SSH_CONFIG_DISABLED/i.test(raw)) {
+    return t("sshFallback.errConfigDisabled");
+  }
+  if (/SSH_SESSION_LIMIT/i.test(raw)) {
+    return t("sshFallback.errSessionLimit");
+  }
+  if (/SSH_FALLBACK_UNSUPPORTED/i.test(raw)) {
+    return t("sshFallback.errUnsupported");
+  }
+  if (/SSH_CHANNEL_FAILED|SSH_PTY_FAILED|SSH_SHELL_FAILED/i.test(raw)) {
+    return t("sshFallback.errChannelFailed");
+  }
+  if (/SSH_CONFIG_INVALID/i.test(raw)) {
+    if (/password/i.test(raw)) return t("sshFallback.errPasswordRequired");
+    if (/private key/i.test(raw)) return t("sshFallback.errPrivateKeyRequired");
+    return t("sshFallback.errConfigInvalid");
   }
 
   // 6. General Cloud API, Update, Network & Timeout Errors

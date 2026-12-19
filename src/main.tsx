@@ -9,6 +9,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { I18nProvider, useI18n } from "./i18n";
 import { initThemeOnBoot } from "./theme/themeEngine";
 import { installGlobalFrontendDiagHooks } from "./utils/diagLogger";
+import { scheduleHotUiHealthConfirmation } from "./utils/hotUiWatchdog";
 import "./ui.css";
 import "./styles.css";
 import "./workspace.css";
@@ -72,49 +73,49 @@ async function mountApp() {
 
   if (typeof window !== "undefined") {
     const hotVer = window.__KUKU_ACTIVE_HOT_UI_VERSION__;
-    window.requestAnimationFrame(() => {
-      window.setTimeout(() => {
-        if (!window.__KUKU_HOT_UI_FATAL__ && rootEl && rootEl.childElementCount > 0) {
-          if (hotVer) {
-            window.__KUKU_HOT_UI_CONFIRMED__ = true;
-            window.__KUKU_CLEAR_HOT_UI_WATCHDOG__?.();
-            void confirmHotUiHealthy(hotVer)
-              .then(() => {
-                try {
-                  const pendingHotVer = window.localStorage.getItem("kuku_pending_ui_hot_toast_ver");
-                  window.localStorage.removeItem("kuku_pending_ui_hot_toast_ver");
-                  if (
-                    pendingHotVer &&
-                    pendingHotVer.replace(/^v/i, "") === hotVer.replace(/^v/i, "")
-                  ) {
-                    window.sessionStorage.setItem("kuku_verified_ui_hot_toast_ver", pendingHotVer);
-                    window.dispatchEvent(
-                      new CustomEvent("kuku:ui-hot-verified", {
-                        detail: { version: pendingHotVer },
-                      })
-                    );
-                  }
-                } catch {
-                  // ignore storage errors
+    scheduleHotUiHealthConfirmation({
+      isFatal: () => Boolean(window.__KUKU_HOT_UI_FATAL__),
+      hasMountedDom: () => Boolean(rootEl && rootEl.childElementCount > 0),
+      onConfirm: () => {
+        if (hotVer) {
+          window.__KUKU_HOT_UI_CONFIRMED__ = true;
+          window.__KUKU_CLEAR_HOT_UI_WATCHDOG__?.();
+          void confirmHotUiHealthy(hotVer)
+            .then(() => {
+              try {
+                const pendingHotVer = window.localStorage.getItem("kuku_pending_ui_hot_toast_ver");
+                window.localStorage.removeItem("kuku_pending_ui_hot_toast_ver");
+                if (
+                  pendingHotVer &&
+                  pendingHotVer.replace(/^v/i, "") === hotVer.replace(/^v/i, "")
+                ) {
+                  window.sessionStorage.setItem("kuku_verified_ui_hot_toast_ver", pendingHotVer);
+                  window.dispatchEvent(
+                    new CustomEvent("kuku:ui-hot-verified", {
+                      detail: { version: pendingHotVer },
+                    })
+                  );
                 }
-              })
-              .catch(() => {
-                try {
-                  window.localStorage.removeItem("kuku_pending_ui_hot_toast_ver");
-                } catch {
-                  // ignore storage errors
-                }
-              });
-          } else {
-            try {
-              window.localStorage.removeItem("kuku_pending_ui_hot_toast_ver");
-            } catch {
-              // ignore storage errors
-            }
+              } catch {
+                // ignore storage errors
+              }
+            })
+            .catch(() => {
+              try {
+                window.localStorage.removeItem("kuku_pending_ui_hot_toast_ver");
+              } catch {
+                // ignore storage errors
+              }
+            });
+        } else {
+          try {
+            window.localStorage.removeItem("kuku_pending_ui_hot_toast_ver");
+          } catch {
+            // ignore storage errors
           }
-          void confirmAppBootHealthy().catch(() => {});
         }
-      }, 150);
+        void confirmAppBootHealthy().catch(() => {});
+      },
     });
   }
 }

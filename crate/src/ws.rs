@@ -880,14 +880,9 @@ pub fn tune_loopback_frame_socket(stream: &TcpStream) {
     }
 }
 
-pub(crate) fn configure_low_latency_tcp(stream: &TcpStream) {
-    let _ = stream.set_nodelay(true);
-    let sock_ref = socket2::SockRef::from(stream);
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
-        let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
-    }
+/// Sets `TCP_NOTSENT_LOWAT` on supported Unix/Apple/Linux/Android targets to cap queued
+/// unsent kernel bytes and eliminate relay bufferbloat.
+pub fn apply_tcp_notsent_lowat(stream: &TcpStream, lowat_bytes: usize) {
     #[cfg(any(
         target_os = "linux",
         target_os = "android",
@@ -900,7 +895,7 @@ pub(crate) fn configure_low_latency_tcp(stream: &TcpStream) {
         const KUKU_TCP_NOTSENT_LOWAT: libc::c_int = 0x201;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         const KUKU_TCP_NOTSENT_LOWAT: libc::c_int = 25;
-        let lowat: libc::c_int = 128 * 1024;
+        let lowat = lowat_bytes.clamp(4096, i32::MAX as usize) as libc::c_int;
         unsafe {
             let _ = libc::setsockopt(
                 stream.as_raw_fd(),
@@ -911,6 +906,33 @@ pub(crate) fn configure_low_latency_tcp(stream: &TcpStream) {
             );
         }
     }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
+    let _ = (stream, lowat_bytes);
+}
+
+pub(crate) fn configure_low_latency_tcp(stream: &TcpStream) {
+    configure_low_latency_tcp_for_mode(stream, false);
+}
+
+pub(crate) fn configure_low_latency_tcp_for_mode(stream: &TcpStream, is_relay: bool) {
+    let _ = stream.set_nodelay(true);
+    let sock_ref = socket2::SockRef::from(stream);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let buf_bytes = if is_relay {
+            512 * 1024
+        } else {
+            4 * 1024 * 1024
+        };
+        let _ = sock_ref.set_send_buffer_size(buf_bytes);
+        let _ = sock_ref.set_recv_buffer_size(buf_bytes);
+    }
+    apply_tcp_notsent_lowat(stream, if is_relay { 64 * 1024 } else { 128 * 1024 });
     if !crate::p2p_config::is_relay_dscp_disabled() {
         let _ = sock_ref.set_tos_v4(0x88); // DSCP AF41 low-latency WMM AC_VI queue
     }
@@ -989,7 +1011,7 @@ async fn connect_v6_fallback_os(sock_addr: SocketAddr) -> io::Result<TcpStream> 
 
 const ECMP_RACE_WIDTH_WAN: usize = 2;
 const ECMP_RACE_WIDTH_LAN: usize = 1;
-const ECMP_FAST_PATH_TARGET: Duration = Duration::from_millis(15);
+const ECMP_RERACE_FLOOR: Duration = Duration::from_millis(95);
 const ECMP_RERACE_CEILING: Duration = Duration::from_millis(180);
 
 struct RacedSocketGuard<T, F: FnOnce(T)> {
@@ -1110,13 +1132,15 @@ where
     };
 
     let (winner1_guard, rtt1) = run_round(0).await?;
+    // Only run Round-2 ECMP re-race when Round-1 RTT looks abnormally slow (`> fast_target` .. `180ms`)
+    // instead of wasting +15..75ms & extra SYNs on every normal fast link.
     if rtt1 <= fast_target || rtt1 >= ECMP_RERACE_CEILING {
         return Ok((winner1_guard.take(), rtt1));
     }
 
     let rerace_budget = rtt1
         .saturating_sub(Duration::from_millis(3))
-        .clamp(fast_target, Duration::from_millis(75));
+        .clamp(Duration::from_millis(15), Duration::from_millis(35));
     match tokio::time::timeout(rerace_budget, run_round(width)).await {
         Ok(Ok((winner2_guard, rtt2))) if rtt2 < rtt1 => {
             drop(winner1_guard);
@@ -1265,7 +1289,7 @@ async fn connect_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpStream> 
     let width = ecmp_race_width_for_ip(&sock_addr.ip());
     let (stream, _) = ecmp_race_with_dialer(
         width,
-        ECMP_FAST_PATH_TARGET,
+        ECMP_RERACE_FLOOR,
         move |_| connect_single_tuned_tcp_addr(sock_addr),
         abort_losing_tcp_stream,
     )

@@ -18,6 +18,7 @@ const assert: NodeAssertStrict = (
 ).default;
 
 import {
+  type ActiveVideoCodecKind,
   getMaxInFlightHwDecodes,
   HardwareH264StreamDecoder,
   LIVE_H264_PACKET_MAGIC,
@@ -73,15 +74,23 @@ function installWebCodecsMock() {
     public state: CodecState = "unconfigured";
     public decodeQueueSize = 0;
     public fedChunks: MockDecodedChunkRecord[] = [];
+    public lastConfig: VideoDecoderConfig | null = null;
     private outputCb: (vf: VideoFrame) => void;
+    private errorCb: (err: DOMException) => void;
     private queueTs: number[] = [];
 
     constructor(init: VideoDecoderInit) {
       this.outputCb = init.output;
+      this.errorCb = init.error;
       instances.push(this);
     }
 
-    configure(_config: VideoDecoderConfig): void {
+    triggerError(err: Error): void {
+      this.errorCb(err as unknown as DOMException);
+    }
+
+    configure(config: VideoDecoderConfig): void {
+      this.lastConfig = config;
       this.state = "configured";
     }
 
@@ -561,6 +570,154 @@ await describe("HardwareH264StreamDecoder", async () => {
           value: prevChunk,
         });
       }
+    }
+  });
+
+  await it("decodes AV1 (flags = 1 | 8) without description and emits onActiveCodecChange('av1')", () => {
+    const mock = installWebCodecsMock();
+    try {
+      const av1Obu = [0x12, 0x00, 0x0a, 0x0f, 0xaa, 0xbb, 0xcc];
+      const buf = new ArrayBuffer(20 + av1Obu.length);
+      const dv = new DataView(buf);
+      dv.setUint32(0, LIVE_H264_PACKET_MAGIC, true);
+      dv.setUint32(4, 1920, true);
+      dv.setUint32(8, 1080, true);
+      dv.setUint32(12, 1, true);
+      dv.setUint32(16, 1 | 8, true); // keyframe + AV1
+      new Uint8Array(buf, 20).set(av1Obu);
+
+      const emittedCodecs: ActiveVideoCodecKind[] = [];
+      const decoder = new HardwareH264StreamDecoder(
+        "avc1.42e028",
+        (vf) => vf.close(),
+        () => {},
+        () => {},
+        "prefer-hardware",
+        null,
+        undefined,
+        {
+          av1Codec: "av01.0.08M.08",
+          onActiveCodecChange: (codec) => emittedCodecs.push(codec),
+        }
+      );
+
+      decoder.decodePacket(buf);
+      assert.equal(mock.instances.length, 1);
+      const dec = mock.instances[0];
+      assert.ok(dec.lastConfig?.codec.startsWith("av01."), `expected av01.* codec, got ${dec.lastConfig?.codec}`);
+      assert.equal(dec.lastConfig?.description, undefined, "AV1 must not attach avcC/hvcC description");
+      assert.equal(dec.fedChunks.length, 1);
+      assert.equal(dec.fedChunks[0].type, "key");
+      assert.deepEqual(Array.from(dec.fedChunks[0].bytes), av1Obu);
+
+      dec.emitNextOutput();
+      assert.deepEqual(emittedCodecs, ["av1"]);
+      decoder.dispose();
+    } finally {
+      mock.restore();
+    }
+  });
+
+  await it("decodes VP9 (flags = 1 | 16) without description and emits onActiveCodecChange('vp9')", () => {
+    const mock = installWebCodecsMock();
+    try {
+      const vp9Payload = [0x82, 0x49, 0x83, 0x42, 0x00, 0x77, 0x88];
+      const buf = new ArrayBuffer(20 + vp9Payload.length);
+      const dv = new DataView(buf);
+      dv.setUint32(0, LIVE_H264_PACKET_MAGIC, true);
+      dv.setUint32(4, 1920, true);
+      dv.setUint32(8, 1080, true);
+      dv.setUint32(12, 1, true);
+      dv.setUint32(16, 1 | 16, true); // keyframe + VP9
+      new Uint8Array(buf, 20).set(vp9Payload);
+
+      const emittedCodecs: ActiveVideoCodecKind[] = [];
+      const decoder = new HardwareH264StreamDecoder(
+        "avc1.42e028",
+        (vf) => vf.close(),
+        () => {},
+        () => {},
+        "prefer-hardware",
+        null,
+        undefined,
+        {
+          vp9Codec: "vp09.00.31.08",
+          onActiveCodecChange: (codec) => emittedCodecs.push(codec),
+        }
+      );
+
+      decoder.decodePacket(buf);
+      assert.equal(mock.instances.length, 1);
+      const dec = mock.instances[0];
+      assert.ok(dec.lastConfig?.codec.startsWith("vp09."), `expected vp09.* codec, got ${dec.lastConfig?.codec}`);
+      assert.equal(dec.lastConfig?.description, undefined, "VP9 must not attach avcC/hvcC description");
+      assert.equal(dec.fedChunks.length, 1);
+      assert.equal(dec.fedChunks[0].type, "key");
+      assert.deepEqual(Array.from(dec.fedChunks[0].bytes), vp9Payload);
+
+      dec.emitNextOutput();
+      assert.deepEqual(emittedCodecs, ["vp9"]);
+      decoder.dispose();
+    } finally {
+      mock.restore();
+    }
+  });
+
+  await it("reenableAltCodec('av1') clears av1Disabled so explicit re-selection decodes AV1 again", () => {
+    const mock = installWebCodecsMock();
+    try {
+      const av1Obu = [0x0a, 0x03, 0x01, 0x02, 0x03, 0x32, 0x02, 0xaa, 0xbb];
+      const makeAv1Pkt = (seq: number) => {
+        const buf = new ArrayBuffer(20 + av1Obu.length);
+        const dv = new DataView(buf);
+        dv.setUint32(0, LIVE_H264_PACKET_MAGIC, true);
+        dv.setUint32(4, 1920, true);
+        dv.setUint32(8, 1080, true);
+        dv.setUint32(12, seq, true);
+        dv.setUint32(16, 1 | 8, true); // keyframe + AV1
+        new Uint8Array(buf, 20).set(av1Obu);
+        return buf;
+      };
+      const fallbacks: string[] = [];
+      const emittedCodecs: ActiveVideoCodecKind[] = [];
+      const decoder = new HardwareH264StreamDecoder(
+        "avc1.42e028",
+        (vf) => vf.close(),
+        () => {},
+        () => {},
+        "prefer-hardware",
+        null,
+        undefined,
+        {
+          av1Codec: "av01.0.08M.08",
+          onActiveCodecChange: (codec) => emittedCodecs.push(codec),
+          onCodecFallback: (kind) => fallbacks.push(kind),
+        }
+      );
+
+      decoder.decodePacket(makeAv1Pkt(1));
+      assert.equal(mock.instances.length, 1);
+      // Trigger two AV1 decoder errors to demote AV1.
+      mock.instances[0].triggerError(new Error("av1 decode fail 1"));
+      decoder.decodePacket(makeAv1Pkt(2));
+      mock.instances[1].triggerError(new Error("av1 decode fail 2"));
+      assert.deepEqual(fallbacks, ["av1"]);
+
+      // Demoted AV1 frame triggers fallback callback without spinning up a decoder.
+      const instancesBefore = mock.instances.length;
+      decoder.decodePacket(makeAv1Pkt(3));
+      assert.equal(mock.instances.length, instancesBefore);
+
+      // Re-enabling AV1 clears the demotion and decodes normally again.
+      decoder.reenableAltCodec("av1");
+      decoder.resetForResubscribe();
+      decoder.decodePacket(makeAv1Pkt(4));
+      assert.equal(mock.instances.length, instancesBefore + 1);
+      mock.instances[mock.instances.length - 1].emitNextOutput();
+      assert.deepEqual(emittedCodecs, ["av1"]);
+      decoder.dispose();
+    } finally {
+      mock.restore();
     }
   });
 });

@@ -24,6 +24,7 @@ import type {
 } from "../types/remote";
 import type { DesktopTouchMode } from "../utils/kukuDesktopInput";
 import type { StageScaleMode } from "../utils/stageViewportEngine";
+import type { PreferredVideoCodec } from "../utils/stageViewportPreferences";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
   formatCleanPeerAddr,
@@ -124,6 +125,9 @@ interface MobileControlCenterProps {
   onTogglePreferYuv444?: () => void;
   dataSaver?: boolean;
   onToggleDataSaver?: () => void;
+  preferredCodec?: PreferredVideoCodec;
+  supportedCodecs?: { h264: boolean; hevc: boolean; av1: boolean; vp9: boolean };
+  onChangePreferredCodec?: (codec: PreferredVideoCodec) => void;
   mobileNative1To1Zoom?: number;
   isMobileNative1To1?: boolean;
   onToggleMobileNative1To1?: () => void;
@@ -440,6 +444,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     onTogglePreferYuv444,
     dataSaver = false,
     onToggleDataSaver,
+    preferredCodec = "auto",
+    supportedCodecs,
+    onChangePreferredCodec,
     mobileNative1To1Zoom = 1,
     isMobileNative1To1 = false,
     onToggleMobileNative1To1,
@@ -2346,6 +2353,91 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     </div>
                     <div style={{ fontSize: 11.5, color: "var(--muted-foreground)", lineHeight: 1.4 }}>
                       {supportsYuv444 ? t("stage.yuv444Hint") : t("stage.yuv444UnsupportedHint")}
+                    </div>
+                  </div>
+                );
+              })()}
+              {onChangePreferredCodec && (() => {
+                const codecSupport = supportedCodecs ?? {
+                  h264: true,
+                  hevc: true,
+                  av1: false,
+                  vp9: false,
+                };
+                const codecOptions: Array<{
+                  value: PreferredVideoCodec;
+                  label: string;
+                  supported: boolean;
+                }> = [
+                  { value: "auto", label: t("stage.videoCodecAuto"), supported: true },
+                  { value: "h264", label: t("stage.videoCodecH264"), supported: true },
+                  {
+                    value: "hevc",
+                    label: t("stage.videoCodecHevc"),
+                    supported: codecSupport.hevc,
+                  },
+                  {
+                    value: "av1",
+                    label: t("stage.videoCodecAv1"),
+                    supported: codecSupport.av1,
+                  },
+                  {
+                    value: "vp9",
+                    label: t("stage.videoCodecVp9"),
+                    supported: codecSupport.vp9,
+                  },
+                ];
+                const hasUnsupported = codecOptions.some((opt) => !opt.supported);
+                return (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 6,
+                      padding: "10px 12px",
+                      borderRadius: 12,
+                      border: "1px solid var(--border)",
+                      background: "var(--background)",
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontSize: 13,
+                        fontWeight: 600,
+                        color: "var(--foreground)",
+                      }}
+                    >
+                      {t("stage.videoCodecLabel")}
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {codecOptions.map((opt) => {
+                        const selected = preferredCodec === opt.value;
+                        return (
+                          <Button
+                            key={opt.value}
+                            type="button"
+                            size="xs"
+                            variant={selected ? "default" : "outline"}
+                            disabled={!opt.supported}
+                            aria-pressed={selected}
+                            style={!opt.supported ? { opacity: 0.48 } : undefined}
+                            onClick={() => onChangePreferredCodec(opt.value)}
+                          >
+                            {opt.label}
+                          </Button>
+                        );
+                      })}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: "var(--muted-foreground)",
+                        lineHeight: 1.4,
+                      }}
+                    >
+                      {hasUnsupported
+                        ? t("stage.videoCodecUnsupportedHint")
+                        : t("stage.videoCodecAutoHint")}
                     </div>
                   </div>
                 );

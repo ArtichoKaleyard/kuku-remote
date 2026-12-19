@@ -11,6 +11,7 @@ default = ["role-controller", "role-agent", "cloud"]
 cloud = ["kuku-remote/cloud"]
 role-controller = []
 role-agent = []
+ssh-fallback = ["kuku-remote/ssh-fallback"]
 community-build = []
 community-unrestricted-mobile-host = ["community-build"]
 

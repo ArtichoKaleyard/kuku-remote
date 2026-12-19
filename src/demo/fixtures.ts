@@ -622,6 +622,8 @@ export function demoAgentStatus(): AgentHostStatusView {
     external_wan_port: 0,
     enable_local_upnp: true,
     upnp_mapped_addr: null,
+    mobile_antifraud_required: false,
+    observed_client_country: null,
   };
 }
 

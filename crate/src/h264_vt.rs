@@ -2030,6 +2030,217 @@ pub(crate) fn normalize_mf_h264_annex_b(
     normalize_mf_h264_annex_b_with_clean_point(raw, cached_sps, cached_pps, false)
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn hevc_annex_b_scan(raw: &[u8]) -> (bool, bool, bool) {
+    let mut has_vps = false;
+    let mut has_sps = false;
+    let mut has_idr = false;
+    let mut i = 0usize;
+    let len = raw.len();
+    while i + 3 <= len {
+        let sc_len = if i + 4 <= len && raw[i..i + 4] == [0, 0, 0, 1] {
+            4
+        } else if raw[i..i + 3] == [0, 0, 1] {
+            3
+        } else {
+            0
+        };
+        if sc_len > 0 {
+            let nal_pos = i + sc_len;
+            if nal_pos + 1 < len {
+                let nt = (raw[nal_pos] >> 1) & 0x3f;
+                match nt {
+                    32 => has_vps = true,
+                    33 => has_sps = true,
+                    19..=21 => has_idr = true,
+                    _ => {}
+                }
+            }
+            i = nal_pos;
+        } else {
+            i += 1;
+        }
+    }
+    (has_vps, has_sps, has_idr)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn extract_hevc_param_sets_annex_b(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let len = raw.len();
+    let mut cur_start: Option<usize> = None;
+    let mut push_nal = |nal: &[u8]| {
+        if nal.len() >= 2 {
+            let nt = (nal[0] >> 1) & 0x3f;
+            if matches!(nt, 32..=34) {
+                let trimmed = trim_trailing_rbsp_zeroes(nal);
+                if !trimmed.is_empty() {
+                    out.extend_from_slice(&[0, 0, 0, 1]);
+                    out.extend_from_slice(trimmed);
+                }
+            }
+        }
+    };
+    while i + 3 <= len {
+        let sc_len = if i + 4 <= len && raw[i..i + 4] == [0, 0, 0, 1] {
+            4
+        } else if raw[i..i + 3] == [0, 0, 1] {
+            3
+        } else {
+            0
+        };
+        if sc_len > 0 {
+            if let Some(s) = cur_start
+                && s < i
+            {
+                push_nal(&raw[s..i]);
+            }
+            cur_start = Some(i + sc_len);
+            i += sc_len;
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(s) = cur_start
+        && s < len
+    {
+        push_nal(&raw[s..len]);
+    }
+    out
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn normalize_mf_hevc_annex_b_with_clean_point(
+    raw: &[u8],
+    cached_seq_header: &mut Vec<u8>,
+    clean_pt: bool,
+) -> Option<(Vec<u8>, bool)> {
+    if raw.is_empty() {
+        return None;
+    }
+    let (has_vps, has_sps, has_idr) = hevc_annex_b_scan(raw);
+    if has_vps && has_sps {
+        let extracted = extract_hevc_param_sets_annex_b(raw);
+        if !extracted.is_empty() {
+            *cached_seq_header = extracted;
+        }
+    }
+    let is_kf = clean_pt || has_idr || (has_vps && has_sps);
+    if is_kf && (!has_vps || !has_sps) && !cached_seq_header.is_empty() {
+        let mut out = Vec::with_capacity(cached_seq_header.len() + raw.len());
+        out.extend_from_slice(cached_seq_header);
+        out.extend_from_slice(raw);
+        return Some((out, true));
+    }
+    Some((raw.to_vec(), is_kf))
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn av1_has_seq_header_obu(raw: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let header = raw[pos];
+        let obu_type = (header >> 3) & 0x0f;
+        let has_extension = (header & 0x04) != 0;
+        let has_size_field = (header & 0x02) != 0;
+        pos += 1;
+        if has_extension {
+            if pos >= raw.len() {
+                break;
+            }
+            pos += 1;
+        }
+        if obu_type == 1 {
+            return true;
+        }
+        if !has_size_field {
+            break;
+        }
+        let mut size: u64 = 0;
+        let mut shift = 0u32;
+        let mut ok = false;
+        while pos < raw.len() && shift < 56 {
+            let b = raw[pos];
+            pos += 1;
+            size |= u64::from(b & 0x7f) << shift;
+            if (b & 0x80) == 0 {
+                ok = true;
+                break;
+            }
+            shift += 7;
+        }
+        if !ok {
+            break;
+        }
+        let Ok(step) = usize::try_from(size) else {
+            break;
+        };
+        let Some(next) = pos.checked_add(step) else {
+            break;
+        };
+        if next > raw.len() {
+            break;
+        }
+        pos = next;
+    }
+    false
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn normalize_mf_av1_with_clean_point(
+    raw: &[u8],
+    cached_seq_header: &[u8],
+    clean_pt: bool,
+) -> Option<(Vec<u8>, bool)> {
+    if raw.is_empty() {
+        return None;
+    }
+    let has_seq = av1_has_seq_header_obu(raw);
+    let is_kf = clean_pt || has_seq;
+    if is_kf && !has_seq && !cached_seq_header.is_empty() {
+        let mut out = Vec::with_capacity(cached_seq_header.len() + raw.len());
+        out.extend_from_slice(cached_seq_header);
+        out.extend_from_slice(raw);
+        return Some((out, true));
+    }
+    Some((raw.to_vec(), is_kf))
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_known_microsoft_sw_encoder_name(mft_name: &str) -> bool {
+    let lower = mft_name.trim().to_ascii_lowercase();
+    lower.starts_with("microsoft h264")
+        || lower.starts_with("microsoft h265")
+        || lower.starts_with("microsoft hevc")
+        || lower.contains("vp9videoextension")
+        || lower.contains("av1videoextension")
+        || lower.contains("h265videoextension")
+        || lower.contains("hevcvideoextension")
+        || lower.starts_with("wmvideo")
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn vp9_frame_is_keyframe(raw: &[u8]) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    let b = raw[0];
+    if (b >> 6) != 0b10 {
+        return false;
+    }
+    let profile_low = (b >> 5) & 1;
+    let profile_high = (b >> 4) & 1;
+    let profile = (profile_high << 1) | profile_low;
+    if profile == 3 {
+        let show_existing = (b >> 2) & 1;
+        show_existing == 0 && ((b >> 1) & 1) == 0
+    } else {
+        let show_existing = (b >> 3) & 1;
+        show_existing == 0 && ((b >> 2) & 1) == 0
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod macos_vt {
     use std::ffi::c_void;
@@ -2513,6 +2724,33 @@ mod macos_vt {
     impl VideoToolboxH264Encoder {
         pub const fn supports_hevc() -> bool {
             true
+        }
+
+        pub fn probe_supported_wire_codecs() -> Vec<kuku_proto::VideoFrameCodec> {
+            vec![
+                kuku_proto::VideoFrameCodec::HevcAnnexB,
+                kuku_proto::VideoFrameCodec::H264AnnexB,
+            ]
+        }
+
+        pub fn new_with_wire_codec_and_qp(
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_bps: u32,
+            target_codec: kuku_proto::VideoFrameCodec,
+            explicit_qp: Option<(u8, u8)>,
+        ) -> Result<Self, String> {
+            let prefer_hevc = matches!(target_codec, kuku_proto::VideoFrameCodec::HevcAnnexB);
+            Self::new_with_codec_and_qp(width, height, fps, bitrate_bps, prefer_hevc, explicit_qp)
+        }
+
+        pub fn wire_codec(&self) -> kuku_proto::VideoFrameCodec {
+            if self.is_hevc() {
+                kuku_proto::VideoFrameCodec::HevcAnnexB
+            } else {
+                kuku_proto::VideoFrameCodec::H264AnnexB
+            }
         }
 
         pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self, String> {
@@ -3458,9 +3696,22 @@ mod win_mf {
     /// Built-in Windows 10/11 synchronous H.264 encoder MFT (`mfh264enc.dll`).
     const CLSID_CMS_H264_ENCODER_MFT: GUID =
         GUID::from_u128(0x6ca50344_051a_4ded_9779_a43305165e35);
+    /// Standard Media Foundation compressed video subtype GUIDs.
+    const MF_SUBTYPE_HEVC: GUID = GUID::from_u128(0x43564548_0000_0010_8000_00aa00389b71);
+    const MF_SUBTYPE_AV1: GUID = GUID::from_u128(0x31305641_0000_0010_8000_00aa00389b71);
+    const MF_SUBTYPE_VP90: GUID = GUID::from_u128(0x30395056_0000_0010_8000_00aa00389b71);
     /// `eAVEncH264VProfile_Main` (`77`) and `eAVEncH264VProfile_High` (`100`).
     const H264_PROFILE_MAIN: u32 = 77;
     const H264_PROFILE_HIGH: u32 = 100;
+
+    fn mf_subtype_for_wire_codec(codec: kuku_proto::VideoFrameCodec) -> GUID {
+        match codec {
+            kuku_proto::VideoFrameCodec::HevcAnnexB => MF_SUBTYPE_HEVC,
+            kuku_proto::VideoFrameCodec::Av1 => MF_SUBTYPE_AV1,
+            kuku_proto::VideoFrameCodec::Vp9 => MF_SUBTYPE_VP90,
+            _ => MFVideoFormat_H264,
+        }
+    }
 
     fn make_variant_bool(val: bool) -> VARIANT {
         VARIANT {
@@ -3598,8 +3849,10 @@ mod win_mf {
         input_alloc_bytes: u32,
         strided_nv12_scratch: Vec<u8>,
         reusable_out_sample: Option<IMFSample>,
+        active_codec: kuku_proto::VideoFrameCodec,
         cached_sps: Vec<u8>,
         cached_pps: Vec<u8>,
+        cached_seq_header: Vec<u8>,
         pending_outputs: std::collections::VecDeque<(Vec<u8>, bool)>,
         staging_incomplete_au: Option<(Vec<u8>, bool, Option<i64>)>,
         last_output_pts_100ns: Option<i64>,
@@ -3681,8 +3934,10 @@ mod win_mf {
 
         unsafe fn cache_sequence_header_from_media_type(
             mt: &IMFMediaType,
+            codec: kuku_proto::VideoFrameCodec,
             cached_sps: &mut Vec<u8>,
             cached_pps: &mut Vec<u8>,
+            cached_seq_header: &mut Vec<u8>,
         ) {
             let mut blob_ptr: *mut u8 = ptr::null_mut();
             let mut blob_len: u32 = 0;
@@ -3693,7 +3948,12 @@ mod win_mf {
                 {
                     if !blob_ptr.is_null() && blob_len > 0 {
                         let slice = std::slice::from_raw_parts(blob_ptr, blob_len as usize);
-                        super::extract_sps_pps_from_annex_b(slice, cached_sps, cached_pps);
+                        if codec == kuku_proto::VideoFrameCodec::H264AnnexB {
+                            super::extract_sps_pps_from_annex_b(slice, cached_sps, cached_pps);
+                        } else {
+                            cached_seq_header.clear();
+                            cached_seq_header.extend_from_slice(slice);
+                        }
                     }
                     if !blob_ptr.is_null() {
                         CoTaskMemFree(Some(blob_ptr.cast_const().cast()));
@@ -3782,9 +4042,14 @@ mod win_mf {
                 // of 2K/3K+ IDRs never starve into macroblock mosaic, while capping <= 6.0 MB keeps
                 // single access units strictly below the 8 MiB relay WebSocket frame ceiling.
                 let vbv_bytes = if is_hw_mft {
-                    (bps_clamped / 6)
-                        .max(min_idr_bytes)
-                        .clamp(256 * 1024, 6_000_000)
+                    if bps_clamped <= 8_000_000 {
+                        // Narrowband 3M–8M relay VBV: tighten burst buffer to keep Frame-0 IDR compact.
+                        (bps_clamped / 8).clamp(96 * 1024, 1_200_000)
+                    } else {
+                        (bps_clamped / 6)
+                            .max(min_idr_bytes)
+                            .clamp(256 * 1024, 6_000_000)
+                    }
                 } else {
                     (bps_clamped / 16).clamp(128 * 1024, 2_500_000)
                 };
@@ -3814,12 +4079,14 @@ mod win_mf {
             }
         }
 
+        #[allow(clippy::too_many_arguments)]
         unsafe fn apply_low_latency_props(
             api: &ICodecAPI,
             dims: (u32, u32),
             bps_clamped: u32,
             is_hw_mft: bool,
             chosen_prof: u32,
+            target_codec: kuku_proto::VideoFrameCodec,
             explicit_qp: Option<(u32, u32)>,
             qp_state: &mut (u32, u32),
         ) {
@@ -3844,10 +4111,12 @@ mod win_mf {
                 let is_original_sw = !is_hw_mft && explicit_qp.is_some_and(|(qmin, _)| qmin <= 10);
                 let is_high_clarity_sw =
                     !is_hw_mft && (is_original_sw || explicit_qp.is_some_and(|(qmin, _)| qmin <= 14));
-                if (is_hw_mft || is_high_clarity_sw) && chosen_prof >= H264_PROFILE_MAIN {
-                    let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &v_true);
-                } else if !is_hw_mft {
-                    let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &v_false);
+                if target_codec == kuku_proto::VideoFrameCodec::H264AnnexB {
+                    if (is_hw_mft || is_high_clarity_sw) && chosen_prof >= H264_PROFILE_MAIN {
+                        let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &v_true);
+                    } else if !is_hw_mft {
+                        let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &v_false);
+                    }
                 }
 
                 // QualityVsSpeed=15 on GPU MFTs (AMF/NVENC/QSV) keeps High-profile CABAC sharp
@@ -3949,7 +4218,43 @@ mod win_mf {
             let prefer_hw = crate::net_profile::active_network_profile().win_prefer_hw_mft
                 && !is_win_async_mft_in_cooldown();
             let mapped_qp = explicit_qp.map(|(qmin, qmax)| (u32::from(qmin), u32::from(qmax)));
-            Self::new_internal(width, height, fps, bitrate_bps, prefer_hw, mapped_qp)
+            Self::new_internal_with_codec(
+                width,
+                height,
+                fps,
+                bitrate_bps,
+                prefer_hw,
+                mapped_qp,
+                kuku_proto::VideoFrameCodec::H264AnnexB,
+            )
+        }
+
+        pub fn new_with_wire_codec_and_qp(
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_bps: u32,
+            target_codec: kuku_proto::VideoFrameCodec,
+            explicit_qp: Option<(u8, u8)>,
+        ) -> Result<Self, String> {
+            let normalized_target = match target_codec {
+                kuku_proto::VideoFrameCodec::HevcAnnexB
+                | kuku_proto::VideoFrameCodec::Av1
+                | kuku_proto::VideoFrameCodec::Vp9 => target_codec,
+                _ => kuku_proto::VideoFrameCodec::H264AnnexB,
+            };
+            let prefer_hw = crate::net_profile::active_network_profile().win_prefer_hw_mft
+                && !is_win_async_mft_in_cooldown();
+            let mapped_qp = explicit_qp.map(|(qmin, qmax)| (u32::from(qmin), u32::from(qmax)));
+            Self::new_internal_with_codec(
+                width,
+                height,
+                fps,
+                bitrate_bps,
+                prefer_hw,
+                mapped_qp,
+                normalized_target,
+            )
         }
 
         pub(crate) fn new_with_codec_qp_and_tag(
@@ -3964,13 +4269,14 @@ mod win_mf {
             Self::new_with_codec_and_qp(width, height, fps, bitrate_bps, prefer_hevc, explicit_qp)
         }
 
-        fn new_internal(
+        fn new_internal_with_codec(
             width: u32,
             height: u32,
             fps: u32,
             bitrate_bps: u32,
             prefer_hw_mft: bool,
             explicit_qp_bounds: Option<(u32, u32)>,
+            target_codec: kuku_proto::VideoFrameCodec,
         ) -> Result<Self, String> {
             struct InitializedMftConfig {
                 codec_api: Option<ICodecAPI>,
@@ -3999,6 +4305,20 @@ mod win_mf {
                 mft_name: String,
                 cfg: InitializedMftConfig,
             }
+
+            let target_is_h264 = target_codec == kuku_proto::VideoFrameCodec::H264AnnexB;
+            if !target_is_h264 && !prefer_hw_mft {
+                return Self::new_internal_with_codec(
+                    width,
+                    height,
+                    fps,
+                    bitrate_bps,
+                    false,
+                    explicit_qp_bounds,
+                    kuku_proto::VideoFrameCodec::H264AnnexB,
+                );
+            }
+            let target_subtype = mf_subtype_for_wire_codec(target_codec);
 
             let orig_even_w = (width & !1).max(16);
             let orig_even_h = (height & !1).max(16);
@@ -4049,7 +4369,8 @@ mod win_mf {
                             (w_px, h_px),
                             eff_bps,
                             is_hw,
-                            H264_PROFILE_HIGH,
+                            if target_is_h264 { H264_PROFILE_HIGH } else { 0 },
+                            target_codec,
                             explicit_qp_bounds,
                             &mut qp_state,
                         );
@@ -4064,7 +4385,7 @@ mod win_mf {
                         .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
                         .map_err(|e| e.to_string())?;
                     out_type
-                        .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+                        .SetGUID(&MF_MT_SUBTYPE, &target_subtype)
                         .map_err(|e| e.to_string())?;
                     out_type
                         .SetUINT32(&MF_MT_AVG_BITRATE, eff_bps)
@@ -4106,41 +4427,90 @@ mod win_mf {
                             fps_cand_len += 1;
                         }
                     }
-                    // Prefer High (`100`) -> Main (`77`) -> Baseline (`66`) on GPU MFTs and
-                    // high-clarity (`raw_qmin <= 14`) CPU MFTs for CABAC ClearType sharpness (`0` B-frames),
-                    // while preferring Baseline (`CAVLC`) on low-bitrate CPU fallback (`!is_hw`).
+                    // Prefer High (`100`) -> Main (`77`) -> Baseline (`66`) on H.264 GPU MFTs;
+                    // for HEVC try Main (`1`) then omitted; for AV1/VP9 omit `MF_MT_MPEG2_PROFILE`.
                     let mut out_type_ok = false;
-                    let base_prof = eAVEncH264VProfile_Base.0 as u32;
-                    let mut chosen_prof = base_prof;
+                    let mut chosen_prof = 0u32;
                     let mut accepted_fps = nominal_mft_fps;
-                    let is_high_clarity_sw =
-                        !is_hw && explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 14);
-                    let prof_order: [u32; 3] = if is_hw || is_high_clarity_sw {
-                        [H264_PROFILE_HIGH, H264_PROFILE_MAIN, base_prof]
-                    } else {
-                        [base_prof, H264_PROFILE_MAIN, H264_PROFILE_HIGH]
-                    };
-                    'out_attempt: for strip_aperture in [false, true] {
-                        if strip_aperture {
-                            Self::strip_optional_layout_attrs(&out_type);
+                    match target_codec {
+                        kuku_proto::VideoFrameCodec::H264AnnexB => {
+                            let base_prof = eAVEncH264VProfile_Base.0 as u32;
+                            chosen_prof = base_prof;
+                            let is_high_clarity_sw =
+                                !is_hw && explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 14);
+                            let prof_order: [u32; 3] = if is_hw || is_high_clarity_sw {
+                                [H264_PROFILE_HIGH, H264_PROFILE_MAIN, base_prof]
+                            } else {
+                                [base_prof, H264_PROFILE_MAIN, H264_PROFILE_HIGH]
+                            };
+                            'out_attempt: for strip_aperture in [false, true] {
+                                if strip_aperture {
+                                    Self::strip_optional_layout_attrs(&out_type);
+                                }
+                                for &prof_idc in &prof_order {
+                                    let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, prof_idc);
+                                    for &try_fps in &fps_candidates[..fps_cand_len] {
+                                        let try_rate_packed = (u64::from(try_fps) << 32) | 1u64;
+                                        let _ = out_type.SetUINT64(&MF_MT_FRAME_RATE, try_rate_packed);
+                                        if mft.SetOutputType(0, &out_type, 0).is_ok() {
+                                            chosen_prof = prof_idc;
+                                            accepted_fps = try_fps;
+                                            out_type_ok = true;
+                                            break 'out_attempt;
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        for &prof_idc in &prof_order {
-                            let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, prof_idc);
-                            for &try_fps in &fps_candidates[..fps_cand_len] {
-                                let try_rate_packed = (u64::from(try_fps) << 32) | 1u64;
-                                let _ = out_type.SetUINT64(&MF_MT_FRAME_RATE, try_rate_packed);
-                                if mft.SetOutputType(0, &out_type, 0).is_ok() {
-                                    chosen_prof = prof_idc;
-                                    accepted_fps = try_fps;
-                                    out_type_ok = true;
-                                    break 'out_attempt;
+                        kuku_proto::VideoFrameCodec::HevcAnnexB => {
+                            'out_attempt_hevc: for strip_aperture in [false, true] {
+                                if strip_aperture {
+                                    Self::strip_optional_layout_attrs(&out_type);
+                                }
+                                for prof_opt in [Some(1u32), None] {
+                                    match prof_opt {
+                                        Some(p) => {
+                                            let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, p);
+                                        }
+                                        None => {
+                                            let _ = out_type.DeleteItem(&MF_MT_MPEG2_PROFILE);
+                                        }
+                                    }
+                                    for &try_fps in &fps_candidates[..fps_cand_len] {
+                                        let try_rate_packed = (u64::from(try_fps) << 32) | 1u64;
+                                        let _ = out_type.SetUINT64(&MF_MT_FRAME_RATE, try_rate_packed);
+                                        if mft.SetOutputType(0, &out_type, 0).is_ok() {
+                                            chosen_prof = prof_opt.unwrap_or(0);
+                                            accepted_fps = try_fps;
+                                            out_type_ok = true;
+                                            break 'out_attempt_hevc;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            let _ = out_type.DeleteItem(&MF_MT_MPEG2_PROFILE);
+                            'out_attempt_other: for strip_aperture in [false, true] {
+                                if strip_aperture {
+                                    Self::strip_optional_layout_attrs(&out_type);
+                                }
+                                for &try_fps in &fps_candidates[..fps_cand_len] {
+                                    let try_rate_packed = (u64::from(try_fps) << 32) | 1u64;
+                                    let _ = out_type.SetUINT64(&MF_MT_FRAME_RATE, try_rate_packed);
+                                    if mft.SetOutputType(0, &out_type, 0).is_ok() {
+                                        chosen_prof = 0;
+                                        accepted_fps = try_fps;
+                                        out_type_ok = true;
+                                        break 'out_attempt_other;
+                                    }
                                 }
                             }
                         }
                     }
                     if !out_type_ok {
                         return Err(format!(
-                            "MFT SetOutputType(H264 High/Main/Base {w_px}x{h_px}) failed"
+                            "MFT SetOutputType({target_codec:?} {w_px}x{h_px}) failed"
                         ));
                     }
 
@@ -4217,6 +4587,7 @@ mod win_mf {
                             eff_bps,
                             is_hw,
                             chosen_prof,
+                            target_codec,
                             explicit_qp_bounds,
                             &mut qp_state,
                         );
@@ -4289,7 +4660,7 @@ mod win_mf {
                 let desired_hw_fps = hw_nominal_mft_fps.min(144);
 
                 if prefer_hw_mft {
-                    match Self::enum_hw_or_sync_h264_mfts() {
+                    match Self::enumerate_mft_candidates(&target_subtype, !target_is_h264) {
                         Ok(candidates) => {
                             let cand_count = candidates.len();
                             for (idx, cand) in candidates.into_iter().enumerate() {
@@ -4468,10 +4839,25 @@ mod win_mf {
                         }
                         Err(e) => {
                             record_mft_warn_once(&format!(
-                                "windows MFT enum_hw_or_sync_h264_mfts failed ({orig_even_w}x{orig_even_h}): {e}; falling back to CPU MFT"
+                                "windows MFT enumerate_mft_candidates({target_codec:?}) failed ({orig_even_w}x{orig_even_h}): {e}"
                             ));
                         }
                     }
+                }
+
+                if selected.is_none() && !target_is_h264 {
+                    record_mft_warn_once(&format!(
+                        "windows hardware MFT unavailable for {target_codec:?} ({orig_even_w}x{orig_even_h}); falling back to H.264"
+                    ));
+                    return Self::new_internal_with_codec(
+                        width,
+                        height,
+                        fps,
+                        bitrate_bps,
+                        prefer_hw_mft,
+                        explicit_qp_bounds,
+                        kuku_proto::VideoFrameCodec::H264AnnexB,
+                    );
                 }
 
                 let SelectedMftInstance {
@@ -4728,6 +5114,7 @@ mod win_mf {
                 static LAST_LOGGED_WIN_ENC_SIG: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(0);
                 let enc_sig = (1u64 << 63)
+                    | (u64::from(target_codec as u8) << 52)
                     | (u64::from(used_2d_buffer) << 50)
                     | (u64::from(is_async_mft) << 49)
                     | (u64::from(is_sw_cpu_mft) << 48)
@@ -4741,7 +5128,7 @@ mod win_mf {
                         kuku_proto::DiagLevel::Info,
                         "video.encoder",
                         &format!(
-                            "windows MFT ready name=\"{mft_name}\" adapter=\"{adapter_name}\" hw_async={is_async_mft} sw_cpu={is_sw_cpu_mft} prof={chosen_prof} {even_w}x{even_h}@{accepted_fps}fps bps={eff_bps_clamped} in_buf={} pitch={initial_buf_pitch} cb_size={in_cb_size} align={in_cb_align}",
+                            "windows MFT ready codec={target_codec:?} name=\"{mft_name}\" adapter=\"{adapter_name}\" hw_async={is_async_mft} sw_cpu={is_sw_cpu_mft} prof={chosen_prof} {even_w}x{even_h}@{accepted_fps}fps bps={eff_bps_clamped} in_buf={} pitch={initial_buf_pitch} cb_size={in_cb_size} align={in_cb_align}",
                             if used_2d_buffer { "2d" } else { "1d" }
                         ),
                     );
@@ -4749,11 +5136,14 @@ mod win_mf {
 
                 let mut cached_sps = Vec::new();
                 let mut cached_pps = Vec::new();
+                let mut cached_seq_header = Vec::new();
                 if let Ok(cur_out) = transform.GetOutputCurrentType(0) {
                     Self::cache_sequence_header_from_media_type(
                         &cur_out,
+                        target_codec,
                         &mut cached_sps,
                         &mut cached_pps,
+                        &mut cached_seq_header,
                     );
                 }
 
@@ -4783,8 +5173,10 @@ mod win_mf {
                     input_alloc_bytes,
                     strided_nv12_scratch: Vec::new(),
                     reusable_out_sample,
+                    active_codec: target_codec,
                     cached_sps,
                     cached_pps,
+                    cached_seq_header,
                     pending_outputs: std::collections::VecDeque::with_capacity(8),
                     staging_incomplete_au: None,
                     last_output_pts_100ns: None,
@@ -4913,7 +5305,100 @@ mod win_mf {
             "Unknown MFT".into()
         }
 
-        unsafe fn enum_hw_or_sync_h264_mfts() -> Result<Vec<MftCandidateEntry>, String> {
+        /// ABI-frozen `MFT_ENUM_HARDWARE_URL_Attribute` GUID from Windows `mfapi.h`.
+        const MFT_ENUM_HARDWARE_URL_ATTR: GUID =
+            GUID::from_u128(0x2fb866ac_b078_4942_ab6c_003d05cda674);
+
+        unsafe fn is_genuine_hw_mft_activate(
+            act: &IMFActivate,
+            adapter_luid: Option<u64>,
+            clsid: Option<GUID>,
+            mft_name: &str,
+        ) -> bool {
+            use windows::Win32::Media::MediaFoundation::MFT_ENUM_ADAPTER_LUID;
+            if clsid == Some(CLSID_CMS_H264_ENCODER_MFT)
+                || super::is_known_microsoft_sw_encoder_name(mft_name)
+            {
+                return false;
+            }
+            adapter_luid.is_some()
+                || unsafe { act.GetUINT64(&MFT_ENUM_ADAPTER_LUID).is_ok() }
+                || unsafe { act.GetStringLength(&Self::MFT_ENUM_HARDWARE_URL_ATTR).is_ok() }
+        }
+
+        unsafe fn has_hw_mft_for_subtype(subtype: &GUID) -> bool {
+            use windows::Win32::Graphics::Dxgi::{
+                CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+            };
+            use windows::Win32::Media::MediaFoundation::{
+                MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+            };
+            let mut has_hw_adapter = false;
+            if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
+                let mut ad_idx = 0u32;
+                while let Ok(ad1) = unsafe { factory.EnumAdapters1(ad_idx) } {
+                    ad_idx += 1;
+                    if let Ok(desc) = unsafe { ad1.GetDesc1() }
+                        && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0
+                    {
+                        has_hw_adapter = true;
+                        break;
+                    }
+                }
+            }
+            if !has_hw_adapter {
+                return false;
+            }
+            let out_reg = MFT_REGISTER_TYPE_INFO {
+                guidMajorType: MFMediaType_Video,
+                guidSubtype: *subtype,
+            };
+            let flags = MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0);
+            let mut activates_ptr: *mut Option<IMFActivate> = ptr::null_mut();
+            let mut count: u32 = 0;
+            let res = unsafe {
+                MFTEnumEx(
+                    MFT_CATEGORY_VIDEO_ENCODER,
+                    flags,
+                    None,
+                    Some(&out_reg as *const MFT_REGISTER_TYPE_INFO),
+                    &mut activates_ptr,
+                    &mut count,
+                )
+            };
+            let mut found = false;
+            if res.is_ok() && !activates_ptr.is_null() {
+                unsafe {
+                    if count > 0 {
+                        let slice = std::slice::from_raw_parts_mut(activates_ptr, count as usize);
+                        for item in slice.iter_mut() {
+                            if let Some(act) = item.take() {
+                                if !found {
+                                    let clsid = act.GetGUID(&MFT_TRANSFORM_CLSID_Attribute).ok();
+                                    let mft_name = Self::read_activate_friendly_name(&act);
+                                    if Self::is_genuine_hw_mft_activate(&act, None, clsid, &mft_name)
+                                        && let Ok(mft) = act.ActivateObject::<IMFTransform>()
+                                    {
+                                        found = true;
+                                        if let Ok(sh) = mft.cast::<IMFShutdown>() {
+                                            let _ = sh.Shutdown();
+                                        }
+                                    }
+                                }
+                                let _ = act.ShutdownObject();
+                            }
+                        }
+                    }
+                    CoTaskMemFree(Some(activates_ptr.cast_const().cast()));
+                }
+            }
+            found
+        }
+
+        unsafe fn enumerate_mft_candidates(
+            subtype: &GUID,
+            hw_only: bool,
+        ) -> Result<Vec<MftCandidateEntry>, String> {
             use windows::Win32::Graphics::Dxgi::{
                 CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
             };
@@ -4972,15 +5457,19 @@ mod win_mf {
             }
             let out_reg = MFT_REGISTER_TYPE_INFO {
                 guidMajorType: MFMediaType_Video,
-                guidSubtype: MFVideoFormat_H264,
+                guidSubtype: *subtype,
             };
             unsafe {
-                let flags = MFT_ENUM_FLAG(
-                    MFT_ENUM_FLAG_HARDWARE.0
-                        | MFT_ENUM_FLAG_ASYNCMFT.0
-                        | MFT_ENUM_FLAG_SYNCMFT.0
-                        | MFT_ENUM_FLAG_SORTANDFILTER.0,
-                );
+                let flags = if hw_only {
+                    MFT_ENUM_FLAG(MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0)
+                } else {
+                    MFT_ENUM_FLAG(
+                        MFT_ENUM_FLAG_HARDWARE.0
+                            | MFT_ENUM_FLAG_ASYNCMFT.0
+                            | MFT_ENUM_FLAG_SYNCMFT.0
+                            | MFT_ENUM_FLAG_SORTANDFILTER.0,
+                    )
+                };
                 let mut adapter_meta: Vec<(u64, bool, u32, String)> = Vec::new();
                 if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
                     let mut ad_idx = 0u32;
@@ -5044,8 +5533,20 @@ mod win_mf {
                                         .and_then(|a| a.GetUINT32(&MF_TRANSFORM_ASYNC).ok())
                                         .unwrap_or(0)
                                         != 0;
-                                    let is_sw_cpu =
-                                        !is_async && clsid == Some(CLSID_CMS_H264_ENCODER_MFT);
+                                    let is_hw_mft = Self::is_genuine_hw_mft_activate(
+                                        &act,
+                                        eff_luid,
+                                        clsid,
+                                        &mft_name,
+                                    );
+                                    let is_sw_cpu = !is_hw_mft;
+                                    if hw_only && is_sw_cpu {
+                                        if let Ok(sh) = mft.cast::<IMFShutdown>() {
+                                            let _ = sh.Shutdown();
+                                        }
+                                        let _ = act.ShutdownObject();
+                                        continue;
+                                    }
                                     candidates.push(MftCandidateEntry {
                                         activate: act,
                                         transform: mft,
@@ -5107,7 +5608,7 @@ mod win_mf {
                 );
                 if let Err(e) = enum_ex_res {
                     if candidates.is_empty() {
-                        return Err(format!("MFTEnumEx H264 failed: {}", e));
+                        return Err(format!("MFTEnumEx failed: {}", e));
                     }
                 } else {
                     collect_activates(activates_ptr, count, None);
@@ -5155,8 +5656,40 @@ mod win_mf {
             false
         }
 
+        pub fn probe_supported_wire_codecs() -> Vec<kuku_proto::VideoFrameCodec> {
+            static PROBE_CACHE: std::sync::OnceLock<Vec<kuku_proto::VideoFrameCodec>> =
+                std::sync::OnceLock::new();
+            PROBE_CACHE
+                .get_or_init(|| {
+                    use kuku_proto::VideoFrameCodec;
+                    let mut out = Vec::with_capacity(4);
+                    unsafe {
+                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                        if MFStartup(MF_VERSION, 0).is_ok() {
+                            for codec in [
+                                VideoFrameCodec::Av1,
+                                VideoFrameCodec::HevcAnnexB,
+                                VideoFrameCodec::Vp9,
+                            ] {
+                                let subtype = mf_subtype_for_wire_codec(codec);
+                                if Self::has_hw_mft_for_subtype(&subtype) {
+                                    out.push(codec);
+                                }
+                            }
+                        }
+                    }
+                    out.push(VideoFrameCodec::H264AnnexB);
+                    out
+                })
+                .clone()
+        }
+
+        pub fn wire_codec(&self) -> kuku_proto::VideoFrameCodec {
+            self.active_codec
+        }
+
         pub fn is_hevc(&self) -> bool {
-            false
+            self.active_codec == kuku_proto::VideoFrameCodec::HevcAnnexB
         }
 
         pub fn is_hardware_accelerated(&self) -> bool {
@@ -5584,6 +6117,51 @@ mod win_mf {
                     return Ok(());
                 }
 
+                if self.active_codec != kuku_proto::VideoFrameCodec::H264AnnexB {
+                    let (mut merged_bytes, merged_kf) =
+                        if let Some((mut st_au, st_kf, _)) = self.staging_incomplete_au.take() {
+                            st_au.extend_from_slice(&raw_bytes);
+                            (st_au, st_kf || clean_pt)
+                        } else {
+                            (raw_bytes, clean_pt)
+                        };
+                    if incomplete {
+                        self.last_output_pts_100ns = sample_pts;
+                        self.staging_incomplete_au = Some((merged_bytes, merged_kf, sample_pts));
+                        return Ok(());
+                    }
+                    let normalized = match self.active_codec {
+                        kuku_proto::VideoFrameCodec::HevcAnnexB => {
+                            super::normalize_mf_hevc_annex_b_with_clean_point(
+                                &merged_bytes,
+                                &mut self.cached_seq_header,
+                                merged_kf,
+                            )
+                        }
+                        kuku_proto::VideoFrameCodec::Av1 => {
+                            super::normalize_mf_av1_with_clean_point(
+                                &merged_bytes,
+                                &self.cached_seq_header,
+                                merged_kf,
+                            )
+                        }
+                        kuku_proto::VideoFrameCodec::Vp9 => {
+                            let is_kf = merged_kf || super::vp9_frame_is_keyframe(&merged_bytes);
+                            if merged_bytes.is_empty() {
+                                None
+                            } else {
+                                Some((std::mem::take(&mut merged_bytes), is_kf))
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some((au, is_kf)) = normalized {
+                        self.last_output_pts_100ns = sample_pts;
+                        self.push_encoded_unit(au, is_kf);
+                    }
+                    return Ok(());
+                }
+
                 let incomplete_mid_nal_continuation = self.staging_incomplete_au.is_some()
                     && (sample_pts.is_none() || sample_pts == self.last_output_pts_100ns)
                     && super::parse_annex_b_nal_spans(&raw_bytes).is_empty();
@@ -5803,8 +6381,10 @@ mod win_mf {
                                 let _ = self.transform.SetOutputType(0, &new_out, 0);
                                 Self::cache_sequence_header_from_media_type(
                                     &new_out,
+                                    self.active_codec,
                                     &mut self.cached_sps,
                                     &mut self.cached_pps,
+                                    &mut self.cached_seq_header,
                                 );
                             }
                         }
@@ -5858,8 +6438,10 @@ mod win_mf {
                                 let _ = self.transform.SetOutputType(0, &new_out, 0);
                                 Self::cache_sequence_header_from_media_type(
                                     &new_out,
+                                    self.active_codec,
                                     &mut self.cached_sps,
                                     &mut self.cached_pps,
+                                    &mut self.cached_seq_header,
                                 );
                             }
                         }
@@ -5960,18 +6542,24 @@ mod win_mf {
                 let saved_fps = self.fps;
                 let saved_bps = self.bitrate_bps;
                 let saved_qp = self.explicit_qp_bounds;
+                let saved_codec = if prefer_hw_now {
+                    self.active_codec
+                } else {
+                    kuku_proto::VideoFrameCodec::H264AnnexB
+                };
                 // Shut down the old hardware MFT (`IMFShutdown::Shutdown` + `ShutdownObject`)
                 // BEFORE opening the new MFT so NVENC/AMF/QSV VRAM sessions never overlap or leak!
                 unsafe {
                     self.shutdown_mft_resources();
                 }
-                *self = Self::new_internal(
+                *self = Self::new_internal_with_codec(
                     even_w,
                     even_h,
                     saved_fps,
                     saved_bps,
                     prefer_hw_now,
                     saved_qp,
+                    saved_codec,
                 )?;
                 self.async_empty_streak = 0;
                 if self.is_sw_cpu_mft && prev_cpu_720p_cap {
@@ -6267,13 +6855,14 @@ mod win_mf {
                         let saved_bps = self.bitrate_bps;
                         let saved_qp = self.explicit_qp_bounds;
                         self.shutdown_mft_resources();
-                        *self = Self::new_internal(
+                        *self = Self::new_internal_with_codec(
                             cw,
                             ch,
                             saved_fps,
                             saved_bps,
                             false,
                             saved_qp,
+                            kuku_proto::VideoFrameCodec::H264AnnexB,
                         )?;
                         return match (input, rgba_max_short_edge_px) {
                             (MftInputSource::Rgba { rgba, src_w, src_h }, Some(max_short)) => {
@@ -6417,6 +7006,25 @@ mod stub_vt {
 
         pub const fn supports_hevc() -> bool {
             false
+        }
+
+        pub fn probe_supported_wire_codecs() -> Vec<kuku_proto::VideoFrameCodec> {
+            vec![kuku_proto::VideoFrameCodec::H264AnnexB]
+        }
+
+        pub fn new_with_wire_codec_and_qp(
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_bps: u32,
+            _target_codec: kuku_proto::VideoFrameCodec,
+            explicit_qp: Option<(u8, u8)>,
+        ) -> Result<Self, String> {
+            Self::new_with_codec_and_qp(width, height, fps, bitrate_bps, false, explicit_qp)
+        }
+
+        pub fn wire_codec(&self) -> kuku_proto::VideoFrameCodec {
+            kuku_proto::VideoFrameCodec::H264AnnexB
         }
 
         pub fn is_hevc(&self) -> bool {
@@ -7809,6 +8417,73 @@ mod cross_platform_h264_tests {
         // Dual YUV444 bitrate split stays 65%/35% with >= 100 kbps floor on both substreams
         assert_eq!(split_dual_yuv444_bitrate(20_000_000), (13_000_000, 7_000_000));
         assert_eq!(split_dual_yuv444_bitrate(200_000), (130_000, 100_000));
+    }
+
+    #[test]
+    fn mf_hevc_and_av1_sequence_header_prepends_on_clean_point() {
+        let vps = [0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c];
+        let sps = [0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01];
+        let idr = [0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xaf];
+        let mut full = Vec::new();
+        full.extend_from_slice(&vps);
+        full.extend_from_slice(&sps);
+        full.extend_from_slice(&idr);
+
+        let mut cached_hevc = Vec::new();
+        let (out_full, kf0) =
+            normalize_mf_hevc_annex_b_with_clean_point(&full, &mut cached_hevc, true).unwrap();
+        assert!(kf0);
+        assert_eq!(out_full, full);
+        assert!(!cached_hevc.is_empty());
+
+        let (out_idr, kf1) =
+            normalize_mf_hevc_annex_b_with_clean_point(&idr, &mut cached_hevc, true).unwrap();
+        assert!(kf1);
+        assert!(out_idr.starts_with(&cached_hevc));
+        assert!(out_idr.ends_with(&idr));
+
+        // AV1 sequence header OBU prepend on clean point when absent
+        let cached_av1 = vec![0x0a, 0x02, 0xaa, 0xbb];
+        let av1_frame_only = [0x32, 0x02, 0x11, 0x22];
+        let (out_av1, av1_kf) =
+            normalize_mf_av1_with_clean_point(&av1_frame_only, &cached_av1, true).unwrap();
+        assert!(av1_kf);
+        assert!(out_av1.starts_with(&cached_av1));
+        assert!(out_av1.ends_with(&av1_frame_only));
+
+        assert!(!av1_has_seq_header_obu(&av1_frame_only));
+        assert!(av1_has_seq_header_obu(&out_av1));
+        assert!(vp9_frame_is_keyframe(&[0x80, 0x49, 0x83, 0x42]));
+        assert!(!vp9_frame_is_keyframe(&[0x84, 0x00, 0x01]));
+    }
+
+    #[test]
+    fn microsoft_sw_encoder_name_filter_rejects_cpu_mfts_and_keeps_gpu_mfts() {
+        for sw in [
+            "Microsoft H264 Video Encoder MFT",
+            "Microsoft H265 Video Encoder MFT",
+            "Microsoft HEVC Video Encoder MFT",
+            "VP9VideoExtensionEncoder",
+            "AV1VideoExtensionEncoder",
+            "H265VideoExtensionEncoder",
+            "WMVideo9 Encoder DMO",
+        ] {
+            assert!(
+                is_known_microsoft_sw_encoder_name(sw),
+                "expected SW MFT filter to reject {sw:?}"
+            );
+        }
+        for hw in [
+            "NVIDIA AV1 Encoder MFT",
+            "NVIDIA H.264 Encoder MFT",
+            "Intel® Hardware H265 Encoder MFT",
+            "AMDh265Encoder",
+        ] {
+            assert!(
+                !is_known_microsoft_sw_encoder_name(hw),
+                "expected SW MFT filter to allow HW MFT {hw:?}"
+            );
+        }
     }
 }
 

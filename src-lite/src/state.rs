@@ -113,6 +113,10 @@ pub enum LiteMsg {
     UpdateCheck(Result<AppUpdateCheckView, String>),
     UpdateProgress(AppUpdateProgressEvent),
     IncomingApproval(Option<PendingControlApprovalView>),
+    HostTotpSetup(Result<kuku_remote_backend::HostTotpSetupView, String>),
+    HostTotpConfirmed(Result<kuku_remote_backend::HostTotpConfirmView, String>),
+    HostTotpRecovery(Result<kuku_remote_backend::HostTotpRecoveryCodesView, String>),
+    HostTotpPolicy(Result<kuku_remote_backend::HostTotpStatusView, String>),
     LanPeers(Vec<DiscoveredPeer>),
     RemoteConnected(Result<ActiveRemoteSession, String>),
     RemoteDisconnected {
@@ -446,6 +450,13 @@ pub struct LiteAppState {
     pub lan_only_toggle: bool,
     pub lan_allow_overlay_toggle: bool,
     pub require_piv_hardware_controller_toggle: bool,
+    pub host_totp_setup: Option<kuku_remote_backend::HostTotpSetupView>,
+    pub host_totp_password_input: String,
+    pub host_totp_code_input: String,
+    pub host_totp_recovery_input: String,
+    pub host_totp_last_recovery_codes: Vec<String>,
+    pub host_totp_require_trusted_toggle: bool,
+    pub host_totp_require_piv_toggle: bool,
     pub host_min_direct_encryption_mode: String,
     pub allow_terminal_toggle: bool,
     pub allow_power_toggle: bool,
@@ -609,6 +620,13 @@ impl LiteAppState {
             lan_only_toggle: host_status.lan_only_mode,
             lan_allow_overlay_toggle: host_status.lan_allow_overlay_mesh,
             require_piv_hardware_controller_toggle: host_status.require_piv_hardware_controller,
+            host_totp_setup: None,
+            host_totp_password_input: String::new(),
+            host_totp_code_input: String::new(),
+            host_totp_recovery_input: String::new(),
+            host_totp_last_recovery_codes: Vec::new(),
+            host_totp_require_trusted_toggle: host_status.require_totp_for_trusted,
+            host_totp_require_piv_toggle: host_status.require_totp_even_with_piv,
             host_min_direct_encryption_mode: ui_prefs.host_min_direct_encryption_mode.clone(),
             allow_terminal_toggle: host_status.allow_remote_terminal,
             allow_power_toggle: host_status.allow_guest_power_control,
@@ -1098,6 +1116,8 @@ impl LiteAppState {
         self.lan_only_toggle = st.lan_only_mode;
         self.lan_allow_overlay_toggle = st.lan_allow_overlay_mesh;
         self.require_piv_hardware_controller_toggle = st.require_piv_hardware_controller;
+        self.host_totp_require_trusted_toggle = st.require_totp_for_trusted;
+        self.host_totp_require_piv_toggle = st.require_totp_even_with_piv;
         self.allow_terminal_toggle = st.allow_remote_terminal;
         self.allow_power_toggle = st.allow_guest_power_control;
         if !st.filesystem_scope.is_empty() {

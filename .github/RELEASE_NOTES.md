@@ -1,25 +1,33 @@
-# KuKu Remote `v0.1.9.017` (2026-12-19)
+# KuKu Remote `v0.1.9.018` (2026-12-19)
 
-**Fix iOS-to-macOS self-hosted connect flash/failure, saved PIN reuse, and iOS lifecycle crash, Mic Uplink (#35), Authenticator TOTP 2FA (#39) & Linux Wayland Privacy Curtain (#48) & Fix Windows Alt+Space local system menu hijack and Linux .deb WebKit white screen / sudo capture fallback**  
-*修复自建中继下 iOS 连接 macOS 闪屏失败、密码记忆与 iOS 状态切换闪退、麦克风上行 (#35)、Authenticator TOTP 2FA (#39) 与 Linux Wayland 真黑屏隐私幕布 (#48)与修复 Windows 远控 Alt+空格弹出本机系统菜单，以及 Linux deb 白屏与 sudo 捕获无画面问题*
+**Fix false 8s hot-UI watchdog rollback in backgrounded WebView, Fix Linux pointer mapping on niri logical output layouts (PR #58), Scope mobile anti-fraud quiz to Chinese locales or China IP & 4 More Updates**  
+*修复移动端/后台 WebView 误触发 UI 热更新 8 秒超时回退、修复 Linux niri Wayland 逻辑输出布局下的指针映射偏移 (PR #58)、手机端反诈答题按简繁中文或中国 IP 条件触发等 7 项更新*
 
 ### 🐛 Bug Fixes
-- **`remote`**: Fixed an issue where tapping a LAN-discovered macOS bookmark under self-hosted relay or iOS VPN/TUN failed on unreachable direct TCP (os error 65) with stage transition flicker instead of routing via smart P2P/relay; auto-fill saved bookmark passwords on manual 9-digit Peer-ID connects (auto-clearing expired dynamic tokens), and resolved an iOS runloop AppState re-entrancy crash during foreground/PiP transitions.
-- **`desktop-input-linux`**: 1) Added a Win32 WM_SYSCOMMAND (SC_KEYMENU) window subclass on Windows remote stage windows so pressing Alt+Space never pops up the local system menu even when third-party security software blocks WH_KEYBOARD_LL or system shortcut capture is off, allowing Alt+Space to reach remote launchers like uTools; 2) Unconditionally enabled WEBKIT_DISABLE_DMABUF_RENDERER=1 on Linux (unless KUKU_ALLOW_WEBKIT_DMABUF=1) to fix blank white screens on Debian/Ubuntu non-root desktop launches, plus XAUTHORITY/DISPLAY recovery and direct root DRM/KMS capture fallback when launched via sudo.
+- **`ota`**: Fix false watchdog_8s_timeout cascading hot-UI rollbacks when Android/desktop WebView boots while backgrounded or screen-locked (where requestAnimationFrame is paused): race rAF with non-rAF timer confirmation in main.tsx (protecting existing APKs immediately via L1 ui_hot OTA) and upgrade boot.ts watchdog to a 15s foreground-visible-only timer that pauses while hidden and grants a 4s resume grace period.
+- **`linux-wayland`**: Merged community PR #58 (@stevessr): prefer niri signed logical output rectangles (preserving fractional scale and transforms) for uinput normalization, and retain or invalidate proven Portal/EIS region identity safely across live PipeWire resize and topology events.
+- **`mobile`**: Scope the 9-step mobile controlled-side anti-fraud quiz to Simplified/Traditional Chinese locales or cloud-observed China IPs (CN/HK/MO/TW); non-Chinese overseas mobile users skip the quiz by default and use the standard single-step warning confirmation
+- **`relay`**: Localize self-hosted relay fallback dialog errors when a relay URL collides with an unverified or active Community Pool entry, clarifying that private self-hosted relays do not require community submission and guiding the user to resolve the conflict.
 
 ### ✨ Improvements & Architecture
-- **`security`**: Implemented three capabilities in parallel: 1) E2EE microphone uplink & host virtual mic controls (off by default, privacy shield/blackout auto-mute, instant host cut via guard banner/tray, Web/Desktop/Lite wiring, #35); 2) Authenticator TOTP 2FA login challenge modal, offline QR setup/recovery codes panel & PIV coexistence policy (paired with Cloud/Admin deploy, #39); 3) Linux Wayland/Ubuntu 24 real privacy curtain (Mutter DisplayConfig CRTC gamma blackout preserving capture, NVIDIA near-black fallback, root helper backlight/evdev grab & 5-layer failsafes, #48).
+- **`security`**: Added 100% offline per-host Authenticator TOTP connection verification (AEAD-sealed host_totp.enc bound to host_id, never uploaded to cloud): supports off / totp_only / password_and_totp modes, trusted Ed25519 controllers exempt by default (optional strict toggle), independent coexistence with 5-minute dynamic tokens, 6 single-use recovery codes, E2EE channel-bound proofs (zero plaintext over relays, legacy client compat in totp_only), Linux pre-login sync, and Desktop/Web/Lite UI.
+- **`remote`**: Added H.264 / H.265 (HEVC) / AV1 / VP9 multi-codec negotiation and codec selector across Windows hardware MFT, macOS/iOS VideoToolbox, Linux NVENC/libavcodec/ffmpeg, and WebCodecs with seamless runtime codec step-down, alongside pre-warmed self-hosted relay fast-connect racing, compact first-frame slow-start, single-lane adaptive scaling, and adaptive QoS optimizations for low-bandwidth relays.
+- **`terminal`**: Add per-device native pure-Rust (russh) SSH fallback terminal with TOFU host-key pinning: stores encrypted locally (0600) when signed out and zero-knowledge E2EE (Plane B SyncDEK) per device when signed in, supporting offline devices/bookmarks and automatic/manual KRP failure fallback. Hardened for production: Drop secret zeroization, CRLF private-key normalization, IPv6 host labels, strict 512 KiB output buffer cap, accurate disconnect exit codes, full RAM rollback on failed cloud sync, offline-friendly unlocked status check, hardware_only vault guidance, smart user@host:port paste parsing, key file import, secret visibility toggles, automatic TOFU pin reset on endpoint change, two-step delete confirmation, and full bilingual error localization.
 
 ### 📋 中文更新说明
-- **[修复 · `remote`]** 修复配置自建中继或开启 VPN/TUN 时点击局域网广播发现的 macOS 收藏卡片因直连 TCP 不可达（os error 65）导致黑屏闪烁且未自动回退至智能打洞/中继通道的问题；补齐手动输入 9 位识别码连接时自动复用本地已保存连接密码（并在动态码过期时自动清理重弹），同时修复 iOS 前后台与画中画切换偶发的事件循环重入闪退。
-- **[优化 · `security`]** 并行落地三项立项能力：1) 端到端加密麦克风上行与宿主虚拟麦克风控制（默认关闭、隐私盾/黑屏自动静音、被控端胶囊与托盘一键切断、Web/Desktop/Lite 适配，#35）；2) Authenticator TOTP 2FA 客户端登录二次验证弹窗、离线二维码绑定/恢复码面板与 PIV 共存策略（配合云端与管理端部署，#39）；3) Linux Wayland/Ubuntu 24 真黑屏隐私幕布（Mutter DisplayConfig CRTC Gamma 黑屏保活采集 + NVIDIA 近黑回退 + root helper 背光/evdev 输入锁与五层应急恢复，#48）。
-- **[修复 · `desktop-input-linux`]** 1) 为 Windows 远控舞台窗口新增 Win32 WM_SYSCOMMAND (SC_KEYMENU) 拦截子类，即使底层键盘钩子被安全软件拦截或关闭系统快捷键直通，按 Alt+空格也不再弹出本机窗口系统菜单抢占焦点，可正常透传唤起远端 uTools；2) Linux 默认统一禁用 WebKitGTK DMA-BUF 渲染器（保留 KUKU_ALLOW_WEBKIT_DMABUF=1 覆盖开关）以修复 Debian 等发行版普通用户桌面快捷方式打开白屏问题，同步在 sudo/pkexec 启动时恢复 XAUTHORITY/DISPLAY 并增加 root 直接 DRM/KMS 捕获兜底，修复 sudo 启动后远控提示无捕获帧的问题。
+- **[修复 · `ota`]** 修复 Android 等平台在应用切后台或锁屏启动时因 WebView 暂停 requestAnimationFrame 导致热更新看门狗误报 watchdog_8s_timeout 并连续回退正常版本的问题：前端健康确认改为 rAF 与非 rAF 定时器双通道竞速确认（通过 UI 热更新即可直接保护旧版安装包），并将启动看门狗升级为仅统计前台可见时长的 15 秒机制（后台自动暂停、恢复前台保底 4 秒宽限）。
+- **[修复 · `linux-wayland`]** 合入社区 PR #58（@stevessr）：优先读取 niri 有符号逻辑输出矩形（含小数缩放与旋转）归一化 uinput 坐标，并在 PipeWire 动态分辨率变更与 EIS 重连/拓扑变更期间严格保留或清理已验证的流与区域映射，修复多屏/缩放/旋转场景下的鼠标映射偏移。
+- **[修复 · `mobile`]** 手机端开启被控 9 步反诈答题改为仅针对简体/繁体中文用户或云端识别为中国 IP（CN/HK/MO/TW）的用户触发，其他海外非中文用户默认免答题（保留单步红色确认弹窗）
+- **[优化 · `security`]** 支持每台被控端 100% 离线独立开启 Authenticator TOTP 连接验证（host_totp.enc AEAD 加密落盘并绑定 host_id，绝不上传云端）：提供 off / totp_only / password_and_totp 三种模式，已信任 Ed25519 控制端默认豁免（可选高敏开关强制校验），与原有 5 分钟动态码独立并存可分别开关，提供 6 组一次性恢复码与 E2EE 通道绑定证明（零明文穿透中继、兼容旧版客户端在 totp_only 下直输 6 位码），并同步支持 Linux 预登录服务及 Desktop / Web / Lite 管理与连接弹窗。
+- **[优化 · `remote`]** 新增 H.264 / H.265 (HEVC) / AV1 / VP9 多视频编码协商与手动/自动编码选择器（补齐 Windows 硬件 HEVC/AV1/VP9 MFT、Linux NVENC/libavcodec/ffmpeg、macOS/iOS VideoToolbox 及跨端 WebCodecs 解码），支持编码运行时无感降级与恢复，并深度优化低带宽中继预热直连竞速、首帧慢启动、单通道动态扩展与动态平衡画质帧率自适应算法。
+- **[修复 · `relay`]** 在自建中继回退弹窗与错误本地化中区分「已提交社区共享但未完成认证」「已处于社区节点池」等场景，明确提示私有自建转发无需提交社区认证，并给出直接处理步骤。
+- **[优化 · `terminal`]** 新增每设备原生纯 Rust (russh) SSH 终端兜底连接与 TOFU 主机指纹固定：未登录云端时加密保存至本地 device_ssh_fallbacks.json (0600)，已登录云端时通过 Plane B 零知识端到端加密 (SyncDEK) 按设备同步，支持离线设备/书签直连及 KRP 失败自动/手动切换。完成商用级加固与体验优化：Drop 内存自动清零、Windows CRLF 私钥兼容、IPv6 展示与 512 KiB 输出上限、异常断线不伪造退出码、云同步失败完整回滚时间戳/墓碑、已解锁态零网络阻塞、hardware_only 提示、粘贴 user@host:port 智能解析、私钥文件导入、密码显隐、变更主机/端口自动重置 TOFU 指纹、二次确认删除及完整中英文错误本地化。
 
 ### 📦 Official Build Artifacts & Verification
 
 - **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`
-- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.017-arm64.dmg`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
-- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.017-x64.dmg`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
+- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.018-arm64.dmg`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
+- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.018-x64.dmg`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
 - **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, static `kuku-remote-agent-*`, `kuku-linux-*`
 - **Android (`arm64-v8a`, fixed release keystore SHA-256)**: `full`, `controller`, `agent` APKs
 - **iOS / iPadOS 14+ (`arm64`)**: `KuKu-Remote-ios-arm64-unsigned.ipa`

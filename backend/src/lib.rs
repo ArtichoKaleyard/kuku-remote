@@ -32,13 +32,14 @@ pub mod piv_auth;
 pub mod port_mapping;
 #[cfg(feature = "cloud")]
 pub mod qr_login;
+pub mod ssh_fallback;
 pub mod thread_guard;
 pub mod totp_ops;
 pub mod ui_port;
 pub mod win_service;
 pub mod win_vdd;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -448,6 +449,53 @@ pub struct AgentHostStatusView {
     pub mobile_self_account_only: bool,
     #[serde(default)]
     pub mobile_antifraud_acked: bool,
+    #[serde(default)]
+    pub mobile_antifraud_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_client_country: Option<String>,
+    #[serde(default)]
+    pub host_totp_enabled: bool,
+    #[serde(default)]
+    pub host_totp_mode: kuku_proto::HostTotpMode,
+    #[serde(default)]
+    pub host_totp_pending_setup: bool,
+    #[serde(default)]
+    pub host_totp_recovery_codes_remaining: usize,
+    #[serde(default)]
+    pub require_totp_for_trusted: bool,
+    #[serde(default)]
+    pub require_totp_even_with_piv: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HostTotpStatusView {
+    pub enabled: bool,
+    pub mode: kuku_proto::HostTotpMode,
+    pub pending_setup: bool,
+    pub recovery_codes_remaining: usize,
+    pub require_totp_for_trusted: bool,
+    pub require_totp_even_with_piv: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostTotpSetupView {
+    pub secret_base32: String,
+    pub otpauth_uri: String,
+    pub digits: u8,
+    pub period: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostTotpConfirmView {
+    pub enabled: bool,
+    pub mode: kuku_proto::HostTotpMode,
+    pub recovery_codes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostTotpRecoveryCodesView {
+    pub recovery_codes: Vec<String>,
+    pub recovery_codes_remaining: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -699,6 +747,10 @@ pub struct RemoteAppState {
     pub mobile_host_antifraud_challenge: Mutex<Option<MobileHostAntiFraudChallengeState>>,
     pub port_mapping: Arc<port_mapping::PortMappingCoordinator>,
     pub piv: Arc<piv_auth::PivSessionController>,
+    pub local_ssh_fallbacks: RwLock<BTreeMap<String, kuku_remote::DeviceSshFallbackConfig>>,
+    pub cloud_ssh_fallbacks: RwLock<BTreeMap<String, kuku_remote::DeviceSshFallbackConfig>>,
+    #[cfg(feature = "ssh-fallback")]
+    pub ssh_sessions: Arc<kuku_remote::SshFallbackSessionManager>,
     pub ui_port: RwLock<Arc<dyn ui_port::UiPort>>,
     #[cfg(feature = "role-agent")]
     pub agent_backend: Arc<agent_host::LocalAgentHostBackend>,
@@ -1945,6 +1997,11 @@ impl RemoteAppState {
         } else {
             load_bookmarks(&data_dir)
         };
+        let local_ssh_fallbacks = if portable_mode || piv_locked_boot {
+            BTreeMap::new()
+        } else {
+            kuku_remote::load_local_ssh_fallbacks(&data_dir)
+        };
         let mut account = if portable_mode || piv_locked_boot {
             AccountSessionView::default()
         } else {
@@ -2124,6 +2181,10 @@ impl RemoteAppState {
             mobile_host_antifraud_challenge: Mutex::new(None),
             port_mapping,
             piv,
+            local_ssh_fallbacks: RwLock::new(local_ssh_fallbacks),
+            cloud_ssh_fallbacks: RwLock::new(BTreeMap::new()),
+            #[cfg(feature = "ssh-fallback")]
+            ssh_sessions: Arc::new(kuku_remote::SshFallbackSessionManager::new()),
             ui_port: RwLock::new(Arc::new(ui_port::NoopUiPort)),
             #[cfg(feature = "role-agent")]
             agent_backend,

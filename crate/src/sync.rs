@@ -29,6 +29,7 @@ pub use crate::piv_software::{
     wrap_32_key_argon2id,
 };
 use crate::piv_software::MAX_DECOMPRESSED_VAULT_BYTES;
+use crate::ssh_fallback::DeviceSshFallbackConfig;
 use crate::system_proxy::NetworkProxySettings;
 use crate::vault::{SavedHostBookmark, ZeroizingBytes, ZeroizingVec};
 use crate::{StandbySelfHostedConfig, zeroize_string};
@@ -57,12 +58,22 @@ pub struct VaultSyncRelayItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct VaultSyncSshFallbackItem {
+    pub config: DeviceSshFallbackConfig,
+    pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct VaultSyncDocument {
     pub schema_version: u32,
     #[serde(default)]
     pub bookmarks: BTreeMap<String, VaultSyncBookmarkItem>,
     #[serde(default)]
     pub self_hosted_relays: BTreeMap<String, VaultSyncRelayItem>,
+    #[serde(default)]
+    pub ssh_fallbacks: BTreeMap<String, VaultSyncSshFallbackItem>,
     #[serde(default)]
     pub standby_self_hosted: Option<StandbySelfHostedConfig>,
     #[serde(default)]
@@ -105,6 +116,12 @@ fn scrub_relay_tombstone(item: &mut VaultSyncRelayItem) {
     {
         zeroize_string(tok);
         item.relay.access_token = None;
+    }
+}
+
+fn scrub_ssh_fallback_tombstone(item: &mut VaultSyncSshFallbackItem) {
+    if item.deleted_at_ms.is_some() {
+        item.config.zeroize_secrets();
     }
 }
 
@@ -238,6 +255,37 @@ pub fn merge_vault_sync_documents(
     }
     out.self_hosted_relays = relay_map.into_iter().collect();
 
+    let mut ssh_map: HashMap<String, VaultSyncSshFallbackItem> = HashMap::new();
+    for (id, item) in &local.ssh_fallbacks {
+        let mut clean = item.clone();
+        scrub_ssh_fallback_tombstone(&mut clean);
+        ssh_map.insert(id.clone(), clean);
+    }
+    for (id, r_raw) in &remote.ssh_fallbacks {
+        let mut r_item = r_raw.clone();
+        scrub_ssh_fallback_tombstone(&mut r_item);
+        let r_eff = r_item.updated_at_ms.max(r_item.deleted_at_ms.unwrap_or(0));
+        let r_del = r_item.deleted_at_ms.is_some();
+        let take_remote = match ssh_map.get(id) {
+            None => true,
+            Some(l_item) => {
+                let l_eff = l_item.updated_at_ms.max(l_item.deleted_at_ms.unwrap_or(0));
+                let l_del = l_item.deleted_at_ms.is_some();
+                if r_eff != l_eff {
+                    r_eff > l_eff
+                } else if r_del != l_del {
+                    r_del
+                } else {
+                    canonical_json_bytes(&r_item) > canonical_json_bytes(l_item)
+                }
+            }
+        };
+        if take_remote {
+            ssh_map.insert(id.clone(), r_item);
+        }
+    }
+    out.ssh_fallbacks = ssh_map.into_iter().collect();
+
     let take_remote_standby = if remote.standby_updated_at_ms != local.standby_updated_at_ms {
         remote.standby_updated_at_ms > local.standby_updated_at_ms
     } else {
@@ -305,6 +353,9 @@ pub fn seal_sync_vault(
     }
     for item in sanitized.self_hosted_relays.values_mut() {
         scrub_relay_tombstone(item);
+    }
+    for item in sanitized.ssh_fallbacks.values_mut() {
+        scrub_ssh_fallback_tombstone(item);
     }
 
     let json = ZeroizingVec::new(
@@ -890,5 +941,97 @@ mod tests {
                 .unwrap(),
             dek2
         );
+    }
+
+    #[test]
+    fn ssh_fallbacks_crdt_merge_scrubs_tombstones_and_roundtrips_sealed_vault() {
+        let mut local = VaultSyncDocument::default();
+        let cfg_a = DeviceSshFallbackConfig {
+            device_id: "dev-a".into(),
+            enabled: true,
+            auto_fallback: false,
+            host: "10.0.0.1".into(),
+            port: 22,
+            username: "root".into(),
+            auth_kind: Default::default(),
+            password: Some("leaked-pw-must-be-scrubbed".into()),
+            private_key_pem: Some("secret-pem".into()),
+            private_key_passphrase: Some("secret-pass".into()),
+            host_key_fingerprint_sha256: None,
+            startup_command: None,
+            updated_at_ms: 500,
+        };
+        local.ssh_fallbacks.insert(
+            "dev-a".into(),
+            VaultSyncSshFallbackItem {
+                config: cfg_a,
+                updated_at_ms: 500,
+                deleted_at_ms: Some(500),
+            },
+        );
+        let cfg_b_local = DeviceSshFallbackConfig {
+            device_id: "dev-b".into(),
+            enabled: true,
+            auto_fallback: false,
+            host: "10.0.0.2".into(),
+            port: 2222,
+            username: "ops".into(),
+            auth_kind: Default::default(),
+            password: Some("pw-v1".into()),
+            private_key_pem: None,
+            private_key_passphrase: None,
+            host_key_fingerprint_sha256: None,
+            startup_command: None,
+            updated_at_ms: 100,
+        };
+        local.ssh_fallbacks.insert(
+            "dev-b".into(),
+            VaultSyncSshFallbackItem {
+                config: cfg_b_local,
+                updated_at_ms: 100,
+                deleted_at_ms: None,
+            },
+        );
+
+        let mut remote = VaultSyncDocument::default();
+        let cfg_b_remote = DeviceSshFallbackConfig {
+            device_id: "dev-b".into(),
+            enabled: true,
+            auto_fallback: false,
+            host: "10.0.0.2".into(),
+            port: 2222,
+            username: "admin".into(),
+            auth_kind: Default::default(),
+            password: Some("pw-v2".into()),
+            private_key_pem: None,
+            private_key_passphrase: None,
+            host_key_fingerprint_sha256: None,
+            startup_command: None,
+            updated_at_ms: 250,
+        };
+        remote.ssh_fallbacks.insert(
+            "dev-b".into(),
+            VaultSyncSshFallbackItem {
+                config: cfg_b_remote,
+                updated_at_ms: 250,
+                deleted_at_ms: None,
+            },
+        );
+
+        let m1 = merge_vault_sync_documents(&local, &remote);
+        let m2 = merge_vault_sync_documents(&remote, &local);
+        assert_eq!(m1, m2, "merge must be strictly commutative");
+        assert!(m1.ssh_fallbacks["dev-a"].deleted_at_ms.is_some());
+        assert!(m1.ssh_fallbacks["dev-a"].config.password.is_none());
+        assert!(m1.ssh_fallbacks["dev-a"].config.private_key_pem.is_none());
+        assert!(m1.ssh_fallbacks["dev-a"].config.private_key_passphrase.is_none());
+        assert_eq!(m1.ssh_fallbacks["dev-b"].config.password.as_deref(), Some("pw-v2"));
+        assert_eq!(m1.ssh_fallbacks["dev-b"].config.username, "admin");
+
+        let dek = new_random_32();
+        let sealed = seal_sync_vault(&dek, 1, SyncPolicy::PivOrPassphrase, 1, &m1, 300).unwrap();
+        assert!(!sealed.ciphertext_b64.contains("pw-v2"));
+        let reopened = open_sync_vault(&dek, SyncPolicy::PivOrPassphrase, &sealed).unwrap();
+        assert_eq!(reopened, m1);
     }
 }

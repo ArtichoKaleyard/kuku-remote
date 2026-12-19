@@ -188,7 +188,7 @@ interface PendingAuthSession {
   wasmSid: number;
   transcriptId: Uint8Array;
   ws: KrpWireSocket;
-  submit: (pin: string, trustDevice: boolean) => Promise<void>;
+  submit: (pin: string, trustDevice: boolean, totpCode?: string | null) => Promise<void>;
   onWelcome?: () => void;
   onError?: (err: Error, fatal: boolean) => void;
   cancel: () => void;
@@ -594,11 +594,18 @@ function handleDecryptedBinaryPacket(
     if (plain.byteLength < 24 + payloadLen) return;
     const body = plain.subarray(24, 24 + payloadLen);
 
-    if (codec === 3 || codec === 4 || codec === 8) {
-      // H264AnnexB (3), HevcAnnexB (4), or H264Yuv444Dual (8) -> wrap 20B LIVE_H264_PACKET_MAGIC
+    if (codec === 3 || codec === 4 || codec === 8 || codec === 9 || codec === 10) {
+      // H264AnnexB (3), HevcAnnexB (4), H264Yuv444Dual (8), Av1 (9), or Vp9 (10) -> wrap 20B LIVE_H264_PACKET_MAGIC
       const isHevc = codec === 4;
       const isYuv444 = (flags & 0x02) !== 0 || codec === 8;
-      const pktFlags = (keyframe ? 1 : 0) | (isHevc ? 2 : 0) | (isYuv444 ? 4 : 0);
+      const isAv1 = codec === 9;
+      const isVp9 = codec === 10;
+      const pktFlags =
+        (keyframe ? 1 : 0) |
+        (isHevc ? 2 : 0) |
+        (isYuv444 ? 4 : 0) |
+        (isAv1 ? 8 : 0) |
+        (isVp9 ? 16 : 0);
       const outBuf = new ArrayBuffer(20 + body.byteLength);
       const outDv = new DataView(outBuf);
       outDv.setUint32(0, LIVE_H264_PACKET_MAGIC, true);
@@ -1303,7 +1310,7 @@ async function connectKrpSessionOverWire(
             wasmSid: sid,
             transcriptId: tidRef,
             ws,
-            submit: (pin: string, trustDevice: boolean) => {
+            submit: (pin: string, trustDevice: boolean, totpCode?: string | null) => {
               settlePendingSubmit(new Error("Superseded by newer auth submit"));
               return new Promise<void>((resolveSubmit, rejectSubmit) => {
                 const timer = setTimeout(() => {
@@ -1314,16 +1321,28 @@ async function connectKrpSessionOverWire(
                 }, 12_000);
                 pendingSubmitReply = { resolve: resolveSubmit, reject: rejectSubmit, timer };
                 try {
-                  const boundPin = wasm.computePinBinding(tidRef, pin.trim());
+                  const trimmedPin = pin.trim();
+                  const boundPin = trimmedPin ? wasm.computePinBinding(tidRef, trimmedPin) : "";
+                  const normTotp = (totpCode ?? "")
+                    .trim()
+                    .toUpperCase()
+                    .replace(/[^A-Z0-9]/g, "");
+                  const authParams: Record<string, unknown> = {
+                    pin_channel_binding_hex: boundPin,
+                    trust_this_device: trustDevice,
+                  };
+                  if (normTotp) {
+                    authParams.totp_channel_binding_hex = wasm.computePinBinding(
+                      tidRef,
+                      `kuku-host-totp-v1:${normTotp}`
+                    );
+                  }
                   sendSealedJson(
                     wasm,
                     { wasmSid: sid, ws },
                     {
                       method: "submit_auth",
-                      params: {
-                        pin_channel_binding_hex: boundPin,
-                        trust_this_device: trustDevice,
-                      },
+                      params: authParams,
                     }
                   );
                 } catch (err) {
@@ -1338,6 +1357,12 @@ async function connectKrpSessionOverWire(
               failHandshake("auth_cancelled");
             },
           });
+          const rawHostTotpMode =
+            typeof d.host_totp_mode === "string" ? d.host_totp_mode : undefined;
+          const hostTotpMode =
+            rawHostTotpMode === "totp_only" || rawHostTotpMode === "password_and_totp"
+              ? rawHostTotpMode
+              : "off";
           postWorkerEvent("remote-auth-pending", {
             attempt_id: opts.attemptId,
             host_id: pendingHostId,
@@ -1346,6 +1371,7 @@ async function connectKrpSessionOverWire(
             timeout_secs: timeoutSecs,
             credential_accepted: Boolean(d.credential_accepted),
             manual_approval_active: Boolean(d.manual_approval_active),
+            host_totp_mode: hostTotpMode,
           });
           return;
         }
@@ -1564,6 +1590,12 @@ async function dispatchWorkerRpc(
       const attemptId = typeof params.attemptId === "string" ? params.attemptId : "";
       const hostId = typeof params.hostId === "string" ? params.hostId : "";
       const pin = String(params.securityPin ?? "");
+      const totpCode =
+        typeof params.totpCode === "string"
+          ? params.totpCode
+          : typeof params.totp_code === "string"
+            ? params.totp_code
+            : null;
       const trustDevice = params.trustDevice !== false;
       let entry = attemptId ? pendingAuthByAttempt.get(attemptId) : undefined;
       if (!entry && hostId) {
@@ -1577,7 +1609,7 @@ async function dispatchWorkerRpc(
       if (!entry) {
         throw new Error("PIN_OR_TOKEN_REQUIRED: auth session expired");
       }
-      await entry.submit(pin, trustDevice);
+      await entry.submit(pin, trustDevice, totpCode);
       return null;
     }
 
@@ -1727,7 +1759,16 @@ async function dispatchWorkerRpc(
             : rawMaxFps;
       const preferH264 = Boolean(params.preferH264);
       const preferHevc = Boolean(params.preferHevc);
+      const preferAv1 = Boolean(params.preferAv1);
+      const preferVp9 = Boolean(params.preferVp9);
+      const preferredCodec =
+        typeof params.preferredCodec === "string" &&
+        ["auto", "h264", "hevc", "av1", "vp9"].includes(params.preferredCodec)
+          ? params.preferredCodec
+          : null;
       const acceptedCodecs: string[] = [];
+      if (preferAv1) acceptedCodecs.push("Av1");
+      if (preferVp9) acceptedCodecs.push("Vp9");
       if (preferHevc) acceptedCodecs.push("HevcAnnexB");
       if (preferH264) {
         acceptedCodecs.push("H264AnnexB", "H264Yuv444Dual");
@@ -1761,6 +1802,7 @@ async function dispatchWorkerRpc(
           target_id: targetId,
           max_fps: maxFps,
           accepted_codecs: acceptedCodecs,
+          ...(preferredCodec ? { preferred_codec: preferredCodec } : {}),
         },
       });
       return null;
@@ -1864,6 +1906,11 @@ async function dispatchWorkerRpc(
       const yuv444 = typeof params.yuv444 === "boolean" ? params.yuv444 : null;
       const dataSaver =
         typeof params.dataSaver === "boolean" ? params.dataSaver : undefined;
+      const preferredCodec =
+        typeof params.preferredCodec === "string" &&
+        ["auto", "h264", "hevc", "av1", "vp9"].includes(params.preferredCodec)
+          ? params.preferredCodec
+          : null;
       const isSelfHostedRelay =
         sess.isSelfHostedRelay || /\/v1\/self-relay(?:\b|\/|\?|$)/i.test(sess.addr);
       const isMeteredRelay = sess.viaRelay && !isSelfHostedRelay;
@@ -1942,6 +1989,7 @@ async function dispatchWorkerRpc(
           ...(typeof effDynamicFps === "boolean" ? { dynamic_fps: effDynamicFps } : {}),
           ...(typeof yuv444 === "boolean" ? { yuv444 } : {}),
           ...(typeof dataSaver === "boolean" ? { data_saver: Boolean(dataSaver) } : {}),
+          ...(preferredCodec ? { preferred_codec: preferredCodec } : {}),
         },
       });
       return null;

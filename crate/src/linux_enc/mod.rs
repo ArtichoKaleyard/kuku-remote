@@ -37,6 +37,7 @@ pub(crate) struct LinuxEncodeParams {
     #[cfg(not(target_env = "musl"))]
     pub qp_bounds: Option<(u8, u8)>,
     pub prefer_hevc: bool,
+    pub target_codec: kuku_proto::VideoFrameCodec,
     pub stream_tag: &'static str,
 }
 
@@ -48,6 +49,13 @@ pub(crate) type EncodedAccessUnit = (Vec<u8>, bool, u32, u32);
 pub(crate) trait LinuxVideoEncoderBackend: Send {
     fn backend_kind(&self) -> LinuxBackendKind;
     fn is_hevc(&self) -> bool;
+    fn wire_codec(&self) -> kuku_proto::VideoFrameCodec {
+        if self.is_hevc() {
+            kuku_proto::VideoFrameCodec::HevcAnnexB
+        } else {
+            kuku_proto::VideoFrameCodec::H264AnnexB
+        }
+    }
     fn is_hardware_accelerated(&self) -> bool;
     fn supports_zero_restart_reconfig(&self) -> bool;
 
@@ -236,8 +244,40 @@ fn select_and_create_linux_encoder(
     params: &LinuxEncodeParams,
 ) -> Result<Box<dyn LinuxVideoEncoderBackend>, String> {
     use dl_loader::{LinuxBackendPreference, active_backend_preference};
+    use kuku_proto::VideoFrameCodec;
 
     let pref = active_backend_preference();
+
+    // Multi-codec AV1 / VP9 path: try in-process libavcodec, then ffmpeg CLI (IVF),
+    // and fall back cleanly to H.264 Annex-B if neither provides a working encoder.
+    if matches!(params.target_codec, VideoFrameCodec::Av1 | VideoFrameCodec::Vp9) {
+        #[cfg(not(target_env = "musl"))]
+        if matches!(pref, LinuxBackendPreference::Auto | LinuxBackendPreference::Lavc)
+            && let Ok(enc) = lavc::imp::LavcEncoder::new_for_wire_codec(params)
+        {
+            return Ok(Box::new(enc));
+        }
+        if matches!(
+            pref,
+            LinuxBackendPreference::Auto | LinuxBackendPreference::Ffmpeg
+        ) && let Ok(cli) = ffmpeg_cli::imp::FfmpegCliEncoder::new_for_wire_codec(params)
+        {
+            return Ok(Box::new(cli));
+        }
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "video.encoder",
+            &format!(
+                "Linux {:?} encoder unavailable (pref={pref:?}), falling back to H.264",
+                params.target_codec
+            ),
+        );
+        let mut h264_params = params.clone();
+        h264_params.prefer_hevc = false;
+        h264_params.target_codec = VideoFrameCodec::H264AnnexB;
+        return select_and_create_linux_encoder(&h264_params);
+    }
+
     #[cfg(not(target_env = "musl"))]
     match pref {
         LinuxBackendPreference::Nvenc => {
@@ -360,6 +400,50 @@ impl LinuxVideoEncoder {
         )
     }
 
+    pub fn new_with_wire_codec_and_qp(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+        target_codec: kuku_proto::VideoFrameCodec,
+        explicit_qp: Option<(u8, u8)>,
+    ) -> Result<Self, String> {
+        use kuku_proto::VideoFrameCodec;
+        let normalized_target = match target_codec {
+            VideoFrameCodec::HevcAnnexB | VideoFrameCodec::Av1 | VideoFrameCodec::Vp9 => {
+                target_codec
+            }
+            _ => VideoFrameCodec::H264AnnexB,
+        };
+        let even_w = (width & !1).clamp(16, 4096);
+        let even_h = (height & !1).clamp(16, 4096);
+        let eff_fps = fps.clamp(5, 144);
+        let eff_bps = bitrate_bps.clamp(150_000, 100_000_000);
+        #[cfg(target_env = "musl")]
+        let _ = explicit_qp;
+        let params = LinuxEncodeParams {
+            width: even_w,
+            height: even_h,
+            fps: eff_fps,
+            bitrate_bps: eff_bps,
+            #[cfg(not(target_env = "musl"))]
+            qp_bounds: explicit_qp,
+            prefer_hevc: normalized_target == VideoFrameCodec::HevcAnnexB,
+            target_codec: normalized_target,
+            stream_tag: "single",
+        };
+        let backend = select_and_create_linux_encoder(&params)?;
+        Ok(Self {
+            backend,
+            width: even_w,
+            height: even_h,
+            fps: eff_fps,
+            bitrate_bps: eff_bps,
+            scratch_nv12: Vec::new(),
+            frames_emitted: 0,
+        })
+    }
+
     pub(crate) fn new_with_codec_qp_and_tag(
         width: u32,
         height: u32,
@@ -383,6 +467,11 @@ impl LinuxVideoEncoder {
             #[cfg(not(target_env = "musl"))]
             qp_bounds: explicit_qp,
             prefer_hevc,
+            target_codec: if prefer_hevc {
+                kuku_proto::VideoFrameCodec::HevcAnnexB
+            } else {
+                kuku_proto::VideoFrameCodec::H264AnnexB
+            },
             stream_tag,
         };
         let backend = select_and_create_linux_encoder(&params)?;
@@ -395,6 +484,57 @@ impl LinuxVideoEncoder {
             scratch_nv12: Vec::new(),
             frames_emitted: 0,
         })
+    }
+
+    pub fn probe_supported_wire_codecs() -> Vec<kuku_proto::VideoFrameCodec> {
+        static CACHE: std::sync::OnceLock<Vec<kuku_proto::VideoFrameCodec>> =
+            std::sync::OnceLock::new();
+        CACHE
+            .get_or_init(|| {
+                use kuku_proto::VideoFrameCodec;
+                let mut found: Vec<VideoFrameCodec> = Vec::with_capacity(4);
+                fn push_unique(found: &mut Vec<VideoFrameCodec>, c: VideoFrameCodec) {
+                    if !found.contains(&c) {
+                        found.push(c);
+                    }
+                }
+
+                #[cfg(not(target_env = "musl"))]
+                {
+                    let (h264_nv, hevc_nv) = nvenc::imp::probe_codec_support();
+                    if hevc_nv && !is_backend_demoted(LinuxBackendKind::InProcessNvenc, true) {
+                        push_unique(&mut found, VideoFrameCodec::HevcAnnexB);
+                    }
+                    if h264_nv && !is_backend_demoted(LinuxBackendKind::InProcessNvenc, false) {
+                        push_unique(&mut found, VideoFrameCodec::H264AnnexB);
+                    }
+                    for c in lavc::imp::probe_available_wire_codecs() {
+                        push_unique(&mut found, c);
+                    }
+                }
+                for c in ffmpeg_cli::imp::probe_available_codecs_excluding(&found) {
+                    push_unique(&mut found, c);
+                }
+
+                // Preferred advertisement order: AV1, HEVC, VP9, H.264 (H.264 baseline always included).
+                let mut ordered = Vec::with_capacity(4);
+                for c in [
+                    VideoFrameCodec::Av1,
+                    VideoFrameCodec::HevcAnnexB,
+                    VideoFrameCodec::Vp9,
+                ] {
+                    if found.contains(&c) {
+                        ordered.push(c);
+                    }
+                }
+                ordered.push(VideoFrameCodec::H264AnnexB);
+                ordered
+            })
+            .clone()
+    }
+
+    pub fn wire_codec(&self) -> kuku_proto::VideoFrameCodec {
+        self.backend.wire_codec()
     }
 
     pub fn supports_hevc() -> bool {
@@ -626,6 +766,11 @@ impl LinuxVideoEncoder {
                         | LinuxBackendKind::InProcessVaapi
                         | LinuxBackendKind::InProcessLibavcodec
                 ) && self.frames_emitted == 0
+                    && matches!(
+                        self.backend.wire_codec(),
+                        kuku_proto::VideoFrameCodec::H264AnnexB
+                            | kuku_proto::VideoFrameCodec::HevcAnnexB
+                    )
                 {
                     demote_backend(
                         kind,

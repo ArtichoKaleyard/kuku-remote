@@ -1168,6 +1168,13 @@ impl OhosRemoteRuntime {
             .mcp_state
             .set(OhosMcpState::new(Arc::downgrade(&runtime)));
         runtime.respawn_cloud_mesh_if_signed_in();
+        #[cfg(feature = "cloud")]
+        {
+            let boot_cloud_url = runtime.active_cloud_url();
+            runtime.rt.handle().spawn(async move {
+                let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url).await;
+            });
+        }
         Ok(runtime)
     }
 
@@ -5859,7 +5866,26 @@ impl OhosRemoteRuntime {
             // ================================================================
             // 7. Agent Host Security, Permissions, MCP & Native Device Helpers
             // ================================================================
-            "get_agent_host_status" => Ok(self.agent_backend.status_view()),
+            "get_agent_host_status" => {
+                let mut val = self.agent_backend.status_view();
+                let observed_country = kuku_remote::mobile_antifraud::observed_client_country();
+                let ui_lang = load_ui_preferences(&self.current_files_dir()).language;
+                let mobile_antifraud_required = self.node_kind() == RemoteNodeKind::HarmonyOsMobile
+                    && kuku_remote::mobile_antifraud::requires_mobile_antifraud_quiz(
+                        ui_lang.as_deref(),
+                        observed_country.as_deref(),
+                    );
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "mobile_antifraud_required".to_owned(),
+                        json!(mobile_antifraud_required),
+                    );
+                    if let Some(cc) = observed_country {
+                        obj.insert("observed_client_country".to_owned(), json!(cc));
+                    }
+                }
+                Ok(val)
+            }
             "set_local_device_name" => {
                 let raw_name = args.get("deviceName").and_then(Value::as_str);
                 let hw_name = self
@@ -6032,30 +6058,69 @@ impl OhosRemoteRuntime {
                         && remember_hosting
                         && (!self.ohos_is_mobile_self_account_only_enforced() || uid.is_some());
                     if !already_active && !auto_allowed && !already_acked {
-                        let challenge_id = args
-                            .get("antifraudChallengeId")
-                            .and_then(Value::as_str);
-                        let declaration = args
-                            .get("antifraudDeclaration")
-                            .and_then(Value::as_str);
-                        let remember_ack = args
-                            .get("rememberAntifraudAck")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(true);
-                        let mut guard = self
-                            .mobile_host_antifraud_challenge
-                            .lock()
-                            .map_err(|_| {
-                                "MOBILE_ANTIFRAUD_CHALLENGE_EXPIRED: 反诈状态锁异常".to_owned()
-                            })?;
-                        kuku_remote::mobile_antifraud::verify_and_consume(
-                            &mut guard,
-                            challenge_id,
-                            declaration,
-                        )?;
-                        if remember_ack {
-                            self.agent_backend
-                                .record_mobile_antifraud_ack(uid.as_deref());
+                        let effective_locale = args
+                            .get("locale")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                load_ui_preferences(&self.current_files_dir())
+                                    .language
+                                    .filter(|s| !s.trim().is_empty())
+                            });
+                        #[cfg(feature = "cloud")]
+                        let observed_country = {
+                            let cur = kuku_remote::mobile_antifraud::observed_client_country();
+                            if !kuku_remote::mobile_antifraud::is_chinese_locale(
+                                effective_locale.as_deref(),
+                            ) && cur.is_none()
+                            {
+                                let cloud_url = self.active_cloud_url();
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_millis(2500),
+                                    kuku_remote::refresh_network_profile_from_cloud(&cloud_url),
+                                )
+                                .await;
+                                kuku_remote::mobile_antifraud::observed_client_country()
+                            } else {
+                                cur
+                            }
+                        };
+                        #[cfg(not(feature = "cloud"))]
+                        let observed_country =
+                            kuku_remote::mobile_antifraud::observed_client_country();
+                        let quiz_required =
+                            kuku_remote::mobile_antifraud::requires_mobile_antifraud_quiz_enforced(
+                                effective_locale.as_deref(),
+                                observed_country.as_deref(),
+                            );
+                        if quiz_required {
+                            let challenge_id = args
+                                .get("antifraudChallengeId")
+                                .and_then(Value::as_str);
+                            let declaration = args
+                                .get("antifraudDeclaration")
+                                .and_then(Value::as_str);
+                            let remember_ack = args
+                                .get("rememberAntifraudAck")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true);
+                            let mut guard = self
+                                .mobile_host_antifraud_challenge
+                                .lock()
+                                .map_err(|_| {
+                                    "MOBILE_ANTIFRAUD_CHALLENGE_EXPIRED: 反诈状态锁异常".to_owned()
+                                })?;
+                            kuku_remote::mobile_antifraud::verify_and_consume(
+                                &mut guard,
+                                challenge_id,
+                                declaration,
+                            )?;
+                            if remember_ack {
+                                self.agent_backend
+                                    .record_mobile_antifraud_ack(uid.as_deref());
+                            }
                         }
                     }
                 }

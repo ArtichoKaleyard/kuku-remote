@@ -13,7 +13,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [features]
 default = ["flavor-full", "cloud"]
 cloud = ["kuku-remote-backend/cloud", "kuku-remote/cloud"]
-role-controller = ["kuku-remote-backend/role-controller"]
+role-controller = ["kuku-remote-backend/role-controller", "kuku-remote-backend/ssh-fallback"]
 role-agent = ["kuku-remote-backend/role-agent"]
 # 1. App-Store Controller flavor (`com.kukuvm.remote`, 0 sensitive permissions)
 flavor-controller = ["role-controller"]

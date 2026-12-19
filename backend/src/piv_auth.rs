@@ -47,9 +47,9 @@ use kuku_remote::portable::{
 };
 #[cfg(feature = "cloud")]
 use kuku_remote::sync::{
-    VaultSyncBookmarkItem, VaultSyncDocument, VaultSyncRelayItem, build_sync_keyring,
-    decode_base64_standard, merge_prefs_v2, merge_vault_sync_documents, new_random_32,
-    open_sync_vault, rotate_sync_dek_for_remaining_slots, seal_sync_vault,
+    VaultSyncBookmarkItem, VaultSyncDocument, VaultSyncRelayItem, VaultSyncSshFallbackItem,
+    build_sync_keyring, decode_base64_standard, merge_prefs_v2, merge_vault_sync_documents,
+    new_random_32, open_sync_vault, rotate_sync_dek_for_remaining_slots, seal_sync_vault,
     unwrap_sync_dek_with_passphrase, unwrap_sync_dek_with_piv,
 };
 use kuku_remote::sync::{decode_32_hex, set_pref_v2_field};
@@ -182,6 +182,7 @@ struct PivSecretRam {
     vault_keyslots: Vec<SyncKeyslotEntry>,
     bookmark_timestamps: BTreeMap<String, u64>,
     relay_timestamps: BTreeMap<String, u64>,
+    ssh_fallback_timestamps: BTreeMap<String, u64>,
     standby_updated_at_ms: u64,
     network_proxy_updated_at_ms: u64,
     unlocked_key_id: Option<String>,
@@ -241,6 +242,7 @@ impl PivSecretRam {
         self.vault_keyslots.clear();
         self.bookmark_timestamps.clear();
         self.relay_timestamps.clear();
+        self.ssh_fallback_timestamps.clear();
         self.standby_updated_at_ms = 0;
         self.network_proxy_updated_at_ms = 0;
         self.unlocked_key_id = None;
@@ -485,6 +487,135 @@ pub fn record_relay_tombstone(state: &RemoteAppState, relay_id: &str) {
     }
 }
 
+pub fn record_ssh_fallback_timestamp(state: &RemoteAppState, device_id: &str, ts_ms: u64) {
+    let clean = device_id.trim();
+    if clean.is_empty() {
+        return;
+    }
+    if let Ok(mut ram) = state.piv.ram.write() {
+        ram.ssh_fallback_timestamps.insert(clean.to_owned(), ts_ms);
+        ram.deleted_tombstones.remove(&format!("ssh:{clean}"));
+    }
+}
+
+pub fn record_ssh_fallback_tombstone(state: &RemoteAppState, device_id: &str) {
+    let clean = device_id.trim();
+    if clean.is_empty() {
+        return;
+    }
+    if let Ok(mut ram) = state.piv.ram.write() {
+        ram.ssh_fallback_timestamps.remove(clean);
+        ram.deleted_tombstones
+            .insert(format!("ssh:{clean}"), now_epoch_ms());
+    }
+}
+
+pub fn snapshot_ssh_fallback_ram_state(
+    state: &RemoteAppState,
+    device_id: &str,
+) -> (Option<u64>, Option<u64>) {
+    let clean = device_id.trim();
+    if clean.is_empty() {
+        return (None, None);
+    }
+    state
+        .piv
+        .ram
+        .read()
+        .map(|ram| {
+            (
+                ram.ssh_fallback_timestamps.get(clean).copied(),
+                ram.deleted_tombstones.get(&format!("ssh:{clean}")).copied(),
+            )
+        })
+        .unwrap_or((None, None))
+}
+
+pub fn restore_ssh_fallback_ram_state(
+    state: &RemoteAppState,
+    device_id: &str,
+    prev: (Option<u64>, Option<u64>),
+) {
+    let clean = device_id.trim();
+    if clean.is_empty() {
+        return;
+    }
+    if let Ok(mut ram) = state.piv.ram.write() {
+        if let Some(ts) = prev.0 {
+            ram.ssh_fallback_timestamps.insert(clean.to_owned(), ts);
+        } else {
+            ram.ssh_fallback_timestamps.remove(clean);
+        }
+        let tomb_key = format!("ssh:{clean}");
+        if let Some(tomb_ts) = prev.1 {
+            ram.deleted_tombstones.insert(tomb_key, tomb_ts);
+        } else {
+            ram.deleted_tombstones.remove(&tomb_key);
+        }
+    }
+}
+
+pub fn has_unlocked_sync_dek(state: &RemoteAppState) -> bool {
+    state
+        .piv
+        .ram
+        .read()
+        .map(|ram| ram.sync_dek.is_some())
+        .unwrap_or(false)
+}
+
+pub fn local_sync_revision(state: &RemoteAppState) -> u64 {
+    state
+        .piv
+        .ram
+        .read()
+        .map(|ram| ram.sync_revision)
+        .unwrap_or(0)
+}
+
+pub fn sync_dek_metadata(state: &RemoteAppState) -> (bool, Option<[u8; 32]>, u32, SyncPolicy, u64) {
+    state
+        .piv
+        .ram
+        .read()
+        .map(|ram| {
+            (
+                ram.sync_dek.is_some(),
+                ram.sync_dek,
+                ram.keyring_version,
+                ram.sync_policy,
+                ram.last_sync_at_ms,
+            )
+        })
+        .unwrap_or((false, None, 0, SyncPolicy::default(), 0))
+}
+
+pub fn set_unlocked_sync_dek_in_ram(
+    state: &RemoteAppState,
+    dek: [u8; 32],
+    keyring_version: u32,
+    sync_policy: SyncPolicy,
+) {
+    if let Ok(mut ram) = state.piv.ram.write() {
+        ram.set_sync_dek(dek);
+        ram.keyring_version = keyring_version;
+        ram.sync_policy = sync_policy;
+    }
+}
+
+pub fn clear_sync_dek_on_sign_out(state: &RemoteAppState) {
+    if let Ok(mut ram) = state.piv.ram.write() {
+        ram.clear_sync_dek();
+        ram.sync_revision = 0;
+        ram.keyring_version = 0;
+        ram.sync_policy = SyncPolicy::default();
+        ram.pending_dek_rotation = false;
+        ram.ssh_fallback_timestamps.clear();
+        ram.last_sync_at_ms = 0;
+        ram.last_sync_error = None;
+    }
+}
+
 pub fn record_standby_updated_now(state: &RemoteAppState) {
     if let Ok(mut ram) = state.piv.ram.write() {
         ram.standby_updated_at_ms = now_epoch_ms();
@@ -517,6 +648,17 @@ pub fn persist_portable_vault_if_writable(state: &RemoteAppState) -> Result<(), 
         .read()
         .map(|g| g.clone())
         .map_err(|_| "self_hosted_relays lock poisoned".to_owned())?;
+    let ssh_fallbacks = state
+        .cloud_ssh_fallbacks
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| {
+            state
+                .local_ssh_fallbacks
+                .read()
+                .map(|l| l.clone())
+                .unwrap_or_default()
+        });
     let standby_self_hosted: Option<kuku_remote::StandbySelfHostedConfig> = None;
     let network_proxy = state
         .network_proxy
@@ -553,6 +695,7 @@ pub fn persist_portable_vault_if_writable(state: &RemoteAppState) -> Result<(), 
         let payload = kuku_remote::piv::PortableVaultPayload {
             bookmarks,
             self_hosted_relays,
+            ssh_fallbacks,
             standby_self_hosted,
             network_proxy,
             port_mapping_rules_json: None,
@@ -622,6 +765,8 @@ pub fn lock_and_zeroize(state: &RemoteAppState, reason: &str) {
     }
 
     // Disconnect all active remote control clients and shut down CloudMeshHandle
+    #[cfg(feature = "ssh-fallback")]
+    state.ssh_sessions.close_all_sessions();
     let active_clients: Vec<Arc<kuku_remote::KrpRemoteClient>> = state
         .clients
         .lock()
@@ -660,6 +805,13 @@ pub fn lock_and_zeroize(state: &RemoteAppState, reason: &str) {
         }
         relays.clear();
     }
+    if let Ok(mut ssh_cfgs) = state.cloud_ssh_fallbacks.write() {
+        for cfg in ssh_cfgs.values_mut() {
+            cfg.zeroize_secrets();
+        }
+        ssh_cfgs.clear();
+    }
+    crate::ssh_fallback::clear_trusted_sync_dek_cache(&state.data_dir);
     if let Ok(mut standby) = state.standby_sh_config.write() {
         if let Some(ref mut cfg) = *standby
             && let Some(ref mut tok) = cfg.access_token
@@ -978,6 +1130,7 @@ pub async fn unlock_with_piv(
     let mut vault_keyslots = Vec::new();
     let mut bookmark_timestamps = BTreeMap::new();
     let mut relay_timestamps = BTreeMap::new();
+    let mut ssh_fallback_timestamps = BTreeMap::new();
     let mut vault_ui_prefs_json: Option<String> = None;
 
     if let Some((vmk, hdr, payload)) = opened_vault {
@@ -1007,6 +1160,12 @@ pub async fn unlock_with_piv(
                 ts_fallback
             };
             relay_timestamps.insert(r.id.clone(), r_ts);
+        }
+        for (did, cfg) in &payload.ssh_fallbacks {
+            ssh_fallback_timestamps.insert(did.clone(), cfg.updated_at_ms.max(ts_fallback));
+        }
+        if let Ok(mut ssh_cfgs) = state.cloud_ssh_fallbacks.write() {
+            *ssh_cfgs = payload.ssh_fallbacks.clone();
         }
 
         let mut merged_relays = payload.self_hosted_relays.clone();
@@ -1081,6 +1240,7 @@ pub async fn unlock_with_piv(
         ram.vault_keyslots = vault_keyslots;
         ram.bookmark_timestamps = bookmark_timestamps;
         ram.relay_timestamps = relay_timestamps;
+        ram.ssh_fallback_timestamps = ssh_fallback_timestamps;
         ram.unlocked_key_id = Some(key_id.clone());
         ram.unlocked_label = binding_label;
         ram.auth_slot = Some(pair.auth_slot);
@@ -1626,6 +1786,11 @@ async fn provision_portable_usb_cloud(
     let mut vault_payload = kuku_remote::piv::PortableVaultPayload {
         bookmarks: bookmarks.clone(),
         self_hosted_relays: relays.clone(),
+        ssh_fallbacks: state
+            .cloud_ssh_fallbacks
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default(),
         standby_self_hosted: standby.clone(),
         network_proxy: net_proxy.clone(),
         ui_preferences_json: serde_json::to_string(&ui_prefs).ok(),
@@ -1830,10 +1995,12 @@ async fn trigger_two_plane_sync_with_pin_host_cloud(
         km_slot: PivSlot,
         bookmarks_snapshot: Vec<kuku_remote::SavedHostBookmark>,
         relays_snapshot: Vec<kuku_proto::SelfHostedRelayNode>,
+        ssh_fallbacks_snapshot: BTreeMap<String, kuku_remote::DeviceSshFallbackConfig>,
         standby_snapshot: Option<kuku_remote::StandbySelfHostedConfig>,
         proxy_snapshot: kuku_remote::system_proxy::NetworkProxySettings,
         bookmark_timestamps: BTreeMap<String, u64>,
         relay_timestamps: BTreeMap<String, u64>,
+        ssh_fallback_timestamps: BTreeMap<String, u64>,
         deleted_tombstones: BTreeMap<String, u64>,
         standby_updated_at_ms: u64,
         network_proxy_updated_at_ms: u64,
@@ -1852,6 +2019,11 @@ async fn trigger_two_plane_sync_with_pin_host_cloud(
                 .read()
                 .map(|r| r.clone())
                 .unwrap_or_default();
+            let ssh_fallbacks = state
+                .cloud_ssh_fallbacks
+                .read()
+                .map(|s| s.clone())
+                .unwrap_or_default();
             let standby_snapshot: Option<kuku_remote::StandbySelfHostedConfig> = None;
             let proxy = state
                 .network_proxy
@@ -1864,10 +2036,12 @@ async fn trigger_two_plane_sync_with_pin_host_cloud(
                 km_slot: ram.km_slot.unwrap_or(PivSlot::Slot9D),
                 bookmarks_snapshot: bms,
                 relays_snapshot: relays,
+                ssh_fallbacks_snapshot: ssh_fallbacks,
                 standby_snapshot,
                 proxy_snapshot: proxy,
                 bookmark_timestamps: ram.bookmark_timestamps.clone(),
                 relay_timestamps: ram.relay_timestamps.clone(),
+                ssh_fallback_timestamps: ram.ssh_fallback_timestamps.clone(),
                 deleted_tombstones: ram.deleted_tombstones.clone(),
                 standby_updated_at_ms: ram.standby_updated_at_ms,
                 network_proxy_updated_at_ms: ram.network_proxy_updated_at_ms,
@@ -1880,10 +2054,12 @@ async fn trigger_two_plane_sync_with_pin_host_cloud(
         km_slot,
         bookmarks_snapshot,
         relays_snapshot,
+        ssh_fallbacks_snapshot,
         standby_snapshot,
         proxy_snapshot,
         bookmark_timestamps,
         relay_timestamps,
+        ssh_fallback_timestamps,
         deleted_tombstones,
         standby_updated_at_ms,
         network_proxy_updated_at_ms,
@@ -1901,8 +2077,10 @@ async fn trigger_two_plane_sync_with_pin_host_cloud(
             let kid_owned = key_id_opt.clone().unwrap_or_default();
             let pin_owned = pin_opt.map(|p| ZeroizingString::new(p.to_owned()));
             tokio::task::spawn_blocking(move || -> Result<[u8; 32], String> {
-                let (_ctx, mut card) = connect_first_piv_card()?
-                    .ok_or_else(|| "请插入安全密钥或输入云同步恢复口令以解封加密同步库".to_owned())?;
+                let (_ctx, mut card) = connect_first_piv_card()?.ok_or_else(|| {
+                    "E2EE_SYNC_UNLOCK_REQUIRED: 请输入云同步加密口令或插入硬件安全密钥以解封云端加密配置"
+                        .to_owned()
+                })?;
                 if let Some(ref pin) = pin_owned {
                     let _ = verify_pin(&mut card, pin, 2, false);
                 }
@@ -1913,8 +2091,26 @@ async fn trigger_two_plane_sync_with_pin_host_cloud(
             .await
             .map_err(|e| format!("PIV 解封同步密钥线程异常: {e}"))??
         }
+    } else if let Some(pw) = passphrase_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        if pw.len() < 6 {
+            return Err("同步恢复口令长度至少 6 位".into());
+        }
+        let dek = ram_dek_opt.unwrap_or_else(new_random_32);
+        let new_kr = build_sync_keyring(
+            1,
+            SyncPolicy::PivOrPassphrase,
+            &dek,
+            &[],
+            Some(pw),
+            now,
+        )?;
+        let saved_kr = client.sync_put_keyring(&access_token, &new_kr).await?;
+        keyring_opt = Some(saved_kr);
+        dek
     } else {
-        ram_dek_opt.unwrap_or_else(new_random_32)
+        return Err(
+            "E2EE_SYNC_INIT_REQUIRED: 首次使用云端加密同步，请先设置云同步加密口令".into(),
+        );
     };
 
     if let Some(ref kr) = keyring_opt
@@ -1990,6 +2186,18 @@ async fn trigger_two_plane_sync_with_pin_host_cloud(
             },
         );
     }
+    for (did, cfg) in ssh_fallbacks_snapshot {
+        let ram_ts = ssh_fallback_timestamps.get(&did).copied().unwrap_or(0);
+        let ts = ram_ts.max(cfg.updated_at_ms).max(1);
+        local_doc.ssh_fallbacks.insert(
+            did,
+            VaultSyncSshFallbackItem {
+                config: cfg,
+                updated_at_ms: ts,
+                deleted_at_ms: None,
+            },
+        );
+    }
     for (tomb_key, del_ts) in &deleted_tombstones {
         if let Some(hid) = tomb_key.strip_prefix("bm:")
             && !local_doc.bookmarks.contains_key(hid)
@@ -2015,6 +2223,32 @@ async fn trigger_two_plane_sync_with_pin_host_cloud(
                         id: rid.to_owned(),
                         ..Default::default()
                     },
+                    updated_at_ms: *del_ts,
+                    deleted_at_ms: Some(*del_ts),
+                },
+            );
+        } else if let Some(did) = tomb_key.strip_prefix("ssh:")
+            && !local_doc.ssh_fallbacks.contains_key(did)
+        {
+            let tomb_cfg = kuku_remote::DeviceSshFallbackConfig {
+                device_id: did.to_owned(),
+                enabled: false,
+                auto_fallback: false,
+                host: String::new(),
+                port: 22,
+                username: String::new(),
+                auth_kind: Default::default(),
+                password: None,
+                private_key_pem: None,
+                private_key_passphrase: None,
+                host_key_fingerprint_sha256: None,
+                startup_command: None,
+                updated_at_ms: 0,
+            };
+            local_doc.ssh_fallbacks.insert(
+                did.to_owned(),
+                VaultSyncSshFallbackItem {
+                    config: tomb_cfg,
                     updated_at_ms: *del_ts,
                     deleted_at_ms: Some(*del_ts),
                 },
@@ -2116,6 +2350,22 @@ async fn trigger_two_plane_sync_with_pin_host_cloud(
             next_relay_ts.insert(id.clone(), item.updated_at_ms);
         }
     }
+    let mut active_ssh_fallbacks: BTreeMap<String, kuku_remote::DeviceSshFallbackConfig> =
+        BTreeMap::new();
+    let mut next_ssh_ts = BTreeMap::new();
+    for (did, item) in &merged_doc.ssh_fallbacks {
+        if let Some(del_ts) = item.deleted_at_ms {
+            next_tombstones.insert(format!("ssh:{did}"), del_ts);
+        } else {
+            let mut cfg = item.config.clone();
+            cfg.device_id = did.clone();
+            if cfg.updated_at_ms < item.updated_at_ms {
+                cfg.updated_at_ms = item.updated_at_ms;
+            }
+            next_ssh_ts.insert(did.clone(), item.updated_at_ms);
+            active_ssh_fallbacks.insert(did.clone(), cfg);
+        }
+    }
 
     host.access(&mut |state| {
         if let Ok(mut bms) = state.bookmarks.write() {
@@ -2124,6 +2374,13 @@ async fn trigger_two_plane_sync_with_pin_host_cloud(
         if let Ok(mut relays) = state.self_hosted_relays.write() {
             *relays = active_relays.clone();
         }
+        if let Ok(mut ssh_cfgs) = state.cloud_ssh_fallbacks.write() {
+            for old in ssh_cfgs.values_mut() {
+                old.zeroize_secrets();
+            }
+            *ssh_cfgs = active_ssh_fallbacks.clone();
+        }
+        crate::ssh_fallback::emit_ssh_fallbacks_updated(state);
         crate::ops::reconfigure_private_cloud_standby(state);
         if let Some(ref proxy) = merged_doc.network_proxy {
             if let Ok(mut p) = state.network_proxy.write() {
@@ -2152,6 +2409,7 @@ async fn trigger_two_plane_sync_with_pin_host_cloud(
             ram.pending_dek_rotation = false;
             ram.bookmark_timestamps = next_bm_ts.clone();
             ram.relay_timestamps = next_relay_ts.clone();
+            ram.ssh_fallback_timestamps = next_ssh_ts.clone();
             ram.deleted_tombstones = next_tombstones.clone();
             ram.standby_updated_at_ms = merged_doc.standby_updated_at_ms;
             ram.network_proxy_updated_at_ms = merged_doc.network_proxy_updated_at_ms;

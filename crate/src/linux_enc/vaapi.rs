@@ -344,6 +344,7 @@ pub(crate) mod imp {
                             bitrate_bps: 500_000,
                             qp_bounds: None,
                             prefer_hevc: false,
+                            target_codec: kuku_proto::VideoFrameCodec::H264AnnexB,
                             stream_tag: "vaapi-probe",
                         };
                         if let Ok(mut enc) = VaapiEncoder::new_from_match(va, m.clone(), &test_params) {

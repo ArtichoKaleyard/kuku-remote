@@ -2594,6 +2594,9 @@ void kuku_ios_pip_push_packet(const uint8_t *pkt, size_t len) {
         if (len <= 20u) return;
         uint32_t flags = 0;
         memcpy(&flags, pkt + 16u, 4u);
+        // iOS `AVSampleBufferDisplayLayer` PiP only consumes single-stream H.264/HEVC Annex-B;
+        // ignore Dual YUV444 (bit 2 = 4), AV1 OBU (bit 3 = 8), and VP9 (bit 4 = 16) frames.
+        if ((flags & (4u | 8u | 16u)) != 0u) return;
         BOOL isHevc = (flags & 2u) != 0u;
         [mgr pushAnnexB:pkt + 20u length:len - 20u isHevc:isHevc];
         return;

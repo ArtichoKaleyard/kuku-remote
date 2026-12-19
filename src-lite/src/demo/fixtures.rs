@@ -139,6 +139,14 @@ pub fn demo_host_status(now_ms: u64) -> AgentHostStatusView {
         agent_only_mode_enabled: false,
         mobile_self_account_only: false,
         mobile_antifraud_acked: false,
+        mobile_antifraud_required: false,
+        observed_client_country: None,
+        host_totp_enabled: false,
+        host_totp_mode: kuku_proto::HostTotpMode::Off,
+        host_totp_pending_setup: false,
+        host_totp_recovery_codes_remaining: 0,
+        require_totp_for_trusted: false,
+        require_totp_even_with_piv: false,
     }
 }
 

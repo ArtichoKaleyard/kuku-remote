@@ -56,6 +56,7 @@ import { isRemoteAudioPacket, RemoteAudioStreamPlayer } from "./utils/remoteAudi
 import { MicUplinkCaptureSession, type MicUplinkMode } from "./utils/micUplinkCapture";
 import { MfaLoginChallengeDialog } from "./components/TotpTwoFactorPanel";
 import {
+  type ActiveVideoCodecKind,
   type DualYuv444Planes,
   HardwareH264StreamDecoder,
   type H264CodecSupport,
@@ -135,6 +136,9 @@ import { PanelErrorBoundary } from "./components/ErrorBoundary";
 import { AutoRollbackRecoveryDialog } from "./components/OtaRollbackFeedbackDialog";
 import { RemoteStageView } from "./components/RemoteStageView";
 import { RemoteTerminalView } from "./components/RemoteTerminalView";
+import { SshFallbackConfigModal } from "./components/SshFallbackConfigModal";
+import { extractSshHostHintFromEndpoints } from "./utils/sshFallbackError";
+import type { DeviceSshFallbackSummary } from "./types/remote";
 import {
   clearHostSessionChannel,
   isHeadlessTarget,
@@ -229,6 +233,10 @@ import {
   HostAntiFraudConfirmModal,
   type MobileAntiFraudConfirmProof,
 } from "./components/HostAntiFraudConfirmModal";
+import {
+  isChineseLocale,
+  requiresMobileAntiFraudQuiz,
+} from "./utils/mobileAntiFraudPolicy";
 import { WebLoginPersistenceToggle } from "./components/WebLocalStateCard";
 import { QuickExitController } from "./utils/quickExitDetector";
 import {
@@ -236,6 +244,7 @@ import {
   cycleNextMacWinKeymapMode,
   cycleNextWinToMacModifierMap,
   loadHostPrivacyPreferencesMap,
+  loadPreferredCodec,
   loadStageDisplayPreferencesStore,
   loadStageShortcutPreferences,
   resolveDesiredMobileStageOrientation,
@@ -243,6 +252,7 @@ import {
   resolveInitialStageDisplayPrefs,
   resolveIsStageMobile,
   saveHostPrivacyPreference,
+  savePreferredCodec,
   saveStageDisplayPreferences,
   saveStageShortcutPreferences,
   STAGE_DISPLAY_PREFS_STORAGE_KEY,
@@ -255,6 +265,7 @@ import {
   type MacWinKeymapMode,
   type MobileNativeOrientationCommand,
   type MobileStageOrientationMode,
+  type PreferredVideoCodec,
   type StageDisplayPreferences,
   type StageShortcutPreferences,
 } from "./utils/stageViewportPreferences";
@@ -295,6 +306,7 @@ import type {
   DesktopPermissionStatus,
   DiscoveredPeer,
   EphemeralTunnelInfo,
+  HostTotpMode,
   InputDomainEvent,
   KeymapProfile,
   LocalCrashPendingReport,
@@ -366,7 +378,8 @@ function setRemoteStreamQualityWithYuv444(
   bitrateKbps?: number | null,
   dynamicFps?: boolean | null,
   yuv444?: boolean | null,
-  dataSaver?: boolean | null
+  dataSaver?: boolean | null,
+  preferredCodec?: PreferredVideoCodec | null
 ): Promise<void> {
   return remoteApi.setRemoteStreamQuality(
     hostId,
@@ -377,8 +390,46 @@ function setRemoteStreamQualityWithYuv444(
     bitrateKbps,
     dynamicFps,
     yuv444,
-    dataSaver
+    dataSaver,
+    preferredCodec
   );
+}
+
+function formatActiveCodecLabel(codec: ActiveVideoCodecKind): string {
+  if (codec === "av1") return "AV1 Zero-Delay";
+  if (codec === "vp9") return "VP9 Zero-Delay";
+  if (codec === "hevc") return "HEVC / H.265 (Zero-B)";
+  return "H.264 Zero-Delay";
+}
+
+function computeCodecSubscriptionFlags(
+  support: H264CodecSupport | null,
+  pref: PreferredVideoCodec,
+  failed: { h264: boolean; hevc: boolean; av1: boolean; vp9: boolean }
+): {
+  preferH264: boolean;
+  preferHevc: boolean;
+  preferAv1: boolean;
+  preferVp9: boolean;
+  preferredCodec: PreferredVideoCodec;
+} {
+  const canH264 = Boolean(support && !failed.h264);
+  const canHevc = Boolean(canH264 && support?.hevcCodec && !failed.hevc);
+  const canAv1 = Boolean(canH264 && support?.av1Codec && !failed.av1);
+  const canVp9 = Boolean(canH264 && support?.vp9Codec && !failed.vp9);
+  if (pref === "h264") {
+    return { preferH264: canH264, preferHevc: false, preferAv1: false, preferVp9: false, preferredCodec: pref };
+  }
+  if (pref === "hevc") {
+    return { preferH264: canH264, preferHevc: canHevc, preferAv1: false, preferVp9: false, preferredCodec: pref };
+  }
+  if (pref === "av1") {
+    return { preferH264: canH264, preferHevc: canHevc, preferAv1: canAv1, preferVp9: false, preferredCodec: pref };
+  }
+  if (pref === "vp9") {
+    return { preferH264: canH264, preferHevc: canHevc, preferAv1: false, preferVp9: canVp9, preferredCodec: pref };
+  }
+  return { preferH264: canH264, preferHevc: canHevc, preferAv1: canAv1, preferVp9: canVp9, preferredCodec: "auto" };
 }
 
 function resolveRequestedStreamFps(params: {
@@ -701,6 +752,40 @@ export default function App() {
   const [portMappingDeviceId, setPortMappingDeviceId] = useState<string>("");
   const [portMappingPrefill, setPortMappingPrefill] =
     useState<PortMappingPrefillRequest | null>(null);
+  const [sshFallbackByDevice, setSshFallbackByDevice] = useState<
+    Record<string, DeviceSshFallbackSummary>
+  >({});
+  const sshFallbackByDeviceRef = useRef<Record<string, DeviceSshFallbackSummary>>({});
+  sshFallbackByDeviceRef.current = sshFallbackByDevice;
+  const [sshFallbackModalTarget, setSshFallbackModalTarget] = useState<{
+    deviceId: string;
+    displayName: string;
+    defaultHostHint?: string;
+  } | null>(null);
+  const [sshTerminalContext, setSshTerminalContext] = useState<{
+    deviceId: string;
+    displayName: string;
+    osPlatform: string;
+    mode: "ssh_fallback" | "krp_failed";
+    error?: string | null;
+    meshNode?: MeshNodeSummary;
+    targetId?: string;
+  } | null>(null);
+  const refreshSshFallbacks = useCallback(async () => {
+    try {
+      const res = await remoteApi.listDeviceSshFallbacks();
+      const map: Record<string, DeviceSshFallbackSummary> = {};
+      for (const item of res.items) {
+        map[item.device_id] = item;
+      }
+      setSshFallbackByDevice(map);
+    } catch {
+      // Keep existing snapshot on transient error
+    }
+  }, []);
+  useEffect(() => {
+    void refreshSshFallbacks();
+  }, [account?.signed_in, refreshSshFallbacks]);
   const [disconnectConfirmHostId, setDisconnectConfirmHostId] = useState<string | null>(null);
   const [disconnectAllConfirmOpen, setDisconnectAllConfirmOpen] = useState<boolean>(false);
   const [signOutConfirmOpen, setSignOutConfirmOpen] = useState<boolean>(false);
@@ -975,6 +1060,7 @@ export default function App() {
   const [pendingEnableHostAction, setPendingEnableHostAction] = useState<
     ((proof?: MobileAntiFraudConfirmProof) => void) | null
   >(null);
+  const [pendingEnableHostRequiresQuiz, setPendingEnableHostRequiresQuiz] = useState(false);
   const startEnableHostFlowRef = useRef<
     ((opts?: {
       onSuccess?: (st: AgentHostStatusView) => void;
@@ -1161,6 +1247,12 @@ export default function App() {
   const [dataSaver, setDataSaver] = useState<boolean>(
     () => initialStageDisplayPrefs.dataSaver
   );
+  const [preferredCodec, setPreferredCodec] = useState<PreferredVideoCodec>(
+    () => initialStageDisplayPrefs.preferredCodec
+  );
+  const preferredCodecRef = useRef<PreferredVideoCodec>(preferredCodec);
+  preferredCodecRef.current = preferredCodec;
+  const [localCodecSupport, setLocalCodecSupport] = useState<H264CodecSupport | null>(null);
   const [liveYuv444, setLiveYuv444] = useState<boolean>(false);
   const [viewerPhysScreen, setViewerPhysScreen] = useState<{ shortPx: number; longPx: number }>(
     () => measureViewerPhysicalScreen()
@@ -1517,6 +1609,8 @@ export default function App() {
   const h264CodecRef = useRef<H264CodecSupport | null>(null);
   const h264RuntimeFailedRef = useRef<boolean>(false);
   const hevcRuntimeFailedRef = useRef<boolean>(false);
+  const av1RuntimeFailedRef = useRef<boolean>(false);
+  const vp9RuntimeFailedRef = useRef<boolean>(false);
   const activePointersRef = useRef<
     Map<number, { slot: number; trackingId: number; x: number; y: number }>
   >(new Map());
@@ -1568,8 +1662,11 @@ export default function App() {
     meshDest?: "window" | "wall" | "transfer" | "terminal" | "none";
     retryWithPin?: (pin: string) => void;
     livePending?: LivePendingAuthState;
+    hostTotpMode?: HostTotpMode;
   } | null>(null);
   const [pinPromptInput, setPinPromptInput] = useState("");
+  const [pinPromptTotpInput, setPinPromptTotpInput] = useState("");
+  const [pinPromptTotpUseRecovery, setPinPromptTotpUseRecovery] = useState(false);
   const [pinPromptSubmitting, setPinPromptSubmitting] = useState(false);
   const [pinPromptError, setPinPromptError] = useState<string | null>(null);
   const pinPromptRef = useRef(pinPrompt);
@@ -2229,6 +2326,7 @@ export default function App() {
       } else if (ev.key === STAGE_DISPLAY_PREFS_STORAGE_KEY) {
         const nextDisplayPrefs = resolveInitialStageDisplayPrefs(activeHostIdRef.current);
         setDataSaver(nextDisplayPrefs.dataSaver);
+        setPreferredCodec(nextDisplayPrefs.preferredCodec);
       } else if (ev.key === STAGE_PRIVACY_PREFS_STORAGE_KEY) {
         setHostPrivacyPrefsMap(loadHostPrivacyPreferencesMap());
       }
@@ -2236,6 +2334,7 @@ export default function App() {
         setHostPrivacyPrefsMap(loadHostPrivacyPreferencesMap());
         const nextDisplayPrefs = resolveInitialStageDisplayPrefs(activeHostIdRef.current);
         setDataSaver(nextDisplayPrefs.dataSaver);
+        setPreferredCodec(nextDisplayPrefs.preferredCodec);
       }
     };
     const onThemeV2Sync = () => {
@@ -2255,14 +2354,17 @@ export default function App() {
       if (!detail || typeof detail.prefs?.dataSaver !== "boolean") {
         const nextDisplayPrefs = resolveInitialStageDisplayPrefs(curHostId);
         setDataSaver(nextDisplayPrefs.dataSaver);
+        setPreferredCodec(nextDisplayPrefs.preferredCodec);
         return;
       }
       if (detail.hostId && detail.hostId === curHostId) {
         setDataSaver(detail.prefs.dataSaver);
+        setPreferredCodec(detail.prefs.preferredCodec ?? loadPreferredCodec(curHostId));
       } else if (!detail.hostId) {
         const store = loadStageDisplayPreferencesStore();
         if (!curHostId || !store.byHost[curHostId]) {
           setDataSaver(detail.prefs.dataSaver);
+          setPreferredCodec(detail.prefs.preferredCodec ?? loadPreferredCodec(curHostId));
         }
       }
     };
@@ -2439,6 +2541,8 @@ export default function App() {
   const handleCancelPinPrompt = useCallback(() => {
     const cur = pinPromptRef.current;
     setPinPrompt(null);
+    setPinPromptTotpInput("");
+    setPinPromptTotpUseRecovery(false);
     setPinPromptError(null);
     setPinPromptSubmitting(false);
     const cancelHostId =
@@ -2600,6 +2704,7 @@ export default function App() {
     }
     if (pendingEnableHostAction !== null) {
       void remoteApi.cancelMobileHostAntiFraudChallenge().catch(() => {});
+      setPendingEnableHostRequiresQuiz(false);
       setPendingEnableHostAction(null);
       return "handled";
     }
@@ -2701,6 +2806,17 @@ export default function App() {
     );
   }, []);
 
+  const detectHostTotpModeFromError = useCallback((err: unknown): HostTotpMode | undefined => {
+    const s = String(err ?? "");
+    if (/HOST_PASSWORD_AND_TOTP_REQUIRED|host_password_and_totp_required/i.test(s)) {
+      return "password_and_totp";
+    }
+    if (/HOST_TOTP_REQUIRED|host_totp_required/i.test(s)) {
+      return "totp_only";
+    }
+    return undefined;
+  }, []);
+
   const isPinAuthError = useCallback((err: unknown): boolean => {
     const s = String(err ?? "");
     if (
@@ -2718,7 +2834,7 @@ export default function App() {
     ) {
       return false;
     }
-    return /pin_or_token_required|invalid_pin_or_token|unauthorized|\u5b89\u5168\u7801|\u5b89\u5168\u5bc6\u7801|\u5b89\u5168\u4ee4\u724c|\u8fde\u63a5\u5bc6\u7801|\u52a8\u6001\u53e3\u4ee4|security pin|security code/i.test(
+    return /HOST_TOTP_REQUIRED|host_totp_required|HOST_PASSWORD_AND_TOTP_REQUIRED|host_password_and_totp_required|pin_or_token_required|invalid_pin_or_token|unauthorized|\u5b89\u5168\u7801|\u5b89\u5168\u5bc6\u7801|\u5b89\u5168\u4ee4\u724c|\u8fde\u63a5\u5bc6\u7801|\u52a8\u6001\u53e3\u4ee4|security pin|security code/i.test(
       s
     );
   }, []);
@@ -2774,6 +2890,12 @@ export default function App() {
     let unlistenCloudNodes: (() => void) | undefined;
     let unlistenConnectedHosts: (() => void) | undefined;
     let unlistenCaptureReauth: (() => void) | undefined;
+    let unlistenSshFallbacks: (() => void) | undefined;
+    void listen("kuku-ssh-fallbacks-updated", () => {
+      void refreshSshFallbacks();
+    }).then((fn) => {
+      unlistenSshFallbacks = fn;
+    });
     void listen("incoming-control-approval", () => {
       if (isStandaloneSessionRef.current) return;
       void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
@@ -2793,18 +2915,29 @@ export default function App() {
       const p = ev.payload;
       if (!p) return;
       const timeoutSecs = Math.max(5, Number(p.timeout_secs) || 60);
+      const hostTotpMode: HostTotpMode =
+        p.host_totp_mode === "totp_only" || p.host_totp_mode === "password_and_totp"
+          ? p.host_totp_mode
+          : "off";
       const curLive = pinPromptRef.current?.livePending;
       const sameAttempt =
         Boolean(curLive) &&
         curLive?.hostId === p.host_id &&
         curLive?.attemptId === p.attempt_id;
       if (!sameAttempt) {
-        setPinPromptInput("");
+        const savedStaticPin =
+          hostTotpMode === "password_and_totp"
+            ? savedAddrPinsRef.current.get(p.host_id) ?? ""
+            : "";
+        setPinPromptInput(savedStaticPin);
+        setPinPromptTotpInput("");
+        setPinPromptTotpUseRecovery(false);
         setPinPromptError(null);
         setPinPromptSubmitting(false);
       }
       setPinPrompt({
         label: p.host_name || p.host_id,
+        hostTotpMode,
         livePending: {
           attemptId: p.attempt_id,
           hostId: p.host_id,
@@ -3043,8 +3176,9 @@ export default function App() {
       unlistenCloudNodes?.();
       unlistenConnectedHosts?.();
       unlistenCaptureReauth?.();
+      unlistenSshFallbacks?.();
     };
-  }, [applyCloudNodeSources, isNativeMobilePlatform, showToast, t]);
+  }, [applyCloudNodeSources, isNativeMobilePlatform, refreshSshFallbacks, showToast, t]);
 
   // Mobile Android: auto-restore remembered host state on launch once Accessibility is ready
   useEffect(() => {
@@ -3823,6 +3957,7 @@ export default function App() {
         }
         const isHeadlessOnly = chosen.capabilities.node_kind === "linux_server";
         if (dest === "terminal" || (dest === "window" && isHeadlessOnly)) {
+          setSshTerminalContext(null);
           setActiveSection("terminal");
         } else if (dest === "window") {
           if (chosen.resolution[0] === 0 && chosen.capabilities.media.codecs.length === 0) {
@@ -3959,7 +4094,8 @@ export default function App() {
       addr: string,
       pin?: string | null,
       labelOverride?: string,
-      dest: "window" | "wall" | "transfer" | "terminal" | "none" = "window"
+      dest: "window" | "wall" | "transfer" | "terminal" | "none" = "window",
+      skipCachePin = false
     ) => {
       if (!addr.trim()) return;
       if (agentOnlyModeRef.current) {
@@ -3998,13 +4134,13 @@ export default function App() {
               cleanAddr.slice(5).trim(),
               effectivePin ?? null
             )
-          : await remoteApi.connectRemoteHost(cleanAddr, effectivePin ?? null, true);
+          : await remoteApi.connectRemoteHost(cleanAddr, effectivePin ?? null, !skipCachePin);
         clearLocalTimer();
         if (mySeq !== connectSeqRef.current) {
           void remoteApi.disconnectRemoteHost(view.host_id).catch(() => {});
           return;
         }
-        if (effectivePin) {
+        if (effectivePin && !skipCachePin) {
           savedAddrPinsRef.current.set(cleanAddr, effectivePin);
           if (normalizedPeer) savedAddrPinsRef.current.set(normalizedPeer, effectivePin);
           if (view.addr) savedAddrPinsRef.current.set(view.addr, effectivePin);
@@ -4029,12 +4165,16 @@ export default function App() {
           setPinInput("");
         }
         if (isPinAuthError(err)) {
+          const totpMode = detectHostTotpModeFromError(err);
           setPinPromptInput("");
+          setPinPromptTotpInput("");
+          setPinPromptTotpUseRecovery(false);
           setPinPromptError(null);
           setPinPrompt({
             label: labelOverride?.trim() || cleanAddr,
             addr: cleanAddr,
             addrDest: dest,
+            hostTotpMode: totpMode,
           });
         } else if (pinPromptRef.current?.livePending) {
           setPinPrompt(null);
@@ -4066,7 +4206,7 @@ export default function App() {
   );
 
   const connectByPeerId = useCallback(
-    (targetPeer: string, rawPin?: string | null, isRetryFromPrompt = false) => {
+    (targetPeer: string, rawPin?: string | null, isRetryFromPrompt = false, skipCachePin = false) => {
       if (agentOnlyModeRef.current) {
         showToast(t("errors.agentOnlyModeLocked"));
         return;
@@ -4101,7 +4241,7 @@ export default function App() {
             }
             return;
           }
-          if (effectivePin) {
+          if (effectivePin && !skipCachePin) {
             savedAddrPinsRef.current.set(cleanPeer, effectivePin);
             savedAddrPinsRef.current.set(`peer:${cleanPeer}`, effectivePin);
             if (view.addr) savedAddrPinsRef.current.set(view.addr, effectivePin);
@@ -4124,12 +4264,16 @@ export default function App() {
             setPinInput("");
           }
           if (isPinAuthError(e)) {
+            const totpMode = detectHostTotpModeFromError(e);
             setPinPromptInput("");
+            setPinPromptTotpInput("");
+            setPinPromptTotpUseRecovery(false);
             setPinPromptError(null);
             setPinPrompt({
               label: `ID ${cleanPeer}`,
+              hostTotpMode: totpMode,
               retryWithPin: (nextPin) => {
-                connectByPeerId(cleanPeer, nextPin, true);
+                connectByPeerId(cleanPeer, nextPin, true, totpMode === "totp_only");
               },
             });
           } else if (pinPromptRef.current?.livePending) {
@@ -7228,17 +7372,15 @@ export default function App() {
                 transportKind: reconnectTransport,
                 rttMs: reconnectedView.rtt_ms,
               });
-              const isAndroidOrWin =
-                typeof navigator !== "undefined" &&
-                /(?:Android|Windows)/i.test(navigator.userAgent);
-              const preferH264 = Boolean(
-                h264CodecRef.current && !h264RuntimeFailedRef.current
-              );
-              const preferHevc = Boolean(
-                !isAndroidOrWin &&
-                  preferH264 &&
-                  h264CodecRef.current?.hevcCodec &&
-                  !hevcRuntimeFailedRef.current
+              const codecFlags = computeCodecSubscriptionFlags(
+                h264CodecRef.current,
+                preferredCodecRef.current,
+                {
+                  h264: h264RuntimeFailedRef.current,
+                  hevc: hevcRuntimeFailedRef.current,
+                  av1: av1RuntimeFailedRef.current,
+                  vp9: vp9RuntimeFailedRef.current,
+                }
               );
               subscribedHostInWindowRef.current = reconnectedView.host_id;
               void remoteApi
@@ -7246,8 +7388,12 @@ export default function App() {
                   reconnectedView.host_id,
                   nextTarget.id,
                   reqFps,
-                  preferH264,
-                  preferHevc
+                  codecFlags.preferH264,
+                  codecFlags.preferHevc,
+                  undefined,
+                  codecFlags.preferAv1,
+                  codecFlags.preferVp9,
+                  codecFlags.preferredCodec
                 )
                 .then(() => {
                   if (cancelled) return;
@@ -7275,7 +7421,8 @@ export default function App() {
                       : null,
                     qCfg.userStreamFps == null,
                     qCfg.preferYuv444,
-                    qCfg.dataSaver
+                    qCfg.dataSaver,
+                    codecFlags.preferredCodec
                   ).catch(() => {});
                   if (relativeMouseLockedRef.current) {
                     void remoteApi
@@ -9550,6 +9697,8 @@ export default function App() {
   useEffect(() => {
     h264RuntimeFailedRef.current = false;
     hevcRuntimeFailedRef.current = false;
+    av1RuntimeFailedRef.current = false;
+    vp9RuntimeFailedRef.current = false;
     setLiveSpeedKbps(0);
     setRemoteCursorCss("default");
     if (virtualCursorDomRef.current) {
@@ -9808,6 +9957,7 @@ export default function App() {
         setCustomBitrateMbps(savedDisplayPrefs.customBitrateMbps);
         setPreferYuv444(savedDisplayPrefs.preferYuv444);
         setDataSaver(savedDisplayPrefs.dataSaver);
+        setPreferredCodec(savedDisplayPrefs.preferredCodec);
         setLiveYuv444(false);
       }
       setStageStreamHint({ forceNative1To1: false, minAutoShortPx: 0 });
@@ -9860,6 +10010,8 @@ export default function App() {
     let subscribeDispatched = !switchedHost && Boolean(activeStreamTargetIdInSessionRef.current);
     let negotiatedPreferH264 = false;
     let negotiatedPreferHevc = false;
+    let negotiatedPreferAv1 = false;
+    let negotiatedPreferVp9 = false;
     let negotiatedFps = Math.max(
       15,
       targetStreamFpsRef.current || activeTargetRefreshRef.current || 60
@@ -10033,7 +10185,10 @@ export default function App() {
               negotiatedFps,
               negotiatedPreferH264 && !h264RuntimeFailedRef.current,
               negotiatedPreferHevc && !hevcRuntimeFailedRef.current,
-              isDedicatedSlotWindow
+              isDedicatedSlotWindow,
+              negotiatedPreferAv1 && !av1RuntimeFailedRef.current,
+              negotiatedPreferVp9 && !vp9RuntimeFailedRef.current,
+              preferredCodecRef.current
             )
             .catch(() => {});
         }
@@ -10221,6 +10376,43 @@ export default function App() {
             curTel.jitterEmaMs
           );
         };
+        const resubscribeAfterCodecFallback = (failedCodec: "hevc" | "av1" | "vp9") => {
+          if (cancelled) return;
+          if (failedCodec === "hevc") {
+            if (hevcRuntimeFailedRef.current) return;
+            hevcRuntimeFailedRef.current = true;
+          } else if (failedCodec === "av1") {
+            if (av1RuntimeFailedRef.current) return;
+            av1RuntimeFailedRef.current = true;
+          } else {
+            if (vp9RuntimeFailedRef.current) return;
+            vp9RuntimeFailedRef.current = true;
+          }
+          const nextFlags = computeCodecSubscriptionFlags(
+            h264CodecRef.current,
+            preferredCodecRef.current,
+            {
+              h264: h264RuntimeFailedRef.current,
+              hevc: hevcRuntimeFailedRef.current,
+              av1: av1RuntimeFailedRef.current,
+              vp9: vp9RuntimeFailedRef.current,
+            }
+          );
+          negotiatedPreferH264 = nextFlags.preferH264;
+          negotiatedPreferHevc = nextFlags.preferHevc;
+          negotiatedPreferAv1 = nextFlags.preferAv1;
+          negotiatedPreferVp9 = nextFlags.preferVp9;
+          logDiag("warn", "video.codec", `${failedCodec.toUpperCase()} runtime fallback; resubscribing`);
+          setActiveCodecLabel(
+            nextFlags.preferHevc ? "HEVC / H.265 (Zero-B)" : "H.264 Zero-Delay"
+          );
+          const curTid = activeTargetIdRef.current;
+          if (curTid) {
+            h264Decoder?.resetForResubscribe();
+            dispatchStreamSubscribeForTarget(curTid, true);
+          }
+        };
+        let activeDecoderCodec: ActiveVideoCodecKind = "h264";
         h264Decoder = new HardwareH264StreamDecoder(
           support.codec,
           (frame, w, h, seq, decodeMs, pktIsHevc, remainingBacklog) => {
@@ -10233,7 +10425,11 @@ export default function App() {
               tel.decodeEmaMs > 0
                 ? Math.round((tel.decodeEmaMs * 0.75 + decodeMs * 0.25) * 10) / 10
                 : Math.round(decodeMs * 10) / 10;
-            if (lastReportedHevc !== pktIsHevc) {
+            if (
+              activeDecoderCodec !== "av1" &&
+              activeDecoderCodec !== "vp9" &&
+              lastReportedHevc !== pktIsHevc
+            ) {
               lastReportedHevc = pktIsHevc;
               setActiveCodecLabel(pktIsHevc ? "HEVC / H.265 (Zero-B)" : "H.264 Zero-Delay");
             }
@@ -10248,25 +10444,8 @@ export default function App() {
               if (decodeMs >= 34 && remainingBacklog === 0) {
                 slowHevcStreak++;
                 if (slowHevcStreak >= 6) {
-                  hevcRuntimeFailedRef.current = true;
                   logDiag("warn", "video.hevc", `HEVC decode slow (${decodeMs}ms x6), switching to H.264 Zero-Delay`);
-                  setActiveCodecLabel("H.264 Zero-Delay");
-                  const curTid = activeTargetIdRef.current;
-                  if (curTid) {
-                    void remoteApi
-                      .subscribeRemoteStream(
-                        activeHostId,
-                        curTid,
-                        Math.max(
-                          15,
-                          targetStreamFpsRef.current || activeTargetRefreshRef.current || 60
-                        ),
-                        true,
-                        false,
-                        isDedicatedSlotWindow
-                      )
-                      .catch(() => {});
-                  }
+                  resubscribeAfterCodecFallback("hevc");
                 }
               } else if (decodeMs < 34) {
                 slowHevcStreak = 0;
@@ -10310,33 +10489,29 @@ export default function App() {
                   ),
                   false,
                   false,
-                  isDedicatedSlotWindow
+                  isDedicatedSlotWindow,
+                  false,
+                  false,
+                  preferredCodecRef.current
                 )
                 .catch(() => {});
             }
           },
           support.hardwareAcceleration,
           !hevcRuntimeFailedRef.current ? support.hevcCodec ?? null : null,
-          () => {
-            if (cancelled || hevcRuntimeFailedRef.current) return;
-            hevcRuntimeFailedRef.current = true;
-            setActiveCodecLabel("H.264 Zero-Delay");
-            const curTid = activeTargetIdRef.current;
-            if (curTid) {
-              void remoteApi
-                .subscribeRemoteStream(
-                  activeHostId,
-                  curTid,
-                  Math.max(
-                    15,
-                    targetStreamFpsRef.current || activeTargetRefreshRef.current || 60
-                  ),
-                  true,
-                  false,
-                  isDedicatedSlotWindow
-                )
-                .catch(() => {});
-            }
+          () => resubscribeAfterCodecFallback("hevc"),
+          {
+            av1Codec: !av1RuntimeFailedRef.current ? support.av1Codec ?? null : null,
+            vp9Codec: !vp9RuntimeFailedRef.current ? support.vp9Codec ?? null : null,
+            onActiveCodecChange: (codec) => {
+              if (cancelled) return;
+              activeDecoderCodec = codec;
+              lastReportedHevc = codec === "hevc";
+              setActiveCodecLabel(formatActiveCodecLabel(codec));
+            },
+            onCodecFallback: (failedCodec) => {
+              resubscribeAfterCodecFallback(failedCodec);
+            },
           }
         );
         const decoderWithYuv444 = h264Decoder as HardwareH264StreamDecoder & {
@@ -10393,12 +10568,17 @@ export default function App() {
     ) => {
       if (cancelled || !targetIdToSub) return;
       const support = h264CodecRef.current;
-      const isAndroidOrWindowsClient =
-        typeof navigator !== "undefined" && /(?:Android|Windows)/i.test(navigator.userAgent);
-      const preferH264 = Boolean(support && !h264RuntimeFailedRef.current);
-      const preferHevc = Boolean(
-        !isAndroidOrWindowsClient && preferH264 && support?.hevcCodec && !hevcRuntimeFailedRef.current
+      const codecFlags = computeCodecSubscriptionFlags(
+        support,
+        preferredCodecRef.current,
+        {
+          h264: h264RuntimeFailedRef.current,
+          hevc: hevcRuntimeFailedRef.current,
+          av1: av1RuntimeFailedRef.current,
+          vp9: vp9RuntimeFailedRef.current,
+        }
       );
+      const { preferH264, preferHevc, preferAv1, preferVp9 } = codecFlags;
       const hostObj = activeHostObjRef.current;
       const qCfg = latestQualityConfigRef.current;
       const rawDesiredFps = Math.max(
@@ -10416,6 +10596,8 @@ export default function App() {
       });
       negotiatedPreferH264 = preferH264;
       negotiatedPreferHevc = preferHevc;
+      negotiatedPreferAv1 = preferAv1;
+      negotiatedPreferVp9 = preferVp9;
       negotiatedFps = reqFps;
       subscribeDispatched = true;
       subscribedHostInWindowRef.current = activeHostId;
@@ -10433,12 +10615,15 @@ export default function App() {
           reqFps,
           preferH264,
           preferHevc,
-          isDedicatedSlotWindow
+          isDedicatedSlotWindow,
+          preferAv1,
+          preferVp9,
+          codecFlags.preferredCodec
         )
         .then(() => {
           if (cancelled || activeTargetIdRef.current !== targetIdToSub) return;
           if (!isHotMonitorSwitch) {
-            armFirstFrameWatchdog(280);
+            armFirstFrameWatchdog(isRelayTransportKind(curTransport) ? 1200 : 280);
           }
           const latestQ = latestQualityConfigRef.current;
           const curHostObj = activeHostObjRef.current;
@@ -10479,7 +10664,8 @@ export default function App() {
               : null,
             latestAutoFps,
             latestQ.preferYuv444,
-            latestQ.dataSaver
+            latestQ.dataSaver,
+            codecFlags.preferredCodec
           ).catch(() => {});
           if (isHotMonitorSwitch) {
             void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
@@ -10507,6 +10693,7 @@ export default function App() {
       if (cancelled) return;
       codecProbePending = false;
       h264CodecRef.current = support;
+      setLocalCodecSupport(support);
       const preferH264 = Boolean(support && !h264RuntimeFailedRef.current);
       if (preferH264 && support) {
         const dec = ensureH264Decoder(support);
@@ -10698,6 +10885,8 @@ export default function App() {
         } else {
           h264RuntimeFailedRef.current = true;
           hevcRuntimeFailedRef.current = true;
+          av1RuntimeFailedRef.current = true;
+          vp9RuntimeFailedRef.current = true;
           const curTid = activeTargetIdRef.current;
           if (nowPerf - lastRgbaFallbackReqAt >= 1200 && curTid) {
             lastRgbaFallbackReqAt = nowPerf;
@@ -10708,7 +10897,10 @@ export default function App() {
                 targetStreamFpsRef.current,
                 false,
                 false,
-                isDedicatedSlotWindow
+                isDedicatedSlotWindow,
+                false,
+                false,
+                preferredCodecRef.current
               )
               .catch(() => {});
           }
@@ -10891,7 +11083,13 @@ export default function App() {
             window.clearTimeout(wsReconnectTimer);
             wsReconnectTimer = 0;
           }
-          armFirstFrameWatchdog(280);
+          armFirstFrameWatchdog(
+            isRelayTransportKind(
+              liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind
+            )
+              ? 1200
+              : 280
+          );
         };
 
         socket.onmessage = (ev) => {
@@ -11029,7 +11227,10 @@ export default function App() {
                     resubFps,
                     negotiatedPreferH264 && !h264RuntimeFailedRef.current,
                     negotiatedPreferHevc && !hevcRuntimeFailedRef.current,
-                    isDedicatedSlotWindow
+                    isDedicatedSlotWindow,
+                    negotiatedPreferAv1 && !av1RuntimeFailedRef.current,
+                    negotiatedPreferVp9 && !vp9RuntimeFailedRef.current,
+                    preferredCodecRef.current
                   )
                   .then(() => {
                     if (cancelled) return;
@@ -11057,7 +11258,8 @@ export default function App() {
                         : null,
                       qCfg.userStreamFps == null,
                       qCfg.preferYuv444,
-                      qCfg.dataSaver
+                      qCfg.dataSaver,
+                      preferredCodecRef.current
                     ).catch(() => {});
                     void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
                   })
@@ -11143,7 +11345,10 @@ export default function App() {
             resubFps,
             negotiatedPreferH264 && !h264RuntimeFailedRef.current,
             negotiatedPreferHevc && !hevcRuntimeFailedRef.current,
-            isDedicatedSlotWindow
+            isDedicatedSlotWindow,
+            negotiatedPreferAv1 && !av1RuntimeFailedRef.current,
+            negotiatedPreferVp9 && !vp9RuntimeFailedRef.current,
+            preferredCodecRef.current
           )
           .then(() => {
             if (cancelled) return;
@@ -11169,7 +11374,8 @@ export default function App() {
               qCfg.customBitrateMbps != null ? Math.round(qCfg.customBitrateMbps * 1000) : null,
               qCfg.userStreamFps == null,
               qCfg.preferYuv444,
-              qCfg.dataSaver
+              qCfg.dataSaver,
+              preferredCodecRef.current
             ).catch(() => {});
             void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
           })
@@ -12586,17 +12792,15 @@ export default function App() {
               qCfg.userStreamFps == null
                 ? Math.min(rawFps, (nextView.rtt_ms ?? 0) >= 150 ? 30 : 60)
                 : rawFps;
-            const isAndroidOrWin =
-              typeof navigator !== "undefined" &&
-              /(?:Android|Windows)/i.test(navigator.userAgent);
-            const preferH264 = Boolean(
-              h264CodecRef.current && !h264RuntimeFailedRef.current
-            );
-            const preferHevc = Boolean(
-              !isAndroidOrWin &&
-                preferH264 &&
-                h264CodecRef.current?.hevcCodec &&
-                !hevcRuntimeFailedRef.current
+            const codecFlags = computeCodecSubscriptionFlags(
+              h264CodecRef.current,
+              preferredCodecRef.current,
+              {
+                h264: h264RuntimeFailedRef.current,
+                hevc: hevcRuntimeFailedRef.current,
+                av1: av1RuntimeFailedRef.current,
+                vp9: vp9RuntimeFailedRef.current,
+              }
             );
             subscribedHostInWindowRef.current = nextView.host_id;
             activeStreamTargetIdInSessionRef.current = tid;
@@ -12608,9 +12812,12 @@ export default function App() {
                 nextView.host_id,
                 tid,
                 reqFps,
-                preferH264,
-                preferHevc,
-                isDedicatedSlotWindowRef.current
+                codecFlags.preferH264,
+                codecFlags.preferHevc,
+                isDedicatedSlotWindowRef.current,
+                codecFlags.preferAv1,
+                codecFlags.preferVp9,
+                codecFlags.preferredCodec
               )
               .catch(() => {});
           }
@@ -12839,17 +13046,15 @@ export default function App() {
                 transportKind: nextView.transport_kind,
                 rttMs: nextView.rtt_ms,
               });
-              const isAndroidOrWin =
-                typeof navigator !== "undefined" &&
-                /(?:Android|Windows)/i.test(navigator.userAgent);
-              const preferH264 = Boolean(
-                h264CodecRef.current && !h264RuntimeFailedRef.current
-              );
-              const preferHevc = Boolean(
-                !isAndroidOrWin &&
-                  preferH264 &&
-                  h264CodecRef.current?.hevcCodec &&
-                  !hevcRuntimeFailedRef.current
+              const codecFlags = computeCodecSubscriptionFlags(
+                h264CodecRef.current,
+                preferredCodecRef.current,
+                {
+                  h264: h264RuntimeFailedRef.current,
+                  hevc: hevcRuntimeFailedRef.current,
+                  av1: av1RuntimeFailedRef.current,
+                  vp9: vp9RuntimeFailedRef.current,
+                }
               );
               subscribedHostInWindowRef.current = nextView.host_id;
               activeStreamTargetIdInSessionRef.current = tid;
@@ -12861,9 +13066,12 @@ export default function App() {
                   nextView.host_id,
                   tid,
                   reqFps,
-                  preferH264,
-                  preferHevc,
-                  isDedicatedSlotWindowRef.current
+                  codecFlags.preferH264,
+                  codecFlags.preferHevc,
+                  isDedicatedSlotWindowRef.current,
+                  codecFlags.preferAv1,
+                  codecFlags.preferVp9,
+                  codecFlags.preferredCodec
                 )
                 .catch(() => {});
             }
@@ -13314,7 +13522,8 @@ export default function App() {
       customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null,
       isDynamicFps,
       currentYuv444,
-      dataSaver
+      dataSaver,
+      preferredCodecRef.current
     )
       .then(() => {
         if (forceNative1To1Stream && !activeHostIsMeteredRelay && !dataSaver) {
@@ -13862,7 +14071,8 @@ export default function App() {
         customMbps != null ? Math.round(customMbps * 1000) : null,
         isDynamicFps,
         resolvedYuv444,
-        resolvedDataSaver
+        resolvedDataSaver,
+        preferredCodecRef.current
       )
         .then(() => {
           if (nextYuv444 !== undefined || nextDataSaver !== undefined) {
@@ -13896,6 +14106,98 @@ export default function App() {
       !dataSaver
     );
   }, [handleApplyStreamQuality, qualityPreset, customBitrateMbps, dataSaver]);
+
+  const handleChangePreferredCodec = useCallback(
+    (next: PreferredVideoCodec) => {
+      const targetHostId = activeHost?.host_id ?? activeHostIdRef.current;
+      const saved = savePreferredCodec(next, targetHostId);
+      setPreferredCodec(saved);
+      preferredCodecRef.current = saved;
+      if (saved === "hevc") {
+        hevcRuntimeFailedRef.current = false;
+        activeH264DecoderRef.current?.reenableAltCodec("hevc");
+      }
+      if (saved === "av1") {
+        av1RuntimeFailedRef.current = false;
+        activeH264DecoderRef.current?.reenableAltCodec("av1");
+      }
+      if (saved === "vp9") {
+        vp9RuntimeFailedRef.current = false;
+        activeH264DecoderRef.current?.reenableAltCodec("vp9");
+      }
+      if (!activeHost || !activeTarget) return;
+      const curTransport = liveTransportKindRef.current ?? activeHost.transport_kind;
+      const isRelayPath = isRelayTransportKind(curTransport);
+      const isSelfHostedRelayPath = curTransport === "self_hosted_relay";
+      const isDynamicFps = userStreamFps == null || userStreamFps <= 0;
+      const rawFpsVal = isDynamicFps
+        ? Math.min(144, Math.max(60, activeTargetRefresh))
+        : userStreamFps!;
+      const fpsVal = resolveRequestedStreamFps({
+        rawDesiredFps: rawFpsVal,
+        autoFpsActive: isDynamicFps,
+        dataSaver,
+        transportKind: curTransport,
+        rttMs: activeHost.rtt_ms,
+      });
+      const codecFlags = computeCodecSubscriptionFlags(h264CodecRef.current, saved, {
+        h264: h264RuntimeFailedRef.current,
+        hevc: hevcRuntimeFailedRef.current,
+        av1: av1RuntimeFailedRef.current,
+        vp9: vp9RuntimeFailedRef.current,
+      });
+      const { wirePreset, maxHeightPx } = resolveStreamQualityWireWithYuv444(qualityPreset, {
+        ...latestQualityWireOptionsRef.current,
+        isRelay: isRelayPath,
+        isSelfHostedRelay: isSelfHostedRelayPath,
+        isLan: Boolean(activeHost.is_lan),
+        dataSaver,
+        yuv444: preferYuv444,
+      });
+      activeH264DecoderRef.current?.resetForResubscribe();
+      void remoteApi
+        .subscribeRemoteStream(
+          activeHost.host_id,
+          activeTarget.id,
+          fpsVal,
+          codecFlags.preferH264,
+          codecFlags.preferHevc,
+          isDedicatedSlotWindow,
+          codecFlags.preferAv1,
+          codecFlags.preferVp9,
+          codecFlags.preferredCodec
+        )
+        .then(() =>
+          setRemoteStreamQualityWithYuv444(
+            activeHost.host_id,
+            activeTarget.id,
+            wirePreset,
+            fpsVal,
+            maxHeightPx,
+            customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null,
+            isDynamicFps,
+            preferYuv444,
+            dataSaver,
+            saved
+          )
+        )
+        .then(() => remoteApi.requestRemoteKeyframe(activeHost.host_id))
+        .catch((err) => showToast(localizeRemoteError(err, t)));
+    },
+    [
+      activeHost,
+      activeTarget,
+      activeTargetRefresh,
+      customBitrateMbps,
+      dataSaver,
+      isDedicatedSlotWindow,
+      preferYuv444,
+      qualityPreset,
+      showToast,
+      t,
+      userStreamFps,
+    ]
+  );
 
   const handleChangeDesktopCursorMode = useCallback(
     (mode: "smart" | "controller" | "locked") => {
@@ -14731,10 +15033,14 @@ export default function App() {
             return;
           }
           if (isPinAuthError(err)) {
+            const totpMode = detectHostTotpModeFromError(err);
             setPinPromptInput("");
+            setPinPromptTotpInput("");
+            setPinPromptTotpUseRecovery(false);
             setPinPromptError(pinOverride ? formatConnectError(err) : null);
             setPinPrompt({
               label: tile.displayTitle,
+              hostTotpMode: totpMode,
               retryWithPin: (enteredPin) => {
                 void attemptWallConnect(enteredPin, allowFallback);
               },
@@ -15469,6 +15775,7 @@ export default function App() {
     setSelectedTargetId(target.id);
     if (dest === "stage") {
       if (isHeadlessTarget(target)) {
+        setSshTerminalContext(null);
         markHostSessionChannel(host.host_id, "terminal");
         setActiveSection("terminal");
         return;
@@ -15480,6 +15787,7 @@ export default function App() {
       }
       setViewOnlyMode(viewOnly);
     } else if (dest === "terminal") {
+      setSshTerminalContext(null);
       markHostSessionChannel(host.host_id, "terminal");
     } else if (dest === "transfer") {
       markHostSessionChannel(host.host_id, "transfer");
@@ -15522,6 +15830,7 @@ export default function App() {
     const immediateToStage =
       dest === "window" && isNativeMobilePlatform() && node.os_platform.toLowerCase() !== "linux";
     if (dest === "terminal") {
+      setSshTerminalContext(null);
       if (selectedHostId && selectedHostId !== node.device_id) {
         selectedHostIdRef.current = null;
         setSelectedHostId(null);
@@ -15561,13 +15870,13 @@ export default function App() {
       .catch((e) => {
         if (mySeq !== connectSeqRef.current) return;
         setPendingStageConnect(null);
-        if (immediateToStage || dest === "terminal") {
-          setActiveSection((cur) =>
-            cur === "stage" || cur === "terminal" ? "devices" : cur
-          );
-        }
         const fb = parseFallbackConsentError(e);
         if (fb && !allowOfficialFallback) {
+          if (immediateToStage || dest === "terminal") {
+            setActiveSection((cur) =>
+              cur === "stage" || cur === "terminal" ? "devices" : cur
+            );
+          }
           setFallbackConsentPrompt({
             relayName: fb.relayName,
             detail: fb.detail,
@@ -15583,15 +15892,59 @@ export default function App() {
           setPinInput("");
         }
         if (isPinAuthError(e)) {
-          setPinPromptInput("");
+          if (immediateToStage || dest === "terminal") {
+            setActiveSection((cur) =>
+              cur === "stage" || cur === "terminal" ? "devices" : cur
+            );
+          }
+          const totpMode = detectHostTotpModeFromError(e);
+          const savedStaticPin =
+            totpMode === "password_and_totp"
+              ? savedAddrPinsRef.current.get(node.device_id) ?? ""
+              : "";
+          setPinPromptInput(savedStaticPin);
+          setPinPromptTotpInput("");
+          setPinPromptTotpUseRecovery(false);
           setPinPromptError(hadLivePending ? formatConnectError(e) : null);
           setPinPrompt({
             label: node.display_name,
             meshNode: node,
             meshTargetId: targetId,
             meshDest: dest,
+            hostTotpMode: totpMode,
           });
           return;
+        }
+        if (dest === "terminal") {
+          const sshCfg = sshFallbackByDeviceRef.current[node.device_id];
+          if (sshCfg?.enabled && sshCfg.auto_fallback) {
+            setSshTerminalContext({
+              deviceId: node.device_id,
+              displayName: node.display_name,
+              osPlatform: node.os_platform,
+              mode: "ssh_fallback",
+              error: formatConnectError(e),
+              meshNode: node,
+              targetId,
+            });
+            setActiveSection("terminal");
+            showToast(t("sshFallback.autoFallbackTriggeredToast"));
+            return;
+          }
+          setSshTerminalContext({
+            deviceId: node.device_id,
+            displayName: node.display_name,
+            osPlatform: node.os_platform,
+            mode: "krp_failed",
+            error: formatConnectError(e),
+            meshNode: node,
+            targetId,
+          });
+          setActiveSection("terminal");
+          return;
+        }
+        if (immediateToStage) {
+          setActiveSection((cur) => (cur === "stage" ? "devices" : cur));
         }
         if (hadLivePending) {
           setPinPrompt(null);
@@ -16716,6 +17069,32 @@ export default function App() {
       onTogglePreferYuv444={handleTogglePreferYuv444}
       dataSaver={dataSaver}
       onToggleDataSaver={handleToggleDataSaver}
+      preferredCodec={preferredCodec}
+      supportedCodecs={(() => {
+        const hostCodecs = (activeTarget?.capabilities?.media?.codecs ?? []).map((c) =>
+          c.toLowerCase()
+        );
+        const hasHostList = hostCodecs.length > 0;
+        return {
+          h264: true,
+          hevc: Boolean(
+            localCodecSupport?.hevcCodec &&
+              (!hasHostList ||
+                hostCodecs.some((c) => c.includes("hevc") || c.includes("h265")))
+          ),
+          av1: Boolean(
+            localCodecSupport?.av1Codec &&
+              hasHostList &&
+              hostCodecs.some((c) => c.includes("av1"))
+          ),
+          vp9: Boolean(
+            localCodecSupport?.vp9Codec &&
+              hasHostList &&
+              hostCodecs.some((c) => c.includes("vp9"))
+          ),
+        };
+      })()}
+      onChangePreferredCodec={handleChangePreferredCodec}
       sessionTrafficBytes={sessionTrafficBytes}
       liveRttMs={liveRttMs || activeHost?.rtt_ms || 0}
       udpFastActive={udpFastActive}
@@ -17084,14 +17463,15 @@ export default function App() {
         const targetHostId = activeHost.host_id;
         const targetId = activeTarget.id;
         const targetFps = activeTarget.refresh_rate || 90;
-        const isAndroidOrWindowsClient =
-          typeof navigator !== "undefined" && /(?:Android|Windows)/i.test(navigator.userAgent);
-        const preferH264 = Boolean(h264CodecRef.current && !h264RuntimeFailedRef.current);
-        const preferHevc = Boolean(
-          !isAndroidOrWindowsClient &&
-            preferH264 &&
-            h264CodecRef.current?.hevcCodec &&
-            !hevcRuntimeFailedRef.current
+        const codecFlags = computeCodecSubscriptionFlags(
+          h264CodecRef.current,
+          preferredCodecRef.current,
+          {
+            h264: h264RuntimeFailedRef.current,
+            hevc: hevcRuntimeFailedRef.current,
+            av1: av1RuntimeFailedRef.current,
+            vp9: vp9RuntimeFailedRef.current,
+          }
         );
         const resubscribeExisting = () => {
           subscribedHostInWindowRef.current = targetHostId;
@@ -17101,9 +17481,12 @@ export default function App() {
               targetHostId,
               targetId,
               targetFps,
-              preferH264,
-              preferHevc,
-              isDedicatedSlotWindow
+              codecFlags.preferH264,
+              codecFlags.preferHevc,
+              isDedicatedSlotWindow,
+              codecFlags.preferAv1,
+              codecFlags.preferVp9,
+              codecFlags.preferredCodec
             )
             .then(() => setStreamReconnectNonce((n) => n + 1))
             .catch((err) => showToast(localizeRemoteError(err, t)));
@@ -17616,6 +17999,7 @@ export default function App() {
             antifraudChallengeId: proof?.challengeId,
             antifraudDeclaration: proof?.declaration,
             rememberAntifraudAck: proof?.rememberForAccount ?? true,
+            locale: language,
           });
           if (opts?.onSuccess) {
             opts.onSuccess(st);
@@ -17623,6 +18007,18 @@ export default function App() {
             handleAgentHostingResumed(st);
           }
         } catch (e) {
+          if (
+            isNativeMob &&
+            !proof &&
+            /MOBILE_ANTIFRAUD_CHALLENGE_REQUIRED/i.test(String(e))
+          ) {
+            void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+            setPendingEnableHostRequiresQuiz(true);
+            setPendingEnableHostAction(() => (nextProof?: MobileAntiFraudConfirmProof) => {
+              void executeResume(nextProof);
+            });
+            return;
+          }
           void remoteApi.getDesktopPermissions().then(setDesktopPermissions).catch(() => {});
           void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
           if (opts?.onError) {
@@ -17638,11 +18034,53 @@ export default function App() {
         return;
       }
 
-      setPendingEnableHostAction(() => (proof?: MobileAntiFraudConfirmProof) => {
-        void executeResume(proof);
-      });
+      if (!isNativeMob) {
+        setPendingEnableHostRequiresQuiz(false);
+        setPendingEnableHostAction(() => (proof?: MobileAntiFraudConfirmProof) => {
+          void executeResume(proof);
+        });
+        return;
+      }
+
+      if (isChineseLocale(language)) {
+        setPendingEnableHostRequiresQuiz(true);
+        setPendingEnableHostAction(() => (proof?: MobileAntiFraudConfirmProof) => {
+          void executeResume(proof);
+        });
+        return;
+      }
+
+      if (curStatus?.observed_client_country) {
+        setPendingEnableHostRequiresQuiz(
+          requiresMobileAntiFraudQuiz(language, curStatus.observed_client_country)
+        );
+        setPendingEnableHostAction(() => (proof?: MobileAntiFraudConfirmProof) => {
+          void executeResume(proof);
+        });
+        return;
+      }
+
+      void remoteApi
+        .getAgentHostStatus()
+        .then((fresh) => {
+          setAgentHostStatus(fresh);
+          setPendingEnableHostRequiresQuiz(
+            requiresMobileAntiFraudQuiz(language, fresh?.observed_client_country)
+          );
+          setPendingEnableHostAction(() => (proof?: MobileAntiFraudConfirmProof) => {
+            void executeResume(proof);
+          });
+        })
+        .catch(() => {
+          setPendingEnableHostRequiresQuiz(
+            requiresMobileAntiFraudQuiz(language, curStatus?.observed_client_country)
+          );
+          setPendingEnableHostAction(() => (proof?: MobileAntiFraudConfirmProof) => {
+            void executeResume(proof);
+          });
+        });
     },
-    [handleAgentHostingResumed, isNativeMobilePlatform, showToast, t]
+    [handleAgentHostingResumed, isNativeMobilePlatform, language, showToast, t]
   );
   startEnableHostFlowRef.current = startEnableHostFlow;
 
@@ -18203,9 +18641,13 @@ export default function App() {
               })
               .catch((e) => {
                 if (isPinAuthError(e)) {
+                  const totpMode = detectHostTotpModeFromError(e);
                   setPinPromptInput("");
+                  setPinPromptTotpInput("");
+                  setPinPromptTotpUseRecovery(false);
                   setPinPrompt({
                     label: roomVal || wsUrl,
+                    hostTotpMode: totpMode,
                     retryWithPin: attemptRoom,
                   });
                 }
@@ -18696,6 +19138,45 @@ export default function App() {
         </AlertDialogContent>
       </AlertDialog>
 
+      {sshFallbackModalTarget && (
+        <SshFallbackConfigModal
+          open={Boolean(sshFallbackModalTarget)}
+          onOpenChange={(open) => {
+            if (!open) setSshFallbackModalTarget(null);
+          }}
+          t={t}
+          deviceId={sshFallbackModalTarget.deviceId}
+          deviceName={sshFallbackModalTarget.displayName}
+          defaultHostHint={sshFallbackModalTarget.defaultHostHint}
+          onShowToast={showToast}
+          onSaved={(summary) => {
+            const targetId = sshFallbackModalTarget.deviceId;
+            setSshFallbackByDevice((prev) => {
+              const next = { ...prev };
+              if (summary) {
+                next[targetId] = summary;
+              } else {
+                delete next[targetId];
+              }
+              return next;
+            });
+            void refreshSshFallbacks();
+          }}
+          onOpenSshTerminal={(did) => {
+            const matchedNode = cloudNodes.find((n) => n.device_id === did);
+            setSshTerminalContext({
+              deviceId: did,
+              displayName:
+                sshFallbackModalTarget.displayName || matchedNode?.display_name || did,
+              osPlatform: matchedNode?.os_platform || "linux",
+              mode: "ssh_fallback",
+              meshNode: matchedNode,
+            });
+            setActiveSection("terminal");
+          }}
+        />
+      )}
+
       <PanelErrorBoundary onReset={() => setAboutModalOpen(false)}>
         <AboutAndFeedbackModal
           open={aboutModalOpen}
@@ -18845,26 +19326,42 @@ export default function App() {
         pinPrompt={pinPrompt}
         pinPromptInput={pinPromptInput}
         setPinPromptInput={setPinPromptInput}
+        pinPromptTotpInput={pinPromptTotpInput}
+        setPinPromptTotpInput={setPinPromptTotpInput}
+        pinPromptTotpUseRecovery={pinPromptTotpUseRecovery}
+        setPinPromptTotpUseRecovery={setPinPromptTotpUseRecovery}
         submitting={pinPromptSubmitting}
         errorMessage={pinPromptError}
         onClearError={() => setPinPromptError(null)}
         onCancel={handleCancelPinPrompt}
         onConfirm={(trustDevice = true) => {
-          if (!pinPrompt || !pinPromptInput.trim() || pinPromptSubmitting) return;
+          if (!pinPrompt || pinPromptSubmitting) return;
           const target = pinPrompt;
-          const pin = pinPromptInput.trim();
+          const hostTotpMode: HostTotpMode = target.hostTotpMode ?? "off";
+          const pin = hostTotpMode === "totp_only" ? "" : pinPromptInput.trim();
+          const totpCode = pinPromptTotpInput.trim();
+          if (hostTotpMode === "totp_only" && !totpCode) return;
+          if (hostTotpMode === "password_and_totp" && (!pin || !totpCode)) return;
+          if (hostTotpMode === "off" && !pin) return;
           if (target.livePending) {
             setPinPromptSubmitting(true);
             setPinPromptError(null);
+            // Only cache static connection password in `password_and_totp` mode; NEVER cache TOTP/recovery codes!
+            if (hostTotpMode === "password_and_totp" && pin) {
+              savedAddrPinsRef.current.set(target.livePending.hostId, pin);
+            }
             void remoteApi
               .submitPendingConnectAuth({
                 attemptId: target.livePending.attemptId,
                 hostId: target.livePending.hostId,
                 securityPin: pin,
+                totpCode: totpCode || null,
                 trustDevice,
               })
               .then(() => {
                 setPinPromptInput("");
+                setPinPromptTotpInput("");
+                setPinPromptTotpUseRecovery(false);
               })
               .catch((err) => {
                 setPinPromptError(formatConnectError(err));
@@ -18874,13 +19371,22 @@ export default function App() {
               });
             return;
           }
-          // Never store an ephemeral 5-minute dynamic token into persistent `pinInput` state!
+          // Never store an ephemeral 5-minute dynamic token or TOTP code into persistent `pinInput` state!
+          const fallbackPin = hostTotpMode === "totp_only" ? totpCode : pin;
           setPinPrompt(null);
+          setPinPromptTotpInput("");
+          setPinPromptTotpUseRecovery(false);
           setPinPromptError(null);
           if (target.retryWithPin) {
-            target.retryWithPin(pin);
+            target.retryWithPin(fallbackPin);
           } else if (target.addr) {
-            void handleConnect(target.addr, pin, target.label, target.addrDest ?? "window");
+            void handleConnect(
+              target.addr,
+              fallbackPin,
+              target.label,
+              target.addrDest ?? "window",
+              hostTotpMode === "totp_only"
+            );
           } else if (target.meshNode) {
             const n = target.meshNode;
             const dest = target.meshDest ?? "window";
@@ -18905,7 +19411,7 @@ export default function App() {
               void remoteApi
                 .smartConnectMeshNode(
                   n,
-                  pin,
+                  fallbackPin,
                   effectiveSelfHostedRelayId,
                   selectedOfficialNodeId || null,
                   false,
@@ -18934,7 +19440,9 @@ export default function App() {
                     return;
                   }
                   if (isPinAuthError(err)) {
-                    setPinPromptInput("");
+                    setPinPromptInput(hostTotpMode === "password_and_totp" ? pin : "");
+                    setPinPromptTotpInput("");
+                    setPinPromptTotpUseRecovery(false);
                     setPinPromptError(formatConnectError(err));
                     setPinPrompt(target);
                   } else if (pinPromptRef.current?.livePending) {
@@ -19273,11 +19781,12 @@ export default function App() {
 
       <HostAntiFraudConfirmModal
         open={pendingEnableHostAction !== null}
-        mobileMode={isNativeMobilePlatform()}
+        mobileMode={pendingEnableHostRequiresQuiz}
         windowsLimitedPrivilege={isWindowsLimitedPrivilege}
         locale={language}
         t={t}
         onCancel={(abortedReason, errorMessage) => {
+          setPendingEnableHostRequiresQuiz(false);
           setPendingEnableHostAction(null);
           if (errorMessage) {
             showToast(localizeRemoteError(errorMessage, t));
@@ -19293,14 +19802,16 @@ export default function App() {
         }}
         onConfirm={(proof) => {
           const act = pendingEnableHostAction;
+          setPendingEnableHostRequiresQuiz(false);
           setPendingEnableHostAction(null);
           act?.(proof);
         }}
         onConfirmAndElevate={() => {
+          setPendingEnableHostRequiresQuiz(false);
           setPendingEnableHostAction(null);
           void (async () => {
             try {
-              const st = await remoteApi.resumeAgentHosting({});
+              const st = await remoteApi.resumeAgentHosting({ locale: language });
               setAgentHostStatus(st);
               const perms = await remoteApi.requestDesktopPermission("admin");
               setDesktopPermissions(perms);
@@ -19576,8 +20087,59 @@ export default function App() {
   );
 
   const renderTerminalView = () => {
-    const termHost = selectedHostObj ?? activeHost;
-    const termTarget = selectedTargetObj ?? activeTarget ?? termHost?.targets[0] ?? null;
+    const matchedLiveHost = sshTerminalContext
+      ? hosts.find((h) => h.host_id === sshTerminalContext.deviceId && h.connected) ?? null
+      : null;
+    const termHost: ConnectedHostView | null = sshTerminalContext
+      ? matchedLiveHost ?? {
+          host_id: sshTerminalContext.deviceId,
+          host_name: sshTerminalContext.displayName,
+          host_platform: sshTerminalContext.osPlatform,
+          addr: "",
+          connected: false,
+          transport_kind: "direct_p2p",
+          rtt_ms: 0,
+          policy: {
+            plan_id: "local",
+            tier_label: "local",
+            max_resolution: [0, 0],
+            max_fps: 0,
+            max_bitrate_kbps: 0,
+            allowed_codecs: [],
+            allow_relay: false,
+            max_devices: 0,
+            allow_hdr: false,
+            allow_444: false,
+          } as unknown as ConnectedHostView["policy"],
+          targets: [
+            {
+              id: sshTerminalContext.targetId || "primary",
+              name: sshTerminalContext.displayName,
+              status: "offline",
+              resolution: [0, 0],
+              refresh_rate: 0,
+              android_api: null,
+              capabilities: {
+                node_kind: "linux_server",
+                media: { codecs: [], max_refresh_rate: 0 },
+                input: {
+                  supports_touch: false,
+                  supports_keyboard: false,
+                  supports_mouse: false,
+                  supports_wheel: false,
+                },
+                transfer: {
+                  clipboard_sync: false,
+                  chunked_file_transfer: false,
+                },
+              } as unknown as RemoteTargetSummary["capabilities"],
+            },
+          ],
+        }
+      : selectedHostObj ?? activeHost;
+    const termTarget = sshTerminalContext
+      ? termHost?.targets[0] ?? null
+      : selectedTargetObj ?? activeTarget ?? termHost?.targets[0] ?? null;
     if (!termHost || !termTarget) {
       if (pendingStageConnect) {
         return (
@@ -19621,6 +20183,15 @@ export default function App() {
         </div>
       );
     }
+    const sshCfgForTerm = sshFallbackByDevice[termHost.host_id] ?? null;
+    const matchedNodeForTerm =
+      sshTerminalContext?.meshNode ??
+      cloudNodes.find((n) => n.device_id === termHost.host_id);
+    const hostHintForTerm = extractSshHostHintFromEndpoints([
+      termHost.addr,
+      ...(matchedNodeForTerm?.lan_addrs ?? []),
+      ...(matchedNodeForTerm?.wan_addrs ?? []),
+    ]);
     return (
       <RemoteTerminalView
         clientPlatform={flavorInfo?.os_platform}
@@ -19632,7 +20203,10 @@ export default function App() {
         onToggleFullscreen={handleToggleTerminalFullscreen}
         keyboardInsetPx={keyboardInsetPx}
         softKeyboardVisible={softKeyboardVisible}
-        onBack={() => setActiveSection("devices")}
+        onBack={() => {
+          setSshTerminalContext(null);
+          setActiveSection("devices");
+        }}
         onSwitchToDesktopStage={() =>
           handleEnterVmControl(termHost.host_id, termTarget, false)
         }
@@ -19652,6 +20226,32 @@ export default function App() {
           })
         }
         portMappingActiveCount={portMappingActiveCountByDevice[termHost.host_id] ?? 0}
+        initialTransportMode={
+          sshTerminalContext?.mode === "ssh_fallback" ? "ssh_fallback" : "krp"
+        }
+        sshFallbackDeviceId={termHost.host_id}
+        sshFallbackSummary={sshCfgForTerm}
+        onOpenSshFallbackConfig={() =>
+          setSshFallbackModalTarget({
+            deviceId: termHost.host_id,
+            displayName: termHost.host_name,
+            defaultHostHint: hostHintForTerm,
+          })
+        }
+        krpConnectError={
+          sshTerminalContext?.mode === "krp_failed" ? sshTerminalContext.error ?? null : null
+        }
+        onRetryKrpConnect={
+          matchedNodeForTerm
+            ? () =>
+                handleConnectCloudMesh(
+                  matchedNodeForTerm,
+                  sshTerminalContext?.targetId ?? termTarget.id,
+                  "terminal",
+                  false
+                )
+            : undefined
+        }
         onShowToast={showToast}
       />
     );
@@ -19836,6 +20436,7 @@ export default function App() {
       }
       onConnectWallTile={handleConnectWallTile}
       onOpenTerminal={(hostId, targetId) => {
+        setSshTerminalContext(null);
         markHostSessionChannel(hostId, "terminal");
         setSelectedHostId(hostId);
         setSelectedTargetId(targetId);
@@ -19909,7 +20510,10 @@ export default function App() {
           }}
           displayVersion={displayVersion}
           activeSection={activeSection}
-          onChangeSection={(sec) => setActiveSection(sec)}
+          onChangeSection={(sec) => {
+            if (sec !== "terminal") setSshTerminalContext(null);
+            setActiveSection(sec);
+          }}
           transferSubView={
             activeSection === "wall"
               ? renderScreenWallView()
@@ -19928,7 +20532,10 @@ export default function App() {
           selectedOfficialNodeId={selectedOfficialNodeId || null}
           terminalHostId={
             activeSection === "terminal"
-              ? (selectedHostObj ?? activeHost)?.host_id ?? pendingStageConnect?.hostId ?? null
+              ? sshTerminalContext?.deviceId ??
+                (selectedHostObj ?? activeHost)?.host_id ??
+                pendingStageConnect?.hostId ??
+                null
               : null
           }
           terminalTargetId={
@@ -20014,6 +20621,7 @@ export default function App() {
             setActiveSection("transfer");
           }}
           onOpenTerminalForTarget={(hostId, targetId) => {
+            setSshTerminalContext(null);
             markHostSessionChannel(hostId, "terminal");
             setSelectedHostId(hostId);
             setSelectedTargetId(targetId);
@@ -20122,6 +20730,25 @@ export default function App() {
           onOpenPortMapping={(devId, opts) => handleOpenPortMapping(devId, undefined, opts)}
           portMappingActiveCountByDevice={portMappingActiveCountByDevice}
           portMappingTotalActiveCount={portMappingTotalActiveCount}
+          sshFallbackByDevice={sshFallbackByDevice}
+          onOpenSshFallbackConfig={(dev) =>
+            setSshFallbackModalTarget({
+              deviceId: dev.deviceId,
+              displayName: dev.displayName,
+              defaultHostHint: extractSshHostHintFromEndpoints([dev.defaultHostHint]),
+            })
+          }
+          onOpenSshFallbackTerminal={(dev) => {
+            const matchedNode = cloudNodes.find((n) => n.device_id === dev.deviceId);
+            setSshTerminalContext({
+              deviceId: dev.deviceId,
+              displayName: dev.displayName,
+              osPlatform: dev.osPlatform,
+              mode: "ssh_fallback",
+              meshNode: matchedNode,
+            });
+            setActiveSection("terminal");
+          }}
           onWakeSuccess={handleWolWakeSuccess}
           onReconnectWithRouteMode={(devId, nextMode) =>
             handleReconnectWithRouteMode(devId, nextMode)
@@ -20346,6 +20973,8 @@ export default function App() {
             }}
             onPromptPasswordConnect={({ label, meshNode, addr }) => {
               setPinPromptInput("");
+              setPinPromptTotpInput("");
+              setPinPromptTotpUseRecovery(false);
               if (meshNode) {
                 setPinPrompt({
                   label,
@@ -20409,6 +21038,25 @@ export default function App() {
             onOpenPortMapping={(devId, opts) => handleOpenPortMapping(devId, undefined, opts)}
             portMappingActiveCountByDevice={portMappingActiveCountByDevice}
             portMappingTotalActiveCount={portMappingTotalActiveCount}
+            sshFallbackByDevice={sshFallbackByDevice}
+            onOpenSshFallbackConfig={(dev) =>
+              setSshFallbackModalTarget({
+                deviceId: dev.deviceId,
+                displayName: dev.displayName,
+                defaultHostHint: extractSshHostHintFromEndpoints([dev.defaultHostHint]),
+              })
+            }
+            onOpenSshFallbackTerminal={(dev) => {
+              const matchedNode = cloudNodes.find((n) => n.device_id === dev.deviceId);
+              setSshTerminalContext({
+                deviceId: dev.deviceId,
+                displayName: dev.displayName,
+                osPlatform: dev.osPlatform,
+                mode: "ssh_fallback",
+                meshNode: matchedNode,
+              });
+              setActiveSection("terminal");
+            }}
             onWakeSuccess={handleWolWakeSuccess}
             backHandlerRef={dashboardBackHandlerRef}
             agentOnlyModeEnabled={Boolean(agentHostStatus?.agent_only_mode_enabled)}

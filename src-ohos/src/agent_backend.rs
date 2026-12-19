@@ -456,6 +456,10 @@ pub struct AgentHostStatusView {
     pub local_lan_ips: Vec<String>,
     #[serde(default)]
     pub mobile_antifraud_acked: bool,
+    #[serde(default)]
+    pub mobile_antifraud_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_client_country: Option<String>,
 }
 
 fn collect_clean_local_lan_ips() -> Vec<String> {
@@ -1134,6 +1138,8 @@ impl OhosAgentHostBackend {
             mobile_guard_overlay_mode: "expanded".to_owned(),
             local_lan_ips: collect_clean_local_lan_ips(),
             mobile_antifraud_acked,
+            mobile_antifraud_required: false,
+            observed_client_country: None,
         };
         serde_json::to_value(view).unwrap_or_else(|_| json!({}))
     }

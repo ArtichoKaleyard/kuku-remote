@@ -855,6 +855,197 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         security_changed = true;
                     }
                     ui.text(lang.pick(
+                        "本机 Authenticator 验证器（100% 离线，仅存本机加密库）",
+                        "Local Authenticator TOTP (100% offline, sealed locally)",
+                    ))
+                    .text_sm()
+                    .font_semibold();
+                    let totp_enabled = state.host_status.host_totp_enabled;
+                    let totp_mode = state.host_status.host_totp_mode;
+                    let totp_status_label = if totp_enabled {
+                        format!(
+                            "{} ({}) · {}{}",
+                            lang.pick("已启用", "Enabled"),
+                            totp_mode.as_str(),
+                            lang.pick("剩余恢复码 ", "Recovery left: "),
+                            state.host_status.host_totp_recovery_codes_remaining
+                        )
+                    } else {
+                        lang.pick("未启用", "Disabled").to_owned()
+                    };
+                    ui.text(totp_status_label).text_sm().muted();
+                    if !state.host_totp_last_recovery_codes.is_empty() {
+                        ui.text(format!(
+                            "{}: {}",
+                            lang.pick("应急恢复码（仅展示一次，请保存）", "Recovery codes (save now)"),
+                            state.host_totp_last_recovery_codes.join("  ")
+                        ))
+                        .text_sm();
+                    }
+                    if !totp_enabled {
+                        if state.host_status.has_static_pin && state.host_totp_setup.is_none() {
+                            ui.text_input(&mut state.host_totp_password_input)
+                                .password()
+                                .revealable()
+                                .placeholder(lang.pick("当前静态连接密码", "Current static password"));
+                        }
+                        if let Some(ref setup) = state.host_totp_setup {
+                            ui.text(format!("Base32: {}", setup.secret_base32)).text_sm();
+                            ui.text_input(&mut state.host_totp_code_input)
+                                .placeholder(lang.pick("输入 6 位验证码", "6-digit TOTP code"));
+                            if ui
+                                .button(lang.pick("确认激活验证器", "Confirm & Enable"))
+                                .primary()
+                                .small()
+                                .clicked()
+                            {
+                                let code = state.host_totp_code_input.trim().to_owned();
+                                let default_mode = if state.host_status.has_static_pin {
+                                    Some(kuku_proto::HostTotpMode::PasswordAndTotp)
+                                } else {
+                                    Some(kuku_proto::HostTotpMode::TotpOnly)
+                                };
+                                let b = Arc::clone(&backend);
+                                state.spawn_backend(async move {
+                                    LiteMsg::HostTotpConfirmed(ops::confirm_host_totp(
+                                        code,
+                                        default_mode,
+                                        &b,
+                                    ))
+                                });
+                            }
+                        } else if ui
+                            .button(lang.pick("启用本机验证器", "Enable Host TOTP"))
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            let pwd = {
+                                let t = state.host_totp_password_input.trim().to_owned();
+                                (!t.is_empty()).then_some(t)
+                            };
+                            let b = Arc::clone(&backend);
+                            state.spawn_backend(async move {
+                                LiteMsg::HostTotpSetup(ops::setup_host_totp(pwd, &b))
+                            });
+                        }
+                    } else {
+                        let mut totp_policy_changed = false;
+                        if ui
+                            .switch(
+                                &mut state.host_totp_require_trusted_toggle,
+                                lang.pick(
+                                    "已信任设备每次连接也需校验验证器",
+                                    "Require TOTP for trusted controllers",
+                                ),
+                            )
+                            .changed()
+                        {
+                            totp_policy_changed = true;
+                        }
+                        if ui
+                            .switch(
+                                &mut state.host_totp_require_piv_toggle,
+                                lang.pick(
+                                    "硬件 PIV 主控也需校验验证器",
+                                    "Require TOTP even with hardware PIV",
+                                ),
+                            )
+                            .changed()
+                        {
+                            totp_policy_changed = true;
+                        }
+                        if totp_policy_changed {
+                            let req_tr = Some(state.host_totp_require_trusted_toggle);
+                            let req_pv = Some(state.host_totp_require_piv_toggle);
+                            let b = Arc::clone(&backend);
+                            state.spawn_backend(async move {
+                                LiteMsg::HostTotpPolicy(ops::set_host_totp_policy(
+                                    None, req_tr, req_pv, &b,
+                                ))
+                            });
+                        }
+                        ui.row().gap(6).flex_wrap().children(|ui| {
+                            for (mode, zh, en) in [
+                                (kuku_proto::HostTotpMode::TotpOnly, "仅验证器", "TOTP Only"),
+                                (
+                                    kuku_proto::HostTotpMode::PasswordAndTotp,
+                                    "密码 + 验证器",
+                                    "Password + TOTP",
+                                ),
+                            ] {
+                                let active = totp_mode == mode;
+                                let btn = if active {
+                                    ui.button(lang.pick(zh, en)).primary().small()
+                                } else {
+                                    ui.button(lang.pick(zh, en)).outline().small()
+                                };
+                                if btn.clicked() && !active {
+                                    let b = Arc::clone(&backend);
+                                    state.spawn_backend(async move {
+                                        LiteMsg::HostTotpPolicy(ops::set_host_totp_policy(
+                                            Some(mode),
+                                            None,
+                                            None,
+                                            &b,
+                                        ))
+                                    });
+                                }
+                            }
+                        });
+                        if state.host_status.has_static_pin {
+                            ui.text_input(&mut state.host_totp_password_input)
+                                .password()
+                                .revealable()
+                                .placeholder(lang.pick("静态密码（关闭验证器时必填）", "Static password (for disable)"));
+                        }
+                        ui.text_input(&mut state.host_totp_code_input)
+                            .placeholder(lang.pick("6 位动态码（关闭/重生成）", "6-digit TOTP code"));
+                        ui.text_input(&mut state.host_totp_recovery_input)
+                            .placeholder(lang.pick("或恢复码 XXXX-XXXX", "Or recovery code"));
+                        ui.row().gap(6).flex_wrap().children(|ui| {
+                            if ui
+                                .button(lang.pick("重生成恢复码", "Regen Recovery"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                let code = state.host_totp_code_input.trim().to_owned();
+                                let b = Arc::clone(&backend);
+                                state.spawn_backend(async move {
+                                    LiteMsg::HostTotpRecovery(
+                                        ops::regenerate_host_totp_recovery(code, &b),
+                                    )
+                                });
+                            }
+                            if ui
+                                .button(lang.pick("关闭本机验证器", "Disable TOTP"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                let pwd = {
+                                    let t = state.host_totp_password_input.trim().to_owned();
+                                    (!t.is_empty()).then_some(t)
+                                };
+                                let code = {
+                                    let t = state.host_totp_code_input.trim().to_owned();
+                                    (!t.is_empty()).then_some(t)
+                                };
+                                let rc = {
+                                    let t = state.host_totp_recovery_input.trim().to_owned();
+                                    (!t.is_empty()).then_some(t)
+                                };
+                                let b = Arc::clone(&backend);
+                                state.spawn_backend(async move {
+                                    LiteMsg::HostTotpPolicy(ops::disable_host_totp(
+                                        pwd, code, rc, &b,
+                                    ))
+                                });
+                            }
+                        });
+                    }
+                    ui.text(lang.pick(
                         "被控直连最低加密门槛（仅对连入本机的局域网/P2P 生效，中继始终完全加密）",
                         "Host Minimum Direct Encryption Floor (Inbound LAN/P2P; Relays always Full E2EE)",
                     ))

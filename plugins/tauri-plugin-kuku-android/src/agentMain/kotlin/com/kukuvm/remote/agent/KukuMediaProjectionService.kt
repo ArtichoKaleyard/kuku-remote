@@ -684,8 +684,8 @@ class KukuMediaProjectionService : Service() {
         fmt.setInteger(MediaFormat.KEY_BIT_RATE, bps)
         fmt.setInteger(MediaFormat.KEY_FRAME_RATE, maxFps)
         fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
-        // 15s GOP eliminates periodic 2s IDR bandwidth spikes; recovery uses PARAMETER_KEY_REQUEST_SYNC_FRAME.
-        fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 15)
+        // 60s GOP eliminates periodic IDR bandwidth spikes on 3M–5M relays; recovery uses PARAMETER_KEY_REQUEST_SYNC_FRAME.
+        fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 60)
         fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
         fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, maxFps)
         fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)

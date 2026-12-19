@@ -27,8 +27,14 @@ pub(crate) mod imp {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum LavcCodecKind {
+        Av1Nvenc,
+        Av1Qsv,
+        Libsvtav1,
         HevcNvenc,
         HevcQsv,
+        Libx265,
+        Vp9Qsv,
+        LibvpxVp9,
         H264Nvenc,
         H264Qsv,
         Libx264,
@@ -37,8 +43,14 @@ pub(crate) mod imp {
     impl LavcCodecKind {
         const fn ffmpeg_name(self) -> &'static str {
             match self {
+                Self::Av1Nvenc => "av1_nvenc",
+                Self::Av1Qsv => "av1_qsv",
+                Self::Libsvtav1 => "libsvtav1",
                 Self::HevcNvenc => "hevc_nvenc",
                 Self::HevcQsv => "hevc_qsv",
+                Self::Libx265 => "libx265",
+                Self::Vp9Qsv => "vp9_qsv",
+                Self::LibvpxVp9 => "libvpx-vp9",
                 Self::H264Nvenc => "h264_nvenc",
                 Self::H264Qsv => "h264_qsv",
                 Self::Libx264 => "libx264",
@@ -47,25 +59,61 @@ pub(crate) mod imp {
 
         const fn ffmpeg_cstr(self) -> &'static [u8] {
             match self {
+                Self::Av1Nvenc => b"av1_nvenc\0",
+                Self::Av1Qsv => b"av1_qsv\0",
+                Self::Libsvtav1 => b"libsvtav1\0",
                 Self::HevcNvenc => b"hevc_nvenc\0",
                 Self::HevcQsv => b"hevc_qsv\0",
+                Self::Libx265 => b"libx265\0",
+                Self::Vp9Qsv => b"vp9_qsv\0",
+                Self::LibvpxVp9 => b"libvpx-vp9\0",
                 Self::H264Nvenc => b"h264_nvenc\0",
                 Self::H264Qsv => b"h264_qsv\0",
                 Self::Libx264 => b"libx264\0",
             }
         }
 
+        pub(crate) const fn wire_codec(self) -> kuku_proto::VideoFrameCodec {
+            match self {
+                Self::Av1Nvenc | Self::Av1Qsv | Self::Libsvtav1 => {
+                    kuku_proto::VideoFrameCodec::Av1
+                }
+                Self::HevcNvenc | Self::HevcQsv | Self::Libx265 => {
+                    kuku_proto::VideoFrameCodec::HevcAnnexB
+                }
+                Self::Vp9Qsv | Self::LibvpxVp9 => kuku_proto::VideoFrameCodec::Vp9,
+                Self::H264Nvenc | Self::H264Qsv | Self::Libx264 => {
+                    kuku_proto::VideoFrameCodec::H264AnnexB
+                }
+            }
+        }
+
         pub(crate) const fn is_hevc(self) -> bool {
-            matches!(self, Self::HevcNvenc | Self::HevcQsv)
+            matches!(self, Self::HevcNvenc | Self::HevcQsv | Self::Libx265)
         }
 
         pub(crate) const fn is_hardware_accelerated(self) -> bool {
-            !matches!(self, Self::Libx264)
+            !matches!(
+                self,
+                Self::Libx264 | Self::Libx265 | Self::Libsvtav1 | Self::LibvpxVp9
+            )
         }
     }
 
+    const LAVC_AV1_CANDIDATES: [LavcCodecKind; 3] = [
+        LavcCodecKind::Av1Nvenc,
+        LavcCodecKind::Av1Qsv,
+        LavcCodecKind::Libsvtav1,
+    ];
     const LAVC_HEVC_CANDIDATES: [LavcCodecKind; 2] =
         [LavcCodecKind::HevcNvenc, LavcCodecKind::HevcQsv];
+    const LAVC_HEVC_ALL_CANDIDATES: [LavcCodecKind; 3] = [
+        LavcCodecKind::HevcNvenc,
+        LavcCodecKind::HevcQsv,
+        LavcCodecKind::Libx265,
+    ];
+    const LAVC_VP9_CANDIDATES: [LavcCodecKind; 2] =
+        [LavcCodecKind::Vp9Qsv, LavcCodecKind::LibvpxVp9];
     const LAVC_H264_CANDIDATES: [LavcCodecKind; 3] = [
         LavcCodecKind::H264Nvenc,
         LavcCodecKind::H264Qsv,
@@ -300,7 +348,7 @@ pub(crate) mod imp {
         }
 
         let profiles_to_try: &[Option<LinuxNvencProfile>] = match codec {
-            LavcCodecKind::H264Nvenc | LavcCodecKind::HevcNvenc => &[
+            LavcCodecKind::H264Nvenc | LavcCodecKind::HevcNvenc | LavcCodecKind::Av1Nvenc => &[
                 Some(LinuxNvencProfile::ModernUll),
                 Some(LinuxNvencProfile::LegacyLlhp),
                 Some(LinuxNvencProfile::Minimal),
@@ -319,8 +367,13 @@ pub(crate) mod imp {
 
             let eff_fps = fps.clamp(5, 144);
             let eff_bps = i64::from(bitrate_bps.clamp(150_000, 100_000_000));
-            let gop = i64::from(eff_fps.saturating_mul(10).clamp(120, 600));
-            let bufsize = (eff_bps / 2).max(150_000);
+            // 60s GOP eliminates periodic IDR spikes on 3M–5M relays (`docs/33` §3).
+            let gop = i64::from(eff_fps.saturating_mul(60).clamp(300, 3600));
+            let bufsize = if eff_bps <= 8_000_000 {
+                (eff_bps / 4).max(150_000)
+            } else {
+                (eff_bps / 2).max(150_000)
+            };
 
             // SAFETY: Standard `av_opt_set*` configuration over `AVCodecContext` (`AVClass*`).
             unsafe {
@@ -366,33 +419,73 @@ pub(crate) mod imp {
             }
 
             match codec {
-                LavcCodecKind::H264Nvenc | LavcCodecKind::HevcNvenc => match nv_profile {
-                    Some(LinuxNvencProfile::ModernUll) => {
-                        opt_set_str(rt, raw_ctx, "preset", "p1", true);
-                        opt_set_str(rt, raw_ctx, "tune", "ull", true);
-                        opt_set_str(rt, raw_ctx, "rc", "cbr", true);
-                        opt_set_int(rt, raw_ctx, "zerolatency", 1, true);
-                        opt_set_int(rt, raw_ctx, "forced-idr", 1, true);
-                        opt_set_int(rt, raw_ctx, "aud", 1, true);
+                LavcCodecKind::H264Nvenc | LavcCodecKind::HevcNvenc | LavcCodecKind::Av1Nvenc => {
+                    let is_av1 = matches!(codec, LavcCodecKind::Av1Nvenc);
+                    match nv_profile {
+                        Some(LinuxNvencProfile::ModernUll) => {
+                            opt_set_str(rt, raw_ctx, "preset", "p1", true);
+                            opt_set_str(rt, raw_ctx, "tune", "ull", true);
+                            opt_set_str(rt, raw_ctx, "rc", "cbr", true);
+                            opt_set_int(rt, raw_ctx, "zerolatency", 1, true);
+                            if !is_av1 {
+                                opt_set_int(rt, raw_ctx, "forced-idr", 1, true);
+                                opt_set_int(rt, raw_ctx, "aud", 1, true);
+                            }
+                        }
+                        Some(LinuxNvencProfile::LegacyLlhp) => {
+                            opt_set_str(rt, raw_ctx, "preset", "llhp", true);
+                            opt_set_str(rt, raw_ctx, "rc", "cbr", true);
+                            opt_set_int(rt, raw_ctx, "zerolatency", 1, true);
+                            if !is_av1 {
+                                opt_set_int(rt, raw_ctx, "forced-idr", 1, true);
+                                opt_set_int(rt, raw_ctx, "aud", 1, true);
+                            }
+                        }
+                        _ => {
+                            opt_set_str(rt, raw_ctx, "preset", "fast", true);
+                        }
                     }
-                    Some(LinuxNvencProfile::LegacyLlhp) => {
-                        opt_set_str(rt, raw_ctx, "preset", "llhp", true);
-                        opt_set_str(rt, raw_ctx, "rc", "cbr", true);
-                        opt_set_int(rt, raw_ctx, "zerolatency", 1, true);
-                        opt_set_int(rt, raw_ctx, "forced-idr", 1, true);
-                        opt_set_int(rt, raw_ctx, "aud", 1, true);
-                    }
-                    _ => {
-                        opt_set_str(rt, raw_ctx, "preset", "fast", true);
-                    }
-                },
-                LavcCodecKind::H264Qsv | LavcCodecKind::HevcQsv => {
+                }
+                LavcCodecKind::H264Qsv
+                | LavcCodecKind::HevcQsv
+                | LavcCodecKind::Av1Qsv
+                | LavcCodecKind::Vp9Qsv => {
                     opt_set_str(rt, raw_ctx, "preset", "veryfast", true);
                     if matches!(codec, LavcCodecKind::H264Qsv) {
                         opt_set_int(rt, raw_ctx, "look_ahead", 0, true);
                     }
                     opt_set_int(rt, raw_ctx, "async_depth", 1, true);
-                    opt_set_int(rt, raw_ctx, "aud", 1, true);
+                    if matches!(codec, LavcCodecKind::H264Qsv | LavcCodecKind::HevcQsv) {
+                        opt_set_int(rt, raw_ctx, "aud", 1, true);
+                    }
+                }
+                LavcCodecKind::Libsvtav1 => {
+                    opt_set_int(rt, raw_ctx, "preset", 10, true);
+                    opt_set_str(
+                        rt,
+                        raw_ctx,
+                        "svtav1-params",
+                        "rc=1:low-delay=1:lookahead=0:pred-struct=1",
+                        true,
+                    );
+                }
+                LavcCodecKind::LibvpxVp9 => {
+                    opt_set_str(rt, raw_ctx, "deadline", "realtime", true);
+                    opt_set_int(rt, raw_ctx, "cpu-used", 8, true);
+                    opt_set_int(rt, raw_ctx, "lag-in-frames", 0, true);
+                    opt_set_int(rt, raw_ctx, "row-mt", 1, true);
+                    opt_set_int(rt, raw_ctx, "error-resilient", 1, true);
+                }
+                LavcCodecKind::Libx265 => {
+                    opt_set_str(rt, raw_ctx, "preset", "ultrafast", true);
+                    opt_set_str(rt, raw_ctx, "tune", "zerolatency", true);
+                    opt_set_str(
+                        rt,
+                        raw_ctx,
+                        "x265-params",
+                        "repeat-headers=1:bframes=0:rc-lookahead=0:scenecut=0:aud=1",
+                        true,
+                    );
                 }
                 LavcCodecKind::Libx264 => {
                     opt_set_str(rt, raw_ctx, "preset", "ultrafast", true);
@@ -558,16 +651,26 @@ pub(crate) mod imp {
                 if rc == eagain || rc == AVERROR_EOF || rc < 0 {
                     break;
                 }
+                let is_annex_b = matches!(
+                    codec.wire_codec(),
+                    kuku_proto::VideoFrameCodec::H264AnnexB
+                        | kuku_proto::VideoFrameCodec::HevcAnnexB
+                );
                 // SAFETY: `pkt_ptr` holds a received `AVPacket`.
-                let has_start = unsafe {
-                    LavcPacketView::read_slice_and_flags(pkt_ptr)
-                        .is_some_and(|(s, _)| s.len() >= 4 && !find_annex_b_start_codes(s).is_empty())
+                let has_valid_pkt = unsafe {
+                    LavcPacketView::read_slice_and_flags(pkt_ptr).is_some_and(|(s, _)| {
+                        if is_annex_b {
+                            s.len() >= 4 && !find_annex_b_start_codes(s).is_empty()
+                        } else {
+                            !s.is_empty()
+                        }
+                    })
                 };
                 // SAFETY: Always unref received packet before next iteration.
                 unsafe {
                     (rt.av_packet_unref)(pkt_ptr);
                 }
-                if has_start {
+                if has_valid_pkt {
                     valid_au = true;
                     break;
                 }
@@ -597,6 +700,48 @@ pub(crate) mod imp {
             guard.push((codec, ok));
         }
         ok
+    }
+
+    pub(crate) fn probe_available_wire_codecs() -> Vec<kuku_proto::VideoFrameCodec> {
+        if runtime().is_err() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for codec in [
+            kuku_proto::VideoFrameCodec::Av1,
+            kuku_proto::VideoFrameCodec::HevcAnnexB,
+            kuku_proto::VideoFrameCodec::Vp9,
+            kuku_proto::VideoFrameCodec::H264AnnexB,
+        ] {
+            if select_lavc_codec_for_wire_codec(codec).is_some() {
+                out.push(codec);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn select_lavc_codec_for_wire_codec(
+        target_codec: kuku_proto::VideoFrameCodec,
+    ) -> Option<LavcCodecKind> {
+        if runtime().is_err() {
+            return None;
+        }
+        let hw_only = target_codec != kuku_proto::VideoFrameCodec::H264AnnexB;
+        let candidates: &[LavcCodecKind] = match target_codec {
+            kuku_proto::VideoFrameCodec::Av1 => &LAVC_AV1_CANDIDATES,
+            kuku_proto::VideoFrameCodec::HevcAnnexB => &LAVC_HEVC_ALL_CANDIDATES,
+            kuku_proto::VideoFrameCodec::Vp9 => &LAVC_VP9_CANDIDATES,
+            _ => &LAVC_H264_CANDIDATES,
+        };
+        for &cand in candidates {
+            if hw_only && !cand.is_hardware_accelerated() {
+                continue;
+            }
+            if probe_codec_cached(cand) {
+                return Some(cand);
+            }
+        }
+        None
     }
 
     pub(crate) fn select_lavc_codec(prefer_hevc: bool, hevc_only: bool) -> Option<LavcCodecKind> {
@@ -711,6 +856,17 @@ pub(crate) mod imp {
             let rt = runtime()?;
             let codec = select_lavc_codec(true, true)
                 .ok_or_else(|| "No working in-process libavcodec HEVC encoder found".to_owned())?;
+            Self::new_with_codec(rt, codec, params)
+        }
+
+        pub(crate) fn new_for_wire_codec(params: &LinuxEncodeParams) -> Result<Self, String> {
+            let rt = runtime()?;
+            let codec = select_lavc_codec_for_wire_codec(params.target_codec).ok_or_else(|| {
+                format!(
+                    "No working in-process libavcodec {:?} encoder found",
+                    params.target_codec
+                )
+            })?;
             Self::new_with_codec(rt, codec, params)
         }
 
@@ -879,6 +1035,10 @@ pub(crate) mod imp {
             self.codec.is_hevc()
         }
 
+        fn wire_codec(&self) -> kuku_proto::VideoFrameCodec {
+            self.codec.wire_codec()
+        }
+
         fn is_hardware_accelerated(&self) -> bool {
             self.codec.is_hardware_accelerated()
         }
@@ -961,6 +1121,11 @@ pub(crate) mod imp {
             }
 
             let eagain = averror_eagain();
+            let is_annex_b = matches!(
+                self.codec.wire_codec(),
+                kuku_proto::VideoFrameCodec::H264AnnexB
+                    | kuku_proto::VideoFrameCodec::HevcAnnexB
+            );
             let is_hevc = self.codec.is_hevc();
             let mut first_au: Option<EncodedAccessUnit> = None;
             loop {
@@ -979,8 +1144,8 @@ pub(crate) mod imp {
                 let au_opt = unsafe {
                     LavcPacketView::read_slice_and_flags(self.pkt).map(|(slice, flags)| {
                         let bytes = slice.to_vec();
-                        let is_key =
-                            (flags & AV_PKT_FLAG_KEY) != 0 || lavc_au_has_keyframe(&bytes, is_hevc);
+                        let is_key = (flags & AV_PKT_FLAG_KEY) != 0
+                            || (is_annex_b && lavc_au_has_keyframe(&bytes, is_hevc));
                         (bytes, is_key, self.width, self.height)
                     })
                 };

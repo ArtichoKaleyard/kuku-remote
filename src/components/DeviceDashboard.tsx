@@ -24,6 +24,7 @@ import type {
   AccountSessionView,
   AgentHostStatusView,
   ConnectedHostView,
+  DeviceSshFallbackSummary,
   DiscoveredPeer,
   MeshNodeSummary,
   PrivateCloudStatusView,
@@ -176,6 +177,17 @@ interface DeviceDashboardProps {
   ) => void;
   portMappingActiveCountByDevice?: Record<string, number>;
   portMappingTotalActiveCount?: number;
+  sshFallbackByDevice?: Record<string, DeviceSshFallbackSummary>;
+  onOpenSshFallbackConfig?: (device: {
+    deviceId: string;
+    displayName: string;
+    defaultHostHint?: string;
+  }) => void;
+  onOpenSshFallbackTerminal?: (device: {
+    deviceId: string;
+    displayName: string;
+    osPlatform: string;
+  }) => void;
   onWakeSuccess?: (nodeId: string) => void;
   backHandlerRef?: { current: (() => boolean) | null };
   agentOnlyModeEnabled?: boolean;
@@ -365,6 +377,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onOpenPortMapping,
     portMappingActiveCountByDevice,
     portMappingTotalActiveCount = 0,
+    sshFallbackByDevice,
+    onOpenSshFallbackConfig,
+    onOpenSshFallbackTerminal,
     onWakeSuccess,
     backHandlerRef,
     agentOnlyModeEnabled = false,
@@ -2951,6 +2966,57 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               }}
                             >
                               {t("terminal.toolRemoteTerminal")}
+                            </Button>
+                          )}
+                          {isDesktop && Boolean(devId) && sshFallbackByDevice?.[devId]?.enabled && onOpenSshFallbackTerminal && (
+                            <Button variant="outline" size="default"
+                              type="button"
+                              onClick={() => {
+                                setMobileDetail(null);
+                                setSheetDeleteConfirm(false);
+                                onOpenSshFallbackTerminal({
+                                  deviceId: devId,
+                                  displayName: displayTitle,
+                                  osPlatform:
+                                    d.kind === "connected"
+                                      ? d.host.host_platform
+                                      : d.kind === "cloud"
+                                      ? d.node.os_platform
+                                      : "linux",
+                                });
+                              }}
+                            >
+                              {t("sshFallback.openTerminalBtn")}
+                            </Button>
+                          )}
+                          {isDesktop && Boolean(devId) && onOpenSshFallbackConfig && (
+                            <Button variant="outline" size="default"
+                              type="button"
+                              onClick={() => {
+                                setMobileDetail(null);
+                                setSheetDeleteConfirm(false);
+                                onOpenSshFallbackConfig({
+                                  deviceId: devId,
+                                  displayName: displayTitle,
+                                  defaultHostHint:
+                                    d.kind === "connected"
+                                      ? d.host.addr
+                                      : d.kind === "cloud"
+                                      ? d.node.lan_addrs?.[0] || d.node.wan_addrs?.[0] || ""
+                                      : d.kind === "discovered"
+                                      ? d.peer.addr
+                                      : d.kind === "bookmark"
+                                      ? d.bookmark.addr
+                                      : "",
+                                });
+                              }}
+                            >
+                              <span>{t("sshFallback.configBtn")}</span>
+                              {sshFallbackByDevice?.[devId]?.enabled && (
+                                <Badge variant="secondary" className="ml-auto px-1.5 py-0 text-[10px]">
+                                  {t("powerWebhook.enabledBadge")}
+                                </Badge>
+                              )}
                             </Button>
                           )}
                           <div style={{ display: "flex", gap: 8 }}>

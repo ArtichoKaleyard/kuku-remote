@@ -669,6 +669,16 @@ pub fn force_sign_out_state(state: &RemoteAppState, reason: &str) -> AccountSess
             cli.disconnect();
         }
     }
+    #[cfg(feature = "ssh-fallback")]
+    state.ssh_sessions.close_all_sessions();
+    if let Ok(mut ssh_cfgs) = state.cloud_ssh_fallbacks.write() {
+        for cfg in ssh_cfgs.values_mut() {
+            cfg.zeroize_secrets();
+        }
+        ssh_cfgs.clear();
+    }
+    crate::piv_auth::clear_sync_dek_on_sign_out(state);
+    crate::ssh_fallback::clear_trusted_sync_dek_cache(&state.data_dir);
     state.port_mapping.on_all_hosts_disconnected();
     if let Ok(mut ws) = state.active_window_streams.lock() {
         ws.clear();
@@ -694,6 +704,7 @@ pub fn force_sign_out_state(state: &RemoteAppState, reason: &str) -> AccountSess
         *g = fresh.clone();
     }
     save_account(&state.data_dir, &fresh);
+    crate::ssh_fallback::emit_ssh_fallbacks_updated(state);
     reconfigure_private_cloud_standby(state);
     fresh
 }
@@ -936,10 +947,41 @@ pub async fn set_remote_stream_quality(
     data_saver: Option<bool>,
     state: &RemoteAppState,
 ) -> Result<(), String> {
+    set_remote_stream_quality_with_codec(
+        host_id,
+        target_id,
+        preset,
+        max_fps,
+        max_height_px,
+        bitrate_kbps,
+        dynamic_fps,
+        yuv444,
+        data_saver,
+        None,
+        state,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn set_remote_stream_quality_with_codec(
+    host_id: &str,
+    target_id: &str,
+    preset: &str,
+    max_fps: Option<u32>,
+    max_height_px: Option<u32>,
+    bitrate_kbps: Option<u32>,
+    dynamic_fps: Option<bool>,
+    yuv444: Option<bool>,
+    data_saver: Option<bool>,
+    preferred_codec: Option<&str>,
+    state: &RemoteAppState,
+) -> Result<(), String> {
     let client = crate::get_client(state, host_id)?;
     let (parsed, eff_height) = parse_stream_quality_preset_arg(preset, max_height_px);
+    let pref = preferred_codec.map(kuku_proto::PreferredVideoCodec::parse_lossy);
     client
-        .set_stream_quality_with_saver(
+        .set_stream_quality_with_codec(
             target_id,
             parsed,
             max_fps,
@@ -948,6 +990,7 @@ pub async fn set_remote_stream_quality(
             dynamic_fps,
             yuv444,
             data_saver,
+            pref,
         )
         .await
 }
@@ -2890,6 +2933,13 @@ pub fn compute_local_nic_hash_cached() -> u64 {
 }
 
 pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusView {
+    let observed_country = kuku_remote::mobile_antifraud::observed_client_country();
+    let ui_lang = get_ui_preferences(state).language;
+    let mobile_antifraud_required = crate::mobile_policy::is_mobile_platform(current_os_label())
+        && kuku_remote::mobile_antifraud::requires_mobile_antifraud_quiz(
+            ui_lang.as_deref(),
+            observed_country.as_deref(),
+        );
     #[cfg(feature = "role-agent")]
     {
         let mut view = state.agent_backend.status_view();
@@ -2901,6 +2951,8 @@ pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusVie
         view.mobile_antifraud_acked = state
             .agent_backend
             .has_valid_mobile_antifraud_ack(effective_uid, self_only);
+        view.mobile_antifraud_required = mobile_antifraud_required;
+        view.observed_client_country = observed_country;
         view
     }
     #[cfg(not(feature = "role-agent"))]
@@ -2985,10 +3037,131 @@ pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusVie
             agent_only_mode_enabled: false,
             mobile_self_account_only: crate::mobile_policy::is_mobile_platform(current_os_label()),
             mobile_antifraud_acked: false,
+            mobile_antifraud_required,
+            observed_client_country: observed_country,
+            host_totp_enabled: false,
+            host_totp_mode: kuku_proto::HostTotpMode::Off,
+            host_totp_pending_setup: false,
+            host_totp_recovery_codes_remaining: 0,
+            require_totp_for_trusted: false,
+            require_totp_even_with_piv: false,
         }
     }
 }
 
+
+pub fn get_host_totp_status(state: &RemoteAppState) -> crate::HostTotpStatusView {
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.host_totp_status()
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = state;
+        crate::HostTotpStatusView::default()
+    }
+}
+
+pub fn setup_host_totp(
+    current_password: Option<String>,
+    state: &RemoteAppState,
+) -> Result<crate::HostTotpSetupView, String> {
+    #[cfg(feature = "role-agent")]
+    {
+        state
+            .agent_backend
+            .setup_host_totp(current_password.as_deref())
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (current_password, state);
+        Err("当前安装包为纯主控端，不支持配置本机被控验证器".into())
+    }
+}
+
+pub fn confirm_host_totp(
+    code: String,
+    mode: Option<kuku_proto::HostTotpMode>,
+    state: &RemoteAppState,
+) -> Result<crate::HostTotpConfirmView, String> {
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.confirm_host_totp(&code, mode)
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (code, mode, state);
+        Err("当前安装包为纯主控端，不支持配置本机被控验证器".into())
+    }
+}
+
+pub fn disable_host_totp(
+    current_password: Option<String>,
+    code: Option<String>,
+    recovery_code: Option<String>,
+    state: &RemoteAppState,
+) -> Result<crate::HostTotpStatusView, String> {
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.disable_host_totp(
+            current_password.as_deref(),
+            code.as_deref(),
+            recovery_code.as_deref(),
+        )
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (current_password, code, recovery_code, state);
+        Err("当前安装包为纯主控端，不支持配置本机被控验证器".into())
+    }
+}
+
+pub fn regenerate_host_totp_recovery(
+    code: String,
+    state: &RemoteAppState,
+) -> Result<crate::HostTotpRecoveryCodesView, String> {
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.regenerate_host_totp_recovery(&code)
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (code, state);
+        Err("当前安装包为纯主控端，不支持配置本机被控验证器".into())
+    }
+}
+
+pub fn set_host_totp_policy(
+    mode: Option<kuku_proto::HostTotpMode>,
+    require_totp_for_trusted: Option<bool>,
+    require_totp_even_with_piv: Option<bool>,
+    state: &RemoteAppState,
+) -> Result<crate::HostTotpStatusView, String> {
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.set_host_totp_policy(
+            mode,
+            require_totp_for_trusted,
+            require_totp_even_with_piv,
+        )
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (mode, require_totp_for_trusted, require_totp_even_with_piv, state);
+        Err("当前安装包为纯主控端，不支持配置本机被控验证器".into())
+    }
+}
+
+pub async fn submit_pending_auth(
+    attempt_id: Option<&str>,
+    host_id: Option<&str>,
+    pin: &str,
+    trust_device: Option<bool>,
+    totp_code: Option<String>,
+) -> Result<(), String> {
+    kuku_remote::submit_pending_auth_with_totp(attempt_id, host_id, pin, trust_device, totp_code)
+        .await
+}
 
 pub async fn get_agent_host_status(
     state: &RemoteAppState,
@@ -3651,6 +3824,14 @@ pub fn stop_all_agent_sessions_inner(
             agent_only_mode_enabled: false,
             mobile_self_account_only: crate::mobile_policy::is_mobile_platform(current_os_label()),
             mobile_antifraud_acked: false,
+            mobile_antifraud_required: false,
+            observed_client_country: None,
+            host_totp_enabled: false,
+            host_totp_mode: kuku_proto::HostTotpMode::Off,
+            host_totp_pending_setup: false,
+            host_totp_recovery_codes_remaining: 0,
+            require_totp_for_trusted: false,
+            require_totp_even_with_piv: false,
         }
     }
 }
@@ -3898,7 +4079,7 @@ pub async fn disconnect_active_agent_sessions(
 pub async fn resume_agent_hosting(
     state: &RemoteAppState,
 ) -> Result<AgentHostStatusView, String> {
-    resume_agent_hosting_with_proof(None, None, false, true, state).await
+    resume_agent_hosting_with_proof(None, None, false, true, None, state).await
 }
 
 pub async fn resume_agent_hosting_with_proof(
@@ -3906,6 +4087,7 @@ pub async fn resume_agent_hosting_with_proof(
     antifraud_declaration: Option<String>,
     auto_restore: bool,
     remember_antifraud_ack: bool,
+    locale: Option<String>,
     state: &RemoteAppState,
 ) -> Result<AgentHostStatusView, String> {
     if crate::mobile_policy::is_mobile_platform(current_os_label()) {
@@ -3922,15 +4104,58 @@ pub async fn resume_agent_hosting_with_proof(
                 && state.agent_backend.should_auto_restore_hosting()
                 && (!self_only || official_uid.is_some());
             if !already_active && !auto_allowed && !already_acked {
-                verify_and_consume_mobile_antifraud_challenge(
-                    state,
-                    antifraud_challenge_id.as_deref(),
-                    antifraud_declaration.as_deref(),
-                )?;
-                if remember_antifraud_ack {
-                    state
-                        .agent_backend
-                        .record_mobile_antifraud_ack(official_uid.as_deref());
+                let effective_locale = locale
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        get_ui_preferences(state)
+                            .language
+                            .filter(|s| !s.trim().is_empty())
+                    });
+                #[cfg(feature = "cloud")]
+                let observed_country = {
+                    let cur = kuku_remote::mobile_antifraud::observed_client_country();
+                    if !kuku_remote::mobile_antifraud::is_chinese_locale(effective_locale.as_deref())
+                        && cur.is_none()
+                        && official_uid.is_some()
+                    {
+                        let cloud_url = state
+                            .account
+                            .read()
+                            .ok()
+                            .and_then(|a| a.cloud_url.clone())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(2500),
+                            kuku_remote::refresh_network_profile_from_cloud(&cloud_url),
+                        )
+                        .await;
+                        kuku_remote::mobile_antifraud::observed_client_country()
+                    } else {
+                        cur
+                    }
+                };
+                #[cfg(not(feature = "cloud"))]
+                let observed_country = kuku_remote::mobile_antifraud::observed_client_country();
+                let quiz_required =
+                    kuku_remote::mobile_antifraud::requires_mobile_antifraud_quiz_enforced(
+                        effective_locale.as_deref(),
+                        observed_country.as_deref(),
+                    );
+                if quiz_required {
+                    verify_and_consume_mobile_antifraud_challenge(
+                        state,
+                        antifraud_challenge_id.as_deref(),
+                        antifraud_declaration.as_deref(),
+                    )?;
+                    if remember_antifraud_ack {
+                        state
+                            .agent_backend
+                            .record_mobile_antifraud_ack(official_uid.as_deref());
+                    }
                 }
             }
         }
@@ -3941,6 +4166,7 @@ pub async fn resume_agent_hosting_with_proof(
                 antifraud_declaration,
                 auto_restore,
                 remember_antifraud_ack,
+                locale,
             );
         }
     } else {
@@ -3949,6 +4175,7 @@ pub async fn resume_agent_hosting_with_proof(
             antifraud_declaration,
             auto_restore,
             remember_antifraud_ack,
+            locale,
         );
     }
     resume_agent_hosting_inner(state)
@@ -7346,6 +7573,44 @@ mod tests {
         )
         .is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_host_status_exposes_observed_country_and_scopes_antifraud_quiz() {
+        static GEO_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = GEO_TEST_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-mafc-geo-test-{}-{}",
+            std::process::id(),
+            kuku_remote::now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+
+        kuku_remote::mobile_antifraud::clear_observed_client_country();
+        kuku_remote::mobile_antifraud::record_observed_client_country(Some("HK"));
+        let st = super::get_agent_host_status_inner(&state);
+        assert_eq!(st.observed_client_country.as_deref(), Some("HK"));
+        assert_eq!(
+            st.mobile_antifraud_required,
+            crate::mobile_policy::is_mobile_platform(crate::current_os_label())
+        );
+
+        assert!(kuku_remote::mobile_antifraud::requires_mobile_antifraud_quiz_enforced(
+            Some("en-US"),
+            Some("CN")
+        ));
+        assert!(kuku_remote::mobile_antifraud::requires_mobile_antifraud_quiz_enforced(
+            Some("zh-TW"),
+            Some("US")
+        ));
+        assert!(!kuku_remote::mobile_antifraud::requires_mobile_antifraud_quiz_enforced(
+            Some("en-US"),
+            Some("US")
+        ));
+
+        kuku_remote::mobile_antifraud::clear_observed_client_country();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

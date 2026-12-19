@@ -827,6 +827,16 @@ pub fn compute_pin_channel_binding(transcript_id: &[u8; 32], raw_secret: &str) -
     }
 }
 
+/// Computes a domain-separated transcript-bound proof (`HMAC-SHA256(transcript_id, "kuku-host-totp-v1:<NORMALIZED>")`)
+/// for per-host offline local Authenticator TOTP or recovery codes (`docs/32` §4).
+pub fn compute_host_totp_channel_binding(transcript_id: &[u8; 32], raw_code: &str) -> String {
+    let norm = crate::host_totp::normalize_host_totp_input(raw_code);
+    if norm.is_empty() || is_all_zero_32(transcript_id) {
+        return String::new();
+    }
+    compute_pin_channel_binding(transcript_id, &format!("kuku-host-totp-v1:{norm}"))
+}
+
 /// Verifies `proof` against an exact static Security Code (`expected_pin`).
 pub fn verify_exact_pin_channel_binding(
     transcript_id: &[u8; 32],
@@ -1456,7 +1466,7 @@ pub fn verify_controller_transcript_signature(
     verifying_key.verify(&msg, &sig).is_ok()
 }
 
-fn load_or_create_local_vault_key(data_dir: &std::path::Path) -> Result<[u8; 32], String> {
+pub(crate) fn load_or_create_local_vault_key(data_dir: &std::path::Path) -> Result<[u8; 32], String> {
     let _ = std::fs::create_dir_all(data_dir);
     let key_path = data_dir.join(".host_pin_master.key");
     if let Ok(mut raw) = std::fs::read(&key_path) {

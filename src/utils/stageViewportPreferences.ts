@@ -1024,6 +1024,8 @@ export function saveMobileAutoVddOnAspectMismatch(enabled: boolean): boolean {
 
 // ---- Persisted Stage Scale Mode & Stream Quality Preferences (`globalDefault` + `byHost` LRU) ----
 
+export type PreferredVideoCodec = "auto" | "h264" | "hevc" | "av1" | "vp9";
+
 export interface StageDisplayPreferences {
   scaleMode: StageScaleMode;
   customPhysicalScale: number;
@@ -1032,6 +1034,7 @@ export interface StageDisplayPreferences {
   customBitrateMbps: number | null;
   preferYuv444: boolean;
   dataSaver: boolean;
+  preferredCodec: PreferredVideoCodec;
 }
 
 export interface StageHostDisplayPreferencesEntry extends StageDisplayPreferences {
@@ -1055,6 +1058,7 @@ export const DEFAULT_STAGE_DISPLAY_PREFS: StageDisplayPreferences = {
   customBitrateMbps: null,
   preferYuv444: false,
   dataSaver: false,
+  preferredCodec: "auto",
 };
 
 const VALID_STREAM_QUALITY_PRESETS: ReadonlySet<StreamQualityPreset> = new Set<StreamQualityPreset>([
@@ -1115,6 +1119,16 @@ function normalizeCustomBitrateMbps(val: unknown, fallback: number | null = null
   return Math.min(200, Math.max(0.2, Math.round(num * 100) / 100));
 }
 
+export function normalizePreferredVideoCodec(
+  val: unknown,
+  fallback: PreferredVideoCodec = DEFAULT_STAGE_DISPLAY_PREFS.preferredCodec
+): PreferredVideoCodec {
+  if (val === "auto" || val === "h264" || val === "hevc" || val === "av1" || val === "vp9") {
+    return val;
+  }
+  return fallback;
+}
+
 function normalizeStageDisplayPrefsRecord(
   raw: Partial<StageDisplayPreferences> | null | undefined,
   fallback: StageDisplayPreferences = DEFAULT_STAGE_DISPLAY_PREFS
@@ -1141,6 +1155,7 @@ function normalizeStageDisplayPrefsRecord(
       typeof raw.preferYuv444 === "boolean" ? raw.preferYuv444 : fallback.preferYuv444,
     dataSaver:
       typeof raw.dataSaver === "boolean" ? raw.dataSaver : fallback.dataSaver,
+    preferredCodec: normalizePreferredVideoCodec(raw.preferredCodec, fallback.preferredCodec),
   };
 }
 
@@ -1208,6 +1223,7 @@ export function resolveInitialStageDisplayPrefs(
       customBitrateMbps: entry.customBitrateMbps,
       preferYuv444: entry.preferYuv444,
       dataSaver: entry.dataSaver,
+      preferredCodec: entry.preferredCodec,
     };
   }
   return { ...store.globalDefault };
@@ -1226,6 +1242,19 @@ export function loadPreferYuv444(hostId?: string | null): boolean {
 export function savePreferYuv444(enabled: boolean, hostId?: string | null): boolean {
   const next = Boolean(enabled);
   saveStageDisplayPreferences(hostId, { preferYuv444: next });
+  return next;
+}
+
+export function loadPreferredCodec(hostId?: string | null): PreferredVideoCodec {
+  return resolveInitialStageDisplayPrefs(hostId).preferredCodec;
+}
+
+export function savePreferredCodec(
+  codec: PreferredVideoCodec,
+  hostId?: string | null
+): PreferredVideoCodec {
+  const next = normalizePreferredVideoCodec(codec);
+  saveStageDisplayPreferences(hostId, { preferredCodec: next });
   return next;
 }
 

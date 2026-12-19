@@ -240,6 +240,38 @@ impl KuKuLiteApp {
                 );
                 self.state.toast(err, true);
             }
+            LiteMsg::HostTotpSetup(Ok(setup)) => {
+                self.state.host_totp_setup = Some(setup);
+                self.state.host_totp_password_input.clear();
+                self.state.toast("已生成本机验证器密钥，请扫码或复制 Base32 后输入 6 位码激活", false);
+            }
+            LiteMsg::HostTotpSetup(Err(err)) => self.state.toast(err, true),
+            LiteMsg::HostTotpConfirmed(Ok(confirm)) => {
+                self.state.host_totp_setup = None;
+                self.state.host_totp_code_input.clear();
+                self.state.host_totp_last_recovery_codes = confirm.recovery_codes;
+                let st = ops::get_agent_host_status_inner(&self.state.backend);
+                self.state.apply_host_status(st);
+                self.state.toast("本机验证器已启用，请立即保存 6 组应急恢复码", false);
+            }
+            LiteMsg::HostTotpConfirmed(Err(err)) => self.state.toast(err, true),
+            LiteMsg::HostTotpRecovery(Ok(res)) => {
+                self.state.host_totp_code_input.clear();
+                self.state.host_totp_last_recovery_codes = res.recovery_codes;
+                let st = ops::get_agent_host_status_inner(&self.state.backend);
+                self.state.apply_host_status(st);
+                self.state.toast("已重新生成 6 组应急恢复码", false);
+            }
+            LiteMsg::HostTotpRecovery(Err(err)) => self.state.toast(err, true),
+            LiteMsg::HostTotpPolicy(Ok(_)) => {
+                self.state.host_totp_password_input.clear();
+                self.state.host_totp_code_input.clear();
+                self.state.host_totp_recovery_input.clear();
+                let st = ops::get_agent_host_status_inner(&self.state.backend);
+                self.state.apply_host_status(st);
+                self.state.toast("本机验证器策略已更新", false);
+            }
+            LiteMsg::HostTotpPolicy(Err(err)) => self.state.toast(err, true),
             LiteMsg::AccountUpdated(Ok(acc)) => {
                 self.state.account = acc;
                 self.state.piv_status = self.state.backend.piv.status();

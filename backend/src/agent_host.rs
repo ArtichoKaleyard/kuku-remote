@@ -9,7 +9,7 @@ use kuku_proto::{
     CursorShapeSync, DEFAULT_DISCOVERY_UDP_PORT, KnownUserPaths, KrpInputPacket,
     LanDiscoveryBeacon, McpTargetCapabilities, PortMappingTargetCapabilities, RemoteAppEntry,
     RemoteFileEntry, RemoteNodeKind, RemoteSystemTelemetry, RemoteTargetSummary,
-    TargetCapabilities, TerminalTargetCapabilities, account_hint_for_user,
+    TargetCapabilities, TerminalTargetCapabilities, VideoFrameCodec, account_hint_for_user,
 };
 use kuku_remote::{
     HostIdentityKeypair, PtySessionManager, RemoteHostBackend, collect_host_system_telemetry,
@@ -219,6 +219,15 @@ pub struct PersistedHostSecuritySettings {
     /// local virtual microphone (`docs/29` §2.1, defaults to `false`).
     #[serde(default)]
     pub allow_mic_uplink: bool,
+    /// Per-host local Authenticator TOTP connection verification mode (`docs/32` §3).
+    #[serde(default)]
+    pub host_totp_mode: kuku_proto::HostTotpMode,
+    /// When `true`, trusted Ed25519 controllers must still verify TOTP on every new connection.
+    #[serde(default)]
+    pub require_totp_for_trusted: bool,
+    /// When `true`, PIV-authenticated controllers must still verify TOTP when host TOTP is enabled.
+    #[serde(default)]
+    pub require_totp_even_with_piv: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -344,6 +353,9 @@ impl Default for PersistedHostSecuritySettings {
             agent_only_mode_enabled: false,
             sensitive_app_privacy_shield: true,
             allow_mic_uplink: false,
+            host_totp_mode: kuku_proto::HostTotpMode::Off,
+            require_totp_for_trusted: false,
+            require_totp_even_with_piv: false,
         }
     }
 }
@@ -603,6 +615,10 @@ pub struct LocalAgentHostBackend {
     external_wan_port: AtomicU16,
     enable_local_upnp: AtomicBool,
     require_piv_hardware_controller: AtomicBool,
+    host_totp_vault: kuku_remote::HostTotpVault,
+    host_totp_mode: RwLock<kuku_proto::HostTotpMode>,
+    require_totp_for_trusted: AtomicBool,
+    require_totp_even_with_piv: AtomicBool,
     wol_config: RwLock<HostWolConfigState>,
     targets_policy_epoch: AtomicU64,
     host_identity_key: Option<HostIdentityKeypair>,
@@ -836,6 +852,21 @@ impl LocalAgentHostBackend {
                 .or_else(|_| Ok::<_, String>(HostIdentityKeypair::generate_ephemeral()))
                 .ok()
         };
+        let host_totp_vault = if portable_or_ro {
+            kuku_remote::HostTotpVault::in_memory(&host_id)
+        } else {
+            kuku_remote::HostTotpVault::load_or_create(&host_data_dir, &host_id)
+                .unwrap_or_else(|_| kuku_remote::HostTotpVault::in_memory(&host_id))
+        };
+        let initial_totp_mode = if host_totp_vault.is_enabled() {
+            if saved_sec.host_totp_mode.is_enabled() {
+                saved_sec.host_totp_mode
+            } else {
+                kuku_proto::HostTotpMode::TotpOnly
+            }
+        } else {
+            kuku_proto::HostTotpMode::Off
+        };
         let trusted_controllers = if portable_or_ro {
             kuku_remote::TrustedControllerVault::in_memory()
         } else {
@@ -932,6 +963,10 @@ impl LocalAgentHostBackend {
             require_piv_hardware_controller: AtomicBool::new(
                 saved_sec.require_piv_hardware_controller,
             ),
+            host_totp_vault,
+            host_totp_mode: RwLock::new(initial_totp_mode),
+            require_totp_for_trusted: AtomicBool::new(saved_sec.require_totp_for_trusted),
+            require_totp_even_with_piv: AtomicBool::new(saved_sec.require_totp_even_with_piv),
             mcp_allow_terminal_exec: AtomicBool::new(saved_sec.mcp_allow_terminal_exec),
             mcp_allow_file_read: AtomicBool::new(saved_sec.mcp_allow_file_read),
             mcp_allow_file_write: AtomicBool::new(saved_sec.mcp_allow_file_write),
@@ -1541,6 +1576,9 @@ impl LocalAgentHostBackend {
             mobile_guard_overlay_mode: self.current_mobile_guard_overlay_mode(),
             sensitive_app_privacy_shield: self.is_sensitive_app_privacy_shield_enabled(),
             allow_mic_uplink: self.is_mic_uplink_allowed(),
+            host_totp_mode: self.current_host_totp_mode(),
+            require_totp_for_trusted: self.require_totp_for_trusted.load(Ordering::SeqCst),
+            require_totp_even_with_piv: self.require_totp_even_with_piv.load(Ordering::SeqCst),
             mobile_antifraud_acked_user_id: self
                 .mobile_antifraud_acked_user_id
                 .read()
@@ -1707,6 +1745,23 @@ impl LocalAgentHostBackend {
             );
             self.require_piv_hardware_controller
                 .store(saved_sec.require_piv_hardware_controller, Ordering::SeqCst);
+            let _ = self.host_totp_vault.reload();
+            let reloaded_totp_mode = if self.host_totp_vault.is_enabled() {
+                if saved_sec.host_totp_mode.is_enabled() {
+                    saved_sec.host_totp_mode
+                } else {
+                    kuku_proto::HostTotpMode::TotpOnly
+                }
+            } else {
+                kuku_proto::HostTotpMode::Off
+            };
+            if let Ok(mut g) = self.host_totp_mode.write() {
+                *g = reloaded_totp_mode;
+            }
+            self.require_totp_for_trusted
+                .store(saved_sec.require_totp_for_trusted, Ordering::SeqCst);
+            self.require_totp_even_with_piv
+                .store(saved_sec.require_totp_even_with_piv, Ordering::SeqCst);
             if let Ok(mut g) = self.wol_config.write() {
                 *g = HostWolConfigState::from_persisted(&saved_sec);
             }
@@ -3397,8 +3452,227 @@ impl LocalAgentHostBackend {
         self.notify_guard_ui_changed();
     }
 
+    pub fn is_host_totp_enabled(&self) -> bool {
+        self.host_totp_vault.is_enabled()
+    }
+
+    pub fn current_host_totp_mode(&self) -> kuku_proto::HostTotpMode {
+        if !self.host_totp_vault.is_enabled() {
+            return kuku_proto::HostTotpMode::Off;
+        }
+        self.host_totp_mode
+            .read()
+            .map(|g| {
+                if g.is_enabled() {
+                    *g
+                } else {
+                    kuku_proto::HostTotpMode::TotpOnly
+                }
+            })
+            .unwrap_or(kuku_proto::HostTotpMode::TotpOnly)
+    }
+
+    fn verify_local_static_pin_for_totp(&self, current_password: Option<&str>) -> Result<(), String> {
+        if !self.has_static_pin() {
+            return Ok(());
+        }
+        let supplied = current_password
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "HOST_PASSWORD_REQUIRED: 请先输入当前静态连接密码".to_owned())?;
+        let matches = self
+            .security_pin
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .is_some_and(|expected| expected.trim() == supplied);
+        if !matches {
+            return Err("HOST_PASSWORD_INVALID: 当前静态连接密码不正确".to_owned());
+        }
+        Ok(())
+    }
+
+    pub fn host_totp_status(&self) -> crate::HostTotpStatusView {
+        let snap = self.host_totp_vault.snapshot();
+        crate::HostTotpStatusView {
+            enabled: snap.enabled,
+            mode: if snap.enabled {
+                self.current_host_totp_mode()
+            } else {
+                kuku_proto::HostTotpMode::Off
+            },
+            pending_setup: snap.pending_setup,
+            recovery_codes_remaining: snap.recovery_codes_remaining,
+            require_totp_for_trusted: self.require_totp_for_trusted.load(Ordering::SeqCst),
+            require_totp_even_with_piv: self.require_totp_even_with_piv.load(Ordering::SeqCst),
+        }
+    }
+
+    pub fn setup_host_totp(
+        &self,
+        current_password: Option<&str>,
+    ) -> Result<crate::HostTotpSetupView, String> {
+        self.verify_local_static_pin_for_totp(current_password)?;
+        let label = self.current_host_name();
+        let res = self.host_totp_vault.begin_setup(&label)?;
+        Ok(crate::HostTotpSetupView {
+            secret_base32: res.secret_base32,
+            otpauth_uri: res.otpauth_uri,
+            digits: res.digits,
+            period: res.period,
+        })
+    }
+
+    pub fn confirm_host_totp(
+        &self,
+        code: &str,
+        mode: Option<kuku_proto::HostTotpMode>,
+    ) -> Result<crate::HostTotpConfirmView, String> {
+        let now = kuku_remote::now_unix_secs();
+        let recovery_codes = self.host_totp_vault.confirm_setup(code, now)?;
+        let chosen_mode = match mode {
+            Some(m) if m.is_enabled() => m,
+            _ => {
+                if self.has_static_pin() {
+                    kuku_proto::HostTotpMode::PasswordAndTotp
+                } else {
+                    kuku_proto::HostTotpMode::TotpOnly
+                }
+            }
+        };
+        if let Ok(mut g) = self.host_totp_mode.write() {
+            *g = chosen_mode;
+        }
+        self.persist_security_settings();
+        kuku_remote::rotate_host_reconnect_secret_epoch();
+        self.record_local_audit(
+            "host_totp_enabled",
+            "local-settings",
+            Some(&format!("mode={}", chosen_mode.as_str())),
+        );
+        self.notify_guard_ui_changed();
+        Ok(crate::HostTotpConfirmView {
+            enabled: true,
+            mode: chosen_mode,
+            recovery_codes,
+        })
+    }
+
+    pub fn disable_host_totp(
+        &self,
+        current_password: Option<&str>,
+        code: Option<&str>,
+        recovery_code: Option<&str>,
+    ) -> Result<crate::HostTotpStatusView, String> {
+        if !self.host_totp_vault.is_enabled() {
+            return Ok(self.host_totp_status());
+        }
+        self.verify_local_static_pin_for_totp(current_password)?;
+        let now = kuku_remote::now_unix_secs();
+        if !self
+            .host_totp_vault
+            .verify_raw_code_or_recovery(code, recovery_code, now)
+        {
+            return Err(
+                "HOST_TOTP_INVALID_CODE: 请输入有效的 6 位动态验证码或未使用的应急恢复码"
+                    .to_owned(),
+            );
+        }
+        self.host_totp_vault.disable()?;
+        if let Ok(mut g) = self.host_totp_mode.write() {
+            *g = kuku_proto::HostTotpMode::Off;
+        }
+        self.persist_security_settings();
+        kuku_remote::rotate_host_reconnect_secret_epoch();
+        self.record_local_audit("host_totp_disabled", "local-settings", None);
+        self.notify_guard_ui_changed();
+        Ok(self.host_totp_status())
+    }
+
+    pub fn regenerate_host_totp_recovery(
+        &self,
+        code: &str,
+    ) -> Result<crate::HostTotpRecoveryCodesView, String> {
+        let now = kuku_remote::now_unix_secs();
+        let recovery_codes = self.host_totp_vault.regenerate_recovery_codes(code, now)?;
+        kuku_remote::rotate_host_reconnect_secret_epoch();
+        self.record_local_audit("host_totp_recovery_regenerated", "local-settings", None);
+        self.notify_guard_ui_changed();
+        Ok(crate::HostTotpRecoveryCodesView {
+            recovery_codes_remaining: recovery_codes.len(),
+            recovery_codes,
+        })
+    }
+
+    pub fn set_host_totp_policy(
+        &self,
+        mode: Option<kuku_proto::HostTotpMode>,
+        require_totp_for_trusted: Option<bool>,
+        require_totp_even_with_piv: Option<bool>,
+    ) -> Result<crate::HostTotpStatusView, String> {
+        let mut tightened = false;
+        if let Some(next_mode) = mode {
+            if !self.host_totp_vault.is_enabled() && next_mode.is_enabled() {
+                return Err(
+                    "HOST_TOTP_NOT_ENABLED: 请先完成本机验证器绑定后，再切换认证模式".to_owned(),
+                );
+            }
+            if next_mode == kuku_proto::HostTotpMode::Off && self.host_totp_vault.is_enabled() {
+                return Err(
+                    "HOST_TOTP_DISABLE_REQUIRED: 请通过安全关闭验证流程停用本机验证器".to_owned(),
+                );
+            }
+            if next_mode == kuku_proto::HostTotpMode::PasswordAndTotp && !self.has_static_pin() {
+                return Err(
+                    "HOST_PASSWORD_REQUIRED: 请先设置静态连接密码，再启用「密码 + 验证器」双因子模式"
+                        .to_owned(),
+                );
+            }
+            if let Ok(mut g) = self.host_totp_mode.write()
+                && *g != next_mode
+            {
+                *g = next_mode;
+                tightened = true;
+            }
+        }
+        if let Some(req_trusted) = require_totp_for_trusted {
+            let prev = self
+                .require_totp_for_trusted
+                .swap(req_trusted, Ordering::SeqCst);
+            if req_trusted && !prev {
+                tightened = true;
+            }
+        }
+        if let Some(req_piv) = require_totp_even_with_piv {
+            let prev = self
+                .require_totp_even_with_piv
+                .swap(req_piv, Ordering::SeqCst);
+            if req_piv && !prev {
+                tightened = true;
+            }
+        }
+        self.persist_security_settings();
+        if tightened {
+            kuku_remote::rotate_host_reconnect_secret_epoch();
+        }
+        self.record_local_audit(
+            "host_totp_policy_updated",
+            "local-settings",
+            Some(&format!(
+                "mode={} trusted={} piv={}",
+                self.current_host_totp_mode().as_str(),
+                self.require_totp_for_trusted.load(Ordering::SeqCst),
+                self.require_totp_even_with_piv.load(Ordering::SeqCst)
+            )),
+        );
+        self.notify_guard_ui_changed();
+        Ok(self.host_totp_status())
+    }
+
     pub fn requires_pin(&self) -> bool {
-        self.has_static_pin() || self.effective_dynamic_token_enabled()
+        self.has_static_pin()
+            || self.effective_dynamic_token_enabled()
+            || self.is_host_totp_enabled()
     }
 
     #[cfg(any(target_os = "android", test))]
@@ -3703,6 +3977,7 @@ impl LocalAgentHostBackend {
             .map(|g| g.clone())
             .unwrap_or_default();
         let mic_status = self.mic_uplink.status_snapshot();
+        let totp_status = self.host_totp_status();
 
         AgentHostStatusView {
             supported: cfg!(any(
@@ -3822,6 +4097,14 @@ impl LocalAgentHostBackend {
             agent_only_mode_enabled: self.agent_only_mode_enabled.load(Ordering::SeqCst),
             mobile_self_account_only: mobile_self_only,
             mobile_antifraud_acked,
+            mobile_antifraud_required: false,
+            observed_client_country: None,
+            host_totp_enabled: totp_status.enabled,
+            host_totp_mode: totp_status.mode,
+            host_totp_pending_setup: totp_status.pending_setup,
+            host_totp_recovery_codes_remaining: totp_status.recovery_codes_remaining,
+            require_totp_for_trusted: totp_status.require_totp_for_trusted,
+            require_totp_even_with_piv: totp_status.require_totp_even_with_piv,
         }
     }
 
@@ -4061,6 +4344,20 @@ impl LocalAgentHostBackend {
         }
         detect_local_lan_ips(port)
     }
+}
+
+fn probed_desktop_video_codecs() -> Vec<VideoFrameCodec> {
+    let mut out = kuku_remote::h264_vt::VideoToolboxH264Encoder::probe_supported_wire_codecs();
+    for fallback in [
+        VideoFrameCodec::ZlibRgb565,
+        VideoFrameCodec::ZlibRgba,
+        VideoFrameCodec::RawRgba,
+    ] {
+        if !out.contains(&fallback) {
+            out.push(fallback);
+        }
+    }
+    out
 }
 
 impl RemoteHostBackend for LocalAgentHostBackend {
@@ -4514,6 +4811,34 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn requires_piv_hardware_controller(&self) -> bool {
         self.require_piv_hardware_controller.load(Ordering::SeqCst)
+    }
+
+    fn host_totp_mode(&self) -> kuku_proto::HostTotpMode {
+        self.current_host_totp_mode()
+    }
+
+    fn requires_totp_for_trusted(&self) -> bool {
+        self.require_totp_for_trusted.load(Ordering::SeqCst)
+    }
+
+    fn requires_totp_even_with_piv(&self) -> bool {
+        self.require_totp_even_with_piv.load(Ordering::SeqCst)
+    }
+
+    fn verify_host_totp_channel_bound(
+        &self,
+        transcript_id: &[u8; 32],
+        proof: &str,
+        allow_legacy_pin_proof: bool,
+    ) -> bool {
+        let now = kuku_remote::now_unix_secs();
+        let ok = self
+            .host_totp_vault
+            .verify_channel_bound_proof(transcript_id, proof, allow_legacy_pin_proof, now);
+        if ok {
+            self.notify_guard_ui_changed();
+        }
+        ok
     }
 
     fn requires_verification_for(
@@ -5508,6 +5833,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             if monitors.is_empty() {
                 let (screen_ok, _) = self.permission_grants();
                 let mut caps = TargetCapabilities::for_desktop_host(kind, 1, 60);
+                caps.media.codecs = probed_desktop_video_codecs();
                 caps.media.supports_mic_uplink = supports_mic_uplink;
                 caps.media.mic_uplink_codecs = mic_uplink_codecs.clone();
                 caps.media.mic_sample_rates = mic_sample_rates.clone();
@@ -5559,6 +5885,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 .into_iter()
                 .map(|m| {
                     let mut caps = TargetCapabilities::for_desktop_host(kind, count, m.refresh_rate);
+                    caps.media.codecs = probed_desktop_video_codecs();
                     caps.media.supports_mic_uplink = supports_mic_uplink;
                     caps.media.mic_uplink_codecs = mic_uplink_codecs.clone();
                     caps.media.mic_sample_rates = mic_sample_rates.clone();
@@ -5591,6 +5918,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             {
                 let mut caps =
                     TargetCapabilities::for_desktop_host(kind, count, all_mon.refresh_rate);
+                caps.media.codecs = probed_desktop_video_codecs();
                 caps.media.supports_mic_uplink = supports_mic_uplink;
                 caps.media.mic_uplink_codecs = mic_uplink_codecs.clone();
                 caps.media.mic_sample_rates = mic_sample_rates.clone();
@@ -13085,6 +13413,72 @@ mod tests {
         assert!(backend.is_linux_close_portal_on_idle());
         assert!(backend.status_view().linux_close_portal_on_idle);
         assert!(crate::desktop_host::is_linux_close_portal_on_idle());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_totp_backend_lifecycle_requires_password_and_updates_status() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-agent-host-totp-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let backend = LocalAgentHostBackend::new(
+            "totp-desk-1".to_owned(),
+            "TotpDesk".to_owned(),
+            "macos".to_owned(),
+            dir.clone(),
+            None,
+        );
+        backend.set_security_pin(Some("Strong#1234".to_owned()));
+
+        // Setup requires current static password when configured.
+        assert!(backend.setup_host_totp(None).is_err());
+        assert!(backend.setup_host_totp(Some("wrong")).is_err());
+        let setup = backend.setup_host_totp(Some("Strong#1234")).unwrap();
+        assert!(backend.status_view().host_totp_pending_setup);
+
+        let secret = kuku_remote::base32_decode_nopad(&setup.secret_base32).unwrap();
+        let step = kuku_remote::now_unix_secs() / 30;
+        let confirm = backend
+            .confirm_host_totp(
+                &kuku_remote::compute_totp_for_step(&secret, step - 1),
+                Some(kuku_proto::HostTotpMode::PasswordAndTotp),
+            )
+            .unwrap();
+        assert!(confirm.enabled);
+        assert_eq!(confirm.mode, kuku_proto::HostTotpMode::PasswordAndTotp);
+        assert_eq!(confirm.recovery_codes.len(), 6);
+
+        let st = backend.status_view();
+        assert!(st.host_totp_enabled);
+        assert_eq!(st.host_totp_mode, kuku_proto::HostTotpMode::PasswordAndTotp);
+        assert_eq!(st.host_totp_recovery_codes_remaining, 6);
+        assert!(!st.require_totp_for_trusted);
+
+        // Policy update toggles require_totp_for_trusted.
+        let p = backend
+            .set_host_totp_policy(None, Some(true), Some(true))
+            .unwrap();
+        assert!(p.require_totp_for_trusted);
+        assert!(p.require_totp_even_with_piv);
+
+        // Disable requires static password + valid TOTP/recovery code.
+        assert!(
+            backend
+                .disable_host_totp(None, Some(&kuku_remote::compute_totp_for_step(&secret, step)), None)
+                .is_err()
+        );
+        let disabled = backend
+            .disable_host_totp(
+                Some("Strong#1234"),
+                None,
+                Some(&confirm.recovery_codes[0]),
+            )
+            .unwrap();
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.mode, kuku_proto::HostTotpMode::Off);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -61,6 +61,7 @@ import { KrSelect } from "./KrSelect";
 import { OAuthProviderIcon } from "./OAuthProviderIcon";
 import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
 import { TotpTwoFactorPanel, type TotpStatusData } from "./TotpTwoFactorPanel";
+import { HostConnectionTotpPanel } from "./HostConnectionTotpPanel";
 import { ThemePaletteControls } from "../theme/ThemePaletteControls";
 import { resolveIncomingControllerTransport } from "../utils/lanTransport";
 import { isLocalMacClient } from "../utils/hidKeyMap";
@@ -79,6 +80,7 @@ import {
   type DirectCipherMode,
   type DynamicNetworkProfile,
   type EntitlementPolicy,
+  type HostTotpStatusView,
   type LinuxPreloginStatus,
   type LocalNetworkProfileOverride,
   type MacosPreloginStatus,
@@ -125,8 +127,10 @@ import {
   DEFAULT_WIN_TO_MAC_MODIFIER_MAP,
   detectWinToMacModifierPreset,
   hasDuplicateWinToMacModifierTargets,
+  loadPreferredCodec,
   loadStageDisplayPreferencesStore,
   loadStageShortcutPreferences,
+  savePreferredCodec,
   saveStageDisplayPreferences,
   saveStageShortcutPreferences,
   STAGE_DISPLAY_PREFS_STORAGE_KEY,
@@ -139,6 +143,7 @@ import {
   type MacModifierTarget,
   type MacWinKeymapMode,
   type MobileStageOrientationMode,
+  type PreferredVideoCodec,
   type SmartClipboardWindowMinutes,
   type StageShortcutPreferences,
   type StageTopBarMode,
@@ -1439,6 +1444,21 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     t,
   ]);
   const [mcpGateway, setMcpGateway] = useState<RemoteMcpGatewayStatus | null>(null);
+  const [hostTotpStatus, setHostTotpStatus] = useState<HostTotpStatusView | null>(null);
+  const [hostTotpLoading, setHostTotpLoading] = useState(false);
+
+  const refreshHostTotpStatus = useCallback(async () => {
+    if (isWebControllerRuntime()) return;
+    setHostTotpLoading(true);
+    try {
+      const st = await remoteApi.getHostTotpStatus();
+      setHostTotpStatus(st);
+    } catch {
+      // Keep prior status if host does not yet support local TOTP.
+    } finally {
+      setHostTotpLoading(false);
+    }
+  }, []);
   const [mcpCopiedNotice, setMcpCopiedNotice] = useState(false);
   const [mcpEmergencyPaused, setMcpEmergencyPaused] = useState(false);
   const [mcpAuditExpanded, setMcpAuditExpanded] = useState(false);
@@ -1642,6 +1662,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   }, [applyLocalNetOverrideState]);
 
   useEffect(() => {
+    if (!isWebControllerRuntime() && activeMenu === "security" && agentHostStatus) {
+      void refreshHostTotpStatus();
+    }
     if (!isNativeMobilePlatform && activeMenu === "security") {
       void remoteApi
         .getMcpGatewayStatus()
@@ -1676,7 +1699,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         .then((st) => setVddStatus(st))
         .catch(() => {});
     }
-  }, [activeMenu, isNativeMobilePlatform, isMacDesktop, isWinDesktop, isLinuxDesktop]);
+  }, [activeMenu, isNativeMobilePlatform, isMacDesktop, isWinDesktop, isLinuxDesktop, Boolean(agentHostStatus), refreshHostTotpStatus]);
 
   const handleSyncDynamicNetworkProfile = async () => {
     if (syncingNetProfile) return;
@@ -1857,12 +1880,17 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [globalDataSaver, setGlobalDataSaver] = useState<boolean>(
     () => loadStageDisplayPreferencesStore().globalDefault.dataSaver
   );
+  const [globalPreferredCodec, setGlobalPreferredCodec] = useState<PreferredVideoCodec>(
+    () => loadPreferredCodec(null)
+  );
   const isZhLocale = language.toLowerCase().startsWith("zh");
 
   useEffect(() => {
     const syncPrefs = () => setStagePrefs(loadStageShortcutPreferences());
-    const syncDisplayPrefs = () =>
+    const syncDisplayPrefs = () => {
       setGlobalDataSaver(loadStageDisplayPreferencesStore().globalDefault.dataSaver);
+      setGlobalPreferredCodec(loadPreferredCodec(null));
+    };
     const onStorage = (ev: StorageEvent) => {
       if (!ev.key || ev.key === STAGE_PREFS_STORAGE_KEY) {
         syncPrefs();
@@ -6937,9 +6965,35 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         </label>
                       </div>
 
+                      {!isWebControllerRuntime() && agentHostStatus && (
+                        <HostConnectionTotpPanel
+                          status={hostTotpStatus}
+                          hasStaticPin={Boolean(
+                            agentHostStatus.has_custom_password ?? agentHostStatus.has_static_pin
+                          )}
+                          loading={hostTotpLoading}
+                          onRefresh={async () => {
+                            await refreshHostTotpStatus();
+                            onRefreshAgentStatus();
+                          }}
+                          onSetup={(currentPassword) => remoteApi.setupHostTotp(currentPassword)}
+                          onConfirm={(code, mode) => remoteApi.confirmHostTotp(code, mode)}
+                          onDisable={(opts) => remoteApi.disableHostTotp(opts)}
+                          onRegenerateRecovery={(code) =>
+                            remoteApi.regenerateHostTotpRecovery(code)
+                          }
+                          onUpdatePolicy={(opts) => remoteApi.setHostTotpPolicy(opts)}
+                          onCopySecret={async (secret) => {
+                            await copyTextSafe(secret);
+                          }}
+                        />
+                      )}
+
                       {!agentHostStatus.dynamic_token_enabled &&
                         !agentHostStatus.has_custom_password &&
-                        !agentHostStatus.manual_approval_enabled && (
+                        !agentHostStatus.manual_approval_enabled &&
+                        !hostTotpStatus?.enabled &&
+                        !agentHostStatus.host_totp_enabled && (
                           <Alert
                             style={{
                               background: "rgba(16, 185, 129, 0.10)",
@@ -10223,6 +10277,62 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     onCheckedChange={handleToggleGlobalDataSaver}
                   />
                 </label>
+              </Card>
+
+              <Card style={{ padding: "12px 14px", marginBottom: 12 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                  }}
+                >
+                  <div style={{ flex: "1 1 200px", minWidth: 0 }}>
+                    <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                      {t("stage.videoCodecLabel")}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: "var(--text-muted)",
+                        marginTop: 3,
+                        lineHeight: 1.45,
+                      }}
+                    >
+                      {t("stage.videoCodecAutoHint")}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {(
+                      [
+                        { value: "auto", label: t("stage.videoCodecAuto") },
+                        { value: "h264", label: t("stage.videoCodecH264") },
+                        { value: "hevc", label: t("stage.videoCodecHevc") },
+                        { value: "av1", label: t("stage.videoCodecAv1") },
+                        { value: "vp9", label: t("stage.videoCodecVp9") },
+                      ] as Array<{ value: PreferredVideoCodec; label: string }>
+                    ).map((opt) => {
+                      const active = globalPreferredCodec === opt.value;
+                      return (
+                        <Button
+                          key={opt.value}
+                          type="button"
+                          size="xs"
+                          variant={active ? "default" : "outline"}
+                          aria-pressed={active}
+                          onClick={() => {
+                            const saved = savePreferredCodec(opt.value, null);
+                            setGlobalPreferredCodec(saved);
+                          }}
+                        >
+                          {opt.label}
+                        </Button>
+                      );
+                    })}
+                  </div>
+                </div>
               </Card>
 
               {(() => {

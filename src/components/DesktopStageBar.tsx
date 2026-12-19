@@ -64,6 +64,7 @@ import {
   saveStageShortcutPreferences,
   type MacModifierTarget,
   type MacWinKeymapMode,
+  type PreferredVideoCodec,
   type StageShortcutPreferences,
   type StageTopBarMode,
   type WinToMacModifierMap,
@@ -172,6 +173,9 @@ export interface DesktopStageBarProps {
   onTogglePreferYuv444?: () => void;
   dataSaver?: boolean;
   onToggleDataSaver?: () => void;
+  preferredCodec?: PreferredVideoCodec;
+  supportedCodecs?: { h264: boolean; hevc: boolean; av1: boolean; vp9: boolean };
+  onChangePreferredCodec?: (codec: PreferredVideoCodec) => void;
   onChangeQualityPreset?: (preset: StreamQualityPreset) => void;
   onChangeTargetFps?: (fps: number | null) => void;
   onApplyStreamQuality?: (preset: StreamQualityPreset, customMbps: number | null) => void;
@@ -457,6 +461,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onTogglePreferYuv444,
     dataSaver = false,
     onToggleDataSaver,
+    preferredCodec = "auto",
+    supportedCodecs,
+    onChangePreferredCodec,
     onChangeQualityPreset,
     onChangeTargetFps,
     onApplyStreamQuality,
@@ -1237,7 +1244,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
             customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null,
             fpsAuto,
             preferYuv444,
-            dataSaver
+            dataSaver,
+            preferredCodec
           )
           .catch(() => {});
       })
@@ -4351,6 +4359,87 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             {supportsYuv444
                               ? t("stage.yuv444Hint")
                               : t("stage.yuv444UnsupportedHint")}
+                          </span>
+                        </div>
+                      );
+                    })()}
+                    {onChangePreferredCodec && (() => {
+                      const codecSupport = supportedCodecs ?? {
+                        h264: true,
+                        hevc: true,
+                        av1: false,
+                        vp9: false,
+                      };
+                      const options: Array<{
+                        value: PreferredVideoCodec;
+                        label: string;
+                        supported: boolean;
+                      }> = [
+                        { value: "auto", label: t("stage.videoCodecAuto"), supported: true },
+                        { value: "h264", label: t("stage.videoCodecH264"), supported: true },
+                        {
+                          value: "hevc",
+                          label: t("stage.videoCodecHevc"),
+                          supported: codecSupport.hevc,
+                        },
+                        {
+                          value: "av1",
+                          label: t("stage.videoCodecAv1"),
+                          supported: codecSupport.av1,
+                        },
+                        {
+                          value: "vp9",
+                          label: t("stage.videoCodecVp9"),
+                          supported: codecSupport.vp9,
+                        },
+                      ];
+                      const hasUnsupported = options.some((opt) => !opt.supported);
+                      const selectedUnsupported =
+                        preferredCodec !== "auto" &&
+                        preferredCodec !== "h264" &&
+                        !codecSupport[preferredCodec];
+                      return (
+                        <div
+                          className="kr-pro-inline-col"
+                          style={{ marginTop: 8, gap: 4 }}
+                        >
+                          <div className="kr-pro-inline-row">
+                            <span
+                              style={{
+                                fontSize: 11.5,
+                                color: "var(--text-secondary)",
+                              }}
+                            >
+                              {t("stage.videoCodecLabel")}
+                            </span>
+                            <KrSelect
+                              ariaLabel={t("stage.videoCodecLabel")}
+                              className="kr-input"
+                              disabled={!isTargetRunning}
+                              value={preferredCodec}
+                              onChange={(next) =>
+                                onChangePreferredCodec(next as PreferredVideoCodec)
+                              }
+                              options={options.map((opt) => ({
+                                value: opt.value,
+                                label: opt.label,
+                                disabled: !opt.supported,
+                              }))}
+                              style={{ height: 26, fontSize: 11.5, minWidth: 132 }}
+                            />
+                          </div>
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              color: selectedUnsupported
+                                ? "#f59e0b"
+                                : "var(--text-muted)",
+                              lineHeight: 1.35,
+                            }}
+                          >
+                            {selectedUnsupported || (preferredCodec !== "auto" && hasUnsupported)
+                              ? t("stage.videoCodecUnsupportedHint")
+                              : t("stage.videoCodecAutoHint")}
                           </span>
                         </div>
                       );

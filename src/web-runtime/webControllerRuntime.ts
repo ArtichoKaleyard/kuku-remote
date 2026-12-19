@@ -27,6 +27,7 @@ import type {
   DynamicNetworkProfile,
   EntitlementPolicy,
   ExecCommandOutcome,
+  HostTotpStatusView,
   HotUiBootDescriptor,
   InputDomainEvent,
   KeymapProfile,
@@ -3558,6 +3559,9 @@ export async function webInvoke<T>(
         dynamicFps: args.dynamicFps ?? undefined,
         yuv444,
         ...(dataSaver !== null ? { dataSaver } : {}),
+        ...(typeof args.preferredCodec === "string" && args.preferredCodec
+          ? { preferredCodec: args.preferredCodec }
+          : {}),
       });
       return undefined as unknown as T;
     }
@@ -4048,6 +4052,23 @@ export async function webInvoke<T>(
         host_name: updated.device_name,
       } satisfies AgentHostStatusView as unknown as T;
     }
+
+    case "get_host_totp_status":
+      return {
+        enabled: false,
+        mode: "off",
+        pending_setup: false,
+        recovery_codes_remaining: 0,
+        require_totp_for_trusted: false,
+        require_totp_even_with_piv: false,
+      } satisfies HostTotpStatusView as unknown as T;
+
+    case "setup_host_totp":
+    case "confirm_host_totp":
+    case "disable_host_totp":
+    case "regenerate_host_totp_recovery":
+    case "set_host_totp_policy":
+      throw new Error("Local host TOTP is only supported on native host runtimes");
 
     case "get_desktop_permissions":
       return {

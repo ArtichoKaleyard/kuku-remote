@@ -50,6 +50,7 @@ import {
   saveStageShortcutPreferences,
   STAGE_PREFS_SYNC_EVENT,
   type MacWinKeymapMode,
+  type PreferredVideoCodec,
   type StageShortcutPreferences,
   type StageTopBarMode,
   type WinToMacModifierMap,
@@ -210,6 +211,9 @@ interface RemoteStageViewProps {
   onTogglePreferYuv444?: () => void;
   dataSaver?: boolean;
   onToggleDataSaver?: () => void;
+  preferredCodec?: PreferredVideoCodec;
+  supportedCodecs?: { h264: boolean; hevc: boolean; av1: boolean; vp9: boolean };
+  onChangePreferredCodec?: (codec: PreferredVideoCodec) => void;
   sessionTrafficBytes?: number;
   liveRttMs?: number;
   udpFastActive?: boolean;
@@ -868,6 +872,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onTogglePreferYuv444,
     dataSaver = false,
     onToggleDataSaver,
+    preferredCodec = "auto",
+    supportedCodecs,
+    onChangePreferredCodec,
     sessionTrafficBytes = 0,
     liveRttMs = 0,
     udpFastActive = false,
@@ -3943,7 +3950,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
             customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null,
             fpsAuto,
             preferYuv444,
-            dataSaver
+            dataSaver,
+            preferredCodec
           )
           .catch(() => {});
       }
@@ -4316,6 +4324,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onTogglePreferYuv444={onTogglePreferYuv444}
           dataSaver={dataSaver}
           onToggleDataSaver={onToggleDataSaver}
+          preferredCodec={preferredCodec}
+          supportedCodecs={supportedCodecs}
+          onChangePreferredCodec={onChangePreferredCodec}
           onChangeQualityPreset={onChangeQualityPreset}
           onChangeTargetFps={onChangeTargetFps}
           onApplyStreamQuality={onApplyStreamQuality}
@@ -7551,6 +7562,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     onTogglePreferYuv444={onTogglePreferYuv444}
                     dataSaver={dataSaver}
                     onToggleDataSaver={onToggleDataSaver}
+                    preferredCodec={preferredCodec}
+                    supportedCodecs={supportedCodecs}
+                    onChangePreferredCodec={onChangePreferredCodec}
                     onApplyStreamQuality={(preset, mbps) => {
                       if (onApplyStreamQuality) {
                         onApplyStreamQuality(preset, mbps);

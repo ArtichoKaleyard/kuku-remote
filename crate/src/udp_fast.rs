@@ -1974,13 +1974,20 @@ impl HostUdpSessionHandle {
         };
         let is_lan_peer = self.mux.relay_info.is_none()
             && crate::discovery::is_endpoint_on_local_lan(&initial_addr.to_string(), false);
+        let cur_bps_for_fec = self.slot.target_bps.load(Ordering::Relaxed);
+        let narrowband_link = !is_lan_peer && cur_bps_for_fec > 0 && cur_bps_for_fec <= 6_000_000;
         let srtt_ms = self.slot.srtt_ms.load(Ordering::Relaxed);
         let clean_low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && fec_group_size == 0;
-        // Proactively attach Parity FEC on WAN and lossy/higher-RTT LAN multi-chunk frames
-        // (`>= 4` chunks -> 12.5%; `>= 28` chunks -> 25%), but skip speculative +25% parity
-        // bloat on ultra-clean (`0 < srtt_ms < 10`, zero QoS loss) wired LANs so 4K60 frames do
-        // not needlessly cross `wmem_max / 2`.
-        let effective_fec = if crate::net_profile::active_network_profile().fec_enabled
+        // Proactively attach Parity FEC on WAN (>= 6 Mbps) and lossy/higher-RTT LAN multi-chunk
+        // frames, while disabling speculative +25% parity bloat on narrowband <= 6 Mbps links
+        // so 3M–5M relays/policers are never flooded (`docs/33` §4).
+        let effective_fec = if narrowband_link {
+            if fec_group_size >= 2 {
+                fec_group_size.max(8)
+            } else {
+                0
+            }
+        } else if crate::net_profile::active_network_profile().fec_enabled
             && !clean_low_rtt_lan
         {
             if encoded.len() >= MAX_UDP_VIDEO_CHUNK * 28 {
@@ -2051,10 +2058,13 @@ impl HostUdpSessionHandle {
         let actual_sndbuf = self.mux.actual_udp_sndbuf;
         let exceeds_sndbuf_half = burst_wire_bytes > (actual_sndbuf / 2).max(64 * 1024);
         let low_rtt_lan = is_lan_peer && srtt_ms < 30 && !exceeds_sndbuf_half;
+        let cur_bps_for_burst = self.slot.target_bps.load(Ordering::Relaxed);
         let fast_burst_cap = if is_lan_peer && srtt_ms > 0 && srtt_ms < 15 && !exceeds_sndbuf_half {
             192
         } else if low_rtt_lan {
             64
+        } else if cur_bps_for_burst > 0 && cur_bps_for_burst <= 10_000_000 {
+            4
         } else {
             20
         };
@@ -2159,7 +2169,8 @@ fn compute_udp_pacing_params_for_sndbuf(
     } else if is_lan_peer && srtt_ms < 30 {
         (u64::from(cur_bps) * 2).clamp(48_000_000, 96_000_000)
     } else {
-        (u64::from(cur_bps) * 2).clamp(20_000_000, 96_000_000)
+        let base_bps = u64::from(cur_bps.max(1_200_000));
+        ((base_bps.saturating_mul(5)) / 4).clamp(1_500_000, 96_000_000)
     };
     let stride = if lan_sndbuf_fast { 32u64 } else { 16u64 };
     let burst_bits: u64 = stride * (UDP_PROBE_WIRE_LEN as u64) * 8;

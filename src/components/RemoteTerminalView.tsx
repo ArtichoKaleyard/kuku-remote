@@ -12,6 +12,7 @@ import {
 import { copyTextSafe, pasteTextSafe, remoteApi } from "../api/remote";
 import type {
   ConnectedHostView,
+  DeviceSshFallbackSummary,
   RemoteSystemTelemetry,
   RemoteTargetSummary,
   RemoteTerminalSummary,
@@ -19,10 +20,14 @@ import type {
 } from "../types/remote";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import { resolveHostTransportSummary } from "../utils/lanTransport";
+import {
+  parseSshHostKeyError,
+  type ParsedSshHostKeyPrompt,
+} from "../utils/sshFallbackError";
 import { terminalMouseAction } from "../utils/terminalMouse";
 import { terminalGridSize } from "../utils/terminalGrid";
 import { encodeTerminalKeyEvent, VtClientEngine } from "../utils/vtClientEngine";
-import { AlertCircle, ClipboardPaste, Pencil, X, Ellipsis, FolderOpen, KeyRound, Keyboard, Loader2, LockKeyhole, Maximize2, Menu, Minimize2, Monitor, Plus, RefreshCw, SquareTerminal } from "lucide-react";
+import { AlertCircle, ClipboardPaste, Pencil, X, Ellipsis, FolderOpen, KeyRound, Keyboard, Loader2, LockKeyhole, Maximize2, Menu, Minimize2, Monitor, Plus, RefreshCw, ShieldAlert, SquareTerminal, Terminal } from "lucide-react";
 import {
   buildTermuxExtraKeyRows,
   clampTerminalFontSize,
@@ -57,6 +62,12 @@ export interface RemoteTerminalViewProps {
   onOpenFileTransfer?: () => void;
   onOpenPortMapping?: (prefill?: { targetPort?: number; name?: string }) => void;
   portMappingActiveCount?: number;
+  initialTransportMode?: "krp" | "ssh_fallback";
+  sshFallbackDeviceId?: string;
+  sshFallbackSummary?: DeviceSshFallbackSummary | null;
+  onOpenSshFallbackConfig?: () => void;
+  krpConnectError?: string | null;
+  onRetryKrpConnect?: () => void;
   onShowToast: (msg: string) => void;
 }
 
@@ -178,10 +189,32 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     onOpenFileTransfer,
     onOpenPortMapping,
     portMappingActiveCount = 0,
+    initialTransportMode = "krp",
+    sshFallbackDeviceId,
+    sshFallbackSummary = null,
+    onOpenSshFallbackConfig,
+    krpConnectError = null,
+    onRetryKrpConnect,
     onShowToast,
   } = props;
 
   const isMacDesktop = clientPlatform === "macos";
+  const effectiveSshDeviceId = sshFallbackDeviceId || host.host_id;
+  const [transportMode, setTransportMode] = useState<"krp" | "ssh_fallback">(
+    initialTransportMode
+  );
+  const isSshMode = transportMode === "ssh_fallback";
+  const [sshHostKeyPrompt, setSshHostKeyPrompt] =
+    useState<ParsedSshHostKeyPrompt | null>(null);
+  const pendingSshAcceptFpRef = useRef<string | null>(null);
+  const autoFallbackAttemptedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    setTransportMode(initialTransportMode);
+    setSshHostKeyPrompt(null);
+    pendingSshAcceptFpRef.current = null;
+    autoFallbackAttemptedRef.current = false;
+  }, [initialTransportMode, effectiveSshDeviceId]);
 
   const [lifecycleStage, setLifecycleStage] = useState<TerminalLifecycleStage>("system");
   const [envInfo, setEnvInfo] = useState<TerminalEnvironmentView | null>(null);
@@ -284,11 +317,44 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
 
   const supportsScreenStage = useMemo(
     () =>
+      !isSshMode &&
+      host.connected &&
       target.capabilities.node_kind !== "linux_server" &&
       (target.resolution[0] > 0 || target.capabilities.media.codecs.length > 0) &&
       Boolean(onSwitchToDesktopStage),
-    [target.capabilities.node_kind, target.capabilities.media.codecs.length, target.resolution, onSwitchToDesktopStage]
+    [host.connected, isSshMode, target.capabilities.node_kind, target.capabilities.media.codecs.length, target.resolution, onSwitchToDesktopStage]
   );
+
+  const switchToSshFallback = useCallback((acceptFp?: string | null) => {
+    pendingSshAcceptFpRef.current = acceptFp ?? null;
+    setSshHostKeyPrompt(null);
+    setHintErrorMsg("");
+    runtimesRef.current.clear();
+    plainTailByTermRef.current.clear();
+    setSessions([]);
+    setActiveTermId(null);
+    setSplitTermId(null);
+    setTelemetry(null);
+    setTransportMode("ssh_fallback");
+    setBootNonce((n) => n + 1);
+  }, []);
+
+  const switchToKrp = useCallback(() => {
+    pendingSshAcceptFpRef.current = null;
+    setSshHostKeyPrompt(null);
+    setHintErrorMsg("");
+    if (!host.connected && onRetryKrpConnect) {
+      onRetryKrpConnect();
+      return;
+    }
+    runtimesRef.current.clear();
+    plainTailByTermRef.current.clear();
+    setSessions([]);
+    setActiveTermId(null);
+    setSplitTermId(null);
+    setTransportMode("krp");
+    setBootNonce((n) => n + 1);
+  }, [host.connected, onRetryKrpConnect]);
 
   const measureGrid = useCallback((grid: HTMLDivElement | null) => {
     if (!grid) return null;
@@ -377,14 +443,25 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       setBusyOpening(true);
       try {
         const { cols, rows } = computeGridDimensions(intoSplit);
-        const res = await remoteApi.openRemoteTerminal({
-          hostId: host.host_id,
-          targetId: target.id,
-          shell: (shellOverride ?? selectedShell) || null,
-          cols,
-          rows,
-          persistent: true,
-        });
+        const res = isSshMode
+          ? await remoteApi.openSshFallbackTerminal({
+              deviceId: effectiveSshDeviceId,
+              cols,
+              rows,
+              acceptHostKeyFingerprint: pendingSshAcceptFpRef.current,
+            })
+          : await remoteApi.openRemoteTerminal({
+              hostId: host.host_id,
+              targetId: target.id,
+              shell: (shellOverride ?? selectedShell) || null,
+              cols,
+              rows,
+              persistent: true,
+            });
+        if (isSshMode) {
+          pendingSshAcceptFpRef.current = null;
+          setSshHostKeyPrompt(null);
+        }
         hydrateAttachedSession(res, cols, rows);
         if (intoSplit) {
           setSplitTermId(res.summary.term_id);
@@ -395,11 +472,22 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         }
         return true;
       } catch (err) {
+        if (isSshMode) {
+          const tofu = parseSshHostKeyError(err);
+          if (tofu) {
+            setSshHostKeyPrompt(tofu);
+            setLifecycleStage("hint");
+            return false;
+          }
+        }
         const localized = localizeRemoteError(err, t);
-        if (String(err).includes("HOST_SCREEN_LOCKED")) {
+        if (!isSshMode && String(err).includes("HOST_SCREEN_LOCKED")) {
           setLifecycleStage("unlock");
         } else if (!silentError) {
           onShowToast(`${t("terminal.openFailed")}: ${localized}`);
+        }
+        if (isSshMode && silentError) {
+          setHintErrorMsg(localized);
         }
         return false;
       } finally {
@@ -409,8 +497,10 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     },
     [
       computeGridDimensions,
+      effectiveSshDeviceId,
       host.host_id,
       hydrateAttachedSession,
+      isSshMode,
       onShowToast,
       selectedShell,
       t,
@@ -423,14 +513,22 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       try {
         const { cols, rows } = computeGridDimensions(intoSplit);
         const existingRt = runtimesRef.current.get(termId);
-        const res = await remoteApi.attachRemoteTerminal({
-          hostId: host.host_id,
-          targetId: target.id,
-          termId,
-          cols,
-          rows,
-          knownOffset: existingRt?.knownOffset ?? null,
-        });
+        const res = isSshMode
+          ? await remoteApi.attachSshFallbackTerminal({
+              deviceId: effectiveSshDeviceId,
+              termId,
+              cols,
+              rows,
+              knownOffset: existingRt?.knownOffset ?? null,
+            })
+          : await remoteApi.attachRemoteTerminal({
+              hostId: host.host_id,
+              targetId: target.id,
+              termId,
+              cols,
+              rows,
+              knownOffset: existingRt?.knownOffset ?? null,
+            });
         hydrateAttachedSession(res, cols, rows);
         if (intoSplit) {
           setSplitTermId(termId);
@@ -442,7 +540,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         return true;
       } catch (err) {
         const localized = localizeRemoteError(err, t);
-        if (String(err).includes("HOST_SCREEN_LOCKED")) {
+        if (!isSshMode && String(err).includes("HOST_SCREEN_LOCKED")) {
           setLifecycleStage("unlock");
         } else if (!silentError) {
           onShowToast(`${t("terminal.attachFailed")}: ${localized}`);
@@ -452,8 +550,10 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     },
     [
       computeGridDimensions,
+      effectiveSshDeviceId,
       host.host_id,
       hydrateAttachedSession,
+      isSshMode,
       onShowToast,
       t,
       target.id,
@@ -462,7 +562,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
 
   const connectOrAttachSessions = useCallback(
     async (isCancelled?: () => boolean) => {
-      const MAX_TRIES = 3;
+      const MAX_TRIES = isSshMode ? 1 : 3;
       if (isCancelled?.()) return;
       setLifecycleStage("connection");
       let lastErr: unknown = null;
@@ -470,23 +570,40 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         if (isCancelled?.()) return;
         setConnectAttempt({ cur: attempt, max: MAX_TRIES });
         try {
-          const existing = await remoteApi.listRemoteTerminals(host.host_id, target.id);
+          const existing = isSshMode
+            ? await remoteApi.listSshFallbackTerminals(effectiveSshDeviceId)
+            : await remoteApi.listRemoteTerminals(host.host_id, target.id);
           if (isCancelled?.()) return;
           setSessions(existing);
-          const prefer = existing.find((s) => s.state !== "exited") ?? existing[0] ?? null;
+          const prefer = isSshMode
+            ? existing.find((s) => s.state !== "exited") ?? null
+            : existing.find((s) => s.state !== "exited") ?? existing[0] ?? null;
           const ok = prefer
             ? await handleAttachExisting(prefer.term_id, false, true)
             : await handleOpenNewSession(undefined, false, true);
           if (isCancelled?.()) return;
           if (ok) {
             setHintErrorMsg("");
+            setSshHostKeyPrompt(null);
             setLifecycleStage("ready");
+            return;
+          }
+          if (isSshMode) {
+            setLifecycleStage("hint");
             return;
           }
         } catch (err) {
           if (isCancelled?.()) return;
+          if (isSshMode) {
+            const tofu = parseSshHostKeyError(err);
+            if (tofu) {
+              setSshHostKeyPrompt(tofu);
+              setLifecycleStage("hint");
+              return;
+            }
+          }
           lastErr = err;
-          if (String(err).includes("HOST_SCREEN_LOCKED")) {
+          if (!isSshMode && String(err).includes("HOST_SCREEN_LOCKED")) {
             setLifecycleStage("unlock");
             return;
           }
@@ -496,12 +613,33 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         }
       }
       if (isCancelled?.()) return;
+      if (
+        !isSshMode &&
+        !autoFallbackAttemptedRef.current &&
+        sshFallbackSummary?.enabled &&
+        sshFallbackSummary.auto_fallback
+      ) {
+        autoFallbackAttemptedRef.current = true;
+        onShowToast(tRef.current("sshFallback.autoFallbackTriggeredToast"));
+        switchToSshFallback(null);
+        return;
+      }
       setHintErrorMsg(
         lastErr ? localizeRemoteError(lastErr, tRef.current) : tRef.current("terminal.openFailed")
       );
       setLifecycleStage("hint");
     },
-    [handleAttachExisting, handleOpenNewSession, host.host_id, target.id]
+    [
+      effectiveSshDeviceId,
+      handleAttachExisting,
+      handleOpenNewSession,
+      host.host_id,
+      isSshMode,
+      onShowToast,
+      sshFallbackSummary,
+      switchToSshFallback,
+      target.id,
+    ]
   );
 
   const connectOrAttachSessionsRef = useRef(connectOrAttachSessions);
@@ -514,6 +652,15 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       setLifecycleStage("system");
       setHintErrorMsg("");
       setUnlockErrorMsg("");
+      if (isSshMode) {
+        await connectOrAttachSessionsRef.current(() => cancelled);
+        return;
+      }
+      if (krpConnectError && !host.connected) {
+        setHintErrorMsg(localizeRemoteError(krpConnectError, tRef.current));
+        setLifecycleStage("hint");
+        return;
+      }
       try {
         let env: TerminalEnvironmentView | null = null;
         try {
@@ -562,10 +709,11 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     return () => {
       cancelled = true;
     };
-  }, [bootNonce, host.host_id, target.id]);
+  }, [bootNonce, host.connected, host.host_id, isSshMode, krpConnectError, target.id]);
 
   // Stage 4 (`resume`): Automatic silent session re-hydration across network reconnects
   useEffect(() => {
+    if (isSshMode) return;
     const wasConnected = prevHostConnectedRef.current;
     prevHostConnectedRef.current = host.connected;
 
@@ -645,10 +793,12 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     let cancelled = false;
     const syncMeta = async () => {
       try {
-        const [list, sys] = await Promise.all([
-          remoteApi.listRemoteTerminals(host.host_id, target.id),
-          remoteApi.getRemoteSystemTelemetry(host.host_id, target.id).catch(() => null),
-        ]);
+        const [list, sys] = isSshMode
+          ? [await remoteApi.listSshFallbackTerminals(effectiveSshDeviceId), null]
+          : await Promise.all([
+              remoteApi.listRemoteTerminals(host.host_id, target.id),
+              remoteApi.getRemoteSystemTelemetry(host.host_id, target.id).catch(() => null),
+            ]);
         if (cancelled) return;
         setSessions(list);
         if (sys) setTelemetry(sys);
@@ -662,7 +812,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [host.host_id, lifecycleStage, target.id]);
+  }, [effectiveSshDeviceId, host.host_id, isSshMode, lifecycleStage, target.id]);
 
   // Fast output drain loop for visible panes (`primary` + optional `split`)
   useEffect(() => {
@@ -680,7 +830,9 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         const rt = runtimesRef.current.get(tid);
         if (!rt) continue;
         try {
-          const poll = await remoteApi.pollRemoteTerminalOutput(host.host_id, rt.termNum);
+          const poll = isSshMode
+            ? await remoteApi.pollSshFallbackTerminalOutput(effectiveSshDeviceId, rt.termNum)
+            : await remoteApi.pollRemoteTerminalOutput(host.host_id, rt.termNum);
           if (poll.data_base64) {
             anyData = true;
             const ev = rt.engine.feedBase64(poll.data_base64);
@@ -714,6 +866,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         } catch (pollErr) {
           // If silent Relay -> Direct P2P upgrade swapped the underlying KRP socket, re-attach seamlessly at knownOffset
           if (
+            !isSshMode &&
             !cancelled &&
             host.connected &&
             !reattachingRef.current &&
@@ -739,7 +892,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       cancelled = true;
       if (timer) window.clearTimeout(timer);
     };
-  }, [host.connected, host.host_id, activeTermId, splitTermId, lifecycleStage, handleAttachExisting]);
+  }, [effectiveSshDeviceId, host.connected, host.host_id, isSshMode, activeTermId, splitTermId, lifecycleStage, handleAttachExisting]);
 
   // The PTY requires at least six rows. On shorter screens, keep the prompt
   // visible even when the grid cannot shrink any further.
@@ -773,9 +926,10 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         const resized = rt.engine.resize(cols, rows);
         followCompactCursor(grid, rt);
         if (resized) {
-          void remoteApi
-            .resizeRemoteTerminal(host.host_id, rt.termNum, cols, rows, pxW, pxH)
-            .catch(() => {});
+          void (isSshMode
+            ? remoteApi.resizeSshFallbackTerminal(effectiveSshDeviceId, rt.termNum, cols, rows, pxW, pxH)
+            : remoteApi.resizeRemoteTerminal(host.host_id, rt.termNum, cols, rows, pxW, pxH)
+          ).catch(() => {});
           setRenderTick((n) => (n + 1) & 0xfffffff);
         }
       }
@@ -793,7 +947,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       if (debounce) window.clearTimeout(debounce);
       ro.disconnect();
     };
-  }, [lifecycleStage, activeTermId, splitTermId, measureGrid, host.host_id, isMobile, isFullscreen, termuxKeysHidden, termFontSizePx, keyboardInsetPx, followCompactCursor]);
+  }, [lifecycleStage, activeTermId, splitTermId, measureGrid, effectiveSshDeviceId, host.host_id, isSshMode, isMobile, isFullscreen, termuxKeysHidden, termFontSizePx, keyboardInsetPx, followCompactCursor]);
 
   const sendTextToPane = useCallback(
     (pane: "primary" | "split", rawText: string) => {
@@ -802,11 +956,12 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       const rt = runtimesRef.current.get(tid);
       if (!rt) return;
       rt.scrollOffset = 0;
-      void remoteApi
-        .writeRemoteTerminal(host.host_id, rt.termNum, { text: rawText })
-        .catch((err) => onShowToast(localizeRemoteError(err, t)));
+      void (isSshMode
+        ? remoteApi.writeSshFallbackTerminal(effectiveSshDeviceId, rt.termNum, { text: rawText })
+        : remoteApi.writeRemoteTerminal(host.host_id, rt.termNum, { text: rawText })
+      ).catch((err) => onShowToast(localizeRemoteError(err, t)));
     },
-    [activeTermId, splitTermId, host.host_id, onShowToast, t]
+    [activeTermId, splitTermId, effectiveSshDeviceId, host.host_id, isSshMode, onShowToast, t]
   );
 
   const paneImeRef = useRef<{
@@ -1024,12 +1179,9 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
   const handleCloseSession = useCallback(
     async (termId: string) => {
       try {
-        const remaining = await remoteApi.closeRemoteTerminal(
-          host.host_id,
-          target.id,
-          termId,
-          true
-        );
+        const remaining = isSshMode
+          ? await remoteApi.closeSshFallbackTerminal(effectiveSshDeviceId, termId)
+          : await remoteApi.closeRemoteTerminal(host.host_id, target.id, termId, true);
         runtimesRef.current.delete(termId);
         setSessions(remaining);
         if (splitTermId === termId) {
@@ -1044,18 +1196,31 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             setActiveTermId(null);
           }
         }
-        if (remaining.length === 0) {
+        if (remaining.length === 0 && !isSshMode) {
           onAllTerminalsClosed?.(host.host_id);
         }
       } catch (err) {
         onShowToast(localizeRemoteError(err, t));
       }
     },
-    [activeTermId, handleAttachExisting, host.host_id, onAllTerminalsClosed, onShowToast, splitTermId, t, target.id]
+    [activeTermId, effectiveSshDeviceId, handleAttachExisting, host.host_id, isSshMode, onAllTerminalsClosed, onShowToast, splitTermId, t, target.id]
   );
 
   const handleDetachSingleSession = useCallback(
     async (termId: string) => {
+      if (isSshMode) {
+        onShowToast(t("terminal.detachedKeepAliveToast"));
+        const other = sessions.find((s) => s.term_id !== termId && s.term_id !== splitTermId);
+        if (splitTermId === termId) {
+          setSplitTermId(null);
+          setFocusedPane("primary");
+        } else if (other) {
+          await handleAttachExisting(other.term_id, false);
+        } else {
+          onBack();
+        }
+        return;
+      }
       try {
         const updated = await remoteApi.detachRemoteTerminal(host.host_id, target.id, termId);
         setSessions(updated);
@@ -1073,11 +1238,16 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         onBack();
       }
     },
-    [handleAttachExisting, host.host_id, onBack, onShowToast, splitTermId, t, target.id]
+    [handleAttachExisting, host.host_id, isSshMode, onBack, onShowToast, sessions, splitTermId, t, target.id]
   );
 
   const handleDetachBackground = useCallback(
     async (termId: string) => {
+      if (isSshMode) {
+        onShowToast(t("terminal.detachedKeepAliveToast"));
+        onBack();
+        return;
+      }
       try {
         const updated = await remoteApi.detachRemoteTerminal(host.host_id, target.id, termId);
         setSessions(updated);
@@ -1087,7 +1257,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         onBack();
       }
     },
-    [host.host_id, onBack, onShowToast, t, target.id]
+    [host.host_id, isSshMode, onBack, onShowToast, t, target.id]
   );
 
   const handleSubmitRename = useCallback(
@@ -1095,18 +1265,15 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       const clean = renameDraft.trim();
       setRenamingTermId(null);
       try {
-        const updated = await remoteApi.renameRemoteTerminal(
-          host.host_id,
-          target.id,
-          termId,
-          clean || null
-        );
+        const updated = isSshMode
+          ? await remoteApi.renameSshFallbackTerminal(effectiveSshDeviceId, termId, clean || null)
+          : await remoteApi.renameRemoteTerminal(host.host_id, target.id, termId, clean || null);
         setSessions(updated);
       } catch (err) {
         onShowToast(localizeRemoteError(err, t));
       }
     },
-    [host.host_id, onShowToast, renameDraft, t, target.id]
+    [effectiveSshDeviceId, host.host_id, isSshMode, onShowToast, renameDraft, t, target.id]
   );
 
   const handleOauthCallbackSubmit = useCallback(async () => {
@@ -1248,6 +1415,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
 
   // Cleanly detach active panes on unmount so unpolled term_nums never stall host PTY flow control
   useEffect(() => {
+    if (isSshMode) return;
     const hostId = host.host_id;
     const targetId = target.id;
     const runtimes = runtimesRef.current;
@@ -1256,7 +1424,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         void remoteApi.detachRemoteTerminal(hostId, targetId, tid).catch(() => {});
       }
     };
-  }, [host.host_id, target.id]);
+  }, [host.host_id, isSshMode, target.id]);
 
   const renderLifecycleGate = () => {
     if (lifecycleStage === "system" || lifecycleStage === "connection") {
@@ -1269,12 +1437,64 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
                 ? t("terminal.stageSystemPreparing")
                 : t("terminal.stageConnectingAttempt", { attempt: connectAttempt.cur, max: connectAttempt.max })}
             </span>
-            <span className="text-xs text-muted-foreground">{envInfo?.mux_version ?? t("terminal.e2eeZeroVideoBadge")}</span>
+            <span className="text-xs text-muted-foreground">
+              {isSshMode
+                ? t("sshFallback.connectingBadge", {
+                    target: `${sshFallbackSummary?.username || ""}@${sshFallbackSummary?.host || ""}:${sshFallbackSummary?.port || 22}`,
+                  })
+                : envInfo?.mux_version ?? t("terminal.e2eeZeroVideoBadge")}
+            </span>
           </div>
         </div>
       );
     }
     if (lifecycleStage !== "unlock" && lifecycleStage !== "hint") return null;
+
+    if (sshHostKeyPrompt && isSshMode) {
+      const isChanged = sshHostKeyPrompt.kind === "changed";
+      const acceptFp = isChanged ? sshHostKeyPrompt.actual : sshHostKeyPrompt.fingerprint;
+      return (
+        <div className="ku-terminal-gate">
+          <Card className="ku-terminal-panel">
+            <div className="flex flex-wrap items-center gap-3">
+              <ShieldAlert
+                aria-hidden="true"
+                className={isChanged ? "size-5 text-destructive" : "size-5 text-amber-500"}
+              />
+              <CardTitle className="flex-1 text-base">
+                {isChanged
+                  ? t("sshFallback.hostKeyChangedTitle")
+                  : t("sshFallback.hostKeyUntrustedTitle")}
+              </CardTitle>
+            </div>
+            <CardDescription role="alert" className="break-all leading-relaxed">
+              {isChanged
+                ? t("sshFallback.hostKeyChangedDesc", {
+                    algo: sshHostKeyPrompt.algo,
+                    expected: sshHostKeyPrompt.expected,
+                    actual: sshHostKeyPrompt.actual,
+                  })
+                : t("sshFallback.hostKeyUntrustedDesc", {
+                    algo: sshHostKeyPrompt.algo,
+                    fingerprint: sshHostKeyPrompt.fingerprint,
+                  })}
+            </CardDescription>
+            <div className="mt-1 flex flex-wrap justify-end gap-2">
+              <Button variant="outline" type="button" onClick={onBack}>
+                {t("sshFallback.cancelBtn")}
+              </Button>
+              <Button
+                type="button"
+                variant={isChanged ? "destructive" : "default"}
+                onClick={() => switchToSshFallback(acceptFp)}
+              >
+                {t("sshFallback.trustAndConnectBtn")}
+              </Button>
+            </div>
+          </Card>
+        </div>
+      );
+    }
 
     const verifying = lifecycleStage === "unlock";
     const GateIcon = verifying ? LockKeyhole : AlertCircle;
@@ -1315,6 +1535,21 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           )}
           {(!verifying || !unlockAutoTrying) && (
             <div className="mt-1 flex flex-wrap justify-end gap-2">
+              {onOpenSshFallbackConfig && !verifying && (
+                <Button variant="outline" type="button" onClick={onOpenSshFallbackConfig}>
+                  <Terminal />{t("sshFallback.configBtn")}
+                </Button>
+              )}
+              {!isSshMode && !verifying && sshFallbackSummary?.enabled && (
+                <Button variant="secondary" type="button" onClick={() => switchToSshFallback(null)}>
+                  <Terminal />{t("sshFallback.useFallbackBtn")}
+                </Button>
+              )}
+              {isSshMode && !verifying && (host.connected || onRetryKrpConnect) && (
+                <Button variant="outline" type="button" onClick={switchToKrp}>
+                  <RefreshCw />{t("sshFallback.retryKrpBtn")}
+                </Button>
+              )}
               {supportsScreenStage && (
                 <Button variant="outline" type="button" onClick={onSwitchToDesktopStage}>
                   <Monitor />{t("terminal.switchToDesktop")}
@@ -1325,7 +1560,16 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
                   {unlockBusy ? t("terminal.unlockVerifyingBtn") : t("terminal.unlockSubmitBtn")}
                 </Button>
               ) : (
-                <Button type="button" onClick={() => setBootNonce((n) => n + 1)}>
+                <Button
+                  type="button"
+                  onClick={() => {
+                    if (!isSshMode && !host.connected && onRetryKrpConnect) {
+                      onRetryKrpConnect();
+                      return;
+                    }
+                    setBootNonce((n) => n + 1);
+                  }}
+                >
                   <RefreshCw />{t("terminal.retryConnectBtn")}
                 </Button>
               )}
@@ -1723,9 +1967,22 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             {t("terminal.backKeepAlive")}
           </Button>
           <strong title={host.host_name} className="max-w-48 truncate text-sm font-semibold text-foreground">{host.host_name}</strong>
-          <span>{transport.label}</span>
-          <span>{t("terminal.e2eeZeroVideoBadge")} · {Math.max(1, host.rtt_ms)} ms</span>
-          {envInfo?.mux_version && <code>{envInfo.mux_version}</code>}
+          {isSshMode ? (
+            <Badge variant="secondary" className="gap-1 font-mono text-[11px]">
+              <Terminal className="size-3" aria-hidden="true" />
+              {t("sshFallback.toolbarBadge", {
+                target: sshFallbackSummary
+                  ? `${sshFallbackSummary.username}@${sshFallbackSummary.host}:${sshFallbackSummary.port}`
+                  : "ssh",
+              })}
+            </Badge>
+          ) : (
+            <>
+              <span>{transport.label}</span>
+              <span>{t("terminal.e2eeZeroVideoBadge")} · {Math.max(1, host.rtt_ms)} ms</span>
+              {envInfo?.mux_version && <code>{envInfo.mux_version}</code>}
+            </>
+          )}
           {focusedRuntime?.engine.cwd && (
             <code title={focusedRuntime.engine.cwd} className="max-w-52 truncate">{focusedRuntime.engine.cwd}</code>
           )}
@@ -1741,13 +1998,15 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           )}
         </div>
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <Select value={"shell:" + selectedShell} onValueChange={(value) => setSelectedShell(value.slice(6))}>
-            <SelectTrigger size="sm" className="max-w-52" aria-label={t("terminal.defaultShell")}><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="shell:">{t("terminal.defaultShell")}</SelectItem>
-              {availableShells.map((sh) => <SelectItem key={sh} value={"shell:" + sh}>{sh}</SelectItem>)}
-            </SelectContent>
-          </Select>
+          {!isSshMode && (
+            <Select value={"shell:" + selectedShell} onValueChange={(value) => setSelectedShell(value.slice(6))}>
+              <SelectTrigger size="sm" className="max-w-52" aria-label={t("terminal.defaultShell")}><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="shell:">{t("terminal.defaultShell")}</SelectItem>
+                {availableShells.map((sh) => <SelectItem key={sh} value={"shell:" + sh}>{sh}</SelectItem>)}
+              </SelectContent>
+            </Select>
+          )}
           <Button type="button" size="sm" disabled={busyOpening || Boolean(gateView)}
             onClick={() => void handleOpenNewSession(undefined, false)}>
             <Plus />{t("terminal.newTab")}
@@ -1793,22 +2052,39 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="min-w-52">
-              {onOpenFileTransfer && (
+              {!isSshMode && onOpenFileTransfer && (
                 <DropdownMenuItem onSelect={onOpenFileTransfer}><FolderOpen />{t("terminal.filesBtn")}</DropdownMenuItem>
               )}
               {supportsScreenStage && (
                 <DropdownMenuItem onSelect={onSwitchToDesktopStage}><Monitor />{t("terminal.switchToDesktop")}</DropdownMenuItem>
               )}
-              {envInfo?.supports_local_co_view && activeTermId && !gateView && (
+              {!isSshMode && envInfo?.supports_local_co_view && activeTermId && !gateView && (
                 <DropdownMenuItem disabled={coViewBusy} onSelect={() => void handleOpenLocalCoView()}
                   title={t("terminal.localCoViewHint")}><SquareTerminal />{t("terminal.localCoViewBtn")}</DropdownMenuItem>
               )}
               <DropdownMenuItem onSelect={() => setFullscreen(true)}>
                 <Maximize2 />{t("terminal.fullscreenEnter")}
               </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => setOauthBridgeOpen((v) => !v)}>
-                <KeyRound />{t("terminal.oauthBridgeBtn")}
-              </DropdownMenuItem>
+              {!isSshMode && (
+                <DropdownMenuItem onSelect={() => setOauthBridgeOpen((v) => !v)}>
+                  <KeyRound />{t("terminal.oauthBridgeBtn")}
+                </DropdownMenuItem>
+              )}
+              {onOpenSshFallbackConfig && (
+                <DropdownMenuItem onSelect={onOpenSshFallbackConfig}>
+                  <Terminal />{t("sshFallback.configBtn")}
+                </DropdownMenuItem>
+              )}
+              {!isSshMode && sshFallbackSummary?.enabled && (
+                <DropdownMenuItem onSelect={() => switchToSshFallback(null)}>
+                  <Terminal />{t("sshFallback.useFallbackBtn")}
+                </DropdownMenuItem>
+              )}
+              {isSshMode && (host.connected || onRetryKrpConnect) && (
+                <DropdownMenuItem onSelect={switchToKrp}>
+                  <RefreshCw />{t("sshFallback.retryKrpBtn")}
+                </DropdownMenuItem>
+              )}
             </DropdownMenuContent>
           </DropdownMenu>
         </div>

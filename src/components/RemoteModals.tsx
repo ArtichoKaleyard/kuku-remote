@@ -18,6 +18,7 @@ import { isWebControllerRuntime, remoteApi } from "../api/remote";
 import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import { SelfHostedRelayQuickDeployCard } from "./SelfHostedRelayDeployModal";
 import { KrSelect } from "./KrSelect";
+import { localizeSelfHostedFallbackDetail } from "../utils/errorLocalizer";
 import {
   decodeRelayQuickCodeSync,
   isEncryptedRelayBundleCode,
@@ -28,6 +29,7 @@ import {
   type ConnectedHostView,
   type DeviceEnrollTokenView,
   type DiscoveredPeer,
+  type HostTotpMode,
   type MeshNodeSummary,
   type OfficialRelayNodeCert,
   type PrivateCloudStatusView,
@@ -1341,9 +1343,14 @@ interface PinPromptModalProps {
     meshDest?: "window" | "wall" | "transfer" | "terminal" | "none";
     retryWithPin?: (pin: string) => void;
     livePending?: LivePendingAuthState;
+    hostTotpMode?: HostTotpMode;
   } | null;
   pinPromptInput: string;
   setPinPromptInput: (v: string) => void;
+  pinPromptTotpInput?: string;
+  setPinPromptTotpInput?: (v: string) => void;
+  pinPromptTotpUseRecovery?: boolean;
+  setPinPromptTotpUseRecovery?: (v: boolean) => void;
   submitting?: boolean;
   errorMessage?: string | null;
   onClearError?: () => void;
@@ -1356,6 +1363,10 @@ export function PinPromptModal({
   pinPrompt,
   pinPromptInput,
   setPinPromptInput,
+  pinPromptTotpInput = "",
+  setPinPromptTotpInput,
+  pinPromptTotpUseRecovery = false,
+  setPinPromptTotpUseRecovery,
   submitting = false,
   errorMessage = null,
   onClearError,
@@ -1377,12 +1388,28 @@ export function PinPromptModal({
   if (!pinPrompt) return null;
 
   const live = pinPrompt.livePending;
+  const hostTotpMode: HostTotpMode = pinPrompt.hostTotpMode ?? "off";
+  const isTotpOnly = hostTotpMode === "totp_only";
+  const isPasswordAndTotp = hostTotpMode === "password_and_totp";
   const secLeft = live ? Math.max(0, Math.ceil((live.expiresAtMs - nowMs) / 1000)) : 0;
   const showCredentialInput = live ? live.credentialAccepted : true;
+  const canSubmit = isTotpOnly
+    ? Boolean(pinPromptTotpInput.trim())
+    : isPasswordAndTotp
+      ? Boolean(pinPromptInput.trim() && pinPromptTotpInput.trim())
+      : Boolean(pinPromptInput.trim());
+
+  const modalTitle = isPasswordAndTotp
+    ? t("hostTotp.promptPasswordAndTotpTitle")
+    : isTotpOnly
+      ? t("hostTotp.promptTotpOnlyTitle")
+      : live
+        ? t("stage.authPendingTitle")
+        : t("stage.pinModalTitle");
 
   return (
     <DecisionDialog
-      title={live ? t("stage.authPendingTitle") : t("stage.pinModalTitle")}
+      title={modalTitle}
       description={pinPrompt.label}
       icon={KeyRound}
       busy={submitting}
@@ -1393,7 +1420,7 @@ export function PinPromptModal({
           {t("app.cancel")}
         </Button>
         {showCredentialInput && (
-          <Button type="button" size="sm" disabled={submitting || !pinPromptInput.trim()} onClick={() => onConfirm(trustDevice)}>
+          <Button type="button" size="sm" disabled={submitting || !canSubmit} onClick={() => onConfirm(trustDevice)}>
             {submitting ? t("hosts.connectingBtn") : t("stage.pinConfirmBtn")}
           </Button>
         )}
@@ -1406,31 +1433,110 @@ export function PinPromptModal({
       )}
       {showCredentialInput && (
         <>
-          <Label htmlFor="ku-prompt-value" className="text-sm font-normal leading-relaxed">
-            {live ? t("stage.authPendingInputHint") : t("stage.pinModalHint")}
-          </Label>
-          <Input
-            id="ku-prompt-value"
-            data-initial-focus=""
-            aria-invalid={Boolean(errorMessage)}
-            aria-describedby={errorMessage ? "ku-prompt-error" : undefined}
-            type="password"
-            autoComplete="new-password"
-            spellCheck={false}
-            autoCapitalize="none"
-            disabled={submitting}
-            value={pinPromptInput}
-            onChange={(e) => {
-              if (errorMessage) onClearError?.();
-              setPinPromptInput(e.target.value);
-            }}
-            placeholder={t("stage.authDualCodePlaceholder")}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && pinPromptInput.trim() && !submitting) {
-                onConfirm(trustDevice);
-              }
-            }}
-          />
+          {!isTotpOnly && (
+            <>
+              <Label htmlFor="ku-prompt-value" className="text-sm font-normal leading-relaxed">
+                {isPasswordAndTotp
+                  ? t("hostTotp.promptPasswordLabel")
+                  : live
+                    ? t("stage.authPendingInputHint")
+                    : t("stage.pinModalHint")}
+              </Label>
+              <Input
+                id="ku-prompt-value"
+                data-initial-focus={!isPasswordAndTotp || !pinPromptInput.trim() ? "" : undefined}
+                aria-invalid={Boolean(errorMessage)}
+                aria-describedby={errorMessage ? "ku-prompt-error" : undefined}
+                type="password"
+                autoComplete="new-password"
+                spellCheck={false}
+                autoCapitalize="none"
+                disabled={submitting}
+                value={pinPromptInput}
+                onChange={(e) => {
+                  if (errorMessage) onClearError?.();
+                  setPinPromptInput(e.target.value);
+                }}
+                placeholder={
+                  isPasswordAndTotp
+                    ? t("hostTotp.promptPasswordPlaceholder")
+                    : t("stage.authDualCodePlaceholder")
+                }
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && canSubmit && !submitting) {
+                    onConfirm(trustDevice);
+                  }
+                }}
+              />
+            </>
+          )}
+          {(isTotpOnly || isPasswordAndTotp) && (
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <Label htmlFor="ku-prompt-totp" className="text-sm font-normal leading-relaxed">
+                  {pinPromptTotpUseRecovery
+                    ? t("hostTotp.promptRecoveryLabel")
+                    : t("hostTotp.promptTotpLabel")}
+                </Label>
+                {setPinPromptTotpUseRecovery && (
+                  <button
+                    type="button"
+                    className="text-xs text-primary hover:underline"
+                    onClick={() => {
+                      if (errorMessage) onClearError?.();
+                      setPinPromptTotpUseRecovery(!pinPromptTotpUseRecovery);
+                      setPinPromptTotpInput?.("");
+                    }}
+                  >
+                    {pinPromptTotpUseRecovery
+                      ? t("hostTotp.useTotp")
+                      : t("hostTotp.useRecovery")}
+                  </button>
+                )}
+              </div>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                {pinPromptTotpUseRecovery
+                  ? t("hostTotp.promptRecoveryHint")
+                  : isPasswordAndTotp
+                    ? t("hostTotp.promptPasswordAndTotpHint")
+                    : t("hostTotp.promptTotpOnlyHint")}
+              </p>
+              <Input
+                id="ku-prompt-totp"
+                data-initial-focus={isTotpOnly || Boolean(pinPromptInput.trim()) ? "" : undefined}
+                aria-invalid={Boolean(errorMessage)}
+                aria-describedby={errorMessage ? "ku-prompt-error" : undefined}
+                type="text"
+                inputMode={pinPromptTotpUseRecovery ? "text" : "numeric"}
+                autoComplete="one-time-code"
+                spellCheck={false}
+                autoCapitalize="characters"
+                maxLength={pinPromptTotpUseRecovery ? 12 : 6}
+                disabled={submitting}
+                value={pinPromptTotpInput}
+                onChange={(e) => {
+                  if (errorMessage) onClearError?.();
+                  const next = pinPromptTotpUseRecovery
+                    ? e.target.value.toUpperCase().slice(0, 12)
+                    : e.target.value.replace(/\D/g, "").slice(0, 6);
+                  setPinPromptTotpInput?.(next);
+                }}
+                placeholder={
+                  pinPromptTotpUseRecovery
+                    ? t("hostTotp.recoveryPlaceholder")
+                    : t("hostTotp.codePlaceholder")
+                }
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && canSubmit && !submitting) {
+                    onConfirm(trustDevice);
+                  }
+                }}
+              />
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                {t("hostTotp.promptNeverCacheNote")}
+              </p>
+            </div>
+          )}
           {live && (
             <div className="flex flex-col gap-1.5">
               <Label className="items-start leading-relaxed">
@@ -1610,7 +1716,9 @@ export function SelfHostedFallbackConsentModal({
       </>}
     >
       {prompt.detail && (
-        <div className="max-h-24 select-text overflow-y-auto rounded-lg bg-muted p-3 text-sm">{prompt.detail}</div>
+        <div className="max-h-24 select-text overflow-y-auto rounded-lg bg-muted p-3 text-sm">
+          {localizeSelfHostedFallbackDetail(prompt.detail, t)}
+        </div>
       )}
       <p className="text-sm leading-relaxed">{t("relayFallback.e2eeSafetyNote")}</p>
     </DecisionDialog>

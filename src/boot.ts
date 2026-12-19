@@ -2,6 +2,7 @@ import {
   getHotUiBootDescriptor,
   reportHotUiBootFailure,
 } from "./api/remote";
+import { createHotUiWatchdog } from "./utils/hotUiWatchdog";
 
 declare global {
   interface Window {
@@ -48,21 +49,22 @@ async function bootstrapKuKuRemote(): Promise<void> {
       }
 
       window.__KUKU_CLEAR_HOT_UI_WATCHDOG__?.();
-      const watchdog = window.setTimeout(() => {
-        if (!window.__KUKU_HOT_UI_CONFIRMED__) {
-          void reportHotUiBootFailure(desc.version, "watchdog_8s_timeout").finally(() => {
+      const watchdog = createHotUiWatchdog({
+        isConfirmed: () => Boolean(window.__KUKU_HOT_UI_CONFIRMED__),
+        onTimeout: (reason) => {
+          void reportHotUiBootFailure(desc.version, reason).finally(() => {
             window.location.reload();
           });
-        }
-      }, 8000);
-      window.__KUKU_CLEAR_HOT_UI_WATCHDOG__ = () => window.clearTimeout(watchdog);
+        },
+      });
+      window.__KUKU_CLEAR_HOT_UI_WATCHDOG__ = watchdog.clear;
 
       try {
         const entryUrl = `${base}/${desc.entryJs.replace(/^\//, "")}`;
         await import(/* @vite-ignore */ entryUrl);
         return;
       } catch (hotErr) {
-        window.clearTimeout(watchdog);
+        watchdog.clear();
         document
           .querySelectorAll("link[data-kuku-hot-ui]")
           .forEach((el) => el.parentNode?.removeChild(el));

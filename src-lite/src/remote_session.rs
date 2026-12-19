@@ -936,7 +936,6 @@ async fn setup_session_after_connect(
             Some(false),
         )
         .await;
-    let _ = client.request_keyframe();
     kuku_proto::record_diag(
         kuku_proto::DiagLevel::Info,
         "lite.video",

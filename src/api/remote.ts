@@ -2,6 +2,7 @@ import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { emit as tauriEmit, listen as tauriListen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CLOUD_COMPILED_IN, CLOUD_DISABLED_ERROR } from "../config/cloudFeature";
+import type { PreferredVideoCodec } from "../utils/stageViewportPreferences";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -22,6 +23,11 @@ import type {
   DesktopPermissionStatus,
   DiscoveredPeer,
   EphemeralTunnelInfo,
+  HostTotpConfirmView,
+  HostTotpMode,
+  HostTotpRecoveryCodesView,
+  HostTotpSetupView,
+  HostTotpStatusView,
   InputDomainEvent,
   KeymapProfile,
   LocalClipboardBundle,
@@ -1268,12 +1274,14 @@ export const remoteApi = {
     attemptId?: string | null;
     hostId?: string | null;
     securityPin: string;
+    totpCode?: string | null;
     trustDevice?: boolean;
   }): Promise<void> {
     return invoke<void>("submit_pending_connect_auth", {
       attemptId: params.attemptId ?? null,
       hostId: params.hostId ?? null,
       securityPin: params.securityPin,
+      totpCode: params.totpCode ?? null,
       trustDevice: params.trustDevice ?? true,
     });
   },
@@ -1495,7 +1503,10 @@ export const remoteApi = {
     maxFps = 144,
     preferH264 = false,
     preferHevc = false,
-    dedicatedSlot?: boolean
+    dedicatedSlot?: boolean,
+    preferAv1?: boolean,
+    preferVp9?: boolean,
+    preferredCodec?: PreferredVideoCodec | null
   ): Promise<void> {
     return invoke<void>("subscribe_remote_stream", {
       hostId,
@@ -1504,6 +1515,9 @@ export const remoteApi = {
       preferH264,
       preferHevc,
       dedicatedSlot: dedicatedSlot ?? null,
+      preferAv1: preferAv1 ?? null,
+      preferVp9: preferVp9 ?? null,
+      preferredCodec: preferredCodec ?? null,
     });
   },
 
@@ -1876,6 +1890,276 @@ export const remoteApi = {
       targetId,
       termId,
     });
+  },
+
+  getE2eeSyncVaultStatus(): Promise<import("../types/remote").E2eeSyncVaultStatus> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve({
+        signed_in: false,
+        unlocked: false,
+        has_remote_keyring: false,
+        sync_policy: "piv_or_passphrase",
+        keyring_version: 0,
+        last_sync_at_ms: 0,
+        storage_mode: "local",
+        error: "SSH_FALLBACK_UNSUPPORTED: browser runtime does not support native SSH",
+      });
+    }
+    return invoke<import("../types/remote").E2eeSyncVaultStatus>(
+      "get_e2ee_sync_vault_status"
+    );
+  },
+
+  unlockOrInitE2eeSyncVault(
+    passphrase?: string | null
+  ): Promise<import("../types/remote").E2eeSyncVaultStatus> {
+    if (isWebControllerRuntime()) {
+      return Promise.reject(
+        new Error("SSH_FALLBACK_UNSUPPORTED: browser runtime does not support native SSH")
+      );
+    }
+    return invoke<import("../types/remote").E2eeSyncVaultStatus>(
+      "unlock_or_init_e2ee_sync_vault",
+      { passphrase: passphrase ?? null }
+    );
+  },
+
+  listDeviceSshFallbacks(): Promise<import("../types/remote").DeviceSshFallbackListView> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve({
+        vault_status: {
+          signed_in: false,
+          unlocked: false,
+          has_remote_keyring: false,
+          sync_policy: "piv_or_passphrase",
+          keyring_version: 0,
+          last_sync_at_ms: 0,
+          storage_mode: "local",
+        },
+        items: [],
+      });
+    }
+    return invoke<import("../types/remote").DeviceSshFallbackListView>(
+      "list_device_ssh_fallbacks"
+    );
+  },
+
+  getDeviceSshFallback(
+    deviceId: string
+  ): Promise<import("../types/remote").DeviceSshFallbackSummary | null> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve(null);
+    }
+    return invoke<import("../types/remote").DeviceSshFallbackSummary | null>(
+      "get_device_ssh_fallback",
+      { deviceId }
+    );
+  },
+
+  saveDeviceSshFallback(
+    input: import("../types/remote").DeviceSshFallbackSaveInput
+  ): Promise<import("../types/remote").DeviceSshFallbackSummary> {
+    if (isWebControllerRuntime()) {
+      return Promise.reject(
+        new Error("SSH_FALLBACK_UNSUPPORTED: browser runtime does not support native SSH")
+      );
+    }
+    return invoke<import("../types/remote").DeviceSshFallbackSummary>(
+      "save_device_ssh_fallback",
+      { input }
+    );
+  },
+
+  deleteDeviceSshFallback(
+    deviceId: string,
+    syncPassphrase?: string | null
+  ): Promise<void> {
+    if (isWebControllerRuntime()) {
+      return Promise.reject(
+        new Error("SSH_FALLBACK_UNSUPPORTED: browser runtime does not support native SSH")
+      );
+    }
+    return invoke<void>("delete_device_ssh_fallback", {
+      deviceId,
+      syncPassphrase: syncPassphrase ?? null,
+    });
+  },
+
+  testDeviceSshFallback(
+    input: import("../types/remote").DeviceSshFallbackSaveInput,
+    acceptHostKeyFingerprint?: string | null
+  ): Promise<import("../types/remote").SshFallbackTestResult> {
+    if (isWebControllerRuntime()) {
+      return Promise.reject(
+        new Error("SSH_FALLBACK_UNSUPPORTED: browser runtime does not support native SSH")
+      );
+    }
+    return invoke<import("../types/remote").SshFallbackTestResult>(
+      "test_device_ssh_fallback",
+      {
+        input,
+        acceptHostKeyFingerprint: acceptHostKeyFingerprint ?? null,
+      }
+    );
+  },
+
+  openSshFallbackTerminal(params: {
+    deviceId: string;
+    customTitle?: string | null;
+    cols: number;
+    rows: number;
+    acceptHostKeyFingerprint?: string | null;
+  }): Promise<import("../types/remote").RemoteTerminalAttachedView> {
+    if (isWebControllerRuntime()) {
+      return Promise.reject(
+        new Error("SSH_FALLBACK_UNSUPPORTED: browser runtime does not support native SSH")
+      );
+    }
+    return invoke<import("../types/remote").RemoteTerminalAttachedView>(
+      "open_ssh_fallback_terminal",
+      {
+        deviceId: params.deviceId,
+        customTitle: params.customTitle ?? null,
+        cols: params.cols,
+        rows: params.rows,
+        acceptHostKeyFingerprint: params.acceptHostKeyFingerprint ?? null,
+      }
+    );
+  },
+
+  listSshFallbackTerminals(
+    deviceId: string
+  ): Promise<import("../types/remote").RemoteTerminalSummary[]> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve([]);
+    }
+    return invoke<import("../types/remote").RemoteTerminalSummary[]>(
+      "list_ssh_fallback_terminals",
+      { deviceId }
+    );
+  },
+
+  attachSshFallbackTerminal(params: {
+    deviceId: string;
+    termId: string;
+    cols: number;
+    rows: number;
+    knownOffset?: number | null;
+  }): Promise<import("../types/remote").RemoteTerminalAttachedView> {
+    if (isWebControllerRuntime()) {
+      return Promise.reject(
+        new Error("SSH_FALLBACK_UNSUPPORTED: browser runtime does not support native SSH")
+      );
+    }
+    return invoke<import("../types/remote").RemoteTerminalAttachedView>(
+      "attach_ssh_fallback_terminal",
+      {
+        deviceId: params.deviceId,
+        termId: params.termId,
+        cols: params.cols,
+        rows: params.rows,
+        knownOffset: params.knownOffset ?? null,
+      }
+    );
+  },
+
+  renameSshFallbackTerminal(
+    deviceId: string,
+    termId: string,
+    customTitle: string | null
+  ): Promise<import("../types/remote").RemoteTerminalSummary[]> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve([]);
+    }
+    return invoke<import("../types/remote").RemoteTerminalSummary[]>(
+      "rename_ssh_fallback_terminal",
+      { deviceId, termId, customTitle }
+    );
+  },
+
+  closeSshFallbackTerminal(
+    deviceId: string,
+    termId: string
+  ): Promise<import("../types/remote").RemoteTerminalSummary[]> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve([]);
+    }
+    return invoke<import("../types/remote").RemoteTerminalSummary[]>(
+      "close_ssh_fallback_terminal",
+      { deviceId, termId }
+    );
+  },
+
+  writeSshFallbackTerminal(
+    deviceId: string,
+    termNum: number,
+    payload: { dataBase64?: string; text?: string }
+  ): Promise<void> {
+    if (isWebControllerRuntime()) {
+      return Promise.reject(
+        new Error("SSH_FALLBACK_UNSUPPORTED: browser runtime does not support native SSH")
+      );
+    }
+    return invoke<void>("write_ssh_fallback_terminal", {
+      deviceId,
+      termNum,
+      dataBase64: payload.dataBase64 ?? null,
+      text: payload.text ?? null,
+    });
+  },
+
+  resizeSshFallbackTerminal(
+    deviceId: string,
+    termNum: number,
+    cols: number,
+    rows: number,
+    pixelWidth = 0,
+    pixelHeight = 0
+  ): Promise<void> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve();
+    }
+    return invoke<void>("resize_ssh_fallback_terminal", {
+      deviceId,
+      termNum,
+      cols,
+      rows,
+      pixelWidth,
+      pixelHeight,
+    });
+  },
+
+  signalSshFallbackTerminal(
+    deviceId: string,
+    termNum: number,
+    signal: string
+  ): Promise<void> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve();
+    }
+    return invoke<void>("signal_ssh_fallback_terminal", {
+      deviceId,
+      termNum,
+      signal,
+    });
+  },
+
+  pollSshFallbackTerminalOutput(
+    deviceId: string,
+    termNum: number
+  ): Promise<import("../types/remote").RemoteTerminalPollView> {
+    if (isWebControllerRuntime()) {
+      return Promise.resolve({
+        data_base64: "",
+        latest_offset: null,
+        exit_code: null,
+        exit_reason: null,
+      });
+    }
+    return invoke<import("../types/remote").RemoteTerminalPollView>(
+      "poll_ssh_fallback_terminal_output",
+      { deviceId, termNum }
+    );
   },
 
   createRemoteVirtualDisplay(
@@ -2260,7 +2544,8 @@ export const remoteApi = {
     bitrateKbps?: number | null,
     dynamicFps?: boolean | null,
     yuv444?: boolean | null,
-    dataSaver?: boolean | null
+    dataSaver?: boolean | null,
+    preferredCodec?: PreferredVideoCodec | null
   ): Promise<void> {
     return invoke<void>("set_remote_stream_quality", {
       hostId,
@@ -2272,6 +2557,7 @@ export const remoteApi = {
       dynamicFps: dynamicFps ?? null,
       yuv444: yuv444 ?? null,
       dataSaver: dataSaver ?? null,
+      preferredCodec: preferredCodec ?? null,
     });
   },
 
@@ -2931,12 +3217,14 @@ export const remoteApi = {
     antifraudDeclaration?: string;
     autoRestore?: boolean;
     rememberAntifraudAck?: boolean;
+    locale?: string;
   }): Promise<AgentHostStatusView> {
     return invoke<AgentHostStatusView>("resume_agent_hosting", {
       antifraudChallengeId: opts?.antifraudChallengeId ?? null,
       antifraudDeclaration: opts?.antifraudDeclaration ?? null,
       autoRestore: opts?.autoRestore ?? false,
       rememberAntifraudAck: opts?.rememberAntifraudAck ?? true,
+      locale: opts?.locale ?? null,
     });
   },
 
@@ -3053,6 +3341,51 @@ export const remoteApi = {
 
   rotateAgentDynamicToken(): Promise<AgentHostStatusView> {
     return invoke<AgentHostStatusView>("rotate_agent_dynamic_token");
+  },
+
+  getHostTotpStatus(): Promise<HostTotpStatusView> {
+    return invoke<HostTotpStatusView>("get_host_totp_status");
+  },
+
+  setupHostTotp(currentPassword?: string | null): Promise<HostTotpSetupView> {
+    return invoke<HostTotpSetupView>("setup_host_totp", {
+      currentPassword: currentPassword ?? null,
+    });
+  },
+
+  confirmHostTotp(code: string, mode?: HostTotpMode | null): Promise<HostTotpConfirmView> {
+    return invoke<HostTotpConfirmView>("confirm_host_totp", {
+      code,
+      mode: mode ?? null,
+    });
+  },
+
+  disableHostTotp(opts: {
+    currentPassword?: string | null;
+    code?: string | null;
+    recoveryCode?: string | null;
+  }): Promise<HostTotpStatusView> {
+    return invoke<HostTotpStatusView>("disable_host_totp", {
+      currentPassword: opts.currentPassword ?? null,
+      code: opts.code ?? null,
+      recoveryCode: opts.recoveryCode ?? null,
+    });
+  },
+
+  regenerateHostTotpRecovery(code: string): Promise<HostTotpRecoveryCodesView> {
+    return invoke<HostTotpRecoveryCodesView>("regenerate_host_totp_recovery", { code });
+  },
+
+  setHostTotpPolicy(opts: {
+    mode?: HostTotpMode | null;
+    requireTotpForTrusted?: boolean | null;
+    requireTotpEvenWithPiv?: boolean | null;
+  }): Promise<HostTotpStatusView> {
+    return invoke<HostTotpStatusView>("set_host_totp_policy", {
+      mode: opts.mode ?? null,
+      requireTotpForTrusted: opts.requireTotpForTrusted ?? null,
+      requireTotpEvenWithPiv: opts.requireTotpEvenWithPiv ?? null,
+    });
   },
 
   resolveIncomingControlApproval(
