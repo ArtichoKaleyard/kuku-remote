@@ -2663,6 +2663,31 @@ pub fn set_privacy_blackout(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Registers a callback invoked when the host privacy curtain is dismissed locally via
+/// the hardware emergency escape hotkey (`Ctrl+Alt+Shift+B` or `Ctrl+Alt+Delete` on Linux).
+pub fn register_privacy_emergency_exit_callback<F>(cb: F)
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    #[cfg(target_os = "linux")]
+    platform::register_privacy_emergency_exit_callback(std::sync::Arc::new(cb));
+    #[cfg(not(target_os = "linux"))]
+    let _ = cb;
+}
+
+/// Returns and clears whether the privacy curtain was dismissed locally via the emergency
+/// escape hotkey since the last poll or `set_privacy_blackout(true)` call.
+pub fn take_privacy_emergency_exited() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        platform::take_privacy_emergency_exited()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub use platform::sync_controller_app_nap_keepawake;
 
@@ -2706,10 +2731,10 @@ pub fn cleanup_orphaned_kuku_virtual_displays_on_startup() {
     platform::cleanup_orphaned_kuku_virtual_displays_on_startup();
 }
 
-/// Signals background desktop capture/audio threads to exit and release COM objects before
-/// process teardown so DLL/CRT unloading never races with live DXGI/WGC/WASAPI workers.
+/// Signals background desktop capture/audio/privacy threads to exit and release OS resources
+/// before process teardown so exits never leave displays dimmed, input grabbed, or COM active.
 pub fn shutdown_for_process_exit() {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     platform::shutdown_for_process_exit();
 }
 

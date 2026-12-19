@@ -55,8 +55,9 @@ pub(crate) fn should_show_host_guard_banner(
     active_count: usize,
     all_lan: bool,
     guard_banner_mode: &str,
+    mic_uplink_active: bool,
 ) -> bool {
-    if has_pending_approval {
+    if has_pending_approval || mic_uplink_active {
         true
     } else if active_count == 0 {
         false
@@ -76,6 +77,8 @@ fn invalidate_tray_menu_cache() {
 
 pub const MAIN_TRAY_ID: &str = "kuku-main-tray";
 pub const HOST_GUARD_WINDOW_LABEL: &str = "host-guard-banner";
+#[cfg(not(mobile))]
+pub(crate) const MENU_ID_CUT_MIC_UPLINK: &str = "tray_cut_mic_uplink";
 #[cfg(target_os = "macos")]
 pub(crate) const MENU_ID_HIDE_DOCK_WHEN_IN_TRAY: &str = "tray_hide_dock_when_in_tray";
 #[cfg(target_os = "macos")]
@@ -288,6 +291,33 @@ fn build_tray_menu(
     let disconnect_item = MenuItemBuilder::with_id("tray_disconnect", "立即断开当前远控连接")
         .enabled(active_count > 0 || pending_peer.is_some())
         .build(app)?;
+    let mic_status = app
+        .try_state::<crate::RemoteAppState>()
+        .map(|st| {
+            #[cfg(feature = "role-agent")]
+            {
+                st.agent_backend.mic_uplink_status_snapshot()
+            }
+            #[cfg(not(feature = "role-agent"))]
+            {
+                let _ = st;
+                kuku_remote_backend::mic_uplink::MicUplinkHostStatus::default()
+            }
+        })
+        .unwrap_or_default();
+    let mic_cut_label = if mic_status.active {
+        let who = mic_status
+            .controller_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("控制端");
+        format!("立即切断远程麦克风 · {who}")
+    } else {
+        "远程麦克风未启用".to_owned()
+    };
+    let mic_cut_item = MenuItemBuilder::with_id(MENU_ID_CUT_MIC_UPLINK, mic_cut_label)
+        .enabled(mic_status.active)
+        .build(app)?;
     let toggle_host_label = if listening {
         "关闭本机被控"
     } else {
@@ -344,6 +374,7 @@ fn build_tray_menu(
         .item(&open_item)
         .item(&boss_toggle_item)
         .item(&disconnect_item)
+        .item(&mic_cut_item)
         .item(&toggle_host_item)
         .item(&settings_item)
         .separator()
@@ -509,6 +540,18 @@ pub fn setup_desktop_tray(app: &AppHandle) {
                     invalidate_tray_menu_cache();
                     refresh_desktop_tray_and_guard(app_handle);
                 }
+                MENU_ID_CUT_MIC_UPLINK => {
+                    if let Some(_st) = app_handle.try_state::<crate::RemoteAppState>() {
+                        #[cfg(feature = "role-agent")]
+                        {
+                            _st.agent_backend
+                                .host_mute_mic_uplink_now(Some("host_tray_mute"));
+                        }
+                    }
+                    invalidate_tray_menu_cache();
+                    refresh_desktop_tray_and_guard(app_handle);
+                    let _ = app_handle.emit("agent-host-guard-updated", ());
+                }
                 "tray_quit" => {
                     request_app_quit(app_handle);
                 }
@@ -586,6 +629,8 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                 close_to_tray,
                 all_lan,
                 guard_banner_mode,
+                mic_uplink_active,
+                mic_uplink_controller_name,
             ) = app_clone
                 .try_state::<crate::RemoteAppState>()
                 .map(|st| {
@@ -613,6 +658,8 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                             view.close_to_tray,
                             every_lan,
                             view.guard_banner_mode,
+                            view.mic_uplink_active,
+                            view.mic_uplink_controller_name.unwrap_or_default(),
                         )
                     }
                     #[cfg(not(feature = "role-agent"))]
@@ -627,6 +674,8 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                             true,
                             true,
                             "lan_silent".to_owned(),
+                            false,
+                            String::new(),
                         )
                     }
                 })
@@ -639,6 +688,8 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                     true,
                     true,
                     "lan_silent".to_owned(),
+                    false,
+                    String::new(),
                 ));
 
             let autostart_on = crate::autostart::is_autostart_enabled();
@@ -667,6 +718,8 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                 close_to_tray.hash(&mut h);
                 autostart_on.hash(&mut h);
                 boss_hidden.hash(&mut h);
+                mic_uplink_active.hash(&mut h);
+                mic_uplink_controller_name.hash(&mut h);
                 #[cfg(target_os = "macos")]
                 {
                     hide_dock_on.hash(&mut h);
@@ -703,6 +756,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                     active_count,
                     all_lan,
                     &guard_banner_mode,
+                    mic_uplink_active,
                 );
             if should_show_guard {
                 if has_pending_approval && GUARD_COLLAPSED.swap(false, Ordering::SeqCst) {
@@ -810,6 +864,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                                             v.active_controllers.len(),
                                             every_lan,
                                             &v.guard_banner_mode,
+                                            v.mic_uplink_active,
                                         );
                                         (show, pend)
                                     }
@@ -1208,22 +1263,27 @@ mod tests {
     #[test]
     fn guard_banner_visibility_respects_lan_silent_and_pending_approval() {
         // Pending manual approval MUST always show regardless of mode so `[同意 / 拒绝]` is clickable!
-        assert!(should_show_host_guard_banner(true, 0, true, "lan_silent"));
-        assert!(should_show_host_guard_banner(true, 0, true, "always_silent"));
-        assert!(should_show_host_guard_banner(true, 1, true, "always_silent"));
+        assert!(should_show_host_guard_banner(true, 0, true, "lan_silent", false));
+        assert!(should_show_host_guard_banner(true, 0, true, "always_silent", false));
+        assert!(should_show_host_guard_banner(true, 1, true, "always_silent", false));
+
+        // Active remote mic uplink MUST always show regardless of silent mode (docs/29).
+        assert!(should_show_host_guard_banner(false, 1, true, "lan_silent", true));
+        assert!(should_show_host_guard_banner(false, 1, true, "always_silent", true));
+        assert!(should_show_host_guard_banner(false, 1, false, "always_silent", true));
 
         // Zero active controllers and no pending approval -> hidden.
-        assert!(!should_show_host_guard_banner(false, 0, true, "lan_silent"));
-        assert!(!should_show_host_guard_banner(false, 0, false, "always_show"));
+        assert!(!should_show_host_guard_banner(false, 0, true, "lan_silent", false));
+        assert!(!should_show_host_guard_banner(false, 0, false, "always_show", false));
 
         // Default `"lan_silent"`: 100% silent when all controllers are LAN; visible when any WAN/Relay connects.
-        assert!(!should_show_host_guard_banner(false, 1, true, "lan_silent"));
-        assert!(!should_show_host_guard_banner(false, 2, true, ""));
-        assert!(should_show_host_guard_banner(false, 1, false, "lan_silent"));
+        assert!(!should_show_host_guard_banner(false, 1, true, "lan_silent", false));
+        assert!(!should_show_host_guard_banner(false, 2, true, "", false));
+        assert!(should_show_host_guard_banner(false, 1, false, "lan_silent", false));
 
         // Explicit `"always_show"` & `"always_silent"` overrides.
-        assert!(should_show_host_guard_banner(false, 1, true, "always_show"));
-        assert!(!should_show_host_guard_banner(false, 1, false, "always_silent"));
+        assert!(should_show_host_guard_banner(false, 1, true, "always_show", false));
+        assert!(!should_show_host_guard_banner(false, 1, false, "always_silent", false));
     }
 
     #[test]

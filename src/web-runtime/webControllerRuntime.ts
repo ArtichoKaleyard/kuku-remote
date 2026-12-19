@@ -798,6 +798,8 @@ function ensureSignalSocketConnected(): void {
 }
 
 interface CloudLoginApiResponse {
+  mfa_required?: boolean;
+  mfa_challenge_token?: string;
   user_id: string;
   email: string;
   display_name: string;
@@ -1693,16 +1695,143 @@ async function tryInvokeCloudCommand<T>(
               node_kind: "mac_os_desktop",
               apk_flavor: "controller",
               public_key_hex: pubkeyHex,
+              supports_mfa: true,
             };
 
       const login = await cloudFetchJson<CloudLoginApiResponse>(`${base}${endpoint}`, {
         method: "POST",
+        headers: { "x-kuku-mfa-supported": "1" },
         body: JSON.stringify(body),
+      });
+      if (login?.mfa_required && login?.mfa_challenge_token) {
+        throw new Error(`MFA_REQUIRED:${JSON.stringify(login)}`);
+      }
+      return {
+        handled: true,
+        value: persistCloudLogin(base, login) as unknown as T,
+      };
+    }
+
+    case "totp_2fa_status": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) throw new Error("unauthorized");
+      const res = await cloudFetchJson(`${cur.cloud_base_url}/v1/auth/2fa/status`, {}, cur.access_token);
+      return { handled: true, value: res as unknown as T };
+    }
+
+    case "totp_2fa_setup": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) throw new Error("unauthorized");
+      const res = await cloudFetchJson(
+        `${cur.cloud_base_url}/v1/auth/2fa/totp/setup`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            password: args.password ?? undefined,
+            piv_step_up_token: args.pivStepUpToken ?? args.piv_step_up_token ?? undefined,
+          }),
+        },
+        cur.access_token
+      );
+      return { handled: true, value: res as unknown as T };
+    }
+
+    case "totp_2fa_confirm": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) throw new Error("unauthorized");
+      const res = await cloudFetchJson(
+        `${cur.cloud_base_url}/v1/auth/2fa/totp/confirm`,
+        {
+          method: "POST",
+          body: JSON.stringify({ code: String(args.code ?? "") }),
+        },
+        cur.access_token
+      );
+      return { handled: true, value: res as unknown as T };
+    }
+
+    case "totp_2fa_verify_login": {
+      const base = normalizeCloudOrigin(args.cloudUrl as string | null | undefined);
+      const login = await cloudFetchJson<CloudLoginApiResponse>(`${base}/v1/auth/2fa/totp/verify`, {
+        method: "POST",
+        body: JSON.stringify({
+          mfa_challenge_token: String(args.mfaChallengeToken ?? args.mfa_challenge_token ?? ""),
+          code: args.code ?? undefined,
+          recovery_code: args.recoveryCode ?? args.recovery_code ?? undefined,
+        }),
       });
       return {
         handled: true,
         value: persistCloudLogin(base, login) as unknown as T,
       };
+    }
+
+    case "totp_2fa_verify_step_up": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) throw new Error("unauthorized");
+      const res = await cloudFetchJson(
+        `${cur.cloud_base_url}/v1/auth/2fa/totp/verify`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            code: args.code ?? undefined,
+            recovery_code: args.recoveryCode ?? args.recovery_code ?? undefined,
+          }),
+        },
+        cur.access_token
+      );
+      return { handled: true, value: res as unknown as T };
+    }
+
+    case "totp_2fa_disable": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) throw new Error("unauthorized");
+      await cloudFetchJson(
+        `${cur.cloud_base_url}/v1/auth/2fa/totp/disable`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            password: args.password ?? undefined,
+            code: args.code ?? undefined,
+            recovery_code: args.recoveryCode ?? args.recovery_code ?? undefined,
+            piv_step_up_token: args.pivStepUpToken ?? args.piv_step_up_token ?? undefined,
+          }),
+        },
+        cur.access_token
+      );
+      return { handled: true, value: undefined as unknown as T };
+    }
+
+    case "totp_2fa_regenerate_recovery": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) throw new Error("unauthorized");
+      const res = await cloudFetchJson(
+        `${cur.cloud_base_url}/v1/auth/2fa/recovery-codes/regenerate`,
+        {
+          method: "POST",
+          body: JSON.stringify({ code: String(args.code ?? "") }),
+        },
+        cur.access_token
+      );
+      return { handled: true, value: res as unknown as T };
+    }
+
+    case "totp_2fa_set_policy": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) throw new Error("unauthorized");
+      const res = await cloudFetchJson(
+        `${cur.cloud_base_url}/v1/auth/2fa/policy`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            require_totp_even_with_piv: Boolean(
+              args.requireTotpEvenWithPiv ?? args.require_totp_even_with_piv
+            ),
+          }),
+        },
+        cur.access_token
+      );
+      return { handled: true, value: res as unknown as T };
     }
 
     case "sign_out_account":
@@ -3452,6 +3581,54 @@ export async function webInvoke<T>(
     case "send_remote_key_combo": {
       return (await callWorker<string>("send_key_combo", args)) as unknown as T;
     }
+
+    case "set_mic_uplink": {
+      const raw = (await callWorker<Record<string, unknown>>("set_mic_uplink", {
+        hostId: String(args.hostId ?? args.host_id ?? ""),
+        targetId: String(args.targetId ?? args.target_id ?? "primary"),
+        enabled: Boolean(args.enabled),
+        sampleRateHz: Number(args.sampleRateHz ?? args.sample_rate_hz ?? 16000),
+        mode: String(args.mode ?? "continuous"),
+      })) ?? {};
+      return {
+        active: Boolean(raw.active ?? args.enabled),
+        muted_by_host: Boolean(raw.muted_by_host),
+        reason: typeof raw.reason === "string" ? raw.reason : null,
+      } as unknown as T;
+    }
+
+    case "send_mic_uplink_frame": {
+      const frame = args.frame;
+      const bytes =
+        frame instanceof Uint8Array
+          ? frame
+          : Array.isArray(frame)
+            ? Uint8Array.from(frame.map((v) => Number(v) & 0xff))
+            : null;
+      if (bytes && bytes.byteLength >= 16) {
+        const packet = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        await callWorker(
+          "send_mic_uplink_frame",
+          {
+            hostId: String(args.hostId ?? args.host_id ?? ""),
+            packet,
+          },
+          [packet]
+        );
+      }
+      return undefined as unknown as T;
+    }
+
+    case "get_host_mic_uplink_status":
+    case "set_host_allow_mic_uplink":
+    case "host_mute_mic_uplink":
+      return {
+        supported: false,
+        allow_mic_uplink: false,
+        active: false,
+        muted_by_host: false,
+        controller_name: null,
+      } as unknown as T;
 
     case "host_power_control": {
       return (await callWorker<string>("host_power_control", args)) as unknown as T;

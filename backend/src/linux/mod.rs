@@ -10,6 +10,7 @@ pub mod pipewire_dl;
 pub mod portal_dbus;
 pub mod portal_input;
 pub mod portal_token_store;
+pub mod privacy_curtain;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod sys_dl {

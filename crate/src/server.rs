@@ -16,15 +16,15 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use kuku_apk::sha256_file_hex;
 use kuku_proto::{
-    ClipboardFileItem, CursorShapeSync, DEFAULT_TUNNEL_WINDOW_BYTES, DirtyRect, EntitlementPolicy,
-    InputAckPacket, InputAckStatus, KRP_PROTOCOL_VERSION, KrpInputPacket, KrpRpcMessage,
-    KrpRpcRequest, MAX_TUNNEL_DATA_CHUNK, OP_TERM_ACK, OP_TERM_DATA, OP_TERM_RESIZE,
-    OP_TERM_SIGNAL, OP_TUNNEL_ACK, OP_TUNNEL_CLOSE, OP_TUNNEL_DATA, OP_VIDEO_ACK,
-    QOS_TELEMETRY_FLAG_DEGRADED, QOS_TELEMETRY_FLAG_FEC_ACTIVE, QOS_TELEMETRY_FLAG_STILL_MODE,
-    QosPipelineTelemetry, RemoteAppEntry, RemoteFileEntry, RemoteTargetSummary,
-    StreamQualityPreset, TermAckPacket, TermResizePacket, TermSignalPacket, TunnelAckPacket,
-    TunnelClosePacket, VideoFrameAck, VideoFrameCodec, VideoFrameHeader, decode_term_data,
-    decode_tunnel_data, encode_term_data, encode_tunnel_data,
+    AudioUplinkHeader, ClipboardFileItem, CursorShapeSync, DEFAULT_TUNNEL_WINDOW_BYTES, DirtyRect,
+    EntitlementPolicy, InputAckPacket, InputAckStatus, KRP_PROTOCOL_VERSION, KrpInputPacket,
+    KrpRpcMessage, KrpRpcRequest, MAX_TUNNEL_DATA_CHUNK, MicUplinkMode, OP_AUDIO_UPLINK_FRAME,
+    OP_TERM_ACK, OP_TERM_DATA, OP_TERM_RESIZE, OP_TERM_SIGNAL, OP_TUNNEL_ACK, OP_TUNNEL_CLOSE,
+    OP_TUNNEL_DATA, OP_VIDEO_ACK, QOS_TELEMETRY_FLAG_DEGRADED, QOS_TELEMETRY_FLAG_FEC_ACTIVE,
+    QOS_TELEMETRY_FLAG_STILL_MODE, QosPipelineTelemetry, RemoteAppEntry, RemoteFileEntry,
+    RemoteTargetSummary, StreamQualityPreset, TermAckPacket, TermResizePacket, TermSignalPacket,
+    TunnelAckPacket, TunnelClosePacket, VideoFrameAck, VideoFrameCodec, VideoFrameHeader,
+    decode_term_data, decode_tunnel_data, encode_term_data, encode_tunnel_data,
 };
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -1134,6 +1134,34 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn set_host_cursor_hidden(&self, _target_id: &str, _hidden: bool) -> Result<(), String> {
         Err("HIDE_CURSOR_UNSUPPORTED".into())
     }
+    /// Reports host virtual microphone capabilities `(supported, codecs, sample_rates)` (`docs/29`).
+    fn mic_uplink_capabilities(&self) -> (bool, Vec<String>, Vec<u32>) {
+        (false, Vec::new(), Vec::new())
+    }
+    /// Handles controller `SetMicUplink` RPC. Returns `(active, muted_by_host, reason)`.
+    fn set_mic_uplink(
+        &self,
+        _session_id: &str,
+        _target_id: &str,
+        _enabled: bool,
+        _sample_rate_hz: u32,
+        _channels: u8,
+        _mode: MicUplinkMode,
+    ) -> Result<(bool, bool, Option<String>), String> {
+        Ok((false, true, Some("unsupported".into())))
+    }
+    /// Feeds an authenticated E2EE `OP_AUDIO_UPLINK_FRAME` (`0x14`) binary frame into the host virtual mic.
+    fn ingest_mic_uplink_frame(&self, _session_id: &str, _target_id: &str, _frame: &[u8]) {}
+    /// Forces immediate host-side mute/cutoff of controller microphone uplink (e.g. tray button, privacy shield).
+    fn host_mute_mic_uplink(&self, _reason: Option<&str>) {}
+    /// Polls any pending host-initiated microphone uplink state change event for `session_id`.
+    /// Returns `(target_id, active, muted_by_host, reason)`.
+    fn poll_mic_uplink_state_changed(
+        &self,
+        _session_id: &str,
+    ) -> Option<(String, bool, bool, Option<String>)> {
+        None
+    }
     /// Allows an authenticated mobile controller (`android` / `ios`) to remotely sign out a desktop host's account.
     fn sign_out_host_account(&self, _caller_platform: &str) -> Result<(), String> {
         Err("remote_signout_unsupported".into())
@@ -1568,6 +1596,8 @@ impl Drop for ActiveControllerDisconnectGuard {
             self.backend.on_controller_disconnected(&self.session_id);
             if self.hub.remove_active_session(&self.session_id) {
                 let _ = self.backend.set_host_cursor_hidden("all", false);
+                self.backend
+                    .host_mute_mic_uplink(Some("all_controllers_disconnected"));
             }
         }
     }
@@ -6098,6 +6128,10 @@ async fn serve_krp_ws_stream(
     let mut authenticated_client_platform = String::new();
     let mut failed_auth_attempts: u8 = 0;
     let mut subscribed_target: Option<String> = None;
+    let mut mic_uplink_enabled = false;
+    let mut mic_uplink_target: Option<String> = None;
+    let mut mic_uplink_tb_tokens: f64 = 25.0;
+    let mut mic_uplink_tb_last = Instant::now();
     let mut next_term_num: u16 = 1;
     let (pty_ev_tx, mut pty_ev_rx) = mpsc::unbounded_channel::<crate::pty::PtyOutboundEvent>();
     let loopback_tunnels: Arc<Mutex<HashMap<String, HostLoopbackTunnelHandle>>> =
@@ -7074,6 +7108,26 @@ async fn serve_krp_ws_stream(
         while let Ok((sent_seq, sent_bytes, send_dur)) = video_sent_rx.try_recv() {
             qos.record_socket_flush(sent_seq, sent_bytes, send_dur, Instant::now());
         }
+        if authenticated
+            && let Some((tid, active, muted_by_host, reason)) =
+                backend.poll_mic_uplink_state_changed(&session_id)
+        {
+            mic_uplink_enabled = active;
+            if !active {
+                mic_uplink_target = None;
+            }
+            if let Ok(json) = serialize_rpc_reply(
+                &KrpRpcMessage::MicUplinkStateChanged {
+                    target_id: tid,
+                    active,
+                    muted_by_host,
+                    reason,
+                },
+                None,
+            ) {
+                send_ctrl!(ServerCtrlOutbound::Text(json));
+            }
+        }
         if let Some(ref mut urx) = udp_inbound_rx {
             while let Ok(bin) = urx.try_recv() {
                 if authenticated {
@@ -7100,6 +7154,29 @@ async fn serve_krp_ws_stream(
                                 &stream_hub,
                                 &mut next_frame_at,
                             );
+                        }
+                    } else if bin.first() == Some(&OP_AUDIO_UPLINK_FRAME) {
+                        let now_mic = Instant::now();
+                        let elapsed_s = now_mic.saturating_duration_since(mic_uplink_tb_last).as_secs_f64();
+                        mic_uplink_tb_last = now_mic;
+                        mic_uplink_tb_tokens = (mic_uplink_tb_tokens + elapsed_s * 100.0).min(25.0);
+                        if mic_uplink_enabled
+                            && e2ee_transcript_id.is_some()
+                            && mic_uplink_tb_tokens >= 1.0
+                            && AudioUplinkHeader::decode(&bin).is_ok()
+                            && backend
+                                .check_controller_scope(
+                                    authenticated_ctrl_pubkey.as_deref(),
+                                    "desktop_control",
+                                )
+                                .is_ok()
+                        {
+                            mic_uplink_tb_tokens -= 1.0;
+                            let tid = mic_uplink_target
+                                .as_deref()
+                                .or(subscribed_target.as_deref())
+                                .unwrap_or("primary");
+                            backend.ingest_mic_uplink_frame(&session_id, tid, &bin);
                         }
                     } else if authenticated && let Ok(pkt) = KrpInputPacket::decode(&bin) {
                         if e2ee_transcript_id.is_none()
@@ -7333,6 +7410,30 @@ async fn serve_krp_ws_stream(
                                     &stream_hub,
                                     &mut next_frame_at,
                                 );
+                            }
+                        } else if bin.first() == Some(&OP_AUDIO_UPLINK_FRAME) {
+                            let now_mic = Instant::now();
+                            let elapsed_s = now_mic.saturating_duration_since(mic_uplink_tb_last).as_secs_f64();
+                            mic_uplink_tb_last = now_mic;
+                            mic_uplink_tb_tokens = (mic_uplink_tb_tokens + elapsed_s * 100.0).min(25.0);
+                            if rx_cipher.is_some()
+                                && e2ee_transcript_id.is_some()
+                                && mic_uplink_enabled
+                                && mic_uplink_tb_tokens >= 1.0
+                                && AudioUplinkHeader::decode(bin).is_ok()
+                                && backend
+                                    .check_controller_scope(
+                                        authenticated_ctrl_pubkey.as_deref(),
+                                        "desktop_control",
+                                    )
+                                    .is_ok()
+                            {
+                                mic_uplink_tb_tokens -= 1.0;
+                                let tid = mic_uplink_target
+                                    .as_deref()
+                                    .or(subscribed_target.as_deref())
+                                    .unwrap_or("primary");
+                                backend.ingest_mic_uplink_frame(&session_id, tid, bin);
                             }
                         } else if matches!(
                             bin.first().copied(),
@@ -7579,6 +7680,8 @@ async fn serve_krp_ws_stream(
                         &mut extra_stream_slots,
                         &stream_hub,
                         &mut pending_auth,
+                        &mut mic_uplink_enabled,
+                        &mut mic_uplink_target,
                     )
                     .await;
                     let mut newly_negotiated_cipher: Option<kuku_proto::DirectCipherMode> = None;
@@ -8792,6 +8895,29 @@ async fn serve_krp_ws_stream(
                                     &mut next_frame_at,
                                 );
                             }
+                        } else if bin.first() == Some(&OP_AUDIO_UPLINK_FRAME) {
+                            let now_mic = Instant::now();
+                            let elapsed_s = now_mic.saturating_duration_since(mic_uplink_tb_last).as_secs_f64();
+                            mic_uplink_tb_last = now_mic;
+                            mic_uplink_tb_tokens = (mic_uplink_tb_tokens + elapsed_s * 100.0).min(25.0);
+                            if mic_uplink_enabled
+                                && e2ee_transcript_id.is_some()
+                                && mic_uplink_tb_tokens >= 1.0
+                                && AudioUplinkHeader::decode(&bin).is_ok()
+                                && backend
+                                    .check_controller_scope(
+                                        authenticated_ctrl_pubkey.as_deref(),
+                                        "desktop_control",
+                                    )
+                                    .is_ok()
+                            {
+                                mic_uplink_tb_tokens -= 1.0;
+                                let tid = mic_uplink_target
+                                    .as_deref()
+                                    .or(subscribed_target.as_deref())
+                                    .unwrap_or("primary");
+                                backend.ingest_mic_uplink_frame(&session_id, tid, &bin);
+                            }
                         } else if let Ok(pkt) = KrpInputPacket::decode(&bin) {
                             if e2ee_transcript_id.is_none()
                                 || backend
@@ -9696,6 +9822,7 @@ fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
         KrpRpcRequest::Hello { .. }
         | KrpRpcRequest::SubmitAuth { .. }
         | KrpRpcRequest::SetCursorCapture { .. }
+        | KrpRpcRequest::SetMicUplink { .. }
         | KrpRpcRequest::ListTargets
         | KrpRpcRequest::UnsubscribeStream
         | KrpRpcRequest::UnsubscribeStreamSlot { .. }
@@ -9927,6 +10054,8 @@ async fn handle_rpc_text(
     extra_stream_slots: &mut HashMap<u16, ExtraStreamSlot>,
     stream_hub: &Arc<SharedStreamHub>,
     pending_auth: &mut Option<PendingHandshakeAuth>,
+    mic_uplink_enabled: &mut bool,
+    mic_uplink_target: &mut Option<String>,
 ) -> (Vec<KrpRpcMessage>, bool) {
     let req: KrpRpcRequest = match serde_json::from_str(txt) {
         Ok(r) => r,
@@ -10760,6 +10889,74 @@ async fn handle_rpc_text(
 
     let replies = match req {
         KrpRpcRequest::Hello { .. } | KrpRpcRequest::SubmitAuth { .. } => unreachable!(),
+        KrpRpcRequest::SetMicUplink {
+            target_id,
+            enabled,
+            sample_rate_hz,
+            channels,
+            mode,
+        } => {
+            if enabled && (e2ee_transcript_id.is_none() || !frame_is_full_aead) {
+                *mic_uplink_enabled = false;
+                *mic_uplink_target = None;
+                vec![KrpRpcMessage::MicUplinkStateChanged {
+                    target_id,
+                    active: false,
+                    muted_by_host: true,
+                    reason: Some("e2ee_required".into()),
+                }]
+            } else if enabled
+                && backend
+                    .check_controller_scope(
+                        authenticated_ctrl_pubkey.as_deref(),
+                        "desktop_control",
+                    )
+                    .is_err()
+            {
+                *mic_uplink_enabled = false;
+                *mic_uplink_target = None;
+                vec![KrpRpcMessage::MicUplinkStateChanged {
+                    target_id,
+                    active: false,
+                    muted_by_host: true,
+                    reason: Some("permission_denied".into()),
+                }]
+            } else {
+                match backend.set_mic_uplink(
+                    session_id,
+                    &target_id,
+                    enabled,
+                    sample_rate_hz,
+                    channels,
+                    mode,
+                ) {
+                    Ok((active, muted_by_host, reason)) => {
+                        *mic_uplink_enabled = active;
+                        *mic_uplink_target = if active {
+                            Some(target_id.clone())
+                        } else {
+                            None
+                        };
+                        vec![KrpRpcMessage::MicUplinkStateChanged {
+                            target_id,
+                            active,
+                            muted_by_host,
+                            reason,
+                        }]
+                    }
+                    Err(msg) => {
+                        *mic_uplink_enabled = false;
+                        *mic_uplink_target = None;
+                        vec![KrpRpcMessage::MicUplinkStateChanged {
+                            target_id,
+                            active: false,
+                            muted_by_host: true,
+                            reason: Some(msg),
+                        }]
+                    }
+                }
+            }
+        }
         KrpRpcRequest::SetCursorCapture {
             target_id,
             capture_cursor,

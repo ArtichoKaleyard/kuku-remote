@@ -47,6 +47,7 @@ const OP_VIDEO_FRAME = 0x10;
 const OP_VIDEO_ACK = 0x11;
 const OP_QOS_TELEMETRY = 0x12;
 const OP_AUDIO_FRAME = 0x13;
+const OP_AUDIO_UPLINK_FRAME = 0x14;
 const OP_TERM_DATA = 0x20;
 const OP_TERM_RESIZE = 0x21;
 const OP_TERM_ACK = 0x22;
@@ -826,6 +827,16 @@ function handleDecryptedRpcMessage(sess: WorkerHostSession, rawJson: string): vo
     if (ring) {
       ring.exitCode = typeof data.exit_code === "number" ? data.exit_code : 0;
       ring.exitReason = typeof data.reason === "string" ? data.reason : "exited";
+    }
+  } else if (ev === "mic_uplink_state_changed") {
+    if (respId === null) {
+      postWorkerEvent("remote-mic-uplink-state-changed", {
+        host_id: sess.hostId,
+        target_id: typeof data.target_id === "string" ? data.target_id : "",
+        active: Boolean(data.active),
+        muted_by_host: Boolean(data.muted_by_host),
+        reason: typeof data.reason === "string" ? data.reason : null,
+      });
     }
   } else if (ev === "session_kicked") {
     const reason = typeof data.message === "string" ? data.message : "session_kicked_by_host";
@@ -1770,6 +1781,41 @@ async function dispatchWorkerRpc(
         sendSealedBinary(wasm, sess, new Uint8Array(params.packet));
       }
       return null;
+    }
+
+    case "send_mic_uplink_frame": {
+      const sess = activeSessions.get(String(params.hostId ?? ""));
+      if (sess && !sess.closed && params.packet instanceof ArrayBuffer) {
+        const bytes = new Uint8Array(params.packet);
+        if (bytes.byteLength >= 16 && bytes[0] === OP_AUDIO_UPLINK_FRAME) {
+          // Always Full AEAD (0x7F) per docs/29 §2.5.
+          sendSealedBinary(wasm, sess, bytes);
+        }
+      }
+      return null;
+    }
+
+    case "set_mic_uplink": {
+      const sess = requireSession(String(params.hostId ?? ""));
+      const targetId = String(params.targetId ?? "primary");
+      const enabled = Boolean(params.enabled);
+      const sampleRateHz = Number(params.sampleRateHz ?? 16000) === 48000 ? 48000 : 16000;
+      const mode = params.mode === "push_to_talk" ? "push_to_talk" : "continuous";
+      return await callSessionRpc(
+        wasm,
+        sess,
+        {
+          method: "set_mic_uplink",
+          params: {
+            target_id: targetId,
+            enabled,
+            sample_rate_hz: sampleRateHz,
+            channels: 1,
+            mode,
+          },
+        },
+        (ev) => ev === "mic_uplink_state_changed" || ev === "action_ok"
+      );
     }
 
     case "release_modifiers": {

@@ -32,6 +32,26 @@ pub(crate) const LLKHF_INJECTED: u32 = 0x10;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) use kuku_remote_backend::desktop_host::KUKU_SYNTHETIC_WIN_EXTRA_INFO;
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const WM_SYSCOMMAND_MSG: u32 = 0x0112;
+#[cfg(target_os = "windows")]
+pub(crate) const WM_NCDESTROY_MSG: u32 = 0x0082;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const SC_KEYMENU_CMD: usize = 0xF100;
+
+/// Returns `true` when an active Windows remote desktop stage window should swallow
+/// `WM_SYSCOMMAND (SC_KEYMENU)` so `Alt+Space` / lone `Alt` never pops up the local
+/// KuKu Remote window system menu or steals focus from remote launchers such as uTools.
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+pub(crate) fn should_suppress_win_syscommand(
+    u_msg: u32,
+    w_param: usize,
+    stage_active: bool,
+) -> bool {
+    stage_active && u_msg == WM_SYSCOMMAND_MSG && (w_param & 0xFFF0) == SC_KEYMENU_CMD
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
 pub(crate) const MOD_LCTRL: u8 = 1 << 0;
 #[cfg(any(target_os = "windows", target_os = "macos", test))]
@@ -655,7 +675,7 @@ impl WinZeroDeltaLeakDetector {
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
     use std::ptr;
     use std::sync::atomic::{
@@ -777,6 +797,7 @@ mod imp {
         ) -> isize;
         fn GetKeyState(n_virt_key: i32) -> i16;
         fn GetAsyncKeyState(v_key: i32) -> i16;
+        fn DefWindowProcW(hwnd: *mut c_void, u_msg: u32, w_param: usize, l_param: isize) -> isize;
         fn RegisterRawInputDevices(
             p_raw_input_devices: *const RAWINPUTDEVICE,
             ui_num_devices: u32,
@@ -800,6 +821,8 @@ mod imp {
         fn SetThreadPriority(h_thread: *mut c_void, n_priority: i32) -> i32;
         fn GetCurrentThreadId() -> u32;
         fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const i8) -> *const c_void;
         fn GetLastError() -> u32;
         fn OpenProcess(
             dw_desired_access: u32,
@@ -906,6 +929,214 @@ mod imp {
         AtomicBool::new(false),
         AtomicBool::new(false),
     ];
+    static SYSMENU_SUPPRESSED_HWNDS: [AtomicIsize; MAX_ARMED_WINDOWS] = [
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+        AtomicIsize::new(0),
+    ];
+    static SYSMENU_SUBCLASSED_HWNDS: OnceLock<Mutex<HashSet<isize>>> = OnceLock::new();
+    const KUKU_STAGE_SYSMENU_SUBCLASS_ID: usize = 0x4B55_4B56;
+
+    type WinSubclassProcFn = unsafe extern "system" fn(
+        hwnd: *mut c_void,
+        u_msg: u32,
+        w_param: usize,
+        l_param: isize,
+        u_id_subclass: usize,
+        dw_ref_data: usize,
+    ) -> isize;
+    type SetWindowSubclassFn = unsafe extern "system" fn(
+        hwnd: *mut c_void,
+        pfn_subclass: WinSubclassProcFn,
+        u_id_subclass: usize,
+        dw_ref_data: usize,
+    ) -> i32;
+    type DefSubclassProcFn = unsafe extern "system" fn(
+        hwnd: *mut c_void,
+        u_msg: u32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize;
+    type RemoveWindowSubclassFn = unsafe extern "system" fn(
+        hwnd: *mut c_void,
+        pfn_subclass: WinSubclassProcFn,
+        u_id_subclass: usize,
+    ) -> i32;
+
+    #[derive(Clone, Copy)]
+    struct ComctlSubclassFns {
+        set_subclass: SetWindowSubclassFn,
+        def_subclass: DefSubclassProcFn,
+        remove_subclass: RemoveWindowSubclassFn,
+    }
+
+    fn comctl_subclass_fns() -> Option<ComctlSubclassFns> {
+        static FNS: OnceLock<Option<ComctlSubclassFns>> = OnceLock::new();
+        *FNS.get_or_init(|| unsafe {
+            let dll: Vec<u16> = "comctl32.dll\0".encode_utf16().collect();
+            let mut hmod = GetModuleHandleW(dll.as_ptr());
+            if hmod.is_null() {
+                hmod = LoadLibraryW(dll.as_ptr());
+            }
+            if hmod.is_null() {
+                return None;
+            }
+            let p_set = GetProcAddress(hmod, c"SetWindowSubclass".as_ptr());
+            let p_def = GetProcAddress(hmod, c"DefSubclassProc".as_ptr());
+            let p_rem = GetProcAddress(hmod, c"RemoveWindowSubclass".as_ptr());
+            if p_set.is_null() || p_def.is_null() || p_rem.is_null() {
+                return None;
+            }
+            Some(ComctlSubclassFns {
+                set_subclass: std::mem::transmute::<*const c_void, SetWindowSubclassFn>(p_set),
+                def_subclass: std::mem::transmute::<*const c_void, DefSubclassProcFn>(p_def),
+                remove_subclass: std::mem::transmute::<*const c_void, RemoveWindowSubclassFn>(
+                    p_rem,
+                ),
+            })
+        })
+    }
+
+    fn sysmenu_subclassed_set() -> &'static Mutex<HashSet<isize>> {
+        SYSMENU_SUBCLASSED_HWNDS.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    #[inline]
+    fn is_hwnd_sysmenu_suppressed(hwnd_val: isize) -> bool {
+        if hwnd_val == 0 {
+            return false;
+        }
+        SYSMENU_SUPPRESSED_HWNDS
+            .iter()
+            .any(|slot| slot.load(Ordering::Acquire) == hwnd_val)
+    }
+
+    fn set_hwnd_sysmenu_suppressed_slot(hwnd_val: isize, suppressed: bool) {
+        if hwnd_val == 0 {
+            return;
+        }
+        if suppressed {
+            for slot in &SYSMENU_SUPPRESSED_HWNDS {
+                if slot.load(Ordering::Acquire) == hwnd_val {
+                    return;
+                }
+            }
+            for slot in &SYSMENU_SUPPRESSED_HWNDS {
+                if slot
+                    .compare_exchange(0, hwnd_val, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+        } else {
+            for slot in &SYSMENU_SUPPRESSED_HWNDS {
+                let _ = slot.compare_exchange(hwnd_val, 0, Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+    }
+
+    unsafe extern "system" fn win_stage_sysmenu_subclass_proc(
+        hwnd: *mut c_void,
+        u_msg: u32,
+        w_param: usize,
+        l_param: isize,
+        u_id_subclass: usize,
+        _dw_ref_data: usize,
+    ) -> isize {
+        let hwnd_key = hwnd as isize;
+        if super::should_suppress_win_syscommand(
+            u_msg,
+            w_param,
+            is_hwnd_sysmenu_suppressed(hwnd_key),
+        ) {
+            return 0;
+        }
+        if u_msg == super::WM_NCDESTROY_MSG {
+            set_hwnd_sysmenu_suppressed_slot(hwnd_key, false);
+            if let Ok(mut set) = sysmenu_subclassed_set().lock() {
+                set.remove(&hwnd_key);
+            }
+            if let Some(fns) = comctl_subclass_fns() {
+                unsafe {
+                    let _ =
+                        (fns.remove_subclass)(hwnd, win_stage_sysmenu_subclass_proc, u_id_subclass);
+                    return (fns.def_subclass)(hwnd, u_msg, w_param, l_param);
+                }
+            }
+            return unsafe { DefWindowProcW(hwnd, u_msg, w_param, l_param) };
+        }
+        if let Some(fns) = comctl_subclass_fns() {
+            unsafe { (fns.def_subclass)(hwnd, u_msg, w_param, l_param) }
+        } else {
+            unsafe { DefWindowProcW(hwnd, u_msg, w_param, l_param) }
+        }
+    }
+
+    fn set_window_sysmenu_suppressed(window: &tauri::WebviewWindow, suppressed: bool) {
+        if cfg!(test) {
+            return;
+        }
+        let Some(top_hwnd) = resolve_top_hwnd(window) else {
+            return;
+        };
+        set_hwnd_sysmenu_suppressed_slot(top_hwnd, suppressed);
+        if !suppressed {
+            return;
+        }
+        let already_installed = sysmenu_subclassed_set()
+            .lock()
+            .map(|set| set.contains(&top_hwnd))
+            .unwrap_or(true);
+        if already_installed {
+            return;
+        }
+        let _ = window.run_on_main_thread(move || {
+            let hwnd = top_hwnd as *mut c_void;
+            if hwnd.is_null() || unsafe { IsWindow(hwnd) == 0 } {
+                return;
+            }
+            let wnd_tid = unsafe { GetWindowThreadProcessId(hwnd, ptr::null_mut()) };
+            let cur_tid = unsafe { GetCurrentThreadId() };
+            if wnd_tid == 0 || wnd_tid != cur_tid {
+                return;
+            }
+            let Some(fns) = comctl_subclass_fns() else {
+                return;
+            };
+            let inserted = sysmenu_subclassed_set()
+                .lock()
+                .map(|mut set| set.insert(top_hwnd))
+                .unwrap_or(false);
+            if !inserted {
+                return;
+            }
+            let installed = unsafe {
+                (fns.set_subclass)(
+                    hwnd,
+                    win_stage_sysmenu_subclass_proc,
+                    KUKU_STAGE_SYSMENU_SUBCLASS_ID,
+                    0,
+                ) != 0
+            };
+            if !installed && let Ok(mut set) = sysmenu_subclassed_set().lock() {
+                set.remove(&top_hwnd);
+            }
+        });
+    }
 
     static ARMED_WINDOWS: OnceLock<Mutex<HashMap<String, (isize, tauri::WebviewWindow)>>> =
         OnceLock::new();
@@ -2130,10 +2361,12 @@ mod imp {
         enabled: bool,
         reason: Option<&str>,
         capture_bare_modifiers: bool,
+        suppress_sysmenu: bool,
     ) -> Result<bool, String> {
         if cfg!(test) {
             return Ok(enabled);
         }
+        set_window_sysmenu_suppressed(window, suppress_sysmenu);
         let label = window.label().to_owned();
         let (was_already_armed, armed_top_hwnd, removed_hwnd, count) = {
             let mut map = armed_windows_map()
@@ -2317,6 +2550,9 @@ mod imp {
             (removed_hwnd, c, win_opt)
         };
         if let Some(win) = win_opt {
+            if let Some(h) = removed_hwnd {
+                set_hwnd_sysmenu_suppressed_slot(h, false);
+            }
             let cur_desired = DESIRED_NOHOTKEYS_HWND.load(Ordering::Acquire);
             if count == 0 || removed_hwnd.is_some_and(|h| h == cur_desired) {
                 DESIRED_NOHOTKEYS_HWND.store(0, Ordering::Release);
@@ -2324,6 +2560,9 @@ mod imp {
             }
             schedule_window_ime_sync(win);
         } else if count == 0 {
+            for slot in &SYSMENU_SUPPRESSED_HWNDS {
+                slot.store(0, Ordering::Release);
+            }
             DESIRED_NOHOTKEYS_HWND.store(0, Ordering::Release);
             apply_desired_raw_input_nohotkeys();
         }
@@ -3197,6 +3436,7 @@ mod imp {
         enabled: bool,
         _reason: Option<&str>,
         capture_bare_modifiers: bool,
+        _suppress_sysmenu: bool,
     ) -> Result<bool, String> {
         update_window_flags(window, Some(enabled), None, Some(enabled && capture_bare_modifiers))
     }
@@ -3295,6 +3535,7 @@ mod imp {
         enabled: bool,
         _reason: Option<&str>,
         _capture_bare_modifiers: bool,
+        _suppress_sysmenu: bool,
     ) -> Result<bool, String> {
         if !cfg!(test) {
             unsafe {
@@ -3341,6 +3582,7 @@ mod imp {
         enabled: bool,
         _reason: Option<&str>,
         _capture_bare_modifiers: bool,
+        _suppress_sysmenu: bool,
     ) -> Result<bool, String> {
         let _ = (window, enabled);
         Ok(false)
@@ -3374,7 +3616,7 @@ pub fn set_system_key_capture(
     window: &tauri::WebviewWindow,
     enabled: bool,
 ) -> Result<bool, String> {
-    set_system_key_capture_with_options(window, enabled, None, false)
+    set_system_key_capture_with_options(window, enabled, None, false, enabled)
 }
 
 /// Same as [`set_system_key_capture`], with an optional telemetry/refresh `reason`
@@ -3384,19 +3626,27 @@ pub fn set_system_key_capture_with_reason(
     enabled: bool,
     reason: Option<&str>,
 ) -> Result<bool, String> {
-    set_system_key_capture_with_options(window, enabled, reason, false)
+    set_system_key_capture_with_options(window, enabled, reason, false, enabled)
 }
 
 /// Same as [`set_system_key_capture_with_reason`], with `capture_bare_modifiers` to also
-/// intercept bare `Ctrl` / `Shift` presses on Windows (`WH_KEYBOARD_LL`) so local utilities
-/// cannot react to double-tap `Ctrl` while the remote stage is focused.
+/// intercept bare `Ctrl` / `Shift` presses on Windows (`WH_KEYBOARD_LL`) and `suppress_sysmenu`
+/// to block `WM_SYSCOMMAND (SC_KEYMENU)` on active remote desktop stage windows even if
+/// third-party security software blocks `WH_KEYBOARD_LL`.
 pub fn set_system_key_capture_with_options(
     window: &tauri::WebviewWindow,
     enabled: bool,
     reason: Option<&str>,
     capture_bare_modifiers: bool,
+    suppress_sysmenu: bool,
 ) -> Result<bool, String> {
-    imp::set_system_key_capture(window, enabled, reason, capture_bare_modifiers)
+    imp::set_system_key_capture(
+        window,
+        enabled,
+        reason,
+        capture_bare_modifiers,
+        suppress_sysmenu,
+    )
 }
 
 /// Arms (`enabled == true`) or disarms (`enabled == false`) native trackpad multi-touch gesture &
@@ -3567,6 +3817,18 @@ mod tests {
         assert_eq!(f.process_key(0xA2, 0x1D, 0, 0, false, true), (false, None));
         assert!(!f.has_any_swallowed());
         assert_eq!(f.phys_mods, 0);
+    }
+
+    #[test]
+    fn win_stage_syscommand_keymenu_suppression_blocks_only_sc_keymenu_when_active() {
+        assert!(should_suppress_win_syscommand(WM_SYSCOMMAND_MSG, SC_KEYMENU_CMD, true));
+        assert!(should_suppress_win_syscommand(WM_SYSCOMMAND_MSG, 0xF101, true));
+        assert!(should_suppress_win_syscommand(WM_SYSCOMMAND_MSG, 0xF10F, true));
+        assert!(!should_suppress_win_syscommand(WM_SYSCOMMAND_MSG, SC_KEYMENU_CMD, false));
+        assert!(!should_suppress_win_syscommand(WM_SYSCOMMAND_MSG, 0xF020, true)); // SC_MINIMIZE
+        assert!(!should_suppress_win_syscommand(WM_SYSCOMMAND_MSG, 0xF030, true)); // SC_MAXIMIZE
+        assert!(!should_suppress_win_syscommand(WM_SYSCOMMAND_MSG, 0xF060, true)); // SC_CLOSE
+        assert!(!should_suppress_win_syscommand(0x0100, SC_KEYMENU_CMD, true)); // WM_KEYDOWN
     }
 
     #[test]
@@ -4204,4 +4466,5 @@ mod tests {
         assert!(!f.has_any_swallowed());
         assert_eq!(f.phys_mods, 0);
     }
+
 }

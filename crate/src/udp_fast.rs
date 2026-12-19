@@ -4571,5 +4571,9 @@ mod tests {
         let mut rel_pkt = hover_pkt;
         rel_pkt[1] = 1;
         assert!(!should_drop_out_of_order_udp_ctrl(false, &rel_pkt));
+
+        // Controller microphone uplink travels via UDP_PKT_CTRL_INPUT, which MUST stay Full AEAD b"KU".
+        assert!(!is_udp_bulk_media_kind(UDP_PKT_CTRL_INPUT));
+        assert!(is_udp_bulk_media_kind(UDP_PKT_AUDIO_FRAME));
     }
 }

@@ -470,6 +470,16 @@ pub struct LiteAppState {
     #[cfg(feature = "cloud")]
     pub display_name_input: String,
     #[cfg(feature = "cloud")]
+    pub mfa_challenge_token: Option<String>,
+    #[cfg(feature = "cloud")]
+    pub mfa_email_hint: String,
+    #[cfg(feature = "cloud")]
+    pub mfa_cloud_url: String,
+    #[cfg(feature = "cloud")]
+    pub mfa_code_input: String,
+    #[cfg(feature = "cloud")]
+    pub mfa_use_recovery: bool,
+    #[cfg(feature = "cloud")]
     pub temporary_trust_toggle: bool,
     #[cfg(feature = "cloud")]
     pub qr_challenge: Option<DesktopQrLoginChallengeView>,
@@ -625,6 +635,16 @@ impl LiteAppState {
             password_input: String::new(),
             #[cfg(feature = "cloud")]
             display_name_input: account.display_name.clone().unwrap_or_default(),
+            #[cfg(feature = "cloud")]
+            mfa_challenge_token: None,
+            #[cfg(feature = "cloud")]
+            mfa_email_hint: String::new(),
+            #[cfg(feature = "cloud")]
+            mfa_cloud_url: String::new(),
+            #[cfg(feature = "cloud")]
+            mfa_code_input: String::new(),
+            #[cfg(feature = "cloud")]
+            mfa_use_recovery: false,
             #[cfg(feature = "cloud")]
             temporary_trust_toggle: account.trust_mode == "temporary",
             #[cfg(feature = "cloud")]

@@ -23,7 +23,9 @@ pub fn register_dom_key_liveness_hook(hook: fn()) {
     let _ = DOM_KEY_LIVENESS_HOOK.set(hook);
 }
 
-use kuku_proto::{CursorShapeSync, KrpInputPacket, OP_VIDEO_ACK, VideoFrameAck};
+use kuku_proto::{
+    CursorShapeSync, KrpInputPacket, OP_AUDIO_UPLINK_FRAME, OP_VIDEO_ACK, VideoFrameAck,
+};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -658,6 +660,8 @@ fn drain_decoded_client_frames(
                     {
                         let _ = reader_client.send_video_ack(ack);
                     }
+                } else if payload.first() == Some(&OP_AUDIO_UPLINK_FRAME) {
+                    let _ = reader_client.send_mic_uplink_frame(&payload);
                 } else if let Ok(input_pkt) = KrpInputPacket::decode(&payload) {
                     if matches!(input_pkt, KrpInputPacket::HidKey { pressed: true, .. })
                         && let Some(hook) = DOM_KEY_LIVENESS_HOOK.get()

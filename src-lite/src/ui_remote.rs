@@ -1813,6 +1813,20 @@ fn render_hud_bar(
                 out.toggle_fullscreen = true;
             }
 
+            let _mic_host_supported = crate::remote_session::session_supports_mic_uplink(session);
+            // Lite does not yet implement native microphone capture; keep toggle disabled so
+            // clicking it never activates the host virtual mic with dead air.
+            let mic_label = lang.pick("麦克风(Lite 暂不支持)", "Mic (Lite N/A)");
+            let _ = ui
+                .button(mic_label)
+                .small()
+                .disabled(true)
+                .outline()
+                .tooltip(lang.pick(
+                    "Lite 版本暂未接入本地麦克风采集，请使用完整版客户端",
+                    "Local microphone capture is not yet available in Lite; use the full client",
+                ));
+
             if ui
                 .button(lang.pick("断开", "Disconnect"))
                 .icon(IconName::Close)

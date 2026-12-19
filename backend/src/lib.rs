@@ -22,6 +22,7 @@ pub mod frame_ws;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod linux;
 pub mod linux_service;
+pub mod mic_uplink;
 pub mod mobile_policy;
 pub mod ops;
 pub mod ota_rollback;
@@ -32,6 +33,7 @@ pub mod port_mapping;
 #[cfg(feature = "cloud")]
 pub mod qr_login;
 pub mod thread_guard;
+pub mod totp_ops;
 pub mod ui_port;
 pub mod win_service;
 pub mod win_vdd;
@@ -397,6 +399,16 @@ pub struct AgentHostStatusView {
     #[serde(default = "ui_pref_default_true")]
     pub sensitive_app_privacy_shield: bool,
     #[serde(default)]
+    pub allow_mic_uplink: bool,
+    #[serde(default)]
+    pub mic_uplink_supported: bool,
+    #[serde(default)]
+    pub mic_uplink_active: bool,
+    #[serde(default)]
+    pub mic_uplink_muted_by_host: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mic_uplink_controller_name: Option<String>,
+    #[serde(default)]
     pub local_lan_ips: Vec<String>,
     #[serde(default)]
     pub allow_port_mapping: bool,
@@ -668,6 +680,7 @@ pub struct RemoteAppState {
     pub mcp_http_port: std::sync::atomic::AtomicU16,
     pub mcp_engine: Mutex<Option<Arc<kuku_remote::McpAdapterEngine>>>,
     pub bookmarks: RwLock<Vec<SavedHostBookmark>>,
+    pub discovered_lan_hosts: RwLock<HashMap<String, String>>,
     pub authorized_leases: RwLock<HashMap<String, AuthorizedSessionLease>>,
     pub pending_auth_sealed_pins: Mutex<HashMap<String, (String, u64)>>,
     pub handoff_grace: Mutex<HashMap<String, HostHandoffGraceEntry>>,
@@ -2090,6 +2103,7 @@ impl RemoteAppState {
             mcp_http_port: std::sync::atomic::AtomicU16::new(0),
             mcp_engine: Mutex::new(None),
             bookmarks: RwLock::new(bookmarks),
+            discovered_lan_hosts: RwLock::new(HashMap::new()),
             authorized_leases: RwLock::new(HashMap::new()),
             pending_auth_sealed_pins: Mutex::new(HashMap::new()),
             handoff_grace: Mutex::new(HashMap::new()),

@@ -701,6 +701,17 @@ async fn refresh_linux_headless_session_if_needed(state: &crate::RemoteAppState)
 }
 
 #[cfg(target_os = "linux")]
+struct LinuxPrivacyServiceState {
+    guard: super::linux::privacy_curtain::LinuxPrivacyGuard,
+    privacy_owner_conn_id: Option<u64>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn should_release_privacy_for_disconnect(owner_conn_id: Option<u64>, conn_id: u64) -> bool {
+    owner_conn_id == Some(conn_id)
+}
+
+#[cfg(target_os = "linux")]
 struct LinuxServiceIpcState {
     gui_yielded: AtomicBool,
     active_yield_clients: AtomicUsize,
@@ -708,6 +719,7 @@ struct LinuxServiceIpcState {
     last_gui_seen_ms: AtomicU64,
     disconnected_at_ms: AtomicU64,
     input_state: Mutex<DesktopInputState>,
+    privacy_state: Mutex<LinuxPrivacyServiceState>,
     sys_dir: PathBuf,
     epoch: Instant,
 }
@@ -716,6 +728,126 @@ struct LinuxServiceIpcState {
 impl LinuxServiceIpcState {
     fn now_ms(&self) -> u64 {
         self.epoch.elapsed().as_millis() as u64
+    }
+
+    fn begin_privacy_shutdown(&self) {
+        if let Ok(mut st) = self.privacy_state.lock() {
+            st.guard.begin_shutdown();
+            st.privacy_owner_conn_id = None;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+static SERVICE_STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+extern "C" fn handle_linux_service_term_signal(_sig: libc::c_int) {
+    SERVICE_STOP_REQUESTED.store(true, Ordering::Release);
+}
+
+#[cfg(target_os = "linux")]
+fn install_linux_service_signal_handlers() {
+    SERVICE_STOP_REQUESTED.store(false, Ordering::Release);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_linux_service_term_signal as *const () as libc::sighandler_t;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        let _ = libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        let _ = libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+#[cfg(target_os = "linux")]
+static GUI_EXIT_SIG_WRITE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+#[cfg(target_os = "linux")]
+static GUI_EXIT_SIG_NUM: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(target_os = "linux")]
+extern "C" fn handle_linux_gui_exit_signal(sig: libc::c_int) {
+    let _ = GUI_EXIT_SIG_NUM.compare_exchange(0, sig, Ordering::AcqRel, Ordering::Acquire);
+    let fd = GUI_EXIT_SIG_WRITE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte: u8 = 1;
+        let _ = unsafe { libc::write(fd, (&raw const byte).cast::<libc::c_void>(), 1) };
+    }
+}
+
+/// Installs async-signal-safe `SIGTERM` / `SIGINT` handlers for Linux GUI hosts (`src-tauri`
+/// and `src-lite`) so privacy curtain gamma ramps & helper grabs are always restored before exit.
+pub fn install_linux_gui_privacy_signal_handlers() {
+    #[cfg(target_os = "linux")]
+    {
+        if cfg!(test) || is_linux_prelogin_service_mode() {
+            return;
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let mut fds = [-1 as libc::c_int; 2];
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+                return;
+            }
+            let read_fd = fds[0];
+            let write_fd = fds[1];
+            GUI_EXIT_SIG_WRITE_FD.store(write_fd, Ordering::Release);
+
+            let spawned = std::thread::Builder::new()
+                .name("kuku-linux-exit-sig".into())
+                .spawn(move || {
+                    let mut pfd = libc::pollfd {
+                        fd: read_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    loop {
+                        let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+                        if rc < 0 {
+                            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                            if err == libc::EINTR {
+                                continue;
+                            }
+                            break;
+                        }
+                        if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                            break;
+                        }
+                    }
+                    let mut drain = [0u8; 8];
+                    let _ = unsafe {
+                        libc::read(read_fd, drain.as_mut_ptr().cast::<libc::c_void>(), drain.len())
+                    };
+                    crate::desktop_host::shutdown_for_process_exit();
+                    super::linux::privacy_curtain::mutter_gamma::recover_orphaned_mutter_gamma_on_startup();
+
+                    let sig = GUI_EXIT_SIG_NUM.load(Ordering::Acquire);
+                    let target_sig = if sig > 0 { sig } else { libc::SIGTERM };
+                    unsafe {
+                        let mut dfl: libc::sigaction = std::mem::zeroed();
+                        dfl.sa_sigaction = libc::SIG_DFL;
+                        libc::sigemptyset(&mut dfl.sa_mask);
+                        let _ = libc::sigaction(target_sig, &dfl, std::ptr::null_mut());
+                        let _ = libc::raise(target_sig);
+                        libc::_exit(128 + target_sig);
+                    }
+                });
+            if spawned.is_err() {
+                GUI_EXIT_SIG_WRITE_FD.store(-1, Ordering::Release);
+                unsafe {
+                    let _ = libc::close(read_fd);
+                    let _ = libc::close(write_fd);
+                }
+                return;
+            }
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = handle_linux_gui_exit_signal as *const () as libc::sighandler_t;
+                libc::sigemptyset(&mut sa.sa_mask);
+                sa.sa_flags = libc::SA_RESTART;
+                let _ = libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+                let _ = libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+            }
+        });
     }
 }
 
@@ -790,6 +922,84 @@ impl super::linux::helper_ipc::HelperServiceHandler for LinuxServiceIpcState {
     fn on_release_all(&self, held_buttons: u8) -> bool {
         crate::desktop_host::platform::release_all_root_uinput_direct(held_buttons)
     }
+
+    fn on_set_privacy_blackout(
+        &self,
+        conn_id: u64,
+        enabled: bool,
+        grab_input: bool,
+        dim_backlight: bool,
+    ) -> super::linux::helper_ipc::PrivacyBlackoutResp {
+        if enabled && SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
+            return super::linux::helper_ipc::PrivacyBlackoutResp {
+                ok: false,
+                message: Some("service_shutting_down".to_owned()),
+                ..Default::default()
+            };
+        }
+        let Ok(mut st) = self.privacy_state.lock() else {
+            return super::linux::helper_ipc::PrivacyBlackoutResp {
+                ok: false,
+                message: Some("privacy_guard_mutex_poisoned".to_owned()),
+                ..Default::default()
+            };
+        };
+        if enabled {
+            if SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
+                return super::linux::helper_ipc::PrivacyBlackoutResp {
+                    ok: false,
+                    message: Some("service_shutting_down".to_owned()),
+                    ..Default::default()
+                };
+            }
+            let r = st.guard.enable(grab_input, dim_backlight);
+            if r.ok || r.input_locked || r.backlight_dimmed {
+                st.privacy_owner_conn_id = Some(conn_id);
+            } else if st.privacy_owner_conn_id == Some(conn_id) {
+                st.privacy_owner_conn_id = None;
+            }
+            r
+        } else {
+            let r = st.guard.disable();
+            st.privacy_owner_conn_id = None;
+            r
+        }
+    }
+
+    fn on_privacy_heartbeat(&self, conn_id: u64) -> super::linux::helper_ipc::PrivacyBlackoutResp {
+        let Ok(mut st) = self.privacy_state.lock() else {
+            return super::linux::helper_ipc::PrivacyBlackoutResp {
+                ok: false,
+                message: Some("privacy_guard_mutex_poisoned".to_owned()),
+                ..Default::default()
+            };
+        };
+        let r = st.guard.heartbeat();
+        if (r.emergency_exited || !r.ok) && st.privacy_owner_conn_id == Some(conn_id) {
+            st.privacy_owner_conn_id = None;
+        }
+        r
+    }
+
+    fn on_privacy_client_disconnected(&self, conn_id: u64) {
+        let Ok(mut st) = self.privacy_state.lock() else {
+            return;
+        };
+        if !should_release_privacy_for_disconnect(st.privacy_owner_conn_id, conn_id) {
+            tracing::debug!(
+                conn_id,
+                owner = ?st.privacy_owner_conn_id,
+                "Ignoring privacy disconnect from non-owner helper IPC connection"
+            );
+            return;
+        }
+        tracing::warn!(
+            conn_id,
+            "Privacy curtain owner disconnected; releasing evdev grabs and restoring backlight"
+        );
+        st.guard.release_now();
+        st.privacy_owner_conn_id = None;
+    }
 }
 
 /// Entry point for `--linux-prelogin-service` (runs headless under `kuku-remote.service` with zero
@@ -797,6 +1007,7 @@ impl super::linux::helper_ipc::HelperServiceHandler for LinuxServiceIpcState {
 #[cfg(target_os = "linux")]
 pub fn run_linux_prelogin_service() {
     mark_linux_prelogin_service_mode();
+    install_linux_service_signal_handlers();
     let sys_dir = PathBuf::from(LINUX_SYSTEM_HOST_DATA_DIR);
     let _ = fs::create_dir_all(&sys_dir);
     kuku_proto::init_diagnostic_logger(
@@ -804,6 +1015,7 @@ pub fn run_linux_prelogin_service() {
         &kuku_proto::native_build_version(),
         &sys_dir,
     );
+    super::linux::privacy_curtain::recover_orphaned_backlight_on_startup();
 
     let owner_uid: u32 = fs::read_to_string(sys_dir.join(OWNER_UID_FILE))
         .ok()
@@ -818,9 +1030,14 @@ pub fn run_linux_prelogin_service() {
         last_gui_seen_ms: AtomicU64::new(0),
         disconnected_at_ms: AtomicU64::new(0),
         input_state: Mutex::new(DesktopInputState::default()),
+        privacy_state: Mutex::new(LinuxPrivacyServiceState {
+            guard: super::linux::privacy_curtain::LinuxPrivacyGuard::new(),
+            privacy_owner_conn_id: None,
+        }),
         sys_dir: sys_dir.clone(),
         epoch: Instant::now(),
     });
+    let ipc_state_final = Arc::clone(&ipc_state);
     let stop_flag = Arc::new(AtomicBool::new(false));
 
     if let Err(e) = super::linux::helper_ipc::start_helper_ipc_server(
@@ -858,6 +1075,25 @@ pub fn run_linux_prelogin_service() {
         let mut tick: u64 = 0;
 
         loop {
+            if SERVICE_STOP_REQUESTED.load(Ordering::Acquire) {
+                tracing::info!(
+                    "Received SIGTERM/SIGINT; releasing privacy curtain and stopping Linux pre-login service"
+                );
+                stop_flag.store(true, Ordering::Release);
+                ipc_state.begin_privacy_shutdown();
+                crate::desktop_host::stop_capture();
+                crate::linux::drm_capture::release_drm_card_pool();
+                crate::desktop_host::release_all_modifiers();
+                state.shutdown_cloud();
+                if let Ok(mut sh) = state.standby_sh_shutdown.lock()
+                    && let Some(prev) = sh.take()
+                {
+                    let _ = prev.send(true);
+                }
+                #[cfg(feature = "role-agent")]
+                state.agent_backend.emergency_stop("service_shutdown");
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(80)).await;
             tick = tick.wrapping_add(1);
 
@@ -921,6 +1157,7 @@ pub fn run_linux_prelogin_service() {
             }
         }
     });
+    ipc_state_final.begin_privacy_shutdown();
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -939,6 +1176,13 @@ mod tests {
         assert!(unit.contains("NoNewPrivileges=yes"));
         assert!(unit.contains("WantedBy=multi-user.target"));
         assert!(unit.contains("plymouth-quit.service plymouth-quit-wait.service"));
+    }
+
+    #[test]
+    fn privacy_disconnect_only_releases_matching_owner_conn_id() {
+        assert!(should_release_privacy_for_disconnect(Some(42), 42));
+        assert!(!should_release_privacy_for_disconnect(Some(42), 43));
+        assert!(!should_release_privacy_for_disconnect(None, 42));
     }
 
     #[test]

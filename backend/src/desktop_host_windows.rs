@@ -12208,6 +12208,25 @@ fn ensure_win_wasapi_loopback_worker() {
                         let device = enumerator
                             .GetDefaultAudioEndpoint(eRender, eConsole)
                             .map_err(|_| ())?;
+                        // Loopback exclusion (docs/29 §6.1): never loop back a KuKu / VB-Cable
+                        // virtual mic mirror sink into downstream desktop audio (echo/howling).
+                        if let Ok(store) = device.OpenPropertyStore(
+                            windows::Win32::System::Com::STGM_READ,
+                        ) && let Ok(pv) = store.GetValue(
+                            &windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+                        ) && let Ok(pw) =
+                            windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc(
+                                &pv,
+                            )
+                        {
+                            let friendly = pw.to_string().unwrap_or_default();
+                            windows::Win32::System::Com::CoTaskMemFree(Some(
+                                pw.0.cast_const().cast(),
+                            ));
+                            if crate::mic_uplink::should_exclude_loopback_endpoint_name(&friendly) {
+                                return Err(());
+                            }
+                        }
                         let dev_id = query_mmdevice_id_string(&device).unwrap_or_default();
                         let audio_client: IAudioClient =
                             device.Activate(CLSCTX_ALL, None).map_err(|_| ())?;

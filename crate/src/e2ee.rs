@@ -54,8 +54,9 @@ pub fn is_relay_allowed_krp_ws_frame(frame: &[u8]) -> bool {
 
 /// Returns `true` strictly for high-throughput server->client media binary frames (`OP_VIDEO_FRAME`,
 /// `OP_CURSOR_SHAPE`, `OP_AUDIO_FRAME`) eligible for `Weak` (`0x7D`) or `None` (`0x7C`) direct offload.
-/// Input (`OP_INPUT_*`), PTY terminal (`OP_TERM_*`), and TCP port mapping (`OP_TUNNEL_*`) return `false`
-/// and ALWAYS remain inside `0x7F` Full AEAD.
+/// Input (`OP_INPUT_*`), microphone uplink (`OP_AUDIO_UPLINK_FRAME`, `docs/29` §2.5), PTY terminal
+/// (`OP_TERM_*`), and TCP port mapping (`OP_TUNNEL_*`) return `false` and ALWAYS remain inside
+/// `0x7F` Full AEAD.
 #[inline]
 pub fn is_direct_bulk_media_binary(payload: &[u8]) -> bool {
     matches!(
@@ -2391,5 +2392,39 @@ mod tests {
         let mut bad_op_wire = h_tx.seal_bulk(0x09, &large_plain).unwrap();
         assert!(c_rx.open_in_place_with_auth_tier(&mut bad_op_wire).is_err());
         assert_eq!(c_rx.seq, seq_before_bad_op);
+    }
+
+    #[test]
+    fn mic_uplink_frame_is_never_direct_bulk_media_and_requires_full_aead() {
+        let mut mic_frame = vec![0u8; 320];
+        mic_frame[0] = kuku_proto::OP_AUDIO_UPLINK_FRAME;
+        assert!(
+            !is_direct_bulk_media_binary(&mic_frame),
+            "OP_AUDIO_UPLINK_FRAME must ALWAYS require 0x7F Full AEAD per docs/29 §2.5"
+        );
+        assert!(is_direct_bulk_media_binary(&[kuku_proto::OP_AUDIO_FRAME, 0]));
+
+        let (c_hs, c_init) = E2eeClientHandshake::start().unwrap();
+        let (h_reply, mut h_rx, _, _) = accept_client_e2ee_init(&c_init).unwrap();
+        let (mut c_tx, _, _) = c_hs.finish(&h_reply).unwrap();
+
+        // Even under Weak direct mode, attempting to send OP_AUDIO_UPLINK_FRAME inside 0x7D MUST fail.
+        c_tx.set_direct_cipher_mode(kuku_proto::DirectCipherMode::Weak)
+            .unwrap();
+        h_rx.set_direct_cipher_mode(kuku_proto::DirectCipherMode::Weak)
+            .unwrap();
+        let weak_mic = c_tx.seal_bulk(E2EE_INNER_BINARY, &mic_frame).unwrap();
+        assert!(h_rx.open_with_auth_tier(&weak_mic).is_err());
+
+        // Under 0x7F Full AEAD (fresh handshake pair so rx seq matches 0) it succeeds cleanly.
+        let (c_hs2, c_init2) = E2eeClientHandshake::start().unwrap();
+        let (h_reply2, mut h_rx2, _, _) = accept_client_e2ee_init(&c_init2).unwrap();
+        let (mut c_tx2, _, _) = c_hs2.finish(&h_reply2).unwrap();
+        let full_mic = c_tx2.seal(E2EE_INNER_BINARY, &mic_frame).unwrap();
+        assert_eq!(full_mic[0], E2EE_SEALED_FRAME_MAGIC);
+        let (op, plain, is_full) = h_rx2.open_with_auth_tier(&full_mic).unwrap();
+        assert_eq!(op, E2EE_INNER_BINARY);
+        assert!(is_full);
+        assert_eq!(plain, mic_frame);
     }
 }

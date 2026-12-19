@@ -27,6 +27,15 @@ use crate::video_decoder::{RemoteVideoBuffer, SoftwareVideoDecoder};
 
 static LAST_INPUT_ERR_DIAG_MS: AtomicU64 = AtomicU64::new(0);
 
+pub fn session_supports_mic_uplink(session: &ActiveRemoteSession) -> bool {
+    session
+        .targets
+        .iter()
+        .find(|t| t.id == session.selected_target_id)
+        .or_else(|| session.targets.first())
+        .is_some_and(|t| t.capabilities.media.supports_mic_uplink)
+}
+
 fn record_input_send_error_throttled(op: &str, err: &str) {
     let now = kuku_remote::now_epoch_ms();
     let prev = LAST_INPUT_ERR_DIAG_MS.load(Ordering::Relaxed);

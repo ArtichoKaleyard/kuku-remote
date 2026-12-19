@@ -202,6 +202,9 @@ impl KuKuLiteApp {
         if let Some(prev) = self.state.active_remote.take() {
             prev.shutdown();
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = kuku_remote_backend::desktop_host::set_privacy_blackout(false);
+        kuku_remote_backend::desktop_host::shutdown_for_process_exit();
         self.scaled_video_cache = video_decoder::ScaledVideoCache::default();
         kuku_remote_backend::piv_auth::lock_and_zeroize(&self.state.backend, "process_exit");
         self.state.zeroize_sensitive_ram();
@@ -246,10 +249,41 @@ impl KuKuLiteApp {
                     self.state.qr_challenge = None;
                     self.state.app_sso_challenge = None;
                     self.state.password_input.clear();
+                    self.state.mfa_challenge_token = None;
+                    self.state.mfa_email_hint.clear();
+                    self.state.mfa_cloud_url.clear();
+                    self.state.mfa_code_input.clear();
+                    self.state.mfa_use_recovery = false;
                 }
                 self.state.refresh_all_async();
             }
-            LiteMsg::AccountUpdated(Err(err)) => self.state.toast(err, true),
+            LiteMsg::AccountUpdated(Err(err)) => {
+                #[cfg(feature = "cloud")]
+                if let Some(json_str) = err.strip_prefix("MFA_REQUIRED:")
+                    && let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str)
+                    && let Some(tok) = v.get("mfa_challenge_token").and_then(|x| x.as_str())
+                    && !tok.trim().is_empty()
+                {
+                    self.state.mfa_challenge_token = Some(tok.to_owned());
+                    self.state.mfa_email_hint = v
+                        .get("user_email_hint")
+                        .or_else(|| v.get("email"))
+                        .and_then(|x| x.as_str())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| self.state.email_input.clone());
+                    self.state.mfa_cloud_url = kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned();
+                    self.state.mfa_code_input.clear();
+                    self.state.mfa_use_recovery = false;
+                    self.state.toast(
+                        self.state
+                            .lang
+                            .pick("请输入 6 位动态验证码或恢复码", "Enter your 6-digit 2FA or recovery code"),
+                        false,
+                    );
+                    return None;
+                }
+                self.state.toast(err, true);
+            }
             #[cfg(feature = "cloud")]
             LiteMsg::SessionSignedOutRemotely(signed_out) => {
                 self.state.account = signed_out;
@@ -2443,6 +2477,8 @@ fn main() -> Result<(), cpui::Error> {
     kuku_remote_backend::desktop_host::init_process_dpi_awareness();
     kuku_remote_backend::desktop_host::startup_recover_host_cursor_cloak();
     #[cfg(target_os = "linux")]
+    kuku_remote_backend::linux_service::install_linux_gui_privacy_signal_handlers();
+    #[cfg(target_os = "linux")]
     if !kuku_remote::portable::is_portable_mode() {
         kuku_remote_backend::linux_service::notify_prelogin_service_user_gui_ready(&data_dir);
     }
@@ -2564,6 +2600,7 @@ fn main() -> Result<(), cpui::Error> {
     } else {
         cpui::run(options, app)
     };
+    kuku_remote_backend::desktop_host::shutdown_for_process_exit();
     kuku_remote_backend::desktop_host::restore_all_display_resolutions();
     if run_res.is_ok() {
         kuku_proto::mark_clean_process_exit(&clean_exit_data_dir);

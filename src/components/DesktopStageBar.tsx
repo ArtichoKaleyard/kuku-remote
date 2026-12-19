@@ -234,6 +234,12 @@ export interface DesktopStageBarProps {
   portMappingActiveCount?: number;
   remoteAudioEnabled?: boolean;
   onToggleRemoteAudio?: () => void;
+  micUplinkActive?: boolean;
+  micUplinkSupported?: boolean;
+  micUplinkMode?: "continuous" | "push_to_talk";
+  onToggleMicUplink?: () => void;
+  onMicUplinkPttChange?: (pressed: boolean) => void;
+  onChangeMicUplinkMode?: (mode: "continuous" | "push_to_talk") => void;
   hostMuted: boolean;
   onToggleHostMuted?: () => void;
   blackoutEnabled: boolean;
@@ -510,6 +516,12 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     portMappingActiveCount = 0,
     remoteAudioEnabled = true,
     onToggleRemoteAudio,
+    micUplinkActive = false,
+    micUplinkSupported,
+    micUplinkMode = "continuous",
+    onToggleMicUplink,
+    onMicUplinkPttChange,
+    onChangeMicUplinkMode,
     hostMuted,
     onToggleHostMuted,
     blackoutEnabled,
@@ -546,6 +558,23 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   const onDesktopSpeed = onChangeDesktopRelativeSpeed ?? onChangePointerSpeed;
   const [speedDraft, setSpeedDraft] = useState<string>(() => effDesktopSpeed.toFixed(1));
   const speedInputFocusedRef = useRef(false);
+  const micPttHeldRef = useRef(false);
+  const onMicUplinkPttChangeRef = useRef(onMicUplinkPttChange);
+  onMicUplinkPttChangeRef.current = onMicUplinkPttChange;
+
+  useEffect(() => {
+    const releasePtt = () => {
+      if (micPttHeldRef.current) {
+        micPttHeldRef.current = false;
+        onMicUplinkPttChangeRef.current?.(false);
+      }
+    };
+    window.addEventListener("blur", releasePtt);
+    return () => {
+      window.removeEventListener("blur", releasePtt);
+      releasePtt();
+    };
+  }, []);
 
   useEffect(() => {
     if (!speedInputFocusedRef.current) {
@@ -5120,6 +5149,97 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             {remoteAudioEnabled ? t("kuku.remoteAudioOn") : t("kuku.remoteAudioOff")}
                           </Button>
                         )}
+                        {(() => {
+                          const capSupported =
+                            micUplinkSupported ??
+                            Boolean(
+                              (
+                                activeTarget?.capabilities?.media as
+                                  | { supports_mic_uplink?: boolean }
+                                  | undefined
+                              )?.supports_mic_uplink
+                            );
+                          if (!onToggleMicUplink && !onMicUplinkPttChange) return null;
+                          const isPtt = micUplinkMode === "push_to_talk";
+                          const tip = !capSupported
+                            ? t("micUplink.unsupportedTooltip")
+                            : isPtt
+                              ? t("micUplink.pttTooltip")
+                              : micUplinkActive
+                                ? t("micUplink.muteTooltip")
+                                : t("micUplink.enableTooltip");
+                          return (
+                            <>
+                              <Button
+                                variant={micUplinkActive ? "destructive" : "outline"}
+                                size="xs"
+                                type="button"
+                                disabled={!capSupported}
+                                title={tip}
+                                className={`kr-pro-chip-btn${micUplinkActive ? " active" : ""}`}
+                                onClick={() => {
+                                  if (!isPtt) onToggleMicUplink?.();
+                                }}
+                                onPointerDown={(e) => {
+                                  if (capSupported && isPtt) {
+                                    capturePointerSafe(e.currentTarget, e.pointerId);
+                                    micPttHeldRef.current = true;
+                                    onMicUplinkPttChange?.(true);
+                                  }
+                                }}
+                                onPointerUp={() => {
+                                  if (capSupported && isPtt && micPttHeldRef.current) {
+                                    micPttHeldRef.current = false;
+                                    onMicUplinkPttChange?.(false);
+                                  }
+                                }}
+                                onPointerCancel={() => {
+                                  if (capSupported && isPtt && micPttHeldRef.current) {
+                                    micPttHeldRef.current = false;
+                                    onMicUplinkPttChange?.(false);
+                                  }
+                                }}
+                                onPointerLeave={(e) => {
+                                  if (
+                                    capSupported &&
+                                    isPtt &&
+                                    micPttHeldRef.current &&
+                                    !e.currentTarget.hasPointerCapture?.(e.pointerId)
+                                  ) {
+                                    micPttHeldRef.current = false;
+                                    onMicUplinkPttChange?.(false);
+                                  }
+                                }}
+                              >
+                                {!capSupported
+                                  ? t("micUplink.unsupportedLabel")
+                                  : isPtt
+                                    ? micUplinkActive
+                                      ? t("micUplink.releaseToMute")
+                                      : t("micUplink.holdToTalk")
+                                    : micUplinkActive
+                                      ? t("micUplink.micOn")
+                                      : t("micUplink.micOff")}
+                              </Button>
+                              {capSupported && onChangeMicUplinkMode && (
+                                <Button
+                                  variant="outline"
+                                  size="xs"
+                                  type="button"
+                                  title={t("micUplink.modeSwitchTooltip")}
+                                  className="kr-pro-chip-btn"
+                                  onClick={() =>
+                                    onChangeMicUplinkMode(
+                                      isPtt ? "continuous" : "push_to_talk"
+                                    )
+                                  }
+                                >
+                                  {isPtt ? "PTT" : t("micUplink.modeContinuous")}
+                                </Button>
+                              )}
+                            </>
+                          );
+                        })()}
                         {onToggleHostMuted && (
                           <Button variant="outline" size="xs"
                             type="button"

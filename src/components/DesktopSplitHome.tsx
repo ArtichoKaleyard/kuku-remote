@@ -83,6 +83,10 @@ import {
   shouldShowDesktopThumbnail,
   type HostSessionScopeMap,
 } from "../utils/hostSessionScope";
+import {
+  hasSmartConnectRelayOrCloud,
+  resolveBookmarkConnectAction,
+} from "../utils/bookmarkConnectRouting";
 
 export interface DesktopSplitHomeProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -879,28 +883,32 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
 
   // (bookmarkItems & filteredBookmarkItems computed above alongside assignableDevices)
 
+  const smartConnectAvailable = hasSmartConnectRelayOrCloud({
+    privateCloudEnabled: privateCloud?.enabled,
+    privateCloudWsUrl: privateCloud?.ws_url,
+    accountSignedIn: account?.signed_in,
+    lanOnlyMode: agentHostStatus?.lan_only_mode,
+  });
+
   const connectSavedBookmark = useCallback(
     (bm: SavedHostBookmark) => {
       const displayName = deviceMetaMap[bm.host_id]?.remark?.trim() || bm.host_name;
       const lanPeer = discoveredById.get(bm.host_id);
       const lanPeerAddr = lanPeer && lanPeer.beacon.krp_port > 0 ? lanPeer.addr.trim() : "";
-      if (lanPeerAddr) {
-        props.onConnectAddr(
-          displayName,
-          lanPeerAddr,
-          lanPeer?.beacon.requires_pin ?? false,
-          bm.security_pin
-        );
+      const action = resolveBookmarkConnectAction({
+        bookmark: bm,
+        lanPeerAddr,
+        lanRequiresPin: lanPeer?.beacon.requires_pin ?? false,
+        peerCode: extractBookmarkPeerCode(bm),
+        smartConnectAvailable,
+      });
+      if (action.mode === "peer") {
+        onConnectAssistInput(action.peerId, action.pin ?? "");
         return;
       }
-      const peerCode = extractBookmarkPeerCode(bm);
-      if (peerCode && (bm.addr.startsWith("peer:") || !bm.addr.trim())) {
-        onConnectAssistInput(peerCode, bm.security_pin ?? "");
-        return;
-      }
-      props.onConnectAddr(displayName, bm.addr, false, bm.security_pin);
+      props.onConnectAddr(displayName, action.addr, action.requiresPin, action.pin);
     },
-    [deviceMetaMap, discoveredById, onConnectAssistInput, props]
+    [deviceMetaMap, discoveredById, onConnectAssistInput, props, smartConnectAvailable]
   );
 
   const handlePrimaryEnter = (

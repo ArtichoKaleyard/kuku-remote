@@ -1623,3 +1623,254 @@ pub async fn trigger_two_plane_sync(
     let _ = passphrase;
     Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
 }
+
+// ---------------------------------------------------------------------------
+// Authenticator TOTP 2FA Commands (Issue #39 / docs/30)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "cloud")]
+fn active_totp_cloud_session(state: &RemoteAppState) -> Result<(String, String), String> {
+    let (url_opt, token_opt) = state
+        .account
+        .read()
+        .map(|a| (a.cloud_url.clone(), a.access_token.clone()))
+        .unwrap_or((None, None));
+    match (url_opt, token_opt) {
+        (Some(url), Some(tok)) if !url.trim().is_empty() && !tok.trim().is_empty() => Ok((url, tok)),
+        _ => Err("请先登录 KuKu 云端账号".into()),
+    }
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
+pub async fn totp_2fa_status(
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_proto::cloud::TotpStatusResponse, String> {
+    let (url, tok) = active_totp_cloud_session(&state)?;
+    CloudClient::new(&url).totp_status(&tok).await
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn totp_2fa_status(
+    _state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
+pub async fn totp_2fa_setup(
+    password: Option<String>,
+    piv_step_up_token: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_proto::cloud::TotpSetupResponse, String> {
+    let (url, tok) = active_totp_cloud_session(&state)?;
+    CloudClient::new(&url)
+        .totp_setup(
+            &tok,
+            &kuku_proto::cloud::TotpSetupRequest {
+                password,
+                piv_step_up_token,
+            },
+        )
+        .await
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn totp_2fa_setup(
+    password: Option<String>,
+    piv_step_up_token: Option<String>,
+    _state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    let _ = (password, piv_step_up_token);
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
+pub async fn totp_2fa_confirm(
+    code: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_proto::cloud::TotpConfirmResponse, String> {
+    let (url, tok) = active_totp_cloud_session(&state)?;
+    CloudClient::new(&url)
+        .totp_confirm(&tok, &kuku_proto::cloud::TotpConfirmRequest { code })
+        .await
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn totp_2fa_confirm(
+    code: String,
+    _state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    let _ = code;
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
+pub async fn totp_2fa_verify_step_up(
+    code: Option<String>,
+    recovery_code: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_proto::cloud::TotpStepUpVerifyResponse, String> {
+    let (url, tok) = active_totp_cloud_session(&state)?;
+    CloudClient::new(&url)
+        .totp_verify_step_up(
+            &tok,
+            &kuku_proto::cloud::TotpVerifyRequest {
+                mfa_challenge_token: None,
+                code,
+                recovery_code,
+            },
+        )
+        .await
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn totp_2fa_verify_step_up(
+    code: Option<String>,
+    recovery_code: Option<String>,
+    _state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    let _ = (code, recovery_code);
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
+pub async fn totp_2fa_verify_login(
+    cloud_url: Option<String>,
+    mfa_challenge_token: String,
+    code: Option<String>,
+    recovery_code: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<AccountSessionView, String> {
+    let url = cloud_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+    let resp = CloudClient::new(&url)
+        .totp_verify_login(&kuku_proto::cloud::TotpVerifyRequest {
+            mfa_challenge_token: Some(mfa_challenge_token),
+            code,
+            recovery_code,
+        })
+        .await?;
+    let trust_mode = if resp.access_token.starts_with("ku_piv_") {
+        kuku_proto::DeviceTrustMode::PivPortable
+    } else {
+        kuku_proto::DeviceTrustMode::Trusted
+    };
+    Ok(kuku_remote_backend::ops::activate_logged_in_session(
+        &state,
+        resp,
+        Some(url),
+        trust_mode,
+        30,
+    ))
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn totp_2fa_verify_login(
+    cloud_url: Option<String>,
+    mfa_challenge_token: String,
+    code: Option<String>,
+    recovery_code: Option<String>,
+    _state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    let _ = (cloud_url, mfa_challenge_token, code, recovery_code);
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
+pub async fn totp_2fa_disable(
+    password: Option<String>,
+    code: Option<String>,
+    recovery_code: Option<String>,
+    piv_step_up_token: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    let (url, tok) = active_totp_cloud_session(&state)?;
+    CloudClient::new(&url)
+        .totp_disable(
+            &tok,
+            &kuku_proto::cloud::TotpDisableRequest {
+                password,
+                code,
+                recovery_code,
+                piv_step_up_token,
+            },
+        )
+        .await
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn totp_2fa_disable(
+    password: Option<String>,
+    code: Option<String>,
+    recovery_code: Option<String>,
+    piv_step_up_token: Option<String>,
+    _state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    let _ = (password, code, recovery_code, piv_step_up_token);
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
+pub async fn totp_2fa_regenerate_recovery(
+    code: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_proto::cloud::TotpRecoveryCodesResponse, String> {
+    let (url, tok) = active_totp_cloud_session(&state)?;
+    CloudClient::new(&url)
+        .totp_regenerate_recovery(&tok, &kuku_proto::cloud::TotpRegenerateRecoveryRequest { code })
+        .await
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn totp_2fa_regenerate_recovery(
+    code: String,
+    _state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    let _ = code;
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
+pub async fn totp_2fa_set_policy(
+    require_totp_even_with_piv: bool,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_proto::cloud::TotpPolicyResponse, String> {
+    let (url, tok) = active_totp_cloud_session(&state)?;
+    CloudClient::new(&url)
+        .totp_set_policy(
+            &tok,
+            &kuku_proto::cloud::TotpPolicyRequest {
+                require_totp_even_with_piv,
+            },
+        )
+        .await
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn totp_2fa_set_policy(
+    require_totp_even_with_piv: bool,
+    _state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    let _ = require_totp_even_with_piv;
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}

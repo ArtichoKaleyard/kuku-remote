@@ -340,6 +340,12 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
 
   const controllers = status?.active_controllers ?? [];
   const primary = controllers[0];
+  const rawStatus = status as unknown as {
+    mic_uplink_active?: boolean;
+    mic_uplink_controller_name?: string | null;
+  } | null;
+  const micUplinkActive = Boolean(rawStatus?.mic_uplink_active);
+  const micUplinkControllerName = rawStatus?.mic_uplink_controller_name ?? null;
   const pendingApprovals = collectActivePendingApprovals(
     status?.pending_approval,
     status?.pending_approvals,
@@ -395,6 +401,16 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
         onResolve={handleResolveApproval}
         onDisconnect={() => { void remoteApi.disconnectActiveAgentSessions("desktop_guard_disconnect"); }}
         onStop={() => { void remoteApi.stopAllAgentSessions("desktop_guard_pause_host"); }}
+        micUplinkActive={micUplinkActive}
+        micUplinkControllerName={micUplinkControllerName}
+        onCutMicUplink={() => {
+          const api = remoteApi as unknown as {
+            hostMuteMicUplink?: (reason?: string) => Promise<unknown>;
+          };
+          if (typeof api.hostMuteMicUplink === "function") {
+            void api.hostMuteMicUplink("guard_banner_cut").catch(() => {});
+          }
+        }}
         standalone
       />
     </div>
@@ -419,6 +435,9 @@ export function InAppHostGuardStrip({
   onOpenMacScreenCapture,
   missingMacAccessibility = false,
   onOpenMacAccessibility,
+  micUplinkActive = false,
+  micUplinkControllerName = null,
+  onCutMicUplink,
 }: {
   t: TranslateFn;
   controllers: ActiveControllerSessionView[];
@@ -433,6 +452,9 @@ export function InAppHostGuardStrip({
   onOpenMacScreenCapture?: () => void;
   missingMacAccessibility?: boolean;
   onOpenMacAccessibility?: () => void;
+  micUplinkActive?: boolean;
+  micUplinkControllerName?: string | null;
+  onCutMicUplink?: () => void;
 }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [collapsed, setCollapsed] = useState(false);
@@ -521,6 +543,9 @@ export function InAppHostGuardStrip({
         onResolve={(requestId, approved) => onResolveApproval?.(requestId, approved, approved)}
         onDisconnect={onDisconnectActive}
         onStop={onStopHosting}
+        micUplinkActive={micUplinkActive}
+        micUplinkControllerName={micUplinkControllerName}
+        onCutMicUplink={onCutMicUplink}
       />
     </div>
   );
@@ -533,6 +558,7 @@ function GuardContent({
   onResolve, onDisconnect, onStop, busy = false, standalone = false, hidePauseHostBtn = false,
   missingMacScreenCapture = false, onOpenMacScreenCapture,
   missingMacAccessibility = false, onOpenMacAccessibility,
+  micUplinkActive = false, micUplinkControllerName = null, onCutMicUplink,
 }: {
   t: TranslateFn;
   pending: PendingControlApprovalView | null;
@@ -552,6 +578,9 @@ function GuardContent({
   onOpenMacScreenCapture?: () => void;
   missingMacAccessibility?: boolean;
   onOpenMacAccessibility?: () => void;
+  micUplinkActive?: boolean;
+  micUplinkControllerName?: string | null;
+  onCutMicUplink?: () => void;
 }) {
   const toggleLabel = t(collapsed ? "kuku.guardExpandBtn" : "kuku.guardCollapseBtn");
   const toggle = (
@@ -613,6 +642,19 @@ function GuardContent({
     return (
       <div className="ku-guard ku-guard-mini" aria-label={title}>
         <span className="ku-guard-dot" aria-hidden="true" />
+        {micUplinkActive && (
+          <Badge
+            variant="destructive"
+            role="alert"
+            title={
+              micUplinkControllerName
+                ? `MIC ON · ${micUplinkControllerName}`
+                : "MIC ON"
+            }
+          >
+            MIC
+          </Badge>
+        )}
         {timer}
         {path}
         {toggle}
@@ -633,6 +675,13 @@ function GuardContent({
           <div className="ku-guard-meta">
             {standalone && timer}
             {path}
+            {micUplinkActive && (
+              <Badge variant="destructive" role="alert">
+                {micUplinkControllerName
+                  ? t("micUplink.hostActiveWithController", { name: micUplinkControllerName })
+                  : t("micUplink.hostActive")}
+              </Badge>
+            )}
             {streams > 0 && <Badge variant="outline">{t("portMapping.guardActivePill", { count: streams })}</Badge>}
             <span className="truncate" title={activity}>{activity}</span>
           </div>
@@ -662,6 +711,16 @@ function GuardContent({
               {t("macosPerm.guardA11yMissingBtn")}
             </Button>
           )
+        )}
+        {micUplinkActive && onCutMicUplink && (
+          <Button
+            type="button"
+            variant="destructive"
+            size={size}
+            onClick={onCutMicUplink}
+          >
+            {t("micUplink.hostCutBtn")}
+          </Button>
         )}
         <Button type="button" variant="destructive" size={size} onClick={onDisconnect}>
           {t("kuku.guardDisconnectBtn")}

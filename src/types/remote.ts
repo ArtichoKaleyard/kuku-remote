@@ -675,6 +675,9 @@ export interface TargetCapabilities {
     supports_yuv444: boolean;
     supports_audio_capture: boolean;
     max_refresh_rate: number;
+    supports_mic_uplink?: boolean;
+    mic_uplink_codecs?: string[];
+    mic_sample_rates?: number[];
   };
   input: {
     multitouch_slots: number;
@@ -1104,6 +1107,11 @@ export interface AgentHostStatusView {
   lan_allow_overlay_mesh?: boolean;
   guard_banner_mode?: "lan_silent" | "always_show" | "always_silent" | string;
   mobile_guard_overlay_mode?: "expanded" | "collapsed" | "keep_alive_mini" | string;
+  allow_mic_uplink?: boolean;
+  mic_uplink_supported?: boolean;
+  mic_uplink_active?: boolean;
+  mic_uplink_muted_by_host?: boolean;
+  mic_uplink_controller_name?: string | null;
   local_lan_ips?: string[];
   hosting_remembered?: boolean;
   remember_hosting_state?: boolean;

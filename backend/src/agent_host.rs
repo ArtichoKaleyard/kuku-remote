@@ -215,6 +215,10 @@ pub struct PersistedHostSecuritySettings {
     pub agent_only_mode_enabled: bool,
     #[serde(default = "default_true")]
     pub sensitive_app_privacy_shield: bool,
+    /// Host security toggle controlling whether remote controllers may inject voice into the
+    /// local virtual microphone (`docs/29` §2.1, defaults to `false`).
+    #[serde(default)]
+    pub allow_mic_uplink: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -339,6 +343,7 @@ impl Default for PersistedHostSecuritySettings {
             wol_verified_os_ready: false,
             agent_only_mode_enabled: false,
             sensitive_app_privacy_shield: true,
+            allow_mic_uplink: false,
         }
     }
 }
@@ -566,6 +571,8 @@ pub struct LocalAgentHostBackend {
     guard_banner_mode: RwLock<String>,
     mobile_guard_overlay_mode: RwLock<String>,
     sensitive_app_privacy_shield: AtomicBool,
+    allow_mic_uplink: AtomicBool,
+    mic_uplink: crate::mic_uplink::MicUplinkManager,
     mobile_antifraud_acked_user_id: RwLock<Option<String>>,
     mobile_antifraud_acked_at_ms: AtomicU64,
     self_hosted_enforced: AtomicBool,
@@ -896,6 +903,8 @@ impl LocalAgentHostBackend {
                 &saved_sec.mobile_guard_overlay_mode,
             )),
             sensitive_app_privacy_shield: AtomicBool::new(saved_sec.sensitive_app_privacy_shield),
+            allow_mic_uplink: AtomicBool::new(saved_sec.allow_mic_uplink),
+            mic_uplink: crate::mic_uplink::MicUplinkManager::new(saved_sec.allow_mic_uplink),
             mobile_antifraud_acked_user_id: RwLock::new(
                 saved_sec
                     .mobile_antifraud_acked_user_id
@@ -1185,6 +1194,18 @@ impl LocalAgentHostBackend {
         }
         if let Ok(mut g) = self.ui_port.write() {
             *g = Some(Arc::clone(&ui));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let weak_self = Arc::downgrade(self);
+            desktop_host::register_privacy_emergency_exit_callback(move || {
+                if let Some(host) = weak_self.upgrade() {
+                    host.blackout_enabled.store(false, Ordering::SeqCst);
+                    if !host.host_mute_mic_uplink_now(Some("privacy_emergency_exit")) {
+                        host.notify_guard_ui_changed();
+                    }
+                }
+            });
         }
         #[cfg(target_os = "android")]
         {
@@ -1519,6 +1540,7 @@ impl LocalAgentHostBackend {
             guard_banner_mode: self.current_guard_banner_mode(),
             mobile_guard_overlay_mode: self.current_mobile_guard_overlay_mode(),
             sensitive_app_privacy_shield: self.is_sensitive_app_privacy_shield_enabled(),
+            allow_mic_uplink: self.is_mic_uplink_allowed(),
             mobile_antifraud_acked_user_id: self
                 .mobile_antifraud_acked_user_id
                 .read()
@@ -1602,6 +1624,10 @@ impl LocalAgentHostBackend {
             }
             self.sensitive_app_privacy_shield
                 .store(saved_sec.sensitive_app_privacy_shield, Ordering::SeqCst);
+            self.allow_mic_uplink
+                .store(saved_sec.allow_mic_uplink, Ordering::SeqCst);
+            self.mic_uplink
+                .set_allow_mic_uplink(saved_sec.allow_mic_uplink);
             if let Ok(mut g) = self.mobile_antifraud_acked_user_id.write() {
                 *g = saved_sec
                     .mobile_antifraud_acked_user_id
@@ -2008,10 +2034,38 @@ impl LocalAgentHostBackend {
         self.sensitive_app_privacy_shield.load(Ordering::SeqCst)
     }
 
+    pub fn is_mic_uplink_allowed(&self) -> bool {
+        self.allow_mic_uplink.load(Ordering::SeqCst)
+    }
+
+    pub fn set_allow_mic_uplink(&self, allow: bool) {
+        let prev = self.allow_mic_uplink.swap(allow, Ordering::SeqCst);
+        self.mic_uplink.set_allow_mic_uplink(allow);
+        if prev != allow {
+            self.persist_security_settings();
+        }
+        self.notify_guard_ui_changed();
+    }
+
+    pub fn host_mute_mic_uplink_now(&self, reason: Option<&str>) -> bool {
+        let changed = self.mic_uplink.host_mute(reason);
+        if changed {
+            self.notify_guard_ui_changed();
+        }
+        changed
+    }
+
+    pub fn mic_uplink_status_snapshot(&self) -> crate::mic_uplink::MicUplinkHostStatus {
+        self.mic_uplink.status_snapshot()
+    }
+
     pub fn set_sensitive_app_privacy_shield(&self, enabled: bool) {
         let prev = self
             .sensitive_app_privacy_shield
             .swap(enabled, Ordering::SeqCst);
+        if enabled {
+            self.mic_uplink.host_mute(Some("privacy_shield"));
+        }
         if prev != enabled {
             self.persist_security_settings();
         }
@@ -2238,6 +2292,7 @@ impl LocalAgentHostBackend {
 
         if became_empty {
             self.blackout_enabled.store(false, Ordering::SeqCst);
+            self.mic_uplink.host_mute(Some("all_controllers_disconnected"));
             self.clear_queued_audio();
             #[cfg(target_os = "android")]
             {
@@ -3224,6 +3279,7 @@ impl LocalAgentHostBackend {
         self.session_kick_epoch.fetch_add(1, Ordering::SeqCst);
         self.kick_notify.notify_waiters();
         self.blackout_enabled.store(false, Ordering::SeqCst);
+        self.mic_uplink.host_mute(Some(reason));
         self.emergency_revoked_count.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut g) = self.last_disconnect_reason.write() {
             *g = Some(reason.to_owned());
@@ -3282,6 +3338,7 @@ impl LocalAgentHostBackend {
         self.kick_notify.notify_waiters();
         self.shield_paused.store(true, Ordering::SeqCst);
         self.blackout_enabled.store(false, Ordering::SeqCst);
+        self.mic_uplink.host_mute(Some(reason));
         self.emergency_revoked_count.fetch_add(1, Ordering::SeqCst);
         self.pty_mgr.close_all_terminals(true);
         if let Ok(mut g) = self.last_disconnect_reason.write() {
@@ -3645,6 +3702,7 @@ impl LocalAgentHostBackend {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
+        let mic_status = self.mic_uplink.status_snapshot();
 
         AgentHostStatusView {
             supported: cfg!(any(
@@ -3731,6 +3789,11 @@ impl LocalAgentHostBackend {
             guard_banner_mode: self.current_guard_banner_mode(),
             mobile_guard_overlay_mode: self.current_mobile_guard_overlay_mode(),
             sensitive_app_privacy_shield: self.is_sensitive_app_privacy_shield_enabled(),
+            allow_mic_uplink: self.is_mic_uplink_allowed(),
+            mic_uplink_supported: mic_status.supported,
+            mic_uplink_active: mic_status.active,
+            mic_uplink_muted_by_host: mic_status.muted_by_host,
+            mic_uplink_controller_name: mic_status.controller_name,
             local_lan_ips: collect_clean_local_lan_ips(
                 !self.is_lan_only_mode() || self.is_lan_allow_overlay_mesh(),
             ),
@@ -4707,6 +4770,69 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         desktop_host::set_host_cursor_hidden(target_id, hidden)
     }
 
+    fn mic_uplink_capabilities(&self) -> (bool, Vec<String>, Vec<u32>) {
+        self.mic_uplink.capabilities()
+    }
+
+    fn set_mic_uplink(
+        &self,
+        session_id: &str,
+        target_id: &str,
+        enabled: bool,
+        sample_rate_hz: u32,
+        channels: u8,
+        mode: kuku_proto::MicUplinkMode,
+    ) -> Result<(bool, bool, Option<String>), String> {
+        if enabled && self.is_shield_paused() {
+            return Ok((false, true, Some("agent_shield_paused".into())));
+        }
+        let privacy_shield_active = self.blackout_enabled.load(Ordering::SeqCst)
+            || self.query_host_lock_state(target_id).1;
+        let controller_name = self
+            .active_controllers
+            .read()
+            .ok()
+            .and_then(|list| {
+                list.iter()
+                    .find(|c| c.session_id == session_id)
+                    .map(|c| c.client_name.clone())
+            })
+            .unwrap_or_else(|| "Remote Controller".to_owned());
+        let res = self.mic_uplink.set_mic_uplink(
+            session_id,
+            &controller_name,
+            target_id,
+            enabled,
+            sample_rate_hz,
+            channels,
+            mode,
+            privacy_shield_active,
+        );
+        self.notify_guard_ui_changed();
+        res
+    }
+
+    fn ingest_mic_uplink_frame(&self, session_id: &str, target_id: &str, frame: &[u8]) {
+        if self.is_shield_paused() || self.blackout_enabled.load(Ordering::SeqCst) {
+            self.mic_uplink.host_mute(Some("privacy_shield"));
+            self.notify_guard_ui_changed();
+            return;
+        }
+        self.mic_uplink.ingest_frame(session_id, target_id, frame);
+    }
+
+    fn host_mute_mic_uplink(&self, reason: Option<&str>) {
+        self.mic_uplink.host_mute(reason);
+        self.notify_guard_ui_changed();
+    }
+
+    fn poll_mic_uplink_state_changed(
+        &self,
+        session_id: &str,
+    ) -> Option<(String, bool, bool, Option<String>)> {
+        self.mic_uplink.poll_state_changed(session_id)
+    }
+
     fn sign_out_host_account(&self, caller_platform: &str) -> Result<(), String> {
         let caller = caller_platform.trim().to_ascii_lowercase();
         if !matches!(caller.as_str(), "android" | "ios") {
@@ -5212,6 +5338,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     }
 
     fn on_controller_disconnected(&self, session_id: &str) {
+        self.mic_uplink.on_controller_disconnected(session_id);
         let mut became_empty = false;
         if let Ok(mut list) = self.active_controllers.write() {
             list.retain(|s| s.session_id != session_id);
@@ -5253,6 +5380,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         if became_empty {
             self.blackout_enabled.store(false, Ordering::SeqCst);
+            self.mic_uplink.host_mute(Some("all_controllers_disconnected"));
             self.clear_queued_audio();
             #[cfg(target_os = "android")]
             {
@@ -5374,10 +5502,15 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 max_concurrent_streams: 128,
                 guest_blocked: false,
             });
+        let (supports_mic_uplink, mic_uplink_codecs, mic_sample_rates) =
+            self.mic_uplink.capabilities();
             let (supports_hide_cursor, vdd_ready) = self.refresh_capabilities();
             if monitors.is_empty() {
                 let (screen_ok, _) = self.permission_grants();
                 let mut caps = TargetCapabilities::for_desktop_host(kind, 1, 60);
+                caps.media.supports_mic_uplink = supports_mic_uplink;
+                caps.media.mic_uplink_codecs = mic_uplink_codecs.clone();
+                caps.media.mic_sample_rates = mic_sample_rates.clone();
                 if let Some(ref mut d) = caps.desktop {
                     d.supports_hide_host_cursor = supports_hide_cursor;
                     d.virtual_display_ready = Some(vdd_ready);
@@ -5426,6 +5559,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 .into_iter()
                 .map(|m| {
                     let mut caps = TargetCapabilities::for_desktop_host(kind, count, m.refresh_rate);
+                    caps.media.supports_mic_uplink = supports_mic_uplink;
+                    caps.media.mic_uplink_codecs = mic_uplink_codecs.clone();
+                    caps.media.mic_sample_rates = mic_sample_rates.clone();
                     if let Some(ref mut d) = caps.desktop {
                         d.is_virtual = desktop_host::is_managed_virtual_monitor(&m);
                         d.supports_hide_host_cursor = supports_hide_cursor;
@@ -5455,6 +5591,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             {
                 let mut caps =
                     TargetCapabilities::for_desktop_host(kind, count, all_mon.refresh_rate);
+                caps.media.supports_mic_uplink = supports_mic_uplink;
+                caps.media.mic_uplink_codecs = mic_uplink_codecs.clone();
+                caps.media.mic_sample_rates = mic_sample_rates.clone();
                 if let Some(ref mut d) = caps.desktop {
                     d.is_virtual = false;
                     d.supports_hide_host_cursor = supports_hide_cursor;
@@ -5956,6 +6095,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             desktop_host::set_privacy_blackout(enabled)?;
         }
         self.blackout_enabled.store(enabled, Ordering::SeqCst);
+        if enabled {
+            self.mic_uplink.host_mute(Some("privacy_shield"));
+        }
         #[cfg(target_os = "android")]
         self.sync_android_blackout(enabled);
         self.notify_guard_ui_changed();

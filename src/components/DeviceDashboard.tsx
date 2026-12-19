@@ -79,6 +79,12 @@ import {
   isNodeWolConfigured,
 } from "../utils/wolVisibility";
 import { localizeRemoteError } from "../utils/errorLocalizer";
+import {
+  hasSmartConnectRelayOrCloud,
+  resolveBookmarkConnectAction,
+  resolveDiscoveredPeerConnectAction,
+  type BookmarkConnectAction,
+} from "../utils/bookmarkConnectRouting";
 import { SwipeableDeviceRow } from "./SwipeableDeviceRow";
 import {
   GroupFolderIcon,
@@ -874,28 +880,49 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   const showHistorySection =
     effectiveFilter === "all" || effectiveFilter === "history" || isCustomGroupFilter;
 
+  const smartConnectAvailable = hasSmartConnectRelayOrCloud({
+    privateCloudEnabled: privateCloud?.enabled,
+    privateCloudWsUrl: privateCloud?.ws_url,
+    accountSignedIn: account?.signed_in,
+    lanOnlyMode: agentHostStatus?.lan_only_mode,
+  });
+
+  const dispatchConnectAction = (label: string, action: BookmarkConnectAction) => {
+    if (action.mode === "peer") {
+      if (onConnectPeerId) {
+        onConnectPeerId(action.peerId, action.pin);
+        return;
+      }
+      onConnectAddr(label, `peer:${action.peerId}`, false, action.pin);
+      return;
+    }
+    onConnectAddr(label, action.addr, action.requiresPin, action.pin);
+  };
+
   const connectSavedBookmark = (bm: SavedHostBookmark, displayBmName: string) => {
     const lanPeer = discoveredById.get(bm.host_id);
     const lanPeerAddr = lanPeer && lanPeer.beacon.krp_port > 0 ? lanPeer.addr.trim() : "";
-    if (lanPeerAddr) {
-      onConnectAddr(
-        displayBmName,
-        lanPeerAddr,
-        lanPeer?.beacon.requires_pin ?? false,
-        bm.security_pin
-      );
-      return;
-    }
-    const peerCode = extractBookmarkPeerCode(bm);
-    if (peerCode && (bm.addr.startsWith("peer:") || !bm.addr.trim())) {
-      if (onConnectPeerId) {
-        onConnectPeerId(peerCode, bm.security_pin);
-        return;
-      }
-      onConnectAddr(displayBmName, `peer:${peerCode}`, false, bm.security_pin);
-      return;
-    }
-    onConnectAddr(displayBmName, bm.addr, false, bm.security_pin);
+    const action = resolveBookmarkConnectAction({
+      bookmark: bm,
+      lanPeerAddr,
+      lanRequiresPin: lanPeer?.beacon.requires_pin ?? false,
+      peerCode: extractBookmarkPeerCode(bm),
+      smartConnectAvailable,
+    });
+    dispatchConnectAction(displayBmName, action);
+  };
+
+  const connectDiscoveredPeer = (p: DiscoveredPeer, displayLanName: string) => {
+    const matchedBm = dedupedBookmarks.find((b) => b.host_id === p.beacon.host_id);
+    const action = resolveDiscoveredPeerConnectAction({
+      hostId: p.beacon.host_id,
+      lanAddr: p.addr,
+      requiresPin: p.beacon.requires_pin,
+      matchedBookmark: matchedBm,
+      peerCode: matchedBm ? extractBookmarkPeerCode(matchedBm) : null,
+      smartConnectAvailable,
+    });
+    dispatchConnectAction(displayLanName, action);
   };
 
   const filteredUnconnectedBookmarks = unconnectedBookmarks.filter(
@@ -2220,7 +2247,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     deleteLabel={t("hosts.deleteAction")}
                     onManage={() => openManageSheet({ kind: "discovered", peer: p, isDesktop: isDesk })}
                     onDelete={() => openManageSheet({ kind: "discovered", peer: p, isDesktop: isDesk }, true)}
-                    onTap={() => onConnectAddr(displayLanName, p.addr, p.beacon.requires_pin)}
+                    onTap={() => connectDiscoveredPeer(p, displayLanName)}
                   >
                   <div className="kr-phone-card kr-mobile-direct-card">
                     <div className="kr-phone-thumb kr-hide-mobile">
@@ -2259,7 +2286,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         <Button variant="default" size="sm"
                           className="kr-btn primary"
                           disabled={connecting}
-                          onClick={() => onConnectAddr(displayLanName, p.addr, p.beacon.requires_pin)}
+                          onClick={() => connectDiscoveredPeer(p, displayLanName)}
                         >
                           {t("hosts.connectBtn")}
                         </Button>
@@ -2324,6 +2351,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   : isOverlayMeshAddr(bm.addr) ||
                     Boolean(bm.endpoints?.some((ep) => ep.scope === "overlay_mesh" || isOverlayMeshAddr(ep.addr)));
                 const addrLabel = lanPeerAddr || formatBookmarkAddressLabel(bm);
+                const bmMarker = lanPeer
+                  ? deviceMarker(lanPeer.beacon.platform, undefined, lanPeer.beacon.host_name)
+                  : "unknown";
                 return (
                   <SwipeableDeviceRow
                     key={bm.host_id}
@@ -2339,10 +2369,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   >
                   <div className="kr-phone-card kr-mobile-direct-card">
                     <div className="kr-phone-thumb kr-hide-mobile">
-                      <DeviceGlyph marker="unknown" size={26} />
+                      <DeviceGlyph marker={bmMarker} size={26} />
                     </div>
                     <span className="kr-mobile-device-badge kr-show-mobile">
-                      <DeviceGlyph marker="unknown" size={20} />
+                      <DeviceGlyph marker={bmMarker} size={20} />
                     </span>
                     <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
@@ -2695,7 +2725,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               const targetNode = liveNode ?? d.node;
                               onConnectCloudNode(targetNode, targetNode.targets[0]?.id, false);
                             } else if (d.kind === "discovered") {
-                              onConnectAddr(displayTitle, d.peer.addr, d.peer.beacon.requires_pin);
+                              connectDiscoveredPeer(d.peer, displayTitle);
                             } else {
                               connectSavedBookmark(d.bookmark, displayTitle);
                             }

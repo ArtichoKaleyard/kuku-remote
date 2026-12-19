@@ -20,17 +20,18 @@ use flate2::read::ZlibDecoder;
 use kuku_apk::sha256_file_hex;
 use kuku_core::TouchSlotCommand;
 use kuku_proto::{
-    APK_UPLOAD_CHUNK_BYTES, ClipboardFileItem, CursorShapeSync, DEFAULT_TERM_WINDOW_BYTES,
-    DEFAULT_TUNNEL_WINDOW_BYTES, EntitlementPolicy, InputAckPacket, KrpError, KrpInputPacket,
-    KrpRpcMessage, KrpRpcRequest, MAX_TUNNEL_DATA_CHUNK, NavActionCode, OP_AUDIO_FRAME,
-    OP_CURSOR_SHAPE_SYNC, OP_INPUT_ACK, OP_INPUT_POINTER_MOUSE, OP_QOS_TELEMETRY, OP_TERM_DATA,
-    OP_TUNNEL_ACK, OP_TUNNEL_CLOSE, OP_TUNNEL_DATA, OP_VIDEO_FRAME, QosPipelineTelemetry,
-    RemoteAppEntry, RemoteFileEntry, RemoteFilesListing, RemoteSystemTelemetry,
-    RemoteTargetSummary, RemoteTerminalSummary, StreamQualityPreset, TermAckPacket,
-    TermResizePacket, TermSignalCode, TermSignalPacket, TransportPathKind, TunnelAckPacket,
-    TunnelClosePacket, VIDEO_ACK_FLAG_FEC_RECOVERED, VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
-    VIDEO_ACK_FLAG_UDP_LOSS_HINT, VideoFrameAck, VideoFrameCodec, VideoFrameHeader,
-    decode_term_data, decode_tunnel_data, encode_term_data, encode_tunnel_data,
+    APK_UPLOAD_CHUNK_BYTES, AudioUplinkHeader, ClipboardFileItem, CursorShapeSync,
+    DEFAULT_TERM_WINDOW_BYTES, DEFAULT_TUNNEL_WINDOW_BYTES, EntitlementPolicy, InputAckPacket,
+    KrpError, KrpInputPacket, KrpRpcMessage, KrpRpcRequest, MAX_TUNNEL_DATA_CHUNK,
+    MicUplinkMode, NavActionCode, OP_AUDIO_FRAME, OP_AUDIO_UPLINK_FRAME, OP_CURSOR_SHAPE_SYNC,
+    OP_INPUT_ACK, OP_INPUT_POINTER_MOUSE, OP_QOS_TELEMETRY, OP_TERM_DATA, OP_TUNNEL_ACK,
+    OP_TUNNEL_CLOSE, OP_TUNNEL_DATA, OP_VIDEO_FRAME, QosPipelineTelemetry, RemoteAppEntry,
+    RemoteFileEntry, RemoteFilesListing, RemoteSystemTelemetry, RemoteTargetSummary,
+    RemoteTerminalSummary, StreamQualityPreset, TermAckPacket, TermResizePacket, TermSignalCode,
+    TermSignalPacket, TransportPathKind, TunnelAckPacket, TunnelClosePacket,
+    VIDEO_ACK_FLAG_FEC_RECOVERED, VIDEO_ACK_FLAG_REQUEST_KEYFRAME, VIDEO_ACK_FLAG_UDP_LOSS_HINT,
+    VideoFrameAck, VideoFrameCodec, VideoFrameHeader, decode_term_data, decode_tunnel_data,
+    encode_term_data, encode_tunnel_data,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
@@ -5297,11 +5298,20 @@ impl KrpRemoteClient {
                                         continue;
                                     }
                                 }
-                                if matches!(msg, KrpRpcMessage::RemoteSelfUpdateStatus { .. }) {
+                                if matches!(
+                                    msg,
+                                    KrpRpcMessage::RemoteSelfUpdateStatus { .. }
+                                ) {
                                     let _ = client_reader.control_events_tx.send(msg.clone());
                                     if resp_id.is_none() {
                                         continue;
                                     }
+                                }
+                                if matches!(msg, KrpRpcMessage::MicUplinkStateChanged { .. })
+                                    && resp_id.is_none()
+                                {
+                                    let _ = client_reader.control_events_tx.send(msg);
+                                    continue;
                                 }
                                 if resp_id.is_none() {
                                     if let KrpRpcMessage::KrpExtension {
@@ -5422,6 +5432,7 @@ impl KrpRemoteClient {
                                                 | KrpRpcMessage::HostIdentityUpdated { .. }
                                                 | KrpRpcMessage::HostUpdatingHandoff { .. }
                                                 | KrpRpcMessage::RemoteSelfUpdateStatus { .. }
+                                                | KrpRpcMessage::MicUplinkStateChanged { .. }
                                         )
                                             && q.len() == 1
                                         {
@@ -7358,6 +7369,61 @@ impl KrpRemoteClient {
         {
             KrpRpcMessage::ActionOk { detail, .. } => Ok(detail),
             other => Err(format!("unexpected HostPowerControl reply: {other:?}")),
+        }
+    }
+
+    /// Sends a single encrypted `OP_AUDIO_UPLINK_FRAME` (`0x14`) mono microphone packet (`docs/29`).
+    /// Always travels inside Full AEAD (`0x7F` WS or `b"KU"` `UDP_PKT_CTRL_INPUT`).
+    pub fn send_mic_uplink_frame(&self, frame: &[u8]) -> Result<(), String> {
+        if !self.is_connected() {
+            return Err("remote peer disconnected".into());
+        }
+        if frame.first().copied() != Some(OP_AUDIO_UPLINK_FRAME) {
+            return Err("invalid mic uplink opcode".into());
+        }
+        AudioUplinkHeader::decode(frame).map_err(|e| e.to_string())?;
+        if frame.len() <= crate::udp_fast::MAX_UDP_VIDEO_CHUNK
+            && self.try_send_udp_ctrl_now(frame)
+        {
+            return Ok(());
+        }
+        self.high_tx
+            .send(OutboundItem::Binary(frame.to_vec()))
+            .map_err(|_| "remote send channel closed".to_owned())
+    }
+
+    /// Requests enabling or disabling controller microphone uplink on the remote host (`docs/29` §3.2).
+    /// Returns `(active, muted_by_host, reason)`.
+    pub async fn set_mic_uplink(
+        &self,
+        target_id: &str,
+        enabled: bool,
+        sample_rate_hz: u32,
+        channels: u8,
+        mode: MicUplinkMode,
+    ) -> Result<(bool, bool, Option<String>), String> {
+        let reply = self
+            .call_rpc(
+                KrpRpcRequest::SetMicUplink {
+                    target_id: target_id.to_owned(),
+                    enabled,
+                    sample_rate_hz,
+                    channels,
+                    mode,
+                },
+                5,
+            )
+            .await?;
+        match reply {
+            KrpRpcMessage::MicUplinkStateChanged {
+                active,
+                muted_by_host,
+                reason,
+                ..
+            } => Ok((active, muted_by_host, reason)),
+            KrpRpcMessage::ActionOk { .. } => Ok((enabled, false, None)),
+            KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!("unexpected SetMicUplink reply: {other:?}")),
         }
     }
 

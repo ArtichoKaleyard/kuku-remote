@@ -53,6 +53,8 @@ import {
   mergeRemoteHostUpdateStatus,
 } from "./utils/remoteHostOta";
 import { isRemoteAudioPacket, RemoteAudioStreamPlayer } from "./utils/remoteAudioPlayer";
+import { MicUplinkCaptureSession, type MicUplinkMode } from "./utils/micUplinkCapture";
+import { MfaLoginChallengeDialog } from "./components/TotpTwoFactorPanel";
 import {
   type DualYuv444Planes,
   HardwareH264StreamDecoder,
@@ -326,6 +328,7 @@ import type {
 } from "./types/remote";
 import {
   dedupeBookmarks,
+  extractBookmarkPeerCode,
   isMeteredRelayTransportKind,
   isRelayTransportKind,
   OFFICIAL_RELAY_OVERRIDE_ID,
@@ -1014,6 +1017,7 @@ export default function App() {
   const lastSentSystemKeyGrabRef = useRef<{
     allowDesktopGrab: boolean;
     captureBareModifiers: boolean;
+    suppressSysmenu: boolean;
   } | null>(null);
   const lastLeakedWinKeyRecoverAtRef = useRef<number>(0);
   const lastSentTrackpadGrabRef = useRef<boolean | null>(null);
@@ -1311,6 +1315,19 @@ export default function App() {
   remoteAudioEnabledRef.current = remoteAudioEnabled;
   const bossMutedRef = useRef<boolean>(false);
   const activeAudioPlayerRef = useRef<RemoteAudioStreamPlayer | null>(null);
+  const [micUplinkActive, setMicUplinkActive] = useState<boolean>(false);
+  const [micUplinkMode, setMicUplinkMode] = useState<MicUplinkMode>("continuous");
+  const micCaptureRef = useRef<MicUplinkCaptureSession | null>(null);
+  const micUplinkHostRef = useRef<{ hostId: string; targetId: string } | null>(null);
+  const micOpEpochRef = useRef<number>(0);
+  const pttHeldRef = useRef<boolean>(false);
+  const [mfaChallenge, setMfaChallenge] = useState<{
+    token: string;
+    emailHint: string;
+    cloudUrl?: string | null;
+  } | null>(null);
+  const [mfaBusy, setMfaBusy] = useState<boolean>(false);
+  const [mfaError, setMfaError] = useState<string | null>(null);
   const [restoreSoundOnExit, setRestoreSoundOnExit] = useState<boolean>(true);
   const [blackoutEnabled, setBlackoutEnabled] = useState<boolean>(false);
   const [hostPrivacyPrefsMap, setHostPrivacyPrefsMap] = useState(() =>
@@ -1391,6 +1408,8 @@ export default function App() {
     dest: "window" | "wall" | "transfer" | "terminal" | "none";
   } | null>(null);
   const connectSeqRef = useRef<number>(0);
+  const inFlightConnectKeyRef = useRef<string | null>(null);
+  const stageRevealTimerRef = useRef<number | null>(null);
   const settingsBackHandlerRef = useRef<(() => boolean) | null>(null);
   const settingsResetRootRef = useRef<(() => void) | null>(null);
   const [scanning, setScanning] = useState(false);
@@ -2440,6 +2459,11 @@ export default function App() {
         attemptId: cur.livePending.attemptId,
         hostId: cur.livePending.hostId,
       });
+      if (stageRevealTimerRef.current !== null) {
+        window.clearTimeout(stageRevealTimerRef.current);
+        stageRevealTimerRef.current = null;
+      }
+      inFlightConnectKeyRef.current = null;
       connectSeqRef.current += 1;
       setPendingStageConnect(null);
       setConnecting(false);
@@ -2492,6 +2516,10 @@ export default function App() {
     return () => {
       if (stageHudToastTimerRef.current) window.clearTimeout(stageHudToastTimerRef.current);
       if (toolbarForceTimerRef.current) window.clearTimeout(toolbarForceTimerRef.current);
+      if (stageRevealTimerRef.current !== null) {
+        window.clearTimeout(stageRevealTimerRef.current);
+        stageRevealTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -2576,6 +2604,11 @@ export default function App() {
       return "handled";
     }
     if (pendingStageConnect) {
+      if (stageRevealTimerRef.current !== null) {
+        window.clearTimeout(stageRevealTimerRef.current);
+        stageRevealTimerRef.current = null;
+      }
+      inFlightConnectKeyRef.current = null;
       connectSeqRef.current += 1;
       setPendingStageConnect(null);
       setConnecting(false);
@@ -3822,6 +3855,82 @@ export default function App() {
     [refreshHosts, showToast, t]
   );
 
+  const clearStageRevealTimer = useCallback(() => {
+    if (stageRevealTimerRef.current !== null) {
+      window.clearTimeout(stageRevealTimerRef.current);
+      stageRevealTimerRef.current = null;
+    }
+  }, []);
+
+  const startMobileStageRevealTimer = useCallback(
+    (mySeq: number, enabled: boolean): (() => void) => {
+      clearStageRevealTimer();
+      if (!enabled) return () => {};
+      const timer = window.setTimeout(() => {
+        if (stageRevealTimerRef.current === timer) {
+          stageRevealTimerRef.current = null;
+        }
+        if (mySeq === connectSeqRef.current) {
+          selectedHostIdRef.current = null;
+          setSelectedHostId(null);
+          setSelectedTargetId(null);
+          setActiveSection("stage");
+        }
+      }, 180);
+      stageRevealTimerRef.current = timer;
+      return () => {
+        window.clearTimeout(timer);
+        if (stageRevealTimerRef.current === timer) {
+          stageRevealTimerRef.current = null;
+        }
+      };
+    },
+    [clearStageRevealTimer]
+  );
+
+  const lookupSavedPinForPeerOrAddr = useCallback((target: string): string | null => {
+    const clean = target.trim();
+    if (!clean) return null;
+    const normalizedTarget = normalizePeerOrHostIdInput(clean);
+    const directSaved =
+      savedAddrPinsRef.current.get(clean) ??
+      (clean.startsWith("peer:")
+        ? savedAddrPinsRef.current.get(clean.slice(5).trim())
+        : savedAddrPinsRef.current.get(`peer:${clean}`)) ??
+      (normalizedTarget
+        ? savedAddrPinsRef.current.get(normalizedTarget) ??
+          savedAddrPinsRef.current.get(`peer:${normalizedTarget}`)
+        : undefined);
+    if (directSaved?.trim()) return directSaved.trim();
+
+    const peerDigits =
+      normalizedTarget ??
+      (clean.startsWith("peer:") ? clean.slice(5).replace(/\s+/g, "").trim() : "");
+    const matchedBm = bookmarksLatestRef.current.find((b) => {
+      if (b.addr.trim() === clean || b.host_id.trim() === clean) return true;
+      if (
+        normalizedTarget &&
+        (b.host_id.trim() === normalizedTarget ||
+          b.addr.trim() === `peer:${normalizedTarget}`)
+      ) {
+        return true;
+      }
+      if (peerDigits) {
+        const bmPeer = extractBookmarkPeerCode(b);
+        if (bmPeer && bmPeer === peerDigits) return true;
+        const bmNormHost = normalizePeerOrHostIdInput(b.host_id);
+        if (bmNormHost && bmNormHost === peerDigits) return true;
+      }
+      return false;
+    });
+    if (!matchedBm) return null;
+    const bmRefPin =
+      savedAddrPinsRef.current.get(matchedBm.host_id) ??
+      (matchedBm.addr ? savedAddrPinsRef.current.get(matchedBm.addr) : undefined);
+    if (bmRefPin?.trim()) return bmRefPin.trim();
+    return matchedBm.security_pin?.trim() || null;
+  }, []);
+
   const cancelPendingConnect = useCallback(() => {
     triggerHapticSafe("light");
     const cur = pinPromptRef.current;
@@ -3835,13 +3944,15 @@ export default function App() {
         hostId: cur.livePending.hostId,
       });
     }
+    clearStageRevealTimer();
+    inFlightConnectKeyRef.current = null;
     connectSeqRef.current += 1;
     setPendingStageConnect(null);
     setConnecting(false);
     setActiveSection((curSec) =>
       curSec === "stage" || curSec === "terminal" ? "devices" : curSec
     );
-  }, []);
+  }, [clearStageRevealTimer]);
 
   const handleConnect = useCallback(
     async (
@@ -3856,6 +3967,17 @@ export default function App() {
         return;
       }
       const cleanAddr = addr.trim();
+      const normalizedPeer = cleanAddr.startsWith("peer:")
+        ? normalizePeerOrHostIdInput(cleanAddr.slice(5).trim()) ?? cleanAddr.slice(5).trim()
+        : null;
+      const connectKey = normalizedPeer ? `peer:${normalizedPeer}` : `addr:${cleanAddr}`;
+      if (inFlightConnectKeyRef.current === connectKey) return;
+      inFlightConnectKeyRef.current = connectKey;
+
+      const effectivePin = pin?.trim()
+        ? pin.trim()
+        : lookupSavedPinForPeerOrAddr(cleanAddr);
+
       triggerHapticSafe("light");
       const mySeq = ++connectSeqRef.current;
       setConnecting(true);
@@ -3865,22 +3987,28 @@ export default function App() {
         label: labelOverride?.trim() || cleanAddr,
         dest,
       });
-      if (dest === "window" && isNativeMobilePlatform()) {
-        selectedHostIdRef.current = null;
-        setSelectedHostId(null);
-        setSelectedTargetId(null);
-        setActiveSection("stage");
-      }
+      const clearLocalTimer = startMobileStageRevealTimer(
+        mySeq,
+        dest === "window" && isNativeMobilePlatform()
+      );
+
       try {
         const view = cleanAddr.startsWith("peer:")
           ? await remoteApi.connectPrivateCloudPeerId(
               cleanAddr.slice(5).trim(),
-              pin ?? null
+              effectivePin ?? null
             )
-          : await remoteApi.connectRemoteHost(cleanAddr, pin ?? null, true);
+          : await remoteApi.connectRemoteHost(cleanAddr, effectivePin ?? null, true);
+        clearLocalTimer();
         if (mySeq !== connectSeqRef.current) {
           void remoteApi.disconnectRemoteHost(view.host_id).catch(() => {});
           return;
+        }
+        if (effectivePin) {
+          savedAddrPinsRef.current.set(cleanAddr, effectivePin);
+          if (normalizedPeer) savedAddrPinsRef.current.set(normalizedPeer, effectivePin);
+          if (view.addr) savedAddrPinsRef.current.set(view.addr, effectivePin);
+          if (view.host_id) savedAddrPinsRef.current.set(view.host_id, effectivePin);
         }
         manualDisconnectIdsRef.current.delete(view.host_id);
         pendingReconnectRef.current.delete(view.host_id);
@@ -3889,6 +4017,7 @@ export default function App() {
         await activateConnectedHost(view, undefined, dest);
         await refreshSavedBookmarks();
       } catch (err) {
+        clearLocalTimer();
         if (mySeq !== connectSeqRef.current) return;
         setPendingStageConnect(null);
         if (dest === "window" && isNativeMobilePlatform()) {
@@ -3896,6 +4025,7 @@ export default function App() {
         }
         if (isPinAuthError(err) || isRateLimitedAuthError(err)) {
           savedAddrPinsRef.current.delete(cleanAddr);
+          if (normalizedPeer) savedAddrPinsRef.current.delete(normalizedPeer);
           setPinInput("");
         }
         if (isPinAuthError(err)) {
@@ -3913,12 +4043,122 @@ export default function App() {
         }
         showToast(formatConnectError(err));
       } finally {
+        clearLocalTimer();
+        if (inFlightConnectKeyRef.current === connectKey) {
+          inFlightConnectKeyRef.current = null;
+        }
         if (mySeq === connectSeqRef.current) {
           setConnecting(false);
         }
       }
     },
-    [activateConnectedHost, formatConnectError, isPinAuthError, isRateLimitedAuthError, showToast, t]
+    [
+      activateConnectedHost,
+      formatConnectError,
+      isPinAuthError,
+      isRateLimitedAuthError,
+      lookupSavedPinForPeerOrAddr,
+      refreshSavedBookmarks,
+      showToast,
+      startMobileStageRevealTimer,
+      t,
+    ]
+  );
+
+  const connectByPeerId = useCallback(
+    (targetPeer: string, rawPin?: string | null, isRetryFromPrompt = false) => {
+      if (agentOnlyModeRef.current) {
+        showToast(t("errors.agentOnlyModeLocked"));
+        return;
+      }
+      const cleanPeer = targetPeer.trim();
+      if (!cleanPeer) return;
+      const connectKey = `peer:${cleanPeer}`;
+      if (inFlightConnectKeyRef.current === connectKey) return;
+      inFlightConnectKeyRef.current = connectKey;
+
+      const explicitPin = rawPin?.trim() ?? "";
+      const effectivePin =
+        explicitPin || (!isRetryFromPrompt ? lookupSavedPinForPeerOrAddr(cleanPeer) ?? "" : "");
+
+      triggerHapticSafe("light");
+      const mySeq = ++connectSeqRef.current;
+      setConnecting(true);
+      setPendingStageConnect({
+        seq: mySeq,
+        label: `ID ${cleanPeer}`,
+        dest: "window",
+      });
+      const clearLocalTimer = startMobileStageRevealTimer(mySeq, isNativeMobilePlatform());
+
+      void remoteApi
+        .connectPrivateCloudPeerId(cleanPeer, effectivePin || null)
+        .then((view) => {
+          clearLocalTimer();
+          if (mySeq !== connectSeqRef.current) {
+            if (!hostsLatestRef.current.some((h) => h.host_id === view.host_id)) {
+              void remoteApi.disconnectRemoteHost(view.host_id).catch(() => {});
+            }
+            return;
+          }
+          if (effectivePin) {
+            savedAddrPinsRef.current.set(cleanPeer, effectivePin);
+            savedAddrPinsRef.current.set(`peer:${cleanPeer}`, effectivePin);
+            if (view.addr) savedAddrPinsRef.current.set(view.addr, effectivePin);
+            if (view.host_id) savedAddrPinsRef.current.set(view.host_id, effectivePin);
+          }
+          setPendingStageConnect(null);
+          void refreshSavedBookmarks();
+          return activateConnectedHost(view, undefined, "window");
+        })
+        .catch((e) => {
+          clearLocalTimer();
+          if (mySeq !== connectSeqRef.current) return;
+          setPendingStageConnect(null);
+          if (isNativeMobilePlatform()) {
+            setActiveSection((cur) => (cur === "stage" ? "devices" : cur));
+          }
+          if (isPinAuthError(e) || isRateLimitedAuthError(e)) {
+            savedAddrPinsRef.current.delete(cleanPeer);
+            savedAddrPinsRef.current.delete(`peer:${cleanPeer}`);
+            setPinInput("");
+          }
+          if (isPinAuthError(e)) {
+            setPinPromptInput("");
+            setPinPromptError(null);
+            setPinPrompt({
+              label: `ID ${cleanPeer}`,
+              retryWithPin: (nextPin) => {
+                connectByPeerId(cleanPeer, nextPin, true);
+              },
+            });
+          } else if (pinPromptRef.current?.livePending) {
+            setPinPrompt(null);
+            setPinPromptError(null);
+            setPinPromptSubmitting(false);
+          }
+          showToast(localizeRemoteError(e, t));
+        })
+        .finally(() => {
+          clearLocalTimer();
+          if (inFlightConnectKeyRef.current === connectKey) {
+            inFlightConnectKeyRef.current = null;
+          }
+          if (mySeq === connectSeqRef.current) {
+            setConnecting(false);
+          }
+        });
+    },
+    [
+      activateConnectedHost,
+      isPinAuthError,
+      isRateLimitedAuthError,
+      lookupSavedPinForPeerOrAddr,
+      refreshSavedBookmarks,
+      showToast,
+      startMobileStageRevealTimer,
+      t,
+    ]
   );
 
   const hasTransitioningTarget = useMemo(
@@ -9009,21 +9249,25 @@ export default function App() {
       const wantBareModifiers = Boolean(
         allowDesktopGrab && stageShortcutPrefs.captureBareModifiers
       );
+      const wantSuppressSysmenu = Boolean(isDesktopOs && desktopCaptureReady && activeIsDesktop);
       const prevGrab = lastSentSystemKeyGrabRef.current;
       if (
         !prevGrab ||
         prevGrab.allowDesktopGrab !== allowDesktopGrab ||
         prevGrab.captureBareModifiers !== wantBareModifiers ||
+        prevGrab.suppressSysmenu !== wantSuppressSysmenu ||
         (allowDesktopGrab && Boolean(forceReason))
       ) {
         lastSentSystemKeyGrabRef.current = {
           allowDesktopGrab,
           captureBareModifiers: wantBareModifiers,
+          suppressSysmenu: wantSuppressSysmenu,
         };
         void remoteApi.setNativeSystemKeyCapture(
           allowDesktopGrab,
           allowDesktopGrab ? forceReason : undefined,
-          wantBareModifiers
+          wantBareModifiers,
+          wantSuppressSysmenu
         );
       }
 
@@ -13878,6 +14122,162 @@ export default function App() {
   const policy = activeHost?.policy ?? account?.policy ?? flavorInfo?.policy;
   const displayVersion = flavorInfo?.app_version ?? "0.1.0.0000";
 
+  const stopMicUplinkLocal = useCallback((notifyHost = false) => {
+    micOpEpochRef.current += 1;
+    pttHeldRef.current = false;
+    const cap = micCaptureRef.current;
+    micCaptureRef.current = null;
+    if (cap) {
+      cap.stop();
+    }
+    const targetRef = micUplinkHostRef.current;
+    micUplinkHostRef.current = null;
+    setMicUplinkActive(false);
+    if (notifyHost && targetRef) {
+      void remoteApi
+        .setMicUplink({
+          hostId: targetRef.hostId,
+          targetId: targetRef.targetId,
+          enabled: false,
+          mode: micUplinkMode,
+        })
+        .catch(() => {});
+    }
+  }, [micUplinkMode]);
+
+  const startMicUplink = useCallback(
+    async (modeOverride?: MicUplinkMode) => {
+      if (!activeHost || !activeTarget) return;
+      const mode = modeOverride ?? micUplinkMode;
+      const hostId = activeHost.host_id;
+      const targetId = activeTarget.id;
+      const epoch = ++micOpEpochRef.current;
+      let hostEnabled = false;
+      try {
+        const res = await remoteApi.setMicUplink({
+          hostId,
+          targetId,
+          enabled: true,
+          sampleRateHz: 16000,
+          channels: 1,
+          mode,
+        });
+        hostEnabled = Boolean(res.active && !res.muted_by_host);
+        if (epoch !== micOpEpochRef.current || (mode === "push_to_talk" && !pttHeldRef.current)) {
+          if (hostEnabled) {
+            void remoteApi.setMicUplink({ hostId, targetId, enabled: false, mode }).catch(() => {});
+          }
+          return;
+        }
+        if (!hostEnabled) {
+          stopMicUplinkLocal(false);
+          showToast(t("micUplink.mutedByHostToast"));
+          return;
+        }
+        micCaptureRef.current?.stop();
+        const session = new MicUplinkCaptureSession({
+          sampleRateHz: 16000,
+          mode,
+          onPacket: (pkt) => {
+            void remoteApi.sendMicUplinkFrame(hostId, pkt).catch(() => {});
+          },
+          onError: (err) => {
+            stopMicUplinkLocal(true);
+            showToast(t("micUplink.enableFailedToast", { reason: err.message }));
+          },
+        });
+        micCaptureRef.current = session;
+        micUplinkHostRef.current = { hostId, targetId };
+        await session.start();
+        if (epoch !== micOpEpochRef.current || (mode === "push_to_talk" && !pttHeldRef.current)) {
+          session.stop();
+          if (micCaptureRef.current === session) {
+            micCaptureRef.current = null;
+          }
+          micUplinkHostRef.current = null;
+          setMicUplinkActive(false);
+          void remoteApi.setMicUplink({ hostId, targetId, enabled: false, mode }).catch(() => {});
+          return;
+        }
+        setMicUplinkActive(true);
+      } catch (err) {
+        if (hostEnabled) {
+          micCaptureRef.current?.stop();
+          micCaptureRef.current = null;
+          micUplinkHostRef.current = null;
+          setMicUplinkActive(false);
+          void remoteApi.setMicUplink({ hostId, targetId, enabled: false, mode }).catch(() => {});
+        } else if (epoch === micOpEpochRef.current) {
+          stopMicUplinkLocal(false);
+        }
+        if (epoch === micOpEpochRef.current) {
+          showToast(t("micUplink.enableFailedToast", { reason: localizeRemoteError(err, t) }));
+        }
+      }
+    },
+    [activeHost, activeTarget, micUplinkMode, showToast, stopMicUplinkLocal, t]
+  );
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void listen<{
+      host_id?: string;
+      target_id?: string;
+      active?: boolean;
+      muted_by_host?: boolean;
+      reason?: string | null;
+    }>("remote-mic-uplink-state-changed", (ev) => {
+      if (!active) return;
+      const payload = ev.payload;
+      const curHostId = micUplinkHostRef.current?.hostId ?? activeHost?.host_id;
+      if (!payload || !curHostId || payload.host_id !== curHostId) return;
+      if (!payload.active || payload.muted_by_host) {
+        stopMicUplinkLocal(false);
+        if (payload.muted_by_host) {
+          showToast(t("micUplink.mutedByHostToast"));
+        }
+      }
+    }).then((fn) => {
+      if (!active) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [activeHost?.host_id, showToast, stopMicUplinkLocal, t]);
+
+  useEffect(() => {
+    const prevHostId = micUplinkHostRef.current?.hostId;
+    if (prevHostId && prevHostId !== activeHost?.host_id) {
+      stopMicUplinkLocal(true);
+    }
+  }, [activeHost?.host_id, stopMicUplinkLocal]);
+
+  useEffect(() => {
+    return () => {
+      micCaptureRef.current?.stop();
+      micCaptureRef.current = null;
+    };
+  }, []);
+
+  const applySignedInSession = (sess: AccountSessionView) => {
+    setAccount(sess);
+    manualDisconnectIdsRef.current.clear();
+    setAccountModalOpen(false);
+    setSelfAccountAck(false);
+    setPasswordInput("");
+    if (sess.cloud_url) {
+      void remoteApi
+        .listCloudMeshNodes()
+        .then((nodes) => applyCloudNodeSources({ official: nodes }))
+        .catch(() => {});
+      void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
+    }
+    void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+  };
+
   const handleSubmitAccount = async () => {
     if (authMode === "qr") return;
     setAuthBusy(true);
@@ -13889,23 +14289,55 @@ export default function App() {
         authMode,
         null
       );
-      setAccount(sess);
-      manualDisconnectIdsRef.current.clear();
-      setAccountModalOpen(false);
-      setSelfAccountAck(false);
-      setPasswordInput("");
-      if (sess.cloud_url) {
-        void remoteApi
-          .listCloudMeshNodes()
-          .then((nodes) => applyCloudNodeSources({ official: nodes }))
-          .catch(() => {});
-        void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
-      }
-      void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+      applySignedInSession(sess);
     } catch (e) {
+      const rawMsg = e instanceof Error ? e.message : String(e);
+      const markerIdx = rawMsg.indexOf("MFA_REQUIRED:");
+      if (markerIdx >= 0) {
+        try {
+          const parsed = JSON.parse(rawMsg.slice(markerIdx + "MFA_REQUIRED:".length)) as {
+            mfa_challenge_token?: string;
+            user_email_hint?: string;
+            email?: string;
+            cloud_url?: string;
+          };
+          if (parsed.mfa_challenge_token) {
+            setMfaError(null);
+            setMfaChallenge({
+              token: parsed.mfa_challenge_token,
+              emailHint: parsed.user_email_hint || parsed.email || emailInput,
+              cloudUrl: parsed.cloud_url || account?.cloud_url || null,
+            });
+            return;
+          }
+        } catch {
+          // fall through to generic toast
+        }
+      }
       showToast(localizeRemoteError(e, t));
     } finally {
       setAuthBusy(false);
+    }
+  };
+
+  const handleVerifyMfaLogin = async (payload: { code?: string; recovery_code?: string }) => {
+    if (!mfaChallenge) return;
+    setMfaBusy(true);
+    setMfaError(null);
+    try {
+      const sess = await remoteApi.totp2faVerifyLogin({
+        mfaChallengeToken: mfaChallenge.token,
+        code: payload.code,
+        recoveryCode: payload.recovery_code,
+        cloudUrl: mfaChallenge.cloudUrl ?? null,
+      });
+      setMfaChallenge(null);
+      setMfaError(null);
+      applySignedInSession(sess);
+    } catch (e) {
+      setMfaError(localizeRemoteError(e, t));
+    } finally {
+      setMfaBusy(false);
     }
   };
 
@@ -16385,6 +16817,30 @@ export default function App() {
           // ignore
         }
       }}
+      micUplinkActive={micUplinkActive}
+      micUplinkSupported={Boolean(activeTarget?.capabilities?.media?.supports_mic_uplink)}
+      micUplinkMode={micUplinkMode}
+      onToggleMicUplink={() => {
+        if (micUplinkActive) {
+          stopMicUplinkLocal(true);
+        } else {
+          void startMicUplink(micUplinkMode);
+        }
+      }}
+      onMicUplinkPttChange={(pressed) => {
+        pttHeldRef.current = pressed;
+        if (pressed) {
+          void startMicUplink("push_to_talk");
+        } else {
+          stopMicUplinkLocal(true);
+        }
+      }}
+      onChangeMicUplinkMode={(mode) => {
+        setMicUplinkMode(mode);
+        if (micUplinkActive) {
+          stopMicUplinkLocal(true);
+        }
+      }}
       hostMuted={hostMuted}
       onToggleHostMuted={() => {
         if (!activeHost || !activeTarget) return;
@@ -17693,32 +18149,11 @@ export default function App() {
           setAddDeviceModalOpen(false);
           const normalizedPeerOrHost = normalizePeerOrHostIdInput(targetPeerRaw);
           if (!normalizedPeerOrHost && /[.:a-zA-Z]/.test(targetPeerRaw)) {
-            void handleConnect(targetPeerRaw, pinInput || null);
+            void handleConnect(targetPeerRaw, pinInput.trim() || null);
             return;
           }
           const targetPeer = normalizedPeerOrHost ?? targetPeerRaw;
-          const attemptPeer = async (pinVal: string) => {
-            setConnecting(true);
-            try {
-              const view = await remoteApi.connectPrivateCloudPeerId(targetPeer, pinVal);
-              void activateConnectedHost(view, undefined, "window");
-              void refreshSavedBookmarks();
-            } catch (e) {
-              if (isPinAuthError(e)) {
-                setPinPromptInput("");
-                setPinPrompt({
-                  label: `ID ${targetPeer}`,
-                  retryWithPin: (nextPin) => {
-                    void attemptPeer(nextPin);
-                  },
-                });
-              }
-              showToast(localizeRemoteError(e, t));
-            } finally {
-              setConnecting(false);
-            }
-          };
-          void attemptPeer(pinInput);
+          connectByPeerId(targetPeer, pinInput);
         }}
         onAddSelfHosted={() => {
           if (!shUrlInput.trim()) return;
@@ -17779,6 +18214,19 @@ export default function App() {
               .finally(() => setConnecting(false));
           };
           attemptRoom(pinInput);
+        }}
+      />
+
+      <MfaLoginChallengeDialog
+        open={Boolean(mfaChallenge)}
+        emailHint={mfaChallenge?.emailHint}
+        locale={language.startsWith("en") ? "en" : "zh"}
+        busy={mfaBusy}
+        error={mfaError}
+        onSubmit={handleVerifyMfaLogin}
+        onCancel={() => {
+          setMfaChallenge(null);
+          setMfaError(null);
         }}
       />
 
@@ -18284,7 +18732,8 @@ export default function App() {
         !isStandaloneSession &&
         windowView.kind !== "host-guard" &&
         ((agentHostStatus?.pending_approvals?.length ?? 0) > 0 ||
-          agentHostStatus?.pending_approval != null) && (
+          agentHostStatus?.pending_approval != null ||
+          Boolean(agentHostStatus?.mic_uplink_active)) && (
           <InAppHostGuardStrip
             t={t}
             floatingTopRight
@@ -18292,6 +18741,14 @@ export default function App() {
             activePortMappingStreams={agentHostStatus?.active_port_mapping_streams}
             pendingApproval={agentHostStatus?.pending_approval ?? null}
             pendingApprovals={agentHostStatus?.pending_approvals}
+            micUplinkActive={Boolean(agentHostStatus?.mic_uplink_active)}
+            micUplinkControllerName={agentHostStatus?.mic_uplink_controller_name ?? null}
+            onCutMicUplink={() => {
+              void remoteApi
+                .hostMuteMicUplink("in_app_guard_cut")
+                .then(() => remoteApi.getAgentHostStatus().then(setAgentHostStatus))
+                .catch((e) => showToast(localizeRemoteError(e, t)));
+            }}
             missingMacScreenCapture={missingMacScreenCapture}
             onOpenMacScreenCapture={handleRequestCapturePermAction}
             missingMacAccessibility={missingMacAccessibility}
@@ -19209,56 +19666,10 @@ export default function App() {
     if (!cleaned) return;
     const peerOrHostId = normalizePeerOrHostIdInput(cleaned);
     if (peerOrHostId) {
-      triggerHapticSafe("light");
-      const mySeq = ++connectSeqRef.current;
-      setConnecting(true);
-      setPendingStageConnect({
-        seq: mySeq,
-        label: `ID ${peerOrHostId}`,
-        dest: "window",
-      });
-      if (isNativeMobilePlatform()) {
-        setSelectedHostId(null);
-        setSelectedTargetId(null);
-        setActiveSection("stage");
-      }
-      void remoteApi
-        .connectPrivateCloudPeerId(peerOrHostId, verifyCode || null)
-        .then((view) => {
-          if (mySeq !== connectSeqRef.current) return;
-          setPendingStageConnect(null);
-          void refreshSavedBookmarks();
-          return activateConnectedHost(view, undefined, "window");
-        })
-        .catch((e) => {
-          if (mySeq !== connectSeqRef.current) return;
-          setPendingStageConnect(null);
-          if (isNativeMobilePlatform()) {
-            setActiveSection((cur) => (cur === "stage" ? "devices" : cur));
-          }
-          if (isPinAuthError(e)) {
-            setPinPromptInput("");
-            setPinPrompt({
-              label: `ID ${peerOrHostId}`,
-              retryWithPin: (nextPin) => {
-                void remoteApi
-                  .connectPrivateCloudPeerId(peerOrHostId, nextPin)
-                  .then((v) => {
-                    void refreshSavedBookmarks();
-                    return activateConnectedHost(v, undefined, "window");
-                  })
-                  .catch((err) => showToast(localizeRemoteError(err, t)));
-              },
-            });
-          }
-          showToast(localizeRemoteError(e, t));
-        })
-        .finally(() => {
-          if (mySeq === connectSeqRef.current) setConnecting(false);
-        });
+      connectByPeerId(peerOrHostId, verifyCode);
       return;
     }
-    void handleConnect(cleaned, verifyCode || null);
+    void handleConnect(cleaned, verifyCode.trim() ? verifyCode.trim() : null);
   };
 
   const renderMobileAssistView = () => {
@@ -19821,13 +20232,22 @@ export default function App() {
 
         {((agentHostStatus?.active_controllers?.length ?? 0) > 0 ||
           (agentHostStatus?.pending_approvals?.length ?? 0) > 0 ||
-          agentHostStatus?.pending_approval != null) && (
+          agentHostStatus?.pending_approval != null ||
+          Boolean(agentHostStatus?.mic_uplink_active)) && (
           <InAppHostGuardStrip
             t={t}
             controllers={agentHostStatus?.active_controllers ?? []}
             activePortMappingStreams={agentHostStatus?.active_port_mapping_streams}
             pendingApproval={agentHostStatus?.pending_approval ?? null}
             pendingApprovals={agentHostStatus?.pending_approvals}
+            micUplinkActive={Boolean(agentHostStatus?.mic_uplink_active)}
+            micUplinkControllerName={agentHostStatus?.mic_uplink_controller_name ?? null}
+            onCutMicUplink={() => {
+              void remoteApi
+                .hostMuteMicUplink("in_app_guard_cut")
+                .then(() => remoteApi.getAgentHostStatus().then(setAgentHostStatus))
+                .catch((e) => showToast(localizeRemoteError(e, t)));
+            }}
             missingMacScreenCapture={missingMacScreenCapture}
             onOpenMacScreenCapture={handleRequestCapturePermAction}
             missingMacAccessibility={missingMacAccessibility}

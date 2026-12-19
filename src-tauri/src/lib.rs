@@ -2727,6 +2727,50 @@ pub fn run() {
                             std::env::set_var(key, val);
                         }
                     }
+                    let cur_display = std::env::var("DISPLAY").ok();
+                    let cur_xauthority = std::env::var("XAUTHORITY").ok();
+                    let x0_socket_exists = Path::new("/tmp/.X11-unix/X0").exists();
+                    let mut xauth_candidates: Vec<String> = Vec::new();
+                    let gdm_xauth = format!("{eff_runtime_dir}/gdm/Xauthority");
+                    xauth_candidates.push(gdm_xauth);
+                    if let Ok(entries) = fs::read_dir(&eff_runtime_dir) {
+                        for entry in entries.flatten() {
+                            let fname = entry.file_name().to_string_lossy().into_owned();
+                            if fname.starts_with("xauth_")
+                                || fname.starts_with(".mutter-Xwaylandauth.")
+                            {
+                                xauth_candidates.push(entry.path().to_string_lossy().into_owned());
+                            }
+                        }
+                    }
+                    if let Ok(sudo_user) = std::env::var("SUDO_USER") {
+                        let u = sudo_user.trim();
+                        if !u.is_empty() && u != "root" {
+                            xauth_candidates.push(format!("/home/{u}/.Xauthority"));
+                        }
+                    }
+                    if let Ok(home) = std::env::var("HOME") {
+                        let h = home.trim();
+                        if !h.is_empty() {
+                            xauth_candidates.push(format!("{h}/.Xauthority"));
+                        }
+                    }
+                    xauth_candidates.push("/root/.Xauthority".to_owned());
+                    let xauth_checks: Vec<(&str, bool)> = xauth_candidates
+                        .iter()
+                        .map(|p| (p.as_str(), Path::new(p).is_file()))
+                        .collect();
+                    for (key, val) in resolve_linux_sudo_x11_env(
+                        cur_display.as_deref(),
+                        cur_xauthority.as_deref(),
+                        x0_socket_exists,
+                        &xauth_checks,
+                    ) {
+                        // SAFETY: Executed single-threaded before GTK / WebKitGTK / Tokio initialization.
+                        unsafe {
+                            std::env::set_var(key, val);
+                        }
+                    }
                 }
             }
             let allow_dmabuf = std::env::var("KUKU_ALLOW_WEBKIT_DMABUF")
@@ -2734,17 +2778,15 @@ pub fn run() {
                 .unwrap_or(false);
             let has_nvidia = Path::new("/sys/module/nvidia").exists()
                 || Path::new("/proc/driver/nvidia/version").exists();
-            if !allow_dmabuf && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
-                let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
-                    || std::env::var("XDG_SESSION_TYPE")
-                        .map(|s| s.eq_ignore_ascii_case("wayland"))
-                        .unwrap_or(false);
-                let is_arm64 = cfg!(target_arch = "aarch64");
-                if is_wayland || has_nvidia || is_arm64 {
-                    // SAFETY: Single-threaded before GTK / WebKitGTK / Tokio initialization.
-                    unsafe {
-                        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-                    }
+            let has_dmabuf_override = std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_some();
+            if should_disable_linux_webkit_dmabuf(allow_dmabuf, has_dmabuf_override) {
+                // Disable WebKitGTK DMA-BUF renderer unconditionally on Linux (unless opted back
+                // in via `KUKU_ALLOW_WEBKIT_DMABUF=1` or explicit `WEBKIT_DISABLE_DMABUF_RENDERER`)
+                // to prevent blank white screens on Debian/Ubuntu x86_64 X11, Mesa/VM, and non-root
+                // desktop launches without `/dev/dri/renderD*` access (`fb_fef26d73`).
+                // SAFETY: Single-threaded before GTK / WebKitGTK / Tokio initialization.
+                unsafe {
+                    std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
                 }
             }
             let allow_compositing = std::env::var("KUKU_ALLOW_WEBKIT_COMPOSITING")
@@ -3136,6 +3178,8 @@ pub fn run() {
 
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             crate::desktop_host::startup_recover_host_cursor_cloak();
+            #[cfg(target_os = "linux")]
+            kuku_remote_backend::linux_service::install_linux_gui_privacy_signal_handlers();
 
             #[cfg(target_os = "ios")]
             {
@@ -3605,6 +3649,14 @@ pub fn run() {
             commands::set_local_device_name,
             commands::get_account_session,
             cloud_commands::sign_in_pioneer_account,
+            cloud_commands::totp_2fa_status,
+            cloud_commands::totp_2fa_setup,
+            cloud_commands::totp_2fa_confirm,
+            cloud_commands::totp_2fa_verify_step_up,
+            cloud_commands::totp_2fa_verify_login,
+            cloud_commands::totp_2fa_disable,
+            cloud_commands::totp_2fa_regenerate_recovery,
+            cloud_commands::totp_2fa_set_policy,
             cloud_commands::list_control_oauth_providers,
             cloud_commands::start_control_app_sso_login,
             cloud_commands::poll_control_app_sso_login,
@@ -3764,6 +3816,11 @@ pub fn run() {
             commands::release_remote_modifiers,
             commands::set_remote_auto_clipboard,
             commands::set_remote_lock_on_disconnect,
+            commands::set_mic_uplink,
+            commands::send_mic_uplink_frame,
+            commands::get_host_mic_uplink_status,
+            commands::set_host_allow_mic_uplink,
+            commands::host_mute_mic_uplink,
             commands::poll_remote_live_meta,
             commands::send_remote_domain_event,
             commands::send_remote_nav,
@@ -3982,6 +4039,7 @@ pub fn run() {
                 }
                 kuku_remote_backend::piv_auth::lock_and_zeroize(&st, "process_exit");
             }
+            #[cfg(not(target_os = "linux"))]
             let _ = desktop_host::set_privacy_blackout(false);
             desktop_host::restore_all_display_resolutions();
             let _ = crate::desktop_host::set_host_cursor_hidden("all", false);
@@ -4036,6 +4094,31 @@ fn attach_parent_console_on_windows() {
     unsafe {
         let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn should_disable_linux_webkit_dmabuf(allow_dmabuf: bool, has_user_override: bool) -> bool {
+    !allow_dmabuf && !has_user_override
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_linux_sudo_x11_env(
+    cur_display: Option<&str>,
+    cur_xauthority: Option<&str>,
+    x0_socket_exists: bool,
+    candidate_xauth_paths: &[(&str, bool)],
+) -> Vec<(&'static str, String)> {
+    let mut updates = Vec::new();
+    if cur_display.is_none_or(|s| s.trim().is_empty()) && x0_socket_exists {
+        updates.push(("DISPLAY", ":0".to_owned()));
+    }
+    if cur_xauthority.is_none_or(|s| s.trim().is_empty())
+        && let Some((path, _)) = candidate_xauth_paths.iter().find(|(_, exists)| *exists)
+    {
+        updates.push(("XAUTHORITY", (*path).to_owned()));
+    }
+    updates
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -4925,6 +5008,40 @@ mod tests {
                 Some("@im=fcitx"),
                 true,
                 true,
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn linux_webkit_dmabuf_and_sudo_x11_env_helpers_behave_safely() {
+        assert!(should_disable_linux_webkit_dmabuf(false, false));
+        assert!(!should_disable_linux_webkit_dmabuf(true, false));
+        assert!(!should_disable_linux_webkit_dmabuf(false, true));
+        assert!(!should_disable_linux_webkit_dmabuf(true, true));
+
+        assert_eq!(
+            resolve_linux_sudo_x11_env(
+                None,
+                None,
+                true,
+                &[
+                    ("/run/user/1000/gdm/Xauthority", false),
+                    ("/home/alice/.Xauthority", true),
+                    ("/root/.Xauthority", true),
+                ],
+            ),
+            vec![
+                ("DISPLAY", ":0".to_owned()),
+                ("XAUTHORITY", "/home/alice/.Xauthority".to_owned()),
+            ]
+        );
+        assert!(
+            resolve_linux_sudo_x11_env(
+                Some(":1"),
+                Some("/tmp/custom-xauth"),
+                true,
+                &[("/home/alice/.Xauthority", true)],
             )
             .is_empty()
         );

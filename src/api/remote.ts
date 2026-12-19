@@ -264,17 +264,24 @@ function createCoalescedBooleanToggleInvoker(
   command: string,
   warnPrefix: string,
   includeReason = false
-): (enabled: boolean, reason?: string, captureBareModifiers?: boolean) => Promise<boolean> {
+): (
+  enabled: boolean,
+  reason?: string,
+  captureBareModifiers?: boolean,
+  suppressSysmenu?: boolean
+) => Promise<boolean> {
   let desiredState: boolean | null = null;
   let desiredReason: string | undefined = undefined;
   let desiredCaptureBareModifiers = false;
+  let desiredSuppressSysmenu = false;
   let inFlightPromise: Promise<boolean> | null = null;
   let hasWarnedFailure = false;
 
   return (
     enabled: boolean,
     reason?: string,
-    captureBareModifiers?: boolean
+    captureBareModifiers?: boolean,
+    suppressSysmenu?: boolean
   ): Promise<boolean> => {
     if (!hasNativeRuntime()) {
       return Promise.resolve(false);
@@ -290,6 +297,9 @@ function createCoalescedBooleanToggleInvoker(
           : cleanReason;
       desiredCaptureBareModifiers = Boolean(captureBareModifiers);
     }
+    if (includeReason) {
+      desiredSuppressSysmenu = suppressSysmenu !== undefined ? Boolean(suppressSysmenu) : enabled;
+    }
     desiredState = enabled;
     if (inFlightPromise) {
       return inFlightPromise;
@@ -302,6 +312,7 @@ function createCoalescedBooleanToggleInvoker(
           const target = desiredState;
           const targetReason = desiredReason;
           const targetBareModifiers = desiredCaptureBareModifiers;
+          const targetSuppressSysmenu = desiredSuppressSysmenu;
           desiredState = null;
           desiredReason = undefined;
           try {
@@ -310,6 +321,7 @@ function createCoalescedBooleanToggleInvoker(
                   enabled: target,
                   reason: targetReason ?? null,
                   captureBareModifiers: targetBareModifiers,
+                  suppressSysmenu: targetSuppressSysmenu,
                 }
               : { enabled: target };
             const ok = await invoke<boolean>(command, args);
@@ -1325,9 +1337,15 @@ export const remoteApi = {
   setNativeSystemKeyCapture(
     enabled: boolean,
     reason?: string,
-    captureBareModifiers?: boolean
+    captureBareModifiers?: boolean,
+    suppressSysmenu?: boolean
   ): Promise<boolean> {
-    return invokeCoalescedSystemKeyCapture(enabled, reason, captureBareModifiers);
+    return invokeCoalescedSystemKeyCapture(
+      enabled,
+      reason,
+      captureBareModifiers,
+      suppressSysmenu
+    );
   },
 
   setNativeTrackpadCapture(enabled: boolean): Promise<boolean> {
@@ -2518,6 +2536,115 @@ export const remoteApi = {
 
   setHostGuardCollapsed(collapsed: boolean): Promise<void> {
     return invoke<void>("set_host_guard_collapsed", { collapsed });
+  },
+
+  setMicUplink(opts: {
+    hostId: string;
+    targetId: string;
+    enabled: boolean;
+    sampleRateHz?: number;
+    channels?: number;
+    mode?: "continuous" | "push_to_talk";
+  }): Promise<{ active: boolean; muted_by_host: boolean; reason?: string | null }> {
+    return invoke("set_mic_uplink", {
+      hostId: opts.hostId,
+      targetId: opts.targetId,
+      enabled: opts.enabled,
+      sampleRateHz: opts.sampleRateHz ?? 16000,
+      channels: opts.channels ?? 1,
+      mode: opts.mode ?? "continuous",
+    });
+  },
+
+  sendMicUplinkFrame(hostId: string, frame: Uint8Array): Promise<void> {
+    const ws = getOpenFrameSocket(hostId);
+    if (ws) {
+      ws.send(frame);
+      return Promise.resolve();
+    }
+    return invoke("send_mic_uplink_frame", {
+      hostId,
+      frame: Array.from(frame),
+    });
+  },
+
+  getHostMicUplinkStatus(): Promise<{
+    supported: boolean;
+    allow_mic_uplink: boolean;
+    active: boolean;
+    muted_by_host: boolean;
+    controller_name?: string | null;
+  }> {
+    return invoke("get_host_mic_uplink_status");
+  },
+
+  setHostAllowMicUplink(allow: boolean): Promise<void> {
+    return invoke("set_host_allow_mic_uplink", { allow });
+  },
+
+  hostMuteMicUplink(reason?: string): Promise<void> {
+    return invoke("host_mute_mic_uplink", { reason: reason ?? null });
+  },
+
+  totp2faStatus(): Promise<{
+    totp_enabled: boolean;
+    pending_setup: boolean;
+    recovery_codes_remaining: number;
+    piv_key_count: number;
+    require_totp_even_with_piv: boolean;
+  }> {
+    return invoke("totp_2fa_status");
+  },
+
+  totp2faSetup(password?: string): Promise<{
+    secret_base32: string;
+    otpauth_uri: string;
+    algorithm?: string;
+    digits?: number;
+    period?: number;
+  }> {
+    return invoke("totp_2fa_setup", { password: password ?? null });
+  },
+
+  totp2faConfirm(code: string): Promise<{ totp_enabled: boolean; recovery_codes: string[] }> {
+    return invoke("totp_2fa_confirm", { code });
+  },
+
+  totp2faVerifyLogin(opts: {
+    mfaChallengeToken: string;
+    code?: string;
+    recoveryCode?: string;
+    cloudUrl?: string | null;
+  }): Promise<AccountSessionView> {
+    return invoke("totp_2fa_verify_login", {
+      mfaChallengeToken: opts.mfaChallengeToken,
+      code: opts.code ?? null,
+      recoveryCode: opts.recoveryCode ?? null,
+      cloudUrl: opts.cloudUrl ?? null,
+    });
+  },
+
+  totp2faDisable(opts: {
+    password?: string;
+    code?: string;
+    recoveryCode?: string;
+  }): Promise<void> {
+    return invoke("totp_2fa_disable", {
+      password: opts.password ?? null,
+      code: opts.code ?? null,
+      recoveryCode: opts.recoveryCode ?? null,
+    });
+  },
+
+  totp2faRegenerateRecovery(code: string): Promise<{
+    recovery_codes: string[];
+    recovery_codes_remaining: number;
+  }> {
+    return invoke("totp_2fa_regenerate_recovery", { code });
+  },
+
+  totp2faSetPolicy(requireTotpEvenWithPiv: boolean): Promise<void> {
+    return invoke("totp_2fa_set_policy", { requireTotpEvenWithPiv });
   },
 
   moveHostGuardWindow(dx: number, dy: number): Promise<void> {

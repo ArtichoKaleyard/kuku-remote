@@ -26,6 +26,13 @@ use kuku_proto::{
     PublicChangelogEntry, PublicOAuthProviderBrief, RelayNodeRttProbe, RelaySessionRequest,
     RelaySessionTicket, SignalEnvelope, SyncKeyringPayload, SyncPrefsV2Payload,
 };
+#[cfg(feature = "cloud")]
+use kuku_proto::cloud::{
+    CloudLoginOrMfaResponse, MfaChallengeResponse, TotpConfirmRequest, TotpConfirmResponse,
+    TotpDisableRequest, TotpPolicyRequest, TotpPolicyResponse, TotpRecoveryCodesResponse,
+    TotpRegenerateRecoveryRequest, TotpSetupRequest, TotpSetupResponse, TotpStatusResponse,
+    TotpStepUpVerifyResponse, TotpVerifyRequest,
+};
 #[cfg(any(feature = "cloud", test))]
 use kuku_proto::OfficialRelayNodeCert;
 use kuku_proto::{
@@ -4024,6 +4031,253 @@ impl CloudClient {
         resp.json::<PivChallengeResponse>()
             .await
             .map_err(|e| format!("decode piv_challenge failed: {e}"))
+    }
+
+    pub async fn login_mfa(
+        &self,
+        req: &CloudLoginRequest,
+    ) -> Result<CloudLoginOrMfaResponse, String> {
+        let mut payload = serde_json::to_value(req)
+            .map_err(|e| format!("serialize login request failed: {e}"))?;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("supports_mfa".into(), serde_json::Value::Bool(true));
+        }
+        let resp = self
+            .send_resilient_with_base(|c, base| {
+                Self::attach_session_security_headers(
+                    c.post(format!("{base}/v1/auth/login"))
+                        .header("x-kuku-mfa-supported", "1")
+                        .json(&payload),
+                    "POST",
+                    "/v1/auth/login",
+                    None,
+                    Some(&req.device_id),
+                )
+            })
+            .await
+            .map_err(|e| format!("cloud login request failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("invalid cloud login body: {}", format_reqwest_error(&e)))?;
+        if let Ok(mfa) = serde_json::from_str::<MfaChallengeResponse>(&text)
+            && mfa.mfa_required
+        {
+            return Ok(CloudLoginOrMfaResponse::MfaRequired(mfa));
+        }
+        serde_json::from_str::<CloudLoginResponse>(&text)
+            .map(|r| CloudLoginOrMfaResponse::Authenticated(Box::new(r)))
+            .map_err(|e| format!("invalid cloud login response: {e}"))
+    }
+
+    pub async fn totp_status(&self, access_token: &str) -> Result<TotpStatusResponse, String> {
+        let resp = self
+            .send_resilient_with_base(|c, base| {
+                c.get(format!("{base}/v1/auth/2fa/status"))
+                    .bearer_auth(access_token)
+            })
+            .await
+            .map_err(|e| format!("totp_status failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<TotpStatusResponse>()
+            .await
+            .map_err(|e| format!("decode totp_status failed: {e}"))
+    }
+
+    pub async fn totp_setup(
+        &self,
+        access_token: &str,
+        req: &TotpSetupRequest,
+    ) -> Result<TotpSetupResponse, String> {
+        let resp = self
+            .send_resilient_with_base(|c, base| {
+                c.post(format!("{base}/v1/auth/2fa/totp/setup"))
+                    .bearer_auth(access_token)
+                    .json(req)
+            })
+            .await
+            .map_err(|e| format!("totp_setup failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<TotpSetupResponse>()
+            .await
+            .map_err(|e| format!("decode totp_setup failed: {e}"))
+    }
+
+    pub async fn totp_confirm(
+        &self,
+        access_token: &str,
+        req: &TotpConfirmRequest,
+    ) -> Result<TotpConfirmResponse, String> {
+        let resp = self
+            .send_resilient_with_base(|c, base| {
+                c.post(format!("{base}/v1/auth/2fa/totp/confirm"))
+                    .bearer_auth(access_token)
+                    .json(req)
+            })
+            .await
+            .map_err(|e| format!("totp_confirm failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<TotpConfirmResponse>()
+            .await
+            .map_err(|e| format!("decode totp_confirm failed: {e}"))
+    }
+
+    pub async fn totp_verify_login(
+        &self,
+        req: &TotpVerifyRequest,
+    ) -> Result<CloudLoginResponse, String> {
+        let resp = self
+            .send_resilient_with_base(|c, base| {
+                c.post(format!("{base}/v1/auth/2fa/totp/verify")).json(req)
+            })
+            .await
+            .map_err(|e| format!("totp_verify_login failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<CloudLoginResponse>()
+            .await
+            .map_err(|e| format!("decode totp_verify_login failed: {e}"))
+    }
+
+    pub async fn totp_verify_step_up(
+        &self,
+        access_token: &str,
+        req: &TotpVerifyRequest,
+    ) -> Result<TotpStepUpVerifyResponse, String> {
+        let resp = self
+            .send_resilient_with_base(|c, base| {
+                c.post(format!("{base}/v1/auth/2fa/totp/verify"))
+                    .bearer_auth(access_token)
+                    .json(req)
+            })
+            .await
+            .map_err(|e| format!("totp_verify_step_up failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<TotpStepUpVerifyResponse>()
+            .await
+            .map_err(|e| format!("decode totp_verify_step_up failed: {e}"))
+    }
+
+    pub async fn totp_disable(
+        &self,
+        access_token: &str,
+        req: &TotpDisableRequest,
+    ) -> Result<(), String> {
+        let resp = self
+            .send_resilient_with_base(|c, base| {
+                c.post(format!("{base}/v1/auth/2fa/totp/disable"))
+                    .bearer_auth(access_token)
+                    .json(req)
+            })
+            .await
+            .map_err(|e| format!("totp_disable failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        Ok(())
+    }
+
+    pub async fn totp_regenerate_recovery(
+        &self,
+        access_token: &str,
+        req: &TotpRegenerateRecoveryRequest,
+    ) -> Result<TotpRecoveryCodesResponse, String> {
+        let resp = self
+            .send_resilient_with_base(|c, base| {
+                c.post(format!("{base}/v1/auth/2fa/recovery-codes/regenerate"))
+                    .bearer_auth(access_token)
+                    .json(req)
+            })
+            .await
+            .map_err(|e| format!("totp_regenerate_recovery failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<TotpRecoveryCodesResponse>()
+            .await
+            .map_err(|e| format!("decode totp_regenerate_recovery failed: {e}"))
+    }
+
+    pub async fn totp_set_policy(
+        &self,
+        access_token: &str,
+        req: &TotpPolicyRequest,
+    ) -> Result<TotpPolicyResponse, String> {
+        let resp = self
+            .send_resilient_with_base(|c, base| {
+                c.post(format!("{base}/v1/auth/2fa/policy"))
+                    .bearer_auth(access_token)
+                    .json(req)
+            })
+            .await
+            .map_err(|e| format!("totp_set_policy failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<TotpPolicyResponse>()
+            .await
+            .map_err(|e| format!("decode totp_set_policy failed: {e}"))
+    }
+
+    pub async fn piv_verify_mfa(
+        &self,
+        req: &PivVerifyRequest,
+    ) -> Result<CloudLoginOrMfaResponse, String> {
+        let resp = self
+            .send_resilient_with_base(|c, base| {
+                c.post(format!("{base}/v1/auth/piv/verify"))
+                    .header("x-kuku-mfa-supported", "1")
+                    .json(req)
+            })
+            .await
+            .map_err(|e| format!("piv_verify_mfa failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("read piv_verify_mfa response failed: {e}"))?;
+        if let Ok(mfa) = serde_json::from_str::<MfaChallengeResponse>(&text)
+            && mfa.mfa_required
+        {
+            return Ok(CloudLoginOrMfaResponse::MfaRequired(mfa));
+        }
+        serde_json::from_str::<CloudLoginResponse>(&text)
+            .map(|r| CloudLoginOrMfaResponse::Authenticated(Box::new(r)))
+            .map_err(|e| format!("decode piv_verify_mfa failed: {e}"))
     }
 
     pub async fn piv_verify(&self, req: &PivVerifyRequest) -> Result<CloudLoginResponse, String> {

@@ -60,6 +60,7 @@ import { MoonIcon, SunIcon } from "./Icons";
 import { KrSelect } from "./KrSelect";
 import { OAuthProviderIcon } from "./OAuthProviderIcon";
 import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
+import { TotpTwoFactorPanel, type TotpStatusData } from "./TotpTwoFactorPanel";
 import { ThemePaletteControls } from "../theme/ThemePaletteControls";
 import { resolveIncomingControllerTransport } from "../utils/lanTransport";
 import { isLocalMacClient } from "../utils/hidKeyMap";
@@ -1054,6 +1055,30 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       })
       .catch(() => {});
   }, [isNativeMobilePlatform]);
+
+  const [totpStatus, setTotpStatus] = useState<TotpStatusData | null>(null);
+  const [totpLoading, setTotpLoading] = useState(false);
+  const refreshTotpStatus = useCallback(async () => {
+    if (!cloudEnabled || !account?.signed_in || !account?.cloud_url) {
+      setTotpStatus(null);
+      return;
+    }
+    setTotpLoading(true);
+    try {
+      const st = await remoteApi.totp2faStatus();
+      setTotpStatus(st);
+    } catch {
+      // ignore on older servers without TOTP routes
+    } finally {
+      setTotpLoading(false);
+    }
+  }, [account?.cloud_url, account?.signed_in, cloudEnabled]);
+
+  useEffect(() => {
+    if (activeMenu === "account" && cloudEnabled && account?.signed_in && account?.cloud_url) {
+      void refreshTotpStatus();
+    }
+  }, [activeMenu, account?.cloud_url, account?.signed_in, cloudEnabled, refreshTotpStatus]);
 
   useEffect(() => {
     void remoteApi
@@ -3478,6 +3503,29 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         <Button variant="outline" size="sm" className="text-destructive hover:text-destructive" onClick={onSignOut}>
                           {t("app.signOutBtn")}
                         </Button>
+                      </div>
+                    )}
+                    {cloudEnabled && account.cloud_url && (
+                      <div style={{ marginTop: 12 }}>
+                        <TotpTwoFactorPanel
+                          status={totpStatus}
+                          loading={totpLoading}
+                          locale={language.startsWith("en") ? "en" : "zh"}
+                          onRefresh={refreshTotpStatus}
+                          onSetup={(password) => remoteApi.totp2faSetup(password)}
+                          onConfirm={(code) => remoteApi.totp2faConfirm(code)}
+                          onDisable={(payload) =>
+                            remoteApi.totp2faDisable({
+                              password: payload.password,
+                              code: payload.code,
+                              recoveryCode: payload.recovery_code,
+                            })
+                          }
+                          onRegenerateRecovery={(code) => remoteApi.totp2faRegenerateRecovery(code)}
+                          onUpdatePolicy={(requireEvenWithPiv) =>
+                            remoteApi.totp2faSetPolicy(requireEvenWithPiv)
+                          }
+                        />
                       </div>
                     )}
                   </>
@@ -7330,6 +7378,26 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     mcpAllowed: checked,
                                   })
                                 }
+                              />
+                            </label>
+
+                            <label style={desktopToggleTileStyle}>
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                  {t("micUplink.allowHostTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {t("micUplink.allowHostDesc")}
+                                </div>
+                              </div>
+                              <Switch
+                                checked={Boolean(agentHostStatus.allow_mic_uplink)}
+                                onCheckedChange={(checked) => {
+                                  void remoteApi
+                                    .setHostAllowMicUplink(checked)
+                                    .then(() => onRefreshAgentStatus())
+                                    .catch((err) => onShowToast?.(localizeRemoteError(err, t)));
+                                }}
                               />
                             </label>
                           </div>

@@ -50,6 +50,10 @@ pub const OP_HEARTBEAT: u8 = 0x07;
 pub const OP_CLEAR_SYSTEM_CLOUD_SESSION: u8 = 0x08;
 #[cfg(target_os = "linux")]
 pub const OP_RELEASE_ALL: u8 = 0x09;
+#[cfg(target_os = "linux")]
+pub const OP_SET_PRIVACY_BLACKOUT: u8 = 0x0A;
+#[cfg(target_os = "linux")]
+pub const OP_PRIVACY_HEARTBEAT: u8 = 0x0B;
 
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,6 +113,24 @@ pub struct SendKeyComboReq {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseAllReq {
     pub held_buttons: u8,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetPrivacyBlackoutReq {
+    pub enabled: bool,
+    pub grab_input: bool,
+    pub dim_backlight: bool,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PrivacyBlackoutResp {
+    pub ok: bool,
+    pub input_locked: bool,
+    pub backlight_dimmed: bool,
+    pub emergency_exited: bool,
+    pub message: Option<String>,
 }
 
 #[cfg(target_os = "linux")]
@@ -404,6 +426,15 @@ pub trait HelperServiceHandler: Send + Sync + 'static {
     fn on_send_key_combo(&self, combo: &str) -> Result<String, String>;
     fn on_clear_system_cloud_session(&self) -> bool;
     fn on_release_all(&self, held_buttons: u8) -> bool;
+    fn on_set_privacy_blackout(
+        &self,
+        conn_id: u64,
+        enabled: bool,
+        grab_input: bool,
+        dim_backlight: bool,
+    ) -> PrivacyBlackoutResp;
+    fn on_privacy_heartbeat(&self, conn_id: u64) -> PrivacyBlackoutResp;
+    fn on_privacy_client_disconnected(&self, conn_id: u64);
 }
 
 #[cfg(target_os = "linux")]
@@ -473,8 +504,12 @@ fn read_server_idle_frame(
 }
 
 #[cfg(target_os = "linux")]
+static NEXT_HELPER_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(target_os = "linux")]
 fn handle_helper_client(
     mut stream: UnixStream,
+    conn_id: u64,
     handler: &dyn HelperServiceHandler,
     stop_flag: &AtomicBool,
 ) {
@@ -484,6 +519,7 @@ fn handle_helper_client(
     let mut shm: Option<ServerShmBuffer> = None;
     let mut frame_scratch: Vec<u8> = Vec::new();
     let mut registered_gui = false;
+    let mut privacy_owned = false;
 
     while let Ok((op, payload)) = read_server_idle_frame(&mut stream, stop_flag) {
         match op {
@@ -684,10 +720,68 @@ fn handle_helper_client(
                     break;
                 }
             }
-            _ => break,
+            OP_SET_PRIVACY_BLACKOUT => {
+                let resp = match serde_json::from_slice::<SetPrivacyBlackoutReq>(&payload) {
+                    Ok(req) => {
+                        let r = handler.on_set_privacy_blackout(
+                            conn_id,
+                            req.enabled,
+                            req.grab_input,
+                            req.dim_backlight,
+                        );
+                        if req.enabled && (r.ok || r.input_locked || r.backlight_dimmed) {
+                            privacy_owned = true;
+                        } else if !req.enabled {
+                            privacy_owned = false;
+                        }
+                        r
+                    }
+                    Err(e) => PrivacyBlackoutResp {
+                        ok: false,
+                        message: Some(e.to_string()),
+                        ..Default::default()
+                    },
+                };
+                if let Ok(bytes) = serde_json::to_vec(&resp)
+                    && write_exact_frame(&mut stream, OP_SET_PRIVACY_BLACKOUT, &bytes).is_err()
+                {
+                    break;
+                }
+            }
+            OP_PRIVACY_HEARTBEAT => {
+                let resp = handler.on_privacy_heartbeat(conn_id);
+                if resp.emergency_exited || !resp.ok {
+                    privacy_owned = false;
+                }
+                if let Ok(bytes) = serde_json::to_vec(&resp)
+                    && write_exact_frame(&mut stream, OP_PRIVACY_HEARTBEAT, &bytes).is_err()
+                {
+                    break;
+                }
+            }
+            other => {
+                tracing::warn!(
+                    conn_id,
+                    op = other,
+                    len = payload.len(),
+                    "helper IPC received unknown opcode; replying unsupported"
+                );
+                let resp = BoolResp {
+                    ok: false,
+                    message: Some(format!("unsupported_opcode:{other}")),
+                };
+                if let Ok(bytes) = serde_json::to_vec(&resp)
+                    && write_exact_frame(&mut stream, other, &bytes).is_err()
+                {
+                    break;
+                }
+            }
         }
     }
 
+    if privacy_owned {
+        handler.on_privacy_client_disconnected(conn_id);
+    }
     if registered_gui {
         handler.on_user_gui_disconnected();
     }
@@ -760,12 +854,13 @@ pub fn start_helper_ipc_server(
                         let _ = stream.set_nonblocking(false);
                         let h = Arc::clone(&handler);
                         let sf = Arc::clone(&stop_flag);
+                        let conn_id = NEXT_HELPER_CONN_ID.fetch_add(1, Ordering::Relaxed);
                         let slot_guard = ClientSlotGuard(Arc::clone(&active_clients));
                         if std::thread::Builder::new()
                             .name("kuku-helper-cli".into())
                             .spawn(move || {
                                 let _slot_guard = slot_guard;
-                                handle_helper_client(stream, &*h, &sf);
+                                handle_helper_client(stream, conn_id, &*h, &sf);
                             })
                             .is_err()
                         {
@@ -841,6 +936,8 @@ impl HelperClientSlot {
 static HELPER_CAPTURE_CLIENT: OnceLock<HelperClientSlot> = OnceLock::new();
 #[cfg(target_os = "linux")]
 static HELPER_CONTROL_CLIENT: OnceLock<HelperClientSlot> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static HELPER_PRIVACY_CLIENT: OnceLock<HelperClientSlot> = OnceLock::new();
 #[cfg(target_os = "linux")]
 static HELPER_AVAIL_CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
 
@@ -951,6 +1048,14 @@ fn with_control_helper_client<T>(
     f: impl FnOnce(&mut HelperClientConn) -> Result<T, String>,
 ) -> Option<T> {
     let slot = HELPER_CONTROL_CLIENT.get_or_init(HelperClientSlot::new);
+    with_helper_slot(slot, f)
+}
+
+#[cfg(target_os = "linux")]
+fn with_privacy_helper_client<T>(
+    f: impl FnOnce(&mut HelperClientConn) -> Result<T, String>,
+) -> Option<T> {
+    let slot = HELPER_PRIVACY_CLIENT.get_or_init(HelperClientSlot::new);
     with_helper_slot(slot, f)
 }
 
@@ -1124,6 +1229,34 @@ pub fn helper_release_all(held_buttons: u8) -> bool {
         Ok(resp.ok)
     })
     .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+pub fn helper_set_privacy_blackout(
+    enabled: bool,
+    grab_input: bool,
+    dim_backlight: bool,
+) -> Option<PrivacyBlackoutResp> {
+    with_privacy_helper_client(|conn| {
+        let req = SetPrivacyBlackoutReq {
+            enabled,
+            grab_input,
+            dim_backlight,
+        };
+        let bytes = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
+        write_exact_frame(&mut conn.stream, OP_SET_PRIVACY_BLACKOUT, &bytes)?;
+        let (_, resp_bytes) = read_exact_frame(&mut conn.stream)?;
+        serde_json::from_slice::<PrivacyBlackoutResp>(&resp_bytes).map_err(|e| e.to_string())
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn helper_privacy_heartbeat() -> Option<PrivacyBlackoutResp> {
+    with_privacy_helper_client(|conn| {
+        write_exact_frame(&mut conn.stream, OP_PRIVACY_HEARTBEAT, b"{}")?;
+        let (_, resp_bytes) = read_exact_frame(&mut conn.stream)?;
+        serde_json::from_slice::<PrivacyBlackoutResp>(&resp_bytes).map_err(|e| e.to_string())
+    })
 }
 
 #[cfg(test)]

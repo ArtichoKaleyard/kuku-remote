@@ -269,17 +269,27 @@ async fn sign_in_pioneer_account_inner(
             })
             .await?
         } else {
-            cli.login(&CloudLoginRequest {
-                email: clean.clone(),
-                password: clean_password,
-                device_id: state.device_id.clone(),
-                device_name,
-                os_platform: current_os_label().to_owned(),
-                node_kind,
-                apk_flavor: Some(active_apk_flavor()),
-                public_key_hex: pk_hex,
-            })
-            .await?
+            match cli
+                .login_mfa(&CloudLoginRequest {
+                    email: clean.clone(),
+                    password: clean_password,
+                    device_id: state.device_id.clone(),
+                    device_name,
+                    os_platform: current_os_label().to_owned(),
+                    node_kind,
+                    apk_flavor: Some(active_apk_flavor()),
+                    public_key_hex: pk_hex,
+                })
+                .await?
+            {
+                kuku_proto::cloud::CloudLoginOrMfaResponse::Authenticated(login_res) => *login_res,
+                kuku_proto::cloud::CloudLoginOrMfaResponse::MfaRequired(challenge) => {
+                    return Err(format!(
+                        "MFA_REQUIRED:{}",
+                        serde_json::to_string(&challenge).unwrap_or_default()
+                    ));
+                }
+            }
         };
 
         if kuku_remote::portable::is_portable_mode() {
@@ -1831,6 +1841,184 @@ pub fn remove_bookmark(
     Ok(list)
 }
 
+const MAX_DISCOVERED_LAN_HOSTS: usize = 256;
+
+fn normalize_lan_addr_key(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower
+        .strip_prefix("udp://")
+        .unwrap_or(&lower)
+        .trim()
+        .to_owned()
+}
+
+/// Caches `addr -> host_id` mappings from LAN discovery beacons (capped at 256 entries)
+/// so direct `connect_remote_host` attempts can resolve target `host_id`s without a bookmark.
+pub fn record_discovered_lan_peers(
+    state: &RemoteAppState,
+    peers: &[kuku_remote::DiscoveredPeer],
+) {
+    if peers.is_empty() {
+        return;
+    }
+    let Ok(mut map) = state.discovered_lan_hosts.write() else {
+        return;
+    };
+    let mut insert_bounded = |raw_addr: &str, host_id: &str| {
+        let key = normalize_lan_addr_key(raw_addr);
+        if key.is_empty() {
+            return;
+        }
+        if !map.contains_key(&key) {
+            while map.len() >= MAX_DISCOVERED_LAN_HOSTS {
+                let Some(evict) = map.keys().next().cloned() else {
+                    break;
+                };
+                map.remove(&evict);
+            }
+        }
+        map.insert(key, host_id.to_owned());
+    };
+    for peer in peers {
+        let hid = peer.beacon.host_id.trim();
+        if hid.is_empty() {
+            continue;
+        }
+        for cand in &peer.beacon.candidate_addrs {
+            insert_bounded(cand, hid);
+        }
+        insert_bounded(&peer.addr, hid);
+    }
+}
+
+/// Looks up a previously discovered LAN `host_id` by `ip:port` or `udp://ip:port`.
+pub fn lookup_discovered_lan_host_id(state: &RemoteAppState, addr: &str) -> Option<String> {
+    let key = normalize_lan_addr_key(addr);
+    if key.is_empty() {
+        return None;
+    }
+    state.discovered_lan_hosts.read().ok()?.get(&key).cloned()
+}
+
+/// Looks up a saved non-empty `security_pin` from `state.bookmarks` by `known_host_id`,
+/// `host_id`, normalized `peer_code`, or normalized `addr`/`endpoints`, returning `(host_id, pin)`.
+pub fn lookup_saved_bookmark_pin(
+    state: &RemoteAppState,
+    raw_target_or_addr: &str,
+    clean_peer_code: &str,
+    known_host_id: Option<&str>,
+) -> Option<(String, String)> {
+    let raw_trimmed = raw_target_or_addr.trim();
+    let known_hid = known_host_id.map(str::trim).filter(|s| !s.is_empty());
+    let addr_norm = normalize_lan_addr_key(raw_trimmed);
+    let bms = state.bookmarks.read().ok()?;
+
+    let pin_of = |b: &crate::SavedHostBookmark| -> Option<(String, String)> {
+        let pin = b
+            .security_pin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some((b.host_id.clone(), pin.to_owned()))
+    };
+
+    if let Some(hid) = known_hid
+        && let Some(found) = bms
+            .iter()
+            .find(|b| b.host_id.eq_ignore_ascii_case(hid) && pin_of(b).is_some())
+            .and_then(pin_of)
+    {
+        return Some(found);
+    }
+
+    if !raw_trimmed.is_empty()
+        && let Some(found) = bms
+            .iter()
+            .find(|b| b.host_id.eq_ignore_ascii_case(raw_trimmed) && pin_of(b).is_some())
+            .and_then(pin_of)
+    {
+        return Some(found);
+    }
+
+    if !clean_peer_code.is_empty()
+        && let Some(found) = bms
+            .iter()
+            .find(|b| {
+                (b.peer_code
+                    .as_deref()
+                    .map(kuku_proto::normalize_peer_code)
+                    .as_deref()
+                    == Some(clean_peer_code)
+                    || kuku_proto::derive_peer_code(&b.host_id) == clean_peer_code)
+                    && pin_of(b).is_some()
+            })
+            .and_then(pin_of)
+    {
+        return Some(found);
+    }
+
+    if !addr_norm.is_empty() {
+        let matches_addr = |cand: &str| -> bool {
+            let c = normalize_lan_addr_key(cand);
+            !c.is_empty() && c == addr_norm
+        };
+        if let Some(found) = bms
+            .iter()
+            .filter(|b| known_hid.is_none_or(|hid| b.host_id.eq_ignore_ascii_case(hid)))
+            .find(|b| {
+                (matches_addr(&b.addr) || b.endpoints.iter().any(|ep| matches_addr(&ep.addr)))
+                    && pin_of(b).is_some()
+            })
+            .and_then(pin_of)
+        {
+            return Some(found);
+        }
+    }
+
+    None
+}
+
+/// Clears and zeroizes a saved bookmark `security_pin` when it matches `failed_pin`
+/// (e.g. an expired dynamic token rejected with `invalid_pin_or_token`).
+pub fn clear_stale_bookmark_pin(
+    state: &RemoteAppState,
+    host_id: &str,
+    failed_pin: &str,
+) -> bool {
+    let clean_hid = host_id.trim();
+    let clean_failed = failed_pin.trim();
+    if clean_hid.is_empty() || clean_failed.is_empty() {
+        return false;
+    }
+    let now_ms = kuku_remote::now_epoch_ms().max(2);
+    let cleared_hid = {
+        let Ok(mut g) = state.bookmarks.write() else {
+            return false;
+        };
+        let Some(bm) = g.iter_mut().find(|b| {
+            b.host_id.eq_ignore_ascii_case(clean_hid)
+                && b.security_pin.as_deref().map(str::trim) == Some(clean_failed)
+        }) else {
+            return false;
+        };
+        if let Some(mut old_pin) = bm.security_pin.take() {
+            kuku_remote::zeroize_string(&mut old_pin);
+        }
+        bm.security_pin = None;
+        bm.updated_at_ms = now_ms;
+        bm.host_id.clone()
+    };
+    crate::piv_auth::record_bookmark_timestamp(state, &cleared_hid, now_ms);
+    if let Err(err) = crate::persist_bookmarks_in_state(state) {
+        tracing::warn!(
+            host_id = %cleared_hid,
+            error = %err,
+            "failed to persist bookmark after clearing stale PIN"
+        );
+    }
+    true
+}
+
 fn refresh_agent_self_hosted_enforced(state: &RemoteAppState, list: &[SelfHostedRelayNode]) {
     #[cfg(feature = "role-agent")]
     {
@@ -2772,6 +2960,11 @@ pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusVie
             guard_banner_mode: "lan_silent".to_owned(),
             mobile_guard_overlay_mode: "expanded".to_owned(),
             sensitive_app_privacy_shield: true,
+            allow_mic_uplink: false,
+            mic_uplink_supported: false,
+            mic_uplink_active: false,
+            mic_uplink_muted_by_host: false,
+            mic_uplink_controller_name: None,
             local_lan_ips: Vec::new(),
             allow_port_mapping: false,
             port_mapping_scope: "disabled".to_owned(),
@@ -3433,6 +3626,11 @@ pub fn stop_all_agent_sessions_inner(
             guard_banner_mode: "lan_silent".to_owned(),
             mobile_guard_overlay_mode: "expanded".to_owned(),
             sensitive_app_privacy_shield: true,
+            allow_mic_uplink: false,
+            mic_uplink_supported: false,
+            mic_uplink_active: false,
+            mic_uplink_muted_by_host: false,
+            mic_uplink_controller_name: None,
             local_lan_ips: Vec::new(),
             allow_port_mapping: false,
             port_mapping_scope: "disabled".to_owned(),
@@ -7473,6 +7671,180 @@ mod tests {
             acc.trust_mode = "temporary".into();
         }
         assert!(!super::cloud_session_needs_maintenance(&state));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lookup_saved_bookmark_pin_matches_peer_code_host_id_and_addr_and_skips_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-lookup-pin-test-{}-{}",
+            std::process::id(),
+            kuku_remote::now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+
+        {
+            let mut bms = state.bookmarks.write().unwrap();
+            bms.push(crate::SavedHostBookmark {
+                host_id: "kcremote-aabbccddeeff".to_owned(),
+                host_name: "Alpha".to_owned(),
+                addr: "192.168.10.20:17582".to_owned(),
+                security_pin: Some("  654321 ".to_owned()),
+                host_identity_pubkey_hex: None,
+                peer_code: Some("111 222 333".to_owned()),
+                updated_at_ms: 10,
+                endpoints: vec![crate::SavedHostEndpoint {
+                    addr: "udp://10.8.0.5:17582".to_owned(),
+                    scope: crate::SavedHostEndpointScope::OverlayMesh,
+                    last_ok_ms: 10,
+                }],
+            });
+            bms.push(crate::SavedHostBookmark {
+                host_id: "kcremote-000000000000".to_owned(),
+                host_name: "EmptyPin".to_owned(),
+                addr: "192.168.10.30:17582".to_owned(),
+                security_pin: Some("   ".to_owned()),
+                host_identity_pubkey_hex: None,
+                peer_code: Some("444555666".to_owned()),
+                updated_at_ms: 10,
+                endpoints: Vec::new(),
+            });
+        }
+
+        // Match by peer_code
+        assert_eq!(
+            super::lookup_saved_bookmark_pin(&state, "111 222 333", "111222333", None),
+            Some(("kcremote-aabbccddeeff".to_owned(), "654321".to_owned()))
+        );
+        // Match by derived peer_code even when peer_code field wasn't queried directly
+        let derived = kuku_proto::derive_peer_code("kcremote-aabbccddeeff");
+        assert_eq!(
+            super::lookup_saved_bookmark_pin(&state, &derived, &derived, None),
+            Some(("kcremote-aabbccddeeff".to_owned(), "654321".to_owned()))
+        );
+        // Match by host_id (case-insensitive)
+        assert_eq!(
+            super::lookup_saved_bookmark_pin(&state, "KCREMOTE-AABBCCDDEEFF", "", None),
+            Some(("kcremote-aabbccddeeff".to_owned(), "654321".to_owned()))
+        );
+        // Match by bare addr and udp:// addr
+        assert_eq!(
+            super::lookup_saved_bookmark_pin(&state, "udp://192.168.10.20:17582", "", None),
+            Some(("kcremote-aabbccddeeff".to_owned(), "654321".to_owned()))
+        );
+        assert_eq!(
+            super::lookup_saved_bookmark_pin(&state, "10.8.0.5:17582", "", None),
+            Some(("kcremote-aabbccddeeff".to_owned(), "654321".to_owned()))
+        );
+        // Empty/whitespace pin is skipped
+        assert_eq!(
+            super::lookup_saved_bookmark_pin(&state, "192.168.10.30:17582", "444555666", Some("kcremote-000000000000")),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_stale_bookmark_pin_clears_matching_and_preserves_mismatch() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-clear-pin-test-{}-{}",
+            std::process::id(),
+            kuku_remote::now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+
+        super::record_connected_host_bookmark(
+            &state,
+            "kcremote-stale-1",
+            "StaleHost",
+            "192.168.1.40:17582",
+            None,
+            Some("998877"),
+            None,
+        );
+
+        // Wrong failed_pin must preserve the saved PIN
+        assert!(!super::clear_stale_bookmark_pin(
+            &state,
+            "kcremote-stale-1",
+            "111111"
+        ));
+        assert_eq!(
+            super::list_bookmarks(&state)[0].security_pin.as_deref(),
+            Some("998877")
+        );
+
+        // Matching failed_pin clears it and persists None
+        assert!(super::clear_stale_bookmark_pin(
+            &state,
+            "kcremote-stale-1",
+            " 998877 "
+        ));
+        assert_eq!(super::list_bookmarks(&state)[0].security_pin, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovered_lan_peers_cache_normalizes_addrs_and_caps_at_256() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-lan-cache-test-{}-{}",
+            std::process::id(),
+            kuku_remote::now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+
+        let make_peer = |addr: &str, host_id: &str| kuku_remote::DiscoveredPeer {
+            addr: addr.to_owned(),
+            beacon: kuku_proto::LanDiscoveryBeacon {
+                protocol_version: 1,
+                host_id: host_id.to_owned(),
+                host_name: "LAN Peer".to_owned(),
+                platform: "macos".to_owned(),
+                krp_port: 17582,
+                requires_pin: false,
+                target_count: 1,
+                running_count: 1,
+                account_id_hint: None,
+                candidate_addrs: Vec::new(),
+            },
+        };
+
+        super::record_discovered_lan_peers(
+            &state,
+            &[
+                make_peer("UDP://192.168.1.99:17582 ", "kcremote-lan-99"),
+                make_peer("192.168.1.100:17582", "   "),
+            ],
+        );
+        assert_eq!(
+            super::lookup_discovered_lan_host_id(&state, "192.168.1.99:17582").as_deref(),
+            Some("kcremote-lan-99")
+        );
+        assert_eq!(
+            super::lookup_discovered_lan_host_id(&state, "udp://192.168.1.99:17582").as_deref(),
+            Some("kcremote-lan-99")
+        );
+        assert_eq!(
+            super::lookup_discovered_lan_host_id(&state, "192.168.1.100:17582"),
+            None
+        );
+
+        let mut many = Vec::with_capacity(280);
+        for i in 0..280u16 {
+            many.push(make_peer(
+                &format!("10.0.{}.{}:17582", i / 250, (i % 250) + 1),
+                &format!("kcremote-host-{i}"),
+            ));
+        }
+        super::record_discovered_lan_peers(&state, &many);
+        let len = state.discovered_lan_hosts.read().unwrap().len();
+        assert!(len <= 256, "discovered_lan_hosts must stay capped at 256, got {len}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

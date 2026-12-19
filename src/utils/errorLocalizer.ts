@@ -261,6 +261,9 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (raw.includes("TERM_VERIFY_FAILED")) {
     return t("terminal.errVerifyFailed");
   }
+  if (raw.includes("PRIVACY_BLACKOUT_WAYLAND_UNSUPPORTED")) {
+    return t("stage.errPrivacyBlackoutWaylandUnsupported");
+  }
   if (raw.includes("PLATFORM_CAP_UNSUPPORTED") || raw.includes("CAPABILITY_UNSUPPORTED")) {
     return t("terminal.errPlatformUnsupported");
   }

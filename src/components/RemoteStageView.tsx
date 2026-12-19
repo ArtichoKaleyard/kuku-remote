@@ -249,6 +249,12 @@ interface RemoteStageViewProps {
   onModifierHold?: (bit: number, held: boolean) => void;
   remoteAudioEnabled?: boolean;
   onToggleRemoteAudio?: () => void;
+  micUplinkActive?: boolean;
+  micUplinkSupported?: boolean;
+  micUplinkMode?: "continuous" | "push_to_talk";
+  onToggleMicUplink?: () => void;
+  onMicUplinkPttChange?: (pressed: boolean) => void;
+  onChangeMicUplinkMode?: (mode: "continuous" | "push_to_talk") => void;
   hostMuted?: boolean;
   onToggleHostMuted?: () => void;
   restoreSoundOnExit?: boolean;
@@ -901,6 +907,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onModifierHold,
     remoteAudioEnabled = true,
     onToggleRemoteAudio,
+    micUplinkActive = false,
+    micUplinkSupported,
+    micUplinkMode = "continuous",
+    onToggleMicUplink,
+    onMicUplinkPttChange,
+    onChangeMicUplinkMode,
     hostMuted = false,
     onToggleHostMuted,
     restoreSoundOnExit = true,
@@ -4369,6 +4381,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           portMappingActiveCount={portMappingActiveCount}
           remoteAudioEnabled={remoteAudioEnabled}
           onToggleRemoteAudio={onToggleRemoteAudio}
+          micUplinkActive={micUplinkActive}
+          micUplinkSupported={micUplinkSupported}
+          micUplinkMode={micUplinkMode}
+          onToggleMicUplink={onToggleMicUplink}
+          onMicUplinkPttChange={onMicUplinkPttChange}
+          onChangeMicUplinkMode={onChangeMicUplinkMode}
           hostMuted={hostMuted}
           onToggleHostMuted={onToggleHostMuted}
           blackoutEnabled={blackoutEnabled}

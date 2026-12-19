@@ -656,6 +656,40 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         }
                     }
 
+                    if st.mic_uplink_active {
+                        let who = st
+                            .mic_uplink_controller_name
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Remote");
+                        let cut_label = format!(
+                            "{} · {who}",
+                            lang.pick("切断远程麦克风", "Cut Remote Mic")
+                        );
+                        if ui.button(cut_label).danger().small().clicked() {
+                            let b = Arc::clone(&backend);
+                            state.spawn_backend(async move {
+                                b.agent_backend
+                                    .host_mute_mic_uplink_now(Some("lite_host_mute"));
+                                LiteMsg::HostStatus(Ok(ops::get_agent_host_status_inner(&b)))
+                            });
+                        }
+                    } else if st.mic_uplink_supported {
+                        let next_allow = !st.allow_mic_uplink;
+                        let allow_label = if st.allow_mic_uplink {
+                            lang.pick("允许远程麦克风: 开", "Remote Mic: On")
+                        } else {
+                            lang.pick("允许远程麦克风: 关", "Remote Mic: Off")
+                        };
+                        if ui.button(allow_label).outline().small().clicked() {
+                            let b = Arc::clone(&backend);
+                            state.spawn_backend(async move {
+                                b.agent_backend.set_allow_mic_uplink(next_allow);
+                                LiteMsg::HostStatus(Ok(ops::get_agent_host_status_inner(&b)))
+                            });
+                        }
+                    }
+
                     if !st.active_controllers.is_empty()
                         && ui
                             .button(lang.pick("断开全部主控", "Disconnect All"))

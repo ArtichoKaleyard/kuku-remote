@@ -928,8 +928,8 @@ pub async fn unlock_with_piv(
                     Ok(sig_bytes) => {
                         let host_label =
                             format!("KuKu 便携密钥 · {}", crate::detect_local_device_name());
-                        CloudClient::new(&eff_url)
-                            .piv_verify(&PivVerifyRequest {
+                        match CloudClient::new(&eff_url)
+                            .piv_verify_mfa(&PivVerifyRequest {
                                 challenge_id: ch.challenge_id,
                                 key_id: key_id.clone(),
                                 portable_device_id: portable_did.clone(),
@@ -941,6 +941,16 @@ pub async fn unlock_with_piv(
                                 trust_mode: DeviceTrustMode::PivPortable,
                             })
                             .await
+                        {
+                            Ok(kuku_proto::cloud::CloudLoginOrMfaResponse::Authenticated(resp)) => {
+                                Ok(*resp)
+                            }
+                            Ok(kuku_proto::cloud::CloudLoginOrMfaResponse::MfaRequired(mfa)) => {
+                                let json = serde_json::to_string(&mfa).unwrap_or_default();
+                                Err(format!("MFA_REQUIRED:{json}"))
+                            }
+                            Err(e) => Err(e),
+                        }
                     }
                     Err(e) => Err(e),
                 }
@@ -1113,6 +1123,12 @@ pub async fn unlock_with_piv(
             }
         }
         Err(offline_err) => {
+            if offline_err.starts_with("MFA_REQUIRED:") {
+                drop(pin_z);
+                drop(passphrase_z);
+                lock_and_zeroize(state, "需要完成 TOTP 双因素认证");
+                return Err(offline_err);
+            }
             // Allow offline / LAN-only unlock when local vault.enc was decrypted
             if unlocked_vmk.is_none() {
                 drop(pin_z);

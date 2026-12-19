@@ -3411,6 +3411,18 @@ fn capture_wayland_grim_full_desktop() -> Option<(u32, u32, Vec<u8>)> {
     parse_ppm_p6_to_rgba(&ppm).ok()
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn should_use_direct_root_drm_fallback(
+    captured_already: bool,
+    portal_unchanged: bool,
+    has_portal_frame: bool,
+    prelogin_mode: bool,
+    is_root_euid: bool,
+) -> bool {
+    !captured_already && !portal_unchanged && !has_portal_frame && !prelogin_mode && is_root_euid
+}
+
 #[cfg(target_os = "linux")]
 static ACTIVE_CAPTURE_USING_DRM: AtomicBool = AtomicBool::new(false);
 
@@ -3800,6 +3812,31 @@ fn linux_capture_worker_loop() {
                 using_wayland_grim = true;
                 ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
             }
+        }
+
+        if should_use_direct_root_drm_fallback(
+            captured_dims.is_some(),
+            portal_unchanged,
+            portal_arc_frame.is_some(),
+            prelogin_mode,
+            unsafe { libc::geteuid() == 0 },
+        ) && let Some(d) = crate::linux::drm_capture::capture_drm_monitor_into(
+            &mon,
+            max_short,
+            include_cursor,
+            &mut scratch_rgba,
+        ) {
+            static LOGGED_ROOT_DRM_FALLBACK: AtomicBool = AtomicBool::new(false);
+            if !LOGGED_ROOT_DRM_FALLBACK.swap(true, Ordering::Relaxed) {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "video.capture",
+                    "activated direct root DRM/KMS fallback in GUI mode",
+                );
+            }
+            captured_dims = Some(d);
+            already_scaled = true;
+            ACTIVE_CAPTURE_USING_DRM.store(true, Ordering::Release);
         }
 
         if let Some((out_w, out_h, candidate_arc)) = portal_arc_frame {
@@ -4192,6 +4229,10 @@ pub fn supports_host_cursor_cloak() -> bool {
 }
 
 pub fn startup_recover_host_cursor_cloak() {
+    #[cfg(target_os = "linux")]
+    if !cfg!(test) && !crate::linux_service::is_linux_prelogin_service_mode() {
+        crate::linux::privacy_curtain::mutter_gamma::recover_orphaned_mutter_gamma_on_startup();
+    }
     // XFixesHideCursor is automatically undone by the X server when the owning X11 Display*
     // connection closes on process exit/crash, so nothing lingers across restarts.
 }
@@ -8706,97 +8747,524 @@ pub fn inspect_ui_tree(
 }
 
 #[cfg(target_os = "linux")]
-static LINUX_DIMMED_OUTPUTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+static PRIVACY_EMERGENCY_EXITED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+type PrivacyEmergencyCallback = std::sync::Arc<dyn Fn() + Send + Sync + 'static>;
+
+#[cfg(target_os = "linux")]
+static PRIVACY_EMERGENCY_CALLBACK: OnceLock<Mutex<Option<PrivacyEmergencyCallback>>> =
+    OnceLock::new();
+
+#[cfg(target_os = "linux")]
+struct ActiveLinuxPrivacySession {
+    session_id: u64,
+    is_wayland: bool,
+    helper_engaged: bool,
+    prelogin_guard:
+        Option<std::sync::Arc<Mutex<crate::linux::privacy_curtain::LinuxPrivacyGuard>>>,
+    dimmed_x11_outputs: Vec<String>,
+    stop_flag: std::sync::Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+static NEXT_PRIVACY_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(target_os = "linux")]
+static LINUX_PRIVACY_RUNTIME: OnceLock<Mutex<Option<ActiveLinuxPrivacySession>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn clear_linux_privacy_runtime_if_session_matches(session_id: u64) {
+    if let Ok(mut g) = LINUX_PRIVACY_RUNTIME
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        && g.as_ref().is_some_and(|s| s.session_id == session_id)
+    {
+        *g = None;
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn register_privacy_emergency_exit_callback(
+    cb: std::sync::Arc<dyn Fn() + Send + Sync + 'static>,
+) {
+    let cell = PRIVACY_EMERGENCY_CALLBACK.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = cell.lock() {
+        *g = Some(cb);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn take_privacy_emergency_exited() -> bool {
+    PRIVACY_EMERGENCY_EXITED.swap(false, Ordering::AcqRel)
+}
+
+#[cfg(target_os = "linux")]
+fn fire_privacy_emergency_exit_callback() {
+    let cb = PRIVACY_EMERGENCY_CALLBACK
+        .get()
+        .and_then(|c| c.lock().ok().and_then(|g| g.clone()));
+    if let Some(f) = cb {
+        f();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn restore_x11_outputs(prev: Vec<String>) {
+    if !has_x11_env() {
+        return;
+    }
+    if !prev.is_empty() {
+        for name in prev {
+            let _ = Command::new("xrandr")
+                .args(["--output", &name, "--brightness", "1.0"])
+                .status();
+        }
+    } else if let Some(stdout) = run_command_stdout_bounded(
+        "xrandr",
+        &["--query"],
+        Duration::from_millis(900),
+        256 * 1024,
+    ) {
+        let txt = String::from_utf8_lossy(&stdout);
+        for line in txt.lines() {
+            if line.contains(" connected")
+                && let Some(name) = line.split_whitespace().next()
+            {
+                let _ = Command::new("xrandr")
+                    .args(["--output", name, "--brightness", "1.0"])
+                    .status();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn dim_x11_outputs() -> Vec<String> {
+    let mut dimmed = Vec::new();
+    if !has_x11_env() {
+        return dimmed;
+    }
+    if let Some(stdout) = run_command_stdout_bounded(
+        "xrandr",
+        &["--query"],
+        Duration::from_millis(900),
+        256 * 1024,
+    ) {
+        let txt = String::from_utf8_lossy(&stdout);
+        for line in txt.lines() {
+            if line.contains(" connected")
+                && let Some(name) = line.split_whitespace().next()
+                && Command::new("xrandr")
+                    .args(["--output", name, "--brightness", "0.0"])
+                    .status()
+                    .is_ok_and(|s| s.success())
+            {
+                dimmed.push(name.to_owned());
+            }
+        }
+    }
+    dimmed
+}
+
+#[cfg(target_os = "linux")]
+fn teardown_linux_privacy_session(restore_x11_when_empty: bool) {
+    let taken = LINUX_PRIVACY_RUNTIME
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    if let Some(mut sess) = taken {
+        sess.stop_flag.store(true, Ordering::Release);
+        if let Some(jh) = sess.worker.take() {
+            let _ = jh.join();
+        }
+        let had_prelogin_guard = sess.prelogin_guard.is_some();
+        if let Some(pg) = sess.prelogin_guard.take()
+            && let Ok(mut guard) = pg.lock()
+        {
+            guard.release_now();
+        }
+        if sess.helper_engaged && !crate::linux_service::is_linux_prelogin_service_mode() {
+            let _ = crate::linux::helper_ipc::helper_set_privacy_blackout(false, false, false);
+        }
+        if !sess.is_wayland && !had_prelogin_guard {
+            restore_x11_outputs(sess.dimmed_x11_outputs);
+        }
+    } else if restore_x11_when_empty
+        && !is_wayland_session()
+        && !crate::linux_service::is_linux_prelogin_service_mode()
+    {
+        restore_x11_outputs(Vec::new());
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sleep_interruptible(stop_flag: &AtomicBool, total_ms: u64) -> bool {
+    let mut elapsed = 0u64;
+    while elapsed < total_ms {
+        if stop_flag.load(Ordering::Acquire) {
+            return true;
+        }
+        let step = (total_ms - elapsed).min(100);
+        std::thread::sleep(Duration::from_millis(step));
+        elapsed += step;
+    }
+    stop_flag.load(Ordering::Acquire)
+}
+
+#[cfg(target_os = "linux")]
+pub fn shutdown_for_process_exit() {
+    teardown_linux_privacy_session(false);
+    super::set_blackout_cursor_cloak(false);
+}
 
 #[cfg(any(target_os = "linux", test))]
-pub fn check_linux_privacy_blackout_support(enabled: bool, is_wayland: bool) -> Result<(), String> {
-    if enabled && is_wayland {
-        return Err("CAPABILITY_UNSUPPORTED: Linux Wayland 桌面暂不支持隐私防窥屏（XWayland 下无法通过 xrandr 屏蔽物理显示器输出）".to_owned());
+pub fn check_linux_privacy_blackout_support(
+    enabled: bool,
+    is_wayland: bool,
+    mutter_gamma_ok: bool,
+    helper_backlight_ok: bool,
+) -> Result<(), String> {
+    if enabled && is_wayland && !mutter_gamma_ok && !helper_backlight_ok {
+        return Err(crate::linux::privacy_curtain::format_wayland_unsupported_error(
+            "当前 Wayland 合成器不支持 Mutter DisplayConfig Gamma LUT 调暗，且未检测到 Root Helper 可控背光 (/sys/class/backlight/*)",
+        ));
     }
     Ok(())
 }
 
-/// Linux X11 Privacy Screen Blackout via hardware CRTC LUT brightness (`xrandr --brightness 0.0`):
-/// Dims physical connected outputs to pure black while keeping the X11 framebuffer 100% visible
-/// to remote capture and mouse/keyboard input completely unaffected.
+/// Linux Real Privacy Curtain (`Issue #48`):
+/// - On GNOME/Mutter Wayland: Layer 1 CRTC gamma LUT blackout via `org.gnome.Mutter.DisplayConfig`
+///   (keeping PipeWire `ScreenCast` & DRM `GETFB2` alive, periodically re-asserted against `gsd-color`)
+///   + Layer 2 Root Helper backlight off (`/sys/class/backlight/*`) and `evdev` `EVIOCGRAB` input lock.
+/// - On X11: `xrandr --brightness 0.0` + Layer 2 Root Helper `evdev` input lock if connected.
 pub fn set_privacy_blackout(enabled: bool) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         if cfg!(test) {
             return Ok(());
         }
+        if !enabled {
+            teardown_linux_privacy_session(true);
+            PRIVACY_EMERGENCY_EXITED.store(false, Ordering::Release);
+            return Ok(());
+        }
+
+        // Tear down any previous active curtain cleanly before re-enabling.
+        teardown_linux_privacy_session(false);
+        PRIVACY_EMERGENCY_EXITED.store(false, Ordering::Release);
+
         let wayland = is_wayland_session();
-        if let Err(err) = check_linux_privacy_blackout_support(enabled, wayland) {
-            super::set_blackout_cursor_cloak(false);
-            return Err(err);
-        }
-        if !enabled && wayland {
-            return Ok(());
-        }
-        if !has_x11_env() {
-            if enabled {
+        let is_prelogin = crate::linux_service::is_linux_prelogin_service_mode();
+
+        // Pre-login service mode runs as root without a user desktop session D-Bus:
+        // engage LinuxPrivacyGuard directly instead of silently succeeding.
+        if is_prelogin {
+            let mut guard = crate::linux::privacy_curtain::LinuxPrivacyGuard::new();
+            let resp = guard.enable(true, true);
+            if !resp.backlight_dimmed {
+                guard.release_now();
                 super::set_blackout_cursor_cloak(false);
+                return Err(
+                    crate::linux::privacy_curtain::format_wayland_unsupported_error(
+                        resp.message.as_deref().unwrap_or(
+                            "no controllable /sys/class/backlight found in pre-login service mode",
+                        ),
+                    ),
+                );
+            }
+            let session_id = NEXT_PRIVACY_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+            let shared_guard = std::sync::Arc::new(Mutex::new(guard));
+            let worker_guard = std::sync::Arc::clone(&shared_guard);
+            let stop_flag = std::sync::Arc::new(AtomicBool::new(false));
+            let thread_stop = std::sync::Arc::clone(&stop_flag);
+            let worker = match std::thread::Builder::new()
+                .name("kuku-linux-privacy-hb".into())
+                .spawn(move || {
+                    let mut emergency_triggered = false;
+                    while !sleep_interruptible(
+                        &thread_stop,
+                        crate::linux::privacy_curtain::PRIVACY_HEARTBEAT_INTERVAL_MS,
+                    ) {
+                        let hb = worker_guard.lock().ok().map(|g| g.heartbeat());
+                        match hb {
+                            Some(r) if r.emergency_exited => {
+                                emergency_triggered = true;
+                                break;
+                            }
+                            Some(r) if r.ok => {}
+                            _ => {
+                                emergency_triggered = true;
+                                break;
+                            }
+                        }
+                    }
+                    if let Ok(mut g) = worker_guard.lock() {
+                        g.release_now();
+                    }
+                    if emergency_triggered {
+                        clear_linux_privacy_runtime_if_session_matches(session_id);
+                        PRIVACY_EMERGENCY_EXITED.store(true, Ordering::Release);
+                        super::set_blackout_cursor_cloak(false);
+                        fire_privacy_emergency_exit_callback();
+                    }
+                }) {
+                Ok(jh) => jh,
+                Err(e) => {
+                    if let Ok(mut g) = shared_guard.lock() {
+                        g.release_now();
+                    }
+                    super::set_blackout_cursor_cloak(false);
+                    return Err(format!("failed to spawn privacy heartbeat thread: {e}"));
+                }
+            };
+            if let Ok(mut g) = LINUX_PRIVACY_RUNTIME
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+            {
+                *g = Some(ActiveLinuxPrivacySession {
+                    session_id,
+                    is_wayland: wayland,
+                    helper_engaged: false,
+                    prelogin_guard: Some(shared_guard),
+                    dimmed_x11_outputs: Vec::new(),
+                    stop_flag,
+                    worker: Some(worker),
+                });
             }
             return Ok(());
         }
-        if enabled && list_monitors().is_empty() {
+
+        if wayland {
+            // Layer 1: GNOME/Mutter DisplayConfig CRTC gamma blackout.
+            let mut mutter_guard =
+                crate::linux::privacy_curtain::mutter_gamma::MutterGammaGuard::default();
+            let mutter_res = mutter_guard.save_and_blackout();
+            let mutter_ok = mutter_res.is_ok();
+
+            // Layer 2: Root Helper backlight off + evdev EVIOCGRAB local input lock.
+            let helper_resp =
+                crate::linux::helper_ipc::helper_set_privacy_blackout(true, true, true);
+            let backlight_dimmed = helper_resp.as_ref().is_some_and(|r| r.backlight_dimmed);
+            let helper_engaged = helper_resp
+                .as_ref()
+                .is_some_and(|r| r.ok || r.input_locked || r.backlight_dimmed);
+
+            if let Err(err) = check_linux_privacy_blackout_support(
+                true,
+                true,
+                mutter_ok,
+                backlight_dimmed,
+            ) {
+                if helper_engaged {
+                    let _ =
+                        crate::linux::helper_ipc::helper_set_privacy_blackout(false, false, false);
+                }
+                mutter_guard.restore();
+                super::set_blackout_cursor_cloak(false);
+                let mut detail_parts = Vec::new();
+                if let Err(m_err) = mutter_res {
+                    detail_parts.push(m_err);
+                }
+                match helper_resp.and_then(|r| r.message) {
+                    Some(h_msg) => detail_parts.push(format!("helper: {h_msg}")),
+                    None if !backlight_dimmed => {
+                        detail_parts.push("no helper backlight control available".to_owned());
+                    }
+                    None => {}
+                }
+                let detail = if detail_parts.is_empty() {
+                    err
+                } else {
+                    crate::linux::privacy_curtain::format_wayland_unsupported_error(
+                        &detail_parts.join(" | "),
+                    )
+                };
+                return Err(detail);
+            }
+
+            let session_id = NEXT_PRIVACY_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+            let stop_flag = std::sync::Arc::new(AtomicBool::new(false));
+            let thread_stop = std::sync::Arc::clone(&stop_flag);
+            let worker = match std::thread::Builder::new()
+                .name("kuku-linux-privacy-hb".into())
+                .spawn(move || {
+                    let mut emergency_triggered = false;
+                    let mut consecutive_hb_failures: u32 = 0;
+                    let mut layer2_lost = false;
+                    while !sleep_interruptible(
+                        &thread_stop,
+                        crate::linux::privacy_curtain::PRIVACY_HEARTBEAT_INTERVAL_MS,
+                    ) {
+                        if helper_engaged && !layer2_lost {
+                            match crate::linux::helper_ipc::helper_privacy_heartbeat() {
+                                Some(hb) if hb.emergency_exited => {
+                                    emergency_triggered = true;
+                                    break;
+                                }
+                                Some(hb) if hb.ok => {
+                                    consecutive_hb_failures = 0;
+                                }
+                                _ => {
+                                    consecutive_hb_failures += 1;
+                                    if consecutive_hb_failures >= 2 {
+                                        if !mutter_guard.has_saved() {
+                                            tracing::warn!(
+                                                consecutive_hb_failures,
+                                                "Privacy helper heartbeat failed twice in Wayland backlight-only mode; exiting privacy curtain"
+                                            );
+                                            emergency_triggered = true;
+                                            break;
+                                        }
+                                        layer2_lost = true;
+                                        tracing::warn!(
+                                            consecutive_hb_failures,
+                                            "Privacy helper Layer 2 lost; keeping Mutter Layer 1 gamma curtain active"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        if mutter_guard.has_saved()
+                            && let Err(e) = mutter_guard.reassert_blackout()
+                        {
+                            tracing::debug!(error = %e, "Mutter gamma reassert transient error");
+                        }
+                    }
+
+                    // Always restore Mutter gamma ramps before leaving thread.
+                    mutter_guard.restore();
+                    if emergency_triggered {
+                        let _ = crate::linux::helper_ipc::helper_set_privacy_blackout(
+                            false, false, false,
+                        );
+                        clear_linux_privacy_runtime_if_session_matches(session_id);
+                        PRIVACY_EMERGENCY_EXITED.store(true, Ordering::Release);
+                        super::set_blackout_cursor_cloak(false);
+                        fire_privacy_emergency_exit_callback();
+                    }
+                }) {
+                Ok(jh) => jh,
+                Err(e) => {
+                    // `mutter_guard` was moved into the closure and dropped, triggering `Drop::drop` restore.
+                    if helper_engaged {
+                        let _ = crate::linux::helper_ipc::helper_set_privacy_blackout(
+                            false, false, false,
+                        );
+                    }
+                    super::set_blackout_cursor_cloak(false);
+                    return Err(format!("failed to spawn privacy heartbeat thread: {e}"));
+                }
+            };
+
+            if let Ok(mut g) = LINUX_PRIVACY_RUNTIME
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+            {
+                *g = Some(ActiveLinuxPrivacySession {
+                    session_id,
+                    is_wayland: true,
+                    helper_engaged,
+                    prelogin_guard: None,
+                    dimmed_x11_outputs: Vec::new(),
+                    stop_flag,
+                    worker: Some(worker),
+                });
+            }
+            return Ok(());
+        }
+
+        // X11 path: xrandr --brightness 0.0 + optional Root Helper evdev lock & heartbeat.
+        if !has_x11_env() {
             super::set_blackout_cursor_cloak(false);
             return Ok(());
         }
-        let store = LINUX_DIMMED_OUTPUTS.get_or_init(|| Mutex::new(Vec::new()));
-        if enabled {
-            let mut dimmed = Vec::new();
-            if let Some(stdout) = run_command_stdout_bounded(
-                "xrandr",
-                &["--query"],
-                Duration::from_millis(900),
-                256 * 1024,
-            ) {
-                let txt = String::from_utf8_lossy(&stdout);
-                for line in txt.lines() {
-                    if line.contains(" connected")
-                        && let Some(name) = line.split_whitespace().next()
-                        && Command::new("xrandr")
-                            .args(["--output", name, "--brightness", "0.0"])
-                            .status()
-                            .is_ok_and(|s| s.success())
-                    {
-                        dimmed.push(name.to_owned());
+        if list_monitors().is_empty() {
+            super::set_blackout_cursor_cloak(false);
+            return Ok(());
+        }
+        let dimmed = dim_x11_outputs();
+        let helper_resp = crate::linux::helper_ipc::helper_set_privacy_blackout(true, true, true);
+        let helper_engaged = helper_resp
+            .as_ref()
+            .is_some_and(|r| r.ok || r.input_locked || r.backlight_dimmed);
+
+        let session_id = NEXT_PRIVACY_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        let stop_flag = std::sync::Arc::new(AtomicBool::new(false));
+        let worker = if helper_engaged {
+            let thread_stop = std::sync::Arc::clone(&stop_flag);
+            let outputs_for_escape = dimmed.clone();
+            match std::thread::Builder::new()
+                .name("kuku-linux-privacy-hb".into())
+                .spawn(move || {
+                    let mut emergency_triggered = false;
+                    let mut consecutive_hb_failures: u32 = 0;
+                    let mut layer2_lost = false;
+                    while !sleep_interruptible(
+                        &thread_stop,
+                        crate::linux::privacy_curtain::PRIVACY_HEARTBEAT_INTERVAL_MS,
+                    ) {
+                        if !layer2_lost {
+                            match crate::linux::helper_ipc::helper_privacy_heartbeat() {
+                                Some(hb) if hb.emergency_exited => {
+                                    emergency_triggered = true;
+                                    break;
+                                }
+                                Some(hb) if hb.ok => {
+                                    consecutive_hb_failures = 0;
+                                }
+                                _ => {
+                                    consecutive_hb_failures += 1;
+                                    if consecutive_hb_failures >= 2 {
+                                        layer2_lost = true;
+                                        tracing::warn!(
+                                            consecutive_hb_failures,
+                                            "Privacy helper Layer 2 lost on X11; keeping xrandr curtain active"
+                                        );
+                                    }
+                                }
+                            }
+                        }
                     }
+                    if emergency_triggered {
+                        let _ = crate::linux::helper_ipc::helper_set_privacy_blackout(
+                            false, false, false,
+                        );
+                        restore_x11_outputs(outputs_for_escape);
+                        clear_linux_privacy_runtime_if_session_matches(session_id);
+                        PRIVACY_EMERGENCY_EXITED.store(true, Ordering::Release);
+                        super::set_blackout_cursor_cloak(false);
+                        fire_privacy_emergency_exit_callback();
+                    }
+                }) {
+                Ok(jh) => Some(jh),
+                Err(e) => {
+                    let _ =
+                        crate::linux::helper_ipc::helper_set_privacy_blackout(false, false, false);
+                    restore_x11_outputs(dimmed);
+                    super::set_blackout_cursor_cloak(false);
+                    return Err(format!("failed to spawn privacy heartbeat thread: {e}"));
                 }
-            }
-            if let Ok(mut g) = store.lock() {
-                *g = dimmed;
             }
         } else {
-            let prev = store
-                .lock()
-                .ok()
-                .map(|mut g| std::mem::take(&mut *g))
-                .unwrap_or_default();
-            if !prev.is_empty() {
-                for name in prev {
-                    let _ = Command::new("xrandr")
-                        .args(["--output", &name, "--brightness", "1.0"])
-                        .status();
-                }
-            } else if let Some(stdout) = run_command_stdout_bounded(
-                "xrandr",
-                &["--query"],
-                Duration::from_millis(900),
-                256 * 1024,
-            ) {
-                let txt = String::from_utf8_lossy(&stdout);
-                for line in txt.lines() {
-                    if line.contains(" connected")
-                        && let Some(name) = line.split_whitespace().next()
-                    {
-                        let _ = Command::new("xrandr")
-                            .args(["--output", name, "--brightness", "1.0"])
-                            .status();
-                    }
-                }
-            }
+            None
+        };
+
+        if let Ok(mut g) = LINUX_PRIVACY_RUNTIME
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+        {
+            *g = Some(ActiveLinuxPrivacySession {
+                session_id,
+                is_wayland: false,
+                helper_engaged,
+                prelogin_guard: None,
+                dimmed_x11_outputs: dimmed,
+                stop_flag,
+                worker,
+            });
         }
         Ok(())
     }
@@ -9186,12 +9654,15 @@ DP-2 disconnected (normal left inverted right x axis y axis)
     }
 
     #[test]
-    fn linux_privacy_blackout_rejects_wayland_enable_and_allows_disable_or_x11() {
-        let err = check_linux_privacy_blackout_support(true, true).unwrap_err();
-        assert!(err.starts_with("CAPABILITY_UNSUPPORTED:"));
-        assert!(check_linux_privacy_blackout_support(false, true).is_ok());
-        assert!(check_linux_privacy_blackout_support(true, false).is_ok());
-        assert!(check_linux_privacy_blackout_support(false, false).is_ok());
+    fn linux_privacy_blackout_requires_real_layer_on_wayland_and_allows_x11_or_disable() {
+        let err = check_linux_privacy_blackout_support(true, true, false, false).unwrap_err();
+        assert!(err.starts_with("PRIVACY_BLACKOUT_WAYLAND_UNSUPPORTED:"));
+        assert!(check_linux_privacy_blackout_support(true, true, true, false).is_ok());
+        assert!(check_linux_privacy_blackout_support(true, true, false, true).is_ok());
+        assert!(check_linux_privacy_blackout_support(true, true, true, true).is_ok());
+        assert!(check_linux_privacy_blackout_support(false, true, false, false).is_ok());
+        assert!(check_linux_privacy_blackout_support(true, false, false, false).is_ok());
+        assert!(check_linux_privacy_blackout_support(false, false, false, false).is_ok());
     }
 
     #[test]
@@ -9226,5 +9697,15 @@ DP-2 disconnected (normal left inverted right x axis y axis)
         ));
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn direct_root_drm_fallback_triggers_only_when_gui_root_capture_yields_no_frames() {
+        assert!(should_use_direct_root_drm_fallback(false, false, false, false, true));
+        assert!(!should_use_direct_root_drm_fallback(true, false, false, false, true));
+        assert!(!should_use_direct_root_drm_fallback(false, true, false, false, true));
+        assert!(!should_use_direct_root_drm_fallback(false, false, true, false, true));
+        assert!(!should_use_direct_root_drm_fallback(false, false, false, true, true));
+        assert!(!should_use_direct_root_drm_fallback(false, false, false, false, false));
     }
 }
