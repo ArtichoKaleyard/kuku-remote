@@ -315,6 +315,16 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     return list.length > 0 ? list : ["zsh", "bash", "sh"];
   }, [envInfo, target.capabilities.terminal]);
 
+  const isLinuxHost = useMemo(
+    () =>
+      /linux/i.test(host.host_platform || "") ||
+      target.capabilities.node_kind === "linux_desktop" ||
+      target.capabilities.node_kind === "linux_server",
+    [host.host_platform, target.capabilities.node_kind]
+  );
+  const isLinuxHostRef = useRef(isLinuxHost);
+  isLinuxHostRef.current = isLinuxHost;
+
   const supportsScreenStage = useMemo(
     () =>
       !isSshMode &&
@@ -625,7 +635,11 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         return;
       }
       setHintErrorMsg(
-        lastErr ? localizeRemoteError(lastErr, tRef.current) : tRef.current("terminal.openFailed")
+        lastErr
+          ? isLinuxHostRef.current && String(lastErr).includes("HOST_SCREEN_LOCKED")
+            ? tRef.current("terminal.errHostScreenLockedLinux")
+            : localizeRemoteError(lastErr, tRef.current)
+          : tRef.current("terminal.openFailed")
       );
       setLifecycleStage("hint");
     },
@@ -686,7 +700,9 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           if (!env.ready) {
             setHintErrorMsg(
               env.hint
-                ? localizeRemoteError(env.hint, tRef.current)
+                ? isLinuxHostRef.current && String(env.hint).includes("HOST_SCREEN_LOCKED")
+                  ? tRef.current("terminal.errHostScreenLockedLinux")
+                  : localizeRemoteError(env.hint, tRef.current)
                 : tRef.current("terminal.errTerminalDisabled")
             );
             setLifecycleStage("hint");
@@ -700,7 +716,11 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         await connectOrAttachSessionsRef.current(() => cancelled);
       } catch (err) {
         if (!cancelled) {
-          setHintErrorMsg(localizeRemoteError(err, tRef.current));
+          setHintErrorMsg(
+            isLinuxHostRef.current && String(err).includes("HOST_SCREEN_LOCKED")
+              ? tRef.current("terminal.errHostScreenLockedLinux")
+              : localizeRemoteError(err, tRef.current)
+          );
           setLifecycleStage("hint");
         }
       }
@@ -761,14 +781,22 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         setEnvInfo((prev) => (prev ? { ...prev, access_verified: true } : prev));
         await connectOrAttachSessions();
       } else {
-        setUnlockErrorMsg(localizeRemoteError(res.message, t));
+        setUnlockErrorMsg(
+          isLinuxHost && String(res.message).includes("TERM_VERIFY_FAILED")
+            ? t("terminal.errVerifyFailedLinux")
+            : localizeRemoteError(res.message, t)
+        );
       }
     } catch (err) {
-      setUnlockErrorMsg(localizeRemoteError(err, t));
+      setUnlockErrorMsg(
+        isLinuxHost && String(err).includes("TERM_VERIFY_FAILED")
+          ? t("terminal.errVerifyFailedLinux")
+          : localizeRemoteError(err, t)
+      );
     } finally {
       setUnlockBusy(false);
     }
-  }, [connectOrAttachSessions, host.host_id, t, target.id, unlockBusy, unlockPassword]);
+  }, [connectOrAttachSessions, host.host_id, isLinuxHost, t, target.id, unlockBusy, unlockPassword]);
 
   const handleOpenLocalCoView = useCallback(async () => {
     if (!activeTermId || coViewBusy) return;
@@ -1512,7 +1540,9 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           </div>
           <CardDescription id="ku-terminal-gate-hint" role={verifying ? "status" : "alert"} className="leading-relaxed">
             {verifying
-              ? (unlockAutoTrying ? t("terminal.unlockAutoTrying") : t("terminal.unlockCardDesc"))
+              ? (unlockAutoTrying
+                  ? t("terminal.unlockAutoTrying")
+                  : t(isLinuxHost ? "terminal.unlockCardDescLinux" : "terminal.unlockCardDesc"))
               : (hintErrorMsg || t("terminal.openFailed"))}
           </CardDescription>
           {verifying && !unlockAutoTrying && (
@@ -1525,8 +1555,8 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
                 onKeyDown={(ev) => {
                   if (ev.key === "Enter") void handleSubmitUnlockVerify();
                 }}
-                placeholder={t("terminal.unlockInputPlaceholder")}
-                aria-label={t("terminal.unlockInputPlaceholder")}
+                placeholder={t(isLinuxHost ? "terminal.unlockInputPlaceholderLinux" : "terminal.unlockInputPlaceholder")}
+                aria-label={t(isLinuxHost ? "terminal.unlockInputPlaceholderLinux" : "terminal.unlockInputPlaceholder")}
                 aria-describedby="ku-terminal-gate-hint"
                 aria-invalid={Boolean(unlockErrorMsg)}
               />

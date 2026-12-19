@@ -1,0 +1,20 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+  configure)
+    UNIT="/etc/systemd/system/kuku-remote.service"
+    if [ -f "$UNIT" ] && command -v systemctl >/dev/null 2>&1; then
+      if ! grep -q "plymouth-quit-wait.service" "$UNIT" 2>/dev/null; then
+        sed -i.bak -E 's|^After=network-online\.target systemd-logind\.service display-manager\.service$|After=network-online.target systemd-logind.service display-manager.service plymouth-quit.service plymouth-quit-wait.service|' "$UNIT" 2>/dev/null || true
+        rm -f "${UNIT}.bak" 2>/dev/null || true
+      fi
+      systemctl daemon-reload >/dev/null 2>&1 || true
+      if systemctl is-active --quiet kuku-remote.service 2>/dev/null || systemctl is-enabled --quiet kuku-remote.service 2>/dev/null; then
+        systemctl try-restart kuku-remote.service >/dev/null 2>&1 || true
+      fi
+    fi
+    ;;
+esac
+
+exit 0

@@ -159,11 +159,30 @@ fn write_state(data_dir: &Path, state: &PersistedPortalState) -> Result<(), Stri
     atomic_write_string(&state_path(data_dir), &json)
 }
 
+fn find_fallback_uid_key(entries: &HashMap<String, PortalTokenEntry>, key: &str) -> Option<String> {
+    let uid_prefix = key.strip_suffix(":generic")?;
+    let prefix = format!("{uid_prefix}:");
+    entries
+        .iter()
+        .filter(|(k, e)| {
+            k.starts_with(&prefix)
+                && *k != key
+                && !e.sealed_restore_token.trim().is_empty()
+        })
+        .max_by_key(|(_, e)| e.updated_at_ms)
+        .map(|(k, _)| k.clone())
+}
+
 /// Loads `(restore_token, is_combined_mode)` for `key` if persisted.
+/// When `key` falls back to `uid:<uid>:generic` (stripped `XDG_CURRENT_DESKTOP`),
+/// falls back to the most recently updated non-empty entry for the same `uid`.
 pub fn load_restore_token(data_dir: &Path, key: &str) -> Option<(String, bool)> {
     if kuku_remote::portable::is_read_only_portable() {
         let g = ram_tokens().lock().ok()?;
-        let entry = g.get(key)?;
+        let entry = g.get(key).or_else(|| {
+            let fk = find_fallback_uid_key(&g, key)?;
+            g.get(&fk)
+        })?;
         let token = entry.sealed_restore_token.clone();
         if token.is_empty() {
             return None;
@@ -173,7 +192,10 @@ pub fn load_restore_token(data_dir: &Path, key: &str) -> Option<(String, bool)> 
 
     let _io_guard = state_io_lock().lock();
     let state = read_state(data_dir);
-    let entry = state.entries.get(key)?;
+    let entry = state.entries.get(key).or_else(|| {
+        let fk = find_fallback_uid_key(&state.entries, key)?;
+        state.entries.get(&fk)
+    })?;
     let (plain, _was_clear) = open_pin(data_dir, &entry.sealed_restore_token).ok()?;
     let trimmed = plain.trim();
     if trimmed.is_empty() {
@@ -182,13 +204,20 @@ pub fn load_restore_token(data_dir: &Path, key: &str) -> Option<(String, bool)> 
     Some((trimmed.to_owned(), entry.mode == "combined"))
 }
 
-/// Returns `true` if a non-empty `restore_token` is persisted for `key`.
+/// Returns `true` if a non-empty `restore_token` is persisted for `key` (or same-UID fallback
+/// when `key` is `uid:<uid>:generic`).
 pub fn has_saved_restore_token(data_dir: &Path, key: &str) -> bool {
     if kuku_remote::portable::is_read_only_portable() {
         return ram_tokens()
             .lock()
             .ok()
-            .and_then(|g| g.get(key).map(|e| !e.sealed_restore_token.is_empty()))
+            .and_then(|g| {
+                let entry = g.get(key).or_else(|| {
+                    let fk = find_fallback_uid_key(&g, key)?;
+                    g.get(&fk)
+                })?;
+                Some(!entry.sealed_restore_token.trim().is_empty())
+            })
             .unwrap_or(false);
     }
     if let Ok(g) = token_presence_cache().lock()
@@ -203,6 +232,10 @@ pub fn has_saved_restore_token(data_dir: &Path, key: &str) -> bool {
     let present = state
         .entries
         .get(key)
+        .or_else(|| {
+            let fk = find_fallback_uid_key(&state.entries, key)?;
+            state.entries.get(&fk)
+        })
         .is_some_and(|e| !e.sealed_restore_token.trim().is_empty());
     update_presence_cache(data_dir, key, present);
     present
@@ -357,6 +390,26 @@ mod tests {
         save_restore_token(&dir, key, "combined", "tok-3").expect("save 3");
         clear_all_restore_tokens(&dir).expect("clear all");
         assert!(!dir.join(PORTAL_STATE_FILE).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generic_key_falls_back_only_to_same_uid() {
+        let dir = temp_dir("generic_fb");
+        save_restore_token(&dir, "uid:1000:gnome", "combined", "tok-uid-1000")
+            .expect("save gnome");
+        save_restore_token(&dir, "uid:1001:kde", "combined", "tok-uid-1001")
+            .expect("save other uid");
+
+        assert!(has_saved_restore_token(&dir, "uid:1000:generic"));
+        let (tok, combined) =
+            load_restore_token(&dir, "uid:1000:generic").expect("fallback load 1000");
+        assert_eq!(tok, "tok-uid-1000");
+        assert!(combined);
+
+        assert!(!has_saved_restore_token(&dir, "uid:2000:generic"));
+        assert!(load_restore_token(&dir, "uid:2000:generic").is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

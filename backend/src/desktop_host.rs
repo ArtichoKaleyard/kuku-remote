@@ -2458,6 +2458,17 @@ pub fn request_screen_capture_tcc_once() {
     }
 }
 
+pub fn pause_capture_on_disconnect() {
+    #[cfg(target_os = "linux")]
+    {
+        platform::pause_capture_on_disconnect();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        stop_capture();
+    }
+}
+
 pub fn shutdown_linux_portal_session() {
     #[cfg(target_os = "linux")]
     {

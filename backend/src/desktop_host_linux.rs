@@ -2538,9 +2538,30 @@ pub fn core_capture_input_permissions() -> (bool, bool) {
 }
 
 #[cfg(target_os = "linux")]
+static HELPER_DRM_SCREEN_CACHE: OnceLock<Mutex<(Instant, bool)>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn helper_has_screen_capture_ready() -> bool {
+    let cell = HELPER_DRM_SCREEN_CACHE
+        .get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(60), false)));
+    if let Ok(g) = cell.lock()
+        && g.0.elapsed() < Duration::from_secs(3)
+    {
+        return g.1;
+    }
+    let ready = crate::linux::helper_ipc::helper_list_drm_monitors()
+        .is_some_and(|resp| resp.probe.active_crtcs > 0 || !resp.monitors.is_empty());
+    if let Ok(mut g) = cell.lock() {
+        *g = (Instant::now(), ready);
+    }
+    ready
+}
+
+#[cfg(target_os = "linux")]
 fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatus {
     let prelogin = crate::linux_service::is_linux_prelogin_service_mode();
     let helper_ok = !prelogin && crate::linux::helper_ipc::is_helper_connected_or_available();
+    let helper_screen_ok = helper_ok && helper_has_screen_capture_ready();
     let uinput_ok = probe_uinput_writable();
     if prelogin {
         let drm = crate::linux::drm_capture::probe_drm_kms_status();
@@ -2591,7 +2612,12 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
         crate::linux::portal_dbus::PortalProbeInfo::default()
     };
     let pw_ok = wayland && crate::linux::pipewire_dl::PipeWireLib::is_available();
-    let portal_ready = portal_active || (portal_probe.screencast_available && pw_ok && portal_tok_saved);
+    let portal_silent_failed =
+        wayland && crate::linux::pipewire_capture::is_portal_silent_restore_failed();
+    let portal_ready = portal_active
+        || (portal_probe.screencast_available && pw_ok && portal_tok_saved && !portal_silent_failed);
+    let root_drm_ok = unsafe { libc::geteuid() == 0 }
+        && crate::linux::drm_capture::probe_drm_kms_status().active_crtcs > 0;
     let wayland_capture_ok = has_wayland_env() && command_exists("grim");
     let cli_input_ok = if wayland {
         command_exists("ydotool")
@@ -2602,14 +2628,14 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
         (has_x11_env() && command_exists("xdotool")) || command_exists("ydotool")
     };
     let screen_ok = if wayland {
-        gui && (portal_ready || helper_ok || wayland_capture_ok)
+        gui && (portal_ready || helper_screen_ok || root_drm_ok || wayland_capture_ok)
     } else {
-        gui && (x11_ok || helper_ok || wayland_capture_ok)
+        gui && (x11_ok || helper_screen_ok || root_drm_ok || wayland_capture_ok)
     };
     let portal_input_active =
         crate::linux::pipewire_capture::active_portal_input_backend_label().is_some();
-    let portal_input_ready =
-        portal_input_active || (portal_probe.remote_desktop_available && portal_tok_saved);
+    let portal_input_ready = portal_input_active
+        || (portal_probe.remote_desktop_available && portal_tok_saved && !portal_silent_failed);
     let input_ok = if wayland {
         gui && (portal_input_ready || uinput_ok || helper_ok || cli_input_ok)
     } else {
@@ -3048,6 +3074,7 @@ pub(crate) fn notify_capture_worker() {
 #[cfg(target_os = "linux")]
 struct CaptureControlState {
     active: bool,
+    defer_portal_close: bool,
     force_seed_frame: bool,
     pending_frame_wake: bool,
     monitor: Option<DesktopMonitorInfo>,
@@ -3064,6 +3091,7 @@ fn capture_ctrl() -> &'static (Mutex<CaptureControlState>, Condvar) {
         (
             Mutex::new(CaptureControlState {
                 active: false,
+                defer_portal_close: false,
                 force_seed_frame: true,
                 pending_frame_wake: false,
                 monitor: None,
@@ -3073,6 +3101,14 @@ fn capture_ctrl() -> &'static (Mutex<CaptureControlState>, Condvar) {
             Condvar::new(),
         )
     })
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_capture_active() -> bool {
+    LINUX_CAPTURE_CTRL
+        .get()
+        .and_then(|(lock, _)| lock.try_lock().ok().map(|g| g.active))
+        .unwrap_or(false)
 }
 
 #[cfg(target_os = "linux")]
@@ -3605,13 +3641,16 @@ fn linux_capture_worker_loop() {
                 let idle_expired = monotonic_ms().saturating_sub(LINUX_LAST_POLL_MS.load(Ordering::Acquire))
                     > CAPTURE_IDLE_TIMEOUT_MS;
                 if !g.active || g.monitor.is_none() || idle_expired {
+                    let should_close_portal = super::is_linux_close_portal_on_idle()
+                        && (idle_expired || !g.defer_portal_close);
                     g.active = false;
                     drop(g);
                     // Tear down X11 MIT-SHM segment & connection immediately on idle/stop (0% CPU).
-                    // Close the Wayland Portal Session by default when idle so GNOME/KDE's screencast
-                    // indicator disappears, or keep it open with paused PipeWire streams if disabled.
-                    if super::is_linux_close_portal_on_idle() {
-                        crate::linux::pipewire_capture::shutdown_portal_session();
+                    // Close the Wayland Portal Session when idle (only when a rotated restore_token
+                    // makes reopen safe) so GNOME/KDE's screencast indicator disappears, or keep it
+                    // open with paused PipeWire streams during the disconnect grace window / fallback.
+                    if should_close_portal {
+                        crate::linux::pipewire_capture::shutdown_portal_session_on_idle();
                     } else {
                         crate::linux::pipewire_capture::pause_portal_streams_idle();
                     }
@@ -4110,6 +4149,7 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
                 g.force_seed_frame = true;
             }
             g.monitor = Some(monitor.clone());
+            g.defer_portal_close = false;
             g.active = true;
             if !g.worker_started {
                 g.worker_started = true;
@@ -4131,34 +4171,49 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn stop_capture_inner(defer_portal_close: bool) {
+    // 1. Mark inactive and clear frame slots FIRST so the capture worker cannot race to reopen
+    //    a Wayland portal session while teardown is in progress.
+    let (lock, cvar) = capture_ctrl();
+    let evicted = if let Ok(mut g) = lock.lock() {
+        g.active = false;
+        g.defer_portal_close = defer_portal_close;
+        g.latest_slot.take()
+    } else {
+        None
+    };
+    if let Some(old) = evicted {
+        recycle_rgba_arc(old.rgba);
+    }
+    if let Some(pool) = LINUX_RGBA_POOL.get()
+        && let Ok(mut p) = pool.lock()
+    {
+        p.clear();
+    }
+    LINUX_CAPTURE_SEQ.store(0, Ordering::Release);
+    cvar.notify_all();
+
+    // 2. Now safely pause or close the portal session (serialized under PORTAL_OPEN_LOCK).
+    if !defer_portal_close && super::is_linux_close_portal_on_idle() {
+        crate::linux::pipewire_capture::shutdown_portal_session_on_idle();
+    } else {
+        crate::linux::pipewire_capture::pause_portal_streams_idle();
+    }
+    if !defer_portal_close && crate::linux_service::is_linux_prelogin_service_mode() {
+        crate::linux::drm_capture::release_drm_card_pool();
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn pause_capture_on_disconnect() {
+    stop_capture_inner(true);
+}
+
 pub fn stop_capture() {
     #[cfg(target_os = "linux")]
     {
-        if super::is_linux_close_portal_on_idle() {
-            crate::linux::pipewire_capture::shutdown_portal_session();
-        } else {
-            crate::linux::pipewire_capture::pause_portal_streams_idle();
-        }
-        if crate::linux_service::is_linux_prelogin_service_mode() {
-            crate::linux::drm_capture::release_drm_card_pool();
-        }
-        let (lock, cvar) = capture_ctrl();
-        let evicted = if let Ok(mut g) = lock.lock() {
-            g.active = false;
-            g.latest_slot.take()
-        } else {
-            None
-        };
-        if let Some(old) = evicted {
-            recycle_rgba_arc(old.rgba);
-        }
-        if let Some(pool) = LINUX_RGBA_POOL.get()
-            && let Ok(mut p) = pool.lock()
-        {
-            p.clear();
-        }
-        LINUX_CAPTURE_SEQ.store(0, Ordering::Release);
-        cvar.notify_all();
+        stop_capture_inner(false);
     }
 }
 

@@ -1303,16 +1303,52 @@ pub fn active_portal_input_backend_label() -> Option<&'static str> {
 static PORTAL_OPEN_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[cfg(target_os = "linux")]
+static PORTAL_SILENT_FAIL_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+static PORTAL_SILENT_RESTORE_FAILED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+static PORTAL_IDLE_CLOSE_UNSAFE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+static PORTAL_CLOSED_ON_IDLE_ONCE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+const PORTAL_SILENT_RETRY_BACKOFF_MS: u64 = 5_000;
+
+#[cfg(target_os = "linux")]
+pub fn is_portal_silent_restore_failed() -> bool {
+    PORTAL_SILENT_RESTORE_FAILED.load(Ordering::Acquire)
+}
+
+#[cfg(target_os = "linux")]
+fn portal_now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+#[cfg(target_os = "linux")]
 pub fn ensure_portal_session(interactive: bool) -> Result<(), String> {
     if let Ok(mut g) = portal_mgr().lock()
         && let Some(ref ctx) = *g
     {
         if ctx.is_healthy() {
             PORTAL_SESSION_HEALTHY.store(true, Ordering::Release);
+            PORTAL_SILENT_FAIL_UNTIL_MS.store(0, Ordering::Release);
+            PORTAL_SILENT_RESTORE_FAILED.store(false, Ordering::Release);
             return Ok(());
         }
         PORTAL_SESSION_HEALTHY.store(false, Ordering::Release);
         *g = None;
+    }
+
+    if !interactive {
+        let now_ms = portal_now_ms();
+        let retry_after = PORTAL_SILENT_FAIL_UNTIL_MS.load(Ordering::Acquire);
+        if retry_after > now_ms {
+            return Err("portal_silent_restore_backoff".to_owned());
+        }
     }
 
     // Serialize `open` calls via `PORTAL_OPEN_LOCK` WITHOUT holding `PORTAL_MANAGER`,
@@ -1327,20 +1363,40 @@ pub fn ensure_portal_session(interactive: bool) -> Result<(), String> {
         && ctx.is_healthy()
     {
         PORTAL_SESSION_HEALTHY.store(true, Ordering::Release);
+        PORTAL_SILENT_FAIL_UNTIL_MS.store(0, Ordering::Release);
+        PORTAL_SILENT_RESTORE_FAILED.store(false, Ordering::Release);
         return Ok(());
     }
 
-    let ctx = ActivePortalContext::open(interactive)?;
+    let ctx = match ActivePortalContext::open(interactive) {
+        Ok(c) => c,
+        Err(err) => {
+            if !interactive {
+                PORTAL_SILENT_FAIL_UNTIL_MS.store(
+                    portal_now_ms().saturating_add(PORTAL_SILENT_RETRY_BACKOFF_MS),
+                    Ordering::Release,
+                );
+                PORTAL_SILENT_RESTORE_FAILED.store(true, Ordering::Release);
+                if PORTAL_CLOSED_ON_IDLE_ONCE.load(Ordering::Acquire) {
+                    PORTAL_IDLE_CLOSE_UNSAFE.store(true, Ordering::Release);
+                }
+                crate::desktop_host::platform::invalidate_linux_capture_caches();
+            }
+            return Err(err);
+        }
+    };
     let mut g = portal_mgr()
         .lock()
         .map_err(|_| "portal manager mutex poisoned".to_owned())?;
     *g = Some(ctx);
     PORTAL_SESSION_HEALTHY.store(true, Ordering::Release);
+    PORTAL_SILENT_FAIL_UNTIL_MS.store(0, Ordering::Release);
+    PORTAL_SILENT_RESTORE_FAILED.store(false, Ordering::Release);
     drop(g);
     // The ready session's PipeWire nodes replace pre-Portal monitor identities.
     // Invalidate only after publishing the session and releasing its lock; a
     // concurrent list_portal_monitors() must be able to see the new nodes.
-    crate::desktop_host::platform::invalidate_monitor_cache();
+    crate::desktop_host::platform::invalidate_linux_capture_caches();
     Ok(())
 }
 
@@ -1354,10 +1410,51 @@ pub fn pause_portal_streams_idle() {
 }
 
 #[cfg(target_os = "linux")]
+fn drop_portal_ctx_serialized(old_ctx: ActivePortalContext) {
+    // Wait for any in-flight `open_portal_session_blocking()` to finish, and ensure our
+    // synchronous `Session.Close` finishes before the next `open_portal_session_blocking()`.
+    let _open_guard = PORTAL_OPEN_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock();
+    drop(old_ctx);
+}
+
+#[cfg(target_os = "linux")]
 pub fn shutdown_portal_session() {
     PORTAL_SESSION_HEALTHY.store(false, Ordering::Release);
-    if let Ok(mut g) = portal_mgr().lock() {
-        *g = None;
+    let old_ctx = portal_mgr().lock().ok().and_then(|mut g| g.take());
+    if let Some(ctx) = old_ctx {
+        drop_portal_ctx_serialized(ctx);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn shutdown_portal_session_on_idle() {
+    let old_ctx = {
+        let Ok(mut g) = portal_mgr().lock() else {
+            return;
+        };
+        let Some(ref mut ctx) = *g else {
+            PORTAL_SESSION_HEALTHY.store(false, Ordering::Release);
+            return;
+        };
+        let safe_to_close = ctx.portal.has_rotated_restore_token
+            && !PORTAL_IDLE_CLOSE_UNSAFE.load(Ordering::Acquire);
+        if !safe_to_close {
+            tracing::warn!(
+                has_rotated_token = ctx.portal.has_rotated_restore_token,
+                idle_close_unsafe = PORTAL_IDLE_CLOSE_UNSAFE.load(Ordering::Acquire),
+                "skipping Wayland portal idle close to preserve session; pausing PipeWire streams instead"
+            );
+            ctx.set_active_streams(&[]);
+            return;
+        }
+        PORTAL_SESSION_HEALTHY.store(false, Ordering::Release);
+        PORTAL_CLOSED_ON_IDLE_ONCE.store(true, Ordering::Release);
+        g.take()
+    };
+    if let Some(ctx) = old_ctx {
+        drop_portal_ctx_serialized(ctx);
     }
 }
 
@@ -1512,6 +1609,9 @@ pub fn capture_portal_monitor_arc(
         }
         if g.is_none() {
             drop(g);
+            if !crate::desktop_host::platform::is_capture_active() {
+                return None;
+            }
             if ensure_portal_session(false).is_err() {
                 return None;
             }

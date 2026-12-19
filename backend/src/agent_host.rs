@@ -5790,7 +5790,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 let _ = desktop_host::set_host_cursor_hidden("all", false);
                 desktop_host::set_cursor_capture_enabled(false);
                 let _ = desktop_host::set_privacy_blackout(false);
-                desktop_host::stop_capture();
+                desktop_host::pause_capture_on_disconnect();
                 self.clear_cached_desktop_frame();
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 if let Ok(mut g) = self.desktop_active_display.write() {
