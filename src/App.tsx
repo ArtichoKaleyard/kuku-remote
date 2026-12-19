@@ -64,6 +64,15 @@ import {
   probeWebCodecsH264,
 } from "./utils/h264Decoder";
 import {
+  EXT_ID_GFX_CURSOR_BITMAP_V1,
+  KukuCursorBitmapLruCache,
+  KukuTileDecoder,
+  LIVE_TILE_PATCH_MAGIC,
+  parseLiveCursorBitmapPacket,
+  parseLiveTilePatchPacket,
+  type ParsedTilePatchBatch,
+} from "./utils/kukuTileDecoder";
+import {
   adaptHidForTargetDesktop,
   HID_LOCK_CAPS_ON,
   HID_LOCK_CAPS_SYNC,
@@ -1254,6 +1263,49 @@ export default function App() {
   preferredCodecRef.current = preferredCodec;
   const [localCodecSupport, setLocalCodecSupport] = useState<H264CodecSupport | null>(null);
   const [liveYuv444, setLiveYuv444] = useState<boolean>(false);
+  const [hybridGfxEnabled, setHybridGfxEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("kuku_remote_exp_hybrid_gfx_v1") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const hybridGfxEnabledRef = useRef<boolean>(hybridGfxEnabled);
+  hybridGfxEnabledRef.current = hybridGfxEnabled;
+  const sessionHybridBlockedRef = useRef<boolean>(false);
+  const [hybridGfxMaxPatchKbps, setHybridGfxMaxPatchKbps] = useState<number>(12_000);
+  const hybridGfxMaxPatchKbpsRef = useRef<number>(hybridGfxMaxPatchKbps);
+  hybridGfxMaxPatchKbpsRef.current = hybridGfxMaxPatchKbps;
+  const [liveHybridGfxActive, setLiveHybridGfxActive] = useState<boolean>(false);
+  const [liveHybridPipelineMode, setLiveHybridPipelineMode] = useState<
+    "classic_video" | "hybrid_gfx_v1" | "pure_tile_lite"
+  >("classic_video");
+  const [hybridSharpCoveragePct, setHybridSharpCoveragePct] = useState<number>(0);
+  const [hybridTileKbps, setHybridTileKbps] = useState<number>(0);
+  const [hybridTileDecodeMs, setHybridTileDecodeMs] = useState<number>(0);
+  const cursorBitmapLruRef = useRef<KukuCursorBitmapLruCache | null>(null);
+  useEffect(() => {
+    if (!hybridGfxEnabled) return;
+    let active = true;
+    void import("./web-runtime/wasmCryptoBridge")
+      .then(({ loadKukuWebWasm }) => {
+        if (!active) return;
+        KukuTileDecoder.registerWasmFactory(() =>
+          loadKukuWebWasm().then((k) => k.createTileDecoder())
+        );
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [hybridGfxEnabled]);
+  const [hostHybridGfxAllowed, setHostHybridGfxAllowed] = useState<boolean>(true);
+  useEffect(() => {
+    void remoteApi
+      .getHostHybridGfxPolicy()
+      .then((allow) => setHostHybridGfxAllowed(Boolean(allow)))
+      .catch(() => {});
+  }, []);
   const [viewerPhysScreen, setViewerPhysScreen] = useState<{ shortPx: number; longPx: number }>(
     () => measureViewerPhysicalScreen()
   );
@@ -4616,6 +4668,18 @@ export default function App() {
         const nextClipFiles = Boolean(prefs?.clipboard_file_sync_enabled);
         setClipboardFileSyncEnabled(nextClipFiles);
         clipboardFileSyncEnabledRef.current = nextClipFiles;
+        const nextHybridGfx = Boolean(prefs?.experimental_hybrid_gfx);
+        setHybridGfxEnabled(nextHybridGfx);
+        hybridGfxEnabledRef.current = nextHybridGfx;
+        if (typeof prefs?.hybrid_gfx_max_patch_kbps === "number" && prefs.hybrid_gfx_max_patch_kbps >= 512) {
+          setHybridGfxMaxPatchKbps(prefs.hybrid_gfx_max_patch_kbps);
+          hybridGfxMaxPatchKbpsRef.current = prefs.hybrid_gfx_max_patch_kbps;
+        }
+        try {
+          localStorage.setItem("kuku_remote_exp_hybrid_gfx_v1", nextHybridGfx ? "1" : "0");
+        } catch {
+          // ignore
+        }
         setConnectionRouteMode(
           prefs?.connection_route_mode === "force_relay" ? "force_relay" : "p2p_first"
         );
@@ -10042,6 +10106,20 @@ export default function App() {
     const startedAt = performance.now();
     let renderer: CrispFrameRenderer | null = null;
     let h264Decoder: HardwareH264StreamDecoder | null = null;
+    const pendingTileBatches: ParsedTilePatchBatch[] = [];
+    let tileWindowBytes = 0;
+    const handleRendererHybridCircuitBreak = (reason: string) => {
+      if (cancelled) return;
+      sessionHybridBlockedRef.current = true;
+      setLiveHybridGfxActive(false);
+      setLiveHybridPipelineMode("classic_video");
+      logDiag("warn", "video.gfx", `KuKu-GFX circuit breaker tripped: ${reason}`);
+      showToast(tFuncRef.current("stage.hybridGfxFallbackToast", { reason }));
+      const tid = activeTargetIdRef.current;
+      if (tid) {
+        void remoteApi.setRemoteHybridGfxMode(activeHostId, tid, false, true).catch(() => {});
+      }
+    };
     const audioPlayer = new RemoteAudioStreamPlayer(
       remoteAudioEnabledRef.current && !bossMutedRef.current
     );
@@ -10081,6 +10159,10 @@ export default function App() {
       canvasWebglRemountStreakRef.current = 0;
       activeRendererRef.current = renderer;
       renderer.setPixelated(wantPixelatedRef.current);
+      renderer.setHybridGfxEnabled(
+        hybridGfxEnabledRef.current && !sessionHybridBlockedRef.current,
+        handleRendererHybridCircuitBreak
+      );
       renderer.setMinimapCanvas(wantMinimapVisibleRef.current ? minimapCanvasRef.current : null);
       return renderer;
     };
@@ -10276,11 +10358,68 @@ export default function App() {
         notifyFrameAlive();
         const glRenderer = getRenderer();
         if (glRenderer) {
-          glRenderer.presentAndRetainVideoFrame(nextVf.frame, true, nextVf.w, nextVf.h);
+          const maskMeta = h264Decoder ? h264Decoder.consumeHybridMaskForSeq(nextVf.seq) : null;
+          glRenderer.presentAndRetainVideoFrame(
+            nextVf.frame,
+            true,
+            nextVf.w,
+            nextVf.h,
+            nextVf.seq,
+            maskMeta
+          );
+          if (hybridGfxEnabledRef.current) {
+            const pct = glRenderer.getHybridSharpCoveragePct();
+            setHybridSharpCoveragePct((prev) => (prev === pct ? prev : pct));
+          }
         } else {
           nextVf.frame.close();
         }
         recordFrameDelivered(nextVf.w, nextVf.h);
+        if (pendingTileBatches.length > 0 && glRenderer) {
+          while (pendingTileBatches.length > 0) {
+            const batch = pendingTileBatches.shift()!;
+            glRenderer.applyHybridTilePatchBatch(batch);
+          }
+          if (hybridGfxEnabledRef.current) {
+            const pct = glRenderer.getHybridSharpCoveragePct();
+            setHybridSharpCoveragePct((prev) => (prev === pct ? prev : pct));
+            const decMs = glRenderer.getHybridTileDecodeMs();
+            setHybridTileDecodeMs((prev) => (Math.abs(prev - decMs) < 0.01 ? prev : decMs));
+          }
+        }
+        return;
+      }
+
+      if (pendingTileBatches.length > 0) {
+        const glRenderer = getRenderer();
+        let anyApplied = false;
+        let appliedW = 0;
+        let appliedH = 0;
+        while (pendingTileBatches.length > 0) {
+          const batch = pendingTileBatches.shift()!;
+          if (glRenderer?.applyHybridTilePatchBatch(batch)) {
+            anyApplied = true;
+            appliedW = batch.canvasW;
+            appliedH = batch.canvasH;
+            if (
+              batch.refFrameSeq > lastSeqRef.current ||
+              (batch.refFrameSeq <= 4 && lastSeqRef.current > 16)
+            ) {
+              lastSeqRef.current = batch.refFrameSeq;
+            }
+          }
+        }
+        if (anyApplied) {
+          lastFrameAt = performance.now();
+          notifyFrameAlive();
+          recordFrameDelivered(appliedW, appliedH);
+        }
+        if (glRenderer && hybridGfxEnabledRef.current) {
+          const pct = glRenderer.getHybridSharpCoveragePct();
+          setHybridSharpCoveragePct((prev) => (prev === pct ? prev : pct));
+          const decMs = glRenderer.getHybridTileDecodeMs();
+          setHybridTileDecodeMs((prev) => (Math.abs(prev - decMs) < 0.01 ? prev : decMs));
+        }
         return;
       }
 
@@ -10670,6 +10809,49 @@ export default function App() {
           if (isHotMonitorSwitch) {
             void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
           }
+          sessionHybridBlockedRef.current = false;
+          if (
+            hybridGfxEnabledRef.current &&
+            (activeTargetObjRef.current?.capabilities?.media?.supports_hybrid_gfx_v1 ||
+              activeTargetObjRef.current?.capabilities?.media?.supports_pure_tile_lite)
+          ) {
+            void remoteApi
+              .setRemoteHybridGfxMode(
+                activeHostId,
+                targetIdToSub,
+                true,
+                true,
+                hybridGfxMaxPatchKbpsRef.current,
+                true
+              )
+              .then((st) => {
+                if (!cancelled) {
+                  const pipe = st.active_pipeline;
+                  const normalized =
+                    pipe === "pure_tile_lite"
+                      ? "pure_tile_lite"
+                      : pipe === "hybrid_gfx_v1"
+                      ? "hybrid_gfx_v1"
+                      : "classic_video";
+                  if (normalized === "classic_video") {
+                    sessionHybridBlockedRef.current = true;
+                    activeRendererRef.current?.setHybridGfxEnabled(false);
+                  }
+                  setLiveHybridPipelineMode(normalized);
+                  setLiveHybridGfxActive(normalized !== "classic_video");
+                }
+              })
+              .catch(() => {
+                if (!cancelled) {
+                  sessionHybridBlockedRef.current = true;
+                  activeRendererRef.current?.setHybridGfxEnabled(false);
+                  setLiveHybridGfxActive(false);
+                }
+              });
+          } else {
+            sessionHybridBlockedRef.current = false;
+            setLiveHybridGfxActive(false);
+          }
           if (relativeMouseLockedRef.current) {
             void remoteApi
               .setRemoteCursorCapture(activeHostId, targetIdToSub, true)
@@ -10747,6 +10929,9 @@ export default function App() {
         }
         const nextBytes = remoteApi.getSessionTrafficBytes(activeHostId);
         setSessionTrafficBytes((prev) => (prev === nextBytes ? prev : nextBytes));
+        const nextTileKbps = Math.round((tileWindowBytes * 8) / bwElapsed);
+        setHybridTileKbps((prev) => (prev === nextTileKbps ? prev : nextTileKbps));
+        tileWindowBytes = 0;
         bwUiBytes = 0;
         bwWindowBytes = 0;
         bwActiveElapsedMs = 0;
@@ -10754,7 +10939,11 @@ export default function App() {
         bwWindowStart = nowPerf;
       }
       bwUiBytes += buf.byteLength;
-      const isVideoPkt = buf.byteLength > 20 && !isRemoteAudioPacket(buf);
+      const isTilePatchPkt =
+        buf.byteLength >= 22 &&
+        new DataView(buf).getUint32(0, true) === LIVE_TILE_PATCH_MAGIC;
+      const isVideoPkt =
+        buf.byteLength > 20 && !isRemoteAudioPacket(buf) && !isTilePatchPkt;
       if (isVideoPkt) {
         // Post-anchor active-burst goodput:
         // The first frame arriving after a static-desktop idle pause (`gap > 400ms` or `lastPktArriveAt == 0`)
@@ -10859,6 +11048,34 @@ export default function App() {
       if (isRemoteAudioPacket(buf)) {
         if (remoteAudioEnabledRef.current && !bossMutedRef.current) {
           audioPlayer.enqueuePacket(buf);
+        }
+        return;
+      }
+      if (isTilePatchPkt) {
+        tileWindowBytes += buf.byteLength;
+        if (subscribeDispatched && hybridGfxEnabledRef.current) {
+          const extId = new DataView(buf).getUint16(4, true);
+          if (extId === EXT_ID_GFX_CURSOR_BITMAP_V1) {
+            const curPkt = parseLiveCursorBitmapPacket(buf);
+            if (curPkt) {
+              if (cursorBitmapLruRef.current === null) {
+                cursorBitmapLruRef.current = new KukuCursorBitmapLruCache(32);
+              }
+              const css = cursorBitmapLruRef.current.resolveCssCursor(curPkt);
+              if (css) {
+                setRemoteCursorCss((prev) => (prev === css ? prev : css));
+              }
+            }
+          } else {
+            const batch = parseLiveTilePatchPacket(buf);
+            if (batch) {
+              if (pendingTileBatches.length >= 32) {
+                pendingTileBatches.shift();
+              }
+              pendingTileBatches.push(batch);
+              scheduleDrawLatest(nowPerf);
+            }
+          }
         }
         return;
       }
@@ -11842,8 +12059,31 @@ export default function App() {
               const pos = lastDesktopPosRef.current;
               void remoteApi.sendRemotePointer(activeHost.host_id, false, buttons, pos.x, pos.y).catch(() => {});
             },
-            wheel: (dx, dy) => {
-              void remoteApi.sendRemoteWheel(activeHost.host_id, false, dx, dy).catch(() => {});
+            wheel: (dx, dy, phase) => {
+              const supportsTrackpadPhases = Boolean(
+                activeTargetObjRef.current?.capabilities.input.trackpad_gestures
+              );
+              if (supportsTrackpadPhases) {
+                // Wire constants from `shared/kuku-proto/src/wire.rs`:
+                // WHEEL_PHASE_BEGAN=1, WHEEL_PHASE_CHANGED=2, WHEEL_PHASE_ENDED=3, WHEEL_PHASE_CANCELLED=4.
+                const phaseFlags =
+                  phase === "began"
+                    ? 1
+                    : phase === "changed"
+                    ? 2
+                    : phase === "ended"
+                    ? 3
+                    : phase === "cancelled"
+                    ? 4
+                    : 0;
+                if (dx === 0 && dy === 0 && phaseFlags === 0) return;
+                void remoteApi
+                  .sendRemoteWheel(activeHost.host_id, false, dx, dy, phaseFlags)
+                  .catch(() => {});
+                return;
+              }
+              if (dx === 0 && dy === 0) return;
+              void remoteApi.sendRemoteWheel(activeHost.host_id, false, dx, dy, 0).catch(() => {});
             },
             pan: (dx, dy) => setVp(panViewportByPixels(viewportRef.current, dx, dy, ...box, false, ...obstacles)),
             pinch: (factor, anchor, dx, dy) => {
@@ -11890,8 +12130,20 @@ export default function App() {
             },
             beforeRightClick: () => { void preSyncLocalClipboardForContextMenu(activeHost, activeTarget); },
           };
-          if (phase === "move" && e.nativeEvent.getCoalescedEvents && gestures.active) {
-            const samples = e.nativeEvent.getCoalescedEvents();
+          if (
+            phase === "move" &&
+            e.nativeEvent.getCoalescedEvents &&
+            gestures.active &&
+            !(isIosClient() && gestures.contactCount >= 2)
+          ) {
+            const samples = e.nativeEvent
+              .getCoalescedEvents()
+              .filter(
+                (event) =>
+                  Number.isFinite(event.clientX) &&
+                  Number.isFinite(event.clientY) &&
+                  (event.pointerId === undefined || event.pointerId === e.pointerId)
+              );
             if (samples.length) {
               for (const event of samples) {
                 gestures.handle("move", { ...local(event.clientX, event.clientY),
@@ -14097,6 +14349,83 @@ export default function App() {
     handleApplyStreamQuality(qualityPreset, customBitrateMbps, undefined, !preferYuv444);
   }, [handleApplyStreamQuality, qualityPreset, customBitrateMbps, preferYuv444]);
 
+  const applyHybridGfxSetting = useCallback(
+    (nextEnabled: boolean) => {
+      setHybridGfxEnabled(nextEnabled);
+      hybridGfxEnabledRef.current = nextEnabled;
+      sessionHybridBlockedRef.current = false;
+      try {
+        localStorage.setItem("kuku_remote_exp_hybrid_gfx_v1", nextEnabled ? "1" : "0");
+      } catch {
+        // ignore storage failures
+      }
+      void remoteApi
+        .syncUiPreferences({ experimentalHybridGfx: nextEnabled })
+        .catch(() => {});
+      if (!nextEnabled) {
+        setLiveHybridGfxActive(false);
+        setLiveHybridPipelineMode("classic_video");
+        setHybridSharpCoveragePct(0);
+        setHybridTileKbps(0);
+        setHybridTileDecodeMs(0);
+        cursorBitmapLruRef.current?.clear();
+      }
+      const hostId = activeHost?.host_id ?? activeHostIdRef.current;
+      const tid = activeTarget?.id ?? activeTargetIdRef.current;
+      activeRendererRef.current?.setHybridGfxEnabled(nextEnabled, (reason) => {
+        sessionHybridBlockedRef.current = true;
+        setLiveHybridGfxActive(false);
+        setLiveHybridPipelineMode("classic_video");
+        showToast(tFuncRef.current("stage.hybridGfxFallbackToast", { reason }));
+        if (hostId && tid) {
+          void remoteApi.setRemoteHybridGfxMode(hostId, tid, false, true).catch(() => {});
+        }
+      });
+      if (hostId && tid) {
+        void remoteApi
+          .setRemoteHybridGfxMode(
+            hostId,
+            tid,
+            nextEnabled,
+            true,
+            hybridGfxMaxPatchKbpsRef.current,
+            nextEnabled
+          )
+          .then((res) => {
+            const normalized =
+              res.active_pipeline === "pure_tile_lite"
+                ? "pure_tile_lite"
+                : res.active_pipeline === "hybrid_gfx_v1"
+                ? "hybrid_gfx_v1"
+                : "classic_video";
+            if (nextEnabled && normalized === "classic_video") {
+              sessionHybridBlockedRef.current = true;
+              activeRendererRef.current?.setHybridGfxEnabled(false);
+            }
+            setLiveHybridPipelineMode(normalized);
+            setLiveHybridGfxActive(normalized !== "classic_video");
+            if (nextEnabled && normalized === "classic_video" && res.fallback_reason) {
+              showToast(
+                tFuncRef.current("stage.hybridGfxFallbackToast", { reason: res.fallback_reason })
+              );
+            }
+          })
+          .catch(() => {
+            if (nextEnabled) {
+              sessionHybridBlockedRef.current = true;
+              activeRendererRef.current?.setHybridGfxEnabled(false);
+            }
+            setLiveHybridGfxActive(false);
+          });
+      }
+    },
+    [activeHost?.host_id, activeTarget?.id, showToast]
+  );
+
+  const handleToggleHybridGfx = useCallback(() => {
+    applyHybridGfxSetting(!hybridGfxEnabledRef.current);
+  }, [applyHybridGfxSetting]);
+
   const handleToggleDataSaver = useCallback(() => {
     handleApplyStreamQuality(
       qualityPreset,
@@ -14549,6 +14878,52 @@ export default function App() {
       unlisten?.();
     };
   }, [activeHost?.host_id, showToast, stopMicUplinkLocal, t]);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void listen<{
+      host_id?: string;
+      target_id?: string;
+      stream_slot?: number;
+      active_pipeline?: string;
+      fallback_reason?: string | null;
+    }>("remote-hybrid-gfx-ack", (ev) => {
+      if (!active) return;
+      const payload = ev.payload;
+      const curHostId = activeHostIdRef.current ?? activeHost?.host_id;
+      if (!payload || !curHostId || payload.host_id !== curHostId) return;
+      if ((payload.stream_slot ?? 0) !== 0) return;
+      const pipe =
+        payload.active_pipeline === "pure_tile_lite"
+          ? "pure_tile_lite"
+          : payload.active_pipeline === "hybrid_gfx_v1"
+          ? "hybrid_gfx_v1"
+          : "classic_video";
+      const isActive = pipe !== "classic_video";
+      sessionHybridBlockedRef.current = !isActive;
+      setLiveHybridPipelineMode(pipe);
+      setLiveHybridGfxActive(isActive);
+      activeRendererRef.current?.setHybridGfxEnabled(isActive);
+      if (!isActive) {
+        cursorBitmapLruRef.current?.clear();
+        if (payload.fallback_reason && payload.fallback_reason !== "user_off") {
+          showToast(
+            tFuncRef.current("stage.hybridGfxFallbackToast", {
+              reason: payload.fallback_reason,
+            })
+          );
+        }
+      }
+    }).then((fn) => {
+      if (!active) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [activeHost?.host_id, showToast]);
 
   useEffect(() => {
     const prevHostId = micUplinkHostRef.current?.hostId;
@@ -17067,6 +17442,13 @@ export default function App() {
       preferYuv444={preferYuv444}
       liveYuv444={liveYuv444}
       onTogglePreferYuv444={handleTogglePreferYuv444}
+      hybridGfxEnabled={hybridGfxEnabled}
+      liveHybridGfxActive={liveHybridGfxActive}
+      hybridPipelineMode={liveHybridPipelineMode}
+      hybridSharpCoveragePct={hybridSharpCoveragePct}
+      hybridTileKbps={hybridTileKbps}
+      hybridTileDecodeMs={hybridTileDecodeMs}
+      onToggleHybridGfx={handleToggleHybridGfx}
       dataSaver={dataSaver}
       onToggleDataSaver={handleToggleDataSaver}
       preferredCodec={preferredCodec}
@@ -18436,6 +18818,16 @@ export default function App() {
       relaySyncEnabled={relaySyncEnabled}
       relaySyncIncludeKeys={relaySyncIncludeKeys}
       clipboardFileSyncEnabled={clipboardFileSyncEnabled}
+      hybridGfxEnabled={hybridGfxEnabled}
+      onChangeHybridGfxEnabled={applyHybridGfxSetting}
+      hostHybridGfxAllowed={hostHybridGfxAllowed}
+      onChangeHostHybridGfxAllowed={(allow) => {
+        setHostHybridGfxAllowed(allow);
+        void remoteApi
+          .setHostHybridGfxPolicy(allow)
+          .then((saved) => setHostHybridGfxAllowed(Boolean(saved)))
+          .catch(() => {});
+      }}
       onChangeClipboardFileSyncEnabled={(enabled) => {
         setClipboardFileSyncEnabled(enabled);
         clipboardFileSyncEnabledRef.current = enabled;

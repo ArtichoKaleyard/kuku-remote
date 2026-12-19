@@ -16798,15 +16798,17 @@ unsafe fn extract_selected_paths_from_shell_view(p_sv: *mut c_void) -> Vec<Strin
             u: ptr::null_mut(),
             p_unk_for_release: ptr::null_mut(),
         };
-        if get_data(p_do, &fmt, &mut stg) >= 0 && !stg.u.is_null() {
-            let count = DragQueryFileW(stg.u, 0xFFFF_FFFF, ptr::null_mut(), 0).min(64);
-            for i in 0..count {
-                let req_len = DragQueryFileW(stg.u, i, ptr::null_mut(), 0);
-                if req_len > 0 && req_len <= 32_768 {
-                    let mut buf = vec![0u16; (req_len as usize) + 1];
-                    let copied = DragQueryFileW(stg.u, i, buf.as_mut_ptr(), req_len + 1);
-                    if copied > 0 {
-                        out.push(String::from_utf16_lossy(&buf[..copied as usize]));
+        if get_data(p_do, &fmt, &mut stg) >= 0 {
+            if stg.tymed == TYMED_HGLOBAL && !stg.u.is_null() {
+                let count = DragQueryFileW(stg.u, 0xFFFF_FFFF, ptr::null_mut(), 0).min(64);
+                for i in 0..count {
+                    let req_len = DragQueryFileW(stg.u, i, ptr::null_mut(), 0);
+                    if req_len > 0 && req_len <= 32_768 {
+                        let mut buf = vec![0u16; (req_len as usize) + 1];
+                        let copied = DragQueryFileW(stg.u, i, buf.as_mut_ptr(), req_len + 1);
+                        if copied > 0 {
+                            out.push(String::from_utf16_lossy(&buf[..copied as usize]));
+                        }
                     }
                 }
             }

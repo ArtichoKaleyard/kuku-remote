@@ -2876,6 +2876,15 @@ export async function webInvoke<T>(
           args.hostMinDirectEncryptionMode === "none"
             ? args.hostMinDirectEncryptionMode
             : undefined,
+        experimental_hybrid_gfx:
+          typeof args.experimentalHybridGfx === "boolean"
+            ? args.experimentalHybridGfx
+            : undefined,
+        hybrid_gfx_max_patch_kbps:
+          typeof args.hybridGfxMaxPatchKbps === "number" &&
+          Number.isFinite(args.hybridGfxMaxPatchKbps)
+            ? Math.min(80_000, Math.max(512, Math.round(args.hybridGfxMaxPatchKbps)))
+            : undefined,
       });
       emitWebHostEvent("kuku-ui-preferences-updated", updated);
       return updated as unknown as T;
@@ -3566,6 +3575,23 @@ export async function webInvoke<T>(
       return undefined as unknown as T;
     }
 
+    case "set_remote_hybrid_gfx_mode": {
+      const res = await callWorker<{
+        active_pipeline?: string;
+        fallback_reason?: string | null;
+      }>("set_hybrid_gfx_mode", args);
+      return {
+        active_pipeline: res?.active_pipeline ?? "classic_video",
+        fallback_reason: res?.fallback_reason ?? null,
+      } as unknown as T;
+    }
+
+    case "get_host_hybrid_gfx_policy":
+      return false as unknown as T;
+
+    case "set_host_hybrid_gfx_policy":
+      return false as unknown as T;
+
     case "list_remote_display_modes": {
       return (await callWorker<RemoteDisplayModesView>("list_display_modes", args)) as unknown as T;
     }
@@ -3659,6 +3685,10 @@ export async function webInvoke<T>(
 
     case "capture_target_thumbnail": {
       return (await callWorker<string>("capture_thumbnail", args)) as unknown as T;
+    }
+
+    case "capture_target_thumbnail_if_changed": {
+      return (await callWorker("capture_thumbnail_if_changed", args)) as unknown as T;
     }
 
     case "list_remote_apps": {

@@ -228,6 +228,9 @@ pub struct PersistedHostSecuritySettings {
     /// When `true`, PIV-authenticated controllers must still verify TOTP when host TOTP is enabled.
     #[serde(default)]
     pub require_totp_even_with_piv: bool,
+    /// Host policy toggle controlling whether controllers may enable experimental KuKu-GFX v1 (`docs/34` §2.1).
+    #[serde(default = "default_true")]
+    pub allow_host_hybrid_gfx: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -356,6 +359,7 @@ impl Default for PersistedHostSecuritySettings {
             host_totp_mode: kuku_proto::HostTotpMode::Off,
             require_totp_for_trusted: false,
             require_totp_even_with_piv: false,
+            allow_host_hybrid_gfx: true,
         }
     }
 }
@@ -584,6 +588,10 @@ pub struct LocalAgentHostBackend {
     mobile_guard_overlay_mode: RwLock<String>,
     sensitive_app_privacy_shield: AtomicBool,
     allow_mic_uplink: AtomicBool,
+    allow_host_hybrid_gfx: AtomicBool,
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::type_complexity)]
+    lazy_idle_rgba_cache: Mutex<Option<(String, u32, u32, u32, Arc<Vec<u8>>)>>,
     mic_uplink: crate::mic_uplink::MicUplinkManager,
     mobile_antifraud_acked_user_id: RwLock<Option<String>>,
     mobile_antifraud_acked_at_ms: AtomicU64,
@@ -889,6 +897,7 @@ impl LocalAgentHostBackend {
         );
         crate::desktop_host::set_linux_prefer_drm_capture(saved_sec.linux_prefer_drm_capture);
         crate::desktop_host::set_linux_close_portal_on_idle(saved_sec.linux_close_portal_on_idle);
+        kuku_remote::gfx_hybrid::set_host_allows_hybrid_gfx(saved_sec.allow_host_hybrid_gfx);
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if !cfg!(test) {
             let boot_headless = saved_sec.headless_virtual_display;
@@ -935,6 +944,9 @@ impl LocalAgentHostBackend {
             )),
             sensitive_app_privacy_shield: AtomicBool::new(saved_sec.sensitive_app_privacy_shield),
             allow_mic_uplink: AtomicBool::new(saved_sec.allow_mic_uplink),
+            allow_host_hybrid_gfx: AtomicBool::new(saved_sec.allow_host_hybrid_gfx),
+            #[cfg(target_os = "macos")]
+            lazy_idle_rgba_cache: Mutex::new(None),
             mic_uplink: crate::mic_uplink::MicUplinkManager::new(saved_sec.allow_mic_uplink),
             mobile_antifraud_acked_user_id: RwLock::new(
                 saved_sec
@@ -1576,6 +1588,7 @@ impl LocalAgentHostBackend {
             mobile_guard_overlay_mode: self.current_mobile_guard_overlay_mode(),
             sensitive_app_privacy_shield: self.is_sensitive_app_privacy_shield_enabled(),
             allow_mic_uplink: self.is_mic_uplink_allowed(),
+            allow_host_hybrid_gfx: self.allow_host_hybrid_gfx(),
             host_totp_mode: self.current_host_totp_mode(),
             require_totp_for_trusted: self.require_totp_for_trusted.load(Ordering::SeqCst),
             require_totp_even_with_piv: self.require_totp_even_with_piv.load(Ordering::SeqCst),
@@ -1666,6 +1679,9 @@ impl LocalAgentHostBackend {
                 .store(saved_sec.allow_mic_uplink, Ordering::SeqCst);
             self.mic_uplink
                 .set_allow_mic_uplink(saved_sec.allow_mic_uplink);
+            self.allow_host_hybrid_gfx
+                .store(saved_sec.allow_host_hybrid_gfx, Ordering::SeqCst);
+            kuku_remote::gfx_hybrid::set_host_allows_hybrid_gfx(saved_sec.allow_host_hybrid_gfx);
             if let Ok(mut g) = self.mobile_antifraud_acked_user_id.write() {
                 *g = saved_sec
                     .mobile_antifraud_acked_user_id
@@ -2091,6 +2107,22 @@ impl LocalAgentHostBackend {
 
     pub fn is_mic_uplink_allowed(&self) -> bool {
         self.allow_mic_uplink.load(Ordering::SeqCst)
+    }
+
+    pub fn allow_host_hybrid_gfx(&self) -> bool {
+        self.allow_host_hybrid_gfx.load(Ordering::SeqCst)
+    }
+
+    pub fn set_allow_host_hybrid_gfx(&self, allow: bool) -> bool {
+        let prev = self.allow_host_hybrid_gfx.swap(allow, Ordering::SeqCst);
+        kuku_remote::gfx_hybrid::set_host_allows_hybrid_gfx(allow);
+        if prev != allow {
+            self.persist_security_settings();
+            self.targets_policy_epoch.fetch_add(1, Ordering::Relaxed);
+            self.invalidate_desktop_caps_cache();
+        }
+        self.notify_guard_ui_changed();
+        allow
     }
 
     pub fn set_allow_mic_uplink(&self, allow: bool) {
@@ -3452,6 +3484,46 @@ impl LocalAgentHostBackend {
         self.notify_guard_ui_changed();
     }
 
+    /// Gracefully yields hosting during a pre-login -> user-session handover (or service shutdown)
+    /// WITHOUT advancing `session_kick_epoch` or setting `shield_paused = true`.
+    /// Connected controllers observe a normal transport drop and seamlessly auto-reconnect inside
+    /// the open stage window instead of receiving a false `KICKED_BY_HOST_USER` / `AGENT_SHIELD_PAUSED`
+    /// eviction that closes the window.
+    pub fn yield_for_session_takeover(&self, reason: &str) {
+        self.stop_lan_listener();
+        self.blackout_enabled.store(false, Ordering::SeqCst);
+        self.mic_uplink.host_mute(Some(reason));
+        self.pty_mgr.close_all_terminals(true);
+        if let Ok(mut list) = self.active_controllers.write() {
+            list.clear();
+        }
+        if let Ok(mut pending) = self.pending_approvals.lock() {
+            pending.clear();
+        }
+        if let Ok(mut hq) = self.h264_queue.lock() {
+            hq.clear();
+        }
+        if let Ok(mut idr) = self.latest_idr_unit.lock() {
+            *idr = None;
+        }
+        self.clear_queued_audio();
+        if self.is_desktop_host() {
+            self.release_all_held_desktop_inputs_with_force(true);
+            let _ = desktop_host::set_host_cursor_hidden("all", false);
+            desktop_host::set_cursor_capture_enabled(false);
+            let _ = desktop_host::set_privacy_blackout(false);
+            desktop_host::restore_all_display_resolutions();
+            desktop_host::stop_capture();
+            self.clear_cached_desktop_frame();
+            self.desktop_last_poll_ms.store(0, Ordering::Relaxed);
+            if let Ok(mut g) = self.desktop_active_display.write() {
+                *g = None;
+            }
+        }
+        self.sync_desktop_power_keepawake();
+        self.notify_guard_ui_changed();
+    }
+
     pub fn is_host_totp_enabled(&self) -> bool {
         self.host_totp_vault.is_enabled()
     }
@@ -4105,6 +4177,7 @@ impl LocalAgentHostBackend {
             host_totp_recovery_codes_remaining: totp_status.recovery_codes_remaining,
             require_totp_for_trusted: totp_status.require_totp_for_trusted,
             require_totp_even_with_piv: totp_status.require_totp_even_with_piv,
+            allow_host_hybrid_gfx: self.allow_host_hybrid_gfx(),
         }
     }
 
@@ -5837,6 +5910,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 caps.media.supports_mic_uplink = supports_mic_uplink;
                 caps.media.mic_uplink_codecs = mic_uplink_codecs.clone();
                 caps.media.mic_sample_rates = mic_sample_rates.clone();
+                caps.media.supports_hybrid_gfx_v1 = self.allow_host_hybrid_gfx();
+                caps.media.supports_pure_tile_lite = self.allow_host_hybrid_gfx();
                 if let Some(ref mut d) = caps.desktop {
                     d.supports_hide_host_cursor = supports_hide_cursor;
                     d.virtual_display_ready = Some(vdd_ready);
@@ -5848,6 +5923,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 {
                     caps.media.codecs.clear();
                     caps.media.supports_yuv444 = false;
+                    caps.media.supports_hybrid_gfx_v1 = false;
+                    caps.media.supports_pure_tile_lite = false;
                     caps.media.max_refresh_rate = 0;
                     caps.input = kuku_proto::InputCapabilities {
                         multitouch_slots: 0,
@@ -5889,6 +5966,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     caps.media.supports_mic_uplink = supports_mic_uplink;
                     caps.media.mic_uplink_codecs = mic_uplink_codecs.clone();
                     caps.media.mic_sample_rates = mic_sample_rates.clone();
+                    caps.media.supports_hybrid_gfx_v1 = self.allow_host_hybrid_gfx();
+                    caps.media.supports_pure_tile_lite = self.allow_host_hybrid_gfx();
                     if let Some(ref mut d) = caps.desktop {
                         d.is_virtual = desktop_host::is_managed_virtual_monitor(&m);
                         d.supports_hide_host_cursor = supports_hide_cursor;
@@ -5922,6 +6001,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 caps.media.supports_mic_uplink = supports_mic_uplink;
                 caps.media.mic_uplink_codecs = mic_uplink_codecs.clone();
                 caps.media.mic_sample_rates = mic_sample_rates.clone();
+                caps.media.supports_hybrid_gfx_v1 = self.allow_host_hybrid_gfx();
+                caps.media.supports_pure_tile_lite = self.allow_host_hybrid_gfx();
                 if let Some(ref mut d) = caps.desktop {
                     d.is_virtual = false;
                     d.supports_hide_host_cursor = supports_hide_cursor;
@@ -5970,6 +6051,11 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             90
         };
         let mut caps = TargetCapabilities::for_physical_android_phone(max_hz);
+        if self.os_platform == "android" {
+            // Android hosts support idle-only hybrid tile convergence (250ms delay); iOS stays ClassicVideo (`docs/34` §3.2).
+            caps.media.supports_hybrid_gfx_v1 = self.allow_host_hybrid_gfx();
+            caps.media.supports_pure_tile_lite = false;
+        }
         if self.os_platform == "android" && self.android_status_synced.load(Ordering::Relaxed) {
             caps.input.multitouch_slots = if self.android_a11y_granted.load(Ordering::Relaxed) {
                 10
@@ -6519,7 +6605,13 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             return None;
         }
         if self.is_desktop_host() {
-            let bundle = desktop_host::read_local_clipboard_bundle_ex(cfg!(test)).ok()?;
+            let bundle = match desktop_host::read_local_clipboard_bundle_ex(cfg!(test)) {
+                Ok(b) => b,
+                Err(err) => {
+                    tracing::warn!(%err, "desktop host failed to read local clipboard bundle");
+                    return None;
+                }
+            };
             if bundle.kind == "files" && !bundle.files.is_empty() {
                 let mut items = Vec::with_capacity(bundle.files.len());
                 for f in bundle.files {
@@ -6631,7 +6723,13 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         if self.is_desktop_host() {
             let allow_files = include_files && crate::is_clipboard_file_sync_enabled();
-            let bundle = desktop_host::read_local_clipboard_bundle_ex(allow_files).ok()?;
+            let bundle = match desktop_host::read_local_clipboard_bundle_ex(allow_files) {
+                Ok(b) => b,
+                Err(err) => {
+                    tracing::warn!(%err, "desktop host failed to read local clipboard bundle");
+                    return None;
+                }
+            };
             if bundle.kind == "files" && !bundle.files.is_empty() {
                 let mut items = Vec::with_capacity(bundle.files.len());
                 for f in bundle.files {
@@ -6879,6 +6977,53 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             return if seq > 0 { Some(seq) } else { None };
         }
         Some(self.last_frame_seq.load(Ordering::SeqCst))
+    }
+
+    fn lazy_idle_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+        #[cfg(target_os = "macos")]
+        {
+            if self.is_shield_paused() {
+                return None;
+            }
+            if self.is_desktop_host() {
+                let now = now_epoch_ms();
+                self.desktop_last_poll_ms.store(now, Ordering::Relaxed);
+                let mon = self.resolve_desktop_monitor(target_id)?;
+                if desktop_host::take_user_stopped_capture() {
+                    self.disconnect_active_controllers("macos_user_stopped_screen_sharing");
+                    return None;
+                }
+                if unsafe { kuku_macos_preflight_screen_capture() == 0 } {
+                    handle_macos_screen_capture_denied("lazy_idle_rgba_frame");
+                    return None;
+                }
+                self.ensure_desktop_display_capture_started(&mon, true);
+                let cached = self
+                    .lazy_idle_rgba_cache
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                let since_seq = cached
+                    .as_ref()
+                    .filter(|(tid, ..)| tid == target_id)
+                    .map(|(_, _, _, seq, _)| *seq)
+                    .unwrap_or(0);
+                if let Some((w, h, seq, rgba)) = desktop_host::peek_lazy_idle_rgba(since_seq) {
+                    let arc = Arc::new(rgba);
+                    if let Ok(mut g) = self.lazy_idle_rgba_cache.lock() {
+                        *g = Some((target_id.to_owned(), w, h, seq, Arc::clone(&arc)));
+                    }
+                    return Some((w, h, seq, 0u16, arc));
+                }
+                if let Some((tid, w, h, seq, arc)) = cached
+                    && tid == target_id
+                {
+                    return Some((w, h, seq, 0u16, arc));
+                }
+                return None;
+            }
+        }
+        self.latest_rgba_frame(target_id)
     }
 
     fn latest_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
@@ -11043,6 +11188,45 @@ mod tests {
     }
 
     #[test]
+    fn yield_for_session_takeover_does_not_kick_or_pause_shield() {
+        let scratch = std::env::temp_dir().join(format!("kuku-takeover-{}", std::process::id()));
+        let backend = LocalAgentHostBackend::new(
+            "desk-takeover".into(),
+            "My Win".into(),
+            "windows".into(),
+            scratch.clone(),
+            None,
+        );
+        backend.shield_paused.store(false, Ordering::SeqCst);
+        backend.krp_port.store(17582, Ordering::SeqCst);
+        backend.blackout_enabled.store(true, Ordering::SeqCst);
+        if let Ok(mut list) = backend.active_controllers.write() {
+            list.push(ActiveControllerSessionView {
+                session_id: "sess-1".into(),
+                client_name: "Controller".into(),
+                client_platform: "windows".into(),
+                peer_addr: "127.0.0.1:50000".into(),
+                is_relay: false,
+                is_lan: true,
+                connected_at_ms: 1,
+                last_activity_kind: "connected".into(),
+                last_activity_detail: None,
+                last_activity_at_ms: 1,
+            });
+        }
+
+        backend.yield_for_session_takeover("user_session_takeover");
+
+        assert_eq!(backend.session_kick_epoch.load(Ordering::SeqCst), 0);
+        assert!(!backend.shield_paused.load(Ordering::SeqCst));
+        assert_eq!(backend.emergency_revoked_count.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.krp_port.load(Ordering::SeqCst), 0);
+        assert!(!backend.blackout_enabled.load(Ordering::SeqCst));
+        assert!(backend.active_controllers.read().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
     fn local_agent_host_starts_paused_by_default_and_blocks_remote_start() {
         let backend = LocalAgentHostBackend::new(
             "desk-default-off".into(),
@@ -13479,6 +13663,51 @@ mod tests {
             .unwrap();
         assert!(!disabled.enabled);
         assert_eq!(disabled.mode, kuku_proto::HostTotpMode::Off);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hybrid_gfx_host_policy_defaults_true_and_persists_to_disk() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-agent-hybrid-gfx-policy-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        // Legacy host_security.json omitting allow_host_hybrid_gfx defaults to true.
+        let legacy: PersistedHostSecuritySettings =
+            serde_json::from_str("{}").expect("deserialize legacy security settings");
+        assert!(legacy.allow_host_hybrid_gfx);
+
+        let backend = LocalAgentHostBackend::new(
+            "host-gfx-test".into(),
+            "GFX Host".into(),
+            "windows".into(),
+            dir.join("staging"),
+            None,
+        );
+        assert!(backend.allow_host_hybrid_gfx());
+        assert!(backend.status_view().allow_host_hybrid_gfx);
+
+        assert!(!backend.set_allow_host_hybrid_gfx(false));
+        assert!(!backend.allow_host_hybrid_gfx());
+        assert!(!backend.status_view().allow_host_hybrid_gfx);
+        assert!(!kuku_remote::gfx_hybrid::host_allows_hybrid_gfx());
+
+        let reloaded = LocalAgentHostBackend::new(
+            "host-gfx-test".into(),
+            "GFX Host".into(),
+            "windows".into(),
+            dir.join("staging"),
+            None,
+        );
+        assert!(!reloaded.allow_host_hybrid_gfx());
+        assert!(!reloaded.status_view().allow_host_hybrid_gfx);
+
+        // Restore global flag so parallel unit tests see default `true`.
+        assert!(reloaded.set_allow_host_hybrid_gfx(true));
+        assert!(kuku_remote::gfx_hybrid::host_allows_hybrid_gfx());
 
         let _ = fs::remove_dir_all(&dir);
     }

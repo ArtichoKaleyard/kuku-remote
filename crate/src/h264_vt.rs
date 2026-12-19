@@ -3833,6 +3833,8 @@ mod win_mf {
         dxgi_manager: Option<windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager>,
         _d3d11_device: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
         async_event_rx: Option<std::sync::mpsc::Receiver<u32>>,
+        async_event_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        async_event_join: Option<std::thread::JoinHandle<()>>,
         is_async_mft: bool,
         is_sw_cpu_mft: bool,
         hw_cooldown_fallback: bool,
@@ -3903,30 +3905,63 @@ mod win_mf {
                 return;
             }
             self.is_shut_down = true;
-            self.pending_outputs.clear();
-            self.staging_incomplete_au = None;
-            self.input_ring.clear();
-            self.strided_nv12_scratch.clear();
-            self.reusable_out_sample = None;
+            // 1. Signal `kuku-mft-ev` to stop and close its channel BEFORE touching COM objects,
+            //    while keeping `input_ring`, `reusable_out_sample`, `dxgi_manager`, and
+            //    `_d3d11_device` alive so AMD/Intel/NVIDIA async driver worker threads never hit
+            //    a freed buffer or surface during FLUSH/EOS/Shutdown.
+            if let Some(flag) = self.async_event_stop.take() {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
             self.async_event_rx = None;
-            self.codec_api = None;
+            struct ShutdownComMtaGuard {
+                active: bool,
+            }
+            impl Drop for ShutdownComMtaGuard {
+                fn drop(&mut self) {
+                    if self.active {
+                        unsafe {
+                            CoUninitialize();
+                        }
+                    }
+                }
+            }
             unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let _com = ShutdownComMtaGuard {
+                    active: CoInitializeEx(None, COINIT_MULTITHREADED).is_ok(),
+                };
                 let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
                 let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
                 let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+                self.codec_api = None;
+                if let Ok(shutdown) = self.transform.cast::<IMFShutdown>() {
+                    let _ = shutdown.Shutdown();
+                }
+                // Wait up to 250ms for `kuku-mft-ev` to exit after `IMFShutdown::Shutdown()`
+                // wakes `GetEvent` with `MF_E_SHUTDOWN` (bounded so a hung driver cannot deadlock).
+                if let Some(handle) = self.async_event_join.take() {
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(250);
+                    while !handle.is_finished() && std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    if handle.is_finished() {
+                        let _ = handle.join();
+                    }
+                }
                 if self.dxgi_manager.is_some() {
                     let _ = self.transform.ProcessMessage(
                         windows::Win32::Media::MediaFoundation::MFT_MESSAGE_SET_D3D_MANAGER,
                         0,
                     );
                 }
-                if let Ok(shutdown) = self.transform.cast::<IMFShutdown>() {
-                    let _ = shutdown.Shutdown();
-                }
                 if let Some(act) = self.activate.take() {
                     let _ = act.ShutdownObject();
                 }
+                self.pending_outputs.clear();
+                self.staging_incomplete_au = None;
+                self.input_ring.clear();
+                self.strided_nv12_scratch.clear();
+                self.reusable_out_sample = None;
                 self.dxgi_manager = None;
                 self._d3d11_device = None;
             }
@@ -4955,31 +4990,56 @@ mod win_mf {
                     cpu_bps_clamped
                 };
 
-                let async_event_rx = if is_async_mft {
+                let (async_event_rx, async_event_stop, async_event_join) = if is_async_mft {
                     transform
                         .cast::<windows::Win32::Media::MediaFoundation::IMFMediaEventGenerator>()
                         .ok()
                         .and_then(|eg| {
                             let (ev_tx, ev_rx) = std::sync::mpsc::channel::<u32>();
+                            let stop_flag =
+                                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let stop_for_thread = std::sync::Arc::clone(&stop_flag);
                             let send_eg = SendEventGen(eg);
                             std::thread::Builder::new()
                                 .name("kuku-mft-ev".into())
                                 .spawn(move || {
-                                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                                    struct EvComMtaGuard {
+                                        active: bool,
+                                    }
+                                    impl Drop for EvComMtaGuard {
+                                        fn drop(&mut self) {
+                                            if self.active {
+                                                unsafe {
+                                                    CoUninitialize();
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let _com = EvComMtaGuard {
+                                        active: CoInitializeEx(None, COINIT_MULTITHREADED).is_ok(),
+                                    };
                                     let eg_holder = send_eg;
                                     let block_flags = windows::Win32::Media::MediaFoundation::MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0);
-                                    while let Ok(ev) = eg_holder.0.GetEvent(block_flags) {
+                                    while !stop_for_thread.load(std::sync::atomic::Ordering::Acquire) {
+                                        let Ok(ev) = eg_holder.0.GetEvent(block_flags) else {
+                                            break;
+                                        };
+                                        if stop_for_thread.load(std::sync::atomic::Ordering::Acquire) {
+                                            break;
+                                        }
                                         let et = ev.GetType().unwrap_or(0);
                                         if ev_tx.send(et).is_err() {
                                             break;
                                         }
                                     }
+                                    drop(eg_holder);
                                 })
                                 .ok()
-                                .map(|_| ev_rx)
+                                .map(|handle| (Some(ev_rx), Some(stop_flag), Some(handle)))
                         })
+                        .unwrap_or((None, None, None))
                 } else {
-                    None
+                    (None, None, None)
                 };
 
                 let nv12_bytes = ((even_w as usize) * (even_h as usize) * 3 / 2) as u32;
@@ -5154,6 +5214,8 @@ mod win_mf {
                     dxgi_manager,
                     _d3d11_device: d3d11_device,
                     async_event_rx,
+                    async_event_stop,
+                    async_event_join,
                     is_async_mft,
                     is_sw_cpu_mft,
                     hw_cooldown_fallback: is_sw_cpu_mft
@@ -5836,10 +5898,14 @@ mod win_mf {
             self.pending_outputs.push_back((annex_b, is_kf));
         }
 
-        fn next_input_ring_slot(&mut self) -> usize {
-            let slot = self.ring_write_cursor % self.input_ring.len();
-            self.ring_write_cursor = (self.ring_write_cursor + 1) % self.input_ring.len();
-            slot
+        fn next_input_ring_slot(&mut self) -> Option<usize> {
+            let len = self.input_ring.len();
+            if len == 0 {
+                return None;
+            }
+            let slot = self.ring_write_cursor % len;
+            self.ring_write_cursor = (self.ring_write_cursor + 1) % len;
+            Some(slot)
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -6380,6 +6446,57 @@ mod win_mf {
             Ok(out)
         }
 
+        unsafe fn handle_output_stream_change(&mut self) {
+            unsafe {
+                let target_subtype = mf_subtype_for_wire_codec(self.active_codec);
+                let mut fallback_mt: Option<IMFMediaType> = None;
+                let mut chosen_mt: Option<IMFMediaType> = None;
+                for idx in 0..16u32 {
+                    let Ok(mt) = self.transform.GetOutputAvailableType(0, idx) else {
+                        break;
+                    };
+                    if fallback_mt.is_none() {
+                        fallback_mt = Some(mt.clone());
+                    }
+                    if mt.GetGUID(&MF_MT_SUBTYPE).ok() == Some(target_subtype) {
+                        chosen_mt = Some(mt);
+                        break;
+                    }
+                }
+                let Some(new_out) = chosen_mt.or(fallback_mt) else {
+                    return;
+                };
+                if self.transform.SetOutputType(0, &new_out, 0).is_ok() {
+                    if let Ok(out_info) = self.transform.GetOutputStreamInfo(0) {
+                        self.provides_output_samples = (out_info.dwFlags
+                            & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
+                                | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
+                            != 0;
+                    }
+                    Self::cache_sequence_header_from_media_type(
+                        &new_out,
+                        self.active_codec,
+                        &mut self.cached_sps,
+                        &mut self.cached_pps,
+                        &mut self.cached_seq_header,
+                    );
+                    if let Some(ref api) = self.codec_api {
+                        let v_true = make_variant_bool(true);
+                        let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &v_true);
+                        let _ = api.SetValue(&CODECAPI_AVEncCommonRealTime, &v_true);
+                        Self::apply_rate_and_qp_props(
+                            api,
+                            (self.width, self.height),
+                            self.bitrate_bps,
+                            !self.is_sw_cpu_mft,
+                            self.explicit_qp_bounds,
+                            &mut self.applied_qp_bounds,
+                        );
+                    }
+                }
+            }
+        }
+
         unsafe fn drain_async_outputs_once(
             &mut self,
             have_output_count: &mut u32,
@@ -6405,16 +6522,7 @@ mod win_mf {
                             }
                         }
                         Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                            if let Ok(new_out) = self.transform.GetOutputAvailableType(0, 0) {
-                                let _ = self.transform.SetOutputType(0, &new_out, 0);
-                                Self::cache_sequence_header_from_media_type(
-                                    &new_out,
-                                    self.active_codec,
-                                    &mut self.cached_sps,
-                                    &mut self.cached_pps,
-                                    &mut self.cached_seq_header,
-                                );
-                            }
+                            self.handle_output_stream_change();
                         }
                         Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
                             *have_output_count = 0;
@@ -6462,16 +6570,7 @@ mod win_mf {
                             }
                         }
                         Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                            if let Ok(new_out) = self.transform.GetOutputAvailableType(0, 0) {
-                                let _ = self.transform.SetOutputType(0, &new_out, 0);
-                                Self::cache_sequence_header_from_media_type(
-                                    &new_out,
-                                    self.active_codec,
-                                    &mut self.cached_sps,
-                                    &mut self.cached_pps,
-                                    &mut self.cached_seq_header,
-                                );
-                            }
+                            self.handle_output_stream_change();
                         }
                         Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
                             return Ok(());
@@ -6565,6 +6664,7 @@ mod win_mf {
                     scaled_even_w,
                     scaled_even_h,
                 );
+            let need_reinit = need_reinit || self.is_shut_down || self.input_ring.is_empty();
             if need_reinit {
                 let prev_cpu_720p_cap = self.cpu_720p_cap;
                 let saved_fps = self.fps;
@@ -6706,7 +6806,9 @@ mod win_mf {
                             }
                         }
 
-                        let ring_slot = self.next_input_ring_slot();
+                        let Some(ring_slot) = self.next_input_ring_slot() else {
+                            return Err("Windows MFT input ring unavailable".into());
+                        };
                         let (in_sample, in_buf) = self.input_ring[ring_slot].clone();
                         Self::write_input_source_into_mft_buffer(
                             &in_buf,
@@ -6797,7 +6899,9 @@ mod win_mf {
                             && self.need_input_credits > 0
                         {
                             fed_cold_primer = true;
-                            let next_slot = self.next_input_ring_slot();
+                            let Some(next_slot) = self.next_input_ring_slot() else {
+                                break;
+                            };
                             let (p_sample, p_buf) = self.input_ring[next_slot].clone();
                             if Self::write_input_source_into_mft_buffer(
                                 &p_buf,
@@ -6929,7 +7033,9 @@ mod win_mf {
                     }
                 }
 
-                let ring_slot = self.next_input_ring_slot();
+                let Some(ring_slot) = self.next_input_ring_slot() else {
+                    return Err("Windows MFT input ring unavailable".into());
+                };
                 let (in_sample, in_buf) = self.input_ring[ring_slot].clone();
                 Self::write_input_source_into_mft_buffer(
                     &in_buf,

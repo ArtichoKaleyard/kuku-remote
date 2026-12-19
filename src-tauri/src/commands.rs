@@ -190,6 +190,23 @@ fn spawn_client_control_event_forwarder(app: &AppHandle, client: &Arc<KrpRemoteC
                         }),
                     );
                 }
+                Ok(kuku_proto::KrpRpcMessage::HybridGfxModeAck {
+                    target_id,
+                    stream_slot,
+                    active_pipeline,
+                    fallback_reason,
+                }) => {
+                    let _ = app_handle.emit(
+                        "remote-hybrid-gfx-ack",
+                        serde_json::json!({
+                            "host_id": hid,
+                            "target_id": target_id,
+                            "stream_slot": stream_slot,
+                            "active_pipeline": active_pipeline,
+                            "fallback_reason": fallback_reason,
+                        }),
+                    );
+                }
                 Ok(kuku_proto::KrpRpcMessage::ClipboardData {
                     target_id,
                     text,
@@ -4787,6 +4804,41 @@ async fn set_remote_stream_quality_inner(
     .await
 }
 
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn set_remote_hybrid_gfx_mode(
+    host_id: String,
+    target_id: String,
+    stream_slot: Option<u16>,
+    enable_hybrid: bool,
+    request_idr: bool,
+    max_patch_kbps: Option<u32>,
+    allow_pure_tile_lite: Option<bool>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::ops::HybridGfxModeStatusView, String> {
+    Box::pin(kuku_remote_backend::ops::set_remote_hybrid_gfx_mode(
+        &host_id,
+        &target_id,
+        stream_slot,
+        enable_hybrid,
+        request_idr,
+        max_patch_kbps,
+        allow_pure_tile_lite.unwrap_or(false),
+        &state,
+    ))
+    .await
+}
+
+#[tauri::command]
+pub fn get_host_hybrid_gfx_policy(state: State<'_, RemoteAppState>) -> bool {
+    kuku_remote_backend::ops::get_host_hybrid_gfx_policy(&state)
+}
+
+#[tauri::command]
+pub fn set_host_hybrid_gfx_policy(allow: bool, state: State<'_, RemoteAppState>) -> bool {
+    kuku_remote_backend::ops::set_host_hybrid_gfx_policy(allow, &state)
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RemoteDisplayModesView {
     pub target_id: String,
@@ -7158,6 +7210,28 @@ pub async fn capture_target_thumbnail(
     client
         .capture_thumbnail(&target_id, max_width.unwrap_or(384))
         .await
+}
+
+#[tauri::command]
+pub async fn capture_target_thumbnail_if_changed(
+    host_id: String,
+    target_id: String,
+    max_width: Option<u32>,
+    known_dhash_hex: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::ops::WallThumbnailCaptureResult, String> {
+    let st = state.inner();
+    Box::pin(async move {
+        kuku_remote_backend::ops::capture_target_thumbnail_if_changed(
+            &host_id,
+            &target_id,
+            max_width.unwrap_or(384),
+            known_dhash_hex,
+            st,
+        )
+        .await
+    })
+    .await
 }
 
 #[tauri::command]
@@ -11887,6 +11961,8 @@ pub fn sync_ui_preferences(
     host_min_direct_encryption_mode: Option<String>,
     hide_dock_when_in_tray: Option<bool>,
     clipboard_file_sync_enabled: Option<bool>,
+    experimental_hybrid_gfx: Option<bool>,
+    hybrid_gfx_max_patch_kbps: Option<u32>,
     app: AppHandle,
     state: State<'_, RemoteAppState>,
 ) -> crate::UiPreferencesView {
@@ -11917,6 +11993,8 @@ pub fn sync_ui_preferences(
             host_min_direct_encryption_mode: host_min_direct_encryption_mode.as_deref(),
             hide_dock_when_in_tray,
             clipboard_file_sync_enabled,
+            experimental_hybrid_gfx,
+            hybrid_gfx_max_patch_kbps,
             ..Default::default()
         },
         &state,
@@ -12909,6 +12987,10 @@ mod ipc_stack_budget_tests {
             (
                 "set_remote_stream_quality",
                 ret_sz_11::<_, _, _, _, _, _, _, _, _, _, St, _>(set_remote_stream_quality),
+            ),
+            (
+                "set_remote_hybrid_gfx_mode",
+                ret_sz_8::<_, _, _, _, _, _, _, St, _>(set_remote_hybrid_gfx_mode),
             ),
             (
                 "host_power_control",

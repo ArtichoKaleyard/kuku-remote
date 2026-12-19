@@ -983,7 +983,9 @@ pub fn run_headless_loginwindow_agent() {
                 let _ = prev.send(true);
             }
             #[cfg(feature = "role-agent")]
-            state.agent_backend.emergency_stop("user_session_takeover");
+            state
+                .agent_backend
+                .yield_for_session_takeover("user_session_takeover");
             let _ = fs::remove_file(&listening_flag);
             let _ = fs::remove_file(&yield_flag);
         });
@@ -1770,7 +1772,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                             let _ = fs::write(&yield_flag, b"user_session_present");
                             sync_cloud_session_back_to_user_dir(&sys_dir);
                             unsafe {
-                                if WaitForSingleObject(h, 1200) == WAIT_TIMEOUT {
+                                if WaitForSingleObject(h, 2500) == WAIT_TIMEOUT {
                                     let _ = TerminateProcess(h, 0);
                                 }
                                 let _ = CloseHandle(h);
@@ -1846,20 +1848,22 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                         // Keep `--loginwindow-agent` streaming seamlessly across the Windows 11
                         // "Welcome" (`欢迎`) profile initialization phase until the user-session
                         // `kuku-remote-app.exe --autostart` signals `user_session_yield.flag` (with a
-                        // ~25s hard safety ceiling so SYSTEM worker never lingers if autostart is off).
+                        // ~60s hard safety ceiling so SYSTEM worker never lingers if autostart is off
+                        // while avoiding premature teardown during slow Windows 11 profile/startup init.
                         logged_in_ticks = logged_in_ticks.saturating_add(1);
-                        if yield_flag.exists() || logged_in_ticks >= 55 {
+                        if yield_flag.exists() || logged_in_ticks >= 135 {
                             let _ = fs::write(&yield_flag, b"user_logged_in");
                             sync_cloud_session_back_to_user_dir(&sys_dir);
                             if let Some((h, _, _)) = worker_proc.take() {
                                 worker_spawned_at = None;
                                 unsafe {
-                                    if WaitForSingleObject(h, 1200) == WAIT_TIMEOUT {
+                                    if WaitForSingleObject(h, 2500) == WAIT_TIMEOUT {
                                         let _ = TerminateProcess(h, 0);
                                     }
                                     let _ = CloseHandle(h);
                                 }
                                 let _ = fs::remove_file(&listening_flag);
+                                let _ = fs::remove_file(&yield_flag);
                             }
                         }
                     }

@@ -963,6 +963,134 @@ pub async fn set_remote_stream_quality(
     .await
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct HybridGfxModeStatusView {
+    pub active_pipeline: String,
+    pub fallback_reason: Option<String>,
+}
+
+fn hybrid_pipeline_wire_name(mode: kuku_proto::HybridGfxPipelineMode) -> &'static str {
+    match mode {
+        kuku_proto::HybridGfxPipelineMode::ClassicVideo => "classic_video",
+        kuku_proto::HybridGfxPipelineMode::HybridGfxV1 => "hybrid_gfx_v1",
+        kuku_proto::HybridGfxPipelineMode::PureTileLite => "pure_tile_lite",
+    }
+}
+
+fn hybrid_fallback_wire_name(reason: kuku_proto::HybridGfxFallbackReason) -> &'static str {
+    match reason {
+        kuku_proto::HybridGfxFallbackReason::UserOff => "user_off",
+        kuku_proto::HybridGfxFallbackReason::DecodeError => "decode_error",
+        kuku_proto::HybridGfxFallbackReason::CompositorError => "compositor_error",
+        kuku_proto::HybridGfxFallbackReason::CpuOverload => "cpu_overload",
+        kuku_proto::HybridGfxFallbackReason::MemoryPressure => "memory_pressure",
+        kuku_proto::HybridGfxFallbackReason::PrivacyBlackout => "privacy_blackout",
+        kuku_proto::HybridGfxFallbackReason::HostPolicyDisabled => "host_policy_disabled",
+        kuku_proto::HybridGfxFallbackReason::Unsupported => "unsupported",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn set_remote_hybrid_gfx_mode(
+    host_id: &str,
+    target_id: &str,
+    stream_slot: Option<u16>,
+    enable_hybrid: bool,
+    request_idr: bool,
+    max_patch_kbps: Option<u32>,
+    allow_pure_tile_lite: bool,
+    state: &RemoteAppState,
+) -> Result<HybridGfxModeStatusView, String> {
+    let client = crate::get_client(state, host_id)?;
+    let (mode, reason) = client
+        .set_hybrid_gfx_mode(
+            target_id,
+            stream_slot,
+            enable_hybrid,
+            request_idr,
+            max_patch_kbps,
+            allow_pure_tile_lite,
+        )
+        .await?;
+    Ok(HybridGfxModeStatusView {
+        active_pipeline: hybrid_pipeline_wire_name(mode).to_owned(),
+        fallback_reason: reason.map(|r| hybrid_fallback_wire_name(r).to_owned()),
+    })
+}
+
+pub fn get_host_hybrid_gfx_policy(state: &RemoteAppState) -> bool {
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.allow_host_hybrid_gfx()
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = state;
+        kuku_remote::gfx_hybrid::host_allows_hybrid_gfx()
+    }
+}
+
+pub fn set_host_hybrid_gfx_policy(allow: bool, state: &RemoteAppState) -> bool {
+    #[cfg(feature = "role-agent")]
+    {
+        let val = state.agent_backend.set_allow_host_hybrid_gfx(allow);
+        sync_cloud_mesh_registration_inner(state);
+        val
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = state;
+        kuku_remote::gfx_hybrid::set_host_allows_hybrid_gfx(allow)
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WallThumbnailCaptureResult {
+    pub unchanged: bool,
+    pub data_url: Option<String>,
+    pub dhash_hex: Option<String>,
+}
+
+/// Captures a screen-wall thumbnail only when its perceptual `dhash64` differs from
+/// `known_dhash_hex` (16-char lowercase hex string so JS 53-bit `Number` never truncates it).
+pub async fn capture_target_thumbnail_if_changed(
+    host_id: &str,
+    target_id: &str,
+    max_width: u32,
+    known_dhash_hex: Option<String>,
+    state: &RemoteAppState,
+) -> Result<WallThumbnailCaptureResult, String> {
+    let client = crate::get_client(state, host_id)?;
+    let known = known_dhash_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| u64::from_str_radix(s, 16).ok());
+    let snap = client
+        .capture_snapshot_png_if_changed(target_id, max_width, known)
+        .await?;
+    let dhash_hex = snap.dhash64.map(|v| format!("{v:016x}"));
+    if snap.png_base64.is_empty() && known.is_some() && snap.dhash64 == known {
+        return Ok(WallThumbnailCaptureResult {
+            unchanged: true,
+            data_url: None,
+            dhash_hex,
+        });
+    }
+    let data_url = if snap.png_base64.is_empty() {
+        None
+    } else if snap.png_base64.starts_with("data:") {
+        Some(snap.png_base64)
+    } else {
+        Some(format!("data:image/png;base64,{}", snap.png_base64))
+    };
+    Ok(WallThumbnailCaptureResult {
+        unchanged: false,
+        data_url,
+        dhash_hex,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn set_remote_stream_quality_with_codec(
     host_id: &str,
@@ -3045,6 +3173,7 @@ pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusVie
             host_totp_recovery_codes_remaining: 0,
             require_totp_for_trusted: false,
             require_totp_even_with_piv: false,
+            allow_host_hybrid_gfx: kuku_remote::gfx_hybrid::host_allows_hybrid_gfx(),
         }
     }
 }
@@ -3832,6 +3961,7 @@ pub fn stop_all_agent_sessions_inner(
             host_totp_recovery_codes_remaining: 0,
             require_totp_for_trusted: false,
             require_totp_even_with_piv: false,
+            allow_host_hybrid_gfx: kuku_remote::gfx_hybrid::host_allows_hybrid_gfx(),
         }
     }
 }
@@ -6528,6 +6658,20 @@ fn sync_ui_patch_to_prefs_v2_ram(
             state,
             "clipboard_file_sync_enabled",
             serde_json::json!(saved.clipboard_file_sync_enabled),
+        );
+    }
+    if patch.experimental_hybrid_gfx.is_some() {
+        crate::piv_auth::set_sync_pref_field_in_ram(
+            state,
+            "experimental_hybrid_gfx",
+            serde_json::json!(saved.experimental_hybrid_gfx),
+        );
+    }
+    if patch.hybrid_gfx_max_patch_kbps.is_some() {
+        crate::piv_auth::set_sync_pref_field_in_ram(
+            state,
+            "hybrid_gfx_max_patch_kbps",
+            serde_json::json!(saved.hybrid_gfx_max_patch_kbps),
         );
     }
 }

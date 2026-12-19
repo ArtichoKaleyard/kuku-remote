@@ -217,6 +217,15 @@ unsafe extern "C" {
         out_ptr: *mut *mut u8,
         out_len: *mut usize,
     ) -> i32;
+    fn kuku_macos_capture_peek_lazy_rgba_for_display(
+        display_id: u32,
+        since_h264_seq: u32,
+        out_w: *mut u32,
+        out_h: *mut u32,
+        out_h264_seq: *mut u32,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
     fn kuku_macos_free_buffer(ptr: *mut u8);
     fn kuku_macos_query_cursor_state(
         out_kind: *mut u8,
@@ -3323,6 +3332,39 @@ pub fn take_captured_rgba(since_seq: u32) -> Option<(u32, u32, u32, Vec<u8>)> {
     Some((w, h, seq, data))
 }
 
+/// One-shot lazy RGBA peek for KuKu-GFX idle sharpening on macOS without extending
+/// `_rgbaSubscriberUntilNs` (so 60–144Hz motion frames remain zero-copy VideoToolbox).
+pub fn peek_lazy_idle_rgba(since_h264_seq: u32) -> Option<(u32, u32, u32, Vec<u8>)> {
+    ensure_capture_alive_if_permitted();
+    let active_target = current_active_mac_target();
+    if active_target == MAC_TARGET_ALL_DISPLAYS {
+        return take_mac_all_comp_rgba(since_h264_seq);
+    }
+    let did = active_target as u32;
+    let mut w = 0u32;
+    let mut h = 0u32;
+    let mut seq = 0u32;
+    let mut ptr_out: *mut u8 = ptr::null_mut();
+    let mut len_out: usize = 0;
+    let ok = unsafe {
+        kuku_macos_capture_peek_lazy_rgba_for_display(
+            did,
+            since_h264_seq,
+            &mut w,
+            &mut h,
+            &mut seq,
+            &mut ptr_out,
+            &mut len_out,
+        )
+    };
+    if ok != 1 || ptr_out.is_null() || len_out == 0 {
+        return None;
+    }
+    let data = unsafe { std::slice::from_raw_parts(ptr_out, len_out).to_vec() };
+    unsafe { kuku_macos_free_buffer(ptr_out) };
+    Some((w, h, seq, data))
+}
+
 fn now_monotonic_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -6063,6 +6105,35 @@ mod macos_host_tests {
     }
 
     #[test]
+    fn macos_clipboard_bundle_json_serializes_valid_boolean_and_deserializes() {
+        for include_files in [0i32, 1i32] {
+            let ptr = unsafe { kuku_macos_read_clipboard_bundle_json(include_files) };
+            assert!(
+                !ptr.is_null(),
+                "kuku_macos_read_clipboard_bundle_json({include_files}) returned null"
+            );
+            let s = unsafe {
+                let cstr = std::ffi::CStr::from_ptr(ptr.cast());
+                let owned = cstr.to_string_lossy().into_owned();
+                kuku_macos_free_buffer(ptr);
+                owned
+            };
+            let val: serde_json::Value = serde_json::from_str(&s)
+                .unwrap_or_else(|e| panic!("invalid JSON from ObjC clipboard helper: {e}: {s}"));
+            assert!(
+                val.get("has_files").and_then(|v| v.as_bool()).is_some(),
+                "has_files must serialize as a JSON boolean (true/false), not an integer: {s}"
+            );
+            let parsed: Result<MacClipboardBundleJson, _> = serde_json::from_str(&s);
+            assert!(
+                parsed.is_ok(),
+                "MacClipboardBundleJson failed to deserialize ({include_files}): {:?}; payload={s}",
+                parsed.err()
+            );
+        }
+    }
+
+    #[test]
     fn macos_clipboard_concurrent_reads_are_thread_safe() {
         let handles: Vec<_> = (0..8)
             .map(|_| {
@@ -6071,15 +6142,20 @@ mod macos_host_tests {
                         let _cc = unsafe { kuku_macos_clipboard_change_count() };
                         let ptr = unsafe { kuku_macos_read_clipboard_bundle_json(0) };
                         if !ptr.is_null() {
-                            let cstr = unsafe { std::ffi::CStr::from_ptr(ptr.cast()) };
-                            let s = cstr
-                                .to_str()
-                                .expect("clipboard bundle JSON must be valid UTF-8");
+                            let s = unsafe {
+                                let cstr = std::ffi::CStr::from_ptr(ptr.cast());
+                                let owned = cstr.to_str().map(str::to_owned);
+                                kuku_macos_free_buffer(ptr);
+                                owned
+                            }
+                            .expect("clipboard bundle JSON must be valid UTF-8");
                             assert!(
                                 s.starts_with('{') && s.ends_with('}'),
                                 "unexpected clipboard JSON payload: {s}"
                             );
-                            unsafe { kuku_macos_free_buffer(ptr) };
+                            serde_json::from_str::<MacClipboardBundleJson>(&s).unwrap_or_else(
+                                |e| panic!("MacClipboardBundleJson parse failed: {e}; payload={s}"),
+                            );
                         }
                     }
                 })

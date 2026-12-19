@@ -25,6 +25,14 @@ export function getMaxInFlightHwDecodes(): number {
 }
 
 export const LIVE_H264_PACKET_MAGIC = 0x34363248; // "H264" LE
+export const LIVE_H264_FLAG_HYBRID_MASK = 1 << 5; // 32: atomic HybridVideoPrefix precedes bitstream
+
+export interface HybridVideoMaskMeta {
+  colorFlags: number;
+  gridCols: number;
+  dirtyTileBitmap: Uint8Array;
+  isKeyframe: boolean;
+}
 
 const EMPTY_U8 = new Uint8Array(0);
 
@@ -769,9 +777,10 @@ class SpsBitWriter {
  * `max_dec_frame_buffering = max(1, max_num_ref_frames)` so Android Qualcomm/MediaTek/Exynos
  * hardware `MediaCodec` decoders emit every frame immediately (`0` DPB reorder queue hold!).
  */
-function rewriteH264SpsForZeroLatency(
+export function rewriteH264SpsForZeroLatency(
   sps: Uint8Array,
-  zeroHrdBitrates = false
+  zeroHrdBitrates = false,
+  colorFlags?: number
 ): Uint8Array {
   if (sps.byteLength < 4 || (sps[0] & 0x1f) !== 7) return sps;
   try {
@@ -892,9 +901,35 @@ function rewriteH264SpsForZeroLatency(
     let log2MvH = 13;
     let log2MvV = 11;
     let decBufFrames = Math.max(1, maxNumRefFrames);
+    let injectedColorVui = false;
+    const hasColorOverride = colorFlags !== undefined;
+    const colorFullRange = hasColorOverride ? colorFlags & 1 : 0;
+    const colorMatrixCode = hasColorOverride ? (colorFlags >> 1) & 3 : 0;
+    // ITU-T H.264 Annex E Tables E-3/E-4/E-5:
+    // 0 -> BT.709 (1,1,1), 1 -> BT.601 (6,6,6), 2 -> BT.2020 (9,14,9)
+    const [colorPrimaries, colorTransfer, colorMatrix] =
+      colorMatrixCode === 1
+        ? [6, 6, 6]
+        : colorMatrixCode === 2
+        ? [9, 14, 9]
+        : [1, 1, 1];
     if (vuiPresent === 0) {
-      // aspect_ratio=0, overscan=0, video_signal=0, chroma_loc=0, timing=0, nal_hrd=0, vcl_hrd=0, pic_struct=0
-      w.writeBits(0, 8);
+      if (hasColorOverride) {
+        w.writeBit(0); // aspect_ratio_info_present_flag
+        w.writeBit(0); // overscan_info_present_flag
+        w.writeBit(1); // video_signal_type_present_flag
+        w.writeBits(5, 3); // video_format = unspecified
+        w.writeBit(colorFullRange);
+        w.writeBit(1); // colour_description_present_flag
+        w.writeBits(colorPrimaries, 8);
+        w.writeBits(colorTransfer, 8);
+        w.writeBits(colorMatrix, 8);
+        w.writeBits(0, 5); // chroma_loc=0, timing=0, nal_hrd=0, vcl_hrd=0, pic_struct=0
+        injectedColorVui = true;
+      } else {
+        // aspect_ratio=0, overscan=0, video_signal=0, chroma_loc=0, timing=0, nal_hrd=0, vcl_hrd=0, pic_struct=0
+        w.writeBits(0, 8);
+      }
     } else {
       if (copyBit() === 1) {
         const arIdc = copyBits(8);
@@ -906,14 +941,37 @@ function rewriteH264SpsForZeroLatency(
       if (copyBit() === 1) {
         copyBit(); // overscan_appropriate_flag
       }
-      if (copyBit() === 1) {
+      const videoSignalPresent = r.readBit();
+      if (videoSignalPresent === 1) {
+        w.writeBit(1);
         copyBits(3); // video_format
         copyBit(); // video_full_range_flag
-        if (copyBit() === 1) {
+        const colourDescPresent = r.readBit();
+        if (colourDescPresent === 1) {
+          w.writeBit(1);
           copyBits(8);
           copyBits(8);
           copyBits(8);
+        } else if (hasColorOverride) {
+          w.writeBit(1); // colour_description_present_flag = 1
+          w.writeBits(colorPrimaries, 8);
+          w.writeBits(colorTransfer, 8);
+          w.writeBits(colorMatrix, 8);
+          injectedColorVui = true;
+        } else {
+          w.writeBit(0);
         }
+      } else if (hasColorOverride) {
+        w.writeBit(1); // video_signal_type_present_flag = 1
+        w.writeBits(5, 3); // video_format = unspecified
+        w.writeBit(colorFullRange);
+        w.writeBit(1); // colour_description_present_flag = 1
+        w.writeBits(colorPrimaries, 8);
+        w.writeBits(colorTransfer, 8);
+        w.writeBits(colorMatrix, 8);
+        injectedColorVui = true;
+      } else {
+        w.writeBit(0);
       }
       if (copyBit() === 1) {
         copyExpGolomb();
@@ -978,6 +1036,7 @@ function rewriteH264SpsForZeroLatency(
         // `max_dec_frame_buffering` is already tight (`<= max(1, max_num_ref_frames)`), preventing
         // Qualcomm/MediaTek `MediaCodec` from allocating a 16-frame DPB buffer!
         if (
+          !injectedColorVui &&
           !(zeroHrdBitrates && hadHrd) &&
           origMaxReorder === 0 &&
           origMvH <= 15 &&
@@ -1021,8 +1080,12 @@ function rewriteH264SpsForZeroLatency(
   }
 }
 
-function buildAvcCDecoderConfig(rawSps: Uint8Array, pps: Uint8Array): { avcC: Uint8Array; codec: string } {
-  const sps = rewriteH264SpsForZeroLatency(rawSps);
+function buildAvcCDecoderConfig(
+  rawSps: Uint8Array,
+  pps: Uint8Array,
+  colorFlags?: number
+): { avcC: Uint8Array; codec: string } {
+  const sps = rewriteH264SpsForZeroLatency(rawSps, false, colorFlags);
   const profileIdc = sps.length > 1 ? sps[1] : 0x42;
   const profileCompat = sps.length > 2 ? sps[2] : 0xe0;
   const levelIdc = sps.length > 3 ? sps[3] : 0x28;
@@ -1308,6 +1371,9 @@ export class HardwareH264StreamDecoder {
   private auxWaitingForKey = true;
   private auxLastFedSeq = 0;
   private dualModeActive = false;
+  private pendingHybridMasksBySeq = new Map<number, HybridVideoMaskMeta>();
+  private lastHybridColorFlags: number | undefined = undefined;
+  private lastAppliedColorFlags: number | undefined = undefined;
   private liveYuv444Active = false;
   private mainCopyRing: Uint8Array[] = [];
   private mainCopyRingIdx = 0;
@@ -1469,6 +1535,11 @@ export class HardwareH264StreamDecoder {
     this.lastFeedAtMs = 0;
     this.queueHighSince = 0;
     this.metaByTs.clear();
+    this.pendingHybridMasksBySeq.clear();
+    this.lastHybridColorFlags = undefined;
+    this.lastAppliedColorFlags = undefined;
+    this.cachedAvcC = null;
+    this.lastStructuralSps = null;
     this.clearPendingDualPairings();
     this.lastReportedCodecKind = null;
     this.setLiveYuv444(false);
@@ -1602,7 +1673,7 @@ export class HardwareH264StreamDecoder {
     ) {
       return true;
     }
-    this.closeDecoder();
+    this.closeDecoder(true);
     try {
       const dec = new VideoDecoder({
         output: (vf: VideoFrame) => {
@@ -2132,6 +2203,7 @@ export class HardwareH264StreamDecoder {
     const pktIsYuv444Dual = (flags & 4) !== 0;
     const pktIsAv1 = (flags & 8) !== 0;
     const pktIsVp9 = (flags & 16) !== 0;
+    const pktHasHybridMask = (flags & LIVE_H264_FLAG_HYBRID_MASK) !== 0;
     const codecKind: ActiveVideoCodecKind = pktIsAv1
       ? "av1"
       : pktIsVp9
@@ -2155,7 +2227,29 @@ export class HardwareH264StreamDecoder {
     }
     if (seq === this.lastFedSeq && !headerKey) return true;
 
-    const rawBody = new Uint8Array(buf, 20);
+    let rawBody = new Uint8Array(buf, 20);
+    if (pktHasHybridMask) {
+      if (rawBody.byteLength < 4) return false;
+      const maskLen = rawBody[0] | (rawBody[1] << 8);
+      const colorFlags = rawBody[2];
+      const gridCols = rawBody[3];
+      if (rawBody.byteLength < 4 + maskLen) return false;
+      const maskBytes = rawBody.subarray(4, 4 + maskLen);
+      if (this.pendingHybridMasksBySeq.size >= 64) {
+        const oldest = this.pendingHybridMasksBySeq.keys().next().value;
+        if (oldest !== undefined) this.pendingHybridMasksBySeq.delete(oldest);
+      }
+      this.pendingHybridMasksBySeq.set(seq >>> 0, {
+        colorFlags,
+        gridCols,
+        dirtyTileBitmap: new Uint8Array(maskBytes),
+        isKeyframe: headerKey,
+      });
+      this.lastHybridColorFlags = colorFlags;
+      rawBody = rawBody.subarray(4 + maskLen);
+    } else if (this.lastHybridColorFlags !== undefined) {
+      this.lastHybridColorFlags = undefined;
+    }
     let rawAnnexB: Uint8Array = rawBody;
     let auxAnnexB: Uint8Array | null = null;
     if (pktIsYuv444Dual) {
@@ -2223,15 +2317,35 @@ export class HardwareH264StreamDecoder {
       chunkBytes = parsed.hvccPayload;
     } else if (!this.useAnnexBFallback) {
       const parsed = parseAnnexBToAvc(rawAnnexB);
+      const frameIsKey = headerKey || parsed.hasIdr;
       let paramsChanged = false;
+      const colorFlagsChanged = this.lastHybridColorFlags !== this.lastAppliedColorFlags;
       if (parsed.sps && parsed.sps.byteLength >= 4 && !arraysEqual(this.lastSps, parsed.sps)) {
-        const nextStructuralSps = rewriteH264SpsForZeroLatency(parsed.sps, true);
+        const nextStructuralSps = rewriteH264SpsForZeroLatency(
+          parsed.sps,
+          true,
+          this.lastHybridColorFlags
+        );
         const structuralChanged = !arraysEqual(this.lastStructuralSps, nextStructuralSps);
         this.lastSps = new Uint8Array(parsed.sps);
+        this.lastAppliedColorFlags = this.lastHybridColorFlags;
         if (structuralChanged) {
           this.lastStructuralSps = nextStructuralSps;
           paramsChanged = true;
         }
+      } else if (
+        colorFlagsChanged &&
+        frameIsKey &&
+        this.lastSps &&
+        this.lastSps.byteLength >= 4
+      ) {
+        this.lastAppliedColorFlags = this.lastHybridColorFlags;
+        this.lastStructuralSps = rewriteH264SpsForZeroLatency(
+          this.lastSps,
+          true,
+          this.lastHybridColorFlags
+        );
+        paramsChanged = true;
       }
       if (parsed.pps && parsed.pps.byteLength >= 1 && !arraysEqual(this.lastPps, parsed.pps)) {
         this.lastPps = new Uint8Array(parsed.pps);
@@ -2248,7 +2362,11 @@ export class HardwareH264StreamDecoder {
         return true;
       }
       if (paramsChanged || !this.cachedAvcC) {
-        const built = buildAvcCDecoderConfig(this.lastSps, this.lastPps);
+        const built = buildAvcCDecoderConfig(
+          this.lastSps,
+          this.lastPps,
+          this.lastAppliedColorFlags
+        );
         this.cachedAvcC = built.avcC;
         this.cachedCodec = built.codec;
       }
@@ -2533,7 +2651,7 @@ export class HardwareH264StreamDecoder {
     return true;
   }
 
-  private closeDecoder() {
+  private closeDecoder(preservePendingMasks = false) {
     this.pendingChunks.length = 0;
     if (this.decoder) {
       try {
@@ -2554,6 +2672,18 @@ export class HardwareH264StreamDecoder {
     this.chunksSinceLastOutput = 0;
     this.unansweredChunkSince = 0;
     this.metaByTs.clear();
+    if (!preservePendingMasks) {
+      this.pendingHybridMasksBySeq.clear();
+    }
+  }
+
+  public consumeHybridMaskForSeq(seq: number): HybridVideoMaskMeta | null {
+    const key = seq >>> 0;
+    const meta = this.pendingHybridMasksBySeq.get(key) ?? null;
+    if (meta) {
+      this.pendingHybridMasksBySeq.delete(key);
+    }
+    return meta;
   }
 
   public dispose() {

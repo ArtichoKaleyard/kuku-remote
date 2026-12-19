@@ -4800,6 +4800,62 @@ impl OhosRemoteRuntime {
                     .await?;
                 Ok(Value::Null)
             }
+            "set_remote_hybrid_gfx_mode" => {
+                let host_id = args
+                    .get("hostId")
+                    .and_then(Value::as_str)
+                    .ok_or("missing hostId")?;
+                let target_id = args
+                    .get("targetId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("display-0");
+                let stream_slot = args
+                    .get("streamSlot")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u16);
+                let enable_hybrid = args
+                    .get("enableHybrid")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let request_idr = args
+                    .get("requestIdr")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let max_patch_kbps = args
+                    .get("maxPatchKbps")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32);
+                let allow_pure_tile_lite = args
+                    .get("allowPureTileLite")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let (active, reason) = self
+                    .get_client(host_id)?
+                    .set_hybrid_gfx_mode(
+                        target_id,
+                        stream_slot,
+                        enable_hybrid,
+                        request_idr,
+                        max_patch_kbps,
+                        allow_pure_tile_lite,
+                    )
+                    .await?;
+                Ok(json!({
+                    "active_pipeline": match active {
+                        kuku_proto::HybridGfxPipelineMode::ClassicVideo => "classic_video",
+                        kuku_proto::HybridGfxPipelineMode::HybridGfxV1 => "hybrid_gfx_v1",
+                        kuku_proto::HybridGfxPipelineMode::PureTileLite => "pure_tile_lite",
+                    },
+                    "fallback_reason": reason.map(|r| format!("{r:?}").to_ascii_lowercase()),
+                }))
+            }
+            "get_host_hybrid_gfx_policy" => {
+                Ok(json!(kuku_remote::gfx_hybrid::host_allows_hybrid_gfx()))
+            }
+            "set_host_hybrid_gfx_policy" => {
+                let allow = args.get("allow").and_then(Value::as_bool).unwrap_or(true);
+                Ok(json!(kuku_remote::gfx_hybrid::set_host_allows_hybrid_gfx(allow)))
+            }
             "set_remote_auto_clipboard" => {
                 let host_id = args
                     .get("hostId")

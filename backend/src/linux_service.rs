@@ -1092,7 +1092,9 @@ pub fn run_linux_prelogin_service() {
                     let _ = prev.send(true);
                 }
                 #[cfg(feature = "role-agent")]
-                state.agent_backend.emergency_stop("service_shutdown");
+                state
+                    .agent_backend
+                    .yield_for_session_takeover("service_shutdown");
                 break;
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1112,7 +1114,9 @@ pub fn run_linux_prelogin_service() {
                         let _ = prev.send(true);
                     }
                     #[cfg(feature = "role-agent")]
-                    state.agent_backend.emergency_stop("user_session_takeover");
+                    state
+                        .agent_backend
+                        .yield_for_session_takeover("user_session_takeover");
                     prelogin_hosting_active = false;
                     prelogin_hosting_flag.store(false, Ordering::Release);
                     tracing::info!("Linux pre-login KRP host yielded to user GUI session");

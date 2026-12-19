@@ -2583,17 +2583,6 @@ pub fn run() {
         return;
     }
 
-    #[cfg(target_os = "linux")]
-    {
-        let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-        if !has_x11 && !has_wayland {
-            eprintln!(
-                "KuKu Remote GUI requires an active desktop session (DISPLAY or WAYLAND_DISPLAY). On headless Linux servers, run `kuku-remote-agent` (host daemon) or `kuku` (CLI)."
-            );
-            std::process::exit(1);
-        }
-    }
     let is_crash_dialog = cli_crash_dialog.is_some();
     if let Some(ref f) = cli_crash_dialog {
         let _ = EXPLICIT_CRASH_DIALOG_FILE.set(f.clone());
@@ -2771,6 +2760,21 @@ pub fn run() {
                             std::env::set_var(key, val);
                         }
                     }
+                }
+            }
+            {
+                let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+                let has_wayland =
+                    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+                if !has_x11 && !has_wayland {
+                    eprintln!(
+                        "KuKu Remote GUI requires an active desktop session (DISPLAY or WAYLAND_DISPLAY). On headless Linux servers, run `kuku-remote-agent` (host daemon) or `kuku` (CLI)."
+                    );
+                    std::process::exit(1);
+                }
+                if let Err(msg) = probe_linux_gtk_display_ready() {
+                    eprintln!("{msg}");
+                    std::process::exit(1);
                 }
             }
             let allow_dmabuf = std::env::var("KUKU_ALLOW_WEBKIT_DMABUF")
@@ -3796,6 +3800,9 @@ pub fn run() {
             commands::send_remote_trackpad_gesture,
             commands::send_remote_gamepad,
             commands::set_remote_stream_quality,
+            commands::set_remote_hybrid_gfx_mode,
+            commands::get_host_hybrid_gfx_policy,
+            commands::set_host_hybrid_gfx_policy,
             commands::list_remote_display_modes,
             commands::set_remote_display_resolution,
             commands::create_remote_virtual_display,
@@ -3838,6 +3845,7 @@ pub fn run() {
             commands::start_native_file_drag,
             commands::reveal_local_path_in_folder,
             commands::capture_target_thumbnail,
+            commands::capture_target_thumbnail_if_changed,
             commands::list_remote_apps,
             commands::launch_remote_app,
             commands::ensure_remote_app_ready,
@@ -4082,6 +4090,42 @@ pub fn run() {
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let _ = (app_handle, event);
     });
+}
+
+#[cfg(target_os = "linux")]
+fn probe_linux_gtk_display_ready() -> Result<(), String> {
+    use std::ffi::{c_char, c_int, c_void};
+    const RTLD_LAZY: c_int = 1;
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+    }
+    type GtkInitCheckFn = unsafe extern "C" fn(*mut c_int, *mut *mut *mut c_char) -> c_int;
+
+    unsafe {
+        let lib = dlopen(c"libgtk-3.so.0".as_ptr(), RTLD_LAZY);
+        if lib.is_null() {
+            return Ok(());
+        }
+        let sym = dlsym(lib, c"gtk_init_check".as_ptr());
+        if sym.is_null() {
+            let _ = dlclose(lib);
+            return Ok(());
+        }
+        let gtk_init_check: GtkInitCheckFn = std::mem::transmute(sym);
+        let ok = gtk_init_check(std::ptr::null_mut(), std::ptr::null_mut());
+        let _ = dlclose(lib);
+        if ok == 0 {
+            let display = std::env::var("DISPLAY").unwrap_or_default();
+            let wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
+            let xauth = std::env::var("XAUTHORITY").unwrap_or_default();
+            return Err(format!(
+                "KuKu Remote GUI could not initialize GTK / connect to the desktop display (DISPLAY={display:?}, WAYLAND_DISPLAY={wayland:?}, XAUTHORITY={xauth:?}). Verify your X11/Wayland session and XAUTHORITY permissions, or run `kuku-remote-agent` / `kuku` on headless Linux servers."
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]

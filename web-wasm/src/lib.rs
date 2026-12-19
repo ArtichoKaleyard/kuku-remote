@@ -902,11 +902,31 @@ pub fn inspect_apk_to_json(bytes: &[u8], file_name: &str, virtual_path: &str) ->
 // 5. Flat C-ABI WASM Exports (Zero External JS Imports)
 // =============================================================================
 
+struct TileDecoderSlot {
+    dec: kuku_gfx::TileDecoder,
+    rgba: Vec<u8>,
+    last_w: u16,
+    last_h: u16,
+}
+
+impl TileDecoderSlot {
+    fn new() -> Self {
+        Self {
+            dec: kuku_gfx::TileDecoder::new(),
+            rgba: vec![0u8; kuku_gfx::MAX_TILE_PIXELS * 4],
+            last_w: 0,
+            last_h: 0,
+        }
+    }
+}
+
 struct WasmRuntimeTable {
     next_session_id: u32,
     sessions: HashMap<u32, WebKrpSession>,
     next_hash_id: u32,
     hashers: HashMap<u32, Sha256>,
+    next_tile_dec_id: u32,
+    tile_decoders: HashMap<u32, TileDecoderSlot>,
     out_buf: Vec<u8>,
 }
 
@@ -917,6 +937,8 @@ impl Default for WasmRuntimeTable {
             sessions: HashMap::new(),
             next_hash_id: 1,
             hashers: HashMap::new(),
+            next_tile_dec_id: 1,
+            tile_decoders: HashMap::new(),
             out_buf: Vec::with_capacity(65536),
         }
     }
@@ -1211,6 +1233,90 @@ pub extern "C" fn krp_session_destroy(sid: u32) {
     });
 }
 
+/// Allocates a reusable `kuku-gfx` v1 decoder instance in WASM linear memory, returning `dec_id (> 0)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn krp_tile_decoder_create() -> u32 {
+    RT.with(|rt| {
+        let mut g = rt.borrow_mut();
+        let id = g.next_tile_dec_id;
+        g.next_tile_dec_id = g.next_tile_dec_id.wrapping_add(1).max(1);
+        g.tile_decoders.insert(id, TileDecoderSlot::new());
+        id
+    })
+}
+
+/// Frees a `kuku-gfx` decoder instance (`1` if removed, `0` if not found).
+#[unsafe(no_mangle)]
+pub extern "C" fn krp_tile_decoder_destroy(dec_id: u32) -> u32 {
+    RT.with(|rt| u32::from(rt.borrow_mut().tile_decoders.remove(&dec_id).is_some()))
+}
+
+/// Decodes a `kuku-gfx` v1 encoded payload into the decoder's fixed RGBA8 output buffer.
+/// Returns decoded RGBA byte length (`w * h * 4`) on success, or `0` on invalid handle/corrupt input.
+///
+/// # Safety
+/// `src_ptr` must reference `src_len` valid readable bytes in WASM linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn krp_tile_decode_rgba(
+    dec_id: u32,
+    src_ptr: *const u8,
+    src_len: usize,
+) -> usize {
+    let encoded = unsafe { slice_from_raw(src_ptr, src_len) };
+    let width = if encoded.is_empty() {
+        return 0;
+    } else if (encoded[0] & 1) != 0 {
+        64usize
+    } else if encoded.len() >= 3 {
+        (encoded[1] as usize) + 1
+    } else {
+        return 0;
+    };
+    RT.with(|rt| {
+        let mut g = rt.borrow_mut();
+        let Some(slot) = g.tile_decoders.get_mut(&dec_id) else {
+            return 0;
+        };
+        let mut target = kuku_gfx::TileMut {
+            data: &mut slot.rgba,
+            stride: width * 4,
+            format: kuku_gfx::PixelFormat::Rgba8,
+        };
+        match slot.dec.decode(encoded, &mut target) {
+            Ok(info) => {
+                slot.last_w = info.width as u16;
+                slot.last_h = info.height as u16;
+                info.width * info.height * 4
+            }
+            Err(_) => 0,
+        }
+    })
+}
+
+/// Returns a pointer to the decoder's internal RGBA8 output buffer (null if `dec_id` is unknown).
+#[unsafe(no_mangle)]
+pub extern "C" fn krp_tile_output_ptr(dec_id: u32) -> *const u8 {
+    RT.with(|rt| {
+        rt.borrow()
+            .tile_decoders
+            .get(&dec_id)
+            .map(|slot| slot.rgba.as_ptr())
+            .unwrap_or(std::ptr::null())
+    })
+}
+
+/// Returns `(width as u32) | ((height as u32) << 16)` from the last successful decode (`0` if unknown).
+#[unsafe(no_mangle)]
+pub extern "C" fn krp_tile_last_dims(dec_id: u32) -> u32 {
+    RT.with(|rt| {
+        rt.borrow()
+            .tile_decoders
+            .get(&dec_id)
+            .map(|slot| u32::from(slot.last_w) | (u32::from(slot.last_h) << 16))
+            .unwrap_or(0)
+    })
+}
+
 /// # Safety
 /// `tid32_ptr` must point to 32 bytes; `secret_ptr` must point to `secret_len` UTF-8 bytes.
 #[unsafe(no_mangle)]
@@ -1500,5 +1606,50 @@ mod tests {
             ed25519_pubkey_fingerprint(&host_kp.pubkey_hex()),
             kuku_remote::e2ee::ed25519_pubkey_fingerprint(&host_kp.pubkey_hex())
         );
+    }
+
+    #[test]
+    fn wasm_c_abi_tile_decoder_roundtrips_edge_tile() {
+        let mut src = vec![0u8; 64 * 56 * 4];
+        for y in 0..56 {
+            for x in 0..64 {
+                let off = (y * 64 + x) * 4;
+                src[off] = (x * 4) as u8;
+                src[off + 1] = (y * 4) as u8;
+                src[off + 2] = 0xCC;
+                src[off + 3] = 0xFF;
+            }
+        }
+        let mut enc = kuku_gfx::TileEncoder::new();
+        let mut encoded = Vec::new();
+        enc.encode(
+            &kuku_gfx::TileView {
+                data: &src,
+                width: 64,
+                height: 56,
+                stride: 64 * 4,
+                format: kuku_gfx::PixelFormat::Rgba8,
+            },
+            &mut encoded,
+        )
+        .unwrap();
+
+        let dec_id = krp_tile_decoder_create();
+        assert!(dec_id > 0);
+        let decoded_len = unsafe { krp_tile_decode_rgba(dec_id, encoded.as_ptr(), encoded.len()) };
+        assert_eq!(decoded_len, 64 * 56 * 4);
+        let dims = krp_tile_last_dims(dec_id);
+        assert_eq!(dims & 0xFFFF, 64);
+        assert_eq!(dims >> 16, 56);
+        let out_ptr = krp_tile_output_ptr(dec_id);
+        assert!(!out_ptr.is_null());
+        let decoded = unsafe { std::slice::from_raw_parts(out_ptr, decoded_len) };
+        assert_eq!(decoded, src.as_slice());
+
+        // Malformed payload returns 0 cleanly without panic.
+        let bad = [0xC0u8, 0x00];
+        assert_eq!(unsafe { krp_tile_decode_rgba(dec_id, bad.as_ptr(), bad.len()) }, 0);
+        assert_eq!(krp_tile_decoder_destroy(dec_id), 1);
+        assert_eq!(krp_tile_decoder_destroy(dec_id), 0);
     }
 }

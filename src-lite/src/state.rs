@@ -123,6 +123,12 @@ pub enum LiteMsg {
         host_id: String,
         reason: String,
     },
+    RemoteHybridGfxAck {
+        host_id: String,
+        target_id: String,
+        active_pipeline: kuku_proto::HybridGfxPipelineMode,
+        fallback_reason: Option<kuku_proto::HybridGfxFallbackReason>,
+    },
     RemoteClipboardPulled(Result<String, String>),
     RemoteDisplayModes {
         host_id: String,
@@ -463,6 +469,7 @@ pub struct LiteAppState {
     pub filesystem_scope: String,
     pub win_host_elevate_prompt_open: bool,
     pub mcp_allowed_toggle: bool,
+    pub allow_host_hybrid_gfx_toggle: bool,
     pub mcp_exec_toggle: bool,
     pub mcp_read_toggle: bool,
     pub mcp_write_toggle: bool,
@@ -637,6 +644,7 @@ impl LiteAppState {
             },
             win_host_elevate_prompt_open: false,
             mcp_allowed_toggle: host_status.mcp_allowed,
+            allow_host_hybrid_gfx_toggle: host_status.allow_host_hybrid_gfx,
             mcp_exec_toggle: host_status.mcp_allow_terminal_exec,
             mcp_read_toggle: host_status.mcp_allow_file_read,
             mcp_write_toggle: host_status.mcp_allow_file_write,
@@ -1124,6 +1132,7 @@ impl LiteAppState {
             self.filesystem_scope = st.filesystem_scope.clone();
         }
         self.mcp_allowed_toggle = st.mcp_allowed;
+        self.allow_host_hybrid_gfx_toggle = st.allow_host_hybrid_gfx;
         self.mcp_exec_toggle = st.mcp_allow_terminal_exec;
         self.mcp_read_toggle = st.mcp_allow_file_read;
         self.mcp_write_toggle = st.mcp_allow_file_write;

@@ -46,6 +46,10 @@ const OP_INPUT_RELEASE_ALL = 0x0a;
 const OP_VIDEO_FRAME = 0x10;
 const OP_VIDEO_ACK = 0x11;
 const OP_QOS_TELEMETRY = 0x12;
+const OP_EXT_ENVELOPE = 0x70;
+const EXT_ID_GFX_TILE_PATCH_BATCH_V1 = 0x0102;
+const EXT_ID_GFX_CURSOR_BITMAP_V1 = 0x0103;
+const LIVE_TILE_PATCH_MAGIC = 0x454c4954;
 const OP_AUDIO_FRAME = 0x13;
 const OP_AUDIO_UPLINK_FRAME = 0x14;
 const OP_TERM_DATA = 0x20;
@@ -600,12 +604,14 @@ function handleDecryptedBinaryPacket(
       const isYuv444 = (flags & 0x02) !== 0 || codec === 8;
       const isAv1 = codec === 9;
       const isVp9 = codec === 10;
+      const hasHybridMask = (flags & 0x04) !== 0;
       const pktFlags =
         (keyframe ? 1 : 0) |
         (isHevc ? 2 : 0) |
         (isYuv444 ? 4 : 0) |
         (isAv1 ? 8 : 0) |
-        (isVp9 ? 16 : 0);
+        (isVp9 ? 16 : 0) |
+        (hasHybridMask ? 32 : 0);
       const outBuf = new ArrayBuffer(20 + body.byteLength);
       const outDv = new DataView(outBuf);
       outDv.setUint32(0, LIVE_H264_PACKET_MAGIC, true);
@@ -710,6 +716,30 @@ function handleDecryptedBinaryPacket(
     sess.qosFecActive = (flags & 0x01) !== 0;
     sess.qosSessionState =
       (flags & 0x04) !== 0 ? "still" : (flags & 0x02) !== 0 ? "degraded" : "connected";
+    return;
+  }
+
+  if (op === OP_EXT_ENVELOPE && plain.byteLength >= 8) {
+    const dv = new DataView(plain.buffer, plain.byteOffset, plain.byteLength);
+    const extId = dv.getUint16(2, true);
+    const payloadLen = dv.getUint32(4, true);
+    const isTilePatch =
+      extId === EXT_ID_GFX_TILE_PATCH_BATCH_V1 &&
+      plain.byteLength >= 8 + payloadLen &&
+      payloadLen >= 14;
+    const isCursorBmp =
+      extId === EXT_ID_GFX_CURSOR_BITMAP_V1 &&
+      plain.byteLength >= 8 + payloadLen &&
+      payloadLen >= 20;
+    if (isTilePatch || isCursorBmp) {
+      const tileBuf = new ArrayBuffer(8 + payloadLen);
+      const tdv = new DataView(tileBuf);
+      tdv.setUint32(0, LIVE_TILE_PATCH_MAGIC, true);
+      tdv.setUint16(4, extId, true);
+      tdv.setUint16(6, 0, true);
+      new Uint8Array(tileBuf, 8).set(plain.subarray(8, 8 + payloadLen));
+      broadcastToFramePorts(sess, tileBuf);
+    }
     return;
   }
 
@@ -834,6 +864,17 @@ function handleDecryptedRpcMessage(sess: WorkerHostSession, rawJson: string): vo
     if (ring) {
       ring.exitCode = typeof data.exit_code === "number" ? data.exit_code : 0;
       ring.exitReason = typeof data.reason === "string" ? data.reason : "exited";
+    }
+  } else if (ev === "hybrid_gfx_mode_ack") {
+    if (respId === null) {
+      postWorkerEvent("remote-hybrid-gfx-ack", {
+        host_id: sess.hostId,
+        target_id: typeof data.target_id === "string" ? data.target_id : "",
+        stream_slot: typeof data.stream_slot === "number" ? data.stream_slot : 0,
+        active_pipeline:
+          typeof data.active_pipeline === "string" ? data.active_pipeline : "classic_video",
+        fallback_reason: typeof data.fallback_reason === "string" ? data.fallback_reason : null,
+      });
     }
   } else if (ev === "mic_uplink_state_changed") {
     if (respId === null) {
@@ -1995,6 +2036,31 @@ async function dispatchWorkerRpc(
       return null;
     }
 
+    case "set_hybrid_gfx_mode": {
+      const sess = requireSession(String(params.hostId ?? ""));
+      const targetId = String(params.targetId ?? "");
+      const d = await callSessionRpc(
+        wasm,
+        sess,
+        {
+          method: "set_hybrid_gfx_mode",
+          params: {
+            target_id: targetId,
+            stream_slot: params.streamSlot ?? null,
+            enable_hybrid: Boolean(params.enableHybrid),
+            request_idr: Boolean(params.requestIdr),
+            max_patch_kbps: params.maxPatchKbps ?? 12000,
+            allow_pure_tile_lite: Boolean(params.allowPureTileLite),
+          },
+        },
+        (ev) => ev === "hybrid_gfx_mode_ack"
+      );
+      return {
+        active_pipeline: String(d.active_pipeline ?? "classic_video"),
+        fallback_reason: d.fallback_reason ? String(d.fallback_reason) : null,
+      };
+    }
+
     case "list_display_modes": {
       const sess = requireSession(String(params.hostId ?? ""));
       const targetId = String(params.targetId ?? "");
@@ -2286,6 +2352,52 @@ async function dispatchWorkerRpc(
       );
       const b64 = typeof d.png_base64 === "string" ? d.png_base64 : "";
       return b64.startsWith("data:") ? b64 : b64 ? `data:image/png;base64,${b64}` : "";
+    }
+
+    case "capture_thumbnail_if_changed": {
+      const sess = requireSession(String(params.hostId ?? ""));
+      const targetId = String(params.targetId ?? "");
+      const maxWidth = Number(params.maxWidth ?? 384);
+      const knownHex =
+        typeof params.knownDhashHex === "string" && params.knownDhashHex.trim().length > 0
+          ? params.knownDhashHex.trim().toLowerCase()
+          : null;
+      let knownSafeNum: number | undefined;
+      if (knownHex) {
+        try {
+          const parsedBig = BigInt(`0x${knownHex}`);
+          if (parsedBig > 0n && parsedBig <= BigInt(Number.MAX_SAFE_INTEGER)) {
+            knownSafeNum = Number(parsedBig);
+          }
+        } catch {
+          knownSafeNum = undefined;
+        }
+      }
+      const rpcParams: Record<string, unknown> = {
+        target_id: targetId,
+        max_width: maxWidth,
+        mcp_origin: false,
+      };
+      if (knownSafeNum !== undefined) {
+        rpcParams.known_dhash64 = knownSafeNum;
+      }
+      const d = await callSessionRpc(
+        wasm,
+        sess,
+        { method: "capture_thumbnail", params: rpcParams },
+        (ev, data) => ev === "thumbnail_frame" && data.target_id === targetId,
+        12_000
+      );
+      const b64 = typeof d.png_base64 === "string" ? d.png_base64 : "";
+      const nextHex =
+        typeof d.dhash64 === "number" && Number.isFinite(d.dhash64) && d.dhash64 >= 0
+          ? BigInt(Math.trunc(d.dhash64)).toString(16).padStart(16, "0")
+          : knownHex;
+      if (!b64 && knownSafeNum !== undefined && d.dhash64 === knownSafeNum) {
+        return { unchanged: true, data_url: null, dhash_hex: nextHex };
+      }
+      const dataUrl = b64.startsWith("data:") ? b64 : b64 ? `data:image/png;base64,${b64}` : null;
+      return { unchanged: false, data_url: dataUrl, dhash_hex: nextHex };
     }
 
     case "list_apps": {

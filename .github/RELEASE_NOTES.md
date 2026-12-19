@@ -1,33 +1,25 @@
-# KuKu Remote `v0.1.9.018` (2026-12-19)
+# KuKu Remote `v0.1.9.019` (2026-12-20)
 
-**Fix false 8s hot-UI watchdog rollback in backgrounded WebView, Fix Linux pointer mapping on niri logical output layouts (PR #58), Scope mobile anti-fraud quiz to Chinese locales or China IP & 4 More Updates**  
-*修复移动端/后台 WebView 误触发 UI 热更新 8 秒超时回退、修复 Linux niri Wayland 逻辑输出布局下的指针映射偏移 (PR #58)、手机端反诈答题按简繁中文或中国 IP 条件触发等 7 项更新*
+**Fix mobile two-finger scroll on macOS hosts by emitting native trackpad scroll phases, Fix Windows/Linux pre-login unlock handover closing the remote stage window or dropping offline & Add Experimental KuKu-GFX Hybrid Lossless Desktop Encoding & Open-Source kuku-gfx Tile Codec**  
+*修复 iPhone / 移动端双指滚动控 Mac 无响应问题、修复 Windows/Linux 预登录解锁进桌面时误关闭远控窗口及短暂失联问题与新增实验性 KuKu-GFX 混合无损桌面编码与 kuku-gfx 开源编解码引擎*
 
 ### 🐛 Bug Fixes
-- **`ota`**: Fix false watchdog_8s_timeout cascading hot-UI rollbacks when Android/desktop WebView boots while backgrounded or screen-locked (where requestAnimationFrame is paused): race rAF with non-rAF timer confirmation in main.tsx (protecting existing APKs immediately via L1 ui_hot OTA) and upgrade boot.ts watchdog to a 15s foreground-visible-only timer that pauses while hidden and grants a 4s resume grace period.
-- **`linux-wayland`**: Merged community PR #58 (@stevessr): prefer niri signed logical output rectangles (preserving fractional scale and transforms) for uinput normalization, and retain or invalidate proven Portal/EIS region identity safely across live PipeWire resize and topology events.
-- **`mobile`**: Scope the 9-step mobile controlled-side anti-fraud quiz to Simplified/Traditional Chinese locales or cloud-observed China IPs (CN/HK/MO/TW); non-Chinese overseas mobile users skip the quiz by default and use the standard single-step warning confirmation
-- **`relay`**: Localize self-hosted relay fallback dialog errors when a relay URL collides with an unverified or active Community Pool entry, clarifying that private self-hosted relays do not require community submission and guiding the user to resolve the conflict.
+- **`mobile-input`**: Fix mobile two-finger scroll showing scrolling feedback on iPhone with no response on macOS hosts by emitting KRP WheelScroll Began/Changed/Ended/Cancelled phases for trackpad-capable hosts (native continuous macOS CoreGraphics trackpad scroll) and bypassing iOS WKWebView multi-touch getCoalescedEvents batching mismatches.
+- **`prelogin`**: Fix Windows/Linux pre-login handover calling emergency_stop('user_session_takeover'), which emitted KICKED_BY_HOST_USER and forced controllers to close the remote stage window instead of auto-reconnecting: add graceful yield_for_session_takeover without advancing session_kick_epoch or setting shield_paused, extend Windows post-login autostart takeover ceiling from 25s to 60s, and clean up yield_flag after worker exit.
 
 ### ✨ Improvements & Architecture
-- **`security`**: Added 100% offline per-host Authenticator TOTP connection verification (AEAD-sealed host_totp.enc bound to host_id, never uploaded to cloud): supports off / totp_only / password_and_totp modes, trusted Ed25519 controllers exempt by default (optional strict toggle), independent coexistence with 5-minute dynamic tokens, 6 single-use recovery codes, E2EE channel-bound proofs (zero plaintext over relays, legacy client compat in totp_only), Linux pre-login sync, and Desktop/Web/Lite UI.
-- **`remote`**: Added H.264 / H.265 (HEVC) / AV1 / VP9 multi-codec negotiation and codec selector across Windows hardware MFT, macOS/iOS VideoToolbox, Linux NVENC/libavcodec/ffmpeg, and WebCodecs with seamless runtime codec step-down, alongside pre-warmed self-hosted relay fast-connect racing, compact first-frame slow-start, single-lane adaptive scaling, and adaptive QoS optimizations for low-bandwidth relays.
-- **`terminal`**: Add per-device native pure-Rust (russh) SSH fallback terminal with TOFU host-key pinning: stores encrypted locally (0600) when signed out and zero-knowledge E2EE (Plane B SyncDEK) per device when signed in, supporting offline devices/bookmarks and automatic/manual KRP failure fallback. Hardened for production: Drop secret zeroization, CRLF private-key normalization, IPv6 host labels, strict 512 KiB output buffer cap, accurate disconnect exit codes, full RAM rollback on failed cloud sync, offline-friendly unlocked status check, hardware_only vault guidance, smart user@host:port paste parsing, key file import, secret visibility toggles, automatic TOFU pin reset on endpoint change, two-step delete confirmation, and full bilingual error localization.
+- **`gfx`**: Added experimental KuKu-GFX hybrid lossless text sharpening engine (disabled by default with zero overhead when off) powered by the standalone open-source kuku-gfx v1 lossless screen tile codec (7-mode adaptive palette/QOI+LZ4, 4-phase rotating dirty diff, AVX2/NEON/WASM SIMD acceleration, foveated idle convergence, row-strip upload coalescing, Lite PureTile mode, and zero-black-screen circuit-breaker fallback)
 
 ### 📋 中文更新说明
-- **[修复 · `ota`]** 修复 Android 等平台在应用切后台或锁屏启动时因 WebView 暂停 requestAnimationFrame 导致热更新看门狗误报 watchdog_8s_timeout 并连续回退正常版本的问题：前端健康确认改为 rAF 与非 rAF 定时器双通道竞速确认（通过 UI 热更新即可直接保护旧版安装包），并将启动看门狗升级为仅统计前台可见时长的 15 秒机制（后台自动暂停、恢复前台保底 4 秒宽限）。
-- **[修复 · `linux-wayland`]** 合入社区 PR #58（@stevessr）：优先读取 niri 有符号逻辑输出矩形（含小数缩放与旋转）归一化 uinput 坐标，并在 PipeWire 动态分辨率变更与 EIS 重连/拓扑变更期间严格保留或清理已验证的流与区域映射，修复多屏/缩放/旋转场景下的鼠标映射偏移。
-- **[修复 · `mobile`]** 手机端开启被控 9 步反诈答题改为仅针对简体/繁体中文用户或云端识别为中国 IP（CN/HK/MO/TW）的用户触发，其他海外非中文用户默认免答题（保留单步红色确认弹窗）
-- **[优化 · `security`]** 支持每台被控端 100% 离线独立开启 Authenticator TOTP 连接验证（host_totp.enc AEAD 加密落盘并绑定 host_id，绝不上传云端）：提供 off / totp_only / password_and_totp 三种模式，已信任 Ed25519 控制端默认豁免（可选高敏开关强制校验），与原有 5 分钟动态码独立并存可分别开关，提供 6 组一次性恢复码与 E2EE 通道绑定证明（零明文穿透中继、兼容旧版客户端在 totp_only 下直输 6 位码），并同步支持 Linux 预登录服务及 Desktop / Web / Lite 管理与连接弹窗。
-- **[优化 · `remote`]** 新增 H.264 / H.265 (HEVC) / AV1 / VP9 多视频编码协商与手动/自动编码选择器（补齐 Windows 硬件 HEVC/AV1/VP9 MFT、Linux NVENC/libavcodec/ffmpeg、macOS/iOS VideoToolbox 及跨端 WebCodecs 解码），支持编码运行时无感降级与恢复，并深度优化低带宽中继预热直连竞速、首帧慢启动、单通道动态扩展与动态平衡画质帧率自适应算法。
-- **[修复 · `relay`]** 在自建中继回退弹窗与错误本地化中区分「已提交社区共享但未完成认证」「已处于社区节点池」等场景，明确提示私有自建转发无需提交社区认证，并给出直接处理步骤。
-- **[优化 · `terminal`]** 新增每设备原生纯 Rust (russh) SSH 终端兜底连接与 TOFU 主机指纹固定：未登录云端时加密保存至本地 device_ssh_fallbacks.json (0600)，已登录云端时通过 Plane B 零知识端到端加密 (SyncDEK) 按设备同步，支持离线设备/书签直连及 KRP 失败自动/手动切换。完成商用级加固与体验优化：Drop 内存自动清零、Windows CRLF 私钥兼容、IPv6 展示与 512 KiB 输出上限、异常断线不伪造退出码、云同步失败完整回滚时间戳/墓碑、已解锁态零网络阻塞、hardware_only 提示、粘贴 user@host:port 智能解析、私钥文件导入、密码显隐、变更主机/端口自动重置 TOFU 指纹、二次确认删除及完整中英文错误本地化。
+- **[修复 · `mobile-input`]** 修复 iPhone 等移动端双指滚动控制 macOS 时提示“滚动”但 Mac 无响应的问题：在 MobileMouseGestures 中为双指滚动补齐完整的 Began / Changed / Ended / Cancelled 触控板阶段标记（匹配 macOS 原生连续滚动事件协议，不再落入非连续像素回退分支），并在 iOS 多指手势期间规避 WKWebView getCoalescedEvents 多指合并异常。
+- **[修复 · `prelogin`]** 修复 Windows/Linux 预登录服务在用户解锁进入桌面交接给桌面端时调用 emergency_stop 误发 KICKED_BY_HOST_USER 导致主控端远控窗口被强制关闭且停止自动重连的问题：新增无踢人、不置位 shield_paused 的优雅交接方法 yield_for_session_takeover，使主控端保持窗口打开并无缝自动重连至桌面会话；同步将 Windows 登录后等待桌面端自启动接管的兜底超时从 25 秒放宽至 60 秒并补齐标志文件清理，减少慢启动场景下的失联。
+- **[优化 · `gfx`]** 新增实验性 KuKu-GFX 混合无损文字增强引擎（默认关闭、关闭态零开销）与独立开源无损屏幕图块编解码库 kuku-gfx v1（7 模式自适应调色板/QOI+LZ4、4 相位旋转脏区差分、AVX2/NEON/WASM SIMD 加速、焦点优先静止收敛、行条带合批上传、Lite PureTile 直通及异常自动零黑屏熔断回退）
 
 ### 📦 Official Build Artifacts & Verification
 
 - **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`
-- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.018-arm64.dmg`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
-- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.018-x64.dmg`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
+- **macOS Apple Silicon (`arm64`)**: `KuKu-Remote-0.1.9.019-arm64.dmg`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
+- **macOS Intel (`x86_64`)**: `KuKu-Remote-0.1.9.019-x64.dmg`, `kuku-darwin-x64`, `kuku-remote-agent-darwin-x64`
 - **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, static `kuku-remote-agent-*`, `kuku-linux-*`
 - **Android (`arm64-v8a`, fixed release keystore SHA-256)**: `full`, `controller`, `agent` APKs
 - **iOS / iPadOS 14+ (`arm64`)**: `KuKu-Remote-ios-arm64-unsigned.ipa`

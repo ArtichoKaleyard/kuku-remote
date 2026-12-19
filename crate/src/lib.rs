@@ -12,6 +12,7 @@ pub mod cloud_gate;
 pub mod discovery;
 pub mod e2ee;
 pub mod frame_ws;
+pub mod gfx_hybrid;
 pub mod h264_vt;
 pub mod host_totp;
 pub mod hw_fingerprint;

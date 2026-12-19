@@ -1216,6 +1216,7 @@ struct HudBarActions {
     quality_changed: bool,
     yuv444_changed: bool,
     data_saver_changed: bool,
+    hybrid_gfx_changed: bool,
     refresh_display_modes: bool,
     apply_display: Option<ApplyDisplayRequest>,
     display_popover_open: bool,
@@ -1669,6 +1670,54 @@ fn render_hud_bar(
                 out.data_saver_changed = true;
             }
 
+            let gfx_active =
+                session.live_hybrid_mode != kuku_proto::HybridGfxPipelineMode::ClassicVideo;
+            let gfx_label = match session.live_hybrid_mode {
+                kuku_proto::HybridGfxPipelineMode::PureTileLite => {
+                    format!("GFX Tile {}%", session.video_buf.sharp_coverage_pct().round() as u32)
+                }
+                kuku_proto::HybridGfxPipelineMode::HybridGfxV1 => {
+                    format!("GFX {}%", session.video_buf.sharp_coverage_pct().round() as u32)
+                }
+                kuku_proto::HybridGfxPipelineMode::ClassicVideo => {
+                    if session.hybrid_gfx_enabled {
+                        "GFX ...".to_owned()
+                    } else {
+                        "GFX".to_owned()
+                    }
+                }
+            };
+            let gfx_tip = if gfx_active {
+                let dec_ms = session.video_buf.tile_decode_us() as f32 / 1000.0;
+                format!(
+                    "{} ({dec_ms:.2} ms)",
+                    lang.pick(
+                        "KuKu-GFX 无损图块文字锐化生效中",
+                        "KuKu-GFX lossless tile sharpening active",
+                    )
+                )
+            } else {
+                lang.pick(
+                    "实验性 KuKu-GFX 无损图块文字锐化（支持无硬编设备 PureTileLite）",
+                    "Experimental KuKu-GFX lossless tile text sharpening (supports PureTileLite)",
+                )
+                .to_owned()
+            };
+            let gfx_btn = ui.button(&gfx_label).small().tooltip(&gfx_tip);
+            let gfx_resp = if gfx_active {
+                gfx_btn.primary()
+            } else {
+                gfx_btn.outline()
+            };
+            if gfx_resp.clicked() {
+                session.hybrid_gfx_enabled = !session.hybrid_gfx_enabled;
+                if !session.hybrid_gfx_enabled {
+                    session.live_hybrid_mode = kuku_proto::HybridGfxPipelineMode::ClassicVideo;
+                    session.video_buf.set_hybrid_active(false);
+                }
+                out.hybrid_gfx_changed = true;
+            }
+
             if ui.select(&mut session.max_fps, &HUD_FPS_OPTIONS).changed() {
                 out.codec_or_fps_changed = true;
             }
@@ -1859,6 +1908,7 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         quality_changed: false,
         yuv444_changed: false,
         data_saver_changed: false,
+        hybrid_gfx_changed: false,
         refresh_display_modes: false,
         apply_display: None,
         display_popover_open: false,
@@ -2102,6 +2152,37 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 false,
             );
         }
+    }
+
+    if hud_out.hybrid_gfx_changed {
+        let cli = Arc::clone(&session.client);
+        let hid = session.host_id.clone();
+        let tid = session.selected_target_id.clone();
+        let enable = session.hybrid_gfx_enabled;
+        let max_kbps = session.hybrid_max_patch_kbps;
+        let tx = state.tx.clone();
+        let ui_port = Arc::clone(&state.ui_port);
+        let _ = ops::sync_ui_preferences_patch(
+            kuku_remote_backend::UiPreferencesPatch {
+                experimental_hybrid_gfx: Some(enable),
+                ..Default::default()
+            },
+            &state.backend,
+        );
+        state.rt.spawn(async move {
+            if let Ok((active_pipeline, fallback_reason)) = cli
+                .set_hybrid_gfx_mode(&tid, None, enable, true, Some(max_kbps), true)
+                .await
+            {
+                let _ = tx.send(LiteMsg::RemoteHybridGfxAck {
+                    host_id: hid,
+                    target_id: tid,
+                    active_pipeline,
+                    fallback_reason,
+                });
+                ui_port.wake();
+            }
+        });
     }
 
     if hud_out.disconnect_now {

@@ -171,6 +171,13 @@ export interface DesktopStageBarProps {
   preferYuv444?: boolean;
   liveYuv444?: boolean;
   onTogglePreferYuv444?: () => void;
+  hybridGfxEnabled?: boolean;
+  liveHybridGfxActive?: boolean;
+  hybridPipelineMode?: "classic_video" | "hybrid_gfx_v1" | "pure_tile_lite";
+  hybridSharpCoveragePct?: number;
+  hybridTileKbps?: number;
+  hybridTileDecodeMs?: number;
+  onToggleHybridGfx?: () => void;
   dataSaver?: boolean;
   onToggleDataSaver?: () => void;
   preferredCodec?: PreferredVideoCodec;
@@ -459,6 +466,13 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     preferYuv444 = false,
     liveYuv444 = false,
     onTogglePreferYuv444,
+    hybridGfxEnabled = false,
+    liveHybridGfxActive = false,
+    hybridPipelineMode = "classic_video",
+    hybridSharpCoveragePct = 0,
+    hybridTileKbps = 0,
+    hybridTileDecodeMs = 0,
+    onToggleHybridGfx,
     dataSaver = false,
     onToggleDataSaver,
     preferredCodec = "auto",
@@ -2890,8 +2904,33 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         <strong>
                           {activeCodecLabel}
                           {yuv444StatusBadge ? ` · ${yuv444StatusBadge}` : ""}
+                          {liveHybridGfxActive
+                            ? ` + Tile (${Math.round(hybridSharpCoveragePct)}%)`
+                            : ""}
                         </strong>
                       </div>
+                      {(liveHybridGfxActive || hybridGfxEnabled) && (
+                        <>
+                          <div className="kr-pro-state-row">
+                            <span>{t("stage.telemGfxMode")}</span>
+                            <strong>
+                              {hybridPipelineMode === "pure_tile_lite"
+                                ? "Pure Tile (Lite)"
+                                : liveHybridGfxActive
+                                ? `${activeCodecLabel} + Tile (Labs)`
+                                : "Classic (Off)"}
+                            </strong>
+                          </div>
+                          <div className="kr-pro-state-row">
+                            <span>{t("stage.telemSharpCoverage")}</span>
+                            <strong>{`${Math.round(hybridSharpCoveragePct)}%`}</strong>
+                          </div>
+                          <div className="kr-pro-state-row">
+                            <span>{t("stage.telemTilePerf")}</span>
+                            <strong>{`${hybridTileKbps} kbps · ${hybridTileDecodeMs.toFixed(2)} ms`}</strong>
+                          </div>
+                        </>
+                      )}
                       <div className="kr-pro-state-row">
                         <span>{t("proHome.telemEncryption")}</span>
                         <strong>{formatHostEncryptionDetail(t, activeHost)}</strong>
@@ -2997,7 +3036,24 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           } (${qualityBadgeLabel})`,
                           `${t("proHome.telemCodec")}: ${activeCodecLabel}${
                             yuv444StatusBadge ? ` (${yuv444StatusBadge})` : ""
+                          }${
+                            liveHybridGfxActive
+                              ? ` + Tile (${Math.round(hybridSharpCoveragePct)}%)`
+                              : ""
                           }`,
+                          ...(liveHybridGfxActive || hybridGfxEnabled
+                            ? [
+                                `${t("stage.telemGfxMode")}: ${
+                                  hybridPipelineMode === "pure_tile_lite"
+                                    ? "Pure Tile (Lite)"
+                                    : liveHybridGfxActive
+                                    ? `${activeCodecLabel} + Tile (Labs)`
+                                    : "Classic (Off)"
+                                }`,
+                                `${t("stage.telemSharpCoverage")}: ${Math.round(hybridSharpCoveragePct)}%`,
+                                `${t("stage.telemTilePerf")}: ${hybridTileKbps} kbps · ${hybridTileDecodeMs.toFixed(2)} ms`,
+                              ]
+                            : []),
                           `${t("proHome.telemEncryption")}: ${formatHostEncryptionDetail(t, activeHost)}`,
                           `${t("proHome.telemConnType")}: ${connModeText}`,
                           ...(lanAddrText ? [`${t("proHome.telemLanAddr")}: ${lanAddrText}`] : []),
@@ -4359,6 +4415,75 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             {supportsYuv444
                               ? t("stage.yuv444Hint")
                               : t("stage.yuv444UnsupportedHint")}
+                          </span>
+                        </div>
+                      );
+                    })()}
+                    {onToggleHybridGfx && (() => {
+                      const supportsHybridGfx = Boolean(
+                        activeTarget?.capabilities.media?.supports_hybrid_gfx_v1 ||
+                          activeTarget?.capabilities.media?.supports_pure_tile_lite
+                      );
+                      return (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                          <div className="kr-pro-inline-row">
+                            <span
+                              style={{
+                                fontSize: 11.5,
+                                color: "var(--text-secondary)",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 6,
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <span>{t("stage.hybridGfxToggle")}</span>
+                              <span
+                                style={{
+                                  fontSize: 10,
+                                  padding: "1px 6px",
+                                  borderRadius: 999,
+                                  background: liveHybridGfxActive
+                                    ? "rgba(34, 197, 94, 0.16)"
+                                    : "var(--accent-soft, rgba(14, 165, 233, 0.14))",
+                                  color: liveHybridGfxActive
+                                    ? "#22c55e"
+                                    : "var(--accent-text, #38bdf8)",
+                                  fontWeight: 600,
+                                }}
+                              >
+                                {liveHybridGfxActive
+                                  ? `${t("stage.hybridGfxBadgeActive")} ${Math.round(hybridSharpCoveragePct)}%${
+                                      hybridTileKbps > 0 ? ` · ${hybridTileKbps} kbps` : ""
+                                    }`
+                                  : t("stage.hybridGfxBadgeLabs")}
+                              </span>
+                            </span>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              type="button"
+                              aria-label="toggle-hybrid-gfx"
+                              disabled={!isTargetRunning || !supportsHybridGfx}
+                              className={`kr-pro-mini-toggle${
+                                hybridGfxEnabled && supportsHybridGfx ? " active" : ""
+                              }`}
+                              style={!supportsHybridGfx ? { opacity: 0.58 } : undefined}
+                              onClick={onToggleHybridGfx}
+                            >
+                              {hybridGfxEnabled && supportsHybridGfx ? "ON" : "OFF"}
+                            </Button>
+                          </div>
+                          <span
+                            style={{
+                              fontSize: 10.5,
+                              color: "var(--text-muted)",
+                              lineHeight: 1.35,
+                            }}
+                          >
+                            {supportsHybridGfx
+                              ? t("stage.hybridGfxHint")
+                              : t("stage.hybridGfxUnsupportedHint")}
                           </span>
                         </div>
                       );

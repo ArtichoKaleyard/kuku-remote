@@ -97,6 +97,8 @@ export interface WebUiPreferences {
   direct_encryption_mode: "full" | "weak" | "none";
   allow_wan_p2p_unencrypted: boolean;
   host_min_direct_encryption_mode: "full" | "weak" | "none";
+  experimental_hybrid_gfx: boolean;
+  hybrid_gfx_max_patch_kbps: number;
 }
 
 export interface WebPrivateCloudConfig {
@@ -311,6 +313,12 @@ export function loadWebUiPreferences(): WebUiPreferences {
       parsed?.host_min_direct_encryption_mode === "weak"
         ? parsed.host_min_direct_encryption_mode
         : "none",
+    experimental_hybrid_gfx: Boolean(parsed?.experimental_hybrid_gfx),
+    hybrid_gfx_max_patch_kbps:
+      typeof parsed?.hybrid_gfx_max_patch_kbps === "number" &&
+      Number.isFinite(parsed.hybrid_gfx_max_patch_kbps)
+        ? Math.max(512, Math.min(80_000, Math.round(parsed.hybrid_gfx_max_patch_kbps)))
+        : 12_000,
   };
 }
 
@@ -395,6 +403,15 @@ export function saveWebUiPreferences(partial: Partial<WebUiPreferences>): WebUiP
           ? partial.host_min_direct_encryption_mode
           : "none"
         : cur.host_min_direct_encryption_mode,
+    experimental_hybrid_gfx:
+      partial.experimental_hybrid_gfx !== undefined
+        ? Boolean(partial.experimental_hybrid_gfx)
+        : cur.experimental_hybrid_gfx,
+    hybrid_gfx_max_patch_kbps:
+      partial.hybrid_gfx_max_patch_kbps !== undefined &&
+      Number.isFinite(partial.hybrid_gfx_max_patch_kbps)
+        ? Math.max(512, Math.min(80_000, Math.round(partial.hybrid_gfx_max_patch_kbps)))
+        : cur.hybrid_gfx_max_patch_kbps,
   };
   writeJson(safeGetStorage("local"), KEY_UI_PREFS, next);
   return next;

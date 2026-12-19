@@ -7,6 +7,7 @@
  */
 import wasmUrl from "./assets/kuku_web_wasm.wasm?url";
 import type { LocalPackagePreview } from "../types/remote";
+import type { ExternalWasmTileDecoder, KukuTileMode } from "../utils/kukuTileDecoder";
 
 interface KukuWebWasmExports {
   memory: WebAssembly.Memory;
@@ -41,6 +42,11 @@ interface KukuWebWasmExports {
   krp_sha256_create(): number;
   krp_sha256_update(hid: number, ptr: number, len: number): number;
   krp_sha256_finalize(hid: number): number;
+  krp_tile_decoder_create?(): number;
+  krp_tile_decoder_destroy?(decId: number): number;
+  krp_tile_decode_rgba?(decId: number, srcPtr: number, srcLen: number): number;
+  krp_tile_output_ptr?(decId: number): number;
+  krp_tile_last_dims?(decId: number): number;
   krp_inspect_apk(
     apkPtr: number,
     apkLen: number,
@@ -293,6 +299,57 @@ export class KukuWebWasmKernel {
       )
     );
     return JSON.parse(json) as LocalPackagePreview;
+  }
+
+  /**
+   * Allocates a reusable Rust WASM `kuku-gfx` tile decoder handle with zero-copy output views
+   * directly into WASM linear memory. Returns `null` if the loaded binary predates tile exports.
+   */
+  public createTileDecoder(): ExternalWasmTileDecoder | null {
+    if (
+      typeof this.exp.krp_tile_decoder_create !== "function" ||
+      typeof this.exp.krp_tile_decoder_destroy !== "function" ||
+      typeof this.exp.krp_tile_decode_rgba !== "function" ||
+      typeof this.exp.krp_tile_output_ptr !== "function" ||
+      typeof this.exp.krp_tile_last_dims !== "function"
+    ) {
+      return null;
+    }
+    const decId = this.exp.krp_tile_decoder_create() >>> 0;
+    if (decId === 0) return null;
+    const inCap = 86_016; // Fits worst-case 128x128x4 Raw tile (65,539 bytes) + headroom.
+    const inPtr = this.exp.wasm_alloc(inCap) >>> 0;
+    let disposed = false;
+    const exp = this.exp;
+
+    return {
+      decode: (src: Uint8Array) => {
+        if (disposed || src.byteLength === 0 || src.byteLength > inCap) return null;
+        new Uint8Array(exp.memory.buffer).set(src, inPtr);
+        const byteLen = exp.krp_tile_decode_rgba!(decId, inPtr, src.byteLength) >>> 0;
+        if (byteLen === 0) return null;
+        const flags = src[0];
+        const dims = exp.krp_tile_last_dims!(decId) >>> 0;
+        const width = dims & 0xffff;
+        const height = dims >>> 16;
+        const outPtr = exp.krp_tile_output_ptr!(decId) >>> 0;
+        if (width === 0 || height === 0 || outPtr === 0) return null;
+        return {
+          width,
+          height,
+          mode: ((flags >>> 3) & 0x07) as KukuTileMode,
+          hasAlpha: (flags & 0x04) !== 0,
+          compressed: (flags & 0x02) !== 0,
+          rgba: new Uint8ClampedArray(exp.memory.buffer, outPtr, byteLen),
+        };
+      },
+      dispose: () => {
+        if (disposed) return;
+        disposed = true;
+        exp.wasm_free(inPtr, inCap);
+        exp.krp_tile_decoder_destroy!(decId);
+      },
+    };
   }
 }
 

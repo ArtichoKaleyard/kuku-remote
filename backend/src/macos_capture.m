@@ -81,6 +81,7 @@ int kuku_macos_wake_display(void);
     uint32_t _exclusionFailStreak;
     uint64_t _lastPollNs;
     uint64_t _rgbaSubscriberUntilNs;
+    uint32_t _rgbaCacheH264Seq;
     BOOL _filterRefreshPending;
     dispatch_semaphore_t _firstFrameSem;
     dispatch_queue_t _lifecycleQueue;
@@ -845,6 +846,7 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
         _exclusionFailStreak = 0;
         _lastPollNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         _rgbaSubscriberUntilNs = 0;
+        _rgbaCacheH264Seq = 0;
         _filterRefreshPending = NO;
         _firstFrameSem = nil;
         _lastPixelBuf = NULL;
@@ -1364,6 +1366,7 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
                         if (_seq == 0) {
                             _seq = 1;
                         }
+                        _rgbaCacheH264Seq = _h264Seq;
                     }
                     os_unfair_lock_unlock(&_lock);
                 }
@@ -1390,6 +1393,7 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
                     if (_seq == 0) {
                         _seq = 1;
                     }
+                    _rgbaCacheH264Seq = _h264Seq;
                 }
                 os_unfair_lock_unlock(&_lock);
             }
@@ -5045,6 +5049,68 @@ int kuku_macos_capture_take_rgba(
     return kuku_macos_capture_take_rgba_for_display(0, since_seq, out_w, out_h, out_seq, out_ptr, out_len);
 }
 
+/// One-shot lazy RGBA peek for KuKu-GFX idle sharpening.
+/// NEVER extends `_rgbaSubscriberUntilNs`, so subsequent 60-144Hz motion frames stay 100% zero-copy!
+int kuku_macos_capture_peek_lazy_rgba_for_display(
+    uint32_t display_id,
+    uint32_t since_h264_seq,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    uint32_t *out_h264_seq,
+    uint8_t **out_ptr,
+    size_t *out_len
+) {
+    @autoreleasepool {
+        KukuMacCaptureOutput *cap = kuku_lookup_capture_for_display(display_id);
+        if (!cap) {
+            return 0;
+        }
+        uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        CVPixelBufferRef seedPb = NULL;
+        BOOL unchanged = NO;
+        os_unfair_lock_lock(&cap->_lock);
+        cap->_lastPollNs = nowNs;
+        uint32_t h264Seq = cap->_h264Seq;
+        BOOL cacheFresh = (cap->_rgbaBuf != NULL && cap->_width > 0 && cap->_height > 0 && cap->_rgbaCacheH264Seq == h264Seq);
+        if (cacheFresh && h264Seq != 0 && h264Seq == since_h264_seq) {
+            unchanged = YES;
+        } else if (!cacheFresh && cap->_lastPixelBuf != NULL) {
+            seedPb = CVPixelBufferRetain(cap->_lastPixelBuf);
+        }
+        os_unfair_lock_unlock(&cap->_lock);
+        if (unchanged) {
+            return 0;
+        }
+        if (seedPb) {
+            [cap copyPixelBufferToRgbaCache:seedPb];
+            CVPixelBufferRelease(seedPb);
+        }
+        os_unfair_lock_lock(&cap->_lock);
+        if (!cap->_rgbaBuf || cap->_width == 0 || cap->_height == 0) {
+            os_unfair_lock_unlock(&cap->_lock);
+            return 0;
+        }
+        if (cap->_rgbaCacheH264Seq != 0 && cap->_rgbaCacheH264Seq == since_h264_seq && cap->_h264Seq == since_h264_seq) {
+            os_unfair_lock_unlock(&cap->_lock);
+            return 0;
+        }
+        size_t len = (size_t)cap->_width * (size_t)cap->_height * 4;
+        uint8_t *copy = (uint8_t *)malloc(len);
+        if (!copy) {
+            os_unfair_lock_unlock(&cap->_lock);
+            return 0;
+        }
+        memcpy(copy, cap->_rgbaBuf, len);
+        *out_w = cap->_width;
+        *out_h = cap->_height;
+        *out_h264_seq = cap->_rgbaCacheH264Seq;
+        *out_ptr = copy;
+        *out_len = len;
+        os_unfair_lock_unlock(&cap->_lock);
+        return 1;
+    }
+}
+
 #include <dlfcn.h>
 
 int kuku_macos_trigger_dock_action(int kind) {
@@ -7013,9 +7079,9 @@ static void kuku_ax_walk_element(
                 @"title": title ?: @"",
                 @"value": valStr ?: @"",
                 @"bounds": @[@(lx), @(ly), @(lw), @(lh)],
-                @"enabled": @(enabled),
-                @"focused": @(focused),
-                @"clickable": @(clickable),
+                @"enabled": enabled ? @YES : @NO,
+                @"focused": focused ? @YES : @NO,
+                @"clickable": clickable ? @YES : @NO,
                 @"depth": @(depth)
             }];
             if (nodes.count >= (NSUInteger)maxNodes) {
@@ -7199,7 +7265,7 @@ char *kuku_macos_inspect_ui_tree_json(
                         @"value": @"",
                         @"bounds": @[@(lx), @(ly), @(lw), @(lh)],
                         @"enabled": @YES,
-                        @"focused": @(nodes.count == 0),
+                        @"focused": (nodes.count == 0) ? @YES : @NO,
                         @"clickable": @YES,
                         @"depth": @0
                     }];
@@ -7210,7 +7276,7 @@ char *kuku_macos_inspect_ui_tree_json(
 
         NSDictionary *payload = @{
             @"root_window": rootTitle ?: @"macOS Desktop",
-            @"truncated": @(truncated),
+            @"truncated": truncated ? @YES : @NO,
             @"nodes": nodes
         };
         NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
@@ -7551,7 +7617,7 @@ char *kuku_macos_read_clipboard_bundle_json(int include_files) {
             NSDictionary *payload = @{
                 @"seq": @(seq),
                 @"paths": paths,
-                @"has_files": @(hasFiles || paths.count > 0),
+                @"has_files": (hasFiles || paths.count > 0) ? @YES : @NO,
                 @"text": text ?: @"",
                 @"image_png_base64": imagePngBase64 ?: @""
             };
@@ -7839,7 +7905,7 @@ char *kuku_macos_resolve_drop_target_json(double qx, double qy) {
             @"kind": kind,
             @"dir": dir,
             @"label": label,
-            @"prefer_paste": @(preferPaste),
+            @"prefer_paste": preferPaste ? @YES : @NO,
             @"win_x": @((int)hitBounds.origin.x),
             @"win_y": @((int)hitBounds.origin.y),
             @"win_w": @((int)hitBounds.size.width),

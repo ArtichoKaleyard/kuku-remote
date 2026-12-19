@@ -209,6 +209,13 @@ interface RemoteStageViewProps {
   preferYuv444?: boolean;
   liveYuv444?: boolean;
   onTogglePreferYuv444?: () => void;
+  hybridGfxEnabled?: boolean;
+  liveHybridGfxActive?: boolean;
+  hybridPipelineMode?: "classic_video" | "hybrid_gfx_v1" | "pure_tile_lite";
+  hybridSharpCoveragePct?: number;
+  hybridTileKbps?: number;
+  hybridTileDecodeMs?: number;
+  onToggleHybridGfx?: () => void;
   dataSaver?: boolean;
   onToggleDataSaver?: () => void;
   preferredCodec?: PreferredVideoCodec;
@@ -870,6 +877,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     preferYuv444 = false,
     liveYuv444 = false,
     onTogglePreferYuv444,
+    hybridGfxEnabled = false,
+    liveHybridGfxActive = false,
+    hybridPipelineMode = "classic_video",
+    hybridSharpCoveragePct = 0,
+    hybridTileKbps = 0,
+    hybridTileDecodeMs = 0,
+    onToggleHybridGfx,
     dataSaver = false,
     onToggleDataSaver,
     preferredCodec = "auto",
@@ -4322,6 +4336,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           preferYuv444={preferYuv444}
           liveYuv444={liveYuv444}
           onTogglePreferYuv444={onTogglePreferYuv444}
+          hybridGfxEnabled={hybridGfxEnabled}
+          liveHybridGfxActive={liveHybridGfxActive}
+          hybridPipelineMode={hybridPipelineMode}
+          hybridSharpCoveragePct={hybridSharpCoveragePct}
+          hybridTileKbps={hybridTileKbps}
+          hybridTileDecodeMs={hybridTileDecodeMs}
+          onToggleHybridGfx={onToggleHybridGfx}
           dataSaver={dataSaver}
           onToggleDataSaver={onToggleDataSaver}
           preferredCodec={preferredCodec}

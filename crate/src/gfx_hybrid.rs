@@ -1,0 +1,2175 @@
+//! Experimental KuKu-GFX v1 hybrid desktop encoding scheduler & sequence-watermark tracker
+//! (`docs/34-KUKU-GFX-HYBRID-TILE-CODEC-ARCHITECTURE.md`).
+//!
+//! Keeps default `ClassicVideo` sessions at 0% overhead. When negotiated (`HybridGfxV1` or
+//! `PureTileLite`):
+//! - Tiny typing/UI updates (`<= 8%` dirty tiles) bypass the lossy video encoder via lossless
+//!   `kuku-gfx` patches (`TilePatchBatch`).
+//! - Larger motion frames (`> 8%` dirty tiles) skip GPU readback and attach an atomic
+//!   `R8UI`-aligned dirty bitmap to `OP_VIDEO_FRAME` (`VIDEO_FLAG_HYBRID_MASK`).
+//! - After `idle_delay_ms` (default `150ms`, `300ms` in Data Saver / narrowband), dirty tiles
+//!   converge to pixel-exact sRGB under a token-bucket bitrate cap and `<= 48 KiB` batch ceiling.
+//! - Consecutive `> 5ms` tile encode passes (15 strikes) emit `CircuitBreak(CpuOverload)`.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use kuku_proto::{
+    GfxCursorBitmapPacket, HybridGfxFallbackReason, HybridVideoPrefix, MoveRectOp, TilePatchBatch,
+    TilePatchItem,
+};
+use kuku_gfx::{
+    DEFAULT_TILE_DIM, MAX_TILE_DIM, PixelFormat, SampleMode, TileEncoder, TileView,
+    detect_vertical_scroll, has_tile_changed,
+};
+
+/// Owned counterpart to [`HybridVideoPrefix`] for storing on frame queues and returning across borrows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedHybridVideoPrefix {
+    pub color_flags: u8,
+    pub grid_cols: u8,
+    pub dirty_tile_bitmap: Vec<u8>,
+}
+
+impl OwnedHybridVideoPrefix {
+    pub fn as_wire(&self) -> HybridVideoPrefix<'_> {
+        HybridVideoPrefix {
+            color_flags: self.color_flags,
+            grid_cols: self.grid_cols,
+            dirty_tile_bitmap: &self.dirty_tile_bitmap,
+        }
+    }
+
+    pub fn from_wire(p: HybridVideoPrefix<'_>) -> Self {
+        Self {
+            color_flags: p.color_flags,
+            grid_cols: p.grid_cols,
+            dirty_tile_bitmap: p.dirty_tile_bitmap.to_vec(),
+        }
+    }
+}
+
+/// Global host policy toggle controlling whether this desktop host accepts experimental KuKu-GFX.
+static ALLOW_HOST_HYBRID_GFX: AtomicBool = AtomicBool::new(true);
+
+pub fn host_allows_hybrid_gfx() -> bool {
+    ALLOW_HOST_HYBRID_GFX.load(Ordering::Relaxed)
+}
+
+pub fn set_host_allows_hybrid_gfx(allow: bool) -> bool {
+    ALLOW_HOST_HYBRID_GFX.store(allow, Ordering::Relaxed);
+    allow
+}
+
+/// Little-Endian magic `"TILE"` (`0x454C4954`) for localhost `frame_ws` KuKu-GFX tile packets.
+pub const LIVE_TILE_PATCH_MAGIC: u32 = 0x454C_4954;
+/// Flag bit in `LIVE_H264_PACKET_MAGIC` 20-byte `pkt_flags` signaling an atomic `HybridVideoPrefix`.
+pub const LIVE_H264_FLAG_HYBRID_MASK: u32 = 1 << 5;
+/// Dirty-tile percentage threshold (`<= 8%`) for direct typing micro-bypass.
+pub const MICRO_BYPASS_MAX_DIRTY_PCT: usize = 8;
+/// Soft cap on encoded bytes emitted inside a single idle-convergence `TilePatchBatch`.
+pub const MAX_IDLE_BATCH_BYTES: usize = 48 * 1024;
+/// Per-pass tile encode duration threshold above which overload strikes increment.
+pub const CPU_OVERLOAD_PASS_US: u128 = 5_000;
+/// Consecutive overload passes before tripping automatic circuit breaker.
+pub const CPU_OVERLOAD_STRIKE_LIMIT: u32 = 15;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostTileState {
+    SharpClean,
+    LossyDirty { last_change_ms: u64, video_seq: u32 },
+    PatchQueued { target_seq: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HybridHostStepOutcome {
+    IdleNoChange,
+    MicroTileBypass(TilePatchBatch),
+    MotionVideoMask {
+        dirty_tile_bitmap: Vec<u8>,
+        grid_cols: u8,
+        dirty_tiles: usize,
+    },
+    CircuitBreak(HybridGfxFallbackReason),
+}
+
+pub struct HybridGfxHostScheduler {
+    idle_delay_ms: u64,
+    max_patch_kbps: u32,
+    width: u32,
+    height: u32,
+    grid_cols: usize,
+    grid_rows: usize,
+    states: Vec<HostTileState>,
+    ref_rgba: Vec<u8>,
+    encoder: TileEncoder,
+    phase: u8,
+    token_bytes: f64,
+    last_refill_ms: u64,
+    overload_strikes: u32,
+    scratch_tile: Vec<u8>,
+    focus_norm: Option<(u16, u16)>,
+    candidate_scratch: Vec<(u32, usize, usize)>,
+    stashed_idle_tile: Option<(u32, usize, usize, Vec<u8>)>,
+}
+
+impl HybridGfxHostScheduler {
+    pub fn new(idle_delay_ms: u64, max_patch_kbps: u32) -> Self {
+        Self {
+            idle_delay_ms: idle_delay_ms.clamp(50, 2_000),
+            max_patch_kbps: max_patch_kbps.max(256),
+            width: 0,
+            height: 0,
+            grid_cols: 0,
+            grid_rows: 0,
+            states: Vec::new(),
+            ref_rgba: Vec::new(),
+            encoder: TileEncoder::new(),
+            phase: 0,
+            token_bytes: f64::from(max_patch_kbps.max(256)) * 125.0,
+            last_refill_ms: 0,
+            overload_strikes: 0,
+            scratch_tile: Vec::with_capacity(4096),
+            focus_norm: None,
+            candidate_scratch: Vec::new(),
+            stashed_idle_tile: None,
+        }
+    }
+
+    /// Updates the normalized pointer/touch focus coordinate (`0..=65535`) used for foveated
+    /// cursor-first idle tile convergence.
+    pub fn set_focus_norm(&mut self, x_norm: u16, y_norm: u16) {
+        self.focus_norm = Some((x_norm, y_norm));
+    }
+
+    pub fn set_tuning(&mut self, idle_delay_ms: u64, max_patch_kbps: u32) {
+        self.idle_delay_ms = idle_delay_ms.clamp(50, 2_000);
+        self.max_patch_kbps = max_patch_kbps.max(256);
+    }
+
+    pub fn set_idle_sharpen_delay_ms(&mut self, idle_delay_ms: u64) {
+        self.idle_delay_ms = idle_delay_ms.clamp(50, 2_000);
+    }
+
+    pub fn idle_sharpen_delay_ms(&self) -> u64 {
+        self.idle_delay_ms
+    }
+
+    /// Returns `true` when `ref_rgba` holds a valid previous frame for `(width, height)`.
+    pub fn has_ref_frame(&self, width: u32, height: u32) -> bool {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4));
+        expected.is_some_and(|n| self.width == width && self.height == height && self.ref_rgba.len() == n)
+    }
+
+    /// Initializes or resets the tile grid for `(width, height)`, marking all tiles `LossyDirty`
+    /// so the next idle convergence window upgrades the entire viewport to lossless sRGB.
+    pub fn reset_for_activation(&mut self, width: u32, height: u32) {
+        self.width = width;
+        self.height = height;
+        self.grid_cols = (width as usize).div_ceil(DEFAULT_TILE_DIM);
+        self.grid_rows = (height as usize).div_ceil(DEFAULT_TILE_DIM);
+        self.states.clear();
+        self.states.resize(
+            self.grid_cols * self.grid_rows,
+            HostTileState::LossyDirty {
+                last_change_ms: 0,
+                video_seq: 0,
+            },
+        );
+        self.ref_rgba.clear();
+        self.phase = 0;
+        self.overload_strikes = 0;
+        self.token_bytes = (f64::from(self.max_patch_kbps) * 125.0).min(MAX_IDLE_BATCH_BYTES as f64 * 4.0);
+        self.last_refill_ms = 0;
+        self.stashed_idle_tile = None;
+    }
+
+    /// Immediately erases cached pixel buffers and clears pending state when privacy blackout activates.
+    pub fn on_privacy_blackout(&mut self) {
+        self.encoder.clear_sensitive_buffers();
+        self.ref_rgba.fill(0);
+        self.ref_rgba.clear();
+        self.states.clear();
+        self.width = 0;
+        self.height = 0;
+        self.grid_cols = 0;
+        self.grid_rows = 0;
+        self.overload_strikes = 0;
+        self.focus_norm = None;
+        self.candidate_scratch.clear();
+        self.stashed_idle_tile = None;
+    }
+
+    pub fn sharp_coverage_pct(&self) -> f32 {
+        if self.states.is_empty() {
+            return 100.0;
+        }
+        let clean = self
+            .states
+            .iter()
+            .filter(|s| matches!(s, HostTileState::SharpClean))
+            .count();
+        (clean as f32 * 100.0) / (self.states.len() as f32)
+    }
+
+    /// Returns `true` when at least one grid tile is currently awaiting idle lossless convergence.
+    pub fn has_pending_dirty_tiles(&self) -> bool {
+        self.states
+            .iter()
+            .any(|s| matches!(s, HostTileState::LossyDirty { .. }))
+    }
+
+    /// Marks the entire grid `LossyDirty` for a motion H.264/HEVC frame **without any RGBA readback**,
+    /// returning an `R8UI`-row-aligned [`OwnedHybridVideoPrefix`] for atomic frame attachment.
+    pub fn note_motion_video_frame(
+        &mut self,
+        width: u32,
+        height: u32,
+        frame_seq: u32,
+        now_ms: u64,
+    ) -> Option<OwnedHybridVideoPrefix> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let grid_cols = (width as usize).div_ceil(DEFAULT_TILE_DIM);
+        let grid_rows = (height as usize).div_ceil(DEFAULT_TILE_DIM);
+        if grid_cols == 0 || grid_rows == 0 || grid_cols > u8::MAX as usize || grid_rows > u8::MAX as usize {
+            return None;
+        }
+        self.ensure_grid_matches(width, height);
+        self.stashed_idle_tile = None;
+        self.states.fill(HostTileState::LossyDirty {
+            last_change_ms: now_ms,
+            video_seq: frame_seq,
+        });
+        let row_bytes_mask = self.grid_cols.div_ceil(8);
+        let mut bitmap = vec![0xFFu8; row_bytes_mask * self.grid_rows];
+        let tail_bits = self.grid_cols & 7;
+        if tail_bits != 0 {
+            let row_tail_mask = (1u8 << tail_bits) - 1;
+            for gy in 0..self.grid_rows {
+                bitmap[gy * row_bytes_mask + row_bytes_mask - 1] = row_tail_mask;
+            }
+        }
+        Some(OwnedHybridVideoPrefix {
+            color_flags: 0,
+            grid_cols: self.grid_cols as u8,
+            dirty_tile_bitmap: bitmap,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ref_rgba_is_empty(&self) -> bool {
+        self.ref_rgba.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_encode_duration_for_test(&mut self, elapsed_us: u128) -> bool {
+        self.record_pass_elapsed(elapsed_us)
+    }
+
+    fn record_pass_elapsed(&mut self, elapsed_us: u128) -> bool {
+        if elapsed_us > CPU_OVERLOAD_PASS_US {
+            self.overload_strikes = self.overload_strikes.saturating_add(1);
+            self.overload_strikes >= CPU_OVERLOAD_STRIKE_LIMIT
+        } else {
+            self.overload_strikes = 0;
+            false
+        }
+    }
+
+    fn refill_tokens(&mut self, now_ms: u64) {
+        let rate_bytes_per_ms = f64::from(self.max_patch_kbps) / 8.0;
+        let max_burst = (rate_bytes_per_ms * 250.0).max(MAX_IDLE_BATCH_BYTES as f64);
+        if self.last_refill_ms == 0 || now_ms < self.last_refill_ms {
+            self.last_refill_ms = now_ms;
+            self.token_bytes = max_burst;
+            return;
+        }
+        let delta = now_ms - self.last_refill_ms;
+        if delta > 0 {
+            self.token_bytes = (self.token_bytes + (delta as f64) * rate_bytes_per_ms).min(max_burst);
+            self.last_refill_ms = now_ms;
+        }
+    }
+
+    fn tile_rect(&self, gx: usize, gy: usize) -> (usize, usize, usize, usize) {
+        let x0 = gx * DEFAULT_TILE_DIM;
+        let y0 = gy * DEFAULT_TILE_DIM;
+        let tw = (self.width as usize).saturating_sub(x0).min(DEFAULT_TILE_DIM);
+        let th = (self.height as usize).saturating_sub(y0).min(DEFAULT_TILE_DIM);
+        (x0, y0, tw, th)
+    }
+
+    fn ensure_grid_matches(&mut self, width: u32, height: u32) -> bool {
+        if self.width != width || self.height != height || self.states.is_empty() {
+            self.reset_for_activation(width, height);
+            return true;
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn classify_and_step_rgba(
+        &mut self,
+        source_id: u16,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        frame_bytes: &[u8],
+        frame_seq: u32,
+        now_ms: u64,
+    ) -> HybridHostStepOutcome {
+        let Some(expected_len) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return HybridHostStepOutcome::CircuitBreak(HybridGfxFallbackReason::Unsupported);
+        };
+        if width == 0 || height == 0 || frame_bytes.len() < expected_len {
+            return HybridHostStepOutcome::IdleNoChange;
+        }
+
+        let stride = (width as usize) * 4;
+        let reset = self.ensure_grid_matches(width, height);
+        self.stashed_idle_tile = None;
+        let total_tiles = self.states.len();
+        let row_bytes_mask = self.grid_cols.div_ceil(8);
+        let mut dirty_indices = Vec::new();
+
+        if reset || self.ref_rgba.len() != expected_len {
+            self.ref_rgba.resize(expected_len, 0);
+            self.ref_rgba.copy_from_slice(&frame_bytes[..expected_len]);
+            let mut bitmap = vec![0xFFu8; row_bytes_mask * self.grid_rows];
+            // Clear unused trailing bits in each row for clean R8UI uploads.
+            let tail_bits = self.grid_cols & 7;
+            if tail_bits != 0 {
+                let row_tail_mask = (1u8 << tail_bits) - 1;
+                for gy in 0..self.grid_rows {
+                    bitmap[gy * row_bytes_mask + row_bytes_mask - 1] = row_tail_mask;
+                }
+            }
+            self.states.fill(HostTileState::LossyDirty {
+                last_change_ms: now_ms,
+                video_seq: frame_seq,
+            });
+            return HybridHostStepOutcome::MotionVideoMask {
+                dirty_tile_bitmap: bitmap,
+                grid_cols: self.grid_cols.min(u8::MAX as usize) as u8,
+                dirty_tiles: total_tiles,
+            };
+        }
+
+        let sample_mode = SampleMode::RotatingQuarter { phase: self.phase };
+        self.phase = self.phase.wrapping_add(1);
+
+        for gy in 0..self.grid_rows {
+            for gx in 0..self.grid_cols {
+                let (x0, y0, tw, th) = self.tile_rect(gx, gy);
+                let base_off = y0 * stride + x0 * 4;
+                let prev_view = TileView {
+                    data: &self.ref_rgba[base_off..],
+                    width: tw,
+                    height: th,
+                    stride,
+                    format,
+                };
+                let curr_view = TileView {
+                    data: &frame_bytes[base_off..],
+                    width: tw,
+                    height: th,
+                    stride,
+                    format,
+                };
+                if has_tile_changed(&prev_view, &curr_view, sample_mode) {
+                    dirty_indices.push((gx, gy));
+                }
+            }
+        }
+
+        if dirty_indices.is_empty() {
+            return HybridHostStepOutcome::IdleNoChange;
+        }
+
+        let is_micro_bypass = dirty_indices.len() * 100 <= total_tiles * MICRO_BYPASS_MAX_DIRTY_PCT
+            && width <= u16::MAX as u32
+            && height <= u16::MAX as u32
+            && self.grid_cols <= 255
+            && self.grid_rows <= 255;
+
+        if is_micro_bypass {
+            let started = Instant::now();
+            let mut patches = Vec::with_capacity(dirty_indices.len());
+            for &(gx, gy) in &dirty_indices {
+                let (x0, y0, tw, th) = self.tile_rect(gx, gy);
+                let base_off = y0 * stride + x0 * 4;
+                let view = TileView {
+                    data: &frame_bytes[base_off..],
+                    width: tw,
+                    height: th,
+                    stride,
+                    format,
+                };
+                self.scratch_tile.clear();
+                if self.encoder.encode(&view, &mut self.scratch_tile).is_err() {
+                    return HybridHostStepOutcome::CircuitBreak(
+                        HybridGfxFallbackReason::DecodeError,
+                    );
+                }
+                for y in 0..th {
+                    let row_off = base_off + y * stride;
+                    self.ref_rgba[row_off..row_off + tw * 4]
+                        .copy_from_slice(&frame_bytes[row_off..row_off + tw * 4]);
+                }
+                let idx = gy * self.grid_cols + gx;
+                self.states[idx] = HostTileState::SharpClean;
+                patches.push(TilePatchItem {
+                    grid_x: gx as u8,
+                    grid_y: gy as u8,
+                    payload: self.scratch_tile.clone(),
+                });
+            }
+            if self.record_pass_elapsed(started.elapsed().as_micros()) {
+                return HybridHostStepOutcome::CircuitBreak(HybridGfxFallbackReason::CpuOverload);
+            }
+            return HybridHostStepOutcome::MicroTileBypass(TilePatchBatch {
+                source_id,
+                ref_frame_seq: frame_seq,
+                canvas_w: width as u16,
+                canvas_h: height as u16,
+                move_rects: Vec::new(),
+                patches,
+            });
+        }
+
+        // Check dominant vertical scroll shift before falling back to lossy motion video.
+        if !is_micro_bypass
+            && width <= u16::MAX as u32
+            && height <= u16::MAX as u32
+            && self.grid_cols <= 255
+            && self.grid_rows <= 255
+            && let Some(scroll) = detect_vertical_scroll(
+                &TileView {
+                    data: &self.ref_rgba,
+                    width: width as usize,
+                    height: height as usize,
+                    stride,
+                    format,
+                },
+                &TileView {
+                    data: &frame_bytes[..expected_len],
+                    width: width as usize,
+                    height: height as usize,
+                    stride,
+                    format,
+                },
+                (height as usize / 2).min(512),
+            )
+        {
+            let mv = MoveRectOp {
+                src_x: 0,
+                src_y: scroll.src_y,
+                width: width as u16,
+                height: scroll.height,
+                dst_x: 0,
+                dst_y: scroll.dst_y,
+            };
+            let mut uncovered_tiles = Vec::new();
+            let dst_start = scroll.dst_y as usize;
+            let dst_end = dst_start + scroll.height as usize;
+            for gy in 0..self.grid_rows {
+                for gx in 0..self.grid_cols {
+                    let (x0, y0, tw, th) = self.tile_rect(gx, gy);
+                    let in_moved_band = y0 >= dst_start && (y0 + th) <= dst_end;
+                    if !in_moved_band {
+                        uncovered_tiles.push((gx, gy));
+                        continue;
+                    }
+                    let mapped_src_y = (y0 as i32 - scroll.dy) as usize;
+                    let prev_off = mapped_src_y * stride + x0 * 4;
+                    let curr_off = y0 * stride + x0 * 4;
+                    let prev_view = TileView {
+                        data: &self.ref_rgba[prev_off..],
+                        width: tw,
+                        height: th,
+                        stride,
+                        format,
+                    };
+                    let curr_view = TileView {
+                        data: &frame_bytes[curr_off..],
+                        width: tw,
+                        height: th,
+                        stride,
+                        format,
+                    };
+                    if has_tile_changed(&prev_view, &curr_view, SampleMode::Exact) {
+                        uncovered_tiles.push((gx, gy));
+                    }
+                }
+            }
+            if uncovered_tiles.len() * 100 <= total_tiles * 35 {
+                let started = Instant::now();
+                let mut patches = Vec::with_capacity(uncovered_tiles.len());
+                for &(gx, gy) in &uncovered_tiles {
+                    let (x0, y0, tw, th) = self.tile_rect(gx, gy);
+                    let base_off = y0 * stride + x0 * 4;
+                    let view = TileView {
+                        data: &frame_bytes[base_off..],
+                        width: tw,
+                        height: th,
+                        stride,
+                        format,
+                    };
+                    self.scratch_tile.clear();
+                    if self.encoder.encode(&view, &mut self.scratch_tile).is_err() {
+                        return HybridHostStepOutcome::CircuitBreak(
+                            HybridGfxFallbackReason::DecodeError,
+                        );
+                    }
+                    patches.push(TilePatchItem {
+                        grid_x: gx as u8,
+                        grid_y: gy as u8,
+                        payload: self.scratch_tile.clone(),
+                    });
+                }
+                self.ref_rgba.copy_from_slice(&frame_bytes[..expected_len]);
+                self.states.fill(HostTileState::SharpClean);
+                if self.record_pass_elapsed(started.elapsed().as_micros()) {
+                    return HybridHostStepOutcome::CircuitBreak(
+                        HybridGfxFallbackReason::CpuOverload,
+                    );
+                }
+                return HybridHostStepOutcome::MicroTileBypass(TilePatchBatch {
+                    source_id,
+                    ref_frame_seq: frame_seq,
+                    canvas_w: width as u16,
+                    canvas_h: height as u16,
+                    move_rects: vec![mv],
+                    patches,
+                });
+            }
+        }
+
+        // Motion path (`> 8%` dirty tiles): update reference snapshot and return atomic mask.
+        let mut bitmap = vec![0u8; row_bytes_mask * self.grid_rows];
+        for &(gx, gy) in &dirty_indices {
+            bitmap[gy * row_bytes_mask + (gx >> 3)] |= 1u8 << (gx & 7);
+            let idx = gy * self.grid_cols + gx;
+            self.states[idx] = HostTileState::LossyDirty {
+                last_change_ms: now_ms,
+                video_seq: frame_seq,
+            };
+        }
+        self.ref_rgba.copy_from_slice(&frame_bytes[..expected_len]);
+        HybridHostStepOutcome::MotionVideoMask {
+            dirty_tile_bitmap: bitmap,
+            grid_cols: self.grid_cols.min(u8::MAX as usize) as u8,
+            dirty_tiles: dirty_indices.len(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn poll_idle_convergence(
+        &mut self,
+        source_id: u16,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        frame_bytes: &[u8],
+        ref_frame_seq: u32,
+        now_ms: u64,
+    ) -> Result<Option<TilePatchBatch>, HybridGfxFallbackReason> {
+        let Some(expected_len) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return Err(HybridGfxFallbackReason::Unsupported);
+        };
+        if width == 0
+            || height == 0
+            || self.width != width
+            || self.height != height
+            || frame_bytes.len() < expected_len
+            || width > u16::MAX as u32
+            || height > u16::MAX as u32
+            || self.grid_cols > 255
+            || self.grid_rows > 255
+        {
+            return Ok(None);
+        }
+
+        self.refill_tokens(now_ms);
+        if self.token_bytes < 16.0 {
+            return Ok(None);
+        }
+        if self.ref_rgba.len() != expected_len {
+            self.ref_rgba.resize(expected_len, 0);
+        }
+
+        let focus_gx = self
+            .focus_norm
+            .map(|(fx, _)| ((fx as usize) * self.grid_cols) / 65_536)
+            .unwrap_or(self.grid_cols / 2)
+            .min(self.grid_cols.saturating_sub(1));
+        let focus_gy = self
+            .focus_norm
+            .map(|(_, fy)| ((fy as usize) * self.grid_rows) / 65_536)
+            .unwrap_or(self.grid_rows / 2)
+            .min(self.grid_rows.saturating_sub(1));
+
+        self.candidate_scratch.clear();
+        for gy in 0..self.grid_rows {
+            for gx in 0..self.grid_cols {
+                let idx = gy * self.grid_cols + gx;
+                let HostTileState::LossyDirty { last_change_ms, .. } = self.states[idx] else {
+                    continue;
+                };
+                if now_ms.saturating_sub(last_change_ms) < self.idle_delay_ms {
+                    continue;
+                }
+                let dx = gx.abs_diff(focus_gx) as u32;
+                let dy = gy.abs_diff(focus_gy) as u32;
+                let dist2 = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+                self.candidate_scratch.push((dist2, gy, gx));
+            }
+        }
+        if self.candidate_scratch.is_empty() {
+            return Ok(None);
+        }
+        self.candidate_scratch.sort_unstable();
+
+        let stride = (width as usize) * 4;
+        let started = Instant::now();
+        let mut patches = Vec::new();
+        let mut batch_bytes = 0usize;
+
+        for ci in 0..self.candidate_scratch.len() {
+            let (_, gy, gx) = self.candidate_scratch[ci];
+            let idx = gy * self.grid_cols + gx;
+            let (x0, y0, tw, th) = self.tile_rect(gx, gy);
+            let base_off = y0 * stride + x0 * 4;
+            let payload = if let Some((s_seq, s_gx, s_gy, stashed)) = self.stashed_idle_tile.take()
+                && s_seq == ref_frame_seq
+                && s_gx == gx
+                && s_gy == gy
+            {
+                stashed
+            } else {
+                let view = TileView {
+                    data: &frame_bytes[base_off..],
+                    width: tw,
+                    height: th,
+                    stride,
+                    format,
+                };
+                self.scratch_tile.clear();
+                if self.encoder.encode(&view, &mut self.scratch_tile).is_err() {
+                    return Err(HybridGfxFallbackReason::DecodeError);
+                }
+                self.scratch_tile.clone()
+            };
+            let item_cost = payload.len() + 4;
+            if !patches.is_empty()
+                && (batch_bytes + item_cost > MAX_IDLE_BATCH_BYTES
+                    || (item_cost as f64) > self.token_bytes)
+            {
+                self.stashed_idle_tile = Some((ref_frame_seq, gx, gy, payload));
+                break;
+            }
+            batch_bytes += item_cost;
+            self.token_bytes = (self.token_bytes - item_cost as f64).max(0.0);
+            for y in 0..th {
+                let row_off = base_off + y * stride;
+                self.ref_rgba[row_off..row_off + tw * 4]
+                    .copy_from_slice(&frame_bytes[row_off..row_off + tw * 4]);
+            }
+            self.states[idx] = HostTileState::SharpClean;
+            patches.push(TilePatchItem {
+                grid_x: gx as u8,
+                grid_y: gy as u8,
+                payload,
+            });
+            if self.token_bytes < 16.0 || batch_bytes >= MAX_IDLE_BATCH_BYTES {
+                break;
+            }
+        }
+
+        if patches.is_empty() {
+            return Ok(None);
+        }
+        if self.record_pass_elapsed(started.elapsed().as_micros()) {
+            return Err(HybridGfxFallbackReason::CpuOverload);
+        }
+        Ok(Some(TilePatchBatch {
+            source_id,
+            ref_frame_seq,
+            canvas_w: width as u16,
+            canvas_h: height as u16,
+            move_rects: Vec::new(),
+            patches,
+        }))
+    }
+
+    /// Drives pure lossless `PureTileLite` streaming (full-frame initial sweep, then vertical scroll
+    /// `MoveRectOp` + 4-phase rotating dirty tiles, paced under the configured token bucket).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_pure_tile_lite(
+        &mut self,
+        source_id: u16,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        frame_bytes: &[u8],
+        frame_seq: u32,
+        now_ms: u64,
+    ) -> Result<Option<TilePatchBatch>, HybridGfxFallbackReason> {
+        let Some(expected_len) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return Err(HybridGfxFallbackReason::Unsupported);
+        };
+        if width == 0
+            || height == 0
+            || width > u16::MAX as u32
+            || height > u16::MAX as u32
+            || frame_bytes.len() < expected_len
+        {
+            return Ok(None);
+        }
+        let stride = (width as usize) * 4;
+        let reset = self.ensure_grid_matches(width, height);
+        self.stashed_idle_tile = None;
+        if self.grid_cols > 255 || self.grid_rows > 255 {
+            return Err(HybridGfxFallbackReason::Unsupported);
+        }
+
+        if reset || self.ref_rgba.len() != expected_len {
+            let started = Instant::now();
+            self.ref_rgba.resize(expected_len, 0);
+            self.ref_rgba.copy_from_slice(&frame_bytes[..expected_len]);
+            let mut patches = Vec::with_capacity(self.states.len());
+            for gy in 0..self.grid_rows {
+                for gx in 0..self.grid_cols {
+                    let (x0, y0, tw, th) = self.tile_rect(gx, gy);
+                    let base_off = y0 * stride + x0 * 4;
+                    let view = TileView {
+                        data: &frame_bytes[base_off..],
+                        width: tw,
+                        height: th,
+                        stride,
+                        format,
+                    };
+                    self.scratch_tile.clear();
+                    if self.encoder.encode(&view, &mut self.scratch_tile).is_err() {
+                        return Err(HybridGfxFallbackReason::DecodeError);
+                    }
+                    let idx = gy * self.grid_cols + gx;
+                    self.states[idx] = HostTileState::SharpClean;
+                    patches.push(TilePatchItem {
+                        grid_x: gx as u8,
+                        grid_y: gy as u8,
+                        payload: self.scratch_tile.clone(),
+                    });
+                }
+            }
+            if self.record_pass_elapsed(started.elapsed().as_micros()) {
+                return Err(HybridGfxFallbackReason::CpuOverload);
+            }
+            return Ok(Some(TilePatchBatch {
+                source_id,
+                ref_frame_seq: frame_seq,
+                canvas_w: width as u16,
+                canvas_h: height as u16,
+                move_rects: Vec::new(),
+                patches,
+            }));
+        }
+
+        let mut move_rects = Vec::new();
+        let mut dirty_tiles = Vec::new();
+        let prev_view_full = TileView {
+            data: &self.ref_rgba,
+            width: width as usize,
+            height: height as usize,
+            stride,
+            format,
+        };
+        let curr_view_full = TileView {
+            data: &frame_bytes[..expected_len],
+            width: width as usize,
+            height: height as usize,
+            stride,
+            format,
+        };
+
+        if let Some(scroll) =
+            detect_vertical_scroll(&prev_view_full, &curr_view_full, (height as usize / 2).min(512))
+        {
+            move_rects.push(MoveRectOp {
+                src_x: 0,
+                src_y: scroll.src_y,
+                width: width as u16,
+                height: scroll.height,
+                dst_x: 0,
+                dst_y: scroll.dst_y,
+            });
+            let dst_start = scroll.dst_y as usize;
+            let dst_end = dst_start + scroll.height as usize;
+            for gy in 0..self.grid_rows {
+                for gx in 0..self.grid_cols {
+                    let (x0, y0, tw, th) = self.tile_rect(gx, gy);
+                    let in_moved_band = y0 >= dst_start && (y0 + th) <= dst_end;
+                    if !in_moved_band {
+                        dirty_tiles.push((gx, gy));
+                        continue;
+                    }
+                    let mapped_src_y = (y0 as i32 - scroll.dy) as usize;
+                    let prev_off = mapped_src_y * stride + x0 * 4;
+                    let curr_off = y0 * stride + x0 * 4;
+                    let pv = TileView {
+                        data: &self.ref_rgba[prev_off..],
+                        width: tw,
+                        height: th,
+                        stride,
+                        format,
+                    };
+                    let cv = TileView {
+                        data: &frame_bytes[curr_off..],
+                        width: tw,
+                        height: th,
+                        stride,
+                        format,
+                    };
+                    if has_tile_changed(&pv, &cv, SampleMode::Exact) {
+                        dirty_tiles.push((gx, gy));
+                    }
+                }
+            }
+        } else {
+            let sample_mode = SampleMode::RotatingQuarter { phase: self.phase };
+            self.phase = self.phase.wrapping_add(1);
+            for gy in 0..self.grid_rows {
+                for gx in 0..self.grid_cols {
+                    let (x0, y0, tw, th) = self.tile_rect(gx, gy);
+                    let base_off = y0 * stride + x0 * 4;
+                    let pv = TileView {
+                        data: &self.ref_rgba[base_off..],
+                        width: tw,
+                        height: th,
+                        stride,
+                        format,
+                    };
+                    let cv = TileView {
+                        data: &frame_bytes[base_off..],
+                        width: tw,
+                        height: th,
+                        stride,
+                        format,
+                    };
+                    if has_tile_changed(&pv, &cv, sample_mode) {
+                        dirty_tiles.push((gx, gy));
+                    }
+                }
+            }
+        }
+
+        if move_rects.is_empty() && dirty_tiles.is_empty() {
+            return Ok(None);
+        }
+
+        self.refill_tokens(now_ms);
+        let started = Instant::now();
+        let mut patches = Vec::with_capacity(dirty_tiles.len());
+        let mut batch_bytes = 0usize;
+        for &(gx, gy) in &dirty_tiles {
+            let (x0, y0, tw, th) = self.tile_rect(gx, gy);
+            let base_off = y0 * stride + x0 * 4;
+            let view = TileView {
+                data: &frame_bytes[base_off..],
+                width: tw,
+                height: th,
+                stride,
+                format,
+            };
+            self.scratch_tile.clear();
+            if self.encoder.encode(&view, &mut self.scratch_tile).is_err() {
+                return Err(HybridGfxFallbackReason::DecodeError);
+            }
+            let item_cost = self.scratch_tile.len() + 4;
+            if !patches.is_empty() && move_rects.is_empty() && batch_bytes + item_cost > MAX_IDLE_BATCH_BYTES * 2 {
+                // Keep remaining dirty tiles un-copied in ref_rgba so next tick flushes them.
+                self.states[gy * self.grid_cols + gx] = HostTileState::LossyDirty {
+                    last_change_ms: now_ms,
+                    video_seq: frame_seq,
+                };
+                continue;
+            }
+            batch_bytes += item_cost;
+            self.token_bytes = (self.token_bytes - item_cost as f64).max(0.0);
+            for y in 0..th {
+                let row_off = base_off + y * stride;
+                self.ref_rgba[row_off..row_off + tw * 4]
+                    .copy_from_slice(&frame_bytes[row_off..row_off + tw * 4]);
+            }
+            self.states[gy * self.grid_cols + gx] = HostTileState::SharpClean;
+            patches.push(TilePatchItem {
+                grid_x: gx as u8,
+                grid_y: gy as u8,
+                payload: self.scratch_tile.clone(),
+            });
+        }
+        if !move_rects.is_empty() {
+            self.ref_rgba.copy_from_slice(&frame_bytes[..expected_len]);
+        }
+        if self.record_pass_elapsed(started.elapsed().as_micros()) {
+            return Err(HybridGfxFallbackReason::CpuOverload);
+        }
+        Ok(Some(TilePatchBatch {
+            source_id,
+            ref_frame_seq: frame_seq,
+            canvas_w: width as u16,
+            canvas_h: height as u16,
+            move_rects,
+            patches,
+        }))
+    }
+
+    /// Encodes a custom hardware cursor RGBA bitmap (`<= 128x128`) reusing `self.encoder`
+    /// without allocating a transient `~210 KB` `TileEncoder` workspace.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_cursor_bitmap(
+        &mut self,
+        source_id: u16,
+        shape_hash: u64,
+        hot_x: u16,
+        hot_y: u16,
+        width: u16,
+        height: u16,
+        format: PixelFormat,
+        pixels: &[u8],
+    ) -> Result<GfxCursorBitmapPacket, kuku_gfx::EncodeError> {
+        encode_cursor_bitmap_with_encoder(
+            &mut self.encoder,
+            source_id,
+            shape_hash,
+            hot_x,
+            hot_y,
+            width,
+            height,
+            format,
+            pixels,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_cursor_bitmap_with_encoder(
+    enc: &mut TileEncoder,
+    source_id: u16,
+    shape_hash: u64,
+    hot_x: u16,
+    hot_y: u16,
+    width: u16,
+    height: u16,
+    format: PixelFormat,
+    pixels: &[u8],
+) -> Result<GfxCursorBitmapPacket, kuku_gfx::EncodeError> {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || w > MAX_TILE_DIM || h > MAX_TILE_DIM {
+        return Err(kuku_gfx::EncodeError::InvalidDimensions {
+            width: w,
+            height: h,
+        });
+    }
+    let stride = w * 4;
+    let needed = stride * h;
+    if pixels.len() < needed {
+        return Err(kuku_gfx::EncodeError::SourceBufferTooSmall);
+    }
+    let mut tile_payload = Vec::with_capacity(1024);
+    enc.encode(
+        &TileView {
+            data: &pixels[..needed],
+            width: w,
+            height: h,
+            stride,
+            format,
+        },
+        &mut tile_payload,
+    )?;
+    Ok(GfxCursorBitmapPacket {
+        source_id,
+        shape_hash,
+        hot_x,
+        hot_y,
+        width,
+        height,
+        tile_payload,
+    })
+}
+
+/// Encodes a custom hardware cursor RGBA bitmap (`<= 128x128`) as a lossless `GfxCursorBitmapPacket`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_cursor_bitmap_packet(
+    source_id: u16,
+    shape_hash: u64,
+    hot_x: u16,
+    hot_y: u16,
+    width: u16,
+    height: u16,
+    format: PixelFormat,
+    pixels: &[u8],
+) -> Result<GfxCursorBitmapPacket, kuku_gfx::EncodeError> {
+    let mut enc = TileEncoder::new();
+    encode_cursor_bitmap_with_encoder(
+        &mut enc,
+        source_id,
+        shape_hash,
+        hot_x,
+        hot_y,
+        width,
+        height,
+        format,
+        pixels,
+    )
+}
+
+#[inline(always)]
+fn expand_rgba_u64(px: &[u8]) -> u64 {
+    u64::from(px[0])
+        | (u64::from(px[1]) << 16)
+        | (u64::from(px[2]) << 32)
+        | (u64::from(px[3]) << 48)
+}
+
+/// Deterministic fixed-point scaler for RGBA8 buffers used when a host's raw capture dimensions
+/// differ from the encoded video stream dimensions (e.g., 4K -> 1080p).
+///
+/// Uses a zero-multiplier SWAR `2×2` box-filter fast path for exact `2×` Retina downscaling and
+/// pixel-center-aligned 16.16 fixed-point bilinear filtering for arbitrary ratios.
+pub fn scale_rgba_bilinear_into(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    out: &mut Vec<u8>,
+) -> bool {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return false;
+    }
+    let Some(src_len) = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return false;
+    };
+    let Some(dst_len) = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return false;
+    };
+    if src.len() < src_len {
+        return false;
+    }
+    out.clear();
+    out.resize(dst_len, 0);
+    if src_w == dst_w && src_h == dst_h {
+        out.copy_from_slice(&src[..src_len]);
+        return true;
+    }
+
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let src_stride = sw * 4;
+    let dst_stride = dw * 4;
+
+    // Exact 2x Retina box-filter fast path (SWAR 4-channel u64 average).
+    if src_w == dst_w.saturating_mul(2) && src_h == dst_h.saturating_mul(2) {
+        for dy in 0..dh {
+            let row0 = (dy * 2) * src_stride;
+            let row1 = row0 + src_stride;
+            let dst_row = dy * dst_stride;
+            for dx in 0..dw {
+                let sx = dx * 8;
+                let p00 = &src[row0 + sx..row0 + sx + 4];
+                let p10 = &src[row0 + sx + 4..row0 + sx + 8];
+                let p01 = &src[row1 + sx..row1 + sx + 4];
+                let p11 = &src[row1 + sx + 4..row1 + sx + 8];
+                let sum = expand_rgba_u64(p00)
+                    + expand_rgba_u64(p10)
+                    + expand_rgba_u64(p01)
+                    + expand_rgba_u64(p11)
+                    + 0x0002_0002_0002_0002;
+                let avg = (sum >> 2) & 0x00FF_00FF_00FF_00FF;
+                let d = dst_row + dx * 4;
+                out[d] = avg as u8;
+                out[d + 1] = (avg >> 16) as u8;
+                out[d + 2] = (avg >> 32) as u8;
+                out[d + 3] = (avg >> 48) as u8;
+            }
+        }
+        return true;
+    }
+
+    let max_sx = ((sw - 1) as i64) << 16;
+    let max_sy = ((sh - 1) as i64) << 16;
+
+    for dy in 0..dh {
+        let sy_fp = ((((dy as i64) * 2 + 1) * (sh as i64)) << 15) / (dh as i64) - 32_768;
+        let sy_clamped = sy_fp.clamp(0, max_sy) as u64;
+        let y0 = (sy_clamped >> 16) as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = (sy_clamped & 0xFFFF) as u32;
+        let iy = 65_536 - fy;
+        let row0 = y0 * src_stride;
+        let row1 = y1 * src_stride;
+        let dst_row = dy * dst_stride;
+
+        for dx in 0..dw {
+            let sx_fp = ((((dx as i64) * 2 + 1) * (sw as i64)) << 15) / (dw as i64) - 32_768;
+            let sx_clamped = sx_fp.clamp(0, max_sx) as u64;
+            let x0 = (sx_clamped >> 16) as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = (sx_clamped & 0xFFFF) as u32;
+            let ix = 65_536 - fx;
+
+            let p00 = row0 + x0 * 4;
+            let p10 = row0 + x1 * 4;
+            let p01 = row1 + x0 * 4;
+            let p11 = row1 + x1 * 4;
+            let d = dst_row + dx * 4;
+
+            for c in 0..4 {
+                let top = u64::from(src[p00 + c]) * u64::from(ix)
+                    + u64::from(src[p10 + c]) * u64::from(fx);
+                let bot = u64::from(src[p01 + c]) * u64::from(ix)
+                    + u64::from(src[p11 + c]) * u64::from(fx);
+                let val = (top * u64::from(iy) + bot * u64::from(fy) + (1u64 << 31)) >> 32;
+                out[d + c] = val.min(255) as u8;
+            }
+        }
+    }
+    true
+}
+
+/// Client-side per-tile sequence watermark guarding against cross-channel stale patches (`docs/34` §4.1).
+#[derive(Debug, Default)]
+pub struct HybridTileWatermarkTracker {
+    canvas_w: u16,
+    canvas_h: u16,
+    grid_cols: usize,
+    grid_rows: usize,
+    watermarks: Vec<u32>,
+    sharp_mask: Vec<bool>,
+    sharp_count: usize,
+}
+
+impl HybridTileWatermarkTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.canvas_w = 0;
+        self.canvas_h = 0;
+        self.grid_cols = 0;
+        self.grid_rows = 0;
+        self.watermarks.clear();
+        self.sharp_mask.clear();
+        self.sharp_count = 0;
+    }
+
+    pub fn ensure_canvas(&mut self, width: u16, height: u16) {
+        if self.canvas_w != width || self.canvas_h != height {
+            self.canvas_w = width;
+            self.canvas_h = height;
+            self.grid_cols = (width as usize).div_ceil(DEFAULT_TILE_DIM);
+            self.grid_rows = (height as usize).div_ceil(DEFAULT_TILE_DIM);
+            let total = self.grid_cols * self.grid_rows;
+            self.watermarks.clear();
+            self.watermarks.resize(total, 0);
+            self.sharp_mask.clear();
+            self.sharp_mask.resize(total, false);
+            self.sharp_count = 0;
+        }
+    }
+
+    pub fn on_video_frame(
+        &mut self,
+        width: u16,
+        height: u16,
+        seq: u32,
+        is_keyframe: bool,
+        grid_cols_opt: Option<u8>,
+        dirty_bitmap_opt: Option<&[u8]>,
+    ) {
+        self.ensure_canvas(width, height);
+        if is_keyframe || dirty_bitmap_opt.is_none() {
+            self.watermarks.fill(seq);
+            self.sharp_mask.fill(false);
+            self.sharp_count = 0;
+            return;
+        }
+        let bitmap = dirty_bitmap_opt.unwrap_or(&[]);
+        let cols = grid_cols_opt
+            .map(|c| c as usize)
+            .filter(|&c| c > 0)
+            .unwrap_or(self.grid_cols);
+        let row_bytes = cols.div_ceil(8);
+        for gy in 0..self.grid_rows {
+            for gx in 0..self.grid_cols.min(cols) {
+                let byte_idx = gy * row_bytes + (gx >> 3);
+                if let Some(&b) = bitmap.get(byte_idx)
+                    && ((b >> (gx & 7)) & 1) != 0
+                {
+                    let idx = gy * self.grid_cols + gx;
+                    self.watermarks[idx] = seq;
+                    if self.sharp_mask[idx] {
+                        self.sharp_mask[idx] = false;
+                        self.sharp_count = self.sharp_count.saturating_sub(1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns `true` iff a tile patch at `(grid_x, grid_y)` with `ref_frame_seq` for `(canvas_w, canvas_h)`
+    /// is at least as fresh as the latest video/tile update at that grid coordinate (wrap-safe).
+    pub fn should_apply_tile(
+        &mut self,
+        canvas_w: u16,
+        canvas_h: u16,
+        grid_x: u8,
+        grid_y: u8,
+        ref_frame_seq: u32,
+    ) -> bool {
+        if self.canvas_w != canvas_w || self.canvas_h != canvas_h {
+            return false;
+        }
+        let gx = grid_x as usize;
+        let gy = grid_y as usize;
+        if gx >= self.grid_cols || gy >= self.grid_rows {
+            return false;
+        }
+        let idx = gy * self.grid_cols + gx;
+        let wm = self.watermarks[idx];
+        if (ref_frame_seq.wrapping_sub(wm) as i32) < 0 {
+            return false;
+        }
+        self.watermarks[idx] = ref_frame_seq;
+        if !self.sharp_mask[idx] {
+            self.sharp_mask[idx] = true;
+            self.sharp_count += 1;
+        }
+        true
+    }
+
+    pub fn sharp_coverage_pct(&self) -> f32 {
+        let total = self.sharp_mask.len();
+        if total == 0 {
+            return 0.0;
+        }
+        ((self.sharp_count as f32) * 100.0) / (total as f32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static HOST_POLICY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[test]
+    fn typing_micro_bypass_vs_motion_mask_and_idle_convergence() {
+        // 640x320 => 10x5 = 50 tiles (8% = 4 tiles)
+        let w = 640u32;
+        let h = 320u32;
+        let mut frame = vec![30u8; (w * h * 4) as usize];
+        for px in frame.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+
+        let mut sched = HybridGfxHostScheduler::new(150, 12_000);
+        // First frame initializes grid and emits full-screen motion mask.
+        let init = sched.classify_and_step_rgba(0, w, h, PixelFormat::Rgba8, &frame, 1, 100);
+        assert!(matches!(
+            init,
+            HybridHostStepOutcome::MotionVideoMask {
+                dirty_tiles: 50,
+                grid_cols: 10,
+                ..
+            }
+        ));
+
+        // Before 150ms idle delay, no convergence patches are emitted.
+        assert!(
+            sched
+                .poll_idle_convergence(0, w, h, PixelFormat::Rgba8, &frame, 1, 200)
+                .unwrap()
+                .is_none()
+        );
+
+        // At 150ms+ idle, all 50 solid tiles converge cleanly to SharpClean.
+        let conv = sched
+            .poll_idle_convergence(0, w, h, PixelFormat::Rgba8, &frame, 1, 260)
+            .unwrap()
+            .expect("expected idle convergence batch");
+        assert_eq!(conv.patches.len(), 50);
+        assert_eq!(sched.sharp_coverage_pct(), 100.0);
+
+        // Mutate 2 tiles (4% <= 8%) -> MicroTileBypass!
+        frame[0] = 250;
+        frame[(2 * 64) * 4] = 240;
+        let micro = sched.classify_and_step_rgba(0, w, h, PixelFormat::Rgba8, &frame, 2, 300);
+        match micro {
+            HybridHostStepOutcome::MicroTileBypass(batch) => {
+                assert_eq!(batch.patches.len(), 2);
+                assert_eq!(batch.ref_frame_seq, 2);
+            }
+            other => panic!("expected MicroTileBypass, got {other:?}"),
+        }
+
+        // Mutate 10 tiles (20% > 8%) -> MotionVideoMask!
+        for gx in 0..10 {
+            let off = (gx * 64) * 4;
+            frame[off + 1] = 200;
+        }
+        let motion = sched.classify_and_step_rgba(0, w, h, PixelFormat::Rgba8, &frame, 3, 320);
+        assert!(matches!(
+            motion,
+            HybridHostStepOutcome::MotionVideoMask {
+                dirty_tiles: 10,
+                ..
+            }
+        ));
+        assert!(sched.sharp_coverage_pct() < 100.0);
+    }
+
+    #[test]
+    fn watermark_rejects_stale_cross_channel_patches_and_mismatched_dims() {
+        let mut wm = HybridTileWatermarkTracker::new();
+        // Bitmap marking only tile (1, 0) dirty at seq 102.
+        let mask = [0b0000_0010u8, 0, 0, 0];
+        wm.on_video_frame(1920, 1080, 100, true, None, None);
+        wm.on_video_frame(1920, 1080, 102, false, Some(30), Some(&mask));
+
+        assert!(!wm.should_apply_tile(1920, 1080, 1, 0, 100));
+        assert!(wm.should_apply_tile(1920, 1080, 1, 0, 102));
+        assert!(wm.should_apply_tile(1920, 1080, 2, 0, 101));
+        assert!(!wm.should_apply_tile(1280, 720, 0, 0, 999));
+
+        // Canvas resize resets watermarks cleanly.
+        wm.on_video_frame(1280, 720, 1, true, None, None);
+        assert!(wm.should_apply_tile(1280, 720, 0, 0, 1));
+    }
+
+    #[test]
+    fn privacy_blackout_clears_buffers_and_cpu_overload_trips_breaker() {
+        let mut sched = HybridGfxHostScheduler::new(150, 12_000);
+        let frame = vec![42u8; 64 * 64 * 4];
+        let _ = sched.classify_and_step_rgba(0, 64, 64, PixelFormat::Rgba8, &frame, 1, 0);
+        assert!(!sched.ref_rgba_is_empty());
+        sched.on_privacy_blackout();
+        assert!(sched.ref_rgba_is_empty());
+
+        for i in 0..CPU_OVERLOAD_STRIKE_LIMIT - 1 {
+            assert!(
+                !sched.record_encode_duration_for_test(6_000),
+                "must not trip at strike {}",
+                i + 1
+            );
+        }
+        assert!(sched.record_encode_duration_for_test(6_000));
+    }
+
+    #[test]
+    fn note_motion_video_frame_marks_dirty_without_readback_and_converges_after_idle() {
+        let w = 1920u32;
+        let h = 1080u32;
+        let mut sched = HybridGfxHostScheduler::new(150, 12_000);
+        let prefix = sched
+            .note_motion_video_frame(w, h, 42, 1_000)
+            .expect("valid 1080p prefix");
+        assert_eq!(prefix.grid_cols, 30);
+        assert_eq!(prefix.dirty_tile_bitmap.len(), 4 * 17);
+        assert!(sched.has_pending_dirty_tiles());
+        assert!(sched.ref_rgba_is_empty(), "motion path must skip RGBA readback");
+
+        // Last byte of each row (cols 24..29 => 6 bits) must mask trailing 2 bits to 0.
+        for gy in 0..17 {
+            assert_eq!(prefix.dirty_tile_bitmap[gy * 4 + 3], 0b0011_1111);
+        }
+
+        // After 150ms idle, convergence emits lossless tile batches with zero prior ref_rgba.
+        let mut frame = vec![24u8; (w * h * 4) as usize];
+        for px in frame.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let batch = sched
+            .poll_idle_convergence(0, w, h, PixelFormat::Rgba8, &frame, 42, 1_160)
+            .unwrap()
+            .expect("expected idle convergence batch");
+        assert!(!batch.patches.is_empty());
+        assert_eq!(sched.sharp_coverage_pct(), 100.0);
+        assert!(!sched.has_pending_dirty_tiles());
+    }
+
+    #[tokio::test]
+    async fn krp_loopback_20_cycle_hot_toggle_cursor_dedup_and_blackout_fallback() {
+        let _policy_guard = HOST_POLICY_TEST_LOCK.lock().await;
+        use std::path::{Path, PathBuf};
+        use std::sync::{Arc, Mutex};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::Duration;
+        use kuku_proto::{
+            HybridGfxPipelineMode, KrpInputPacket, KrpRpcMessage, RemoteAppEntry, RemoteNodeKind,
+            RemoteTargetSummary, TargetCapabilities, VideoFrameCodec,
+        };
+        use tokio::sync::watch;
+        use crate::server::{RemoteHostBackend, spawn_krp_host_server};
+
+        struct GfxLoopbackHost {
+            host_id: String,
+            staging: PathBuf,
+            seq: AtomicU32,
+            rgba: Mutex<Arc<Vec<u8>>>,
+            cursor: Mutex<Option<GfxCursorBitmapPacket>>,
+            blackout: std::sync::atomic::AtomicBool,
+        }
+
+        impl RemoteHostBackend for GfxLoopbackHost {
+            fn host_identity(&self) -> (String, String, String) {
+                (self.host_id.clone(), "GfxHost".into(), "macos".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("135790")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(
+                    tid, proof, "135790",
+                ))
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                let mut caps = TargetCapabilities::for_desktop_host(
+                    RemoteNodeKind::MacOsDesktop,
+                    1,
+                    60,
+                );
+                caps.media.supports_hybrid_gfx_v1 = true;
+                caps.media.supports_pure_tile_lite = true;
+                vec![RemoteTargetSummary {
+                    id: "primary".into(),
+                    name: "Primary".into(),
+                    status: "online".into(),
+                    resolution: (320, 240),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: caps,
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Ok("c".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                Some(self.seq.load(Ordering::Acquire))
+            }
+            fn latest_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                let s = self.seq.load(Ordering::Acquire);
+                let frame = self.rgba.lock().ok()?.clone();
+                Some((320, 240, s, 0, frame))
+            }
+            fn latest_cursor_bitmap(&self, _: &str) -> Option<GfxCursorBitmapPacket> {
+                self.cursor.lock().ok()?.clone()
+            }
+            fn set_blackout_keepawake(&self, _: &str, enabled: bool) -> Result<(), String> {
+                self.blackout.store(enabled, Ordering::Release);
+                Ok(())
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        set_host_allows_hybrid_gfx(true);
+        let stage_dir = std::env::temp_dir().join(format!(
+            "kuku_gfx_e2e_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&stage_dir);
+
+        let mut base = vec![24u8; 320 * 240 * 4];
+        for px in base.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let cursor_rgba = vec![255u8; 4 * 4 * 4];
+        let cursor_pkt =
+            encode_cursor_bitmap_packet(0, 0xABCD_1234, 1, 1, 4, 4, PixelFormat::Rgba8, &cursor_rgba)
+                .unwrap();
+
+        let host = Arc::new(GfxLoopbackHost {
+            host_id: format!("host-gfx-{}", uuid::Uuid::new_v4().simple()),
+            staging: stage_dir.clone(),
+            seq: AtomicU32::new(1),
+            rgba: Mutex::new(Arc::new(base.clone())),
+            cursor: Mutex::new(Some(cursor_pkt)),
+            blackout: std::sync::atomic::AtomicBool::new(false),
+        });
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let port = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&host) as Arc<dyn RemoteHostBackend>,
+            shut_rx,
+        )
+        .unwrap();
+
+        let client = crate::KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port}"),
+            "GfxCtrl",
+            "macos",
+            Some("135790".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        let mut ctrl_rx = client.subscribe_control_events();
+
+        client
+            .subscribe_stream_with_codecs(
+                "primary",
+                60,
+                vec![VideoFrameCodec::H264AnnexB, VideoFrameCodec::RawRgba],
+            )
+            .await
+            .unwrap();
+
+        // 20 consecutive hot-toggle cycles (`HybridGfxV1` / `PureTileLite` <-> `ClassicVideo`).
+        for i in 0..20u32 {
+            let allow_pure = i % 2 == 1;
+            let (mode, reason) = client
+                .set_hybrid_gfx_mode("primary", None, true, false, Some(12_000), allow_pure)
+                .await
+                .unwrap();
+            if allow_pure {
+                assert_eq!(mode, HybridGfxPipelineMode::PureTileLite);
+            } else {
+                assert_eq!(mode, HybridGfxPipelineMode::HybridGfxV1);
+            }
+            assert_eq!(reason, None);
+
+            let (off_mode, off_reason) = client
+                .set_hybrid_gfx_mode("primary", None, false, true, Some(12_000), false)
+                .await
+                .unwrap();
+            assert_eq!(off_mode, HybridGfxPipelineMode::ClassicVideo);
+            assert_eq!(off_reason, Some(HybridGfxFallbackReason::UserOff));
+        }
+
+        // Drain packets accumulated during the 20 hot-toggle cycles so dedup is measured
+        // strictly within the active `PureTileLite` activation window.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let (mut last_tseq, _) = client.frames.drain_tile_packets(0);
+
+        // Keep `PureTileLite` active and verify live tile patch (`0x0102`) + cursor (`0x0103`) dedup.
+        let (mode, _) = client
+            .set_hybrid_gfx_mode("primary", None, true, false, Some(12_000), true)
+            .await
+            .unwrap();
+        assert_eq!(mode, HybridGfxPipelineMode::PureTileLite);
+
+        // Mutate 1 tile (1/20 = 5% <= 8%) to trigger `MicroTileBypass` / delta tile patch.
+        let mut mutated = base.clone();
+        mutated[0] = 220;
+        mutated[1] = 180;
+        *host.rgba.lock().unwrap() = Arc::new(mutated);
+        host.seq.store(2, Ordering::Release);
+
+        let mut saw_tile = false;
+        let mut cursor_count = 0usize;
+        for _ in 0..16 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let (next_seq, pkts) = client.frames.drain_tile_packets(last_tseq);
+            last_tseq = next_seq;
+            for p in pkts {
+                if p.len() >= 8 {
+                    let ext_id = u16::from_le_bytes([p[4], p[5]]);
+                    if ext_id == kuku_proto::EXT_ID_GFX_TILE_PATCH_BATCH_V1 {
+                        saw_tile = true;
+                    } else if ext_id == kuku_proto::EXT_ID_GFX_CURSOR_BITMAP_V1 {
+                        cursor_count += 1;
+                    }
+                }
+            }
+            if saw_tile && cursor_count >= 1 {
+                break;
+            }
+        }
+        assert!(saw_tile, "expected live EXT_ID_GFX_TILE_PATCH_BATCH_V1 over loopback");
+        assert_eq!(cursor_count, 1, "same shape_hash cursor bitmap must be deduplicated");
+
+        // Trigger Privacy Blackout and verify proactive `PrivacyBlackout` fallback event.
+        client.set_blackout_keepawake("primary", true).await.unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match ctrl_rx.recv().await {
+                    Ok(KrpRpcMessage::HybridGfxModeAck {
+                        active_pipeline,
+                        fallback_reason,
+                        ..
+                    }) => return (active_pipeline, fallback_reason),
+                    Ok(_) => continue,
+                    Err(e) => panic!("ctrl_rx error: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for PrivacyBlackout HybridGfxModeAck");
+        assert_eq!(ack.0, HybridGfxPipelineMode::ClassicVideo);
+        assert_eq!(ack.1, Some(HybridGfxFallbackReason::PrivacyBlackout));
+        assert!(client.is_connected(), "session must remain open across fallback");
+
+        let _ = shut_tx.send(true);
+        let _ = std::fs::remove_dir_all(&stage_dir);
+    }
+
+    #[test]
+    fn scale_rgba_bilinear_into_converges_4k_to_1080p_shape() {
+        // Exact 2x Retina box-filter path (4x4 -> 2x2)
+        let mut src_4x4 = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                let off = (y * 4 + x) * 4;
+                let (r, g, b) = match (x < 2, y < 2) {
+                    (true, true) => (10, 20, 30),
+                    (false, true) => (200, 100, 50),
+                    (true, false) => (40, 80, 120),
+                    (false, false) => (250, 200, 150),
+                };
+                src_4x4[off..off + 4].copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+        // Perturb top-left 2x2 block slightly to verify true 4-pixel box averaging:
+        // R = (10+14+10+14)/4 = 12, G = 20, B = 30
+        src_4x4[4] = 14;
+        src_4x4[4 * 4 + 4] = 14;
+        let mut out = Vec::new();
+        assert!(scale_rgba_bilinear_into(&src_4x4, 4, 4, 2, 2, &mut out));
+        assert_eq!(out.len(), 2 * 2 * 4);
+        assert_eq!(&out[0..4], &[12, 20, 30, 255]);
+        assert_eq!(&out[4..8], &[200, 100, 50, 255]);
+        assert_eq!(&out[8..12], &[40, 80, 120, 255]);
+        assert_eq!(&out[12..16], &[250, 200, 150, 255]);
+
+        // General non-2x ratio with pixel-center alignment (6x3 -> 2x2)
+        let mut src_6x3 = vec![0u8; 6 * 3 * 4];
+        for y in 0..3 {
+            for x in 0..6 {
+                let off = (y * 6 + x) * 4;
+                if x < 3 {
+                    src_6x3[off..off + 4].copy_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    src_6x3[off..off + 4].copy_from_slice(&[0, 255, 0, 255]);
+                }
+            }
+        }
+        assert!(scale_rgba_bilinear_into(&src_6x3, 6, 3, 2, 2, &mut out));
+        assert_eq!(out.len(), 2 * 2 * 4);
+        assert_eq!(&out[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&out[4..8], &[0, 255, 0, 255]);
+        assert_eq!(&out[8..12], &[255, 0, 0, 255]);
+        assert_eq!(&out[12..16], &[0, 255, 0, 255]);
+
+        assert!(!scale_rgba_bilinear_into(&src_4x4, 4, 4, 0, 2, &mut out));
+    }
+
+    #[test]
+    fn post_motion_idle_convergence_warms_ref_rgba_for_instant_first_keystroke_micro_bypass() {
+        let w = 640u32;
+        let h = 320u32;
+        let mut frame = vec![32u8; (w * h * 4) as usize];
+        for px in frame.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let mut sched = HybridGfxHostScheduler::new(150, 50_000);
+        // Simulate hardware-encoded motion frame (no ref_rgba populated yet).
+        assert!(sched.note_motion_video_frame(w, h, 10, 1_000).is_some());
+        assert!(sched.ref_rgba_is_empty());
+
+        // Idle convergence warms `ref_rgba` for every converged tile.
+        let converged = sched
+            .poll_idle_convergence(0, w, h, PixelFormat::Rgba8, &frame, 10, 1_200)
+            .unwrap()
+            .expect("expected idle convergence batch");
+        assert!(!converged.patches.is_empty());
+        assert_eq!(sched.sharp_coverage_pct(), 100.0);
+        assert!(!sched.ref_rgba_is_empty());
+
+        // Mutating a single tile (1/50 = 2% <= 8%) on the very first keystroke MUST bypass lossy video.
+        frame[0] = 255;
+        frame[1] = 200;
+        let out = sched.classify_and_step_rgba(0, w, h, PixelFormat::Rgba8, &frame, 11, 1_240);
+        match out {
+            HybridHostStepOutcome::MicroTileBypass(batch) => {
+                assert_eq!(batch.patches.len(), 1);
+                assert_eq!((batch.patches[0].grid_x, batch.patches[0].grid_y), (0, 0));
+            }
+            other => panic!("expected instant MicroTileBypass after idle warmup, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn foveated_cursor_first_idle_convergence_prioritizes_cursor_neighborhood() {
+        // 640x320 => 10x5 = 50 tiles. Use high-entropy noise tiles so each batch holds only a subset.
+        let w = 640u32;
+        let h = 320u32;
+        let mut frame = vec![0u8; (w * h * 4) as usize];
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        for px in frame.as_chunks_mut::<4>().0 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            px[0] = rng as u8;
+            px[1] = (rng >> 8) as u8;
+            px[2] = (rng >> 16) as u8;
+            px[3] = 255;
+        }
+        let mut sched = HybridGfxHostScheduler::new(150, 2_000);
+        assert!(sched.note_motion_video_frame(w, h, 1, 100).is_some());
+        // Place cursor in bottom-right tile (grid_x = 9, grid_y = 4).
+        sched.set_focus_norm(62_000, 62_000);
+
+        let batch = sched
+            .poll_idle_convergence(0, w, h, PixelFormat::Rgba8, &frame, 1, 300)
+            .unwrap()
+            .expect("expected first foveated batch");
+        assert!(
+            batch.patches.len() < 50,
+            "batch should be truncated under MAX_IDLE_BATCH_BYTES so ordering is observable"
+        );
+        assert_eq!(
+            (batch.patches[0].grid_x, batch.patches[0].grid_y),
+            (9, 4),
+            "tile directly under cursor must converge first"
+        );
+    }
+
+    #[test]
+    fn stashed_idle_boundary_tile_reuses_encoded_payload_and_cursor_encoder_reuses_workspace() {
+        let w = 256u32;
+        let h = 64u32; // 4 noise tiles (~16KB each) -> strictly > MAX_IDLE_BATCH_BYTES (48KB)
+        let mut frame = vec![0u8; (w * h * 4) as usize];
+        let mut rng: u64 = 0xD1B5_4A32_D192_ED03;
+        for px in frame.as_chunks_mut::<4>().0 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            px[0] = rng as u8;
+            px[1] = (rng >> 8) as u8;
+            px[2] = (rng >> 16) as u8;
+            px[3] = 255;
+        }
+        let mut sched = HybridGfxHostScheduler::new(150, 80_000);
+        assert!(sched.note_motion_video_frame(w, h, 7, 100).is_some());
+        sched.set_focus_norm(0, 0);
+
+        let b1 = sched
+            .poll_idle_convergence(0, w, h, PixelFormat::Rgba8, &frame, 7, 300)
+            .unwrap()
+            .expect("expected first idle batch");
+        assert!(b1.patches.len() < 4);
+        assert!(
+            sched.stashed_idle_tile.is_some(),
+            "boundary tile must be stashed for the next batch"
+        );
+        let (_, stashed_gx, stashed_gy, stashed_payload) =
+            sched.stashed_idle_tile.clone().unwrap();
+
+        let b2 = sched
+            .poll_idle_convergence(0, w, h, PixelFormat::Rgba8, &frame, 7, 450)
+            .unwrap()
+            .expect("expected second idle batch");
+        assert_eq!(b2.patches[0].grid_x, stashed_gx as u8);
+        assert_eq!(b2.patches[0].grid_y, stashed_gy as u8);
+        assert_eq!(b2.patches[0].payload, stashed_payload);
+
+        // Reuse scheduler's internal encoder for cursor bitmap encoding without allocating a new TileEncoder.
+        let cursor_rgba = vec![200u8; 8 * 8 * 4];
+        let pkt = sched
+            .encode_cursor_bitmap(0, 0x1234, 2, 3, 8, 8, PixelFormat::Rgba8, &cursor_rgba)
+            .unwrap();
+        assert_eq!(pkt.shape_hash, 0x1234);
+        assert_eq!((pkt.width, pkt.height), (8, 8));
+        assert!(!pkt.tile_payload.is_empty());
+    }
+
+    #[tokio::test]
+    async fn krp_loopback_default_off_has_zero_hybrid_side_effects() {
+        let _policy_guard = HOST_POLICY_TEST_LOCK.lock().await;
+        use std::path::PathBuf;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::watch;
+
+        use crate::server::{RemoteHostBackend, spawn_krp_host_server};
+        use kuku_proto::{
+            KrpInputPacket, RemoteAppEntry, RemoteNodeKind, RemoteTargetSummary,
+            TargetCapabilities, VideoFrameCodec,
+        };
+
+        struct SpyOffHost {
+            host_id: String,
+            staging: PathBuf,
+            rgba: Arc<Vec<u8>>,
+            lazy_peek_calls: AtomicUsize,
+            cursor_calls: AtomicUsize,
+        }
+
+        impl RemoteHostBackend for SpyOffHost {
+            fn host_identity(&self) -> (String, String, String) {
+                (self.host_id.clone(), "SpyOff".into(), "macos".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("135790")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(
+                    tid, proof, "135790",
+                ))
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                let mut caps = TargetCapabilities::for_desktop_host(
+                    RemoteNodeKind::MacOsDesktop,
+                    1,
+                    60,
+                );
+                caps.media.supports_hybrid_gfx_v1 = true;
+                caps.media.supports_pure_tile_lite = true;
+                caps.media.codecs = vec![VideoFrameCodec::H264AnnexB, VideoFrameCodec::RawRgba];
+                vec![RemoteTargetSummary {
+                    id: "primary".into(),
+                    name: "Primary".into(),
+                    status: "online".into(),
+                    resolution: (128, 64),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: caps,
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> { Ok(()) }
+            fn stop_target(&self, _: &str) -> Result<(), String> { Ok(()) }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> { Ok("c".into()) }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> { Ok(vec![]) }
+            fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> { Ok("ok".into()) }
+            fn install_staged_package(&self, _: &str, _: &std::path::Path, _: bool) -> Result<(Option<String>, String), String> { Ok((None, "ok".into())) }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> { Some(1) }
+            fn latest_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                Some((128, 64, 1, 0, Arc::clone(&self.rgba)))
+            }
+            fn lazy_idle_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                self.lazy_peek_calls.fetch_add(1, Ordering::Relaxed);
+                Some((128, 64, 1, 0, Arc::clone(&self.rgba)))
+            }
+            fn latest_cursor_bitmap(&self, _: &str) -> Option<GfxCursorBitmapPacket> {
+                self.cursor_calls.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> { Ok(()) }
+        }
+
+        set_host_allows_hybrid_gfx(true);
+        let stage_dir = std::env::temp_dir().join(format!(
+            "kuku_gfx_off_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&stage_dir);
+        let host = Arc::new(SpyOffHost {
+            host_id: format!("host-off-{}", uuid::Uuid::new_v4().simple()),
+            staging: stage_dir.clone(),
+            rgba: Arc::new(vec![42u8; 128 * 64 * 4]),
+            lazy_peek_calls: AtomicUsize::new(0),
+            cursor_calls: AtomicUsize::new(0),
+        });
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let port = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&host) as Arc<dyn RemoteHostBackend>,
+            shut_rx,
+        )
+        .unwrap();
+        let client = crate::KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port}"),
+            "OffCtrl",
+            "macos",
+            Some("135790".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        client
+            .subscribe_stream_with_codecs(
+                "primary",
+                60,
+                vec![VideoFrameCodec::H264AnnexB, VideoFrameCodec::RawRgba],
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(260)).await;
+        assert_eq!(host.lazy_peek_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(host.cursor_calls.load(Ordering::Relaxed), 0);
+        let (_, tile_pkts) = client.frames.drain_tile_packets(0);
+        assert!(tile_pkts.is_empty(), "OFF session must emit zero tile packets");
+        let _ = shut_tx.send(true);
+        let _ = std::fs::remove_dir_all(&stage_dir);
+    }
+
+    #[tokio::test]
+    async fn krp_loopback_hot_enable_wakes_static_desktop_scales_and_respects_host_policy_off() {
+        let _policy_guard = HOST_POLICY_TEST_LOCK.lock().await;
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::watch;
+
+        use crate::server::{RemoteHostBackend, spawn_krp_host_server};
+        use kuku_proto::{
+            HybridGfxPipelineMode, KrpInputPacket, RemoteAppEntry, RemoteNodeKind,
+            RemoteTargetSummary, TargetCapabilities, VideoFrameCodec,
+        };
+
+        struct PolicyHost {
+            host_id: String,
+            staging: PathBuf,
+            rgba_stream: Arc<Vec<u8>>,
+            rgba_hi_res: Arc<Vec<u8>>,
+            idr_requests: AtomicUsize,
+            target_seq: std::sync::atomic::AtomicU32,
+            lazy_peek_calls: AtomicUsize,
+        }
+
+        impl RemoteHostBackend for PolicyHost {
+            fn host_identity(&self) -> (String, String, String) {
+                (self.host_id.clone(), "PolicyHost".into(), "macos".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("135790")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(
+                    tid, proof, "135790",
+                ))
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                let mut caps = TargetCapabilities::for_desktop_host(
+                    RemoteNodeKind::MacOsDesktop,
+                    1,
+                    60,
+                );
+                caps.media.supports_hybrid_gfx_v1 = true;
+                caps.media.supports_pure_tile_lite = true;
+                caps.media.codecs = vec![VideoFrameCodec::H264AnnexB, VideoFrameCodec::RawRgba];
+                vec![RemoteTargetSummary {
+                    id: "primary".into(),
+                    name: "Primary".into(),
+                    status: "online".into(),
+                    resolution: (128, 64),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: caps,
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> { Ok(()) }
+            fn stop_target(&self, _: &str) -> Result<(), String> { Ok(()) }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> { Ok("c".into()) }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> { Ok(vec![]) }
+            fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> { Ok("ok".into()) }
+            fn install_staged_package(&self, _: &str, _: &Path, _: bool) -> Result<(Option<String>, String), String> { Ok((None, "ok".into())) }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> { Some(1) }
+            fn latest_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                Some((128, 64, 1, 0, Arc::clone(&self.rgba_stream)))
+            }
+            fn has_native_h264_ring(&self, _: &str) -> bool {
+                true
+            }
+            fn latest_h264_frame(
+                &self,
+                _: &str,
+                after_seq: u32,
+            ) -> Option<(u32, u32, u32, u16, bool, Arc<Vec<u8>>)> {
+                let tgt = self.target_seq.load(Ordering::Acquire);
+                if tgt > after_seq {
+                    Some((128, 64, tgt, 0, true, Arc::new(vec![0, 0, 0, 1, 0x65, 0x88])))
+                } else {
+                    None
+                }
+            }
+            fn lazy_idle_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                self.lazy_peek_calls.fetch_add(1, Ordering::Relaxed);
+                // Return 2x resolution so server exercises `scale_rgba_bilinear_into` (256x128 -> 128x64).
+                Some((256, 128, 1, 0, Arc::clone(&self.rgba_hi_res)))
+            }
+            fn request_h264_keyframe(&self, _: &str) {
+                self.idr_requests.fetch_add(1, Ordering::Relaxed);
+                self.target_seq.fetch_add(1, Ordering::AcqRel);
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> { Ok(()) }
+        }
+
+        set_host_allows_hybrid_gfx(true);
+        let stage_dir = std::env::temp_dir().join(format!(
+            "kuku_gfx_policy_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&stage_dir);
+        let mut stream_rgba = vec![90u8; 128 * 64 * 4];
+        for px in stream_rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let mut hi_res_rgba = vec![20u8; 256 * 128 * 4];
+        for (i, px) in hi_res_rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = ((i % 256) as u8).saturating_add(10);
+            px[1] = 180;
+            px[2] = 60;
+            px[3] = 255;
+        }
+        let host = Arc::new(PolicyHost {
+            host_id: format!("host-pol-{}", uuid::Uuid::new_v4().simple()),
+            staging: stage_dir.clone(),
+            rgba_stream: Arc::new(stream_rgba),
+            rgba_hi_res: Arc::new(hi_res_rgba),
+            idr_requests: AtomicUsize::new(0),
+            target_seq: std::sync::atomic::AtomicU32::new(1),
+            lazy_peek_calls: AtomicUsize::new(0),
+        });
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let port = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&host) as Arc<dyn RemoteHostBackend>,
+            shut_rx,
+        )
+        .unwrap();
+        let client = crate::KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port}"),
+            "PolCtrl",
+            "macos",
+            Some("135790".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        client
+            .subscribe_stream_with_codecs(
+                "primary",
+                60,
+                vec![VideoFrameCodec::H264AnnexB, VideoFrameCodec::RawRgba],
+            )
+            .await
+            .unwrap();
+
+        // Even with request_idr=false, enabling HybridGfxV1 forces a static-desktop IDR wake.
+        let (mode, reason) = client
+            .set_hybrid_gfx_mode("primary", None, true, false, Some(8_000), false)
+            .await
+            .unwrap();
+        assert_eq!(mode, HybridGfxPipelineMode::HybridGfxV1);
+        assert_eq!(reason, None);
+        assert!(
+            host.idr_requests.load(Ordering::Relaxed) >= 1,
+            "hot-enable must wake static desktop via IDR"
+        );
+
+        // Wait for idle convergence on the scaled 256x128 -> 128x64 lazy peek frame.
+        let mut last_tseq = 0u32;
+        let mut scaled_batch_dims: Option<(u16, u16)> = None;
+        for _ in 0..35 {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            let (next_seq, pkts) = client.frames.drain_tile_packets(last_tseq);
+            last_tseq = next_seq;
+            for p in pkts {
+                if p.len() >= 8 {
+                    let ext_id = u16::from_le_bytes([p[4], p[5]]);
+                    if ext_id == kuku_proto::EXT_ID_GFX_TILE_PATCH_BATCH_V1
+                        && let Ok(batch) = TilePatchBatch::decode_payload(&p[8..])
+                    {
+                        scaled_batch_dims = Some((batch.canvas_w, batch.canvas_h));
+                        break;
+                    }
+                }
+            }
+            if scaled_batch_dims.is_some() {
+                break;
+            }
+        }
+        assert!(
+            host.lazy_peek_calls.load(Ordering::Relaxed) >= 1,
+            "idle convergence must call lazy_idle_rgba_frame"
+        );
+        assert_eq!(
+            scaled_batch_dims,
+            Some((128, 64)),
+            "scaled 256x128 lazy frame must converge to 128x64 TilePatchBatch"
+        );
+
+        // Host policy OFF must force ClassicVideo + HostPolicyDisabled.
+        set_host_allows_hybrid_gfx(false);
+        let (mode_off, reason_off) = client
+            .set_hybrid_gfx_mode("primary", None, true, false, Some(8_000), true)
+            .await
+            .unwrap();
+        assert_eq!(mode_off, HybridGfxPipelineMode::ClassicVideo);
+        assert_eq!(reason_off, Some(HybridGfxFallbackReason::HostPolicyDisabled));
+        set_host_allows_hybrid_gfx(true);
+
+        let _ = shut_tx.send(true);
+        let _ = std::fs::remove_dir_all(&stage_dir);
+    }
+}

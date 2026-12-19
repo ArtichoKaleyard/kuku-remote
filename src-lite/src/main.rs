@@ -623,6 +623,31 @@ impl KuKuLiteApp {
                 self.state.remote_needs_focus = false;
                 self.state.toast(reason, true);
             }
+            LiteMsg::RemoteHybridGfxAck {
+                host_id,
+                target_id,
+                active_pipeline,
+                fallback_reason,
+            } => {
+                if let Some(ref mut sess) = self.state.active_remote
+                    && sess.host_id == host_id
+                    && (target_id.is_empty() || sess.selected_target_id == target_id)
+                {
+                    sess.live_hybrid_mode = active_pipeline;
+                    sess.video_buf.set_hybrid_active(
+                        active_pipeline != kuku_proto::HybridGfxPipelineMode::ClassicVideo,
+                    );
+                    if active_pipeline == kuku_proto::HybridGfxPipelineMode::ClassicVideo
+                        && let Some(reason) = fallback_reason
+                        && reason != kuku_proto::HybridGfxFallbackReason::UserOff
+                    {
+                        self.state.toast(
+                            format!("KuKu-GFX fallback -> ClassicVideo ({reason:?})"),
+                            false,
+                        );
+                    }
+                }
+            }
             LiteMsg::RemoteClipboardPulled(res) => {
                 if let Some(txt) = ui_remote::sync_clipboard_msg(&mut self.state, res) {
                     self.pending_copy_text = Some(txt);

@@ -1397,11 +1397,9 @@ void kuku_ios_set_background_host_keepalive(int enabled) {
 
 void kuku_ios_configure_audio_session(void) {
     kuku_ios_ensure_loopback_bridge_started();
-    @autoreleasepool {
+    kuku_run_on_main_async(^{
         BOOL wantExclusive = __atomic_load_n(&gPipDesiredEligible, __ATOMIC_ACQUIRE) != 0;
         kuku_ios_apply_audio_session_for_pip_locked(wantExclusive);
-    }
-    kuku_run_on_main_async(^{
         kuku_ios_register_lifecycle_observers_on_main();
         kuku_ios_sync_silent_host_keepalive_on_main();
     });

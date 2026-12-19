@@ -14,6 +14,7 @@ curve25519-dalek.workspace = true
 ed25519-dalek.workspace = true
 flate2.workspace = true
 kuku-apk.workspace = true
+kuku-gfx = { workspace = true, features = ["simd"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

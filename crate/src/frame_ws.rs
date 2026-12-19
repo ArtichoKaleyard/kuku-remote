@@ -397,6 +397,7 @@ async fn handle_ws_client(
     let mut audio_candidate = client.register_frame_ws_audio_candidate(slot);
     let mut client_disconnect_rx = client.subscribe_disconnect();
     let mut last_seq = 0u32;
+    let mut last_tile_seq = 0u32;
     let mut observed_stream_epoch = active_frames.stream_epoch();
     let mut last_audio_seq = 0u32;
     let mut last_sent_cursor: Option<CursorShapeSync> = None;
@@ -435,6 +436,7 @@ async fn handle_ws_client(
                     audio_candidate = client.register_frame_ws_audio_candidate(slot);
                     client_disconnect_rx = client.subscribe_disconnect();
                     last_seq = 0;
+                    last_tile_seq = 0;
                     observed_stream_epoch = active_frames.stream_epoch();
                     last_audio_seq = 0;
                     last_sent_cursor = None;
@@ -450,6 +452,7 @@ async fn handle_ws_client(
                 active_frames = latest_store;
                 frame_rx = active_frames.subscribe_seq();
                 last_seq = 0;
+                last_tile_seq = 0;
                 observed_stream_epoch = active_frames.stream_epoch();
             }
         }
@@ -486,6 +489,7 @@ async fn handle_ws_client(
         if cur_stream_epoch != observed_stream_epoch {
             observed_stream_epoch = cur_stream_epoch;
             last_seq = 0;
+            last_tile_seq = 0;
             last_kf_req = std::time::Instant::now();
         }
 
@@ -550,6 +554,22 @@ async fn handle_ws_client(
                 let _ = client.request_keyframe();
                 last_kf_req = std::time::Instant::now();
             }
+        }
+
+        let (next_tile_seq, tile_pkts) = active_frames.drain_tile_packets(last_tile_seq);
+        if !tile_pkts.is_empty() {
+            let mut tile_write_err = false;
+            for tpkt in tile_pkts {
+                if send_binary_ws_frame(&mut write_half, &tpkt).await.is_err() {
+                    tile_write_err = true;
+                    break;
+                }
+                last_ws_keepalive_at = std::time::Instant::now();
+            }
+            if tile_write_err {
+                break;
+            }
+            last_tile_seq = next_tile_seq;
         }
 
         if !client.is_connected()

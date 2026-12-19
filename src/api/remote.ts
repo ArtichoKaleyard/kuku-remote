@@ -689,6 +689,8 @@ export const remoteApi = {
           allowWanP2pUnencrypted?: boolean | null;
           hostMinDirectEncryptionMode?: string | null;
           clipboardFileSyncEnabled?: boolean | null;
+          experimentalHybridGfx?: boolean | null;
+          hybridGfxMaxPatchKbps?: number | null;
         },
     theme?: string | null,
     preferOfficialRelayOnly?: boolean | null,
@@ -726,6 +728,8 @@ export const remoteApi = {
         allowWanP2pUnencrypted: languageOrPatch.allowWanP2pUnencrypted ?? null,
         hostMinDirectEncryptionMode: languageOrPatch.hostMinDirectEncryptionMode ?? null,
         clipboardFileSyncEnabled: languageOrPatch.clipboardFileSyncEnabled ?? null,
+        experimentalHybridGfx: languageOrPatch.experimentalHybridGfx ?? null,
+        hybridGfxMaxPatchKbps: languageOrPatch.hybridGfxMaxPatchKbps ?? null,
       });
     }
     return invoke<UiPreferencesView>("sync_ui_preferences", {
@@ -750,6 +754,8 @@ export const remoteApi = {
       allowWanP2pUnencrypted: null,
       hostMinDirectEncryptionMode: null,
       clipboardFileSyncEnabled: null,
+      experimentalHybridGfx: null,
+      hybridGfxMaxPatchKbps: null,
     });
   },
 
@@ -2561,6 +2567,37 @@ export const remoteApi = {
     });
   },
 
+  setRemoteHybridGfxMode(
+    hostId: string,
+    targetId: string,
+    enableHybrid: boolean,
+    requestIdr = false,
+    maxPatchKbps: number | null = 12000,
+    allowPureTileLite = false,
+    streamSlot: number | null = null
+  ): Promise<{ active_pipeline: string; fallback_reason: string | null }> {
+    return invoke<{ active_pipeline: string; fallback_reason: string | null }>(
+      "set_remote_hybrid_gfx_mode",
+      {
+        hostId,
+        targetId,
+        streamSlot,
+        enableHybrid,
+        requestIdr,
+        maxPatchKbps,
+        allowPureTileLite,
+      }
+    );
+  },
+
+  getHostHybridGfxPolicy(): Promise<boolean> {
+    return invoke<boolean>("get_host_hybrid_gfx_policy");
+  },
+
+  setHostHybridGfxPolicy(allow: boolean): Promise<boolean> {
+    return invoke<boolean>("set_host_hybrid_gfx_policy", { allow });
+  },
+
   listRemoteDisplayModes(
     hostId: string,
     targetId: string
@@ -2696,6 +2733,20 @@ export const remoteApi = {
 
   captureTargetThumbnail(hostId: string, targetId: string, maxWidth = 384): Promise<string> {
     return invoke<string>("capture_target_thumbnail", { hostId, targetId, maxWidth });
+  },
+
+  captureTargetThumbnailIfChanged(
+    hostId: string,
+    targetId: string,
+    maxWidth = 384,
+    knownDhashHex?: string | null
+  ): Promise<{ unchanged: boolean; data_url?: string | null; dhash_hex?: string | null }> {
+    return invoke("capture_target_thumbnail_if_changed", {
+      hostId,
+      targetId,
+      maxWidth,
+      knownDhashHex: knownDhashHex ?? null,
+    });
   },
 
   listRemoteApps(hostId: string, targetId: string): Promise<RemoteAppEntry[]> {

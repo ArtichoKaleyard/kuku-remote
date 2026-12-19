@@ -1578,6 +1578,22 @@ export async function demoInvoke<T>(
       return renderSceneThumbnail(scene, maxWidth) as unknown as T;
     }
 
+    case "capture_target_thumbnail_if_changed": {
+      const hostId = String(args.hostId ?? "");
+      const maxWidth = Number(args.maxWidth ?? 384) || 384;
+      const dev = findDemoDevice(hostId);
+      const scene: DemoSceneKind = dev?.scene ?? "windows";
+      const dhashHex = `demo-${scene}-${maxWidth}`;
+      if (args.knownDhashHex && String(args.knownDhashHex) === dhashHex) {
+        return { unchanged: true, data_url: null, dhash_hex: dhashHex } as unknown as T;
+      }
+      return {
+        unchanged: false,
+        data_url: renderSceneThumbnail(scene, maxWidth),
+        dhash_hex: dhashHex,
+      } as unknown as T;
+    }
+
     case "list_connected_hosts":
       return Array.from(connectedHostsMap.values()) as unknown as T;
 
@@ -1666,6 +1682,18 @@ export async function demoInvoke<T>(
     case "release_remote_modifiers":
     case "set_remote_auto_clipboard":
       return undefined as unknown as T;
+
+    case "set_remote_hybrid_gfx_mode":
+      return {
+        active_pipeline: "classic_video",
+        fallback_reason: "unsupported",
+      } as unknown as T;
+
+    case "get_host_hybrid_gfx_policy":
+      return true as unknown as T;
+
+    case "set_host_hybrid_gfx_policy":
+      return Boolean(args.allow) as unknown as T;
 
     case "set_remote_host_cursor_hidden":
       return "ok" as unknown as T;

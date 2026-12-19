@@ -856,6 +856,7 @@ pub struct EncodedH264Frame {
     pub is_av1: bool,
     pub is_vp9: bool,
     pub yuv444: bool,
+    pub hybrid_prefix: Option<crate::gfx_hybrid::OwnedHybridVideoPrefix>,
     pub annex_b: Arc<Vec<u8>>,
 }
 
@@ -1111,6 +1112,9 @@ pub struct LatestRemoteFrameStore {
     last_pli_gap: Mutex<Option<(u32, Instant)>>,
     last_arrival_ms: AtomicU64,
     recent_intervals_ms: Mutex<VecDeque<u64>>,
+    tile_packets: Mutex<VecDeque<(u32, Arc<Vec<u8>>)>>,
+    next_tile_seq: AtomicU32,
+    published_tile_seq: AtomicU32,
     seq_tx: tokio::sync::watch::Sender<u32>,
 }
 
@@ -1133,6 +1137,9 @@ impl Default for LatestRemoteFrameStore {
             last_pli_gap: Mutex::new(None),
             last_arrival_ms: AtomicU64::new(0),
             recent_intervals_ms: Mutex::new(VecDeque::with_capacity(32)),
+            tile_packets: Mutex::new(VecDeque::new()),
+            next_tile_seq: AtomicU32::new(1),
+            published_tile_seq: AtomicU32::new(0),
             seq_tx,
         }
     }
@@ -1482,7 +1489,50 @@ impl LatestRemoteFrameStore {
         if let Ok(mut g) = self.last_pli_gap.lock() {
             *g = None;
         }
+        if let Ok(mut tq) = self.tile_packets.lock() {
+            tq.clear();
+        }
+        self.published_tile_seq.store(0, Ordering::Release);
+        self.next_tile_seq.store(1, Ordering::Relaxed);
         self.seq_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// Pushes a KuKu-GFX v1 `OP_EXT_ENVELOPE` payload into the bounded non-destructive ring
+    /// framed with [`crate::gfx_hybrid::LIVE_TILE_PATCH_MAGIC`].
+    pub fn push_live_tile_ext_packet(&self, ext_id: u16, payload: &[u8]) {
+        let mut buf = Vec::with_capacity(8 + payload.len());
+        buf.extend_from_slice(&crate::gfx_hybrid::LIVE_TILE_PATCH_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&ext_id.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(payload);
+        let seq = self.next_tile_seq.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut tq) = self.tile_packets.lock() {
+            if tq.len() >= 64 {
+                tq.pop_front();
+            }
+            tq.push_back((seq, Arc::new(buf)));
+            self.published_tile_seq.store(seq, Ordering::Release);
+        }
+        self.seq_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// Drains queued `LIVE_TILE_PATCH_MAGIC` packets strictly newer than `last_tile_seq` (wrap-safe).
+    pub fn drain_tile_packets(&self, last_tile_seq: u32) -> (u32, Vec<Arc<Vec<u8>>>) {
+        if self.published_tile_seq.load(Ordering::Acquire) == last_tile_seq {
+            return (last_tile_seq, Vec::new());
+        }
+        let Ok(tq) = self.tile_packets.lock() else {
+            return (last_tile_seq, Vec::new());
+        };
+        let mut out = Vec::new();
+        let mut newest = last_tile_seq;
+        for (seq, pkt) in tq.iter() {
+            if (*seq).wrapping_sub(last_tile_seq) as i32 > 0 {
+                newest = *seq;
+                out.push(Arc::clone(pkt));
+            }
+        }
+        (newest, out)
     }
 
     fn is_slice_contiguous(hq: &VecDeque<(EncodedH264Frame, Instant)>, start_idx: usize) -> bool {
@@ -1688,7 +1738,8 @@ impl LatestRemoteFrameStore {
         match frame_opt {
             Some(f) => {
                 let hdr = Self::build_magic_h264_header(&f);
-                (Some((hdr, f.annex_b)), next_seq, false)
+                let payload = Self::encode_hybrid_prefixed_annex_b(&f);
+                (Some((hdr, payload)), next_seq, false)
             }
             None => (None, next_seq, needs_kf),
         }
@@ -1707,12 +1758,35 @@ impl LatestRemoteFrameStore {
     }
 
     #[inline]
+    fn encode_hybrid_prefixed_annex_b(f: &EncodedH264Frame) -> Arc<Vec<u8>> {
+        let Some(ref hp) = f.hybrid_prefix else {
+            return Arc::clone(&f.annex_b);
+        };
+        let mask_len = hp.dirty_tile_bitmap.len();
+        if mask_len > u16::MAX as usize {
+            return Arc::clone(&f.annex_b);
+        }
+        let mut out = Vec::with_capacity(4 + mask_len + f.annex_b.len());
+        out.extend_from_slice(&(mask_len as u16).to_le_bytes());
+        out.push(hp.color_flags);
+        out.push(hp.grid_cols);
+        out.extend_from_slice(&hp.dirty_tile_bitmap);
+        out.extend_from_slice(&f.annex_b);
+        Arc::new(out)
+    }
+
+    #[inline]
     fn build_magic_h264_header(f: &EncodedH264Frame) -> [u8; 20] {
         let pkt_flags = u32::from(f.keyframe)
             | (u32::from(f.is_hevc) << 1)
             | (u32::from(f.yuv444) << 2)
             | (u32::from(f.is_av1) << 3)
-            | (u32::from(f.is_vp9) << 4);
+            | (u32::from(f.is_vp9) << 4)
+            | if f.hybrid_prefix.is_some() {
+                crate::gfx_hybrid::LIVE_H264_FLAG_HYBRID_MASK
+            } else {
+                0
+            };
         let mut hdr = [0u8; 20];
         hdr[0..4].copy_from_slice(&LIVE_H264_PACKET_MAGIC.to_le_bytes());
         hdr[4..8].copy_from_slice(&f.width.to_le_bytes());
@@ -1724,9 +1798,10 @@ impl LatestRemoteFrameStore {
 
     fn encode_magic_h264_packet(f: &EncodedH264Frame) -> Vec<u8> {
         let hdr = Self::build_magic_h264_header(f);
-        let mut buf = Vec::with_capacity(hdr.len() + f.annex_b.len());
+        let payload = Self::encode_hybrid_prefixed_annex_b(f);
+        let mut buf = Vec::with_capacity(hdr.len() + payload.len());
         buf.extend_from_slice(&hdr);
-        buf.extend_from_slice(&f.annex_b);
+        buf.extend_from_slice(&payload);
         buf
     }
 
@@ -5194,6 +5269,44 @@ impl KrpRemoteClient {
                             } else if bin.first() == Some(&OP_VIDEO_FRAME) {
                                 client_reader.record_reliable_stream_video_frame();
                                 ingest_inbound_video_packet(&client_reader, bin);
+                            } else if bin.first() == Some(&kuku_proto::OP_EXT_ENVELOPE) {
+                                if !frame_is_full_aead {
+                                    client_reader.connected.store(false, Ordering::SeqCst);
+                                    let _ = client_reader.close_local_port_forward(None);
+                                    client_reader.abort_all_tunnel_streams();
+                                    if let Ok(mut q) = client_reader.rpc_waiters.lock() {
+                                        q.clear();
+                                    }
+                                    let _ = dead_tx_r.send(true);
+                                    return;
+                                }
+                                if let Ok(ext_pkt) = kuku_proto::KrpBinaryExtPacket::decode(bin) {
+                                    let is_tile = ext_pkt.ext_id
+                                        == kuku_proto::EXT_ID_GFX_TILE_PATCH_BATCH_V1
+                                        && ext_pkt.payload.len() >= 14;
+                                    let is_cursor = ext_pkt.ext_id
+                                        == kuku_proto::EXT_ID_GFX_CURSOR_BITMAP_V1
+                                        && ext_pkt.payload.len() >= 20;
+                                    if is_tile || is_cursor {
+                                        let source_id = u16::from_le_bytes([
+                                            ext_pkt.payload[0],
+                                            ext_pkt.payload[1],
+                                        ]);
+                                        if source_id == 0 {
+                                            client_reader.frames.push_live_tile_ext_packet(
+                                                ext_pkt.ext_id,
+                                                &ext_pkt.payload,
+                                            );
+                                        } else if let Some(slot_store) =
+                                            client_reader.frames_for_slot(source_id)
+                                        {
+                                            slot_store.push_live_tile_ext_packet(
+                                                ext_pkt.ext_id,
+                                                &ext_pkt.payload,
+                                            );
+                                        }
+                                    }
+                                }
                             } else if !frame_is_full_aead {
                                 client_reader.connected.store(false, Ordering::SeqCst);
                                 let _ = client_reader.close_local_port_forward(None);
@@ -5347,6 +5460,12 @@ impl KrpRemoteClient {
                                     }
                                 }
                                 if matches!(msg, KrpRpcMessage::MicUplinkStateChanged { .. })
+                                    && resp_id.is_none()
+                                {
+                                    let _ = client_reader.control_events_tx.send(msg);
+                                    continue;
+                                }
+                                if matches!(msg, KrpRpcMessage::HybridGfxModeAck { .. })
                                     && resp_id.is_none()
                                 {
                                     let _ = client_reader.control_events_tx.send(msg);
@@ -5743,6 +5862,8 @@ impl KrpRemoteClient {
                             accepted_codecs: accepted_codecs.clone(),
                             stream_slot: None,
                             preferred_codec: wire_pref,
+                            hybrid_gfx: None,
+                            max_patch_kbps: None,
                         },
                         10,
                     )
@@ -5759,6 +5880,8 @@ impl KrpRemoteClient {
                                     accepted_codecs,
                                     stream_slot: None,
                                     preferred_codec: None,
+                                    hybrid_gfx: None,
+                                    max_patch_kbps: None,
                                 },
                                 10,
                             )
@@ -5811,6 +5934,8 @@ impl KrpRemoteClient {
                             accepted_codecs,
                             stream_slot: if multi_supported { Some(s) } else { None },
                             preferred_codec: wire_pref,
+                            hybrid_gfx: None,
+                            max_patch_kbps: None,
                         },
                         10,
                     )
@@ -6152,6 +6277,8 @@ impl KrpRemoteClient {
                     accepted_codecs,
                     stream_slot: None,
                     preferred_codec: None,
+                    hybrid_gfx: None,
+                    max_patch_kbps: None,
                 },
                 10,
             )
@@ -7001,6 +7128,45 @@ impl KrpRemoteClient {
         }
     }
 
+    pub async fn set_hybrid_gfx_mode(
+        &self,
+        target_id: &str,
+        stream_slot: Option<u16>,
+        enable_hybrid: bool,
+        request_idr: bool,
+        max_patch_kbps: Option<u32>,
+        allow_pure_tile_lite: bool,
+    ) -> Result<
+        (
+            kuku_proto::HybridGfxPipelineMode,
+            Option<kuku_proto::HybridGfxFallbackReason>,
+        ),
+        String,
+    > {
+        match self
+            .call_rpc(
+                KrpRpcRequest::SetHybridGfxMode {
+                    target_id: target_id.to_owned(),
+                    stream_slot,
+                    enable_hybrid,
+                    request_idr,
+                    max_patch_kbps: max_patch_kbps.unwrap_or(12_000),
+                    allow_pure_tile_lite,
+                },
+                6,
+            )
+            .await?
+        {
+            KrpRpcMessage::HybridGfxModeAck {
+                active_pipeline,
+                fallback_reason,
+                ..
+            } => Ok((active_pipeline, fallback_reason)),
+            KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!("unexpected hybrid gfx ack: {other:?}")),
+        }
+    }
+
     pub async fn set_stream_quality(
         &self,
         target_id: &str,
@@ -7136,6 +7302,8 @@ impl KrpRemoteClient {
                     yuv444,
                     data_saver: wire_saver,
                     preferred_codec: wire_pref,
+                    hybrid_gfx: None,
+                    max_patch_kbps: None,
                 },
                 5,
             )
@@ -7156,6 +7324,8 @@ impl KrpRemoteClient {
                         yuv444,
                         data_saver: wire_saver,
                         preferred_codec: None,
+                        hybrid_gfx: None,
+                        max_patch_kbps: None,
                     },
                     5,
                 )
@@ -7200,6 +7370,8 @@ impl KrpRemoteClient {
                             yuv444,
                             data_saver: None,
                             preferred_codec: None,
+                            hybrid_gfx: None,
+                            max_patch_kbps: None,
                         },
                         5,
                     )
@@ -7221,6 +7393,8 @@ impl KrpRemoteClient {
                                 yuv444: None,
                                 data_saver: None,
                                 preferred_codec: None,
+                                hybrid_gfx: None,
+                                max_patch_kbps: None,
                             },
                             5,
                         )
@@ -7261,6 +7435,8 @@ impl KrpRemoteClient {
                         yuv444: fb_yuv,
                         data_saver: None,
                         preferred_codec: None,
+                        hybrid_gfx: None,
+                        max_patch_kbps: None,
                     },
                     5,
                 )
@@ -7919,6 +8095,30 @@ impl KrpRemoteClient {
         crop: Option<kuku_proto::CropRect>,
         mcp_origin: bool,
     ) -> Result<RemoteCapturedSnapshot, String> {
+        self.capture_snapshot_png_ex_with_dhash(target_id, max_width, crop, mcp_origin, None)
+            .await
+    }
+
+    /// Captures a snapshot PNG only when its perceptual `dhash64` differs from `known_dhash64`.
+    /// When unchanged, `png_base64` is empty and `dhash64` equals `known_dhash64`.
+    pub async fn capture_snapshot_png_if_changed(
+        &self,
+        target_id: &str,
+        max_width: u32,
+        known_dhash64: Option<u64>,
+    ) -> Result<RemoteCapturedSnapshot, String> {
+        self.capture_snapshot_png_ex_with_dhash(target_id, max_width, None, false, known_dhash64)
+            .await
+    }
+
+    async fn capture_snapshot_png_ex_with_dhash(
+        &self,
+        target_id: &str,
+        max_width: u32,
+        crop: Option<kuku_proto::CropRect>,
+        mcp_origin: bool,
+        known_dhash64: Option<u64>,
+    ) -> Result<RemoteCapturedSnapshot, String> {
         match self
             .call_rpc(
                 KrpRpcRequest::CaptureThumbnail {
@@ -7926,6 +8126,7 @@ impl KrpRemoteClient {
                     max_width,
                     crop,
                     mcp_origin,
+                    known_dhash64,
                 },
                 8,
             )
@@ -10391,9 +10592,10 @@ fn ws_stream_peer_addr(stream: &crate::ws::WsStream) -> Option<std::net::SocketA
 fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
     let t_dec = Instant::now();
     client.record_inbound_arrival(bin.len(), t_dec);
-    let Ok((hdr, body)) = VideoFrameHeader::decode_packet(bin) else {
+    let Ok((hdr, hybrid_opt, body)) = VideoFrameHeader::decode_packet_with_hybrid(bin) else {
         return;
     };
+    let hybrid_prefix = hybrid_opt.map(crate::gfx_hybrid::OwnedHybridVideoPrefix::from_wire);
     if hdr.source_id >= 1 {
         let Some(slot_store) = client.frames_for_slot(hdr.source_id) else {
             return;
@@ -10420,6 +10622,7 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
                 is_av1,
                 is_vp9,
                 yuv444,
+                hybrid_prefix,
                 annex_b: Arc::new(body.to_vec()),
             });
         } else {
@@ -10469,6 +10672,7 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
             is_av1,
             is_vp9,
             yuv444,
+            hybrid_prefix,
             annex_b: Arc::new(body.to_vec()),
         });
         // Only emit fallback socket-level ACKs if no WebCodecs viewer (`frame_ws`) is actively
@@ -10541,7 +10745,7 @@ pub(crate) fn decode_video_packet_with_state(
     packet: &[u8],
     prev_rgb565_state: Option<&Mutex<Option<(u32, u32, Vec<u8>)>>>,
 ) -> Option<DecodedRemoteFrame> {
-    let (hdr, body) = VideoFrameHeader::decode_packet(packet).ok()?;
+    let (hdr, _hybrid_opt, body) = VideoFrameHeader::decode_packet_with_hybrid(packet).ok()?;
     if hdr.width == 0 || hdr.height == 0 || hdr.width > 8192 || hdr.height > 8192 {
         return None;
     }
@@ -10731,6 +10935,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65]),
         });
         store.store_h264(EncodedH264Frame {
@@ -10743,6 +10948,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41]),
         });
         store.store_h264(EncodedH264Frame {
@@ -10755,6 +10961,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0xaa]),
         });
         store.store_h264(EncodedH264Frame {
@@ -10767,6 +10974,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 0xbb]),
         });
 
@@ -10792,6 +11000,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65]),
         });
         let (_, delivered, _) = store.encode_next_h264_packet(0);
@@ -10808,6 +11017,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41]),
         });
         if let Ok(mut hq) = store.h264_queue.lock() {
@@ -10849,6 +11059,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65]),
         });
         let (_, delivered, _) = store.encode_next_h264_packet(0);
@@ -10867,6 +11078,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 22]),
         });
         let (_, hold_seq, early_pli) = store.encode_next_h264_packet(20);
@@ -10884,6 +11096,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 23]),
         });
         let (empty_pkt, kept_seq, imm_pli) = store.encode_next_h264_packet(20);
@@ -10903,6 +11116,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65]),
         });
         let (_, d24, _) = store.encode_next_h264_packet(20);
@@ -10919,6 +11133,7 @@ mod tests {
                 is_av1: false,
                 is_vp9: false,
                 yuv444: false,
+                hybrid_prefix: None,
                 annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, s as u8]),
             });
         }
@@ -10976,6 +11191,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(idr_with_sps_pps),
         });
         for seq in 2..=41u32 {
@@ -10989,6 +11205,7 @@ mod tests {
                 is_av1: false,
                 is_vp9: false,
                 yuv444: false,
+                hybrid_prefix: None,
                 annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, seq as u8]),
             });
         }
@@ -11033,6 +11250,7 @@ mod tests {
                 is_av1: false,
                 is_vp9: false,
                 yuv444: false,
+                hybrid_prefix: None,
                 annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, (seq & 0xff) as u8]),
             });
             let (pkt, next_seq, needs_kf) = store.encode_next_h264_packet(r1_seq);
@@ -11059,6 +11277,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0x99, 0xaa]),
         });
         let (kf_pkt, kf_seq, kf_pli) = store.encode_next_h264_packet(0);
@@ -11089,6 +11308,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![
                 0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80, 0, 0, 0,
                 1, 0x65, 0x11,
@@ -11104,6 +11324,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 0x22]),
         });
 
@@ -11125,6 +11346,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0x33]),
         });
         assert!(
@@ -11141,6 +11363,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 0x44]),
         });
 
@@ -11411,6 +11634,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![
                 0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80,
             ]),
@@ -11428,6 +11652,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0x88, 0x10]),
         });
         let (seq_idr, hdr_idr, payload_idr) =
@@ -11453,6 +11678,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::clone(&p_arc),
         });
         let (seq_p, _hdr_p, got_arc) = store
@@ -11475,6 +11701,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![
                 0, 0, 0, 1, 0x67, 0x64, 0x00, 0x32, // updated SPS
                 0, 0, 0, 1, 0x68, 0xee, 0x06, 0xf2, // updated PPS
@@ -11491,6 +11718,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0x55]),
         });
         let (seq5, _hdr5, payload5) = store
@@ -11566,6 +11794,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![
                 0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x28, 0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80, 0, 0, 0, 1,
                 0x65, 0x88,
@@ -11582,6 +11811,7 @@ mod tests {
                 is_av1: false,
                 is_vp9: false,
                 yuv444: false,
+                hybrid_prefix: None,
                 annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, seq as u8]),
             });
         }
@@ -11607,6 +11837,7 @@ mod tests {
                 is_av1: false,
                 is_vp9: false,
                 yuv444: false,
+                hybrid_prefix: None,
                 annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, (seq & 0xff) as u8]),
             });
         }
@@ -11627,6 +11858,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 0x71]),
         });
         assert_eq!(store.latest_seq(), Some(7387));
@@ -11813,6 +12045,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e, 0, 0, 0, 1, 0x65, 0x11]),
         });
         // Trailing P-frame `seq = 12` skips `seq = 11` (in-flight on another lane/UDP).
@@ -11826,6 +12059,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 0x22]),
         });
 
@@ -11869,6 +12103,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x28]),
         });
         assert!(!store.ever_received_decodable_frame());
@@ -11884,6 +12119,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: false,
+            hybrid_prefix: None,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0x88, 0x84]),
         });
         assert!(store.ever_received_decodable_frame());
@@ -12027,6 +12263,7 @@ mod tests {
             is_av1: false,
             is_vp9: false,
             yuv444: true,
+            hybrid_prefix: None,
             annex_b: Arc::new(payload.clone()),
         });
 

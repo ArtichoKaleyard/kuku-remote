@@ -2445,8 +2445,8 @@ pub use platform::{
 #[cfg(target_os = "macos")]
 pub use self::platform::{
     activate_app_foreground, clear_local_event_suppression, has_any_active_capture_stream,
-    set_h264_quality_bounds, start_relative_mouse_monitor, stop_relative_mouse_monitor,
-    take_user_stopped_capture,
+    peek_lazy_idle_rgba, set_h264_quality_bounds, start_relative_mouse_monitor,
+    stop_relative_mouse_monitor, take_user_stopped_capture,
 };
 
 /// Triggers at most one macOS Screen Recording TCC registration/prompt per process without

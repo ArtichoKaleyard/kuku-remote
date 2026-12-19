@@ -336,6 +336,10 @@ interface SettingsCenterViewProps {
   onOpenAvatarPicker?: () => void;
   clipboardFileSyncEnabled?: boolean;
   onChangeClipboardFileSyncEnabled?: (enabled: boolean) => void;
+  hybridGfxEnabled?: boolean;
+  onChangeHybridGfxEnabled?: (enabled: boolean) => void;
+  hostHybridGfxAllowed?: boolean;
+  onChangeHostHybridGfxAllowed?: (allow: boolean) => void;
 }
 
 function formatTokenCountdown(expiresAtMs?: number): string {
@@ -647,6 +651,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onOpenAvatarPicker,
     clipboardFileSyncEnabled = false,
     onChangeClipboardFileSyncEnabled,
+    hybridGfxEnabled = false,
+    onChangeHybridGfxEnabled,
+    hostHybridGfxAllowed = true,
+    onChangeHostHybridGfxAllowed,
   } = props;
 
   const cloudEnabled = CLOUD_COMPILED_IN && isCloudEnabled(flavorInfo);
@@ -9508,6 +9516,76 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     {theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
                   </Button>
                 </div>
+              )}
+            </Card>
+
+            <Card
+              id="sec-general-labs"
+              data-settings-anchor="sec-general-labs"
+              className="overflow-visible p-5 shadow-none"
+              style={{ display: "flex", flexDirection: "column", gap: 12 }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                  {t("stage.hybridGfxLabsSectionTitle")}
+                </div>
+                <span className="kr-status-pill">
+                  {t("stage.hybridGfxBadgeLabs")}
+                </span>
+              </div>
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  cursor: "pointer",
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                    {t("stage.hybridGfxToggle")}
+                  </div>
+                  <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                    {t("stage.hybridGfxHint")}
+                  </div>
+                </div>
+                <Switch
+                  checked={Boolean(hybridGfxEnabled)}
+                  onCheckedChange={(checked) => {
+                    triggerHapticSafe("light");
+                    onChangeHybridGfxEnabled?.(checked);
+                  }}
+                />
+              </label>
+              {!isNativeMobilePlatform && agentHostStatus?.supported && onChangeHostHybridGfxAllowed && (
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    cursor: "pointer",
+                    paddingTop: 10,
+                    borderTop: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                      {t("stage.hybridGfxHostPolicyTitle")}
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                      {t("stage.hybridGfxHostPolicyDesc")}
+                    </div>
+                  </div>
+                  <Switch
+                    checked={Boolean(hostHybridGfxAllowed)}
+                    onCheckedChange={(checked) => {
+                      triggerHapticSafe("light");
+                      onChangeHostHybridGfxAllowed(checked);
+                    }}
+                  />
+                </label>
               )}
             </Card>
 

@@ -293,6 +293,7 @@ Official desktop builds update on three tracks: **UI bundles** in under a second
 | Repository | Purpose |
 |---|---|
 | [`kukuvm/kuku-relay`](https://github.com/kukuvm/kuku-relay) | Self-hosted and community relay node |
+| [`kukuvm/kuku-gfx`](https://github.com/kukuvm/kuku-gfx) | Zero-allocation lossless screen tile codec, 4-phase dirty diff & SIMD/WASM microkernel |
 | [`kukuvm/kuku-proto`](https://github.com/kukuvm/kuku-proto) | `KRP v1` wire codecs and mesh DTOs |
 | [`kukuvm/kuku-core`](https://github.com/kukuvm/kuku-core) | Multi-touch, keymap, macro and input domain models |
 | [`kukuvm/kuku-apk`](https://github.com/kukuvm/kuku-apk) | Pure-Rust APK / APKS / AXML / ARSC inspector |

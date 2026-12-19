@@ -197,6 +197,9 @@ pub struct ActiveRemoteSession {
     pub yuv444_enabled: bool,
     pub live_yuv444: bool,
     pub data_saver: bool,
+    pub hybrid_gfx_enabled: bool,
+    pub live_hybrid_mode: kuku_proto::HybridGfxPipelineMode,
+    pub hybrid_max_patch_kbps: u32,
     pub display_modes: Option<kuku_proto::DisplayModesSnapshot>,
     pub display_modes_target_id: String,
     pub display_modes_loading: bool,
@@ -948,6 +951,26 @@ async fn setup_session_after_connect(
     let video_buf = Arc::new(RemoteVideoBuffer::new());
     let (stop_tx, stop_rx) = watch::channel(false);
 
+    let ui_prefs = kuku_remote_backend::ops::get_ui_preferences(backend);
+    let hybrid_gfx_enabled = ui_prefs.experimental_hybrid_gfx;
+    let hybrid_max_patch_kbps = ui_prefs.hybrid_gfx_max_patch_kbps.clamp(512, 80_000);
+    let mut live_hybrid_mode = kuku_proto::HybridGfxPipelineMode::ClassicVideo;
+    if hybrid_gfx_enabled
+        && let Ok((mode, _)) = client
+            .set_hybrid_gfx_mode(
+                &selected_target_id,
+                None,
+                true,
+                true,
+                Some(hybrid_max_patch_kbps),
+                true,
+            )
+            .await
+    {
+        live_hybrid_mode = mode;
+    }
+    video_buf.set_hybrid_active(live_hybrid_mode != kuku_proto::HybridGfxPipelineMode::ClassicVideo);
+
     let use_local_ime = default_use_local_ime_for_host_platform(&client.host_platform);
     let session = ActiveRemoteSession {
         host_id: client.host_id.clone(),
@@ -972,6 +995,9 @@ async fn setup_session_after_connect(
         yuv444_enabled: false,
         live_yuv444: false,
         data_saver: false,
+        hybrid_gfx_enabled,
+        live_hybrid_mode,
+        hybrid_max_patch_kbps,
         display_modes: None,
         display_modes_target_id: String::new(),
         display_modes_loading: false,
@@ -1032,10 +1058,13 @@ fn account_credentials(backend: &RemoteAppState) -> DirectAccountCredentials {
 enum DecodeJob {
     H264 {
         seq: u32,
+        is_keyframe: bool,
         annex_b: Arc<Vec<u8>>,
+        hybrid_mask: Option<(u8, Vec<u8>)>,
         reset_decoder: bool,
         is_yuv444_dual: bool,
     },
+    TilePatch(Arc<Vec<u8>>),
     Raw(kuku_remote::DecodedRemoteFrame),
 }
 
@@ -1073,7 +1102,9 @@ fn spawn_video_pump(
                 match job {
                     DecodeJob::H264 {
                         seq,
+                        is_keyframe,
                         annex_b,
+                        hybrid_mask,
                         reset_decoder,
                         is_yuv444_dual,
                     } => {
@@ -1094,6 +1125,21 @@ fn spawn_video_pump(
                                 let render_delay_ms =
                                     t0.elapsed().as_millis().min(u16::MAX as u128) as u16;
                                 let dims = (frame.width, frame.height);
+                                let mask_ref = hybrid_mask
+                                    .as_ref()
+                                    .map(|(gc, bm)| (*gc, bm.as_slice()));
+                                let composited = decoder.composite_hybrid_video_frame(
+                                    frame,
+                                    seq,
+                                    is_keyframe,
+                                    reset_decoder,
+                                    dec_buf.is_hybrid_active(),
+                                    mask_ref,
+                                );
+                                dec_buf.set_hybrid_telemetry(
+                                    decoder.sharp_coverage_pct(),
+                                    decoder.last_tile_decode_us(),
+                                );
                                 if !first_h264_logged || last_dims != Some(dims) {
                                     first_h264_logged = true;
                                     last_dims = Some(dims);
@@ -1102,11 +1148,11 @@ fn spawn_video_pump(
                                         "lite.video",
                                         &format!(
                                             "decoded frame host={} seq={seq} size={}x{} codec={} decode_ms={render_delay_ms}",
-                                            dec_host_id, frame.width, frame.height, frame.codec_label
+                                            dec_host_id, composited.width, composited.height, composited.codec_label
                                         ),
                                     );
                                 }
-                                dec_buf.publish(frame);
+                                dec_buf.publish(composited);
                                 dec_ui_port.wake();
                                 let _ = dec_client.send_video_ack(VideoFrameAck {
                                     acked_seq: seq,
@@ -1168,6 +1214,23 @@ fn spawn_video_pump(
                             }
                         }
                     }
+                    DecodeJob::TilePatch(pkt) => {
+                        if pkt.len() >= 22 {
+                            let ext_id = u16::from_le_bytes([pkt[4], pkt[5]]);
+                            if ext_id == kuku_proto::EXT_ID_GFX_TILE_PATCH_BATCH_V1
+                                && let Ok(batch) =
+                                    kuku_proto::TilePatchBatch::decode_payload(&pkt[8..])
+                                && let Ok(Some(converged)) = decoder.apply_tile_patch_batch(&batch)
+                            {
+                                dec_buf.set_hybrid_telemetry(
+                                    decoder.sharp_coverage_pct(),
+                                    decoder.last_tile_decode_us(),
+                                );
+                                dec_buf.publish(converged);
+                                dec_ui_port.wake();
+                            }
+                        }
+                    }
                     DecodeJob::Raw(raw_frame) => {
                         let seq = raw_frame.seq;
                         if let Some(frame) = decoder.convert_raw_frame(raw_frame) {
@@ -1202,11 +1265,54 @@ fn spawn_video_pump(
         })
         .ok();
 
+    let mut ctrl_rx = client.subscribe_control_events();
+    let ctrl_host_id = host_id.clone();
+    let ctrl_tx = tx.clone();
+    let ctrl_ui_port = Arc::clone(&ui_port);
+    let ctrl_video_buf = Arc::clone(&video_buf);
+    let mut ctrl_stop_rx = stop_rx.clone();
+    kuku_remote_backend::spawn_bg(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = ctrl_stop_rx.changed() => {
+                    if *ctrl_stop_rx.borrow() {
+                        break;
+                    }
+                }
+                msg = ctrl_rx.recv() => {
+                    match msg {
+                        Ok(kuku_proto::KrpRpcMessage::HybridGfxModeAck {
+                            target_id,
+                            stream_slot: 0,
+                            active_pipeline,
+                            fallback_reason,
+                        }) => {
+                            ctrl_video_buf.set_hybrid_active(
+                                active_pipeline != kuku_proto::HybridGfxPipelineMode::ClassicVideo,
+                            );
+                            let _ = ctrl_tx.send(LiteMsg::RemoteHybridGfxAck {
+                                host_id: ctrl_host_id.clone(),
+                                target_id,
+                                active_pipeline,
+                                fallback_reason,
+                            });
+                            ctrl_ui_port.wake();
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    });
+
     kuku_remote_backend::spawn_bg(async move {
         let active_frames = Arc::clone(&client.frames);
         let mut seq_rx = active_frames.subscribe_seq();
         let mut disc_rx = client.subscribe_disconnect();
         let mut last_h264_seq = 0u32;
+        let mut last_tile_seq = 0u32;
         let mut last_raw_seq = 0u32;
         let mut observed_epoch = active_frames.stream_epoch();
         let mut last_kf_req = Instant::now() - Duration::from_secs(5);
@@ -1230,6 +1336,7 @@ fn spawn_video_pump(
             if cur_epoch != observed_epoch {
                 observed_epoch = cur_epoch;
                 last_h264_seq = 0;
+                last_tile_seq = 0;
                 last_raw_seq = 0;
                 reset_decoder = true;
             }
@@ -1253,17 +1360,36 @@ fn spawn_video_pump(
                         break;
                     };
                     let flags = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+                    let is_keyframe = (flags & 0x01) != 0;
                     let is_hevc = (flags & 0x02) != 0;
                     let is_yuv444_dual = (flags & 0x04) != 0;
+                    let has_hybrid_mask =
+                        (flags & kuku_remote::gfx_hybrid::LIVE_H264_FLAG_HYBRID_MASK) != 0;
                     if is_hevc {
                         last_h264_seq = next_seq;
                         video_buf.set_error("Host sent HEVC; switch to Lossless Zlib or H.264");
                         continue;
                     }
+                    let (clean_annex_b, hybrid_mask) = if has_hybrid_mask && annex_b.len() >= 4 {
+                        let mask_len = u16::from_le_bytes([annex_b[0], annex_b[1]]) as usize;
+                        let grid_cols = annex_b[3];
+                        if 4 + mask_len <= annex_b.len() {
+                            (
+                                Arc::new(annex_b[4 + mask_len..].to_vec()),
+                                Some((grid_cols, annex_b[4..4 + mask_len].to_vec())),
+                            )
+                        } else {
+                            (annex_b, None)
+                        }
+                    } else {
+                        (annex_b, None)
+                    };
                     if dec_tx
                         .try_send(DecodeJob::H264 {
                             seq: next_seq,
-                            annex_b,
+                            is_keyframe,
+                            annex_b: clean_annex_b,
+                            hybrid_mask,
                             reset_decoder,
                             is_yuv444_dual,
                         })
@@ -1285,6 +1411,16 @@ fn spawn_video_pump(
             } else if last_h264_seq == 0 && last_raw_seq == 0 && last_kf_req.elapsed() >= Duration::from_millis(500) {
                 let _ = client.request_keyframe();
                 last_kf_req = Instant::now();
+            }
+
+            let (next_tile_seq, tile_pkts) = active_frames.drain_tile_packets(last_tile_seq);
+            if !tile_pkts.is_empty() {
+                for tpkt in tile_pkts {
+                    if dec_tx.try_send(DecodeJob::TilePatch(tpkt)).is_err() {
+                        break;
+                    }
+                }
+                last_tile_seq = next_tile_seq;
             }
 
             tokio::select! {

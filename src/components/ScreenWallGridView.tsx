@@ -141,6 +141,7 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
 
   const mountedRef = useRef(true);
   const inFlightSnapRef = useRef<Set<string>>(new Set());
+  const knownDhashRef = useRef<Record<string, string>>({});
   const sweepActiveRef = useRef(false);
   const autoAttemptedRef = useRef<Set<string>>(new Set());
   const prevAutoConnectRef = useRef<boolean>(config.autoConnectOnline);
@@ -228,12 +229,26 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
         });
       }
       try {
-        const dataUrl = await remoteApi.captureTargetThumbnail(hostId, targetId, maxWidth);
-        if (dataUrl && dataUrl.trim().length > 0) {
-          await preloadImageUrl(dataUrl);
+        const res = await remoteApi.captureTargetThumbnailIfChanged(
+          hostId,
+          targetId,
+          maxWidth,
+          knownDhashRef.current[snapKey] ?? null
+        );
+        if (res.dhash_hex && res.dhash_hex.trim().length > 0) {
+          knownDhashRef.current[snapKey] = res.dhash_hex;
+        }
+        if (res.unchanged) {
           if (mountedRef.current) {
             const ts = Date.now();
-            onUpdateThumbnail(hostId, targetId, dataUrl);
+            setLastSnapAtMs((prev) => ({ ...prev, [snapKey]: ts }));
+            setNowMs(ts);
+          }
+        } else if (res.data_url && res.data_url.trim().length > 0) {
+          await preloadImageUrl(res.data_url);
+          if (mountedRef.current) {
+            const ts = Date.now();
+            onUpdateThumbnail(hostId, targetId, res.data_url);
             setLastSnapAtMs((prev) => ({ ...prev, [snapKey]: ts }));
             setNowMs(ts);
           }

@@ -232,6 +232,8 @@ export interface UiPreferencesView {
   allow_wan_p2p_unencrypted?: boolean;
   host_min_direct_encryption_mode?: DirectCipherMode | string;
   clipboard_file_sync_enabled?: boolean;
+  experimental_hybrid_gfx?: boolean;
+  hybrid_gfx_max_patch_kbps?: number;
 }
 
 export type NetworkProxyMode = "system" | "custom" | "direct";
@@ -678,6 +680,8 @@ export interface TargetCapabilities {
     supports_mic_uplink?: boolean;
     mic_uplink_codecs?: string[];
     mic_sample_rates?: number[];
+    supports_hybrid_gfx_v1?: boolean;
+    supports_pure_tile_lite?: boolean;
   };
   input: {
     multitouch_slots: number;
@@ -1169,6 +1173,7 @@ export interface AgentHostStatusView {
   host_totp_recovery_codes_remaining?: number;
   require_totp_for_trusted?: boolean;
   require_totp_even_with_piv?: boolean;
+  allow_host_hybrid_gfx?: boolean;
   allow_port_mapping?: boolean;
   port_mapping_scope?: string;
   active_port_mapping_streams?: number;
@@ -1911,4 +1916,10 @@ export interface SshFallbackTestResult {
   rtt_ms: number;
   host_key_fingerprint_sha256: string;
   host_key_algorithm: string;
+}
+
+export interface WallThumbnailCaptureResult {
+  unchanged: boolean;
+  data_url?: string | null;
+  dhash_hex?: string | null;
 }

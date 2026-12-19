@@ -1199,6 +1199,19 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                     {
                         cap_changed = true;
                     }
+                    if ui
+                        .switch(
+                            &mut state.allow_host_hybrid_gfx_toggle,
+                            lang.pick(
+                                "允许 KuKu-GFX 混合无损编码",
+                                "Allow KuKu-GFX Hybrid Lossless",
+                            ),
+                        )
+                        .changed()
+                    {
+                        let allow = state.allow_host_hybrid_gfx_toggle;
+                        let _ = ops::set_host_hybrid_gfx_policy(allow, &backend);
+                    }
                 });
                 if state.mcp_allowed_toggle {
                     ui.row().w_fill().gap(16).flex_wrap().children(|ui| {

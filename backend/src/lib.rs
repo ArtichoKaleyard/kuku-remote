@@ -465,6 +465,8 @@ pub struct AgentHostStatusView {
     pub require_totp_for_trusted: bool,
     #[serde(default)]
     pub require_totp_even_with_piv: bool,
+    #[serde(default = "ui_pref_default_true")]
+    pub allow_host_hybrid_gfx: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2427,6 +2429,16 @@ fn ui_pref_default_host_min_direct_encryption_mode() -> String {
     "none".to_owned()
 }
 
+pub const DEFAULT_HYBRID_GFX_MAX_PATCH_KBPS: u32 = 12_000;
+
+fn ui_pref_default_hybrid_max_patch_kbps() -> u32 {
+    DEFAULT_HYBRID_GFX_MAX_PATCH_KBPS
+}
+
+fn sanitize_hybrid_max_patch_kbps(raw: u32) -> u32 {
+    raw.clamp(512, 80_000)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiPreferencesView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2473,6 +2485,10 @@ pub struct UiPreferencesView {
     pub hide_dock_when_in_tray: bool,
     #[serde(default)]
     pub clipboard_file_sync_enabled: bool,
+    #[serde(default)]
+    pub experimental_hybrid_gfx: bool,
+    #[serde(default = "ui_pref_default_hybrid_max_patch_kbps")]
+    pub hybrid_gfx_max_patch_kbps: u32,
 }
 
 impl Default for UiPreferencesView {
@@ -2500,6 +2516,8 @@ impl Default for UiPreferencesView {
             lite_hide_to_tray: false,
             hide_dock_when_in_tray: false,
             clipboard_file_sync_enabled: false,
+            experimental_hybrid_gfx: false,
+            hybrid_gfx_max_patch_kbps: DEFAULT_HYBRID_GFX_MAX_PATCH_KBPS,
         }
     }
 }
@@ -2528,6 +2546,8 @@ pub struct UiPreferencesPatch<'a> {
     pub lite_hide_to_tray: Option<bool>,
     pub hide_dock_when_in_tray: Option<bool>,
     pub clipboard_file_sync_enabled: Option<bool>,
+    pub experimental_hybrid_gfx: Option<bool>,
+    pub hybrid_gfx_max_patch_kbps: Option<u32>,
 }
 
 pub fn sanitize_pref_token(raw: &str) -> Option<String> {
@@ -2736,6 +2756,18 @@ pub fn apply_prefs_v2_to_ui_prefs(
     {
         prefs.clipboard_file_sync_enabled = v;
     }
+    if let Some(v) = f
+        .get("experimental_hybrid_gfx")
+        .and_then(|x| x.value.as_bool())
+    {
+        prefs.experimental_hybrid_gfx = v;
+    }
+    if let Some(v) = f
+        .get("hybrid_gfx_max_patch_kbps")
+        .and_then(|x| x.value.as_u64())
+    {
+        prefs.hybrid_gfx_max_patch_kbps = sanitize_hybrid_max_patch_kbps(v.min(u32::MAX as u64) as u32);
+    }
     apply_ui_preferences_runtime(prefs);
 }
 
@@ -2828,6 +2860,12 @@ pub fn apply_ui_preferences_patch(
     }
     if let Some(clip_files) = patch.clipboard_file_sync_enabled {
         prefs.clipboard_file_sync_enabled = clip_files;
+    }
+    if let Some(exp_hybrid) = patch.experimental_hybrid_gfx {
+        prefs.experimental_hybrid_gfx = exp_hybrid;
+    }
+    if let Some(max_kbps) = patch.hybrid_gfx_max_patch_kbps {
+        prefs.hybrid_gfx_max_patch_kbps = sanitize_hybrid_max_patch_kbps(max_kbps);
     }
     apply_ui_preferences_runtime(prefs);
 }
@@ -3322,6 +3360,71 @@ mod tests {
         );
         assert!(saved_on.keep_connection_on_stage_exit);
         assert!(load_ui_preferences(&dir).keep_connection_on_stage_exit);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hybrid_gfx_ui_prefs_default_off_persist_and_round_trip_prefs_v2() {
+        let _guard = super::lock_ui_pref_runtime_for_test();
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-backend-hybrid-gfx-pref-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        let defaults = UiPreferencesView::default();
+        assert!(!defaults.experimental_hybrid_gfx);
+        assert_eq!(defaults.hybrid_gfx_max_patch_kbps, DEFAULT_HYBRID_GFX_MAX_PATCH_KBPS);
+
+        // Legacy JSON omitting KuKu-GFX fields must default experimental_hybrid_gfx to false.
+        fs::write(
+            dir.join("ui_preferences.json"),
+            serde_json::json!({ "language": "zh" }).to_string(),
+        )
+        .expect("write legacy ui_preferences.json");
+        let loaded_legacy = load_ui_preferences(&dir);
+        assert!(!loaded_legacy.experimental_hybrid_gfx);
+        assert_eq!(
+            loaded_legacy.hybrid_gfx_max_patch_kbps,
+            DEFAULT_HYBRID_GFX_MAX_PATCH_KBPS
+        );
+
+        let saved_on = save_ui_preferences_patch(
+            &dir,
+            &UiPreferencesPatch {
+                experimental_hybrid_gfx: Some(true),
+                hybrid_gfx_max_patch_kbps: Some(20_000),
+                ..Default::default()
+            },
+        );
+        assert!(saved_on.experimental_hybrid_gfx);
+        assert_eq!(saved_on.hybrid_gfx_max_patch_kbps, 20_000);
+        let reloaded = load_ui_preferences(&dir);
+        assert!(reloaded.experimental_hybrid_gfx);
+        assert_eq!(reloaded.hybrid_gfx_max_patch_kbps, 20_000);
+
+        let mut prefs_v2 = kuku_proto::SyncPrefsV2Payload::default();
+        prefs_v2.fields.insert(
+            "experimental_hybrid_gfx".to_owned(),
+            kuku_proto::SyncPrefField {
+                value: serde_json::json!(true),
+                updated_at_ms: 101,
+                rev: 1,
+            },
+        );
+        prefs_v2.fields.insert(
+            "hybrid_gfx_max_patch_kbps".to_owned(),
+            kuku_proto::SyncPrefField {
+                value: serde_json::json!(8000),
+                updated_at_ms: 102,
+                rev: 2,
+            },
+        );
+        let mut from_v2 = UiPreferencesView::default();
+        apply_prefs_v2_to_ui_prefs(&mut from_v2, &prefs_v2);
+        assert!(from_v2.experimental_hybrid_gfx);
+        assert_eq!(from_v2.hybrid_gfx_max_patch_kbps, 8000);
 
         let _ = fs::remove_dir_all(&dir);
     }

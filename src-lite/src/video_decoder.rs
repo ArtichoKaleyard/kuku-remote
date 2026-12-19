@@ -1,6 +1,6 @@
 //! Software H.264 + lossless RGBA video frame decoder & shared framebuffer for `kuku-remote-lite`.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -32,6 +32,9 @@ pub struct RemoteVideoBuffer {
     last_error: Mutex<Option<String>>,
     revision: AtomicU64,
     fps: AtomicU32,
+    sharp_coverage_tenths: AtomicU32,
+    tile_decode_us: AtomicU32,
+    hybrid_active: AtomicBool,
     fps_window_start: Mutex<Instant>,
     fps_window_frames: AtomicU32,
 }
@@ -43,9 +46,34 @@ impl RemoteVideoBuffer {
             last_error: Mutex::new(None),
             revision: AtomicU64::new(0),
             fps: AtomicU32::new(0),
+            sharp_coverage_tenths: AtomicU32::new(0),
+            tile_decode_us: AtomicU32::new(0),
+            hybrid_active: AtomicBool::new(false),
             fps_window_start: Mutex::new(Instant::now()),
             fps_window_frames: AtomicU32::new(0),
         }
+    }
+
+    pub fn set_hybrid_active(&self, active: bool) {
+        self.hybrid_active.store(active, Ordering::Release);
+    }
+
+    pub fn is_hybrid_active(&self) -> bool {
+        self.hybrid_active.load(Ordering::Acquire)
+    }
+
+    pub fn set_hybrid_telemetry(&self, sharp_coverage_pct: f32, tile_decode_us: u32) {
+        let tenths = (sharp_coverage_pct.clamp(0.0, 100.0) * 10.0).round() as u32;
+        self.sharp_coverage_tenths.store(tenths, Ordering::Relaxed);
+        self.tile_decode_us.store(tile_decode_us, Ordering::Relaxed);
+    }
+
+    pub fn sharp_coverage_pct(&self) -> f32 {
+        self.sharp_coverage_tenths.load(Ordering::Relaxed) as f32 / 10.0
+    }
+
+    pub fn tile_decode_us(&self) -> u32 {
+        self.tile_decode_us.load(Ordering::Relaxed)
     }
 
     pub fn revision(&self) -> u64 {
@@ -157,7 +185,7 @@ fn ensure_openh264_decoder(slot: &mut Option<Decoder>) -> Result<&mut Decoder, S
 }
 
 /// Stateful software decoder supporting H.264 Annex-B (`openh264`), dual-stream YUV 4:4:4 H.264,
-/// and raw/zlib RGBA frames.
+/// raw/zlib RGBA frames, and experimental KuKu-GFX v1 `kuku-gfx` patch batches (`docs/34` §6.3).
 pub struct SoftwareVideoDecoder {
     #[cfg(feature = "h264-decode")]
     h264: Option<Decoder>,
@@ -165,6 +193,14 @@ pub struct SoftwareVideoDecoder {
     aux_h264: Option<Decoder>,
     #[cfg(feature = "h264-decode")]
     aux_scratch: I420Scratch,
+    tile_decoder: Option<Box<kuku_gfx::TileDecoder>>,
+    tile_watermarks: kuku_remote::gfx_hybrid::HybridTileWatermarkTracker,
+    tile_canvas_rgba: Vec<u8>,
+    pending_seed_rgba: Option<Arc<Vec<u8>>>,
+    frame_pool: [Option<Arc<Vec<u8>>>; 2],
+    tile_canvas_w: u32,
+    tile_canvas_h: u32,
+    last_tile_decode_us: u32,
 }
 
 impl SoftwareVideoDecoder {
@@ -176,7 +212,23 @@ impl SoftwareVideoDecoder {
             aux_h264: None,
             #[cfg(feature = "h264-decode")]
             aux_scratch: I420Scratch::default(),
+            tile_decoder: None,
+            tile_watermarks: kuku_remote::gfx_hybrid::HybridTileWatermarkTracker::new(),
+            tile_canvas_rgba: Vec::new(),
+            pending_seed_rgba: None,
+            frame_pool: [None, None],
+            tile_canvas_w: 0,
+            tile_canvas_h: 0,
+            last_tile_decode_us: 0,
         }
+    }
+
+    pub fn sharp_coverage_pct(&self) -> f32 {
+        self.tile_watermarks.sharp_coverage_pct()
+    }
+
+    pub fn last_tile_decode_us(&self) -> u32 {
+        self.last_tile_decode_us
     }
 
     /// Resets stateful H.264 decoder instances on stream epoch change.
@@ -187,6 +239,305 @@ impl SoftwareVideoDecoder {
             self.aux_h264 = None;
             self.aux_scratch.clear();
         }
+        self.tile_decoder = None;
+        self.tile_watermarks.reset();
+        self.tile_canvas_rgba.clear();
+        self.tile_canvas_rgba.shrink_to_fit();
+        self.pending_seed_rgba = None;
+        self.frame_pool = [None, None];
+        self.tile_canvas_w = 0;
+        self.tile_canvas_h = 0;
+    }
+
+    /// Records a KuKu-GFX v1 video frame's atomic dirty-tile mask watermark (`docs/34` §4.1).
+    pub fn note_hybrid_video_mask(
+        &mut self,
+        width: u16,
+        height: u16,
+        seq: u32,
+        is_keyframe: bool,
+        grid_cols: Option<u8>,
+        dirty_bitmap: Option<&[u8]>,
+    ) {
+        self.tile_watermarks
+            .on_video_frame(width, height, seq, is_keyframe, grid_cols, dirty_bitmap);
+    }
+
+    /// Lazily seeds the persistent CPU canvas via `O(1)` `Arc::clone` so keyframes and unmasked
+    /// motion frames incur zero `memcpy` and zero heap allocation until a patch or masked P-frame
+    /// actually needs to mutate the canvas.
+    pub fn seed_tile_canvas(&mut self, frame: &SharedVideoFrame, seq: u32) {
+        let expected = (frame.width as usize)
+            .saturating_mul(frame.height as usize)
+            .saturating_mul(4);
+        if frame.rgba.len() >= expected
+            && frame.width <= u16::MAX as u32
+            && frame.height <= u16::MAX as u32
+        {
+            self.tile_canvas_w = frame.width;
+            self.tile_canvas_h = frame.height;
+            self.pending_seed_rgba = Some(Arc::clone(&frame.rgba));
+            self.tile_watermarks
+                .on_video_frame(frame.width as u16, frame.height as u16, seq, true, None, None);
+        }
+    }
+
+    fn ensure_working_canvas_materialized(&mut self) -> bool {
+        let expected = (self.tile_canvas_w as usize)
+            .saturating_mul(self.tile_canvas_h as usize)
+            .saturating_mul(4);
+        if expected == 0 {
+            return false;
+        }
+        if let Some(seed) = self.pending_seed_rgba.take() {
+            if seed.len() < expected {
+                return false;
+            }
+            self.tile_canvas_rgba.clear();
+            self.tile_canvas_rgba.extend_from_slice(&seed[..expected]);
+        }
+        self.tile_canvas_rgba.len() == expected
+    }
+
+    fn snapshot_canvas_arc(&mut self) -> Arc<Vec<u8>> {
+        for slot in &mut self.frame_pool {
+            if let Some(arc) = slot
+                && Arc::strong_count(arc) == 1
+                && let Some(buf) = Arc::get_mut(arc)
+            {
+                buf.clear();
+                buf.extend_from_slice(&self.tile_canvas_rgba);
+                return Arc::clone(arc);
+            }
+        }
+        let fresh = Arc::new(self.tile_canvas_rgba.clone());
+        let mut stored = false;
+        for slot in &mut self.frame_pool {
+            if slot.is_none() {
+                *slot = Some(Arc::clone(&fresh));
+                stored = true;
+                break;
+            }
+        }
+        if !stored {
+            self.frame_pool[0] = Some(Arc::clone(&fresh));
+        }
+        fresh
+    }
+
+    /// Composites an incoming video frame onto the persistent KuKu-GFX canvas.
+    ///
+    /// - On keyframes, decoder resets, dimension changes, or classic unmasked frames, seeds the
+    ///   canvas in full and returns `frame`.
+    /// - On non-keyframes carrying `Some((grid_cols, dirty_bitmap))`, updates ONLY `bit == 1`
+    ///   `64×64` dirty tiles so already-sharpened `bit == 0` lossless tiles remain intact (`docs/34` §6.3).
+    pub fn composite_hybrid_video_frame(
+        &mut self,
+        frame: SharedVideoFrame,
+        seq: u32,
+        is_keyframe: bool,
+        reset_decoder: bool,
+        hybrid_active: bool,
+        hybrid_mask: Option<(u8, &[u8])>,
+    ) -> SharedVideoFrame {
+        if !hybrid_active && hybrid_mask.is_none() {
+            if !self.tile_canvas_rgba.is_empty()
+                || self.pending_seed_rgba.is_some()
+                || self.frame_pool.iter().any(Option::is_some)
+                || self.tile_canvas_w != 0
+                || self.tile_canvas_h != 0
+                || self.tile_decoder.is_some()
+            {
+                self.tile_decoder = None;
+                self.tile_watermarks.reset();
+                self.tile_canvas_rgba.clear();
+                self.tile_canvas_rgba.shrink_to_fit();
+                self.pending_seed_rgba = None;
+                self.frame_pool = [None, None];
+                self.tile_canvas_w = 0;
+                self.tile_canvas_h = 0;
+                self.last_tile_decode_us = 0;
+            }
+            return frame;
+        }
+        let same_dims = self.tile_canvas_w == frame.width && self.tile_canvas_h == frame.height;
+        if reset_decoder || is_keyframe || !same_dims {
+            self.seed_tile_canvas(&frame, seq);
+            return frame;
+        }
+        let Some((grid_cols_u8, bitmap)) = hybrid_mask else {
+            self.seed_tile_canvas(&frame, seq);
+            return frame;
+        };
+        if frame.width > u16::MAX as u32 || frame.height > u16::MAX as u32 {
+            return frame;
+        }
+        self.note_hybrid_video_mask(
+            frame.width as u16,
+            frame.height as u16,
+            seq,
+            false,
+            Some(grid_cols_u8),
+            Some(bitmap),
+        );
+        let w = frame.width as usize;
+        let h = frame.height as usize;
+        let stride = w * 4;
+        if !self.ensure_working_canvas_materialized() || frame.rgba.len() < stride * h {
+            self.seed_tile_canvas(&frame, seq);
+            return frame;
+        }
+        let dim = kuku_gfx::DEFAULT_TILE_DIM;
+        let grid_cols = w.div_ceil(dim);
+        let grid_rows = h.div_ceil(dim);
+        let mask_cols = (grid_cols_u8 as usize).max(1);
+        let row_bytes = mask_cols.div_ceil(8);
+        let lim_cols = grid_cols.min(mask_cols);
+        for gy in 0..grid_rows {
+            let y0 = gy * dim;
+            let th = (h - y0).min(dim);
+            for gx in 0..lim_cols {
+                let byte_idx = gy * row_bytes + (gx >> 3);
+                if byte_idx >= bitmap.len() || ((bitmap[byte_idx] >> (gx & 7)) & 1) == 0 {
+                    continue;
+                }
+                let x0 = gx * dim;
+                let tw = (w - x0).min(dim);
+                let copy_len = tw * 4;
+                for y in 0..th {
+                    let off = (y0 + y) * stride + x0 * 4;
+                    self.tile_canvas_rgba[off..off + copy_len]
+                        .copy_from_slice(&frame.rgba[off..off + copy_len]);
+                }
+            }
+        }
+        let rgba = self.snapshot_canvas_arc();
+        SharedVideoFrame {
+            width: frame.width,
+            height: frame.height,
+            codec_label: frame.codec_label,
+            last_frame_yuv444: frame.last_frame_yuv444,
+            rgba,
+        }
+    }
+
+    /// Applies a `TilePatchBatch` in-place onto the persistent CPU RGBA canvas using
+    /// `kuku_gfx::TileDecoder` and sequence-watermark stale rejection (`docs/34` §6.3).
+    /// Auto-allocates the backing canvas when dimensions change so `PureTileLite` can bootstrap
+    /// directly from Frame 0 without requiring an H.264 decoder.
+    pub fn apply_tile_patch_batch(
+        &mut self,
+        batch: &kuku_proto::TilePatchBatch,
+    ) -> Result<Option<SharedVideoFrame>, String> {
+        let t0 = Instant::now();
+        let bw = u32::from(batch.canvas_w);
+        let bh = u32::from(batch.canvas_h);
+        if bw == 0 || bh == 0 {
+            return Ok(None);
+        }
+        if self.tile_canvas_w != bw || self.tile_canvas_h != bh {
+            let total = (bw as usize)
+                .checked_mul(bh as usize)
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| "tile canvas dimensions overflow".to_owned())?;
+            self.pending_seed_rgba = None;
+            self.frame_pool = [None, None];
+            self.tile_canvas_w = bw;
+            self.tile_canvas_h = bh;
+            self.tile_canvas_rgba.clear();
+            self.tile_canvas_rgba.resize(total, 0);
+            for px in self.tile_canvas_rgba.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+            self.tile_watermarks.reset();
+            self.tile_watermarks
+                .on_video_frame(batch.canvas_w, batch.canvas_h, 0, true, None, None);
+        } else if !self.ensure_working_canvas_materialized() {
+            return Err("tile canvas seed unavailable".into());
+        }
+        let stride = (bw as usize) * 4;
+        for mv in &batch.move_rects {
+            let sx = mv.src_x as usize;
+            let sy = mv.src_y as usize;
+            let dx = mv.dst_x as usize;
+            let dy = mv.dst_y as usize;
+            let rw = mv.width as usize;
+            let rh = mv.height as usize;
+            if sx + rw > bw as usize
+                || sy + rh > bh as usize
+                || dx + rw > bw as usize
+                || dy + rh > bh as usize
+            {
+                return Err("tile move_rect out of bounds".into());
+            }
+            let row_bytes = rw * 4;
+            if dy < sy {
+                for y in 0..rh {
+                    let src_off = (sy + y) * stride + sx * 4;
+                    let dst_off = (dy + y) * stride + dx * 4;
+                    self.tile_canvas_rgba
+                        .copy_within(src_off..src_off + row_bytes, dst_off);
+                }
+            } else if dy > sy {
+                for y in (0..rh).rev() {
+                    let src_off = (sy + y) * stride + sx * 4;
+                    let dst_off = (dy + y) * stride + dx * 4;
+                    self.tile_canvas_rgba
+                        .copy_within(src_off..src_off + row_bytes, dst_off);
+                }
+            } else if dx != sx {
+                for y in 0..rh {
+                    let src_off = (sy + y) * stride + sx * 4;
+                    let dst_off = (dy + y) * stride + dx * 4;
+                    self.tile_canvas_rgba
+                        .copy_within(src_off..src_off + row_bytes, dst_off);
+                }
+            }
+        }
+
+        let mut applied = 0usize;
+        for item in &batch.patches {
+            if !self.tile_watermarks.should_apply_tile(
+                batch.canvas_w,
+                batch.canvas_h,
+                item.grid_x,
+                item.grid_y,
+                batch.ref_frame_seq,
+            ) {
+                continue;
+            }
+            let x0 = (item.grid_x as usize) * kuku_gfx::DEFAULT_TILE_DIM;
+            let y0 = (item.grid_y as usize) * kuku_gfx::DEFAULT_TILE_DIM;
+            if x0 >= bw as usize || y0 >= bh as usize {
+                continue;
+            }
+            let offset = y0 * stride + x0 * 4;
+            let mut target = kuku_gfx::TileMut {
+                data: &mut self.tile_canvas_rgba[offset..],
+                stride,
+                format: kuku_gfx::PixelFormat::Rgba8,
+            };
+            let tile_decoder = self
+                .tile_decoder
+                .get_or_insert_with(|| Box::new(kuku_gfx::TileDecoder::new()));
+            tile_decoder
+                .decode(&item.payload, &mut target)
+                .map_err(|e| format!("kuku-gfx decode failed: {e}"))?;
+            applied += 1;
+        }
+
+        self.last_tile_decode_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
+        if applied == 0 && batch.move_rects.is_empty() {
+            return Ok(None);
+        }
+        let rgba = self.snapshot_canvas_arc();
+        Ok(Some(SharedVideoFrame {
+            width: self.tile_canvas_w,
+            height: self.tile_canvas_h,
+            codec_label: "Hybrid Tile v1",
+            last_frame_yuv444: true,
+            rgba,
+        }))
     }
 
     /// Decodes an H.264 Annex-B access unit into a contiguous `SharedVideoFrame`.
@@ -830,5 +1181,230 @@ mod tests {
 
         // 3) Malformed packet (truncated / zero aux) returns Err cleanly.
         assert!(dec.decode_h264_yuv444_dual(&[1, 0, 0, 0], 0).is_err());
+    }
+
+    #[test]
+    fn tile_patch_batch_updates_canvas_and_ignores_stale_seq() {
+        let mut dec = SoftwareVideoDecoder::new();
+        let w = 128u32;
+        let h = 64u32;
+        let base = SharedVideoFrame {
+            width: w,
+            height: h,
+            codec_label: "H.264",
+            last_frame_yuv444: false,
+            rgba: Arc::new(vec![20u8; (w * h * 4) as usize]),
+        };
+        dec.seed_tile_canvas(&base, 10);
+
+        let mut enc = kuku_gfx::TileEncoder::new();
+        let mut tile_px = vec![0u8; 64 * 64 * 4];
+        for px in tile_px.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[200, 100, 50, 255]);
+        }
+        let mut payload = Vec::new();
+        enc.encode(
+            &kuku_gfx::TileView {
+                data: &tile_px,
+                width: 64,
+                height: 64,
+                stride: 64 * 4,
+                format: kuku_gfx::PixelFormat::Rgba8,
+            },
+            &mut payload,
+        )
+        .unwrap();
+
+        // Stale seq=9 must be ignored.
+        let stale = kuku_proto::TilePatchBatch {
+            source_id: 0,
+            ref_frame_seq: 9,
+            canvas_w: w as u16,
+            canvas_h: h as u16,
+            move_rects: Vec::new(),
+            patches: vec![kuku_proto::TilePatchItem {
+                grid_x: 1,
+                grid_y: 0,
+                payload: payload.clone(),
+            }],
+        };
+        assert!(dec.apply_tile_patch_batch(&stale).unwrap().is_none());
+
+        // Fresh seq=11 updates right half (grid_x=1) in-place.
+        let fresh = kuku_proto::TilePatchBatch {
+            ref_frame_seq: 11,
+            ..stale
+        };
+        let patched = dec
+            .apply_tile_patch_batch(&fresh)
+            .unwrap()
+            .expect("expected patched frame");
+        assert_eq!(patched.codec_label, "Hybrid Tile v1");
+        assert_eq!(&patched.rgba[0..4], &[20, 20, 20, 20]);
+        let right_off = 64 * 4;
+        assert_eq!(&patched.rgba[right_off..right_off + 4], &[200, 100, 50, 255]);
+    }
+
+    #[test]
+    fn pure_tile_lite_bootstraps_without_h264_and_composite_preserves_clean_tiles() {
+        let mut dec = SoftwareVideoDecoder::new();
+        let w = 128u16;
+        let h = 64u16;
+        let mut enc = kuku_gfx::TileEncoder::new();
+        let mut tile_px = vec![0u8; 64 * 64 * 4];
+        for px in tile_px.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[10, 200, 30, 255]);
+        }
+        let mut payload = Vec::new();
+        enc.encode(
+            &kuku_gfx::TileView {
+                data: &tile_px,
+                width: 64,
+                height: 64,
+                stride: 64 * 4,
+                format: kuku_gfx::PixelFormat::Rgba8,
+            },
+            &mut payload,
+        )
+        .unwrap();
+
+        // PureTileLite Frame 0 without prior H.264 seed must auto-allocate & render.
+        let batch = kuku_proto::TilePatchBatch {
+            source_id: 0,
+            ref_frame_seq: 1,
+            canvas_w: w,
+            canvas_h: h,
+            move_rects: Vec::new(),
+            patches: vec![kuku_proto::TilePatchItem {
+                grid_x: 0,
+                grid_y: 0,
+                payload,
+            }],
+        };
+        let f0 = dec
+            .apply_tile_patch_batch(&batch)
+            .unwrap()
+            .expect("PureTileLite Frame 0 should bootstrap");
+        assert_eq!(&f0.rgba[0..4], &[10, 200, 30, 255]);
+        assert_eq!(&f0.rgba[64 * 4..64 * 4 + 4], &[0, 0, 0, 255]);
+
+        // Composite a lossy frame marking only grid_x=1 dirty (bitmap = 0b0000_0010).
+        let lossy = SharedVideoFrame {
+            width: w as u32,
+            height: h as u32,
+            codec_label: "H.264",
+            last_frame_yuv444: false,
+            rgba: Arc::new(vec![240u8; (w as usize) * (h as usize) * 4]),
+        };
+        let comp = dec.composite_hybrid_video_frame(lossy, 2, false, false, true, Some((2, &[0b0000_0010])));
+        // Left tile (bit=0) MUST stay lossless green; right tile (bit=1) takes lossy frame.
+        assert_eq!(&comp.rgba[0..4], &[10, 200, 30, 255]);
+        assert_eq!(&comp.rgba[64 * 4..64 * 4 + 4], &[240, 240, 240, 240]);
+    }
+
+    #[test]
+    fn classic_video_off_does_zero_canvas_or_decoder_allocation() {
+        let mut dec = SoftwareVideoDecoder::new();
+        assert!(dec.tile_decoder.is_none());
+        assert_eq!(dec.tile_canvas_rgba.capacity(), 0);
+        let shared = Arc::new(vec![77u8; 128 * 64 * 4]);
+        let ptr_before = shared.as_ptr();
+        let frame = SharedVideoFrame {
+            width: 128,
+            height: 64,
+            codec_label: "H.264",
+            last_frame_yuv444: false,
+            rgba: shared,
+        };
+        let out = dec.composite_hybrid_video_frame(frame, 1, false, false, false, None);
+        assert_eq!(out.rgba.as_ptr(), ptr_before, "OFF mode must return original Arc with zero memcpy");
+        assert!(dec.tile_decoder.is_none(), "OFF mode must not allocate TileDecoder");
+        assert_eq!(dec.tile_canvas_rgba.capacity(), 0, "OFF mode must not allocate canvas buffer");
+        assert_eq!(dec.tile_canvas_w, 0);
+        assert_eq!(dec.tile_canvas_h, 0);
+
+        // Turning ON with an unmasked keyframe only takes an O(1) lazy Arc seed (0 memcpy).
+        let _ = dec.composite_hybrid_video_frame(out.clone(), 2, true, false, true, None);
+        assert!(dec.pending_seed_rgba.is_some());
+        assert_eq!(dec.tile_canvas_rgba.capacity(), 0);
+        // Turning OFF after prior hybrid activity must release seed, pool, and scratch buffers.
+        let out_off = dec.composite_hybrid_video_frame(out, 3, false, false, false, None);
+        assert_eq!(out_off.rgba.as_ptr(), ptr_before);
+        assert!(dec.tile_decoder.is_none());
+        assert!(dec.pending_seed_rgba.is_none());
+        assert!(dec.frame_pool.iter().all(Option::is_none));
+        assert_eq!(dec.tile_canvas_rgba.capacity(), 0);
+    }
+
+    #[test]
+    fn lazy_seed_skips_memcpy_on_unmasked_frames_recycles_arc_pool_and_scrolls_inplace() {
+        let mut dec = SoftwareVideoDecoder::new();
+        let w = 128u16;
+        let h = 128u16;
+        let stride = (w as usize) * 4;
+        let mut seed_rgba = vec![0u8; stride * (h as usize)];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = y * stride + x * 4;
+                seed_rgba[off..off + 4].copy_from_slice(&[y as u8, x as u8, 120, 255]);
+            }
+        }
+        let kf = SharedVideoFrame {
+            width: w as u32,
+            height: h as u32,
+            codec_label: "H.264",
+            last_frame_yuv444: false,
+            rgba: Arc::new(seed_rgba.clone()),
+        };
+        let returned_kf = dec.composite_hybrid_video_frame(kf, 1, true, false, true, None);
+        assert_eq!(dec.tile_canvas_rgba.capacity(), 0, "lazy seed must not memcpy on KF");
+        assert!(dec.pending_seed_rgba.is_some());
+        drop(returned_kf);
+
+        // Overlapping down-scroll by 16px (dy > sy) materializes seed & shifts in-place.
+        let down_batch = kuku_proto::TilePatchBatch {
+            source_id: 0,
+            ref_frame_seq: 2,
+            canvas_w: w,
+            canvas_h: h,
+            move_rects: vec![kuku_proto::MoveRectOp {
+                src_x: 0,
+                src_y: 0,
+                width: w,
+                height: h - 16,
+                dst_x: 0,
+                dst_y: 16,
+            }],
+            patches: Vec::new(),
+        };
+        let f1 = dec.apply_tile_patch_batch(&down_batch).unwrap().unwrap();
+        assert!(dec.pending_seed_rgba.is_none());
+        let ptr1 = f1.rgba.as_ptr();
+        for y in 16..h as usize {
+            assert_eq!(f1.rgba[y * stride], (y - 16) as u8, "down-scroll row {y}");
+        }
+        drop(f1);
+
+        // Overlapping up-scroll by 16px (dy < sy) restores rows & REUSES the pooled Arc allocation!
+        let up_batch = kuku_proto::TilePatchBatch {
+            source_id: 0,
+            ref_frame_seq: 3,
+            canvas_w: w,
+            canvas_h: h,
+            move_rects: vec![kuku_proto::MoveRectOp {
+                src_x: 0,
+                src_y: 16,
+                width: w,
+                height: h - 16,
+                dst_x: 0,
+                dst_y: 0,
+            }],
+            patches: Vec::new(),
+        };
+        let f2 = dec.apply_tile_patch_batch(&up_batch).unwrap().unwrap();
+        assert_eq!(f2.rgba.as_ptr(), ptr1, "2-slot Arc pool must reuse dropped buffer");
+        for y in 0..(h as usize - 16) {
+            assert_eq!(f2.rgba[y * stride], y as u8, "up-scroll row {y}");
+        }
     }
 }
