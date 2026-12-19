@@ -12432,23 +12432,29 @@ fn set_windows_endpoint_mute(mute: bool) -> bool {
         IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
     };
     use windows::Win32::System::Com::{
-        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
     };
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        else {
-            return false;
-        };
-        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
-            return false;
-        };
-        let Ok(ep_vol): Result<IAudioEndpointVolume, _> = device.Activate(CLSCTX_ALL, None)
-        else {
-            return false;
-        };
-        ep_vol.SetMute(mute, std::ptr::null()).is_ok()
+        let co_inited = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let ok = (|| -> bool {
+            let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            else {
+                return false;
+            };
+            let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
+                return false;
+            };
+            let Ok(ep_vol): Result<IAudioEndpointVolume, _> = device.Activate(CLSCTX_ALL, None)
+            else {
+                return false;
+            };
+            ep_vol.SetMute(mute, std::ptr::null()).is_ok()
+        })();
+        if co_inited {
+            CoUninitialize();
+        }
+        ok
     }
 }
 

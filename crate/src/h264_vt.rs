@@ -3668,7 +3668,7 @@ mod win_mf {
         CODECAPI_AVScenarioInfo, ICodecAPI, IMF2DBuffer, IMFActivate, IMFMediaBuffer, IMFMediaType,
         IMFSample, IMFShutdown, IMFTransform, MFCreateAlignedMemoryBuffer, MFCreateMediaType,
         MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_16_235, MFOffset,
-        MFSampleExtension_CleanPoint, MFStartup, MFTEnumEx, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
+        MFSampleExtension_CleanPoint, MFShutdown, MFStartup, MFTEnumEx, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute,
         MFT_INPUT_STREAM_INFO, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
         MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
         MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
@@ -3687,7 +3687,7 @@ mod win_mf {
     };
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-        CoTaskMemFree,
+        CoTaskMemFree, CoUninitialize,
     };
     use windows::Win32::System::Variant::{
         VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4,
@@ -5662,22 +5662,50 @@ mod win_mf {
             PROBE_CACHE
                 .get_or_init(|| {
                     use kuku_proto::VideoFrameCodec;
-                    let mut out = Vec::with_capacity(4);
-                    unsafe {
-                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                        if MFStartup(MF_VERSION, 0).is_ok() {
-                            for codec in [
-                                VideoFrameCodec::Av1,
-                                VideoFrameCodec::HevcAnnexB,
-                                VideoFrameCodec::Vp9,
-                            ] {
-                                let subtype = mf_subtype_for_wire_codec(codec);
-                                if Self::has_hw_mft_for_subtype(&subtype) {
-                                    out.push(codec);
+                    // Run COM MTA + Media Foundation probing on a dedicated short-lived worker
+                    // thread so the caller thread (notably the Tauri/tao Windows main UI thread)
+                    // is never initialized as MTA before `OleInitialize(STA)`.
+                    struct ProbeComMtaGuard {
+                        active: bool,
+                    }
+                    impl Drop for ProbeComMtaGuard {
+                        fn drop(&mut self) {
+                            if self.active {
+                                unsafe {
+                                    CoUninitialize();
                                 }
                             }
                         }
                     }
+                    let mut out = std::thread::Builder::new()
+                        .name("kuku-mf-codec-probe".into())
+                        .spawn(|| {
+                            let mut hw_codecs = Vec::with_capacity(3);
+                            unsafe {
+                                let _com = ProbeComMtaGuard {
+                                    active: CoInitializeEx(None, COINIT_MULTITHREADED).is_ok(),
+                                };
+                                if MFStartup(MF_VERSION, 0).is_ok() {
+                                    {
+                                        for codec in [
+                                            VideoFrameCodec::Av1,
+                                            VideoFrameCodec::HevcAnnexB,
+                                            VideoFrameCodec::Vp9,
+                                        ] {
+                                            let subtype = mf_subtype_for_wire_codec(codec);
+                                            if Self::has_hw_mft_for_subtype(&subtype) {
+                                                hw_codecs.push(codec);
+                                            }
+                                        }
+                                    }
+                                    let _ = MFShutdown();
+                                }
+                            }
+                            hw_codecs
+                        })
+                        .ok()
+                        .and_then(|handle| handle.join().ok())
+                        .unwrap_or_default();
                     out.push(VideoFrameCodec::H264AnnexB);
                     out
                 })
@@ -8601,5 +8629,33 @@ mod tests {
         let (main1, aux1) = parse_dual_yuv444_packet(&pkt1).expect("valid dual P-frame");
         assert!(find_nal_types(main1).contains(&1));
         assert!(find_nal_types(aux1).contains(&1));
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod win_com_tests {
+    use super::*;
+
+    #[test]
+    fn probe_supported_wire_codecs_does_not_poison_caller_thread_with_mta() {
+        let handle = std::thread::Builder::new()
+            .name("kuku-win-sta-check".into())
+            .spawn(|| {
+                let codecs = VideoToolboxH264Encoder::probe_supported_wire_codecs();
+                assert!(
+                    codecs.contains(&kuku_proto::VideoFrameCodec::H264AnnexB),
+                    "probed codecs must always include H.264 fallback: {codecs:?}"
+                );
+                unsafe {
+                    let hr = windows::Win32::System::Ole::OleInitialize(None);
+                    assert!(
+                        hr.is_ok(),
+                        "OleInitialize(STA) must succeed after probe_supported_wire_codecs, got {hr:?}"
+                    );
+                    windows::Win32::System::Ole::OleUninitialize();
+                }
+            })
+            .expect("spawn STA check thread");
+        handle.join().expect("STA check thread should not panic");
     }
 }

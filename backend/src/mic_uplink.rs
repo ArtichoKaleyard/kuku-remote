@@ -650,6 +650,18 @@ impl Drop for ComGuard {
 
 #[cfg(target_os = "windows")]
 fn win_probe_virtual_mic_render_endpoint() -> Option<String> {
+    // Isolate COM MTA + WASAPI enumeration on a short-lived worker thread so startup probes
+    // inside `RemoteAppState::with_data_dir` can never alter the Tauri main UI thread apartment.
+    std::thread::Builder::new()
+        .name("kuku-wasapi-mic-probe".into())
+        .spawn(win_probe_virtual_mic_render_endpoint_on_worker)
+        .ok()
+        .and_then(|handle| handle.join().ok())
+        .flatten()
+}
+
+#[cfg(target_os = "windows")]
+fn win_probe_virtual_mic_render_endpoint_on_worker() -> Option<String> {
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     use windows::Win32::Media::Audio::{
         DEVICE_STATE_ACTIVE, IMMDeviceEnumerator, MMDeviceEnumerator, eRender,
