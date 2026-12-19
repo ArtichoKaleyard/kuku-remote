@@ -205,6 +205,8 @@ pub struct ActiveRemoteSession {
     pub display_modes_loading: bool,
     pub display_modes_applying: bool,
     pub display_modes_permanent: bool,
+    pub virtual_display_busy: bool,
+    pub virtual_display_hidpi: bool,
     pub first_click_logged: bool,
     pub first_key_logged: bool,
     pub first_ack_logged: bool,
@@ -954,24 +956,49 @@ async fn setup_session_after_connect(
     let ui_prefs = kuku_remote_backend::ops::get_ui_preferences(backend);
     let hybrid_gfx_enabled = ui_prefs.experimental_hybrid_gfx;
     let hybrid_max_patch_kbps = ui_prefs.hybrid_gfx_max_patch_kbps.clamp(512, 80_000);
+    let target_supports_hybrid_v1 = targets
+        .iter()
+        .find(|t| t.id == selected_target_id)
+        .is_some_and(|t| t.capabilities.media.supports_hybrid_gfx_v1);
+    let allow_pure_tile_lite = codec_pref == CodecPref::LosslessZlib || !target_supports_hybrid_v1;
     let mut live_hybrid_mode = kuku_proto::HybridGfxPipelineMode::ClassicVideo;
     if hybrid_gfx_enabled
-        && let Ok((mode, _)) = client
+        && let Ok((mode, reason)) = client
             .set_hybrid_gfx_mode(
                 &selected_target_id,
                 None,
                 true,
                 true,
                 Some(hybrid_max_patch_kbps),
-                true,
+                allow_pure_tile_lite,
             )
             .await
     {
+        kuku_proto::record_diag(
+            if mode == kuku_proto::HybridGfxPipelineMode::ClassicVideo {
+                kuku_proto::DiagLevel::Warn
+            } else {
+                kuku_proto::DiagLevel::Info
+            },
+            "lite.gfx",
+            &format!(
+                "negotiated host={} target={} allow_pure={} max_kbps={} active={:?} reason={:?}",
+                client.host_id,
+                selected_target_id,
+                allow_pure_tile_lite,
+                hybrid_max_patch_kbps,
+                mode,
+                reason
+            ),
+        );
         live_hybrid_mode = mode;
     }
     video_buf.set_hybrid_active(live_hybrid_mode != kuku_proto::HybridGfxPipelineMode::ClassicVideo);
 
     let use_local_ime = default_use_local_ime_for_host_platform(&client.host_platform);
+    let host_plat_lower = client.host_platform.to_ascii_lowercase();
+    let virtual_display_hidpi =
+        host_plat_lower.contains("mac") || host_plat_lower.contains("darwin");
     let session = ActiveRemoteSession {
         host_id: client.host_id.clone(),
         host_name: if client.host_name.is_empty() {
@@ -1003,6 +1030,8 @@ async fn setup_session_after_connect(
         display_modes_loading: false,
         display_modes_applying: false,
         display_modes_permanent: false,
+        virtual_display_busy: false,
+        virtual_display_hidpi,
         first_click_logged: false,
         first_key_logged: false,
         first_ack_logged: false,

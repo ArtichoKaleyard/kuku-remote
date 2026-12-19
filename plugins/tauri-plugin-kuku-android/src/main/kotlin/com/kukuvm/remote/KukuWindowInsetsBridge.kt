@@ -43,13 +43,70 @@ object KukuWindowInsetsBridge {
     private const val JS_INTERFACE_NAME = "__KUKU_ANDROID_UI__"
     private const val GESTURE_EXCLUSION_MARGIN_DP = 14f
     private const val MAX_GESTURE_EXCLUSION_VERTICAL_SPAN_DP = 180f
+    private const val DEFAULT_STAGE_EDGE_EXCLUSION_DP = 48f
 
-    private data class ExclusionRectDp(
+    internal data class ExclusionRectDp(
         val leftDp: Int,
         val topDp: Int,
         val widthDp: Int,
         val heightDp: Int,
     )
+
+    internal fun computeEffectiveGestureExclusionRects(
+        viewW: Int,
+        viewH: Int,
+        density: Float,
+        immersiveActive: Boolean,
+        sysGestureLeftPx: Int,
+        sysGestureRightPx: Int,
+        jsExclusionRectDp: ExclusionRectDp?,
+    ): List<Rect> {
+        if (viewW <= 0 || viewH <= 0) {
+            return emptyList()
+        }
+        val safeDensity = density.coerceAtLeast(1f)
+        val marginPx = (GESTURE_EXCLUSION_MARGIN_DP * safeDensity).roundToInt()
+        val rects = ArrayList<Rect>(3)
+
+        if (immersiveActive) {
+            // In sticky immersive fullscreen stage (`BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE` + hidden
+            // system bars), Android lifts the 200dp vertical gesture-exclusion cap so full-height
+            // left/right strips keep edge buttons clickable while top/bottom swipes still reveal bars.
+            val maxBandPx = (viewW / 4).coerceAtLeast(1)
+            val minBandPx = (DEFAULT_STAGE_EDGE_EXCLUSION_DP * safeDensity).roundToInt()
+            val leftBandPx = maxOf(sysGestureLeftPx.coerceAtLeast(0) + marginPx, minBandPx)
+                .coerceIn(1, maxBandPx)
+            val rightBandPx = maxOf(sysGestureRightPx.coerceAtLeast(0) + marginPx, minBandPx)
+                .coerceIn(1, maxBandPx)
+            rects.add(Rect(0, 0, leftBandPx, viewH))
+            rects.add(Rect((viewW - rightBandPx).coerceAtLeast(0), 0, viewW, viewH))
+        }
+
+        if (jsExclusionRectDp != null && jsExclusionRectDp.widthDp > 0 && jsExclusionRectDp.heightDp > 0) {
+            val maxSpanPx = (MAX_GESTURE_EXCLUSION_VERTICAL_SPAN_DP * safeDensity)
+                .roundToInt()
+                .coerceAtLeast(1)
+            val rawLeft = (jsExclusionRectDp.leftDp * safeDensity).roundToInt() - marginPx
+            var rawTop = (jsExclusionRectDp.topDp * safeDensity).roundToInt() - marginPx
+            val rawRight = ((jsExclusionRectDp.leftDp + jsExclusionRectDp.widthDp) * safeDensity).roundToInt() + marginPx
+            var rawBottom = ((jsExclusionRectDp.topDp + jsExclusionRectDp.heightDp) * safeDensity).roundToInt() + marginPx
+
+            if (rawBottom - rawTop > maxSpanPx) {
+                val centerY = (rawTop + rawBottom) / 2
+                rawTop = centerY - (maxSpanPx / 2)
+                rawBottom = rawTop + maxSpanPx
+            }
+
+            val l = rawLeft.coerceIn(0, viewW)
+            val t = rawTop.coerceIn(0, viewH)
+            val r = rawRight.coerceIn(0, viewW)
+            val b = rawBottom.coerceIn(0, viewH)
+            if (r > l && b > t) {
+                rects.add(Rect(l, t, r, b))
+            }
+        }
+        return rects
+    }
 
     private data class PhysicalDisplayMetrics(
         val width: Int,
@@ -119,6 +176,12 @@ object KukuWindowInsetsBridge {
 
     @Volatile
     private var latestExclusionRectDp: ExclusionRectDp? = null
+
+    @Volatile
+    private var lastSystemGestureLeftPx: Int = 0
+
+    @Volatile
+    private var lastSystemGestureRightPx: Int = 0
 
     private val attachedWebView: WebView?
         get() = attachedWebViewRef?.get()
@@ -584,7 +647,7 @@ object KukuWindowInsetsBridge {
     ) {
         if (widthDp <= 0 || heightDp <= 0) {
             latestExclusionRectDp = null
-            ViewCompat.setSystemGestureExclusionRects(wv, emptyList())
+            applyStoredGestureExclusionOnUiThread(wv, null)
             return
         }
         val spec = ExclusionRectDp(
@@ -599,44 +662,35 @@ object KukuWindowInsetsBridge {
 
     private fun clearGestureExclusionOnUiThread(wv: WebView) {
         latestExclusionRectDp = null
-        ViewCompat.setSystemGestureExclusionRects(wv, emptyList())
+        applyStoredGestureExclusionOnUiThread(wv, null)
+    }
+
+    private fun updateSystemGestureInsets(insets: WindowInsetsCompat) {
+        val sysGestures = insets.getInsets(
+            WindowInsetsCompat.Type.systemGestures() or
+                WindowInsetsCompat.Type.mandatorySystemGestures(),
+        )
+        lastSystemGestureLeftPx = sysGestures.left.coerceAtLeast(0)
+        lastSystemGestureRightPx = sysGestures.right.coerceAtLeast(0)
     }
 
     private fun applyStoredGestureExclusionOnUiThread(wv: WebView, spec: ExclusionRectDp?) {
-        if (spec == null || spec.widthDp <= 0 || spec.heightDp <= 0) {
-            ViewCompat.setSystemGestureExclusionRects(wv, emptyList())
-            return
-        }
         val viewW = wv.width
         val viewH = wv.height
         if (viewW <= 0 || viewH <= 0) {
             return
         }
         val density = wv.resources.displayMetrics.density.coerceAtLeast(1f)
-        val marginPx = (GESTURE_EXCLUSION_MARGIN_DP * density).roundToInt()
-        val maxSpanPx = (MAX_GESTURE_EXCLUSION_VERTICAL_SPAN_DP * density).roundToInt().coerceAtLeast(1)
-
-        val rawLeft = (spec.leftDp * density).roundToInt() - marginPx
-        var rawTop = (spec.topDp * density).roundToInt() - marginPx
-        val rawRight = ((spec.leftDp + spec.widthDp) * density).roundToInt() + marginPx
-        var rawBottom = ((spec.topDp + spec.heightDp) * density).roundToInt() + marginPx
-
-        if (rawBottom - rawTop > maxSpanPx) {
-            val centerY = (rawTop + rawBottom) / 2
-            rawTop = centerY - (maxSpanPx / 2)
-            rawBottom = rawTop + maxSpanPx
-        }
-
-        val l = rawLeft.coerceIn(0, viewW)
-        val t = rawTop.coerceIn(0, viewH)
-        val r = rawRight.coerceIn(0, viewW)
-        val b = rawBottom.coerceIn(0, viewH)
-
-        if (r > l && b > t) {
-            ViewCompat.setSystemGestureExclusionRects(wv, listOf(Rect(l, t, r, b)))
-        } else {
-            ViewCompat.setSystemGestureExclusionRects(wv, emptyList())
-        }
+        val rects = computeEffectiveGestureExclusionRects(
+            viewW = viewW,
+            viewH = viewH,
+            density = density,
+            immersiveActive = immersiveActive,
+            sysGestureLeftPx = lastSystemGestureLeftPx,
+            sysGestureRightPx = lastSystemGestureRightPx,
+            jsExclusionRectDp = spec,
+        )
+        ViewCompat.setSystemGestureExclusionRects(wv, rects)
     }
 
     private fun pushInsetsToJs(webView: WebView, density: Float, insets: WindowInsetsCompat) {
@@ -726,7 +780,14 @@ object KukuWindowInsetsBridge {
             runCatching {
                 val window = activity.window
                 WindowCompat.setDecorFitsSystemWindows(window, false)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val lp = window.attributes
+                    val cutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                    if (lp.layoutInDisplayCutoutMode != cutoutMode) {
+                        lp.layoutInDisplayCutoutMode = cutoutMode
+                        window.attributes = lp
+                    }
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     val lp = window.attributes
                     if (lp.layoutInDisplayCutoutMode != WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES) {
                         lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -746,8 +807,12 @@ object KukuWindowInsetsBridge {
                 }
             }
             ViewCompat.setOnApplyWindowInsetsListener(webView) { v, insets ->
+                updateSystemGestureInsets(insets)
                 val density = v.resources.displayMetrics.density.coerceAtLeast(1f)
                 pushInsetsToJs(webView, density, insets)
+                runCatching {
+                    applyStoredGestureExclusionOnUiThread(webView, latestExclusionRectDp)
+                }
                 insets
             }
             if (isNewWebView) {
@@ -801,8 +866,12 @@ object KukuWindowInsetsBridge {
             ViewCompat.requestApplyInsets(webView)
             val cur = ViewCompat.getRootWindowInsets(webView)
             if (cur != null) {
+                updateSystemGestureInsets(cur)
                 val density = webView.resources.displayMetrics.density.coerceAtLeast(1f)
                 pushInsetsToJs(webView, density, cur)
+                runCatching {
+                    applyStoredGestureExclusionOnUiThread(webView, latestExclusionRectDp)
+                }
             } else {
                 val phys = readPhysicalDisplayMetrics(webView)
                 webView.evaluateJavascript(buildPhysicalScreenJsAssign(phys), null)
@@ -999,9 +1068,15 @@ object KukuWindowInsetsBridge {
         activity.runOnUiThread {
             applyImmersiveStateOnUiThread(activity, immersive)
             attachedWebView?.let { wv ->
+                runCatching {
+                    applyStoredGestureExclusionOnUiThread(wv, latestExclusionRectDp)
+                }
                 refreshInsets(wv)
                 wv.postDelayed({
                     if (wv.isAttachedToWindow) {
+                        runCatching {
+                            applyStoredGestureExclusionOnUiThread(wv, latestExclusionRectDp)
+                        }
                         refreshInsets(wv)
                     }
                 }, 180L)
@@ -1020,7 +1095,14 @@ object KukuWindowInsetsBridge {
         runCatching {
             val window = activity.window
             WindowCompat.setDecorFitsSystemWindows(window, false)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val lp = window.attributes
+                val cutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                if (lp.layoutInDisplayCutoutMode != cutoutMode) {
+                    lp.layoutInDisplayCutoutMode = cutoutMode
+                    window.attributes = lp
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val lp = window.attributes
                 val cutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
                 if (lp.layoutInDisplayCutoutMode != cutoutMode) {
@@ -1041,6 +1123,9 @@ object KukuWindowInsetsBridge {
                 }
             }
             attachedWebView?.let { wv ->
+                runCatching {
+                    applyStoredGestureExclusionOnUiThread(wv, latestExclusionRectDp)
+                }
                 ViewCompat.requestApplyInsets(wv)
             }
         }

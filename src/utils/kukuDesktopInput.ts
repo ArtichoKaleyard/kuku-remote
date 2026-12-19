@@ -610,6 +610,34 @@ export function autoPanForCursor(
   return panX === vp.panX && panY === vp.panY ? vp : { zoom: vp.zoom, panX, panY };
 }
 
+export function projectStagePointToRemoteNorm(
+  p: { x: number; y: number },
+  width: number,
+  height: number,
+  vp: ViewportTransform,
+  clamp: boolean,
+  edgeSnapPx = 14
+): { x: number; y: number } | null {
+  const safeW = Math.max(1, width);
+  const safeH = Math.max(1, height);
+  const zoom = Math.max(0.01, vp.zoom);
+  const rawX = 0.5 + (p.x / safeW - 0.5) / zoom - vp.panX;
+  const rawY = 0.5 + (p.y / safeH - 0.5) / zoom - vp.panY;
+  if (!clamp) {
+    const overX =
+      rawX < 0 ? -rawX * safeW * zoom : rawX > 1 ? (rawX - 1) * safeW * zoom : 0;
+    const overY =
+      rawY < 0 ? -rawY * safeH * zoom : rawY > 1 ? (rawY - 1) * safeH * zoom : 0;
+    if (overX > edgeSnapPx + 1e-6 || overY > edgeSnapPx + 1e-6) {
+      return null;
+    }
+  }
+  return {
+    x: Math.min(1, Math.max(0, rawX)),
+    y: Math.min(1, Math.max(0, rawY)),
+  };
+}
+
 /**
  * Normalizes browser `WheelEvent` deltas across macOS trackpads (`deltaMode=0`),
  * Windows discrete mouse wheels (`deltaMode=0` 100/120px ticks or `deltaMode=1` lines),

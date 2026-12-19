@@ -825,10 +825,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
           [1366, 768],
           [1280, 720],
         ];
+        const isVirt = Boolean(activeTarget.capabilities.desktop?.is_virtual);
         const merged = [[cw, ch] as [number, number], ...std].filter(
           ([w, h], idx, arr) =>
-            w <= cw &&
-            h <= ch &&
+            (isVirt || (w <= cw && h <= ch)) &&
             arr.findIndex(([x, y]) => x === w && y === h) === idx
         );
         setDisplayModesInfo({
@@ -1123,7 +1123,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     }
   };
 
-  const handleSelectHostDisplayRes = (rawVal: string) => {
+  const handleSelectHostDisplayRes = (rawVal: string, explicitHiDpi?: boolean | null) => {
     if (!activeHost || !activeTarget || switchingDisplayRes) return;
     if (rawVal === "fit_window") {
       if (onRequestDisplayResolution) {
@@ -1160,11 +1160,29 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         return;
       }
     }
+    const selectedMode =
+      rawVal !== "restore"
+        ? matchedModes?.modes.find((m) => m.width === reqW && m.height === reqH)
+        : undefined;
     const reqHiDpi =
       rawVal === "restore"
         ? null
+        : explicitHiDpi !== undefined
+        ? hostSupportsHiDpi
+          ? explicitHiDpi
+          : null
+        : hiDpiOverride !== undefined && hiDpiOverride !== null
+        ? hostSupportsHiDpi
+          ? hiDpiOverride
+          : null
         : hostSupportsHiDpi
-        ? hiDpiOverride ?? (effectiveHiDpiEnabled ? true : null)
+        ? selectedMode?.has_hi_dpi === false && selectedMode?.has_lo_dpi !== false
+          ? false
+          : selectedMode?.has_hi_dpi === true && selectedMode?.has_lo_dpi === false
+          ? true
+          : effectiveHiDpiEnabled
+          ? true
+          : null
         : null;
     if (onRequestDisplayResolution) {
       const orig = matchedModes?.original ?? activeTarget.resolution;
@@ -2679,6 +2697,37 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             + 4K
                           </Button>
                         </div>
+                        {activeTarget?.capabilities.desktop?.is_virtual && (
+                          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 5, marginTop: 4 }}>
+                            {([
+                              { w: 1920, h: 1080, label: "1080p" },
+                              { w: 2560, h: 1440, label: "2K" },
+                              { w: 3840, h: 2160, label: "4K" },
+                            ] as const).map((preset) => {
+                              const curRes = matchedModes?.current ?? activeTarget.resolution;
+                              const isCur = curRes[0] === preset.w && curRes[1] === preset.h;
+                              return (
+                                <Button
+                                  key={preset.label}
+                                  variant={isCur ? "default" : "outline"}
+                                  size="sm"
+                                  type="button"
+                                  className={`kr-btn${isCur ? " primary" : ""}`}
+                                  disabled={virtualDispBusy || switchingDisplayRes}
+                                  style={{ height: 26, minHeight: 26, padding: "0 6px", fontSize: 11 }}
+                                  onClick={() =>
+                                    handleSelectHostDisplayRes(
+                                      `${preset.w}x${preset.h}`,
+                                      virtualDispHiDpi && preset.w < 3840 ? undefined : false
+                                    )
+                                  }
+                                >
+                                  {preset.label}
+                                </Button>
+                              );
+                            })}
+                          </div>
+                        )}
                       </>
                     )}
                     <div className="kr-pro-divider" />

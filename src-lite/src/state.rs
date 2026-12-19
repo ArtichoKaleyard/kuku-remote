@@ -140,6 +140,11 @@ pub enum LiteMsg {
         target_id: String,
         result: Result<String, String>,
     },
+    RemoteVirtualDisplayUpdated {
+        host_id: String,
+        created: bool,
+        result: Result<Vec<kuku_proto::RemoteTargetSummary>, String>,
+    },
     PivCard(PivDetectedCardView),
     PivStatusUpdated(PivRuntimeStatusView),
     PivUnlocked(Result<PivRuntimeStatusView, String>),

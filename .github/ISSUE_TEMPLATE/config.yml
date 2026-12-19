@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: KuKu-GFX 实验性公测集中反馈帖（中文 #63）
+    url: https://github.com/kukuvm/kuku-remote/issues/63
+    about: 集中收集 KuKu-GFX 全端类 Windows RDP 锐利画面、流畅度与低带宽测试反馈
+  - name: KuKu-GFX Experimental Feedback Thread (English #64)
+    url: https://github.com/kukuvm/kuku-remote/issues/64
+    about: Share cross-platform KuKu-GFX sharpness, smoothness, and bandwidth benchmarks

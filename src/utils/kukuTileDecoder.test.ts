@@ -323,4 +323,48 @@ void describe("kukuTileDecoder", () => {
     assert.equal(dec.isWasmAccelerated(), false);
     assert.equal(disposedCount, 1);
   });
+
+  void it("auto-attaches WASM accelerator when registerWasmFactory resolves after requestWasmAcceleration", async () => {
+    KukuTileDecoder.registerWasmFactory(null);
+    const dec = new KukuTileDecoder();
+    let calls = 0;
+    const fakeRgba = new Uint8ClampedArray(64 * 64 * 4).fill(42);
+    const fakeU8 = new Uint8Array(fakeRgba.buffer);
+
+    try {
+      // Simulate session requesting WASM acceleration before dynamic import finishes.
+      dec.requestWasmAcceleration();
+      assert.equal(dec.isWasmAccelerated(), false);
+
+      KukuTileDecoder.registerWasmFactory(async () => ({
+        decode: () => {
+          calls++;
+          return {
+            width: 64,
+            height: 64,
+            mode: 0,
+            hasAlpha: false,
+            compressed: false,
+            rgba: fakeRgba,
+            rgbaU8: fakeU8,
+          };
+        },
+        dispose: () => {},
+      }));
+
+      // Flush microtask queue so the registered factory promise resolves.
+      await new Promise<void>((resolve) => queueMicrotask(() => resolve()));
+      await new Promise<void>((resolve) => queueMicrotask(() => resolve()));
+
+      assert.equal(dec.isWasmAccelerated(), true);
+      const out = dec.decode(new Uint8Array([0b00_000_0_0_1, 1, 2, 3]));
+      assert.ok(out !== null);
+      assert.equal(calls, 1);
+      assert.equal(out.rgba, fakeRgba);
+      assert.equal(out.rgbaU8, fakeU8);
+    } finally {
+      dec.dispose();
+      KukuTileDecoder.registerWasmFactory(null);
+    }
+  });
 });

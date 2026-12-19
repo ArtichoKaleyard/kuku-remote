@@ -2512,6 +2512,10 @@ fn notify_windows_webview_position_changed(window: &tauri::Window) {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[cfg(target_os = "windows")]
+static PRELOGIN_TAKEOVER_ON_BOOT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub fn run() {
     kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
     kuku_proto::register_native_release_key(env!("KUKU_DERIVED_RELEASE_KEY"));
@@ -2916,6 +2920,15 @@ pub fn run() {
                 );
                 #[cfg(target_os = "windows")]
                 {
+                    // Yield the pre-login agent BEFORE spawning `win-uac-svc-ensure` or creating
+                    // `RemoteAppState` so refreshed cloud tokens / authority pubkeys / trusted
+                    // controllers sync back to user_data_dir before either reads disk.
+                    if !is_crash_dialog
+                        && !kuku_remote::portable::is_portable_mode()
+                        && win_service::notify_prelogin_agent_yield_on_windows()
+                    {
+                        PRELOGIN_TAKEOVER_ON_BOOT.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                     let svc_boot_dir = boot_data_dir.clone();
                     let _ = kuku_remote_backend::thread_guard::spawn_guarded_once(
                         "win-uac-svc-ensure",
@@ -3227,6 +3240,12 @@ pub fn run() {
             }
 
             let state = RemoteAppState::with_data_dir(data_dir);
+            #[cfg(target_os = "windows")]
+            if PRELOGIN_TAKEOVER_ON_BOOT.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                state
+                    .startup_handoff_armed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             mcp::sync_mcp_gateway_enabled_from_disk(&state.data_dir);
             let tauri_ui_port: Arc<dyn ui_port::UiPort> = Arc::new(TauriUiPort {
                 app: app.handle().clone(),
@@ -3457,10 +3476,6 @@ pub fn run() {
             app.manage(state);
             // Bind KRP 17582 and `/v1/signal` BEFORE initializing MCP HTTP, tray, or heavy WebView2
             // windows so `--handoff` restarts reach session readiness in <250ms.
-            #[cfg(target_os = "windows")]
-            if !is_crash_dialog && !cli_loginwindow_agent && !kuku_remote::portable::is_portable_mode() {
-                win_service::notify_prelogin_agent_yield_on_windows();
-            }
             if let Some(st) = app.try_state::<RemoteAppState>() {
                 if cli_loginwindow_agent {
                     commands::force_start_loginwindow_hosting(&st);

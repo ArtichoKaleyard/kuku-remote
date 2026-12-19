@@ -29,6 +29,8 @@ export interface DecodedTileInfo {
   compressed: boolean;
   /** View into the decoder's reusable RGBA8 buffer (`width * height * 4` bytes). */
   rgba: Uint8ClampedArray;
+  /** Optional `Uint8Array` alias over the same decoded bytes to avoid per-tile WebGL2 wrapper allocations. */
+  rgbaU8?: Uint8Array;
 }
 
 export interface MoveRectOp {
@@ -203,17 +205,30 @@ export interface ExternalWasmTileDecoder {
  */
 export class KukuTileDecoder {
   private static wasmFactory: (() => Promise<ExternalWasmTileDecoder | null>) | null = null;
+  private static readonly pendingWasmWaiters = new Set<KukuTileDecoder>();
 
   public static registerWasmFactory(
     factory: (() => Promise<ExternalWasmTileDecoder | null>) | null
   ): void {
     KukuTileDecoder.wasmFactory = factory;
+    if (factory !== null && KukuTileDecoder.pendingWasmWaiters.size > 0) {
+      const waiters = Array.from(KukuTileDecoder.pendingWasmWaiters);
+      KukuTileDecoder.pendingWasmWaiters.clear();
+      for (const waiter of waiters) {
+        if (!waiter.disposed) {
+          waiter.requestWasmAcceleration();
+        }
+      }
+    }
   }
 
   private readonly decompBuf = new Uint8Array(65535);
   private readonly lut = new Uint32Array(256);
   private readonly qoiIndex = new Uint32Array(64);
   private readonly rgbaBuf = new Uint8ClampedArray(MAX_TILE_PIXELS * 4);
+  private readonly rgbaU8 = new Uint8Array(this.rgbaBuf.buffer);
+  private readonly rgba64Clamped = this.rgbaBuf.subarray(0, 64 * 64 * 4);
+  private readonly rgba64U8 = this.rgbaU8.subarray(0, 64 * 64 * 4);
   private readonly rgbaU32 = new Uint32Array(this.rgbaBuf.buffer);
   private wasmAccel: ExternalWasmTileDecoder | null = null;
   private wasmLoading = false;
@@ -224,6 +239,7 @@ export class KukuTileDecoder {
       accel.dispose();
       return;
     }
+    KukuTileDecoder.pendingWasmWaiters.delete(this);
     this.wasmAccel?.dispose();
     this.wasmAccel = accel;
   }
@@ -231,7 +247,11 @@ export class KukuTileDecoder {
   public requestWasmAcceleration(): void {
     if (this.disposed || this.wasmAccel || this.wasmLoading) return;
     const factory = KukuTileDecoder.wasmFactory;
-    if (!factory) return;
+    if (!factory) {
+      KukuTileDecoder.pendingWasmWaiters.add(this);
+      return;
+    }
+    KukuTileDecoder.pendingWasmWaiters.delete(this);
     this.wasmLoading = true;
     void factory()
       .then((accel) => {
@@ -252,6 +272,7 @@ export class KukuTileDecoder {
 
   public dispose(): void {
     this.disposed = true;
+    KukuTileDecoder.pendingWasmWaiters.delete(this);
     this.wasmAccel?.dispose();
     this.wasmAccel = null;
   }
@@ -377,13 +398,15 @@ export class KukuTileDecoder {
       }
     }
 
+    const byteLen = count * 4;
     return {
       width,
       height,
       mode: mode as KukuTileMode,
       hasAlpha,
       compressed,
-      rgba: this.rgbaBuf.subarray(0, count * 4),
+      rgba: byteLen === 16384 ? this.rgba64Clamped : this.rgbaBuf.subarray(0, byteLen),
+      rgbaU8: byteLen === 16384 ? this.rgba64U8 : this.rgbaU8.subarray(0, byteLen),
     };
   }
 

@@ -11,8 +11,8 @@ body:
     id: version
     attributes:
       label: App Version / 客户端版本号
-      description: 4-segment build version shown in Settings -> About (e.g. 0.1.8.0040)
-      placeholder: "0.1.8.xxxx"
+      description: 4-segment build version shown in Settings -> About (e.g. 0.1.9.019)
+      placeholder: "0.1.9.xxx"
     validations:
       required: true
   - type: dropdown
@@ -21,11 +21,16 @@ body:
       label: Controller Platform / 主控端系统
       options:
         - Windows 10/11 (x64)
+        - Windows 7/8/10/11 (KuKu Remote Lite)
         - macOS (Apple Silicon)
+        - macOS (Intel x64)
+        - macOS 11+ (KuKu Remote Lite)
         - Linux Desktop
+        - Linux Desktop (KuKu Remote Lite)
         - Android (full / controller)
         - iOS / iPadOS
         - HarmonyOS NEXT
+        - Web Client (web-remote / Browser)
     validations:
       required: true
   - type: dropdown
@@ -34,10 +39,15 @@ body:
       label: Host Target / 被控端类型
       options:
         - Windows Desktop
+        - Windows Desktop (KuKu Remote Lite)
         - macOS Desktop
+        - macOS Desktop (KuKu Remote Lite)
         - Linux Desktop
+        - Linux Desktop (KuKu Remote Lite)
         - Linux Headless Server (kuku-remote-agent)
         - Android Phone (full / agent)
+        - iOS / iPadOS (ReplayKit)
+        - HarmonyOS NEXT / PC
         - KuKuVM Android Instance
         - N/A (Local UI issue)
     validations:

@@ -321,31 +321,71 @@ export class KukuWebWasmKernel {
     const inPtr = this.exp.wasm_alloc(inCap) >>> 0;
     let disposed = false;
     const exp = this.exp;
+    let cachedBuf: ArrayBuffer | null = null;
+    let cachedInView: Uint8Array | null = null;
+    let cachedOutPtr = exp.krp_tile_output_ptr!(decId) >>> 0;
+    let cachedOut64Clamped: Uint8ClampedArray | null = null;
+    let cachedOut64U8: Uint8Array | null = null;
+
+    const ensureMemoryViews = (buf: ArrayBuffer): void => {
+      if (buf !== cachedBuf || !cachedInView || cachedOutPtr === 0) {
+        cachedBuf = buf;
+        cachedInView = new Uint8Array(buf, inPtr, inCap);
+        cachedOutPtr = exp.krp_tile_output_ptr!(decId) >>> 0;
+        if (cachedOutPtr !== 0 && cachedOutPtr + 16384 <= buf.byteLength) {
+          cachedOut64Clamped = new Uint8ClampedArray(buf, cachedOutPtr, 16384);
+          cachedOut64U8 = new Uint8Array(buf, cachedOutPtr, 16384);
+        } else {
+          cachedOut64Clamped = null;
+          cachedOut64U8 = null;
+        }
+      }
+    };
 
     return {
       decode: (src: Uint8Array) => {
         if (disposed || src.byteLength === 0 || src.byteLength > inCap) return null;
-        new Uint8Array(exp.memory.buffer).set(src, inPtr);
+        const buf = exp.memory.buffer;
+        ensureMemoryViews(buf);
+        if (!cachedInView || cachedOutPtr === 0) return null;
+        cachedInView.set(src, 0);
         const byteLen = exp.krp_tile_decode_rgba!(decId, inPtr, src.byteLength) >>> 0;
         if (byteLen === 0) return null;
         const flags = src[0];
         const dims = exp.krp_tile_last_dims!(decId) >>> 0;
         const width = dims & 0xffff;
         const height = dims >>> 16;
-        const outPtr = exp.krp_tile_output_ptr!(decId) >>> 0;
-        if (width === 0 || height === 0 || outPtr === 0) return null;
+        if (width === 0 || height === 0) return null;
+        const postBuf = exp.memory.buffer;
+        if (postBuf !== cachedBuf) {
+          ensureMemoryViews(postBuf);
+          if (cachedOutPtr === 0) return null;
+        }
+        const rgba =
+          byteLen === 16384 && cachedOut64Clamped
+            ? cachedOut64Clamped
+            : new Uint8ClampedArray(postBuf, cachedOutPtr, byteLen);
+        const rgbaU8 =
+          byteLen === 16384 && cachedOut64U8
+            ? cachedOut64U8
+            : new Uint8Array(postBuf, cachedOutPtr, byteLen);
         return {
           width,
           height,
           mode: ((flags >>> 3) & 0x07) as KukuTileMode,
           hasAlpha: (flags & 0x04) !== 0,
           compressed: (flags & 0x02) !== 0,
-          rgba: new Uint8ClampedArray(exp.memory.buffer, outPtr, byteLen),
+          rgba,
+          rgbaU8,
         };
       },
       dispose: () => {
         if (disposed) return;
         disposed = true;
+        cachedBuf = null;
+        cachedInView = null;
+        cachedOut64Clamped = null;
+        cachedOut64U8 = null;
         exp.wasm_free(inPtr, inCap);
         exp.krp_tile_decoder_destroy!(decId);
       },

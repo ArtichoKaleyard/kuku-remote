@@ -35,7 +35,11 @@ fn copy_host_profile_files(src_dir: &Path, dst_dir: &Path) {
         if fname == SOURCE_USER_DIR_FILE || fname == "wake.signal" || fname == "prelogin_yield.signal" {
             continue;
         }
-        if fname.ends_with(".json") || fname.ends_with(".txt") || fname.ends_with(".key") {
+        if fname.ends_with(".json")
+            || fname.ends_with(".txt")
+            || fname.ends_with(".key")
+            || fname.ends_with(".enc")
+        {
             let _ = fs::copy(&p, dst_dir.join(fname));
         }
     }
@@ -106,20 +110,29 @@ pub fn clear_system_host_cloud_session(user_data_dir: &Path) {
 }
 
 pub fn sync_cloud_session_back_to_user_dir(sys_dir: &Path) {
-    #[cfg(not(feature = "cloud"))]
-    {
-        let _ = sys_dir;
+    let src_marker = sys_dir.join(SOURCE_USER_DIR_FILE);
+    let Ok(raw) = fs::read_to_string(&src_marker) else {
+        return;
+    };
+    let user_dir = PathBuf::from(raw.trim());
+    if !user_dir.is_dir() || user_dir == sys_dir {
+        return;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if let Ok(sys_vault) = kuku_remote::e2ee::TrustedControllerVault::load_or_create(sys_dir) {
+        let sys_trusted = sys_vault.list_active(now_ms);
+        if !sys_trusted.is_empty()
+            && let Ok(user_vault) =
+                kuku_remote::e2ee::TrustedControllerVault::load_or_create(&user_dir)
+        {
+            let _ = user_vault.merge_entries(&sys_trusted, now_ms);
+        }
     }
     #[cfg(feature = "cloud")]
     {
-        let src_marker = sys_dir.join(SOURCE_USER_DIR_FILE);
-        let Ok(raw) = fs::read_to_string(&src_marker) else {
-            return;
-        };
-        let user_dir = PathBuf::from(raw.trim());
-        if !user_dir.is_dir() || user_dir == sys_dir {
-            return;
-        }
         let Some(sys_sess) = kuku_remote::load_cloud_session(sys_dir) else {
             return;
         };
@@ -132,7 +145,7 @@ pub fn sync_cloud_session_back_to_user_dir(sys_dir: &Path) {
         if user_sess.lease.user_id != sys_sess.lease.user_id {
             return;
         }
-        for fname in ["cloud_session.json", "account.json"] {
+        for fname in ["cloud_session.json", "account.json", "cloud_authority_pubkey.txt"] {
             let from = sys_dir.join(fname);
             if from.is_file() {
                 let _ = fs::copy(&from, user_dir.join(fname));
@@ -168,22 +181,29 @@ pub fn uninstall_windows_prelogin_service() -> Result<WindowsPreloginStatus, Str
 pub(crate) const HANDOFF_DIR: &str = r"C:\Users\Public\KuKuRemote";
 
 #[cfg(target_os = "windows")]
-pub fn notify_prelogin_agent_yield_on_windows() {
+pub fn notify_prelogin_agent_yield_on_windows() -> bool {
     let dir = PathBuf::from(HANDOFF_DIR);
     let prelogin_flag = dir.join("prelogin_listening.flag");
     if !prelogin_flag.exists() {
-        return;
+        return false;
     }
     let _ = fs::create_dir_all(&dir);
     let yield_flag = dir.join("user_session_yield.flag");
     let _ = fs::write(&yield_flag, b"yield");
-    for _ in 0..160 {
+    let mut yielded = false;
+    for _ in 0..400 {
         if !prelogin_flag.exists() {
+            yielded = true;
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(15));
     }
-    let _ = fs::remove_file(&yield_flag);
+    // Only clear `yield_flag` once `--loginwindow-agent` has actually released listeners and
+    // removed `prelogin_listening.flag`, avoiding split-brain if teardown took longer than 6s.
+    if yielded {
+        let _ = fs::remove_file(&yield_flag);
+    }
+    true
 }
 
 #[cfg(target_os = "windows")]
@@ -951,7 +971,9 @@ pub fn run_headless_loginwindow_agent() {
                     kuku_remote::cloud::set_host_power_suspended(false);
                 }
 
-                // Re-sync LAN addresses & Cloud Mesh when Ethernet/Wi-Fi finishes DHCP after reboot
+                // Re-sync LAN addresses & Cloud Mesh when Ethernet/Wi-Fi finishes DHCP after reboot.
+                // Cancel in-flight HTTP refresh immediately if `yield_flag` appears so login handoff
+                // never stalls behind a slow token refresh.
                 if tick.is_multiple_of(100) {
                     #[cfg(feature = "role-agent")]
                     {
@@ -960,15 +982,37 @@ pub fn run_headless_loginwindow_agent() {
                             state.agent_backend.krp_port() == 0 || cur_addrs != last_lan_addrs;
                         if need_rebind {
                             last_lan_addrs = cur_addrs;
-                            let _ = refresh_headless_session_if_needed(&state).await;
+                            let yield_watch = yield_flag.clone();
+                            let refreshed = tokio::select! {
+                                res = refresh_headless_session_if_needed(&state) => Some(res),
+                                _ = async move {
+                                    while !yield_watch.exists() {
+                                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                    }
+                                } => None,
+                            };
+                            if refreshed.is_none() || yield_flag.exists() {
+                                break;
+                            }
                             crate::ops::force_start_loginwindow_hosting(&state);
                         }
                     }
                 }
-                if tick.is_multiple_of(750)
-                    && refresh_headless_session_if_needed(&state).await
-                {
-                    crate::ops::force_start_loginwindow_hosting(&state);
+                if tick.is_multiple_of(750) {
+                    let yield_watch = yield_flag.clone();
+                    let refreshed = tokio::select! {
+                        res = refresh_headless_session_if_needed(&state) => Some(res),
+                        _ = async move {
+                            while !yield_watch.exists() {
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            }
+                        } => None,
+                    };
+                    match refreshed {
+                        None => break,
+                        Some(true) => crate::ops::force_start_loginwindow_hosting(&state),
+                        Some(false) => {}
+                    }
                 }
             }
 
@@ -986,6 +1030,9 @@ pub fn run_headless_loginwindow_agent() {
             state
                 .agent_backend
                 .yield_for_session_takeover("user_session_takeover");
+            // Give TCP 17582 / WS sockets a brief window to finish releasing before signaling
+            // the user-session host that takeover can bind immediately.
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
             let _ = fs::remove_file(&listening_flag);
             let _ = fs::remove_file(&yield_flag);
         });
@@ -1694,7 +1741,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
         let mut worker_fast_exit_streak: u32 = 0;
         let mut worker_next_spawn_at: Option<std::time::Instant> = None;
         let mut uac_helper_proc: Option<(HANDLE, u32, u32)> = None;
-        let mut logged_in_ticks: u32 = 0;
+        let mut logged_in_since: Option<std::time::Instant> = None;
 
         while !SERVICE_STOP_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
             process_pending_system_ota_rollback_request(&handoff);
@@ -1742,7 +1789,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
             if console_sid != 0 && console_sid != 0xFFFF_FFFF {
                 user_logged_in = is_console_session_user_logged_in(console_sid);
                 if !user_logged_in {
-                    logged_in_ticks = 0;
+                    logged_in_since = None;
                     if let Some((h, _, _)) = uac_helper_proc.take() {
                         unsafe {
                             let _ = TerminateProcess(h, 0);
@@ -1845,13 +1892,29 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                     worker_fast_exit_streak = 0;
                     worker_next_spawn_at = None;
                     if worker_proc.is_some() {
-                        // Keep `--loginwindow-agent` streaming seamlessly across the Windows 11
-                        // "Welcome" (`欢迎`) profile initialization phase until the user-session
-                        // `kuku-remote-app.exe --autostart` signals `user_session_yield.flag` (with a
-                        // ~60s hard safety ceiling so SYSTEM worker never lingers if autostart is off
-                        // while avoiding premature teardown during slow Windows 11 profile/startup init.
-                        logged_in_ticks = logged_in_ticks.saturating_add(1);
-                        if yield_flag.exists() || logged_in_ticks >= 135 {
+                        // Keep `--loginwindow-agent` streaming seamlessly across Windows 11
+                        // "Welcome" (`欢迎`) profile initialization until the user-session host
+                        // signals `user_session_yield.flag`. Only force-retire after 60s wall-clock
+                        // IF a user-session host process actually exists — never kill pre-login
+                        // into permanent offline when autostart is disabled or delayed.
+                        let login_elapsed = *logged_in_since.get_or_insert_with(std::time::Instant::now);
+                        let mut excluded_pids = Vec::with_capacity(4);
+                        excluded_pids.push(std::process::id());
+                        if let Some((_, _, wpid)) = worker_proc {
+                            excluded_pids.push(wpid);
+                        }
+                        let active_uac_wpid =
+                            ACTIVE_UAC_WORKER_PID.load(std::sync::atomic::Ordering::Acquire);
+                        if active_uac_wpid != 0 {
+                            excluded_pids.push(active_uac_wpid);
+                        }
+                        let should_yield = yield_flag.exists()
+                            || (login_elapsed.elapsed() >= std::time::Duration::from_secs(60)
+                                && should_suppress_loginwindow_agent_for_user_session(
+                                    console_sid,
+                                    &excluded_pids,
+                                ));
+                        if should_yield {
                             let _ = fs::write(&yield_flag, b"user_logged_in");
                             sync_cloud_session_back_to_user_dir(&sys_dir);
                             if let Some((h, _, _)) = worker_proc.take() {
@@ -1865,6 +1928,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                                 let _ = fs::remove_file(&listening_flag);
                                 let _ = fs::remove_file(&yield_flag);
                             }
+                            logged_in_since = None;
                         }
                     }
                     // Keep the zero-GUI, loopback-only SYSTEM `--uac-helper` alive inside the active

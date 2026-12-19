@@ -258,6 +258,11 @@ unsafe extern "C" {
     fn kuku_macos_capture_notify_display_resized(display_id: u32);
     fn kuku_macos_copy_all_display_modes(display_id: u32) -> *const c_void;
     fn kuku_macos_is_virtual_display(display_id: u32) -> i32;
+    fn kuku_macos_get_virtual_display_max_bounds(
+        display_id: u32,
+        out_max_w: *mut u32,
+        out_max_h: *mut u32,
+    ) -> i32;
     fn kuku_macos_update_virtual_display_hidpi(
         display_id: u32,
         width: u32,
@@ -467,6 +472,11 @@ fn ensure_headless_virtual_display_inner(allow_when_online_asleep: bool) -> bool
     let rc = unsafe { kuku_macos_create_virtual_display(1920, 1080, 60, 0, name_ptr, &mut out_did) };
     if rc == 0 && out_did != 0 {
         MAC_AUTO_HEADLESS_DISPLAY_ID.store(out_did, std::sync::atomic::Ordering::Release);
+        let vbase_lock = MAC_VIRTUAL_BASE_SIZES
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Ok(mut g) = vbase_lock.lock() {
+            g.insert(out_did, (1920, 1080));
+        }
         invalidate_monitor_topology_cache();
         kuku_proto::record_diag(
             kuku_proto::DiagLevel::Info,
@@ -583,6 +593,41 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
     out
 }
 
+fn compute_virtual_display_initial_dims(
+    width: u32,
+    height: u32,
+    hi_dpi: bool,
+    scale_percent: Option<u32>,
+) -> (u32, u32, u32, u32, bool) {
+    let base_w = width.clamp(800, 3840) & !1;
+    let base_h = height.clamp(600, 2160) & !1;
+    if let Some(pct) = scale_percent {
+        let p = pct.clamp(100, 300);
+        let init_w = ((base_w * 100 / p) & !1).clamp(800, 3840);
+        let init_h = ((base_h * 100 / p) & !1).clamp(600, 2160);
+        (base_w, base_h, init_w, init_h, p > 100)
+    } else if hi_dpi && (base_w >= 2000 || base_h >= 1200) {
+        // Avoid requesting 2x backing above 4K (e.g. 3840x2160 @ 2x -> 6K VRAM blowup):
+        // start at 1920x1080 @ 2x (exact 3840x2160 Retina physical backing).
+        let init_w = (base_w / 2) & !1;
+        let init_h = (base_h / 2) & !1;
+        (base_w, base_h, init_w.max(800), init_h.max(600), true)
+    } else {
+        (base_w, base_h, base_w, base_h, hi_dpi)
+    }
+}
+
+fn query_virtual_display_max_bounds(did: u32) -> Option<(u32, u32)> {
+    let mut mw = 0u32;
+    let mut mh = 0u32;
+    let rc = unsafe { kuku_macos_get_virtual_display_max_bounds(did, &mut mw, &mut mh) };
+    if rc == 0 && mw >= 800 && mh >= 600 {
+        Some((mw, mh))
+    } else {
+        None
+    }
+}
+
 pub fn create_virtual_display(
     width: u32,
     height: u32,
@@ -596,14 +641,13 @@ pub fn create_virtual_display(
         .filter(|s| !s.is_empty())
         .and_then(|s| std::ffi::CString::new(s).ok());
     let name_ptr = cname.as_ref().map_or(ptr::null(), |c| c.as_ptr());
-    let eff_hi_dpi = scale_percent.map(|p| p > 100).unwrap_or(hi_dpi);
-    let base_w = width.clamp(800, 3840);
-    let base_h = height.clamp(600, 2160);
+    let (base_w, base_h, init_w, init_h, eff_hi_dpi) =
+        compute_virtual_display_initial_dims(width, height, hi_dpi, scale_percent);
     let mut out_did = 0u32;
     let rc = unsafe {
         kuku_macos_create_virtual_display(
-            base_w,
-            base_h,
+            init_w,
+            init_h,
             refresh_rate.clamp(30, 144),
             if eff_hi_dpi { 1 } else { 0 },
             name_ptr,
@@ -621,12 +665,10 @@ pub fn create_virtual_display(
             let mons = list_monitors();
             if let Some(created_mon) = mons.iter().find(|m| m.native_id == u64::from(out_did)) {
                 if let Some(pct) = scale_percent {
-                    let target_w = ((base_w * 100 / pct.clamp(100, 300)) & !1).clamp(800, 3840);
-                    let target_h = ((base_h * 100 / pct.clamp(100, 300)) & !1).clamp(600, 2160);
                     let _ = set_monitor_display_resolution(
                         created_mon,
-                        target_w,
-                        target_h,
+                        init_w,
+                        init_h,
                         Some(pct > 100),
                         false,
                         Some(pct),
@@ -635,16 +677,11 @@ pub fn create_virtual_display(
                 } else if hi_dpi {
                     // Explicitly engage the `2x` Retina HiDPI CGDisplayMode immediately on creation
                     // (for 2K `2560x1440` / 4K `3840x2160` requests with HiDPI ON, `1280x720 @ 2x` /
-                    // `1920x1080 @ 2x` delivers exact physical Retina pixels instead of 5K `5120x2880`).
-                    let (target_logical_w, target_logical_h) = if width >= 2000 || height >= 1200 {
-                        ((width / 2) & !1, (height / 2) & !1)
-                    } else {
-                        (base_w, base_h)
-                    };
+                    // `1920x1080 @ 2x` delivers exact physical Retina pixels instead of 5K/6K).
                     let _ = set_monitor_display_resolution(
                         created_mon,
-                        target_logical_w,
-                        target_logical_h,
+                        init_w,
+                        init_h,
                         Some(true),
                         false,
                         None,
@@ -846,6 +883,7 @@ fn compute_macos_scale_catalog(
     modes: &[MacDisplayModeSpec],
     is_virtual: bool,
     virtual_base: Option<(u32, u32)>,
+    virtual_max_bounds: Option<(u32, u32)>,
 ) -> MacScaleCatalog {
     if is_virtual {
         let base = virtual_base.unwrap_or_else(|| {
@@ -855,6 +893,7 @@ fn compute_macos_scale_catalog(
                 (cur.width, cur.height)
             }
         });
+        let (max_w, max_h) = virtual_max_bounds.unwrap_or((6144, 3456));
         let mut options: Vec<MacScaleOption> = Vec::new();
         let mut seen: Vec<(u32, u32, bool)> = Vec::new();
         for &pct in &MAC_SYSTEM_SCALE_STEPS {
@@ -863,7 +902,7 @@ fn compute_macos_scale_catalog(
             let hi_dpi = pct > 100;
             if lw >= 800
                 && lh >= 600
-                && (!hi_dpi || (lw * 2 <= 6144 && lh * 2 <= 3456))
+                && (!hi_dpi || (lw * 2 <= max_w && lh * 2 <= max_h))
                 && !seen.contains(&(lw, lh, hi_dpi))
             {
                 seen.push((lw, lh, hi_dpi));
@@ -1484,8 +1523,18 @@ pub fn list_monitor_display_modes(
         refresh_rate_milli: 60_000,
         io_flags: 0,
     });
-    let scale_catalog =
-        compute_macos_scale_catalog(cur_spec_for_scale, &raw_specs, monitor.is_virtual, virtual_base);
+    let virtual_max_bounds = if monitor.is_virtual {
+        query_virtual_display_max_bounds(did)
+    } else {
+        None
+    };
+    let scale_catalog = compute_macos_scale_catalog(
+        cur_spec_for_scale,
+        &raw_specs,
+        monitor.is_virtual,
+        virtual_base,
+        virtual_max_bounds,
+    );
     let scale_options: Vec<u32> = scale_catalog.options.iter().map(|o| o.percent).collect();
     mode_caps
         .entry(orig)
@@ -1639,7 +1688,18 @@ pub fn set_monitor_display_resolution(
             refresh_rate_milli: 60_000,
             io_flags: 0,
         });
-        let cat = compute_macos_scale_catalog(cur_sp, &pre_specs, monitor.is_virtual, virtual_base);
+        let virt_bounds = if monitor.is_virtual {
+            query_virtual_display_max_bounds(did)
+        } else {
+            None
+        };
+        let cat = compute_macos_scale_catalog(
+            cur_sp,
+            &pre_specs,
+            monitor.is_virtual,
+            virtual_base,
+            virt_bounds,
+        );
         if !monitor.is_virtual && cat.options.len() < 2 {
             return Err(
                 "DISPLAY_SCALE_UNSUPPORTED: 当前物理显示器不支持 macOS 系统缩放倍率调节".into(),
@@ -1742,19 +1802,58 @@ pub fn set_monitor_display_resolution(
         req_h = saved_h;
     }
 
-    // If this is a live `CGVirtualDisplay` and the user explicitly toggled HiDPI ON/OFF,
-    // dynamically update `CGVirtualDisplaySettings` (`setHiDPI:` + `2x` backing modes) in-place!
-    if monitor.is_virtual
-        && let Some(explicit_hi) = eff_hi_dpi
-    {
-        unsafe {
-            let _ = kuku_macos_update_virtual_display_hidpi(
-                did,
-                req_w,
-                req_h,
-                monitor.refresh_rate.clamp(30, 144),
-                i32::from(explicit_hi),
-            );
+    // If this is a live `CGVirtualDisplay`, dynamically update `CGVirtualDisplaySettings` when
+    // HiDPI is explicitly toggled OR when a requested resolution (e.g. Fit-to-Window / 4K) is missing
+    // from current modes or exceeds the current 2x backing limit.
+    let virtual_max_bounds = if monitor.is_virtual {
+        query_virtual_display_max_bounds(did)
+    } else {
+        None
+    };
+    if monitor.is_virtual {
+        let (max_w, max_h) = virtual_max_bounds.unwrap_or((3840, 2160));
+        let mut need_settings_update = eff_hi_dpi.is_some();
+        let mut fallback_hi = cur_mode_spec.is_some_and(|c| c.is_hidpi());
+        if !need_settings_update {
+            let mut has_requested_mode = false;
+            unsafe {
+                let arr = kuku_macos_copy_all_display_modes(did);
+                if !arr.is_null() {
+                    let n = CFArrayGetCount(arr);
+                    for i in 0..n {
+                        let m = CFArrayGetValueAtIndex(arr, i);
+                        if !m.is_null()
+                            && CGDisplayModeIsUsableForDesktopGUI(m)
+                            && let Some(sp) = read_cg_mode_spec(m)
+                            && sp.width == req_w
+                            && sp.height == req_h
+                        {
+                            has_requested_mode = true;
+                            break;
+                        }
+                    }
+                    CFRelease(arr);
+                }
+            }
+            if !has_requested_mode
+                || (fallback_hi && (req_w.saturating_mul(2) > max_w || req_h.saturating_mul(2) > max_h))
+            {
+                need_settings_update = true;
+                fallback_hi =
+                    fallback_hi && req_w.saturating_mul(2) <= max_w && req_h.saturating_mul(2) <= max_h;
+            }
+        }
+        if need_settings_update {
+            let use_hi = eff_hi_dpi.unwrap_or(fallback_hi);
+            unsafe {
+                let _ = kuku_macos_update_virtual_display_hidpi(
+                    did,
+                    req_w,
+                    req_h,
+                    monitor.refresh_rate.clamp(30, 144),
+                    i32::from(use_hi),
+                );
+            }
         }
     }
 
@@ -1812,9 +1911,15 @@ pub fn set_monitor_display_resolution(
         };
         chosen_spec = mode_specs[best_idx];
         applied_scale_percent = if scale_percent.is_some() {
-            compute_macos_scale_catalog(chosen_spec, &mode_specs, monitor.is_virtual, virtual_base)
-                .current_percent
-                .or(scale_percent)
+            compute_macos_scale_catalog(
+                chosen_spec,
+                &mode_specs,
+                monitor.is_virtual,
+                virtual_base,
+                virtual_max_bounds,
+            )
+            .current_percent
+            .or(scale_percent)
         } else {
             None
         };
@@ -1826,6 +1931,19 @@ pub fn set_monitor_display_resolution(
         if let Err(rc) = apply_res {
             rollback_newly_saved();
             return Err(format!("切换分辨率失败 (CGError {rc})"));
+        }
+        if monitor.is_virtual && scale_percent.is_none() && width > 0 && height > 0 {
+            let vbase_lock = MAC_VIRTUAL_BASE_SIZES
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            if let Ok(mut g) = vbase_lock.lock() {
+                g.insert(
+                    did,
+                    (
+                        chosen_spec.pixel_width.max(chosen_spec.width),
+                        chosen_spec.pixel_height.max(chosen_spec.height),
+                    ),
+                );
+            }
         }
         if permanent
             && !monitor.is_virtual
@@ -4637,15 +4755,20 @@ pub fn virtual_display_host_status() -> super::VirtualDisplayHostStatus {
 pub fn prepare_virtual_display_driver(
     activate_now: bool,
 ) -> Result<super::VirtualDisplayHostStatus, String> {
+    prepare_virtual_display_driver_with_preset(activate_now, None, None, None)
+}
+
+pub fn prepare_virtual_display_driver_with_preset(
+    activate_now: bool,
+    width: Option<u32>,
+    height: Option<u32>,
+    hi_dpi: Option<bool>,
+) -> Result<super::VirtualDisplayHostStatus, String> {
     if activate_now {
-        let _ = create_virtual_display(
-            1920,
-            1080,
-            60,
-            false,
-            Some("KuKu Virtual Display"),
-            None,
-        )?;
+        let w = width.unwrap_or(1920).clamp(800, 3840);
+        let h = height.unwrap_or(1080).clamp(600, 2160);
+        let hd = hi_dpi.unwrap_or(false);
+        let _ = create_virtual_display(w, h, 60, hd, Some("KuKu Virtual Display"), None)?;
     } else {
         let _ = ensure_headless_virtual_display_if_needed();
     }
@@ -6045,7 +6168,7 @@ mod macos_host_tests {
             mk(1280, 828, 2560, 1656, 0),
             mk(1024, 663, 2048, 1326, 0),
         ];
-        let mba_cat = compute_macos_scale_catalog(mba_modes[2], &mba_modes, false, None);
+        let mba_cat = compute_macos_scale_catalog(mba_modes[2], &mba_modes, false, None, None);
         assert_eq!(mba_cat.recommended_percent, Some(175));
         assert_eq!(mba_cat.current_percent, Some(175));
         let mba_pcts: Vec<u32> = mba_cat.options.iter().map(|o| o.percent).collect();
@@ -6062,7 +6185,7 @@ mod macos_host_tests {
             mk(1920, 1080, 3840, 2160, K_DISPLAY_MODE_DEFAULT_FLAG),
             mk(1504, 846, 3008, 1692, 0),
         ];
-        let uhd_cat = compute_macos_scale_catalog(uhd_modes[3], &uhd_modes, false, None);
+        let uhd_cat = compute_macos_scale_catalog(uhd_modes[3], &uhd_modes, false, None, None);
         assert_eq!(uhd_cat.recommended_percent, Some(200));
         assert_eq!(uhd_cat.current_percent, Some(200));
         assert_eq!(
@@ -6076,17 +6199,43 @@ mod macos_host_tests {
             mk(1600, 900, 1600, 900, 0),
             mk(1280, 720, 1280, 720, 0),
         ];
-        let lodpi_cat = compute_macos_scale_catalog(lodpi_modes[0], &lodpi_modes, false, None);
+        let lodpi_cat = compute_macos_scale_catalog(lodpi_modes[0], &lodpi_modes, false, None, None);
         assert!(lodpi_cat.options.is_empty());
 
         // 4. Virtual display (`2560x1440` base) -> 100%, 125%, 150% (rec), 175%, 200%, 225%
         let virt_cur = mk(1706, 960, 3412, 1920, 0);
-        let virt_cat = compute_macos_scale_catalog(virt_cur, &[], true, Some((2560, 1440)));
+        let virt_cat = compute_macos_scale_catalog(virt_cur, &[], true, Some((2560, 1440)), None);
         assert_eq!(virt_cat.recommended_percent, Some(150));
         assert_eq!(virt_cat.current_percent, Some(150));
         assert_eq!(
             virt_cat.options.iter().map(|o| o.percent).collect::<Vec<_>>(),
             vec![100, 125, 150, 175, 200, 225]
+        );
+
+        // 5. 4K-bounded virtual display (`3840x2160` maxBounds) excludes HiDPI steps needing >4K backing
+        let virt_4k_cur = mk(1920, 1080, 3840, 2160, 0);
+        let virt_4k_cat = compute_macos_scale_catalog(
+            virt_4k_cur,
+            &[],
+            true,
+            Some((3840, 2160)),
+            Some((3840, 2160)),
+        );
+        assert_eq!(virt_4k_cat.recommended_percent, Some(200));
+        assert_eq!(virt_4k_cat.current_percent, Some(200));
+        assert_eq!(
+            virt_4k_cat.options.iter().map(|o| o.percent).collect::<Vec<_>>(),
+            vec![100, 200, 225, 250, 300]
+        );
+
+        // 6. Initial dims avoid 6K VRAM blowup for 4K HiDPI requests
+        assert_eq!(
+            compute_virtual_display_initial_dims(3840, 2160, true, None),
+            (3840, 2160, 1920, 1080, true)
+        );
+        assert_eq!(
+            compute_virtual_display_initial_dims(3840, 2160, false, None),
+            (3840, 2160, 3840, 2160, false)
         );
     }
 

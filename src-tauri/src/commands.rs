@@ -9519,8 +9519,14 @@ pub async fn prepare_local_virtual_display_driver(
 #[tauri::command]
 pub async fn set_local_virtual_display_active(
     active: bool,
+    width: Option<u32>,
+    height: Option<u32>,
+    hi_dpi: Option<bool>,
 ) -> Result<crate::desktop_host::VirtualDisplayHostStatus, String> {
-    Box::pin(kuku_remote_backend::ops::set_local_virtual_display_active(active)).await
+    Box::pin(kuku_remote_backend::ops::set_local_virtual_display_active_with_preset(
+        active, width, height, hi_dpi,
+    ))
+    .await
 }
 
 #[tauri::command]

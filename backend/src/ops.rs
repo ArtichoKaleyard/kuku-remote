@@ -4652,9 +4652,20 @@ pub async fn prepare_local_virtual_display_driver(
 pub async fn set_local_virtual_display_active(
     active: bool,
 ) -> Result<crate::desktop_host::VirtualDisplayHostStatus, String> {
+    set_local_virtual_display_active_with_preset(active, None, None, None).await
+}
+
+pub async fn set_local_virtual_display_active_with_preset(
+    active: bool,
+    width: Option<u32>,
+    height: Option<u32>,
+    hi_dpi: Option<bool>,
+) -> Result<crate::desktop_host::VirtualDisplayHostStatus, String> {
     tokio::task::spawn_blocking(move || {
         if active {
-            crate::desktop_host::prepare_virtual_display_driver(true)
+            crate::desktop_host::prepare_virtual_display_driver_with_preset(
+                true, width, height, hi_dpi,
+            )
         } else {
             let _ = crate::desktop_host::remove_virtual_display("all");
             Ok(crate::desktop_host::virtual_display_host_status())

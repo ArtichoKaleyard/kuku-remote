@@ -719,6 +719,99 @@ impl KuKuLiteApp {
                     self.state.refresh_active_display_modes();
                 }
             }
+            LiteMsg::RemoteVirtualDisplayUpdated {
+                host_id,
+                created,
+                result,
+            } => {
+                let mut pending_toast: Option<(String, bool)> = None;
+                let mut resubscribe_info: Option<(
+                    Arc<kuku_remote::client::KrpRemoteClient>,
+                    String,
+                    u32,
+                    Vec<kuku_proto::VideoFrameCodec>,
+                )> = None;
+                if let Some(ref mut session) = self.state.active_remote
+                    && session.host_id == host_id
+                {
+                    session.virtual_display_busy = false;
+                    match result {
+                        Ok(updated_targets) => {
+                            let before_ids: std::collections::HashSet<String> = session
+                                .targets
+                                .iter()
+                                .map(|tg| tg.id.clone())
+                                .collect();
+                            let next_target_id = if created {
+                                updated_targets
+                                    .iter()
+                                    .find(|tg| {
+                                        !before_ids.contains(&tg.id)
+                                            && tg
+                                                .capabilities
+                                                .desktop
+                                                .as_ref()
+                                                .is_some_and(|d| d.is_virtual)
+                                    })
+                                    .or_else(|| {
+                                        updated_targets.iter().rev().find(|tg| {
+                                            tg.capabilities
+                                                .desktop
+                                                .as_ref()
+                                                .is_some_and(|d| d.is_virtual)
+                                        })
+                                    })
+                                    .or_else(|| updated_targets.last())
+                                    .map(|tg| tg.id.clone())
+                            } else {
+                                updated_targets
+                                    .iter()
+                                    .find(|tg| tg.id == session.selected_target_id)
+                                    .or_else(|| updated_targets.first())
+                                    .map(|tg| tg.id.clone())
+                            };
+                            session.targets = updated_targets;
+                            if let Some(tid) = next_target_id {
+                                session.selected_target_id = tid.clone();
+                                session.client.ensure_input_target_bound(Some(&tid));
+                                session.display_modes = None;
+                                session.display_modes_target_id.clear();
+                                resubscribe_info = Some((
+                                    Arc::clone(&session.client),
+                                    tid,
+                                    session.max_fps,
+                                    session.codec_pref.codecs(),
+                                ));
+                            }
+                            let msg = if created {
+                                self.state
+                                    .lang
+                                    .pick("已创建虚拟显示器", "Virtual display created")
+                                    .to_owned()
+                            } else {
+                                self.state
+                                    .lang
+                                    .pick("已移除虚拟显示器", "Virtual display removed")
+                                    .to_owned()
+                            };
+                            pending_toast = Some((msg, false));
+                        }
+                        Err(err) => {
+                            pending_toast = Some((err, true));
+                        }
+                    }
+                }
+                if let Some((msg, is_err)) = pending_toast {
+                    self.state.toast(msg, is_err);
+                }
+                if let Some((cli, tid, fps, codecs)) = resubscribe_info {
+                    self.state.rt.spawn(async move {
+                        let _ = cli.subscribe_stream_with_codecs(&tid, fps, codecs).await;
+                        let _ = cli.request_keyframe();
+                    });
+                    self.state.refresh_active_display_modes();
+                }
+            }
             LiteMsg::PivCard(card) => {
                 self.state.set_busy("piv_detect", false);
                 self.state.piv_card = Some(card);
@@ -2582,17 +2675,25 @@ fn main() -> Result<(), cpui::Error> {
     let (tx, rx) = mpsc::unbounded_channel::<LiteMsg>();
     let ui_port = Arc::new(LiteUiPort::new(tx.clone(), !explicit_hidden_boot));
 
+    #[cfg(target_os = "windows")]
+    let took_over_prelogin = if !kuku_remote::portable::is_portable_mode() {
+        kuku_remote_backend::win_service::notify_prelogin_agent_yield_on_windows()
+    } else {
+        false
+    };
     let clean_exit_data_dir = data_dir.clone();
     let backend = Arc::new(RemoteAppState::with_data_dir(data_dir));
+    #[cfg(target_os = "windows")]
+    if took_over_prelogin {
+        backend
+            .startup_handoff_armed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     ui_port.bind_state(Arc::clone(&backend));
     let dyn_ui: Arc<dyn kuku_remote_backend::ui_port::UiPort> = ui_port.clone();
     backend.set_ui_port(Arc::clone(&dyn_ui));
     backend.agent_backend.attach_ui_port(dyn_ui);
 
-    #[cfg(target_os = "windows")]
-    if !kuku_remote::portable::is_portable_mode() {
-        kuku_remote_backend::win_service::notify_prelogin_agent_yield_on_windows();
-    }
     if kuku_remote::portable::portable_allow_host_mode() {
         ops::try_auto_restore_agent_hosting(&backend);
     }

@@ -1560,6 +1560,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [vddStatus, setVddStatus] = useState<VirtualDisplayHostStatus | null>(null);
   const [vddBusy, setVddBusy] = useState(false);
   const [vddMsg, setVddMsg] = useState<string | null>(null);
+  const [vddPresetKey, setVddPresetKey] = useState<"1080p" | "1440p" | "2160p">("1080p");
+  const [vddHiDpi, setVddHiDpi] = useState(false);
 
   const isMacDesktop =
     !isNativeMobilePlatform &&
@@ -8521,6 +8523,36 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     }}
                                   />
                                 </label>
+                                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                                  {vddStatus.virtual_display_count === 0 &&
+                                    ([
+                                      { key: "1080p" as const, label: "1080p" },
+                                      { key: "1440p" as const, label: "2K" },
+                                      { key: "2160p" as const, label: "4K" },
+                                    ] as const).map((p) => (
+                                      <Button
+                                        key={p.key}
+                                        type="button"
+                                        size="xs"
+                                        variant={vddPresetKey === p.key ? "default" : "outline"}
+                                        disabled={vddBusy}
+                                        onClick={() => setVddPresetKey(p.key)}
+                                      >
+                                        {p.label}
+                                      </Button>
+                                    ))}
+                                  {isMacDesktop && vddStatus.virtual_display_count === 0 && (
+                                    <Button
+                                      type="button"
+                                      size="xs"
+                                      variant={vddHiDpi ? "default" : "outline"}
+                                      disabled={vddBusy}
+                                      onClick={() => setVddHiDpi((v) => !v)}
+                                    >
+                                      HiDPI {vddHiDpi ? "ON" : "OFF"}
+                                    </Button>
+                                  )}
+                                </div>
                                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                                   {isWinDesktop && vddStatus.status_code !== "ready" && (
                                     <Button
@@ -8552,15 +8584,32 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     disabled={vddBusy || !vddStatus.os_compatible}
                                     onClick={() => {
                                       const wantActive = vddStatus.virtual_display_count === 0;
+                                      const presetDims =
+                                        vddPresetKey === "2160p"
+                                          ? { width: 3840, height: 2160, label: "4K" }
+                                          : vddPresetKey === "1440p"
+                                          ? { width: 2560, height: 1440, label: "2K" }
+                                          : { width: 1920, height: 1080, label: "1080p" };
                                       setVddBusy(true);
                                       setVddMsg(null);
                                       void remoteApi
-                                        .setLocalVirtualDisplayActive(wantActive)
+                                        .setLocalVirtualDisplayActive(
+                                          wantActive,
+                                          wantActive
+                                            ? {
+                                                width: presetDims.width,
+                                                height: presetDims.height,
+                                                hiDpi: isMacDesktop ? vddHiDpi : false,
+                                              }
+                                            : undefined
+                                        )
                                         .then((st) => {
                                           setVddStatus(st);
                                           setVddMsg(
                                             wantActive
-                                              ? t("kuku.headlessVddActivatedToast")
+                                              ? t("kuku.headlessVddActivatedToast", {
+                                                  res: `${presetDims.width}×${presetDims.height}`,
+                                                })
                                               : t("kuku.headlessVddRemovedToast")
                                           );
                                           onRefreshAgentStatus();
@@ -8573,7 +8622,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   >
                                     {vddStatus.virtual_display_count > 0
                                       ? t("kuku.headlessVddDeactivateBtn")
-                                      : t("kuku.headlessVddActivateBtn")}
+                                      : t("kuku.headlessVddActivateBtn", {
+                                          res:
+                                            vddPresetKey === "2160p"
+                                              ? "4K"
+                                              : vddPresetKey === "1440p"
+                                              ? "2K"
+                                              : "1080p",
+                                        })}
                                   </Button>
                                   <Button
                                     type="button"

@@ -223,7 +223,7 @@ export function WirelessSecondDisplayModal(props: WirelessSecondDisplayModalProp
 
   const matched = useMemo(() => computeMatchedSecondDisplayResolution(), []);
   const [selectedHostId, setSelectedHostId] = useState<string>("");
-  const [presetKey, setPresetKey] = useState<"match" | "1080p" | "1440p">("match");
+  const [presetKey, setPresetKey] = useState<"match" | "1080p" | "1440p" | "2160p">("match");
   const [refreshRate, setRefreshRate] = useState<60 | 120>(60);
   const [hiDpi, setHiDpi] = useState<boolean>(matched.hiDpi);
   const [hiDpiTouched, setHiDpiTouched] = useState<boolean>(false);
@@ -261,6 +261,8 @@ export function WirelessSecondDisplayModal(props: WirelessSecondDisplayModalProp
       ? { width: 1920, height: 1080 }
       : presetKey === "1440p"
       ? { width: 2560, height: 1440 }
+      : presetKey === "2160p"
+      ? { width: 3840, height: 2160 }
       : { width: matched.width, height: matched.height };
   const isWindowsHost = Boolean(
     selectedOption && selectedOption.osPlatform.toLowerCase().includes("win")
@@ -361,7 +363,7 @@ export function WirelessSecondDisplayModal(props: WirelessSecondDisplayModalProp
             <span className="text-sm font-medium" id="ku-secondary-size">{t("secondDisplay.resolutionLabel")}</span>
             <ToggleGroup type="single" variant="outline" aria-labelledby="ku-secondary-size" className="ku-display-options"
               value={presetKey} onValueChange={value => {
-                if (value === "match" || value === "1080p" || value === "1440p") setPresetKey(value);
+                if (value === "match" || value === "1080p" || value === "1440p" || value === "2160p") setPresetKey(value);
               }}>
               <ToggleGroupItem value="match">
                 <span>{t("secondDisplay.presetMatchDevice")}</span>
@@ -369,6 +371,7 @@ export function WirelessSecondDisplayModal(props: WirelessSecondDisplayModalProp
               </ToggleGroupItem>
               <ToggleGroupItem value="1080p">1080P<span className="text-xs">1920×1080</span></ToggleGroupItem>
               <ToggleGroupItem value="1440p">2K<span className="text-xs">2560×1440</span></ToggleGroupItem>
+              <ToggleGroupItem value="2160p">4K<span className="text-xs">3840×2160</span></ToggleGroupItem>
             </ToggleGroup>
           </div>
           <div className="ku-display-choice">

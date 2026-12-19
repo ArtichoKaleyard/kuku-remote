@@ -727,7 +727,7 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 }
 
 
-.ku-display-options { display:grid; width:100%; grid-template-columns:repeat(3,minmax(0,1fr)); align-items:stretch; }
+.ku-display-options { display:grid; width:100%; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:stretch; }
 .ku-display-options button { flex-direction:column; gap:2px; height:auto; padding:8px 4px; min-width:0; white-space:normal; font-size:13px; }
 .ku-display-choice { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; font-weight:500; }
 .ku-display-choice [data-slot=toggle-group] { max-width:100%; }

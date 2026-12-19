@@ -1026,12 +1026,14 @@ fn rotate_rgba_for_dxgi_mode(
     let (src_px, _) = src[..needed].as_chunks::<4>();
     let (dst_px, _) = dst[..needed].as_chunks_mut::<4>();
     match rotation_raw {
-        // `DXGI_MODE_ROTATION_ROTATE90` (display rotated 90° CW -> frame rotated 270° CW / 90° CCW)
+        // `DXGI_MODE_ROTATION_ROTATE90` (monitor physically rotated 90° CW -> DXGI texture is 90° CCW;
+        // rotate 90° CW to match logical upright portrait orientation, per Chromium WebRTC & MS sample).
         2 => {
             for (dy, dst_row) in dst_px.chunks_exact_mut(ow).enumerate() {
-                let sx = sw - 1 - dy;
+                let sx = dy;
                 for (dx, dst_cell) in dst_row.iter_mut().enumerate() {
-                    *dst_cell = src_px[dx * sw + sx];
+                    let sy = sh - 1 - dx;
+                    *dst_cell = src_px[sy * sw + sx];
                 }
             }
         }
@@ -1045,13 +1047,13 @@ fn rotate_rgba_for_dxgi_mode(
                 }
             }
         }
-        // `DXGI_MODE_ROTATION_ROTATE270` (display rotated 270° CW -> frame rotated 90° CW)
+        // `DXGI_MODE_ROTATION_ROTATE270` (monitor physically rotated 270° CW -> DXGI texture is 90° CW;
+        // rotate 270° CW / 90° CCW to restore upright orientation).
         4 => {
             for (dy, dst_row) in dst_px.chunks_exact_mut(ow).enumerate() {
-                let sx = dy;
+                let sx = sw - 1 - dy;
                 for (dx, dst_cell) in dst_row.iter_mut().enumerate() {
-                    let sy = sh - 1 - dx;
-                    *dst_cell = src_px[sy * sw + sx];
+                    *dst_cell = src_px[dx * sw + sx];
                 }
             }
         }
@@ -5159,6 +5161,15 @@ pub fn virtual_display_host_status() -> super::VirtualDisplayHostStatus {
 pub fn prepare_virtual_display_driver(
     activate_now: bool,
 ) -> Result<super::VirtualDisplayHostStatus, String> {
+    prepare_virtual_display_driver_with_preset(activate_now, None, None, None)
+}
+
+pub fn prepare_virtual_display_driver_with_preset(
+    activate_now: bool,
+    width: Option<u32>,
+    height: Option<u32>,
+    hi_dpi: Option<bool>,
+) -> Result<super::VirtualDisplayHostStatus, String> {
     let probe = crate::win_vdd::probe_windows_vdd_environment();
     if !probe.os_compatible {
         return Err(format!(
@@ -5167,7 +5178,10 @@ pub fn prepare_virtual_display_driver(
         ));
     }
     if activate_now {
-        let _ = create_virtual_display(1920, 1080, 60, false, Some("KuKu-VirtualDisplay"), None)?;
+        let w = width.unwrap_or(1920).clamp(800, 3840);
+        let h = height.unwrap_or(1080).clamp(600, 2160);
+        let hd = hi_dpi.unwrap_or(false);
+        let _ = create_virtual_display(w, h, 60, hd, Some("KuKu-VirtualDisplay"), None)?;
     } else {
         let mons = enumerate_sorted_monitors_win32();
         let (real_phys_cnt, virt_cnt, _) = count_windows_display_kinds(&mons);
@@ -19108,10 +19122,10 @@ mod win_unit_tests {
         assert_eq!((w1, h1), (3, 2));
         assert_eq!(out1, src);
 
-        // DXGI_MODE_ROTATION_ROTATE90 (2): 2x3 with 90° CCW frame correction -> [3,6, 2,5, 1,4]
+        // DXGI_MODE_ROTATION_ROTATE90 (2): 2x3 with 90° CW frame correction -> [4,1, 5,2, 6,3]
         let (w90, h90, out90) = rotate_rgba_for_dxgi_mode(&src, 3, 2, 2);
         assert_eq!((w90, h90), (2, 3));
-        let exp90: Vec<u8> = [3u8, 6, 2, 5, 1, 4].into_iter().flat_map(px).collect();
+        let exp90: Vec<u8> = [4u8, 1, 5, 2, 6, 3].into_iter().flat_map(px).collect();
         assert_eq!(out90, exp90);
 
         // DXGI_MODE_ROTATION_ROTATE180 (3): 3x2 -> [6,5,4, 3,2,1]
@@ -19120,10 +19134,10 @@ mod win_unit_tests {
         let exp180: Vec<u8> = [6u8, 5, 4, 3, 2, 1].into_iter().flat_map(px).collect();
         assert_eq!(out180, exp180);
 
-        // DXGI_MODE_ROTATION_ROTATE270 (4): 2x3 with 90° CW frame correction -> [4,1, 5,2, 6,3]
+        // DXGI_MODE_ROTATION_ROTATE270 (4): 2x3 with 90° CCW / 270° CW frame correction -> [3,6, 2,5, 1,4]
         let (w270, h270, out270) = rotate_rgba_for_dxgi_mode(&src, 3, 2, 4);
         assert_eq!((w270, h270), (2, 3));
-        let exp270: Vec<u8> = [4u8, 1, 5, 2, 6, 3].into_iter().flat_map(px).collect();
+        let exp270: Vec<u8> = [3u8, 6, 2, 5, 1, 4].into_iter().flat_map(px).collect();
         assert_eq!(out270, exp270);
 
         // Logical orientation check for compute_win_capture_max_h_for_rotation

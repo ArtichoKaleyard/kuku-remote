@@ -30,6 +30,7 @@ import {
   TOUCH_VMOUSE_LAYOUT_KEY,
   clampExpandedMousePos,
   clampMousePanelPos,
+  clampMouseToVideo,
   clampSilentButtonPos,
   computeDirectWheelDragDelta,
   computePalmQuickDragDelta,
@@ -61,6 +62,7 @@ import {
   normalizeDesktopWheel,
   panViewportByPixels,
   panViewportToRevealPoint,
+  projectStagePointToRemoteNorm,
   saveDesktopTouchMode,
   settleTouchViewport,
   type ViewportTransform,
@@ -1404,5 +1406,82 @@ describe("fb_afe10faa regressions - 4-edge blank margins, zero bounce & 104x120 
     assert.deepEqual(computeDirectWheelDragDelta(10, 0, 90), { wheelDx: 0, wheelDy: 26 });
     // -90deg rotation: screen +X -> local +Y -> wheelDy < 0
     assert.deepEqual(computeDirectWheelDragDelta(10, 0, -90), { wheelDx: 0, wheelDy: -26 });
+  });
+
+  it("snaps direct-touch taps within 14px of video edges and drops deep letterbox taps", () => {
+    const vp: ViewportTransform = { zoom: 1, panX: 0, panY: 0 };
+    assert.deepEqual(projectStagePointToRemoteNorm({ x: -1, y: 120 }, 1000, 600, vp, false), {
+      x: 0,
+      y: 0.2,
+    });
+    assert.deepEqual(projectStagePointToRemoteNorm({ x: -14, y: 0 }, 1000, 600, vp, false), {
+      x: 0,
+      y: 0,
+    });
+    assert.deepEqual(projectStagePointToRemoteNorm({ x: 1012, y: 608 }, 1000, 600, vp, false), {
+      x: 1,
+      y: 1,
+    });
+    assert.equal(projectStagePointToRemoteNorm({ x: -15, y: 120 }, 1000, 600, vp, false), null);
+    assert.equal(projectStagePointToRemoteNorm({ x: 500, y: 640 }, 1000, 600, vp, false), null);
+    // Zoomed viewport preserves edge-snap tolerance in rendered CSS pixels
+    const zvp: ViewportTransform = { zoom: 2, panX: 0.25, panY: 0 };
+    assert.deepEqual(projectStagePointToRemoteNorm({ x: -10, y: 300 }, 1000, 600, zvp, false), {
+      x: 0,
+      y: 0.5,
+    });
+    assert.equal(projectStagePointToRemoteNorm({ x: -24, y: 300 }, 1000, 600, zvp, false), null);
+  });
+
+  it("lets clampMouseToVideo tip reach full-bleed stage edges behind cutouts", () => {
+    const wrapW = 900;
+    const wrapH = 420;
+    const bounds: VirtualMouseContainerBounds = {
+      wrapWidth: wrapW,
+      wrapHeight: wrapH,
+      safeLeft: 47,
+      safeTop: 0,
+      safeRight: 47,
+      safeBottom: 21,
+      rightRailWidth: 0,
+      bottomBarHeight: 0,
+    };
+    const fullRect = makeRect(0, 0, wrapW, wrapH);
+    const leftClamped = clampMouseToVideo({
+      bodyLeftPx: -40,
+      bodyTopPx: 120,
+      viewport: { zoom: 1, panX: 0, panY: 0 },
+      bounds,
+      wrapRect: fullRect,
+      stageRect: fullRect,
+      cssRotated90: false,
+    });
+    const tipLeft = resolveCursorTipRemoteNorm(
+      leftClamped.leftPx,
+      leftClamped.topPx,
+      fullRect,
+      fullRect,
+      { zoom: 1, panX: 0, panY: 0 },
+      false
+    );
+    assert.equal(tipLeft.nx, 0);
+    const rightClamped = clampMouseToVideo({
+      bodyLeftPx: wrapW + 100,
+      bodyTopPx: 120,
+      viewport: { zoom: 1, panX: 0, panY: 0 },
+      bounds,
+      wrapRect: fullRect,
+      stageRect: fullRect,
+      cssRotated90: false,
+    });
+    const tipRight = resolveCursorTipRemoteNorm(
+      rightClamped.leftPx,
+      rightClamped.topPx,
+      fullRect,
+      fullRect,
+      { zoom: 1, panX: 0, panY: 0 },
+      false
+    );
+    assert.equal(tipRight.nx, 1);
   });
 });

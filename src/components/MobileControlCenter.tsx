@@ -1804,11 +1804,25 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                                   return;
                                 }
                               }
+                              const selectedMode =
+                                raw !== "restore"
+                                  ? modes.find((m) => m.width === w && m.height === h)
+                                  : undefined;
                               const reqHiDpi =
                                 raw === "restore"
                                   ? null
+                                  : hiDpiOverride !== undefined && hiDpiOverride !== null
+                                  ? hostSupportsHiDpi
+                                    ? hiDpiOverride
+                                    : null
                                   : hostSupportsHiDpi
-                                  ? hiDpiOverride ?? (effectiveHiDpiEnabled ? true : null)
+                                  ? selectedMode?.has_hi_dpi === false && selectedMode?.has_lo_dpi !== false
+                                    ? false
+                                    : selectedMode?.has_hi_dpi === true && selectedMode?.has_lo_dpi === false
+                                    ? true
+                                    : effectiveHiDpiEnabled
+                                    ? true
+                                    : null
                                   : null;
                               if (onRequestDisplayResolution) {
                                 onRequestDisplayResolution(

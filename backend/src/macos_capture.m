@@ -6476,19 +6476,37 @@ static void kuku_compute_virtual_display_max_bounds(
 ) {
     uint32_t needW = useHiDpi ? (w * 2u) : w;
     uint32_t needH = useHiDpi ? (h * 2u) : h;
-    uint32_t maxW = 2560u;
-    uint32_t maxH = (needH > 1440u && needH <= 1600u && needW <= 2560u) ? 1600u : 1440u;
+    // Default floor is 4K (3840x2160) so headless/1080p/2K virtual displays can switch up to
+    // 3840x2160 (1x) or 1920x1080 @ 2x (Retina HiDPI) in-place without recreation or 6K VRAM blowup.
+    uint32_t maxW = 3840u;
+    uint32_t maxH = 2160u;
     if (needW > 3840u || needH > 2160u) {
         maxW = needW > 5120u ? 6144u : 5120u;
         maxH = needH > 2880u ? 3456u : 2880u;
         if (needW > maxW) maxW = (needW <= 6144u) ? ((needW + 1u) & ~1u) : 6144u;
         if (needH > maxH) maxH = (needH <= 3456u) ? ((needH + 1u) & ~1u) : 3456u;
-    } else if (needW > 2560u || needH > maxH) {
-        maxW = 3840u;
-        maxH = 2160u;
     }
     if (outMaxW) *outMaxW = maxW;
     if (outMaxH) *outMaxH = maxH;
+}
+
+int kuku_macos_get_virtual_display_max_bounds(
+    uint32_t displayId,
+    uint32_t *outMaxW,
+    uint32_t *outMaxH
+) {
+    if (displayId == 0) return -1;
+    @autoreleasepool {
+        os_unfair_lock_lock(&gVirtualDisplayLock);
+        NSValue *savedBounds = gVirtualDisplayMaxBounds ? gVirtualDisplayMaxBounds[@(displayId)] : nil;
+        os_unfair_lock_unlock(&gVirtualDisplayLock);
+        if (!savedBounds) return -1;
+        NSSize sz = [savedBounds sizeValue];
+        if (sz.width < 800.0 || sz.height < 600.0) return -1;
+        if (outMaxW) *outMaxW = (uint32_t)llround(sz.width);
+        if (outMaxH) *outMaxH = (uint32_t)llround(sz.height);
+        return 0;
+    }
 }
 
 static dispatch_queue_t kuku_virtual_display_queue(void) {
@@ -6563,17 +6581,24 @@ static id kuku_build_virtual_display_settings(
             kuku_append_virtual_mode_unique(modes, modeCls, w / 2, h / 2, hz, maxW, maxH);
         }
     }
-    const uint32_t extraRes[7][2] = {
+    const uint32_t extraRes[9][2] = {
         {1280, 720},
         {1440, 900},
         {1600, 900},
         {1920, 1080},
+        {1920, 1200},
         {2560, 1440},
+        {2560, 1600},
         {3840, 2160},
         {5120, 2880},
     };
-    for (size_t i = 0; i < 7; i++) {
+    for (size_t i = 0; i < 9; i++) {
         kuku_append_virtual_mode_unique(modes, modeCls, extraRes[i][0], extraRes[i][1], hz, maxW, maxH);
+    }
+    if (useHiDpi) {
+        // Intermediate 2x Retina backing modes that fit cleanly inside a 4K (3840x2160) budget.
+        kuku_append_virtual_mode_unique(modes, modeCls, 2880, 1800, hz, maxW, maxH);
+        kuku_append_virtual_mode_unique(modes, modeCls, 3200, 1800, hz, maxW, maxH);
     }
 
     id settings = [[settingsCls alloc] init];

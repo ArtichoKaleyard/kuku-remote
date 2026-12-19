@@ -28,6 +28,8 @@ interface MockGlRecorder {
   createdFramebuffers: GlObj[];
   createdTextures: GlObj[];
   r8uiUploads: Array<{ tex: GlObj | null; width: number; height: number }>;
+  getCheckFboCalls(): number;
+  getR8uiSubImageUploads(): number;
   draws: Array<{
     fbo: GlObj | null;
     program: GlObj | null;
@@ -52,6 +54,8 @@ function createMockWebGL2(): MockGlRecorder {
   const draws: MockGlRecorder["draws"] = [];
   const subImageUploads: MockGlRecorder["subImageUploads"] = [];
   const r8uiInitializedTextures = new Set<number>();
+  let checkFboCalls = 0;
+  let r8uiSubImageUploads = 0;
 
   const GL = {
     TEXTURE_2D: 0x0de1,
@@ -138,6 +142,9 @@ function createMockWebGL2(): MockGlRecorder {
     },
     texSubImage2D: (...args: unknown[]) => {
       const tex = boundTexByUnit.get(activeUnit) ?? null;
+      if (tex && r8uiInitializedTextures.has(tex.id)) {
+        r8uiSubImageUploads++;
+      }
       const x = Number(args[2] ?? 0);
       const y = Number(args[3] ?? 0);
       const w = Number(args[4] ?? 0);
@@ -155,7 +162,10 @@ function createMockWebGL2(): MockGlRecorder {
       }
     },
     framebufferTexture2D: () => {},
-    checkFramebufferStatus: () => GL.FRAMEBUFFER_COMPLETE,
+    checkFramebufferStatus: () => {
+      checkFboCalls++;
+      return GL.FRAMEBUFFER_COMPLETE;
+    },
     blitFramebuffer: () => {},
     deleteFramebuffer: () => {},
     deleteTexture: () => {},
@@ -186,6 +196,8 @@ function createMockWebGL2(): MockGlRecorder {
     createdFramebuffers,
     createdTextures,
     r8uiUploads,
+    getCheckFboCalls: () => checkFboCalls,
+    getR8uiSubImageUploads: () => r8uiSubImageUploads,
     draws,
     subImageUploads,
     getActiveScreenTex: () => boundTexByUnit.get(0) ?? null,
@@ -464,5 +476,90 @@ void describe("CrispFrameRenderer KuKu-GFX hybrid compositor", () => {
     } finally {
       g.document = origDoc;
     }
+  });
+
+  void it("resizes fresh 300x150 WebGL2 canvas backing buffer to full PureTileLite dimensions before draw", () => {
+    const rec = createMockWebGL2();
+    const canvas = {
+      width: 300,
+      height: 150,
+      dataset: {},
+      style: { width: "2560px", height: "1440px" },
+      getBoundingClientRect: () => ({ width: 2560, height: 1440 }),
+      getContext: (id: string) => (id === "webgl2" ? rec.gl : null),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    } as unknown as HTMLCanvasElement;
+
+    const renderer = new CrispFrameRenderer(canvas, false);
+    renderer.setHybridGfxEnabled(true);
+
+    const solidTile = new Uint8Array([0b00_000_0_0_1, 32, 64, 128]);
+    const ok = renderer.applyHybridTilePatchBatch({
+      sourceId: 0,
+      refFrameSeq: 1,
+      canvasW: 2560,
+      canvasH: 1440,
+      moveRects: [],
+      patches: [{ gridX: 0, gridY: 0, payload: solidTile }],
+    });
+    assert.equal(ok, true);
+    assert.equal(canvas.width, 2560, "WebGL2 canvas width must resize from default 300px before draw");
+    assert.equal(canvas.height, 1440, "WebGL2 canvas height must resize from default 150px before draw");
+    assert.equal(rec.draws.length, 1);
+    assert.equal(rec.draws[0].unit0Tex?.id, rec.getCanvasTex()?.id);
+    renderer.dispose();
+  });
+
+  void it("caches FBO attachment across steady-state frames and skips R8UI upload for full-grid motion masks", () => {
+    const rec = createMockWebGL2();
+    const canvas = createMockCanvas(rec.gl);
+    const renderer = new CrispFrameRenderer(canvas, false);
+    renderer.setHybridGfxEnabled(true);
+
+    // Frame 1 (Keyframe): attaches FBO and runs checkFramebufferStatus once.
+    renderer.renderVideoFrame(createMockVideoFrame(128, 64), true, 128, 64, 1, {
+      colorFlags: 0,
+      isKeyframe: true,
+      gridCols: 2,
+      dirtyTileBitmap: new Uint8Array([0x03]),
+    });
+    assert.equal(rec.getCheckFboCalls(), 1);
+
+    // Apply sharp tile on (0,0) so coverage reaches 50%.
+    const solidTile = new Uint8Array([0b00_000_0_0_1, 12, 34, 56]);
+    renderer.applyHybridTilePatchBatch({
+      sourceId: 0,
+      refFrameSeq: 1,
+      canvasW: 128,
+      canvasH: 64,
+      moveRects: [],
+      patches: [{ gridX: 0, gridY: 0, payload: solidTile }],
+    });
+    assert.equal(renderer.getHybridSharpCoveragePct(), 50);
+
+    // Frame 2 (Non-keyframe P-frame with 100% dirty bitmap: bits 0 and 1 set = 0x03):
+    // Must reuse cached FBO attachment (no extra checkFramebufferStatus) and skip R8UI upload.
+    const r8uiBefore = rec.getR8uiSubImageUploads();
+    renderer.renderVideoFrame(createMockVideoFrame(128, 64), true, 128, 64, 2, {
+      colorFlags: 0,
+      isKeyframe: false,
+      gridCols: 2,
+      dirtyTileBitmap: new Uint8Array([0x03]),
+    });
+    assert.equal(rec.getCheckFboCalls(), 1, "steady-state frames must not stall on checkFramebufferStatus");
+    assert.equal(rec.getR8uiSubImageUploads(), r8uiBefore, "full-grid motion mask must skip R8UI upload");
+    assert.equal(renderer.getHybridSharpCoveragePct(), 0, "full-grid motion mask must clear sharp coverage");
+    // Stale patch from seq 1 must be rejected after full-grid seq 2 overwrite.
+    const staleOk = renderer.applyHybridTilePatchBatch({
+      sourceId: 0,
+      refFrameSeq: 1,
+      canvasW: 128,
+      canvasH: 64,
+      moveRects: [],
+      patches: [{ gridX: 1, gridY: 0, payload: solidTile }],
+    });
+    assert.equal(staleOk, false);
+    renderer.dispose();
   });
 });

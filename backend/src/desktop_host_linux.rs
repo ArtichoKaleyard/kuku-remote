@@ -8545,8 +8545,19 @@ pub fn virtual_display_host_status() -> super::VirtualDisplayHostStatus {
 pub fn prepare_virtual_display_driver(
     activate_now: bool,
 ) -> Result<super::VirtualDisplayHostStatus, String> {
+    prepare_virtual_display_driver_with_preset(activate_now, None, None, None)
+}
+
+pub fn prepare_virtual_display_driver_with_preset(
+    activate_now: bool,
+    width: Option<u32>,
+    height: Option<u32>,
+    hi_dpi: Option<bool>,
+) -> Result<super::VirtualDisplayHostStatus, String> {
     if activate_now {
-        let _ = create_virtual_display(1920, 1080, 60, false, None, None)?;
+        let w = width.unwrap_or(1920).clamp(800, 3840);
+        let h = height.unwrap_or(1080).clamp(600, 2160);
+        let _ = create_virtual_display(w, h, 60, hi_dpi.unwrap_or(false), None, None)?;
     }
     Ok(virtual_display_host_status())
 }

@@ -723,6 +723,7 @@ function handleDecryptedBinaryPacket(
     const dv = new DataView(plain.buffer, plain.byteOffset, plain.byteLength);
     const extId = dv.getUint16(2, true);
     const payloadLen = dv.getUint32(4, true);
+    if (payloadLen > 8 * 1024 * 1024) return;
     const isTilePatch =
       extId === EXT_ID_GFX_TILE_PATCH_BATCH_V1 &&
       plain.byteLength >= 8 + payloadLen &&

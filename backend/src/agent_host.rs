@@ -568,6 +568,11 @@ fn constant_time_str_eq(a: &str, b: &str) -> bool {
 /// - Full Accessibility touch/nav/volume/wake/lock/clipboard/app-launch + shared storage files,
 /// - Explicit anti-spy kill switch (`emergency_stop`) that immediately shuts down active KRP
 ///   listeners, drops blackout mode, and suppresses outbound frames/input until re-armed.
+#[cfg(test)]
+static LINUX_PORTAL_IDLE_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+#[cfg(test)]
+static HYBRID_GFX_POLICY_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 pub struct LocalAgentHostBackend {
     host_id: String,
     host_name: RwLock<String>,
@@ -896,8 +901,20 @@ impl LocalAgentHostBackend {
             saved_sec.headless_virtual_display,
         );
         crate::desktop_host::set_linux_prefer_drm_capture(saved_sec.linux_prefer_drm_capture);
+        #[cfg(test)]
+        let _portal_idle_read_guard = LINUX_PORTAL_IDLE_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         crate::desktop_host::set_linux_close_portal_on_idle(saved_sec.linux_close_portal_on_idle);
+        #[cfg(test)]
+        drop(_portal_idle_read_guard);
+        #[cfg(test)]
+        let _hybrid_gfx_read_guard = HYBRID_GFX_POLICY_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         kuku_remote::gfx_hybrid::set_host_allows_hybrid_gfx(saved_sec.allow_host_hybrid_gfx);
+        #[cfg(test)]
+        drop(_hybrid_gfx_read_guard);
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if !cfg!(test) {
             let boot_headless = saved_sec.headless_virtual_display;
@@ -1445,8 +1462,7 @@ impl LocalAgentHostBackend {
                     #[cfg(target_os = "macos")]
                     {
                         if desktop_host::take_user_stopped_capture() {
-                            watchdog_backend
-                                .disconnect_active_controllers("macos_user_stopped_screen_sharing");
+                            watchdog_backend.handle_macos_user_stopped_capture();
                             continue;
                         }
                         let last = watchdog_backend.desktop_last_poll_ms.load(Ordering::Relaxed);
@@ -1681,7 +1697,13 @@ impl LocalAgentHostBackend {
                 .set_allow_mic_uplink(saved_sec.allow_mic_uplink);
             self.allow_host_hybrid_gfx
                 .store(saved_sec.allow_host_hybrid_gfx, Ordering::SeqCst);
+            #[cfg(test)]
+            let _hybrid_gfx_read_guard = HYBRID_GFX_POLICY_TEST_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             kuku_remote::gfx_hybrid::set_host_allows_hybrid_gfx(saved_sec.allow_host_hybrid_gfx);
+            #[cfg(test)]
+            drop(_hybrid_gfx_read_guard);
             if let Ok(mut g) = self.mobile_antifraud_acked_user_id.write() {
                 *g = saved_sec
                     .mobile_antifraud_acked_user_id
@@ -3099,6 +3121,10 @@ impl LocalAgentHostBackend {
 
         self.stop_lan_listener();
 
+        // Clear `shield_paused` BEFORE binding TCP 17582 so fast LAN reconnects arriving
+        // immediately after bind never receive a spurious `agent_shield_paused` eviction.
+        let prev_shield_paused = self.shield_paused.swap(false, Ordering::SeqCst);
+
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let backend_dyn: Arc<dyn RemoteHostBackend> = Arc::clone(self) as Arc<dyn RemoteHostBackend>;
         let port = if preferred_port == 0 {
@@ -3166,7 +3192,11 @@ impl LocalAgentHostBackend {
             *g = Some(shutdown_tx);
         }
         self.krp_port.store(port, Ordering::SeqCst);
-        self.shield_paused.store(false, Ordering::SeqCst);
+        if port == 0 {
+            self.shield_paused.store(prev_shield_paused, Ordering::SeqCst);
+        } else {
+            self.shield_paused.store(false, Ordering::SeqCst);
+        }
         self.sync_desktop_power_keepawake();
         #[cfg(target_os = "ios")]
         if port > 0 && self.os_platform == "ios" {
@@ -3522,6 +3552,22 @@ impl LocalAgentHostBackend {
         }
         self.sync_desktop_power_keepawake();
         self.notify_guard_ui_changed();
+    }
+
+    pub fn handle_macos_user_stopped_capture(&self) {
+        #[cfg(target_os = "macos")]
+        {
+            static IS_LOGINWINDOW_AGENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let is_loginwindow =
+                *IS_LOGINWINDOW_AGENT.get_or_init(|| std::env::args().any(|a| a == "--loginwindow-agent"));
+            if is_loginwindow {
+                // On macOS LoginWindow -> Aqua login handover, launchd tears down SCStream with
+                // SCStreamErrorUserStopped; yield gracefully instead of emitting SessionKicked.
+                self.yield_for_session_takeover("macos_loginwindow_handoff");
+                return;
+            }
+        }
+        self.disconnect_active_controllers("macos_user_stopped_screen_sharing");
     }
 
     pub fn is_host_totp_enabled(&self) -> bool {
@@ -5910,7 +5956,16 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 caps.media.supports_mic_uplink = supports_mic_uplink;
                 caps.media.mic_uplink_codecs = mic_uplink_codecs.clone();
                 caps.media.mic_sample_rates = mic_sample_rates.clone();
-                caps.media.supports_hybrid_gfx_v1 = self.allow_host_hybrid_gfx();
+                let host_has_hw_video = caps.media.codecs.iter().any(|c| {
+                    matches!(
+                        c,
+                        VideoFrameCodec::H264AnnexB
+                            | VideoFrameCodec::HevcAnnexB
+                            | VideoFrameCodec::Av1
+                            | VideoFrameCodec::Vp9
+                    )
+                });
+                caps.media.supports_hybrid_gfx_v1 = self.allow_host_hybrid_gfx() && host_has_hw_video;
                 caps.media.supports_pure_tile_lite = self.allow_host_hybrid_gfx();
                 if let Some(ref mut d) = caps.desktop {
                     d.supports_hide_host_cursor = supports_hide_cursor;
@@ -5966,7 +6021,17 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     caps.media.supports_mic_uplink = supports_mic_uplink;
                     caps.media.mic_uplink_codecs = mic_uplink_codecs.clone();
                     caps.media.mic_sample_rates = mic_sample_rates.clone();
-                    caps.media.supports_hybrid_gfx_v1 = self.allow_host_hybrid_gfx();
+                    let host_has_hw_video = caps.media.codecs.iter().any(|c| {
+                        matches!(
+                            c,
+                            VideoFrameCodec::H264AnnexB
+                                | VideoFrameCodec::HevcAnnexB
+                                | VideoFrameCodec::Av1
+                                | VideoFrameCodec::Vp9
+                        )
+                    });
+                    caps.media.supports_hybrid_gfx_v1 =
+                        self.allow_host_hybrid_gfx() && host_has_hw_video;
                     caps.media.supports_pure_tile_lite = self.allow_host_hybrid_gfx();
                     if let Some(ref mut d) = caps.desktop {
                         d.is_virtual = desktop_host::is_managed_virtual_monitor(&m);
@@ -6001,7 +6066,16 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 caps.media.supports_mic_uplink = supports_mic_uplink;
                 caps.media.mic_uplink_codecs = mic_uplink_codecs.clone();
                 caps.media.mic_sample_rates = mic_sample_rates.clone();
-                caps.media.supports_hybrid_gfx_v1 = self.allow_host_hybrid_gfx();
+                let host_has_hw_video = caps.media.codecs.iter().any(|c| {
+                    matches!(
+                        c,
+                        VideoFrameCodec::H264AnnexB
+                            | VideoFrameCodec::HevcAnnexB
+                            | VideoFrameCodec::Av1
+                            | VideoFrameCodec::Vp9
+                    )
+                });
+                caps.media.supports_hybrid_gfx_v1 = self.allow_host_hybrid_gfx() && host_has_hw_video;
                 caps.media.supports_pure_tile_lite = self.allow_host_hybrid_gfx();
                 if let Some(ref mut d) = caps.desktop {
                     d.is_virtual = false;
@@ -6931,7 +7005,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             #[cfg(target_os = "macos")]
             {
                 if desktop_host::take_user_stopped_capture() {
-                    self.disconnect_active_controllers("macos_user_stopped_screen_sharing");
+                    self.handle_macos_user_stopped_capture();
                     return None;
                 }
                 if unsafe { kuku_macos_preflight_screen_capture() == 0 } {
@@ -6990,7 +7064,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 self.desktop_last_poll_ms.store(now, Ordering::Relaxed);
                 let mon = self.resolve_desktop_monitor(target_id)?;
                 if desktop_host::take_user_stopped_capture() {
-                    self.disconnect_active_controllers("macos_user_stopped_screen_sharing");
+                    self.handle_macos_user_stopped_capture();
                     return None;
                 }
                 if unsafe { kuku_macos_preflight_screen_capture() == 0 } {
@@ -7037,7 +7111,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             #[cfg(target_os = "macos")]
             {
                 if desktop_host::take_user_stopped_capture() {
-                    self.disconnect_active_controllers("macos_user_stopped_screen_sharing");
+                    self.handle_macos_user_stopped_capture();
                     return None;
                 }
                 if unsafe { kuku_macos_preflight_screen_capture() == 0 } {
@@ -7161,7 +7235,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         #[cfg(target_os = "macos")]
         if self.is_desktop_host() {
             if desktop_host::take_user_stopped_capture() {
-                self.disconnect_active_controllers("macos_user_stopped_screen_sharing");
+                self.handle_macos_user_stopped_capture();
                 return None;
             }
             if unsafe { kuku_macos_preflight_screen_capture() == 0 } {
@@ -7549,7 +7623,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         #[cfg(target_os = "macos")]
         if self.is_desktop_host() && desktop_host::take_user_stopped_capture() {
-            self.disconnect_active_controllers("macos_user_stopped_screen_sharing");
+            self.handle_macos_user_stopped_capture();
             return None;
         }
         if self.is_desktop_host() {
@@ -13573,6 +13647,9 @@ mod tests {
             staging,
             None,
         );
+        let _portal_idle_write_guard = LINUX_PORTAL_IDLE_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         assert!(backend.is_linux_close_portal_on_idle());
         assert!(backend.status_view().linux_close_portal_on_idle);
         assert!(crate::desktop_host::is_linux_close_portal_on_idle());
@@ -13690,10 +13767,14 @@ mod tests {
         assert!(backend.allow_host_hybrid_gfx());
         assert!(backend.status_view().allow_host_hybrid_gfx);
 
+        let _hybrid_gfx_write_guard = HYBRID_GFX_POLICY_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         assert!(!backend.set_allow_host_hybrid_gfx(false));
         assert!(!backend.allow_host_hybrid_gfx());
         assert!(!backend.status_view().allow_host_hybrid_gfx);
         assert!(!kuku_remote::gfx_hybrid::host_allows_hybrid_gfx());
+        drop(_hybrid_gfx_write_guard);
 
         let reloaded = LocalAgentHostBackend::new(
             "host-gfx-test".into(),

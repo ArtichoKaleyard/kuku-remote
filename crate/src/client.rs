@@ -2545,6 +2545,7 @@ pub struct KrpRemoteClient {
     pub handshake_rtt_ms: u32,
     live_rtt_ms: AtomicU32,
     udp_active: Arc<AtomicBool>,
+    pure_tile_lite_active: Arc<AtomicBool>,
     viewer_sends_acks: Arc<AtomicBool>,
     udp_fast_tx: Option<Arc<UdpFastEndpoint>>,
     pub host_id: String,
@@ -4149,6 +4150,7 @@ impl KrpRemoteClient {
             handshake_rtt_ms,
             live_rtt_ms: AtomicU32::new(handshake_rtt_ms.clamp(1, 5000)),
             udp_active: Arc::clone(&udp_active),
+            pure_tile_lite_active: Arc::new(AtomicBool::new(false)),
             viewer_sends_acks: Arc::clone(&viewer_sends_acks),
             udp_fast_tx: udp_fast_tx.clone(),
             host_id,
@@ -4303,7 +4305,8 @@ impl KrpRemoteClient {
                                                 Some("pre-first-frame UDP blackhole".to_owned());
                                         }
                                     }
-                                } else if should_demote_udp_on_post_activation_drought(
+                                } else if !cli_bh.pure_tile_lite_active.load(Ordering::Relaxed)
+                                    && should_demote_udp_on_post_activation_drought(
                                     now_ms,
                                     act_ms,
                                     sub_ms,
@@ -5465,6 +5468,35 @@ impl KrpRemoteClient {
                                     let _ = client_reader.control_events_tx.send(msg);
                                     continue;
                                 }
+                                if let KrpRpcMessage::HybridGfxModeAck {
+                                    target_id,
+                                    stream_slot,
+                                    active_pipeline,
+                                    fallback_reason,
+                                    ..
+                                } = &msg
+                                    && *stream_slot == 0
+                                {
+                                    client_reader.pure_tile_lite_active.store(
+                                        *active_pipeline
+                                            == kuku_proto::HybridGfxPipelineMode::PureTileLite,
+                                        Ordering::Relaxed,
+                                    );
+                                    if resp_id.is_none() {
+                                        kuku_proto::record_diag(
+                                            kuku_proto::DiagLevel::Warn,
+                                            "client.gfx",
+                                            &format!(
+                                                "unsolicited_ack host={} target={} slot={} active={:?} reason={:?}",
+                                                client_reader.host_id,
+                                                target_id,
+                                                stream_slot,
+                                                active_pipeline,
+                                                fallback_reason,
+                                            ),
+                                        );
+                                    }
+                                }
                                 if matches!(msg, KrpRpcMessage::HybridGfxModeAck { .. })
                                     && resp_id.is_none()
                                 {
@@ -6254,6 +6286,7 @@ impl KrpRemoteClient {
         }
         let sub_ms = self.session_started_at.elapsed().as_millis().max(1) as u64;
         self.last_stream_sub_ms.store(sub_ms, Ordering::Relaxed);
+        self.pure_tile_lite_active.store(false, Ordering::Relaxed);
         if let Ok(mut lb) = self.last_bound_input_target.lock() {
             *lb = None;
         }
@@ -7158,10 +7191,42 @@ impl KrpRemoteClient {
             .await?
         {
             KrpRpcMessage::HybridGfxModeAck {
+                stream_slot,
                 active_pipeline,
                 fallback_reason,
                 ..
-            } => Ok((active_pipeline, fallback_reason)),
+            } => {
+                if stream_slot == 0 {
+                    self.pure_tile_lite_active.store(
+                        active_pipeline == kuku_proto::HybridGfxPipelineMode::PureTileLite,
+                        Ordering::Relaxed,
+                    );
+                }
+                kuku_proto::record_diag(
+                    if enable_hybrid
+                        && active_pipeline == kuku_proto::HybridGfxPipelineMode::ClassicVideo
+                    {
+                        kuku_proto::DiagLevel::Warn
+                    } else {
+                        kuku_proto::DiagLevel::Info
+                    },
+                    "client.gfx",
+                    &format!(
+                        "ack host={} target={} slot={} req_enable={} allow_pure={} max_kbps={} active={:?} reason={:?} transport={:?} udp_active={}",
+                        self.host_id,
+                        target_id,
+                        stream_slot,
+                        enable_hybrid,
+                        allow_pure_tile_lite,
+                        max_patch_kbps.unwrap_or(12_000),
+                        active_pipeline,
+                        fallback_reason,
+                        self.transport_kind,
+                        self.udp_active.load(Ordering::Relaxed),
+                    ),
+                );
+                Ok((active_pipeline, fallback_reason))
+            }
             KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
             other => Err(format!("unexpected hybrid gfx ack: {other:?}")),
         }

@@ -554,10 +554,18 @@ export function clampMouseToVideo(params: VirtualMouseEdgePanParams) {
     const low = offset + (0.5 + (pan - 0.5) * vp.zoom) * size - tip;
     return Math.min(low + size * vp.zoom, Math.max(low, v));
   };
+  const tipBounds: VirtualMouseContainerBounds = {
+    ...bounds,
+    safeLeft: Math.min(bounds.safeLeft, Math.max(0, box.stageLeft)),
+    safeRight: Math.min(
+      bounds.safeRight,
+      Math.max(0, bounds.wrapWidth - (box.stageLeft + box.stageWidth))
+    ),
+  };
   return clampExpandedMousePos(
     axis(params.bodyLeftPx, box.stageLeft, box.stageWidth, vp.panX, CURSOR_TIP_OFFSET_X_PX),
     axis(params.bodyTopPx, box.stageTop, box.stageHeight, vp.panY, CURSOR_TIP_OFFSET_Y_PX),
-    bounds
+    tipBounds
   );
 }
 

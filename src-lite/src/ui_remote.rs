@@ -1219,6 +1219,8 @@ struct HudBarActions {
     hybrid_gfx_changed: bool,
     refresh_display_modes: bool,
     apply_display: Option<ApplyDisplayRequest>,
+    create_virtual_display: Option<(u32, u32, u32, bool)>,
+    remove_virtual_display: Option<String>,
     display_popover_open: bool,
     disconnect_now: bool,
     toggle_fullscreen: bool,
@@ -1576,6 +1578,78 @@ fn render_hud_bar(
                             .text_sm()
                             .muted();
                         }
+
+                        let supports_virt = session.targets.iter().any(|tg| {
+                            tg.capabilities
+                                .desktop
+                                .as_ref()
+                                .is_some_and(|d| d.supports_virtual_display)
+                        });
+                        if supports_virt {
+                            let cur_is_virt = session
+                                .targets
+                                .iter()
+                                .find(|tg| tg.id == session.selected_target_id)
+                                .is_some_and(|tg| {
+                                    tg.capabilities
+                                        .desktop
+                                        .as_ref()
+                                        .is_some_and(|d| d.is_virtual)
+                                });
+                            ui.separator();
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.text(lang.pick("虚拟显示器", "Virtual Display"))
+                                    .text_sm()
+                                    .font_medium();
+                                ui.spacer();
+                                let hd_btn = ui
+                                    .button(if session.virtual_display_hidpi {
+                                        "HiDPI ON"
+                                    } else {
+                                        "HiDPI OFF"
+                                    })
+                                    .small()
+                                    .disabled(session.virtual_display_busy);
+                                let hd_resp = if session.virtual_display_hidpi {
+                                    hd_btn.primary()
+                                } else {
+                                    hd_btn.outline()
+                                };
+                                if hd_resp.clicked() {
+                                    session.virtual_display_hidpi = !session.virtual_display_hidpi;
+                                }
+                            });
+                            ui.row().w_fill().gap(6).children(|ui| {
+                                for (w, h, hz, label) in [
+                                    (1920u32, 1080u32, 60u32, "+ 1080p"),
+                                    (2560u32, 1440u32, 60u32, "+ 2K"),
+                                    (3840u32, 2160u32, 60u32, "+ 4K"),
+                                ] {
+                                    if ui
+                                        .button(label)
+                                        .outline()
+                                        .small()
+                                        .disabled(session.virtual_display_busy)
+                                        .clicked()
+                                    {
+                                        out.create_virtual_display =
+                                            Some((w, h, hz, session.virtual_display_hidpi));
+                                    }
+                                }
+                            });
+                            if cur_is_virt
+                                && ui
+                                    .button(lang.pick("移除当前虚拟屏", "Remove Virtual Display"))
+                                    .danger()
+                                    .small()
+                                    .w_fill()
+                                    .disabled(session.virtual_display_busy)
+                                    .clicked()
+                            {
+                                out.remove_virtual_display =
+                                    Some(session.selected_target_id.clone());
+                            }
+                        }
                     });
                 })
                 .is_some()
@@ -1911,6 +1985,8 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         hybrid_gfx_changed: false,
         refresh_display_modes: false,
         apply_display: None,
+        create_virtual_display: None,
+        remove_virtual_display: None,
         display_popover_open: false,
         disconnect_now: false,
         toggle_fullscreen: false,
@@ -2100,6 +2176,32 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
             }
         });
     }
+    if let Some((w, h, hz, hi_dpi)) = hud_out.create_virtual_display {
+        session.virtual_display_busy = true;
+        let cli = Arc::clone(&session.client);
+        let host_id = session.host_id.clone();
+        state.spawn_backend(async move {
+            let result = cli.create_virtual_display(w, h, hz, hi_dpi, None).await;
+            LiteMsg::RemoteVirtualDisplayUpdated {
+                host_id,
+                created: true,
+                result,
+            }
+        });
+    }
+    if let Some(tid) = hud_out.remove_virtual_display {
+        session.virtual_display_busy = true;
+        let cli = Arc::clone(&session.client);
+        let host_id = session.host_id.clone();
+        state.spawn_backend(async move {
+            let result = cli.remove_virtual_display(&tid).await;
+            LiteMsg::RemoteVirtualDisplayUpdated {
+                host_id,
+                created: false,
+                result,
+            }
+        });
+    }
     if hud_out.target_changed
         || hud_out.codec_or_fps_changed
         || hud_out.quality_changed
@@ -2160,6 +2262,13 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         let tid = session.selected_target_id.clone();
         let enable = session.hybrid_gfx_enabled;
         let max_kbps = session.hybrid_max_patch_kbps;
+        let target_supports_hybrid_v1 = session
+            .targets
+            .iter()
+            .find(|t| t.id == tid)
+            .is_some_and(|t| t.capabilities.media.supports_hybrid_gfx_v1);
+        let allow_pure_tile_lite =
+            enable && (session.codec_pref == CodecPref::LosslessZlib || !target_supports_hybrid_v1);
         let tx = state.tx.clone();
         let ui_port = Arc::clone(&state.ui_port);
         let _ = ops::sync_ui_preferences_patch(
@@ -2171,9 +2280,27 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         );
         state.rt.spawn(async move {
             if let Ok((active_pipeline, fallback_reason)) = cli
-                .set_hybrid_gfx_mode(&tid, None, enable, true, Some(max_kbps), true)
+                .set_hybrid_gfx_mode(&tid, None, enable, true, Some(max_kbps), allow_pure_tile_lite)
                 .await
             {
+                kuku_proto::record_diag(
+                    if enable && active_pipeline == kuku_proto::HybridGfxPipelineMode::ClassicVideo {
+                        kuku_proto::DiagLevel::Warn
+                    } else {
+                        kuku_proto::DiagLevel::Info
+                    },
+                    "lite.gfx",
+                    &format!(
+                        "toggle host={} target={} enable={} allow_pure={} max_kbps={} active={:?} reason={:?}",
+                        hid,
+                        tid,
+                        enable,
+                        allow_pure_tile_lite,
+                        max_kbps,
+                        active_pipeline,
+                        fallback_reason
+                    ),
+                );
                 let _ = tx.send(LiteMsg::RemoteHybridGfxAck {
                     host_id: hid,
                     target_id: tid,

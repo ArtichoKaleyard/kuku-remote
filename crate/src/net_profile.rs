@@ -463,5 +463,6 @@ mod tests {
         assert_eq!(reverted.relay_auto_bitrate_kbps, 9_000);
         assert_eq!(active_network_profile().lan_auto_bitrate_kbps, 25_000);
         assert!(!override_file.exists());
+        let _ = apply_network_profile(DynamicNetworkProfile::default(), true);
     }
 }

@@ -71,6 +71,13 @@ pub const MICRO_BYPASS_MAX_DIRTY_PCT: usize = 8;
 pub const MAX_IDLE_BATCH_BYTES: usize = 48 * 1024;
 /// Per-pass tile encode duration threshold above which overload strikes increment.
 pub const CPU_OVERLOAD_PASS_US: u128 = 5_000;
+/// Per-tile encode cost ceiling (`µs`) paired with `CPU_OVERLOAD_PASS_US` to detect genuine CPU starvation
+/// without false-tripping on large 2K/4K batch sweeps running at `15–50 µs/tile`.
+pub const CPU_OVERLOAD_PER_TILE_US: u128 = 450;
+/// Deterministic CPU work-unit budget per idle convergence tick (`1` for solid `<= 32B` tiles, `8` for complex tiles = max `192` complex tiles/tick).
+pub const MAX_IDLE_WORK_UNITS_PER_PASS: usize = 1_536;
+/// Per-frame encoded batch ceiling for `PureTileLite` so dragged windows update atomically without mid-window splits.
+pub const MAX_PURE_LITE_BATCH_BYTES: usize = 384 * 1024;
 /// Consecutive overload passes before tripping automatic circuit breaker.
 pub const CPU_OVERLOAD_STRIKE_LIMIT: u32 = 15;
 
@@ -93,6 +100,29 @@ pub enum HybridHostStepOutcome {
     CircuitBreak(HybridGfxFallbackReason),
 }
 
+/// Structured host-side KuKu-GFX telemetry snapshot exported to `host.gfx` diagnostic logs.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HybridGfxHostDiagStats {
+    pub full_motion_frames: u64,
+    pub exact_partial_frames: u64,
+    pub static_refine_frames: u64,
+    pub micro_bypass_batches: u64,
+    pub idle_batches: u64,
+    pub pure_lite_batches: u64,
+    pub tiles_encoded: u64,
+    pub patch_bytes_emitted: u64,
+    pub move_rects_emitted: u64,
+    pub max_pass_us: u64,
+    pub max_pass_tiles: usize,
+    pub max_per_tile_us: u64,
+    pub current_overload_strikes: u32,
+    pub peak_overload_strikes: u32,
+    pub sharp_coverage_pct: f32,
+    pub pending_dirty_tiles: usize,
+    pub total_grid_tiles: usize,
+    pub reached_full_converge_once: bool,
+}
+
 pub struct HybridGfxHostScheduler {
     idle_delay_ms: u64,
     max_patch_kbps: u32,
@@ -111,6 +141,21 @@ pub struct HybridGfxHostScheduler {
     focus_norm: Option<(u16, u16)>,
     candidate_scratch: Vec<(u32, usize, usize)>,
     stashed_idle_tile: Option<(u32, usize, usize, Vec<u8>)>,
+    diag_full_motion_frames: u64,
+    diag_exact_partial_frames: u64,
+    diag_static_refine_frames: u64,
+    diag_micro_bypass_batches: u64,
+    diag_idle_batches: u64,
+    diag_pure_lite_batches: u64,
+    diag_tiles_encoded: u64,
+    diag_patch_bytes_emitted: u64,
+    diag_move_rects_emitted: u64,
+    diag_max_pass_us: u64,
+    diag_max_pass_tiles: usize,
+    diag_max_per_tile_us: u64,
+    diag_peak_overload_strikes: u32,
+    reached_full_converge_once: bool,
+    first_converge_pending_report: bool,
 }
 
 impl HybridGfxHostScheduler {
@@ -133,6 +178,21 @@ impl HybridGfxHostScheduler {
             focus_norm: None,
             candidate_scratch: Vec::new(),
             stashed_idle_tile: None,
+            diag_full_motion_frames: 0,
+            diag_exact_partial_frames: 0,
+            diag_static_refine_frames: 0,
+            diag_micro_bypass_batches: 0,
+            diag_idle_batches: 0,
+            diag_pure_lite_batches: 0,
+            diag_tiles_encoded: 0,
+            diag_patch_bytes_emitted: 0,
+            diag_move_rects_emitted: 0,
+            diag_max_pass_us: 0,
+            diag_max_pass_tiles: 0,
+            diag_max_per_tile_us: 0,
+            diag_peak_overload_strikes: 0,
+            reached_full_converge_once: false,
+            first_converge_pending_report: false,
         }
     }
 
@@ -181,9 +241,81 @@ impl HybridGfxHostScheduler {
         self.ref_rgba.clear();
         self.phase = 0;
         self.overload_strikes = 0;
-        self.token_bytes = (f64::from(self.max_patch_kbps) * 125.0).min(MAX_IDLE_BATCH_BYTES as f64 * 4.0);
+        self.token_bytes = (f64::from(self.max_patch_kbps) * 125.0)
+            .clamp((MAX_IDLE_BATCH_BYTES * 2) as f64, (MAX_IDLE_BATCH_BYTES * 6) as f64);
         self.last_refill_ms = 0;
         self.stashed_idle_tile = None;
+        self.reset_diag_window_counters();
+        self.reached_full_converge_once = false;
+        self.first_converge_pending_report = false;
+    }
+
+    fn reset_diag_window_counters(&mut self) {
+        self.diag_full_motion_frames = 0;
+        self.diag_exact_partial_frames = 0;
+        self.diag_static_refine_frames = 0;
+        self.diag_micro_bypass_batches = 0;
+        self.diag_idle_batches = 0;
+        self.diag_pure_lite_batches = 0;
+        self.diag_tiles_encoded = 0;
+        self.diag_patch_bytes_emitted = 0;
+        self.diag_move_rects_emitted = 0;
+        self.diag_max_pass_us = 0;
+        self.diag_max_pass_tiles = 0;
+        self.diag_max_per_tile_us = 0;
+        self.diag_peak_overload_strikes = self.overload_strikes;
+    }
+
+    /// Returns `(max_pass_us, max_per_tile_us, grid_cols, grid_rows)` exactly once per activation
+    /// when the viewport first reaches 100% `SharpClean` lossless convergence.
+    pub fn take_first_full_converge_milestone(&mut self) -> Option<(u64, u64, usize, usize)> {
+        if self.first_converge_pending_report {
+            self.first_converge_pending_report = false;
+            Some((
+                self.diag_max_pass_us,
+                self.diag_max_per_tile_us,
+                self.grid_cols,
+                self.grid_rows,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Returns a non-resetting snapshot of current KuKu-GFX scheduler diagnostics (for fallback logs).
+    pub fn peek_diag_stats(&self) -> HybridGfxHostDiagStats {
+        let pending_dirty_tiles = self
+            .states
+            .iter()
+            .filter(|s| matches!(s, HostTileState::LossyDirty { .. }))
+            .count();
+        HybridGfxHostDiagStats {
+            full_motion_frames: self.diag_full_motion_frames,
+            exact_partial_frames: self.diag_exact_partial_frames,
+            static_refine_frames: self.diag_static_refine_frames,
+            micro_bypass_batches: self.diag_micro_bypass_batches,
+            idle_batches: self.diag_idle_batches,
+            pure_lite_batches: self.diag_pure_lite_batches,
+            tiles_encoded: self.diag_tiles_encoded,
+            patch_bytes_emitted: self.diag_patch_bytes_emitted,
+            move_rects_emitted: self.diag_move_rects_emitted,
+            max_pass_us: self.diag_max_pass_us,
+            max_pass_tiles: self.diag_max_pass_tiles,
+            max_per_tile_us: self.diag_max_per_tile_us,
+            current_overload_strikes: self.overload_strikes,
+            peak_overload_strikes: self.diag_peak_overload_strikes,
+            sharp_coverage_pct: self.sharp_coverage_pct(),
+            pending_dirty_tiles,
+            total_grid_tiles: self.states.len(),
+            reached_full_converge_once: self.reached_full_converge_once,
+        }
+    }
+
+    /// Returns current KuKu-GFX diagnostics and resets per-window counters for the next 10s summary.
+    pub fn take_periodic_diag_snapshot(&mut self) -> HybridGfxHostDiagStats {
+        let snap = self.peek_diag_stats();
+        self.reset_diag_window_counters();
+        snap
     }
 
     /// Immediately erases cached pixel buffers and clears pending state when privacy blackout activates.
@@ -200,6 +332,9 @@ impl HybridGfxHostScheduler {
         self.focus_norm = None;
         self.candidate_scratch.clear();
         self.stashed_idle_tile = None;
+        self.reset_diag_window_counters();
+        self.reached_full_converge_once = false;
+        self.first_converge_pending_report = false;
     }
 
     pub fn sharp_coverage_pct(&self) -> f32 {
@@ -219,6 +354,176 @@ impl HybridGfxHostScheduler {
         self.states
             .iter()
             .any(|s| matches!(s, HostTileState::LossyDirty { .. }))
+    }
+
+    /// Returns `true` when at least one grid tile is currently converged to lossless `SharpClean`.
+    pub fn has_any_sharp_clean_tiles(&self) -> bool {
+        self.states
+            .iter()
+            .any(|s| matches!(s, HostTileState::SharpClean))
+    }
+
+    /// Builds an exact (`SampleMode::Exact`) partial `dirty_tile_bitmap` for a hardware-encoded
+    /// video frame when only a small region changed (`<= max_dirty_pct` new dirty tiles and `<= 25%`
+    /// total non-sharp tiles). Short-circuits immediately to `None` on large window moves/drags so
+    /// the caller falls back cleanly to a full-grid atomic motion mask with zero torn tiles.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_exact_video_mask_if_small(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        frame_bytes: &[u8],
+        frame_seq: u32,
+        now_ms: u64,
+        max_dirty_pct: usize,
+    ) -> Option<OwnedHybridVideoPrefix> {
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))?;
+        if width == 0
+            || height == 0
+            || frame_bytes.len() < expected_len
+            || !self.has_ref_frame(width, height)
+            || !self.has_any_sharp_clean_tiles()
+            || self.grid_cols == 0
+            || self.grid_rows == 0
+            || self.grid_cols > u8::MAX as usize
+            || self.grid_rows > u8::MAX as usize
+        {
+            return None;
+        }
+        let stride = (width as usize) * 4;
+        let total_tiles = self.states.len();
+        let max_new_dirty = (total_tiles.saturating_mul(max_dirty_pct.min(100)) / 100).max(1);
+        let max_total_dirty = (total_tiles.saturating_mul(25) / 100).max(max_new_dirty);
+        let mut newly_dirty = Vec::new();
+        let mut already_dirty_count = 0usize;
+
+        for gy in 0..self.grid_rows {
+            for gx in 0..self.grid_cols {
+                let idx = gy * self.grid_cols + gx;
+                if !matches!(self.states[idx], HostTileState::SharpClean) {
+                    already_dirty_count += 1;
+                    if already_dirty_count + newly_dirty.len() > max_total_dirty {
+                        return None;
+                    }
+                    continue;
+                }
+                let (x0, y0, tw, th) = self.tile_rect(gx, gy);
+                let base_off = y0 * stride + x0 * 4;
+                let prev_view = TileView {
+                    data: &self.ref_rgba[base_off..],
+                    width: tw,
+                    height: th,
+                    stride,
+                    format,
+                };
+                let curr_view = TileView {
+                    data: &frame_bytes[base_off..],
+                    width: tw,
+                    height: th,
+                    stride,
+                    format,
+                };
+                if has_tile_changed(&prev_view, &curr_view, SampleMode::Exact) {
+                    newly_dirty.push((gx, gy));
+                    if newly_dirty.len() > max_new_dirty
+                        || already_dirty_count + newly_dirty.len() > max_total_dirty
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        self.stashed_idle_tile = None;
+        let row_bytes_mask = self.grid_cols.div_ceil(8);
+        let mut bitmap = vec![0u8; row_bytes_mask * self.grid_rows];
+        for &(gx, gy) in &newly_dirty {
+            let (x0, y0, tw, th) = self.tile_rect(gx, gy);
+            let base_off = y0 * stride + x0 * 4;
+            for y in 0..th {
+                let row_off = base_off + y * stride;
+                self.ref_rgba[row_off..row_off + tw * 4]
+                    .copy_from_slice(&frame_bytes[row_off..row_off + tw * 4]);
+            }
+            let idx = gy * self.grid_cols + gx;
+            self.states[idx] = HostTileState::LossyDirty {
+                last_change_ms: now_ms,
+                video_seq: frame_seq,
+            };
+        }
+        for gy in 0..self.grid_rows {
+            for gx in 0..self.grid_cols {
+                let idx = gy * self.grid_cols + gx;
+                if let HostTileState::LossyDirty { last_change_ms, .. } = self.states[idx] {
+                    bitmap[gy * row_bytes_mask + (gx >> 3)] |= 1u8 << (gx & 7);
+                    self.states[idx] = HostTileState::LossyDirty {
+                        last_change_ms,
+                        video_seq: frame_seq,
+                    };
+                } else if !matches!(self.states[idx], HostTileState::SharpClean) {
+                    bitmap[gy * row_bytes_mask + (gx >> 3)] |= 1u8 << (gx & 7);
+                }
+            }
+        }
+        self.diag_exact_partial_frames = self.diag_exact_partial_frames.saturating_add(1);
+        Some(OwnedHybridVideoPrefix {
+            color_flags: 0,
+            grid_cols: self.grid_cols as u8,
+            dirty_tile_bitmap: bitmap,
+        })
+    }
+
+    /// Builds a zero-readback `dirty_tile_bitmap` for a post-IDR static QP refinement P-frame
+    /// encoding the **exact same `cap_seq`**: preserves all already-converged `SharpClean` tiles
+    /// (`bit = 0`, `discard;` on client) and preserves `last_change_ms` on `LossyDirty` tiles so
+    /// static QP refinements never reset the lossless convergence countdown.
+    pub fn build_non_sharp_only_video_mask(
+        &mut self,
+        width: u32,
+        height: u32,
+        frame_seq: u32,
+    ) -> Option<OwnedHybridVideoPrefix> {
+        if width == 0
+            || height == 0
+            || self.width != width
+            || self.height != height
+            || self.states.is_empty()
+            || self.grid_cols == 0
+            || self.grid_rows == 0
+            || self.grid_cols > u8::MAX as usize
+            || self.grid_rows > u8::MAX as usize
+        {
+            return None;
+        }
+        let row_bytes_mask = self.grid_cols.div_ceil(8);
+        let mut bitmap = vec![0u8; row_bytes_mask * self.grid_rows];
+        for gy in 0..self.grid_rows {
+            for gx in 0..self.grid_cols {
+                let idx = gy * self.grid_cols + gx;
+                match self.states[idx] {
+                    HostTileState::SharpClean => {}
+                    HostTileState::LossyDirty { last_change_ms, .. } => {
+                        bitmap[gy * row_bytes_mask + (gx >> 3)] |= 1u8 << (gx & 7);
+                        self.states[idx] = HostTileState::LossyDirty {
+                            last_change_ms,
+                            video_seq: frame_seq,
+                        };
+                    }
+                    HostTileState::PatchQueued { .. } => {
+                        bitmap[gy * row_bytes_mask + (gx >> 3)] |= 1u8 << (gx & 7);
+                    }
+                }
+            }
+        }
+        self.diag_static_refine_frames = self.diag_static_refine_frames.saturating_add(1);
+        Some(OwnedHybridVideoPrefix {
+            color_flags: 0,
+            grid_cols: self.grid_cols as u8,
+            dirty_tile_bitmap: bitmap,
+        })
     }
 
     /// Marks the entire grid `LossyDirty` for a motion H.264/HEVC frame **without any RGBA readback**,
@@ -253,6 +558,7 @@ impl HybridGfxHostScheduler {
                 bitmap[gy * row_bytes_mask + row_bytes_mask - 1] = row_tail_mask;
             }
         }
+        self.diag_full_motion_frames = self.diag_full_motion_frames.saturating_add(1);
         Some(OwnedHybridVideoPrefix {
             color_flags: 0,
             grid_cols: self.grid_cols as u8,
@@ -267,12 +573,26 @@ impl HybridGfxHostScheduler {
 
     #[cfg(test)]
     pub(crate) fn record_encode_duration_for_test(&mut self, elapsed_us: u128) -> bool {
-        self.record_pass_elapsed(elapsed_us)
+        self.record_tiles_elapsed(elapsed_us, 1)
     }
 
-    fn record_pass_elapsed(&mut self, elapsed_us: u128) -> bool {
-        if elapsed_us > CPU_OVERLOAD_PASS_US {
+    fn record_tiles_elapsed(&mut self, elapsed_us: u128, tiles_encoded: usize) -> bool {
+        let count = tiles_encoded.max(1);
+        let per_tile_us = elapsed_us / (count as u128);
+        let el_u64 = elapsed_us.min(u64::MAX as u128) as u64;
+        let pt_u64 = per_tile_us.min(u64::MAX as u128) as u64;
+        if el_u64 > self.diag_max_pass_us {
+            self.diag_max_pass_us = el_u64;
+            self.diag_max_pass_tiles = tiles_encoded;
+        }
+        if pt_u64 > self.diag_max_per_tile_us {
+            self.diag_max_per_tile_us = pt_u64;
+        }
+        if elapsed_us > CPU_OVERLOAD_PASS_US && per_tile_us > CPU_OVERLOAD_PER_TILE_US {
             self.overload_strikes = self.overload_strikes.saturating_add(1);
+            if self.overload_strikes > self.diag_peak_overload_strikes {
+                self.diag_peak_overload_strikes = self.overload_strikes;
+            }
             self.overload_strikes >= CPU_OVERLOAD_STRIKE_LIMIT
         } else {
             self.overload_strikes = 0;
@@ -282,7 +602,7 @@ impl HybridGfxHostScheduler {
 
     fn refill_tokens(&mut self, now_ms: u64) {
         let rate_bytes_per_ms = f64::from(self.max_patch_kbps) / 8.0;
-        let max_burst = (rate_bytes_per_ms * 250.0).max(MAX_IDLE_BATCH_BYTES as f64);
+        let max_burst = (rate_bytes_per_ms * 300.0).max((MAX_IDLE_BATCH_BYTES * 2) as f64);
         if self.last_refill_ms == 0 || now_ms < self.last_refill_ms {
             self.last_refill_ms = now_ms;
             self.token_bytes = max_burst;
@@ -355,6 +675,7 @@ impl HybridGfxHostScheduler {
                 last_change_ms: now_ms,
                 video_seq: frame_seq,
             });
+            self.diag_full_motion_frames = self.diag_full_motion_frames.saturating_add(1);
             return HybridHostStepOutcome::MotionVideoMask {
                 dirty_tile_bitmap: bitmap,
                 grid_cols: self.grid_cols.min(u8::MAX as usize) as u8,
@@ -362,7 +683,7 @@ impl HybridGfxHostScheduler {
             };
         }
 
-        let sample_mode = SampleMode::RotatingQuarter { phase: self.phase };
+        let sample_mode = SampleMode::Exact;
         self.phase = self.phase.wrapping_add(1);
 
         for gy in 0..self.grid_rows {
@@ -393,7 +714,8 @@ impl HybridGfxHostScheduler {
             return HybridHostStepOutcome::IdleNoChange;
         }
 
-        let is_micro_bypass = dirty_indices.len() * 100 <= total_tiles * MICRO_BYPASS_MAX_DIRTY_PCT
+        let is_micro_bypass = dirty_indices.len().saturating_mul(100)
+            <= total_tiles.saturating_mul(MICRO_BYPASS_MAX_DIRTY_PCT)
             && width <= u16::MAX as u32
             && height <= u16::MAX as u32
             && self.grid_cols <= 255
@@ -431,9 +753,13 @@ impl HybridGfxHostScheduler {
                     payload: self.scratch_tile.clone(),
                 });
             }
-            if self.record_pass_elapsed(started.elapsed().as_micros()) {
+            if self.record_tiles_elapsed(started.elapsed().as_micros(), patches.len()) {
                 return HybridHostStepOutcome::CircuitBreak(HybridGfxFallbackReason::CpuOverload);
             }
+            let bytes_emitted: u64 = patches.iter().map(|p| p.payload.len() as u64).sum();
+            self.diag_micro_bypass_batches = self.diag_micro_bypass_batches.saturating_add(1);
+            self.diag_tiles_encoded = self.diag_tiles_encoded.saturating_add(patches.len() as u64);
+            self.diag_patch_bytes_emitted = self.diag_patch_bytes_emitted.saturating_add(bytes_emitted);
             return HybridHostStepOutcome::MicroTileBypass(TilePatchBatch {
                 source_id,
                 ref_frame_seq: frame_seq,
@@ -509,7 +835,7 @@ impl HybridGfxHostScheduler {
                     }
                 }
             }
-            if uncovered_tiles.len() * 100 <= total_tiles * 35 {
+            if uncovered_tiles.len().saturating_mul(100) <= total_tiles.saturating_mul(35) {
                 let started = Instant::now();
                 let mut patches = Vec::with_capacity(uncovered_tiles.len());
                 for &(gx, gy) in &uncovered_tiles {
@@ -536,11 +862,16 @@ impl HybridGfxHostScheduler {
                 }
                 self.ref_rgba.copy_from_slice(&frame_bytes[..expected_len]);
                 self.states.fill(HostTileState::SharpClean);
-                if self.record_pass_elapsed(started.elapsed().as_micros()) {
+                if self.record_tiles_elapsed(started.elapsed().as_micros(), patches.len()) {
                     return HybridHostStepOutcome::CircuitBreak(
                         HybridGfxFallbackReason::CpuOverload,
                     );
                 }
+                let bytes_emitted: u64 = patches.iter().map(|p| p.payload.len() as u64).sum();
+                self.diag_micro_bypass_batches = self.diag_micro_bypass_batches.saturating_add(1);
+                self.diag_tiles_encoded = self.diag_tiles_encoded.saturating_add(patches.len() as u64);
+                self.diag_patch_bytes_emitted = self.diag_patch_bytes_emitted.saturating_add(bytes_emitted);
+                self.diag_move_rects_emitted = self.diag_move_rects_emitted.saturating_add(1);
                 return HybridHostStepOutcome::MicroTileBypass(TilePatchBatch {
                     source_id,
                     ref_frame_seq: frame_seq,
@@ -563,6 +894,7 @@ impl HybridGfxHostScheduler {
             };
         }
         self.ref_rgba.copy_from_slice(&frame_bytes[..expected_len]);
+        self.diag_full_motion_frames = self.diag_full_motion_frames.saturating_add(1);
         HybridHostStepOutcome::MotionVideoMask {
             dirty_tile_bitmap: bitmap,
             grid_cols: self.grid_cols.min(u8::MAX as usize) as u8,
@@ -644,6 +976,7 @@ impl HybridGfxHostScheduler {
         let started = Instant::now();
         let mut patches = Vec::new();
         let mut batch_bytes = 0usize;
+        let mut work_units = 0usize;
 
         for ci in 0..self.candidate_scratch.len() {
             let (_, gy, gx) = self.candidate_scratch[ci];
@@ -691,7 +1024,11 @@ impl HybridGfxHostScheduler {
                 grid_y: gy as u8,
                 payload,
             });
-            if self.token_bytes < 16.0 || batch_bytes >= MAX_IDLE_BATCH_BYTES {
+            work_units += if item_cost <= 36 { 1 } else { 8 };
+            if self.token_bytes < 16.0
+                || batch_bytes >= MAX_IDLE_BATCH_BYTES
+                || work_units >= MAX_IDLE_WORK_UNITS_PER_PASS
+            {
                 break;
             }
         }
@@ -699,8 +1036,20 @@ impl HybridGfxHostScheduler {
         if patches.is_empty() {
             return Ok(None);
         }
-        if self.record_pass_elapsed(started.elapsed().as_micros()) {
+        if self.record_tiles_elapsed(started.elapsed().as_micros(), patches.len()) {
             return Err(HybridGfxFallbackReason::CpuOverload);
+        }
+        self.diag_idle_batches = self.diag_idle_batches.saturating_add(1);
+        self.diag_tiles_encoded = self.diag_tiles_encoded.saturating_add(patches.len() as u64);
+        self.diag_patch_bytes_emitted = self
+            .diag_patch_bytes_emitted
+            .saturating_add(batch_bytes as u64);
+        if !self.reached_full_converge_once
+            && !self.states.is_empty()
+            && !self.has_pending_dirty_tiles()
+        {
+            self.reached_full_converge_once = true;
+            self.first_converge_pending_report = true;
         }
         Ok(Some(TilePatchBatch {
             source_id,
@@ -775,9 +1124,13 @@ impl HybridGfxHostScheduler {
                     });
                 }
             }
-            if self.record_pass_elapsed(started.elapsed().as_micros()) {
+            if self.record_tiles_elapsed(started.elapsed().as_micros(), patches.len()) {
                 return Err(HybridGfxFallbackReason::CpuOverload);
             }
+            let bytes_emitted: u64 = patches.iter().map(|p| p.payload.len() as u64).sum();
+            self.diag_pure_lite_batches = self.diag_pure_lite_batches.saturating_add(1);
+            self.diag_tiles_encoded = self.diag_tiles_encoded.saturating_add(patches.len() as u64);
+            self.diag_patch_bytes_emitted = self.diag_patch_bytes_emitted.saturating_add(bytes_emitted);
             return Ok(Some(TilePatchBatch {
                 source_id,
                 ref_frame_seq: frame_seq,
@@ -849,7 +1202,7 @@ impl HybridGfxHostScheduler {
                 }
             }
         } else {
-            let sample_mode = SampleMode::RotatingQuarter { phase: self.phase };
+            let sample_mode = SampleMode::Exact;
             self.phase = self.phase.wrapping_add(1);
             for gy in 0..self.grid_rows {
                 for gx in 0..self.grid_cols {
@@ -899,7 +1252,10 @@ impl HybridGfxHostScheduler {
                 return Err(HybridGfxFallbackReason::DecodeError);
             }
             let item_cost = self.scratch_tile.len() + 4;
-            if !patches.is_empty() && move_rects.is_empty() && batch_bytes + item_cost > MAX_IDLE_BATCH_BYTES * 2 {
+            if !patches.is_empty()
+                && move_rects.is_empty()
+                && batch_bytes + item_cost > MAX_PURE_LITE_BATCH_BYTES
+            {
                 // Keep remaining dirty tiles un-copied in ref_rgba so next tick flushes them.
                 self.states[gy * self.grid_cols + gx] = HostTileState::LossyDirty {
                     last_change_ms: now_ms,
@@ -924,9 +1280,17 @@ impl HybridGfxHostScheduler {
         if !move_rects.is_empty() {
             self.ref_rgba.copy_from_slice(&frame_bytes[..expected_len]);
         }
-        if self.record_pass_elapsed(started.elapsed().as_micros()) {
+        if self.record_tiles_elapsed(started.elapsed().as_micros(), patches.len()) {
             return Err(HybridGfxFallbackReason::CpuOverload);
         }
+        self.diag_pure_lite_batches = self.diag_pure_lite_batches.saturating_add(1);
+        self.diag_tiles_encoded = self.diag_tiles_encoded.saturating_add(patches.len() as u64);
+        self.diag_patch_bytes_emitted = self
+            .diag_patch_bytes_emitted
+            .saturating_add(batch_bytes as u64);
+        self.diag_move_rects_emitted = self
+            .diag_move_rects_emitted
+            .saturating_add(move_rects.len() as u64);
         Ok(Some(TilePatchBatch {
             source_id,
             ref_frame_seq: frame_seq,
@@ -2171,5 +2535,135 @@ mod tests {
 
         let _ = shut_tx.send(true);
         let _ = std::fs::remove_dir_all(&stage_dir);
+    }
+
+    #[test]
+    fn qhd_2560x1440_complex_desktop_idle_convergence_slices_cleanly_without_cpu_overload() {
+        let w = 2560u32;
+        let h = 1440u32;
+        let mut frame = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let off = (y * w as usize + x) * 4;
+                frame[off] = ((x * 7 + y * 3) & 0xFF) as u8;
+                frame[off + 1] = (((x * 5) ^ (y * 11)) & 0xFF) as u8;
+                frame[off + 2] = ((x + y * 13) & 0xFF) as u8;
+                frame[off + 3] = 255;
+            }
+        }
+        let mut sched = HybridGfxHostScheduler::new(150, 80_000);
+        assert!(sched.note_motion_video_frame(w, h, 1, 100).is_some());
+
+        let mut total_patches = 0usize;
+        let mut ticks = 0usize;
+        while sched.has_pending_dirty_tiles() && ticks < 400 {
+            let now_ms = 300 + (ticks as u64) * 35;
+            let batch = sched
+                .poll_idle_convergence(0, w, h, PixelFormat::Rgba8, &frame, 1, now_ms)
+                .expect("QHD idle convergence must never trip CpuOverload")
+                .expect("expected progress batch while dirty tiles remain");
+            assert!(
+                batch.patches.len() <= MAX_IDLE_WORK_UNITS_PER_PASS / 8 || batch.patches.len() <= 920
+            );
+            total_patches += batch.patches.len();
+            ticks += 1;
+        }
+        assert_eq!(total_patches, 40 * 23);
+        assert_eq!(sched.sharp_coverage_pct(), 100.0);
+        assert!(!sched.has_pending_dirty_tiles());
+    }
+
+    #[test]
+    fn exact_video_mask_preserves_sharp_tiles_while_typing_and_aborts_on_window_drag() {
+        // 640x320 => 10x5 = 50 tiles (12% = 6 tiles)
+        let w = 640u32;
+        let h = 320u32;
+        let mut frame = vec![30u8; (w * h * 4) as usize];
+        for px in frame.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let mut sched = HybridGfxHostScheduler::new(150, 80_000);
+        assert!(sched.note_motion_video_frame(w, h, 1, 100).is_some());
+        let _ = sched
+            .poll_idle_convergence(0, w, h, PixelFormat::Rgba8, &frame, 1, 300)
+            .unwrap()
+            .expect("initial convergence");
+        assert_eq!(sched.sharp_coverage_pct(), 100.0);
+
+        // Mutate a row (`y = 1`) that RotatingQuarter could skip on some phases, in only 2 tiles (4% <= 12%).
+        frame[((640) + 10) * 4] = 250;
+        frame[((640) + 2 * 64 + 10) * 4] = 240;
+        let partial = sched
+            .build_exact_video_mask_if_small(w, h, PixelFormat::Rgba8, &frame, 2, 340, 12)
+            .expect("small typing change must produce exact partial video mask");
+        assert_eq!(partial.grid_cols, 10);
+        assert_eq!(partial.dirty_tile_bitmap[0], 0b0000_0101);
+        assert!(sched.has_any_sharp_clean_tiles());
+        assert_eq!(sched.sharp_coverage_pct(), 96.0);
+
+        // Mutate 10 tiles (20% > 12%) -> must abort cleanly to None so caller sends full motion mask.
+        for gx in 0..10 {
+            let off = (640 + gx * 64 + 3) * 4;
+            frame[off + 1] = 220;
+        }
+        assert!(
+            sched
+                .build_exact_video_mask_if_small(w, h, PixelFormat::Rgba8, &frame, 3, 380, 12)
+                .is_none(),
+            "large window drag must short-circuit to full motion mask"
+        );
+    }
+
+    #[test]
+    fn diag_snapshot_and_static_refinement_mask_preserve_sharp_tiles() {
+        let w = 256u32;
+        let h = 128u32; // 4x2 = 8 tiles
+        let mut frame = vec![32u8; (w * h * 4) as usize];
+        for px in frame.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let mut sched = HybridGfxHostScheduler::new(85, 80_000);
+        assert!(sched.note_motion_video_frame(w, h, 1, 100).is_some());
+        assert!(sched.take_first_full_converge_milestone().is_none());
+
+        let _ = sched
+            .poll_idle_convergence(0, w, h, PixelFormat::Rgba8, &frame, 1, 200)
+            .unwrap()
+            .expect("initial convergence batch");
+        assert!(sched.take_first_full_converge_milestone().is_some());
+        assert!(sched.take_first_full_converge_milestone().is_none());
+
+        // Dirty 1 tile (0, 0) via exact partial video mask.
+        frame[0] = 250;
+        assert!(
+            sched
+                .build_exact_video_mask_if_small(w, h, PixelFormat::Rgba8, &frame, 2, 240, 25)
+                .is_some()
+        );
+
+        // Static QP refinement mask for same cap_seq must keep SharpClean tiles at 0 and dirty tile (0,0) at 1.
+        let refine_mask = sched
+            .build_non_sharp_only_video_mask(w, h, 3)
+            .expect("static refinement mask");
+        assert_eq!(refine_mask.dirty_tile_bitmap, vec![0b0000_0001, 0b0000_0000]);
+        assert_eq!(sched.sharp_coverage_pct(), 87.5);
+
+        let snap = sched.take_periodic_diag_snapshot();
+        assert_eq!(snap.full_motion_frames, 1);
+        assert_eq!(snap.exact_partial_frames, 1);
+        assert_eq!(snap.static_refine_frames, 1);
+        assert_eq!(snap.idle_batches, 1);
+        assert_eq!(snap.tiles_encoded, 8);
+        assert!(snap.patch_bytes_emitted > 0);
+        assert!(snap.reached_full_converge_once);
+
+        // Window counters must reset after take_periodic_diag_snapshot.
+        let next = sched.peek_diag_stats();
+        assert_eq!(next.full_motion_frames, 0);
+        assert_eq!(next.exact_partial_frames, 0);
+        assert_eq!(next.static_refine_frames, 0);
+        assert_eq!(next.idle_batches, 0);
+        assert_eq!(next.tiles_encoded, 0);
+        assert!(next.reached_full_converge_once);
     }
 }

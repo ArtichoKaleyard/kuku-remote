@@ -1,0 +1,88 @@
+name: KuKu-GFX Feedback / KuKu-GFX 实验性无损编码反馈
+description: Share feedback, bandwidth/sharpness benchmarks, or bugs for experimental KuKu-GFX hybrid lossless encoding (v0.1.9.019+)
+title: "[KuKu-GFX]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing **KuKu-GFX** experimental hybrid lossless encoding (`v0.1.9.019+`)!
+        You can also join our pinned public feedback threads:
+        - 中文公测反馈帖：[#63](https://github.com/kukuvm/kuku-remote/issues/63)
+        - English Feedback Thread：[#64](https://github.com/kukuvm/kuku-remote/issues/64)
+
+        Never paste passwords, Security PINs, or private Access Keys here.
+  - type: input
+    id: version
+    attributes:
+      label: App Version / 客户端版本号
+      description: 4-segment build version on both ends (e.g. 0.1.9.019)
+      placeholder: "0.1.9.xxx"
+    validations:
+      required: true
+  - type: dropdown
+    id: controller_os
+    attributes:
+      label: Controller Platform / 主控端系统
+      options:
+        - Windows 10/11 (x64)
+        - Windows 7/8/10/11 (KuKu Remote Lite)
+        - macOS (Apple Silicon)
+        - macOS (Intel x64)
+        - macOS 11+ (KuKu Remote Lite)
+        - Linux Desktop
+        - Linux Desktop (KuKu Remote Lite)
+        - Android (full / controller)
+        - iOS / iPadOS
+        - HarmonyOS NEXT
+        - Web Client (web-remote / Browser)
+    validations:
+      required: true
+  - type: dropdown
+    id: target_os
+    attributes:
+      label: Host Target / 被控端类型
+      options:
+        - Windows Desktop
+        - Windows Desktop (KuKu Remote Lite)
+        - macOS Desktop
+        - macOS Desktop (KuKu Remote Lite)
+        - Linux Desktop
+        - Linux Desktop (KuKu Remote Lite)
+        - Linux Headless Server (kuku-remote-agent)
+        - Android Phone (full / agent)
+        - iOS / iPadOS (ReplayKit)
+        - HarmonyOS NEXT / PC
+        - KuKuVM Android Instance
+    validations:
+      required: true
+  - type: dropdown
+    id: network_path
+    attributes:
+      label: Network Path / 网络链路
+      options:
+        - LAN Direct / 局域网直连
+        - WAN P2P Direct / 公网 P2P 直连
+        - Self-Hosted Relay / 自建中继
+        - Official Relay / 官方中继
+        - Narrowband or Hotspot + Data Saver / 窄带或热点省流模式
+    validations:
+      required: true
+  - type: textarea
+    id: scenario
+    attributes:
+      label: Test Scenario & Comparison / 测试场景与对比体验
+      placeholder: |
+        - Scenario (IDE / Terminal / Browsing / Motion-to-Idle / Multi-Monitor / HiDPI scaling):
+        - Sharpness / Smoothness / Bandwidth / CPU comparison vs. Classic Video or Windows RDP:
+    validations:
+      required: true
+  - type: textarea
+    id: hud_and_fallback
+    attributes:
+      label: HUD Metrics & Auto-Fallback Reason / HUD 指标与自动回退原因（可选）
+      placeholder: |
+        - GFX Mode / Sharp Coverage / Tile BW & Decode:
+        - If you saw "KuKu-GFX fell back to classic video encoding (...)", paste the reason and steps here:
+    validations:
+      required: false

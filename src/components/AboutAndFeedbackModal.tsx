@@ -257,7 +257,12 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     setTab(cloudEnabled ? initialTab : "about");
     if (initialCategory) {
       setCategory(initialCategory);
-      if (initialCategory === "bug" || initialCategory === "connection" || initialCategory === "performance") {
+      if (
+        initialCategory === "bug" ||
+        initialCategory === "connection" ||
+        initialCategory === "performance" ||
+        initialCategory === "kuku_gfx"
+      ) {
         setConsentLogs(true);
       }
     }
@@ -781,7 +786,12 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                   value={category}
                   onChange={(nextCat) => {
                     setCategory(nextCat);
-                    if (nextCat === "bug" || nextCat === "connection" || nextCat === "performance") {
+                    if (
+                      nextCat === "bug" ||
+                      nextCat === "connection" ||
+                      nextCat === "performance" ||
+                      nextCat === "kuku_gfx"
+                    ) {
                       setConsentLogs(true);
                     }
                   }}
@@ -789,6 +799,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                     { value: "bug", label: t("app.fbCatBug") },
                     { value: "connection", label: t("app.fbCatConnection") },
                     { value: "performance", label: t("app.fbCatPerformance") },
+                    { value: "kuku_gfx", label: t("app.fbCatKukuGfx") },
                     { value: "feature", label: t("app.fbCatFeature") },
                     { value: "account", label: t("app.fbCatAccount") },
                     { value: "other", label: t("app.fbCatOther") },

@@ -188,10 +188,10 @@ export function LandscapeEdgeTriggers(props: LandscapeEdgeTriggersProps) {
   if (!visible) return null;
   if (collapsed) {
     return (
-      <div className="kr-kuku-edge-zones is-collapsed kr-kuku-floating-ctl">
+      <div className="kr-kuku-edge-zones is-collapsed">
         <button
           type="button"
-          className="kr-kuku-edge-reveal-tab"
+          className="kr-kuku-edge-reveal-tab kr-kuku-floating-ctl"
           aria-label={t("stage.expandEdgeTriggersAria")}
           title={t("stage.expandEdgeTriggersAria")}
           onClick={(e) => {
@@ -247,10 +247,10 @@ export function LandscapeEdgeTriggers(props: LandscapeEdgeTriggersProps) {
   };
   const command = isMacTarget ? 0x08 : 0x01;
   return (
-    <div className="kr-kuku-edge-zones kr-kuku-floating-ctl">
+    <div className="kr-kuku-edge-zones">
       <button
         type="button"
-        className="kr-kuku-edge-toggle"
+        className="kr-kuku-edge-toggle kr-kuku-floating-ctl"
         aria-label={t("stage.collapseEdgeTriggersAria")}
         title={t("stage.collapseEdgeTriggersAria")}
         onClick={(e) => {
@@ -282,7 +282,7 @@ export function LandscapeEdgeTriggers(props: LandscapeEdgeTriggersProps) {
         const pressed = bit ? Boolean(modifiers & bit) : rightClickModeHeld;
         return (
           <Button variant="ghost" size="sm" key={bit} type="button" aria-pressed={pressed}
-            className={`kr-kuku-edge-pill ${pressed ? "pressed" : ""}`} {...hold(bit)}>
+            className={`kr-kuku-edge-pill kr-kuku-floating-ctl ${pressed ? "pressed" : ""}`} {...hold(bit)}>
             {label}
           </Button>
         );

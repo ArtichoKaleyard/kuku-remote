@@ -98,6 +98,7 @@ import {
   loadDesktopTouchMode,
   normalizeDesktopWheel,
   panViewportByPixels,
+  projectStagePointToRemoteNorm,
   panViewportToRevealPoint,
   pinchZoomAround,
   saveDesktopTouchMode,
@@ -5252,6 +5253,7 @@ export default function App() {
         savedAddrPinsRef.current.get(targetHost.addr) ??
         (pinInputLatestRef.current.trim() ? pinInputLatestRef.current.trim() : null);
 
+      const transientRejectStart = { streak: 0, firstAtMs: 0 };
       for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
         if (
           cancelled ||
@@ -5300,14 +5302,21 @@ export default function App() {
 
           let reconnectedView: ConnectedHostView | null = null;
           let kickedOrPausedByHost: unknown = null;
+          let transientStartupReject: unknown = null;
           const checkHostRejected = (err: unknown): null => {
             const msg = String(err);
             if (
-              /kicked_by_host_user|agent_shield_paused|manual_rejected|MANUAL_APPROVAL_REJECTED|MANUAL_APPROVAL_TIMEOUT|HOST_UNCONFIGURED_SECURITY|remote_control_disabled|connection_cancelled/i.test(
+              /kicked_by_host_user|manual_rejected|MANUAL_APPROVAL_REJECTED|MANUAL_APPROVAL_TIMEOUT|connection_cancelled/i.test(
                 msg
               )
             ) {
               kickedOrPausedByHost = err;
+            } else if (
+              /agent_shield_paused|HOST_UNCONFIGURED_SECURITY|remote_control_disabled/i.test(msg)
+            ) {
+              // During Windows/macOS pre-login -> desktop session handover, the incoming host
+              // can briefly reject early probes while initializing security/auth pubkeys.
+              transientStartupReject = err;
             } else if (/target_offline_signaling|TARGET_OFFLINE_SIGNALING/i.test(msg)) {
               sawTransientOffline = true;
             }
@@ -5385,6 +5394,24 @@ export default function App() {
                 }
               }
             }
+          }
+
+          if (!reconnectedView && transientStartupReject) {
+            const nowMs = Date.now();
+            if (transientRejectStart.streak === 0) {
+              transientRejectStart.firstAtMs = nowMs;
+            }
+            transientRejectStart.streak += 1;
+            if (
+              transientRejectStart.streak >= 2 &&
+              attempt >= 3 &&
+              nowMs - transientRejectStart.firstAtMs >= 1500
+            ) {
+              kickedOrPausedByHost = transientStartupReject;
+            }
+          } else if (reconnectedView) {
+            transientRejectStart.streak = 0;
+            transientRejectStart.firstAtMs = 0;
           }
 
           if (kickedOrPausedByHost) {
@@ -10110,10 +10137,15 @@ export default function App() {
     let tileWindowBytes = 0;
     const handleRendererHybridCircuitBreak = (reason: string) => {
       if (cancelled) return;
+      const snap = renderer?.takeHybridDiagSnapshot(false) ?? activeRendererRef.current?.takeHybridDiagSnapshot(false);
       sessionHybridBlockedRef.current = true;
       setLiveHybridGfxActive(false);
       setLiveHybridPipelineMode("classic_video");
-      logDiag("warn", "video.gfx", `KuKu-GFX circuit breaker tripped: ${reason}`);
+      logDiag(
+        "warn",
+        "video.gfx",
+        `KuKu-GFX circuit breaker tripped: reason=${reason} host=${activeHostId} backend=${snap?.backend ?? "none"} wasm=${snap?.wasmAccel ?? false} frame=${snap?.frameW ?? 0}x${snap?.frameH ?? 0} canvas=${snap?.backingW ?? 0}x${snap?.backingH ?? 0} sharp_pct=${snap?.sharpPct ?? 0} dec_ema_ms=${snap?.decodeEmaMs ?? 0}`
+      );
       showToast(tFuncRef.current("stage.hybridGfxFallbackToast", { reason }));
       const tid = activeTargetIdRef.current;
       if (tid) {
@@ -10376,9 +10408,17 @@ export default function App() {
         }
         recordFrameDelivered(nextVf.w, nextVf.h);
         if (pendingTileBatches.length > 0 && glRenderer) {
+          let anyBatchApplied = false;
+          let lastBatchApplied = false;
           while (pendingTileBatches.length > 0) {
             const batch = pendingTileBatches.shift()!;
-            glRenderer.applyHybridTilePatchBatch(batch);
+            const isLast = pendingTileBatches.length === 0;
+            const ok = glRenderer.applyHybridTilePatchBatch(batch, isLast);
+            if (ok) anyBatchApplied = true;
+            lastBatchApplied = isLast && ok;
+          }
+          if (anyBatchApplied && !lastBatchApplied) {
+            glRenderer.presentHybridCanvas();
           }
           if (hybridGfxEnabledRef.current) {
             const pct = glRenderer.getHybridSharpCoveragePct();
@@ -10395,9 +10435,12 @@ export default function App() {
         let anyApplied = false;
         let appliedW = 0;
         let appliedH = 0;
+        let lastBatchApplied = false;
         while (pendingTileBatches.length > 0) {
           const batch = pendingTileBatches.shift()!;
-          if (glRenderer?.applyHybridTilePatchBatch(batch)) {
+          const isLast = pendingTileBatches.length === 0;
+          const ok = Boolean(glRenderer?.applyHybridTilePatchBatch(batch, isLast));
+          if (ok) {
             anyApplied = true;
             appliedW = batch.canvasW;
             appliedH = batch.canvasH;
@@ -10408,6 +10451,10 @@ export default function App() {
               lastSeqRef.current = batch.refFrameSeq;
             }
           }
+          lastBatchApplied = isLast && ok;
+        }
+        if (anyApplied && !lastBatchApplied && glRenderer) {
+          glRenderer.presentHybridCanvas();
         }
         if (anyApplied) {
           lastFrameAt = performance.now();
@@ -10810,11 +10857,15 @@ export default function App() {
             void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
           }
           sessionHybridBlockedRef.current = false;
+          const targetMediaCaps = activeTargetObjRef.current?.capabilities?.media;
           if (
             hybridGfxEnabledRef.current &&
-            (activeTargetObjRef.current?.capabilities?.media?.supports_hybrid_gfx_v1 ||
-              activeTargetObjRef.current?.capabilities?.media?.supports_pure_tile_lite)
+            (targetMediaCaps?.supports_hybrid_gfx_v1 || targetMediaCaps?.supports_pure_tile_lite)
           ) {
+            const canUseHybridVideo =
+              Boolean(targetMediaCaps?.supports_hybrid_gfx_v1) && !h264RuntimeFailedRef.current;
+            const allowPureTileLite =
+              !canUseHybridVideo && Boolean(targetMediaCaps?.supports_pure_tile_lite);
             void remoteApi
               .setRemoteHybridGfxMode(
                 activeHostId,
@@ -10822,7 +10873,7 @@ export default function App() {
                 true,
                 true,
                 hybridGfxMaxPatchKbpsRef.current,
-                true
+                allowPureTileLite
               )
               .then((st) => {
                 if (!cancelled) {
@@ -10836,9 +10887,21 @@ export default function App() {
                   if (normalized === "classic_video") {
                     sessionHybridBlockedRef.current = true;
                     activeRendererRef.current?.setHybridGfxEnabled(false);
+                  } else {
+                    sessionHybridBlockedRef.current = false;
+                    activeRendererRef.current?.setHybridGfxEnabled(
+                      true,
+                      handleRendererHybridCircuitBreak
+                    );
                   }
                   setLiveHybridPipelineMode(normalized);
                   setLiveHybridGfxActive(normalized !== "classic_video");
+                  const snap = activeRendererRef.current?.takeHybridDiagSnapshot(false);
+                  logDiag(
+                    normalized === "classic_video" ? "warn" : "info",
+                    "video.gfx",
+                    `mode_state host=${activeHostId} target=${targetIdToSub} allow_pure=${allowPureTileLite} pipe=${normalized} reason=${st.fallback_reason ?? "none"} backend=${snap?.backend ?? "pending"}`
+                  );
                 }
               })
               .catch(() => {
@@ -10903,6 +10966,8 @@ export default function App() {
     });
 
     let bwWindowStart = performance.now();
+    let lastGfxDiagAt = bwWindowStart;
+    let gfxTenSecTileBytes = 0;
     let bwUiBytes = 0;
     let bwWindowBytes = 0;
     let bwActiveElapsedMs = 0;
@@ -10931,7 +10996,29 @@ export default function App() {
         setSessionTrafficBytes((prev) => (prev === nextBytes ? prev : nextBytes));
         const nextTileKbps = Math.round((tileWindowBytes * 8) / bwElapsed);
         setHybridTileKbps((prev) => (prev === nextTileKbps ? prev : nextTileKbps));
+        gfxTenSecTileBytes += tileWindowBytes;
         tileWindowBytes = 0;
+        const gfxElapsed = nowPerf - lastGfxDiagAt;
+        if (gfxElapsed >= 10_000) {
+          lastGfxDiagAt = nowPerf;
+          const avgTileKbps = Math.round((gfxTenSecTileBytes * 8) / gfxElapsed);
+          gfxTenSecTileBytes = 0;
+          if (hybridGfxEnabledRef.current && !sessionHybridBlockedRef.current) {
+            const snap = (renderer ?? activeRendererRef.current)?.takeHybridDiagSnapshot(true);
+            if (
+              snap &&
+              snap.enabled &&
+              (snap.keyframes + snap.maskedFrames + snap.batches + snap.staleDropped > 0 ||
+                avgTileKbps > 0)
+            ) {
+              logDiag(
+                "info",
+                "video.gfx",
+                `summary host=${activeHostId} backend=${snap.backend} wasm=${snap.wasmAccel} frame=${snap.frameW}x${snap.frameH} canvas=${snap.backingW}x${snap.backingH} sharp_pct=${snap.sharpPct} tile_kbps=${avgTileKbps} dec_ema_ms=${snap.decodeEmaMs} dec_max_ms=${snap.maxDecodeMs} kf=${snap.keyframes} masked_vf=${snap.maskedFrames} batches=${snap.batches} tiles=${snap.tilesApplied} stale_drop=${snap.staleDropped} move_rects=${snap.moveRects}`
+              );
+            }
+          }
+        }
         bwUiBytes = 0;
         bwWindowBytes = 0;
         bwActiveElapsedMs = 0;
@@ -11069,6 +11156,7 @@ export default function App() {
           } else {
             const batch = parseLiveTilePatchPacket(buf);
             if (batch) {
+              lastVideoPacketAt = nowPerf;
               if (pendingTileBatches.length >= 32) {
                 pendingTileBatches.shift();
               }
@@ -12014,13 +12102,8 @@ export default function App() {
               ? wrapRect.bottom - stageRect.bottom
               : stageRect.top - wrapRect.top;
           const unit = (v: number) => Math.min(1, Math.max(0, v));
-          const project = (p: Point, clamp: boolean) => {
-            const vp = viewportRef.current;
-            const x = 0.5 + (p.x / Math.max(1, width) - 0.5) / vp.zoom - vp.panX;
-            const y = 0.5 + (p.y / Math.max(1, height) - 0.5) / vp.zoom - vp.panY;
-            if (!clamp && (x < 0 || x > 1 || y < 0 || y > 1)) return null;
-            return { x: unit(x), y: unit(y) };
-          };
+          const project = (p: Point, clamp: boolean) =>
+            projectStagePointToRemoteNorm(p, width, height, viewportRef.current, clamp);
           const box = [width, height, effWrapW, effWrapH] as const;
           const obstacles = [obs.bottomObstaclePx, obs.rightObstaclePx] as const;
           if (refreshRectsNow) {
@@ -14373,15 +14456,28 @@ export default function App() {
       const hostId = activeHost?.host_id ?? activeHostIdRef.current;
       const tid = activeTarget?.id ?? activeTargetIdRef.current;
       activeRendererRef.current?.setHybridGfxEnabled(nextEnabled, (reason) => {
+        const snap = activeRendererRef.current?.takeHybridDiagSnapshot(false);
         sessionHybridBlockedRef.current = true;
         setLiveHybridGfxActive(false);
         setLiveHybridPipelineMode("classic_video");
+        logDiag(
+          "warn",
+          "video.gfx",
+          `KuKu-GFX circuit breaker tripped: reason=${reason} host=${hostId ?? ""} backend=${snap?.backend ?? "none"} wasm=${snap?.wasmAccel ?? false} frame=${snap?.frameW ?? 0}x${snap?.frameH ?? 0} canvas=${snap?.backingW ?? 0}x${snap?.backingH ?? 0} sharp_pct=${snap?.sharpPct ?? 0} dec_ema_ms=${snap?.decodeEmaMs ?? 0}`
+        );
         showToast(tFuncRef.current("stage.hybridGfxFallbackToast", { reason }));
         if (hostId && tid) {
           void remoteApi.setRemoteHybridGfxMode(hostId, tid, false, true).catch(() => {});
         }
       });
       if (hostId && tid) {
+        const targetMediaCaps = (activeTarget ?? activeTargetObjRef.current)?.capabilities?.media;
+        const canUseHybridVideo =
+          Boolean(targetMediaCaps?.supports_hybrid_gfx_v1) && !h264RuntimeFailedRef.current;
+        const allowPureTileLite =
+          Boolean(nextEnabled) &&
+          !canUseHybridVideo &&
+          Boolean(targetMediaCaps?.supports_pure_tile_lite);
         void remoteApi
           .setRemoteHybridGfxMode(
             hostId,
@@ -14389,7 +14485,7 @@ export default function App() {
             nextEnabled,
             true,
             hybridGfxMaxPatchKbpsRef.current,
-            nextEnabled
+            allowPureTileLite
           )
           .then((res) => {
             const normalized =
@@ -14404,6 +14500,12 @@ export default function App() {
             }
             setLiveHybridPipelineMode(normalized);
             setLiveHybridGfxActive(normalized !== "classic_video");
+            const snap = activeRendererRef.current?.takeHybridDiagSnapshot(false);
+            logDiag(
+              nextEnabled && normalized === "classic_video" ? "warn" : "info",
+              "video.gfx",
+              `mode_state host=${hostId} target=${tid} allow_pure=${allowPureTileLite} pipe=${normalized} reason=${res.fallback_reason ?? "none"} backend=${snap?.backend ?? "pending"}`
+            );
             if (nextEnabled && normalized === "classic_video" && res.fallback_reason) {
               showToast(
                 tFuncRef.current("stage.hybridGfxFallbackToast", { reason: res.fallback_reason })
@@ -14905,8 +15007,19 @@ export default function App() {
       setLiveHybridPipelineMode(pipe);
       setLiveHybridGfxActive(isActive);
       activeRendererRef.current?.setHybridGfxEnabled(isActive);
+      const snap = activeRendererRef.current?.takeHybridDiagSnapshot(false);
+      logDiag(
+        !isActive && payload.fallback_reason && payload.fallback_reason !== "user_off"
+          ? "warn"
+          : "info",
+        "video.gfx",
+        `mode_ack host=${activeHost?.host_id ?? ""} target=${payload.target_id} pipe=${pipe} reason=${payload.fallback_reason ?? "none"} backend=${snap?.backend ?? "none"}`
+      );
       if (!isActive) {
         cursorBitmapLruRef.current?.clear();
+        if (activeHost?.host_id) {
+          void remoteApi.requestRemoteKeyframe(activeHost.host_id).catch(() => {});
+        }
         if (payload.fallback_reason && payload.fallback_reason !== "user_off") {
           showToast(
             tFuncRef.current("stage.hybridGfxFallbackToast", {
@@ -15653,6 +15766,7 @@ export default function App() {
           setLiveYuv444(false);
           void refreshHostsRef.current?.();
         } else {
+          setCssRotated90(0);
           handleResetViewport();
         }
         lastSeqRef.current = 0;

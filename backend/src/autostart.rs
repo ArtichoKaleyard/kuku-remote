@@ -397,6 +397,52 @@ pub fn is_autostart_enabled() -> bool {
     }
 }
 
+pub fn format_windows_autostart_task_xml(exe_path: &str) -> String {
+    let escaped_exe = exe_path
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>KuKu Remote Autostart</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>false</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{escaped_exe}</Command>
+      <Arguments>--autostart</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#
+    )
+}
+
 pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
     if kuku_remote::portable::is_portable_mode() {
         if enabled {
@@ -454,9 +500,34 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
             let exe = current_executable_string()?;
             let cmd_val = format!("\"{exe}\" --autostart");
             if crate::desktop_host::is_process_elevated() {
-                // Register highest-privilege Scheduled Task when running elevated so future
-                // admin launches start silently at Windows logon without UAC prompts.
-                let task_ok = std::process::Command::new("schtasks")
+                // Register highest-privilege Scheduled Task via XML so future admin launches start
+                // silently at Windows logon even on battery power (default schtasks CLI skips on battery).
+                let xml_path = std::env::temp_dir().join("kuku-remote-autostart-task.xml");
+                let xml_content = format_windows_autostart_task_xml(&exe);
+                let mut utf16_bytes: Vec<u8> = Vec::with_capacity(2 + xml_content.len() * 2);
+                utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);
+                for unit in xml_content.encode_utf16() {
+                    utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+                }
+                let xml_written = fs::write(&xml_path, &utf16_bytes).is_ok();
+                let task_ok = if xml_written {
+                    let ok = std::process::Command::new("schtasks")
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .args([
+                            "/Create",
+                            "/TN",
+                            "KuKuRemoteAutostart",
+                            "/XML",
+                            &xml_path.to_string_lossy(),
+                            "/F",
+                        ])
+                        .output()
+                        .is_ok_and(|o| o.status.success());
+                    let _ = fs::remove_file(&xml_path);
+                    ok
+                } else {
+                    false
+                } || std::process::Command::new("schtasks")
                     .creation_flags(CREATE_NO_WINDOW)
                     .args([
                         "/Create",
@@ -739,5 +810,15 @@ mod tests {
             normalize_windows_exe_path(r"\\?\C:\Program Files\KuKu Remote\kuku-remote-app.exe"),
             r"C:\Program Files\KuKu Remote\kuku-remote-app.exe"
         );
+
+        let win_xml = format_windows_autostart_task_xml(
+            r"C:\Program Files\KuKu & Remote\kuku-remote-app.exe",
+        );
+        assert!(win_xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(win_xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(win_xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(win_xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(win_xml.contains(r"KuKu &amp; Remote\kuku-remote-app.exe"));
+        assert!(win_xml.contains("<Arguments>--autostart</Arguments>"));
     }
 }

@@ -3933,11 +3933,17 @@ export const remoteApi = {
   },
 
   setLocalVirtualDisplayActive(
-    active: boolean
+    active: boolean,
+    preset?: { width?: number; height?: number; hiDpi?: boolean }
   ): Promise<import("../types/remote").VirtualDisplayHostStatus> {
     return invoke<import("../types/remote").VirtualDisplayHostStatus>(
       "set_local_virtual_display_active",
-      { active }
+      {
+        active,
+        width: preset?.width,
+        height: preset?.height,
+        hiDpi: preset?.hiDpi,
+      }
     );
   },
 
