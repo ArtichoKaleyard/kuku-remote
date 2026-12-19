@@ -2511,11 +2511,11 @@ fn notify_windows_webview_position_changed(window: &tauri::Window) {
     }
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 #[cfg(target_os = "windows")]
 static PRELOGIN_TAKEOVER_ON_BOOT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
     kuku_proto::register_native_release_key(env!("KUKU_DERIVED_RELEASE_KEY"));
