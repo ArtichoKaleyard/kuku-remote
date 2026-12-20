@@ -2095,6 +2095,7 @@ pub async fn probe_saved_custom_endpoints_tcp(
     // that haven't been saved as bookmarks, because cross-LAN Tailscale cold handshakes often drop
     // initial UDP discovery probes while TCP SYN retries succeed reliably (#71).
     if allow_overlay && candidates.len() < MAX_CUSTOM_TCP_PROBES {
+        #[cfg_attr(not(feature = "cloud"), allow(unused_mut))]
         let mut cloud_nodes = load_cached_mesh_peers(state);
         #[cfg(feature = "cloud")]
         {
