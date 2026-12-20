@@ -42,7 +42,9 @@ static LINUX_GUARD_RESTORE_RUNNING: AtomicBool = AtomicBool::new(false);
 static LINUX_GUARD_HOME_RECT: std::sync::Mutex<Option<(i32, i32, i32, i32)>> =
     std::sync::Mutex::new(None);
 #[cfg(target_os = "linux")]
-static LINUX_GUARD_RECT: std::sync::Mutex<Option<(i32, i32, i32, i32, i32, i32, i32, i32)>> =
+type LinuxGuardRect = (i32, i32, i32, i32, i32, i32, i32, i32);
+#[cfg(target_os = "linux")]
+static LINUX_GUARD_RECT: std::sync::Mutex<Option<LinuxGuardRect>> =
     std::sync::Mutex::new(None);
 #[cfg(target_os = "linux")]
 static LINUX_GUARD_HOOK_REGISTERED: AtomicBool = AtomicBool::new(false);
