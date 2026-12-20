@@ -944,10 +944,14 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
         uint32_t unreadLag = (_highestTakenSeq > 0 && (int32_t)(_h264Seq - _highestTakenSeq) >= 0)
             ? (uint32_t)(_h264Seq - _highestTakenSeq)
             : (uint32_t)_h264Count;
-        if (unreadLag >= 8) {
-            // Live catch-up cap: only when ALL active viewers fall >=8 frames (>130ms) behind live
-            // capture do we request an immediate fresh IDR so video never trails behind input!
-            if (_lastOverflowIdrNs == 0 || (nowNs - _lastOverflowIdrNs) >= 320000000ULL) {
+        if (unreadLag > (uint32_t)_h264Count) {
+            unreadLag = (uint32_t)_h264Count;
+        }
+        if (unreadLag >= 20) {
+            // Live catch-up cap: only when ALL active viewers fall >=20 frames (~333ms at 60fps,
+            // below KUKU_H264_RING_CAP=32) behind live capture do we request a fresh IDR, with a
+            // 1.5s cooldown so TCP relay bursts never enter an IDR storm or wipe KuKu-GFX tiles.
+            if (_lastOverflowIdrNs == 0 || (nowNs - _lastOverflowIdrNs) >= 1500000000ULL) {
                 _lastOverflowIdrNs = nowNs;
                 _forceKeyframe = YES;
                 _awaitingKeyframe = YES;
@@ -961,9 +965,27 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
             }
         }
         if (_h264Count >= KUKU_H264_RING_CAP) {
-            // Non-destructive circular eviction of only the single oldest slot so concurrent viewers
-            // never destroy each other's in-flight P-frames!
             KukuH264Slot *oldest = &_h264Ring[_h264Head];
+            if (_highestTakenSeq > 0 && (int32_t)(oldest->seq - _highestTakenSeq) > 0) {
+                // Evicting an unread base slot would shatter P-frame continuity and trigger an
+                // immediate gapDetected IDR loop. Preserve contiguous oldest..newest and schedule
+                // a single cooldown-gated IDR catch-up instead.
+                if (!_awaitingKeyframe
+                    && (_lastOverflowIdrNs == 0 || (nowNs - _lastOverflowIdrNs) >= 1500000000ULL)) {
+                    _lastOverflowIdrNs = nowNs;
+                    _forceKeyframe = YES;
+                    _awaitingKeyframe = YES;
+                    triggerOverflowIdr = YES;
+                }
+                os_unfair_lock_unlock(&_lock);
+                free(bytes);
+                if (triggerOverflowIdr) {
+                    kuku_schedule_cached_idr(self, 30000000ULL);
+                }
+                return;
+            }
+            // Non-destructive circular eviction of only the single oldest already-read slot so
+            // concurrent viewers never destroy each other's in-flight P-frames!
             if (oldest->data) {
                 free(oldest->data);
                 oldest->data = NULL;
@@ -1579,6 +1601,7 @@ static inline BOOL kuku_extract_cgrect(id elem, CGRect *outRect) {
     BOOL showCursorActive = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
     CGPoint curCursorPt = CGPointZero;
     int curCursorSeed = 0;
+    CGRect prelockedDispBounds = CGRectZero;
     if (showCursorActive) {
         CGEventRef posEv = CGEventCreate(NULL);
         if (posEv != NULL) {
@@ -1586,6 +1609,7 @@ static inline BOOL kuku_extract_cgrect(id elem, CGRect *outRect) {
             CFRelease(posEv);
         }
         curCursorSeed = (CGSCurrentCursorSeed != NULL) ? CGSCurrentCursorSeed() : 0;
+        prelockedDispBounds = (_displayId != 0) ? CGDisplayBounds(_displayId) : CGDisplayBounds(CGMainDisplayID());
     }
 
     os_unfair_lock_lock(&_lock);
@@ -1642,7 +1666,7 @@ static inline BOOL kuku_extract_cgrect(id elem, CGRect *outRect) {
                 }
             }
             if (!_pendingDirtyAll && showCursorActive && cursorMovedOrChanged) {
-                CGRect dispBounds = (_displayId != 0) ? CGDisplayBounds(_displayId) : CGDisplayBounds(CGMainDisplayID());
+                CGRect dispBounds = prelockedDispBounds;
                 if (dispBounds.size.width > 0.0 && dispBounds.size.height > 0.0) {
                     double sx = (double)w / dispBounds.size.width;
                     double sy = (double)h / dispBounds.size.height;
@@ -1662,7 +1686,6 @@ static inline BOOL kuku_extract_cgrect(id elem, CGRect *outRect) {
     }
     CVPixelBufferRef prevPb = _lastPixelBuf;
     _lastPixelBuf = CVPixelBufferRetain(imageBuf);
-    _pendingDirtyAll = YES;
     BOOL wantH264 = _preferH264;
     BOOL wantHevc = _preferHevc;
     BOOL forceKey = _forceKeyframe || (_h264Count == 0 && wantH264);
@@ -4963,8 +4986,19 @@ int kuku_macos_capture_take_video_with_dirty_for_display(
             }
             if (!chosen) {
                 if (gapDetected) {
-                    BOOL canSchedule = (cap->_active && cap->_preferH264 && cap->_lastPixelBuf != NULL);
-                    cap->_forceKeyframe = YES;
+                    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    BOOL canSchedule = (cap->_active
+                        && cap->_preferH264
+                        && cap->_lastPixelBuf != NULL
+                        && !cap->_awaitingKeyframe
+                        && !cap->_idrDispatchPending
+                        && (cap->_lastOverflowIdrNs == 0
+                            || (nowNs - cap->_lastOverflowIdrNs) >= 1500000000ULL));
+                    if (canSchedule) {
+                        cap->_lastOverflowIdrNs = nowNs;
+                        cap->_forceKeyframe = YES;
+                        cap->_awaitingKeyframe = YES;
+                    }
                     os_unfair_lock_unlock(&cap->_lock);
                     if (canSchedule) {
                         kuku_schedule_cached_idr(cap, 30000000ULL);

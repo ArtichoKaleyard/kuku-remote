@@ -398,6 +398,7 @@ async fn handle_ws_client(
     let mut client_disconnect_rx = client.subscribe_disconnect();
     let mut last_seq = 0u32;
     let mut last_tile_seq = 0u32;
+    let mut pending_tile_epoch_reset = false;
     let mut observed_stream_epoch = active_frames.stream_epoch();
     let mut last_audio_seq = 0u32;
     let mut last_sent_cursor: Option<CursorShapeSync> = None;
@@ -437,6 +438,7 @@ async fn handle_ws_client(
                     client_disconnect_rx = client.subscribe_disconnect();
                     last_seq = 0;
                     last_tile_seq = 0;
+                    pending_tile_epoch_reset = true;
                     observed_stream_epoch = active_frames.stream_epoch();
                     last_audio_seq = 0;
                     last_sent_cursor = None;
@@ -453,6 +455,7 @@ async fn handle_ws_client(
                 frame_rx = active_frames.subscribe_seq();
                 last_seq = 0;
                 last_tile_seq = 0;
+                pending_tile_epoch_reset = true;
                 observed_stream_epoch = active_frames.stream_epoch();
             }
         }
@@ -490,6 +493,7 @@ async fn handle_ws_client(
             observed_stream_epoch = cur_stream_epoch;
             last_seq = 0;
             last_tile_seq = 0;
+            pending_tile_epoch_reset = true;
             last_kf_req = std::time::Instant::now();
         }
 
@@ -556,20 +560,35 @@ async fn handle_ws_client(
             }
         }
 
-        let (next_tile_seq, tile_pkts) = active_frames.drain_tile_packets(last_tile_seq);
+        let (tile_pkts, gap_detected) = active_frames.drain_tile_packets_with_seq(last_tile_seq);
         if !tile_pkts.is_empty() {
             let mut tile_write_err = false;
-            for tpkt in tile_pkts {
-                if send_binary_ws_frame(&mut write_half, &tpkt).await.is_err() {
+            let mut stamp_first = gap_detected || pending_tile_epoch_reset;
+            for (pseq, tpkt) in tile_pkts {
+                let res = if stamp_first && tpkt.len() >= 8 {
+                    let mut copy = (*tpkt).clone();
+                    if gap_detected {
+                        copy[6] |= 0x01;
+                    }
+                    if pending_tile_epoch_reset {
+                        copy[6] |= 0x02;
+                    }
+                    stamp_first = false;
+                    pending_tile_epoch_reset = false;
+                    send_binary_ws_frame(&mut write_half, &copy).await
+                } else {
+                    send_binary_ws_frame(&mut write_half, &tpkt).await
+                };
+                if res.is_err() {
                     tile_write_err = true;
                     break;
                 }
+                last_tile_seq = pseq;
                 last_ws_keepalive_at = std::time::Instant::now();
             }
             if tile_write_err {
                 break;
             }
-            last_tile_seq = next_tile_seq;
         }
 
         if !client.is_connected()

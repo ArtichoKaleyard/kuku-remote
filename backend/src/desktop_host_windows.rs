@@ -2073,9 +2073,10 @@ struct WinDxgiDuplicator {
     sw_cursor_observed: bool,
     last_want_cursor: bool,
     emitted_initial: bool,
+    staging_seeded: bool,
     last_acquire_hr: i32,
     last_topology_check_ms: u64,
-    meta_scratch: Vec<u8>,
+    meta_scratch: Vec<u64>,
 }
 
 // SAFETY: Exclusively owned by a single VBlank worker thread or UAC helper thread.
@@ -2087,7 +2088,7 @@ unsafe impl Send for WinDxgiDuplicator {}
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn try_compute_dxgi_dirty_box(
     duplication: &windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication,
-    meta_scratch: &mut Vec<u8>,
+    meta_scratch: &mut Vec<u64>,
     meta_bytes: u32,
     w: u32,
     h: u32,
@@ -2101,9 +2102,12 @@ unsafe fn try_compute_dxgi_dirty_box(
         return None;
     }
     let cap_need = need + 64;
-    if meta_scratch.len() < cap_need {
-        meta_scratch.resize(cap_need, 0);
+    let words_need = cap_need.div_ceil(8);
+    if meta_scratch.len() < words_need {
+        meta_scratch.resize(words_need, 0);
     }
+    let scratch_byte_len = meta_scratch.len() * 8;
+    let scratch_base_ptr = meta_scratch.as_mut_ptr() as *mut u8;
 
     let mut min_x = i64::MAX;
     let mut min_y = i64::MAX;
@@ -2123,12 +2127,12 @@ unsafe fn try_compute_dxgi_dirty_box(
     let dirty_size = std::mem::size_of::<WIN_RECT>();
     let mut move_req: u32 = 0;
     let mut offset_bytes: usize = 0;
-    if move_size > 0 && meta_scratch.len() >= move_size {
-        let cap_bytes = (meta_scratch.len() / move_size) * move_size;
+    if move_size > 0 && scratch_byte_len >= move_size {
+        let cap_bytes = (scratch_byte_len / move_size) * move_size;
         if duplication
             .GetFrameMoveRects(
                 cap_bytes as u32,
-                meta_scratch.as_mut_ptr() as *mut DXGI_OUTDUPL_MOVE_RECT,
+                scratch_base_ptr as *mut DXGI_OUTDUPL_MOVE_RECT,
                 &mut move_req,
             )
             .is_err()
@@ -2138,7 +2142,7 @@ unsafe fn try_compute_dxgi_dirty_box(
         let used = (move_req as usize).min(cap_bytes);
         let count = used / move_size;
         let moves = std::slice::from_raw_parts(
-            meta_scratch.as_ptr() as *const DXGI_OUTDUPL_MOVE_RECT,
+            scratch_base_ptr as *const DXGI_OUTDUPL_MOVE_RECT,
             count,
         );
         for mv in moves {
@@ -2158,9 +2162,9 @@ unsafe fn try_compute_dxgi_dirty_box(
     }
 
     let mut dirty_req: u32 = 0;
-    if offset_bytes < meta_scratch.len() && meta_scratch.len() - offset_bytes >= dirty_size {
-        let avail = ((meta_scratch.len() - offset_bytes) / dirty_size) * dirty_size;
-        let dirty_ptr = meta_scratch.as_mut_ptr().add(offset_bytes) as *mut WIN_RECT;
+    if offset_bytes < scratch_byte_len && scratch_byte_len - offset_bytes >= dirty_size {
+        let avail = ((scratch_byte_len - offset_bytes) / dirty_size) * dirty_size;
+        let dirty_ptr = scratch_base_ptr.add(offset_bytes) as *mut WIN_RECT;
         if duplication
             .GetFrameDirtyRects(avail as u32, dirty_ptr, &mut dirty_req)
             .is_err()
@@ -2477,6 +2481,7 @@ impl WinDxgiDuplicator {
                 sw_cursor_observed: false,
                 last_want_cursor: init_want_cursor,
                 emitted_initial: false,
+                staging_seeded: false,
                 last_acquire_hr: 0,
                 last_topology_check_ms: win_monotonic_ms(),
                 meta_scratch: Vec::new(),
@@ -2724,6 +2729,7 @@ impl WinDxgiDuplicator {
                     && ((want_cursor && cursor_showing && frame_info.LastMouseUpdateTime != 0)
                         || cursor_mode_toggled);
                 if (need_cursor_recomposite || force_seed || !self.emitted_initial)
+                    && self.staging_seeded
                     && let Some(ref staging) = self.staging
                 {
                     let mut st_desc = D3D11_TEXTURE2D_DESC::default();
@@ -2783,6 +2789,9 @@ impl WinDxgiDuplicator {
                         );
                     }
                 }
+                if cursor_baked_in_tex && frame_info.LastMouseUpdateTime != 0 {
+                    self.staging_seeded = false;
+                }
                 drop(res_opt);
                 drop(release_frame_guard);
                 if force_seed || !self.emitted_initial {
@@ -2831,11 +2840,12 @@ impl WinDxgiDuplicator {
                     self.staging_w = w;
                     self.staging_h = h;
                     self.staging_fmt = desc.Format;
+                    self.staging_seeded = false;
                     staging_recreated = true;
                 }
                 let staging = self.staging.as_ref()?;
                 let partial_box = if !staging_recreated
-                    && self.emitted_initial
+                    && self.staging_seeded
                     && frame_info.TotalMetadataBufferSize > 0
                     && frame_info.TotalMetadataBufferSize <= 32_768
                     && frame_info.LastMouseUpdateTime == 0
@@ -2864,6 +2874,7 @@ impl WinDxgiDuplicator {
                     );
                 } else {
                     self.context.CopyResource(staging, &src_tex);
+                    self.staging_seeded = true;
                 }
                 drop(src_tex);
                 Some((w, h, desc.Format))

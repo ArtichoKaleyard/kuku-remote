@@ -1742,9 +1742,17 @@ fn classify_windows_adapter_names(is_hw_type: bool, desc_lower: &str, friendly_l
         "clash",
         "mihomo",
         "sing-tun",
+        "singtun",
         "singbox",
         "sing-box",
         "nekobox",
+        "nekoray",
+        "hiddify",
+        "karing",
+        "surfboard",
+        "sstap",
+        "netch",
+        "tun2socks",
         "flclash",
         "verge",
         "meta",
@@ -1935,6 +1943,9 @@ fn collect_windows_adapters_full() -> (
                 }
                 let if_index = ad.Anonymous1.Anonymous.IfIndex;
 
+                let v4_start_idx = v4_out.len();
+                let v6_start_idx = v6_out.len();
+                let mut adapter_has_fake_tun_ip = false;
                 let mut uni = ad.FirstUnicastAddress.cast_const();
                 let mut uni_guard = 0usize;
                 while !uni.is_null() && uni_guard < 64 {
@@ -1954,6 +1965,9 @@ fn collect_windows_adapters_full() -> (
                                     && is_clash_or_singbox_tun_ipv4(ip);
                                 if fake_tun || clash_sing_tun {
                                     any_tun_proxy = true;
+                                }
+                                if fake_tun {
+                                    adapter_has_fake_tun_ip = true;
                                 }
                                 let mask = prefix_len_to_ipv4_mask(u.OnLinkPrefixLength);
                                 v4_out.push(WinIpv4AdapterEntry {
@@ -1979,6 +1993,7 @@ fn collect_windows_adapters_full() -> (
                             let segs = v6.segments();
                             if segs[0] == 0xfc00 || (segs[0] == 0xfdfe && segs[1] == 0xdcba) {
                                 any_tun_proxy = true;
+                                adapter_has_fake_tun_ip = true;
                             }
                             if scope == 0 && is_usable_direct_ipv6(v6) && !is_tun_proxy {
                                 let is_overlay_v6 = segs[0] == 0xfd7a && segs[1] == 0x115c;
@@ -1995,6 +2010,14 @@ fn collect_windows_adapters_full() -> (
                         }
                     }
                     uni = u.Next.cast_const();
+                }
+                if adapter_has_fake_tun_ip {
+                    any_tun_proxy = true;
+                    for entry in &mut v4_out[v4_start_idx..] {
+                        entry.is_virtual = true;
+                        entry.is_tun_proxy = true;
+                    }
+                    v6_out.truncate(v6_start_idx);
                 }
             }
             cur = ad.Next.cast_const();
@@ -4651,7 +4674,12 @@ mod tests {
             ("wintun userspace tunnel", "clash"),
             ("wintun userspace tunnel", "mihomo"),
             ("sing-tun tunnel adapter", "sing-box"),
+            ("wintun userspace tunnel", "singtun"),
             ("wintun userspace tunnel", "nekobox-tun"),
+            ("wintun userspace tunnel", "nekoray"),
+            ("wintun userspace tunnel", "hiddify"),
+            ("wintun userspace tunnel", "karing"),
+            ("wintun userspace tunnel", "tun2socks"),
             ("wintun userspace tunnel", "flclash"),
             ("meta tunnel", "clash verge"),
         ] {

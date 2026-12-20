@@ -644,7 +644,7 @@ impl WinZeroDeltaLeakDetector {
     }
 
     /// Records a rearm/leak observation and returns `true` once when `>= 2` consecutive
-    /// `reason=leak` (`reason_code == 4`) events arrive while `hook_active == true`,
+    /// `reason=watchdog` (`3`) or `reason=leak` (`4`) events arrive while `hook_active == true`,
     /// `fg_matches_armed == true`, and `cb_count` did not advance (`last_leak_cb_count`).
     pub(crate) fn observe(
         &mut self,
@@ -653,7 +653,7 @@ impl WinZeroDeltaLeakDetector {
         fg_matches_armed: bool,
         cb_count: u64,
     ) -> bool {
-        if reason_code != 4 || !hook_active || !fg_matches_armed {
+        if !matches!(reason_code, 3 | 4) || !hook_active || !fg_matches_armed {
             return false;
         }
         match self.last_leak_cb_count {
@@ -670,6 +670,18 @@ impl WinZeroDeltaLeakDetector {
             return true;
         }
         false
+    }
+}
+
+/// Progressive backoff for DOM-key watchdog `WH_KEYBOARD_LL` rearms when `cb_count` stays flat
+/// (e.g., blocked by AV/anti-keylogger software): `2s -> 8s -> 30s -> 120s`.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const fn watchdog_rearm_interval_ms(streak: u32) -> u64 {
+    match streak {
+        0 => 2_000,
+        1 => 8_000,
+        2 => 30_000,
+        _ => 120_000,
     }
 }
 
@@ -872,6 +884,7 @@ mod imp {
             hmod_mode: &'static str,
             armed_count: usize,
             since_swallowed_win_ms: i64,
+            downgrade_to_verbose: bool,
         },
         DiagHookInstallFailed {
             err: u32,
@@ -1382,6 +1395,8 @@ mod imp {
     static LAST_WIN_ORPHAN_UP_DIAG_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_REARM_DIAG_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_WATCHDOG_REARM_MS: AtomicU64 = AtomicU64::new(0);
+    static WATCHDOG_ZERO_DELTA_STREAK: AtomicU32 = AtomicU32::new(0);
+    static LAST_WATCHDOG_CB_COUNT: AtomicU64 = AtomicU64::new(u64::MAX);
     static HOOK_INSTALLED_LOGGED_ONCE: AtomicBool = AtomicBool::new(false);
     static LAST_HOOK_HMOD_MODE: AtomicU8 = AtomicU8::new(0);
     static DESIRED_NOHOTKEYS_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -1820,6 +1835,10 @@ mod imp {
         let cb_count = HOOK_CALLBACK_COUNT
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
+        if WATCHDOG_ZERO_DELTA_STREAK.load(Ordering::Relaxed) != 0 {
+            WATCHDOG_ZERO_DELTA_STREAK.store(0, Ordering::Release);
+            LAST_WATCHDOG_CB_COUNT.store(u64::MAX, Ordering::Release);
+        }
         let now_ms = monotonic_ms();
         LAST_CALLBACK_MS.store(now_ms, Ordering::Relaxed);
         let is_down = match w_param {
@@ -2020,6 +2039,7 @@ mod imp {
                                 hmod_mode,
                                 armed_count,
                                 since_swallowed_win_ms,
+                                downgrade_to_verbose,
                             } => {
                                 let reason_str = match reason_code {
                                     4 => "leak",
@@ -2040,18 +2060,22 @@ mod imp {
                                     raw_fg as usize,
                                     focus_hwnd as usize,
                                 );
-                                match reason_code {
-                                    3 | 4 => kuku_proto::record_diag(
-                                        kuku_proto::DiagLevel::Warn,
-                                        "input.keyhook",
-                                        &msg,
-                                    ),
-                                    2 => kuku_proto::record_diag(
-                                        kuku_proto::DiagLevel::Info,
-                                        "input.keyhook",
-                                        &msg,
-                                    ),
-                                    _ => kuku_proto::record_diag_verbose("input.keyhook", &msg),
+                                if downgrade_to_verbose {
+                                    kuku_proto::record_diag_verbose("input.keyhook", &msg);
+                                } else {
+                                    match reason_code {
+                                        3 | 4 => kuku_proto::record_diag(
+                                            kuku_proto::DiagLevel::Warn,
+                                            "input.keyhook",
+                                            &msg,
+                                        ),
+                                        2 => kuku_proto::record_diag(
+                                            kuku_proto::DiagLevel::Info,
+                                            "input.keyhook",
+                                            &msg,
+                                        ),
+                                        _ => kuku_proto::record_diag_verbose("input.keyhook", &msg),
+                                    }
                                 }
                             }
                             HookWorkerMsg::DiagHookInstallFailed { err } => {
@@ -2179,7 +2203,7 @@ mod imp {
                             let reason_code = if msg.w_param == 0 { 1 } else { msg.w_param };
                             let cb_count = HOOK_CALLBACK_COUNT.load(Ordering::Relaxed);
                             let raw_fg = GetForegroundWindow();
-                            if reason_code == 4 {
+                            if matches!(reason_code, 3 | 4) {
                                 let fg_matches_armed =
                                     !raw_fg.is_null() && match_armed_hwnd_chain(raw_fg).is_some();
                                 if leak_detector.observe(
@@ -2196,7 +2220,13 @@ mod imp {
                                     });
                                 }
                             }
+                            let downgrade_watchdog_verbose = reason_code == 3
+                                && WATCHDOG_ZERO_DELTA_STREAK.load(Ordering::Acquire) >= 2;
                             let should_diag = match reason_code {
+                                3 if downgrade_watchdog_verbose => {
+                                    kuku_proto::is_diag_verbose()
+                                        && try_claim_diag_window(&LAST_REARM_DIAG_MS, now_ms, 2_000)
+                                }
                                 3 | 4 => try_claim_diag_window(&LAST_REARM_DIAG_MS, now_ms, 2_000),
                                 2 => try_claim_diag_window(&LAST_REARM_DIAG_MS, now_ms, 1_000),
                                 _ => {
@@ -2224,6 +2254,7 @@ mod imp {
                                     hmod_mode: hook_hmod_mode_str(),
                                     armed_count: ARMED_COUNT.load(Ordering::Acquire),
                                     since_swallowed_win_ms,
+                                    downgrade_to_verbose: downgrade_watchdog_verbose,
                                 });
                             }
                             if active_hook.is_null() {
@@ -2412,6 +2443,8 @@ mod imp {
         };
 
         if let Some(top_hwnd) = armed_top_hwnd {
+            WATCHDOG_ZERO_DELTA_STREAK.store(0, Ordering::Release);
+            LAST_WATCHDOG_CB_COUNT.store(u64::MAX, Ordering::Release);
             DESIRED_NOHOTKEYS_HWND.store(top_hwnd, Ordering::Release);
             schedule_raw_input_nohotkeys_sync(window);
         } else if !enabled {
@@ -2459,6 +2492,8 @@ mod imp {
         let Some((top_hwnd, win)) = win_opt else {
             return;
         };
+        WATCHDOG_ZERO_DELTA_STREAK.store(0, Ordering::Release);
+        LAST_WATCHDOG_CB_COUNT.store(u64::MAX, Ordering::Release);
         DESIRED_NOHOTKEYS_HWND.store(top_hwnd, Ordering::Release);
         schedule_raw_input_nohotkeys_sync(&win);
         if is_desired_ime_suppress(window_label) {
@@ -2509,8 +2544,20 @@ mod imp {
         if !super::is_hook_liveness_stale(cb_count, last_cb_ms, now_ms) {
             return;
         }
-        if !try_claim_diag_window(&LAST_WATCHDOG_REARM_MS, now_ms, 2_000) {
+        let prev_streak = WATCHDOG_ZERO_DELTA_STREAK.load(Ordering::Acquire);
+        let interval_ms = super::watchdog_rearm_interval_ms(prev_streak);
+        if !try_claim_diag_window(&LAST_WATCHDOG_REARM_MS, now_ms, interval_ms) {
             return;
+        }
+        let prev_cb = LAST_WATCHDOG_CB_COUNT.swap(cb_count, Ordering::AcqRel);
+        if prev_cb == cb_count {
+            let _ = WATCHDOG_ZERO_DELTA_STREAK.fetch_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |v| Some(v.saturating_add(1)),
+            );
+        } else {
+            WATCHDOG_ZERO_DELTA_STREAK.store(0, Ordering::Release);
         }
         let tid = HOOK_THREAD_ID.load(Ordering::Acquire);
         if tid != 0 {
@@ -4302,10 +4349,11 @@ mod tests {
     fn win_zero_delta_leak_detector_emits_once_after_two_consecutive_zero_delta_leaks() {
         let mut det = WinZeroDeltaLeakDetector::new();
 
-        // Ignored when not reason=leak (4), hook inactive, or foreground doesn't match armed.
+        // Ignored when not reason=watchdog (3) / leak (4), hook inactive, or foreground doesn't match armed.
         assert!(!det.observe(1, true, true, 10));
         assert!(!det.observe(4, false, true, 10));
         assert!(!det.observe(4, true, false, 10));
+        assert!(!det.observe(3, false, true, 10));
 
         // 1st leak sets baseline cb_count=10.
         assert!(!det.observe(4, true, true, 10));
@@ -4319,6 +4367,22 @@ mod tests {
         assert!(det.observe(4, true, true, 12));
         // Subsequent zero-delta leaks do not re-emit.
         assert!(!det.observe(4, true, true, 12));
+
+        // Watchdog (reason=3) also triggers the blocked-hook detector after two zero-delta ticks.
+        let mut wd_det = WinZeroDeltaLeakDetector::new();
+        assert!(!wd_det.observe(3, true, true, 0));
+        assert!(!wd_det.observe(3, true, true, 0));
+        assert!(wd_det.observe(3, true, true, 0));
+        assert!(!wd_det.observe(3, true, true, 0));
+    }
+
+    #[test]
+    fn watchdog_rearm_interval_backs_off_progressively() {
+        assert_eq!(watchdog_rearm_interval_ms(0), 2_000);
+        assert_eq!(watchdog_rearm_interval_ms(1), 8_000);
+        assert_eq!(watchdog_rearm_interval_ms(2), 30_000);
+        assert_eq!(watchdog_rearm_interval_ms(3), 120_000);
+        assert_eq!(watchdog_rearm_interval_ms(99), 120_000);
     }
 
     #[test]

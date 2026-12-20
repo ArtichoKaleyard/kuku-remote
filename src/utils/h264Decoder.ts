@@ -2231,24 +2231,27 @@ export class HardwareH264StreamDecoder {
     if (seq === this.lastFedSeq && !headerKey) return true;
 
     let rawBody = new Uint8Array(buf, 20);
+    let pktBypassBridge = false;
     if (pktHasHybridMask) {
       if (rawBody.byteLength < 4) return false;
       const maskLen = rawBody[0] | (rawBody[1] << 8);
       const colorFlags = rawBody[2];
       const gridCols = rawBody[3];
       if (rawBody.byteLength < 4 + maskLen) return false;
+      pktBypassBridge = (colorFlags & 0x08) !== 0;
+      const maskColorFlags = colorFlags & 0x07;
       const maskBytes = rawBody.subarray(4, 4 + maskLen);
       if (this.pendingHybridMasksBySeq.size >= 64) {
         const oldest = this.pendingHybridMasksBySeq.keys().next().value;
         if (oldest !== undefined) this.pendingHybridMasksBySeq.delete(oldest);
       }
       this.pendingHybridMasksBySeq.set(seq >>> 0, {
-        colorFlags,
+        colorFlags: maskColorFlags,
         gridCols,
         dirtyTileBitmap: new Uint8Array(maskBytes),
         isKeyframe: headerKey,
       });
-      this.lastHybridColorFlags = colorFlags;
+      this.lastHybridColorFlags = maskColorFlags;
       rawBody = rawBody.subarray(4 + maskLen);
     } else if (this.lastHybridColorFlags !== undefined) {
       this.lastHybridColorFlags = undefined;
@@ -2390,7 +2393,10 @@ export class HardwareH264StreamDecoder {
       this.waitingForKey = false;
     } else if (!isKey && this.lastFedSeq > 0) {
       const expectedSeq = (this.lastFedSeq + 1) >>> 0;
-      if (seq !== expectedSeq) {
+      const seqDelta = (seq - expectedSeq) >>> 0;
+      const validBypassBridge =
+        pktHasHybridMask && pktBypassBridge && seqDelta > 0 && seqDelta <= 512;
+      if (seq !== expectedSeq && !validBypassBridge) {
         // Strict P-frame reference continuity: NEVER feed out-of-order or skipped P-frames!
         // Immediately request a fresh IDR keyframe so macroblock mosaic can never appear.
         this.waitingForKey = true;
@@ -2710,7 +2716,7 @@ export class HardwareH264StreamDecoder {
       return meta;
     }
     // Sort chronologically (oldest -> newest) in wrap-safe u32 order.
-    matchedKeys.sort((a, b) => ((b - target) >>> 0) - ((a - target) >>> 0));
+    matchedKeys.sort((a, b) => ((target - b) >>> 0) - ((target - a) >>> 0));
     const entries: HybridVideoMaskMeta[] = [];
     for (const k of matchedKeys) {
       const m = this.pendingHybridMasksBySeq.get(k);

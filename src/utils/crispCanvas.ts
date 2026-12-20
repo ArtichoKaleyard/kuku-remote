@@ -381,7 +381,15 @@ export class CrispFrameRenderer {
 
     let targetW: number;
     let targetH: number;
-    if (isPix || rect.width <= 0 || rect.height <= 0 || (physW >= w && physH >= h)) {
+    const forceNativeHybridDesktop =
+      this.hybridEnabled && !this.isIos && !this.isAndroid;
+    if (
+      isPix ||
+      forceNativeHybridDesktop ||
+      rect.width <= 0 ||
+      rect.height <= 0 ||
+      (physW >= w && physH >= h)
+    ) {
       targetW = w;
       targetH = h;
     } else {
@@ -1316,8 +1324,9 @@ export class CrispFrameRenderer {
         this.canvas.width = targetW;
         this.canvas.height = targetH;
       }
-      this.ctx2d.imageSmoothingEnabled = !isPix;
-      if (!isPix) {
+      const unscaledBlit = targetW === bw && targetH === bh;
+      this.ctx2d.imageSmoothingEnabled = !isPix && !unscaledBlit;
+      if (!isPix && !unscaledBlit) {
         this.ctx2d.imageSmoothingQuality = this.isAndroid || this.isIos ? "medium" : "high";
       }
       this.ctx2d.drawImage(offCanvas, 0, 0, targetW, targetH);
@@ -1531,7 +1540,18 @@ void main() {
       } else {
         this.hybridDiagMaskedFrames++;
       }
-      this.hybridWatermarks.onVideoFrame(w, h, seq, true, undefined, null);
+      if (isKf || fullDirty || !hybridMask) {
+        this.hybridWatermarks.onVideoFrame(w, h, seq, true, undefined, null);
+      } else {
+        this.hybridWatermarks.onVideoFrame(
+          w,
+          h,
+          seq,
+          false,
+          hybridMask.gridCols > 0 ? hybridMask.gridCols : Math.ceil(w / 64),
+          hybridMask.dirtyTileBitmap
+        );
+      }
       this.offscreen2dDirtyFromMain = true;
       this.last2dFrameW = w;
       this.last2dFrameH = h;
@@ -1549,8 +1569,9 @@ void main() {
             this.canvas.getContext("2d");
         }
         if (this.ctx2d) {
-          this.ctx2d.imageSmoothingEnabled = !isPix;
-          if (!isPix) {
+          const unscaledBlit = targetW === w && targetH === h;
+          this.ctx2d.imageSmoothingEnabled = !isPix && !unscaledBlit;
+          if (!isPix && !unscaledBlit) {
             this.ctx2d.imageSmoothingQuality = this.isAndroid || this.isIos ? "medium" : "high";
           }
           if (needsMacroblockCrop) {
@@ -1654,8 +1675,9 @@ void main() {
           this.canvas.getContext("2d");
       }
       if (this.ctx2d) {
-        this.ctx2d.imageSmoothingEnabled = !isPix;
-        if (!isPix) {
+        const unscaledBlit = targetW === w && targetH === h;
+        this.ctx2d.imageSmoothingEnabled = !isPix && !unscaledBlit;
+        if (!isPix && !unscaledBlit) {
           this.ctx2d.imageSmoothingQuality = this.isAndroid || this.isIos ? "medium" : "high";
         }
         this.ctx2d.drawImage(this.offscreen2dCanvas, 0, 0, targetW, targetH);
@@ -2031,7 +2053,7 @@ void main() {
       return applied > 0;
     }
 
-    const offCtx = this.offscreen2dCtx;
+    const offCtx = this.ensureOffscreen2dSurface(bw, bh);
     const offCanvas = this.offscreen2dCanvas;
     if (!offCtx || !offCanvas) return false;
     if (this.offscreen2dDirtyFromMain && this.canvas.width > 0 && this.canvas.height > 0) {

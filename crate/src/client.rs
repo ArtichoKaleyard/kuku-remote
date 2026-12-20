@@ -1107,6 +1107,7 @@ pub struct LatestRemoteFrameStore {
     ever_received_decodable_frame: AtomicBool,
     stream_epoch: AtomicU64,
     last_delivered_h264_seq: AtomicU32,
+    last_contiguous_tile_seq: AtomicU32,
     striped_tcp_mode: AtomicBool,
     reasm_oldest_inflight_seq: AtomicU32,
     last_pli_gap: Mutex<Option<(u32, Instant)>>,
@@ -1132,6 +1133,7 @@ impl Default for LatestRemoteFrameStore {
             ever_received_decodable_frame: AtomicBool::new(false),
             stream_epoch: AtomicU64::new(0),
             last_delivered_h264_seq: AtomicU32::new(0),
+            last_contiguous_tile_seq: AtomicU32::new(0),
             striped_tcp_mode: AtomicBool::new(false),
             reasm_oldest_inflight_seq: AtomicU32::new(0),
             last_pli_gap: Mutex::new(None),
@@ -1209,6 +1211,7 @@ impl LatestRemoteFrameStore {
             hq.clear();
         }
         self.last_delivered_h264_seq.store(0, Ordering::Relaxed);
+        self.last_contiguous_tile_seq.store(0, Ordering::Relaxed);
         self.reasm_oldest_inflight_seq.store(0, Ordering::Relaxed);
         if let Ok(mut g) = self.last_pli_gap.lock() {
             *g = None;
@@ -1437,6 +1440,7 @@ impl LatestRemoteFrameStore {
         }
         if restarted_epoch {
             self.last_delivered_h264_seq.store(0, Ordering::Relaxed);
+            self.last_contiguous_tile_seq.store(0, Ordering::Relaxed);
             self.stream_epoch.fetch_add(1, Ordering::Relaxed);
         }
         if is_keyframe && let Ok(mut g) = self.last_pli_gap.lock() {
@@ -1485,6 +1489,7 @@ impl LatestRemoteFrameStore {
             *g = None;
         }
         self.last_delivered_h264_seq.store(0, Ordering::Relaxed);
+        self.last_contiguous_tile_seq.store(0, Ordering::Relaxed);
         self.reasm_oldest_inflight_seq.store(0, Ordering::Relaxed);
         if let Ok(mut g) = self.last_pli_gap.lock() {
             *g = None;
@@ -1500,39 +1505,71 @@ impl LatestRemoteFrameStore {
     /// Pushes a KuKu-GFX v1 `OP_EXT_ENVELOPE` payload into the bounded non-destructive ring
     /// framed with [`crate::gfx_hybrid::LIVE_TILE_PATCH_MAGIC`].
     pub fn push_live_tile_ext_packet(&self, ext_id: u16, payload: &[u8]) {
+        if (ext_id == kuku_proto::EXT_ID_GFX_TILE_PATCH_BATCH_V1
+            || ext_id == kuku_proto::EXT_ID_GFX_TILE_PATCH_BATCH_V2)
+            && payload.len() >= 6
+        {
+            let ref_seq = u32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+            if ref_seq > 0 {
+                let base = self
+                    .last_contiguous_tile_seq
+                    .load(Ordering::Relaxed)
+                    .max(self.last_delivered_h264_seq.load(Ordering::Relaxed));
+                if base == 0 || ref_seq == base.wrapping_add(1) {
+                    self.last_contiguous_tile_seq
+                        .store(ref_seq, Ordering::Relaxed);
+                }
+            }
+        }
         let mut buf = Vec::with_capacity(8 + payload.len());
         buf.extend_from_slice(&crate::gfx_hybrid::LIVE_TILE_PATCH_MAGIC.to_le_bytes());
         buf.extend_from_slice(&ext_id.to_le_bytes());
         buf.extend_from_slice(&0u16.to_le_bytes());
         buf.extend_from_slice(payload);
-        let seq = self.next_tile_seq.fetch_add(1, Ordering::Relaxed);
+        let pkt = Arc::new(buf);
         if let Ok(mut tq) = self.tile_packets.lock() {
-            if tq.len() >= 256 {
+            let seq = self.next_tile_seq.fetch_add(1, Ordering::Relaxed);
+            if tq.len() >= 512 {
                 tq.pop_front();
             }
-            tq.push_back((seq, Arc::new(buf)));
+            tq.push_back((seq, pkt));
             self.published_tile_seq.store(seq, Ordering::Release);
         }
         self.seq_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 
-    /// Drains queued `LIVE_TILE_PATCH_MAGIC` packets strictly newer than `last_tile_seq` (wrap-safe).
-    pub fn drain_tile_packets(&self, last_tile_seq: u32) -> (u32, Vec<Arc<Vec<u8>>>) {
+    /// Drains queued `LIVE_TILE_PATCH_MAGIC` packets strictly newer than `last_tile_seq` (wrap-safe),
+    /// returning `(seq, packet)` pairs alongside `ring_gap_detected` when older entries were evicted.
+    #[allow(clippy::type_complexity)]
+    pub fn drain_tile_packets_with_seq(
+        &self,
+        last_tile_seq: u32,
+    ) -> (Vec<(u32, Arc<Vec<u8>>)>, bool) {
         if self.published_tile_seq.load(Ordering::Acquire) == last_tile_seq {
-            return (last_tile_seq, Vec::new());
+            return (Vec::new(), false);
         }
         let Ok(tq) = self.tile_packets.lock() else {
-            return (last_tile_seq, Vec::new());
+            return (Vec::new(), false);
         };
+        let gap = last_tile_seq != 0
+            && tq
+                .front()
+                .is_some_and(|(oldest, _)| (*oldest).wrapping_sub(last_tile_seq) as i32 > 1);
         let mut out = Vec::new();
-        let mut newest = last_tile_seq;
         for (seq, pkt) in tq.iter() {
             if (*seq).wrapping_sub(last_tile_seq) as i32 > 0 {
-                newest = *seq;
-                out.push(Arc::clone(pkt));
+                out.push((*seq, Arc::clone(pkt)));
             }
         }
-        (newest, out)
+        (out, gap)
+    }
+
+    /// Drains queued `LIVE_TILE_PATCH_MAGIC` packets strictly newer than `last_tile_seq` (wrap-safe).
+    pub fn drain_tile_packets(&self, last_tile_seq: u32) -> (u32, Vec<Arc<Vec<u8>>>) {
+        let (pairs, _) = self.drain_tile_packets_with_seq(last_tile_seq);
+        let newest = pairs.last().map(|(s, _)| *s).unwrap_or(last_tile_seq);
+        let pkts = pairs.into_iter().map(|(_, p)| p).collect();
+        (newest, pkts)
     }
 
     fn is_slice_contiguous(hq: &VecDeque<(EncodedH264Frame, Instant)>, start_idx: usize) -> bool {
@@ -1659,6 +1696,8 @@ impl LatestRemoteFrameStore {
             drop(hq);
             self.last_delivered_h264_seq
                 .fetch_max(delivered_seq, Ordering::Relaxed);
+            self.last_contiguous_tile_seq
+                .store(delivered_seq, Ordering::Relaxed);
             if let Ok(mut guard) = self.last_pli_gap.lock() {
                 *guard = None;
             }
@@ -1673,7 +1712,20 @@ impl LatestRemoteFrameStore {
             .iter()
             .rposition(|(f, _)| f.seq > eff_last_seq && f.keyframe)
             .or_else(|| {
-                if hq[first_future_idx].0.seq == expected {
+                let cand = &hq[first_future_idx].0;
+                let bridged_by_tiles = cand
+                    .hybrid_prefix
+                    .as_ref()
+                    .is_some_and(|hp| {
+                        (hp.color_flags & kuku_proto::HYBRID_COLOR_FLAG_BYPASS_BRIDGE) != 0
+                    })
+                    && self
+                        .last_contiguous_tile_seq
+                        .load(Ordering::Relaxed)
+                        .wrapping_add(1)
+                        == cand.seq
+                    && cand.seq.wrapping_sub(eff_last_seq) <= 512;
+                if cand.seq == expected || bridged_by_tiles {
                     Some(first_future_idx)
                 } else {
                     None
@@ -1705,6 +1757,8 @@ impl LatestRemoteFrameStore {
         drop(hq);
         self.last_delivered_h264_seq
             .fetch_max(delivered_seq, Ordering::Relaxed);
+        self.last_contiguous_tile_seq
+            .store(delivered_seq, Ordering::Relaxed);
         if let Ok(mut guard) = self.last_pli_gap.lock() {
             *guard = None;
         }
@@ -2747,8 +2801,8 @@ fn pre_first_frame_stall_tick_limit(
     last_frag_ms: u64,
     tcp_frames_rx: u64,
 ) -> u8 {
-    if !via_relay && current_demote_round == 0 && last_frag_ms == 0 && tcp_frames_rx == 0 {
-        10
+    if current_demote_round == 0 && last_frag_ms == 0 && tcp_frames_rx == 0 {
+        if via_relay { 9 } else { 10 }
     } else {
         5
     }
@@ -4296,9 +4350,13 @@ impl KrpRemoteClient {
                                             tcp_frames_rx,
                                         );
                                         if sub_track.udp_video_stall_ticks
-                                            >= required_ticks.saturating_sub(2)
+                                            == required_ticks.saturating_sub(3)
                                         {
-                                            let _ = cli_bh.request_keyframe_with_loss_hint();
+                                            if last_frag_ms > 0 {
+                                                let _ = cli_bh.request_keyframe_with_loss_hint();
+                                            } else {
+                                                let _ = cli_bh.request_keyframe_with_flags(0);
+                                            }
                                         }
                                         if sub_track.udp_video_stall_ticks >= required_ticks {
                                             demote_reason =
@@ -11289,6 +11347,101 @@ mod tests {
     }
 
     #[test]
+    fn h264_store_bypass_bridge_delivers_only_when_tile_seqs_are_contiguous() {
+        let store = LatestRemoteFrameStore::default();
+        store.set_striped_tcp_mode(true);
+
+        let make_tile_payload = |ref_seq: u32| -> Vec<u8> {
+            let mut p = vec![0u8; 8];
+            p[2..6].copy_from_slice(&ref_seq.to_le_bytes());
+            p
+        };
+
+        // Case 1: Keyframe seq=1 -> tile bypass seq=2, 3 -> P-frame seq=4 with HYBRID_COLOR_FLAG_BYPASS_BRIDGE.
+        // Every intervening sequence number is accounted for, so seq=4 delivers immediately with 0 PLI.
+        store.store_h264(EncodedH264Frame {
+            width: 1920,
+            height: 1080,
+            seq: 1,
+            rotation_deg: 0,
+            keyframe: true,
+            is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
+            yuv444: false,
+            hybrid_prefix: None,
+            annex_b: Arc::new(vec![0, 0, 0, 1, 0x65]),
+        });
+        let (_, d1, pli1) = store.encode_next_h264_packet(0);
+        assert_eq!(d1, 1);
+        assert!(!pli1);
+
+        store.push_live_tile_ext_packet(
+            kuku_proto::EXT_ID_GFX_TILE_PATCH_BATCH_V2,
+            &make_tile_payload(2),
+        );
+        store.push_live_tile_ext_packet(
+            kuku_proto::EXT_ID_GFX_TILE_PATCH_BATCH_V2,
+            &make_tile_payload(3),
+        );
+        store.store_h264(EncodedH264Frame {
+            width: 1920,
+            height: 1080,
+            seq: 4,
+            rotation_deg: 0,
+            keyframe: false,
+            is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
+            yuv444: false,
+            hybrid_prefix: Some(crate::gfx_hybrid::OwnedHybridVideoPrefix {
+                color_flags: kuku_proto::HYBRID_COLOR_FLAG_BYPASS_BRIDGE,
+                grid_cols: 4,
+                dirty_tile_bitmap: vec![0x01],
+            }),
+            annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 4]),
+        });
+        let (pkt4, d4, pli4) = store.encode_next_h264_packet(1);
+        assert!(!pkt4.is_empty(), "contiguous bypass bridge must deliver P-frame immediately");
+        assert_eq!(d4, 4);
+        assert!(!pli4, "contiguous bypass bridge must not trigger PLI");
+
+        // Case 2: seq=5 missing (real dropped P-frame), only tile seq=6 arrives -> P-frame seq=7 MUST withhold & emit PLI.
+        store.push_live_tile_ext_packet(
+            kuku_proto::EXT_ID_GFX_TILE_PATCH_BATCH_V2,
+            &make_tile_payload(6),
+        );
+        store.store_h264(EncodedH264Frame {
+            width: 1920,
+            height: 1080,
+            seq: 7,
+            rotation_deg: 0,
+            keyframe: false,
+            is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
+            yuv444: false,
+            hybrid_prefix: Some(crate::gfx_hybrid::OwnedHybridVideoPrefix {
+                color_flags: kuku_proto::HYBRID_COLOR_FLAG_BYPASS_BRIDGE,
+                grid_cols: 4,
+                dirty_tile_bitmap: vec![0x01],
+            }),
+            annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 7]),
+        });
+        if let Ok(mut hq) = store.h264_queue.lock() {
+            for (f, ts) in hq.iter_mut() {
+                if f.seq == 7 {
+                    *ts = Instant::now() - Duration::from_millis(200);
+                }
+            }
+        }
+        let (pkt7, kept7, pli7) = store.encode_next_h264_packet(4);
+        assert!(pkt7.is_empty(), "real dropped P-frame must still be withheld even with bypass flag");
+        assert_eq!(kept7, 4);
+        assert!(pli7, "real dropped P-frame past reorder grace must emit PLI");
+    }
+
+    #[test]
     fn non_destructive_h264_ring_serves_concurrent_readers_and_injects_cached_sps_pps_on_resubscribe() {
         let store = LatestRemoteFrameStore::default();
         let idr_with_sps_pps = vec![
@@ -12295,11 +12448,12 @@ mod tests {
         assert_eq!(compute_client_udp_demote_until_ms(true, 1_000, 1), 31_000);
         assert_eq!(compute_client_udp_demote_until_ms(true, 35_000, 2), u64::MAX);
 
-        // Cold startup on DirectP2p requires 10 ticks (~3.3s), otherwise 5 ticks; TCP-streaming skips.
+        // Cold startup requires 10 ticks on DirectP2p (~3.3s) or 9 ticks on Relay (~3.0s); otherwise 5 ticks.
         assert_eq!(pre_first_frame_stall_tick_limit(false, 0, 0, 0), 10);
         assert_eq!(pre_first_frame_stall_tick_limit(false, 1, 0, 0), 5);
         assert_eq!(pre_first_frame_stall_tick_limit(false, 0, 10, 0), 5);
-        assert_eq!(pre_first_frame_stall_tick_limit(true, 0, 0, 0), 5);
+        assert_eq!(pre_first_frame_stall_tick_limit(true, 0, 0, 0), 9);
+        assert_eq!(pre_first_frame_stall_tick_limit(true, 1, 0, 0), 5);
         assert!(should_skip_pre_first_frame_stall_tick(5_000, 4_000, 12, 10));
         assert!(!should_skip_pre_first_frame_stall_tick(5_000, 5_100, 12, 10));
         assert!(!should_skip_pre_first_frame_stall_tick(5_000, 4_000, 10, 10));

@@ -574,6 +574,33 @@ void describe("kukuTileDecoder", () => {
     assert.equal(wm.shouldApplyMoveRect(1280, 720, 64, 64, 256, 192, 9), false);
     assert.equal(wm.shouldApplyMoveRect(1280, 720, 64, 64, 256, 192, 11), true);
     assert.equal(wm.shouldApplyMoveRect(1280, 720, 64, 64, 256, 192, 10), false);
-    assert.equal(wm.shouldApplyMoveRect(1280, 720, 64, 64, 256, 192, 11), true);
+    assert.equal(wm.shouldApplyMoveRect(1280, 720, 64, 64, 256, 192, 11), false);
+    assert.equal(wm.shouldApplyMoveRect(1280, 720, 448, 64, 128, 128, 11), true);
+  });
+
+  void it("matches reference 64-bit FNV-1a slot10 bit-for-bit across edge and random buffers", () => {
+    const refFnv1a64Slot10 = (bytes: Uint8Array): number => {
+      let h = 0xcbf29ce484222325n;
+      const prime = 0x00000100000001b3n;
+      const mask = 0xffffffffffffffffn;
+      for (let i = 0; i < bytes.byteLength; i++) {
+        h ^= BigInt(bytes[i]);
+        h = (h * prime) & mask;
+      }
+      return Number(h & 1023n);
+    };
+
+    assert.equal(fnv1a64Slot10(new Uint8Array(0)), refFnv1a64Slot10(new Uint8Array(0)));
+    assert.equal(fnv1a64Slot10(new Uint8Array([0])), refFnv1a64Slot10(new Uint8Array([0])));
+    assert.equal(fnv1a64Slot10(new Uint8Array([0xff])), refFnv1a64Slot10(new Uint8Array([0xff])));
+    let seed = 0x13579bdf;
+    for (let len = 1; len <= 300; len += 17) {
+      const buf = new Uint8Array(len);
+      for (let i = 0; i < len; i++) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        buf[i] = seed >>> 24;
+      }
+      assert.equal(fnv1a64Slot10(buf), refFnv1a64Slot10(buf));
+    }
   });
 });

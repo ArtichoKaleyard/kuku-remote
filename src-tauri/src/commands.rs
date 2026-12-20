@@ -1725,7 +1725,11 @@ async fn smart_connect_mesh_node_inner(
     if let Some(ref mut p) = clean_pin {
         kuku_remote::zeroize_string(p);
     }
-    state.clear_silent_upgrade_backoff(&client.host_id);
+    if transport_kind == TransportPathKind::DirectP2p {
+        state.clear_silent_upgrade_backoff(&client.host_id);
+    } else {
+        record_silent_upgrade_failure(&state, &client.host_id);
+    }
     if let Some(ref prev_cli) = existing_live_for_clone
         && !Arc::ptr_eq(prev_cli, &client)
     {
@@ -3356,7 +3360,7 @@ async fn reconnect_host_via_relay_inner(
                 if let Some(ref mut p) = pin_opt {
                     kuku_remote::zeroize_string(p);
                 }
-                state.clear_silent_upgrade_backoff(&client.host_id);
+                record_silent_upgrade_failure(&state, &client.host_id);
                 if let Some(live_view) = install_connected_client_unless_recovered_direct_p2p(
                     &state,
                     &app,
@@ -3528,7 +3532,7 @@ async fn reconnect_host_via_relay_inner(
                     if let Some(ref mut p) = pin_opt {
                         kuku_remote::zeroize_string(p);
                     }
-                    state.clear_silent_upgrade_backoff(&client.host_id);
+                    record_silent_upgrade_failure(&state, &client.host_id);
                     if let Some(live_view) = install_connected_client_unless_recovered_direct_p2p(
                         &state,
                         &app,
@@ -3587,14 +3591,13 @@ fn is_private_lan_endpoint_str(addr: &str) -> bool {
 
 // Moved NIC hash helpers re-exported from `kuku_remote_backend::ops`.
 
-/// Exponential backoff schedule (`8s -> 20s -> 45s -> 120s -> 300s` cap) applied after each failed
+/// Exponential backoff schedule (`25s -> 60s -> 150s -> 300s` cap) applied after each failed
 /// background Relay-to-DirectP2P upgrade probe when local NICs have not changed.
 pub(crate) fn silent_upgrade_probe_backoff_duration(failures: u32) -> std::time::Duration {
     let secs = match failures {
-        0 | 1 => 8,
-        2 => 20,
-        3 => 45,
-        4 => 120,
+        0 | 1 => 25,
+        2 => 60,
+        3 => 150,
         _ => 300,
     };
     std::time::Duration::from_secs(secs)
@@ -3734,10 +3737,6 @@ async fn try_silent_upgrade_connection_inner(
     {
         return Ok(None);
     }
-    let host_conn_lock = state.connect_lock_for(clean_hid);
-    let Ok(_host_guard) = host_conn_lock.try_lock() else {
-        return Ok(None);
-    };
     let upgrade_lock = state.connect_lock_for(&format!("silent_upgrade:{clean_hid}"));
     let Ok(_guard) = upgrade_lock.try_lock() else {
         return Ok(None);
@@ -3827,6 +3826,11 @@ async fn try_silent_upgrade_connection_inner(
                         TransportPathKind::DirectP2p,
                         lan_client.cached_policy(),
                     );
+                    let host_conn_lock = state.connect_lock_for(clean_hid);
+                    let Ok(_host_guard) = host_conn_lock.try_lock() else {
+                        lan_client.disconnect();
+                        return Ok(None);
+                    };
                     let mut swapped = false;
                     if let Ok(mut map) = state.clients.lock()
                         && map
@@ -4075,6 +4079,11 @@ async fn try_silent_upgrade_connection_inner(
         direct_client.cached_policy(),
     );
 
+    let host_conn_lock = state.connect_lock_for(clean_hid);
+    let Ok(_host_guard) = host_conn_lock.try_lock() else {
+        direct_client.disconnect();
+        return Ok(None);
+    };
     let mut swapped = false;
     if let Ok(mut map) = state.clients.lock()
         && map
@@ -13226,19 +13235,19 @@ mod ipc_stack_budget_tests {
     fn silent_upgrade_and_udp_rebind_backoff_schedules_enforce_anti_storm_caps() {
         assert_eq!(
             silent_upgrade_probe_backoff_duration(1),
-            std::time::Duration::from_secs(8)
+            std::time::Duration::from_secs(25)
         );
         assert_eq!(
             silent_upgrade_probe_backoff_duration(2),
-            std::time::Duration::from_secs(20)
+            std::time::Duration::from_secs(60)
         );
         assert_eq!(
             silent_upgrade_probe_backoff_duration(3),
-            std::time::Duration::from_secs(45)
+            std::time::Duration::from_secs(150)
         );
         assert_eq!(
             silent_upgrade_probe_backoff_duration(4),
-            std::time::Duration::from_secs(120)
+            std::time::Duration::from_secs(300)
         );
         assert_eq!(
             silent_upgrade_probe_backoff_duration(5),

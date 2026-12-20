@@ -8,6 +8,8 @@
  */
 
 export const LIVE_TILE_PATCH_MAGIC = 0x454c4954; // "TILE" LE
+export const LIVE_TILE_PATCH_FLAG_RING_GAP = 0x0001;
+export const LIVE_TILE_PATCH_FLAG_EPOCH_RESET = 0x0002;
 export const EXT_ID_GFX_TILE_PATCH_BATCH_V1 = 0x0102;
 export const EXT_ID_GFX_CURSOR_BITMAP_V1 = 0x0103;
 export const EXT_ID_GFX_TILE_PATCH_BATCH_V2 = 0x0104;
@@ -22,21 +24,16 @@ const TILE_PATCH_V2_HEADER_LEN = 16;
 const MAX_TILE_PATCH_V2_BODY_BYTES = 4 * 1024 * 1024;
 let sharedV2Lz4Scratch = new Uint8Array(64 * 1024);
 
-const FNV1A_64_OFFSET = 0xcbf29ce484222325n;
-const FNV1A_64_PRIME = 0x00000100000001b3n;
-const FNV1A_64_MASK = 0xffffffffffffffffn;
-
 /**
  * Computes the 10-bit direct-mapped slot index (`FNV-1a 64-bit & 1023`), matching
- * Rust `tile_payload_history_slot` bit-for-bit.
+ * Rust `tile_payload_history_slot` bit-for-bit with zero heap allocations.
  */
 export function fnv1a64Slot10(bytes: Uint8Array): number {
-  let h = FNV1A_64_OFFSET;
+  let lo = 0x84222325 | 0;
   for (let i = 0; i < bytes.byteLength; i++) {
-    h ^= BigInt(bytes[i]);
-    h = (h * FNV1A_64_PRIME) & FNV1A_64_MASK;
+    lo = Math.imul(lo ^ bytes[i], 0x000001b3);
   }
-  return Number(h & 1023n);
+  return lo & 1023;
 }
 
 /**
@@ -918,7 +915,8 @@ export class HybridTileWatermarkTracker {
     for (let gy = gy0; gy <= gy1; gy++) {
       for (let gx = gx0; gx <= gx1; gx++) {
         const wm = this.watermarks[gy * this.gridCols + gx];
-        if (((refFrameSeq - wm) | 0) < 0) return false;
+        const diff = (refFrameSeq - wm) | 0;
+        if (diff < 0 || (wm !== 0 && diff === 0)) return false;
       }
     }
     const uSeq = refFrameSeq >>> 0;

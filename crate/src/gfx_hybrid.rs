@@ -120,11 +120,14 @@ pub enum PreVideoBypassOutcome {
         ext_packet: Vec<u8>,
         is_drag_or_scroll: bool,
     },
-    HybridVideoWithMoveAssist {
-        prefix: OwnedHybridVideoPrefix,
-        move_ext_packet: Vec<u8>,
-    },
     NeedFullVideo,
+}
+
+#[derive(Debug, Clone)]
+struct PendingIdleStage {
+    epoch: u64,
+    tiles: Vec<(usize, u64, u32)>,
+    history_commits: Vec<(u16, HostHistoryEntry)>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -234,7 +237,8 @@ pub struct HybridGfxHostScheduler {
     batch_v2_enabled: bool,
     history_cache_enabled: bool,
     host_history: Vec<HostHistoryEntry>,
-    pending_idle_commits: Option<(u64, Vec<(u16, HostHistoryEntry)>)>,
+    pending_idle_stage: Option<PendingIdleStage>,
+    staged_tiles_scratch: Vec<(usize, u64, u32)>,
     next_idle_commit_epoch: u64,
     last_drag_delta: Option<(i32, i32)>,
     dirty_mask_scratch: Vec<u8>,
@@ -263,9 +267,11 @@ pub struct HybridGfxHostScheduler {
 
 impl HybridGfxHostScheduler {
     pub fn new(idle_delay_ms: u64, max_patch_kbps: u32) -> Self {
+        let clamped_kbps = max_patch_kbps.max(256);
+        let init_burst = Self::compute_max_token_burst(clamped_kbps);
         Self {
             idle_delay_ms: idle_delay_ms.clamp(50, 2_000),
-            max_patch_kbps: max_patch_kbps.max(256),
+            max_patch_kbps: clamped_kbps,
             width: 0,
             height: 0,
             grid_cols: 0,
@@ -276,7 +282,7 @@ impl HybridGfxHostScheduler {
             encoder: TileEncoder::new(),
             scroll_scratch: ScrollScratch::new(),
             phase: 0,
-            token_bytes: f64::from(max_patch_kbps.max(256)) * 125.0,
+            token_bytes: init_burst,
             last_refill_ms: 0,
             overload_strikes: 0,
             scratch_tile: Vec::with_capacity(4096),
@@ -289,7 +295,8 @@ impl HybridGfxHostScheduler {
             batch_v2_enabled: false,
             history_cache_enabled: false,
             host_history: vec![HostHistoryEntry::default(); TILE_PATCH_HISTORY_CACHE_SLOTS],
-            pending_idle_commits: None,
+            pending_idle_stage: None,
+            staged_tiles_scratch: Vec::new(),
             next_idle_commit_epoch: 1,
             last_drag_delta: None,
             dirty_mask_scratch: Vec::new(),
@@ -340,30 +347,47 @@ impl HybridGfxHostScheduler {
 
     pub fn clear_history_cache(&mut self) {
         self.host_history.fill(HostHistoryEntry::default());
-        self.pending_idle_commits = None;
+        self.pending_idle_stage = None;
+        self.staged_tiles_scratch.clear();
     }
 
-    /// Discards staged literal cache entries from a preempted `PreemptibleTilePatchSlot` batch.
-    pub fn abort_pending_idle_commits(&mut self) {
-        self.pending_idle_commits = None;
-    }
-
-    /// Allocates the monotonic epoch tag for a new staged idle batch placed into `PreemptibleTilePatchSlot`.
+    /// Returns the monotonic epoch tag for the currently staged idle batch in `PreemptibleTilePatchSlot`.
     pub fn last_staged_idle_epoch(&self) -> Option<u64> {
-        self.pending_idle_commits.as_ref().map(|(e, _)| *e)
+        self.pending_idle_stage.as_ref().map(|s| s.epoch)
     }
 
-    /// Commits staged idle batch cache entries iff `writer_handle` advanced `sent_epoch` past them.
-    pub fn confirm_sent_idle_epoch(&mut self, sent_epoch: u64) {
-        if let Some((epoch, entries)) = self.pending_idle_commits.as_ref()
-            && sent_epoch >= *epoch
-        {
-            for &(slot, entry) in entries {
+    /// Linearizes the staged idle batch against `writer_handle`'s atomically updated `taken_epoch`:
+    /// - If `taken_epoch >= stage.epoch`, the writer already popped and owns the packet, so its
+    ///   `history_commits` are committed into `host_history`.
+    /// - Otherwise the packet was preempted before reaching the wire, so `history_commits` are
+    ///   discarded and any staged `SharpClean` tiles revert to `LossyDirty` for re-emission.
+    pub fn reconcile_staged_idle_batch(&mut self, taken_epoch: u64) {
+        let Some(stage) = self.pending_idle_stage.take() else {
+            return;
+        };
+        if taken_epoch >= stage.epoch {
+            for (slot, entry) in stage.history_commits {
                 if let Some(dst) = self.host_history.get_mut(usize::from(slot)) {
                     *dst = entry;
                 }
             }
-            self.pending_idle_commits = None;
+        } else {
+            let mut reverted_any = false;
+            for (idx, prev_ms, prev_seq) in stage.tiles {
+                if let Some(state) = self.states.get_mut(idx)
+                    && matches!(state, HostTileState::SharpClean)
+                {
+                    *state = HostTileState::LossyDirty {
+                        last_change_ms: prev_ms,
+                        video_seq: prev_seq,
+                    };
+                    reverted_any = true;
+                }
+            }
+            if reverted_any && self.has_pending_dirty_tiles() {
+                self.reached_full_converge_once = false;
+                self.first_converge_pending_report = false;
+            }
         }
     }
 
@@ -405,6 +429,9 @@ impl HybridGfxHostScheduler {
     pub fn set_tuning(&mut self, idle_delay_ms: u64, max_patch_kbps: u32) {
         self.idle_delay_ms = idle_delay_ms.clamp(50, 2_000);
         self.max_patch_kbps = max_patch_kbps.max(256);
+        self.token_bytes = self
+            .token_bytes
+            .min(Self::compute_max_token_burst(self.max_patch_kbps));
     }
 
     pub fn set_idle_sharpen_delay_ms(&mut self, idle_delay_ms: u64) {
@@ -573,6 +600,32 @@ impl HybridGfxHostScheduler {
         self.states
             .iter()
             .any(|s| matches!(s, HostTileState::LossyDirty { .. }))
+    }
+
+    /// Returns `true` when the token bucket can afford a patch AND at least one `LossyDirty` tile
+    /// has aged past its effective convergence delay (`idle_delay_ms`, or hot-tile cooldown),
+    /// enabling per-tile lossless convergence even while another region streams at high FPS.
+    pub fn has_convergeable_dirty_tiles(&self, now_ms: u64) -> bool {
+        if self.projected_token_bytes(now_ms) < 16.0 {
+            return false;
+        }
+        self.states.iter().enumerate().any(|(idx, s)| {
+            let HostTileState::LossyDirty { last_change_ms, .. } = s else {
+                return false;
+            };
+            let is_hot = self
+                .churn_ema
+                .get(idx)
+                .copied()
+                .unwrap_or(0)
+                >= HOT_TILE_CHURN_THRESHOLD;
+            let req_delay = if is_hot {
+                self.idle_delay_ms.saturating_mul(4).clamp(450, 900)
+            } else {
+                self.idle_delay_ms
+            };
+            now_ms.saturating_sub(*last_change_ms) >= req_delay
+        })
     }
 
     /// Returns `true` when at least one grid tile is currently converged to lossless `SharpClean`.
@@ -1099,17 +1152,29 @@ impl HybridGfxHostScheduler {
         }
     }
 
-    fn refill_tokens(&mut self, now_ms: u64) {
+    #[inline]
+    fn compute_max_token_burst(max_patch_kbps: u32) -> f64 {
+        let rate_bytes_per_ms = f64::from(max_patch_kbps) / 8.0;
+        (rate_bytes_per_ms * 120.0).clamp(16_384.0, (MAX_IDLE_BATCH_BYTES * 2) as f64)
+    }
+
+    fn projected_token_bytes(&self, now_ms: u64) -> f64 {
         let rate_bytes_per_ms = f64::from(self.max_patch_kbps) / 8.0;
-        let max_burst = (rate_bytes_per_ms * 300.0).max((MAX_IDLE_BATCH_BYTES * 2) as f64);
+        let max_burst = Self::compute_max_token_burst(self.max_patch_kbps);
         if self.last_refill_ms == 0 || now_ms < self.last_refill_ms {
-            self.last_refill_ms = now_ms;
-            self.token_bytes = max_burst;
-            return;
+            return max_burst;
         }
         let delta = now_ms - self.last_refill_ms;
         if delta > 0 {
-            self.token_bytes = (self.token_bytes + (delta as f64) * rate_bytes_per_ms).min(max_burst);
+            (self.token_bytes + (delta as f64) * rate_bytes_per_ms).min(max_burst)
+        } else {
+            self.token_bytes
+        }
+    }
+
+    fn refill_tokens(&mut self, now_ms: u64) {
+        self.token_bytes = self.projected_token_bytes(now_ms);
+        if self.last_refill_ms == 0 || now_ms != self.last_refill_ms {
             self.last_refill_ms = now_ms;
         }
     }
@@ -1508,11 +1573,16 @@ impl HybridGfxHostScheduler {
                 if now_ms.saturating_sub(last_change_ms) < req_delay {
                     continue;
                 }
-                let dx = gx.abs_diff(focus_gx) as u32;
-                let dy = gy.abs_diff(focus_gy) as u32;
-                let dist2 = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+                let in_focus_box = gx.abs_diff(focus_gx) <= 5 && gy.abs_diff(focus_gy) <= 3;
+                let band = if gx == focus_gx && gy == focus_gy {
+                    0u32
+                } else if in_focus_box {
+                    1u32
+                } else {
+                    2u32 + (gy.abs_diff(focus_gy) as u32 / 4)
+                };
                 self.candidate_scratch
-                    .push((u32::from(is_hot), dist2, gy, gx));
+                    .push((u32::from(is_hot), band, gy, gx));
             }
         }
         if self.candidate_scratch.is_empty() {
@@ -1680,11 +1750,16 @@ impl HybridGfxHostScheduler {
                 if now_ms.saturating_sub(last_change_ms) < req_delay {
                     continue;
                 }
-                let dx = gx.abs_diff(focus_gx) as u32;
-                let dy = gy.abs_diff(focus_gy) as u32;
-                let dist2 = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
+                let in_focus_box = gx.abs_diff(focus_gx) <= 5 && gy.abs_diff(focus_gy) <= 3;
+                let band = if gx == focus_gx && gy == focus_gy {
+                    0u32
+                } else if in_focus_box {
+                    1u32
+                } else {
+                    2u32 + (gy.abs_diff(focus_gy) as u32 / 4)
+                };
                 self.candidate_scratch
-                    .push((u32::from(is_hot), dist2, gy, gx));
+                    .push((u32::from(is_hot), band, gy, gx));
             }
         }
         if self.candidate_scratch.is_empty() {
@@ -1706,6 +1781,7 @@ impl HybridGfxHostScheduler {
         let mut patch_count = 0usize;
         let mut batch_bytes = 0usize;
         let mut work_units = 0usize;
+        self.staged_tiles_scratch.clear();
 
         for ci in 0..self.candidate_scratch.len() {
             let (_, _, gy, gx) = self.candidate_scratch[ci];
@@ -1768,6 +1844,14 @@ impl HybridGfxHostScheduler {
                 self.ref_rgba[row_off..row_off + tw * 4]
                     .copy_from_slice(&frame_bytes[row_off..row_off + tw * 4]);
             }
+            let (prev_ms, prev_seq) = match self.states[idx] {
+                HostTileState::LossyDirty {
+                    last_change_ms,
+                    video_seq,
+                } => (last_change_ms, video_seq),
+                _ => (now_ms, ref_frame_seq),
+            };
+            self.staged_tiles_scratch.push((idx, prev_ms, prev_seq));
             self.states[idx] = HostTileState::SharpClean;
             self.churn_ema[idx] >>= 1;
             patch_count += 1;
@@ -1785,6 +1869,7 @@ impl HybridGfxHostScheduler {
             return Ok(None);
         }
         finalize_ext_batch_header(&mut wire_buf, move_hdr_end, patch_count);
+        let mut staged_history_commits = Vec::new();
         let out = if self.batch_v2_enabled {
             let use_hist = self.history_cache_enabled;
             self.v2_commit_scratch.clear();
@@ -1804,14 +1889,8 @@ impl HybridGfxHostScheduler {
                 &mut self.v2_body_scratch,
                 &mut self.v2_lz4_scratch,
             );
-            if used_v2 && use_hist {
-                let epoch = self.next_idle_commit_epoch;
-                self.next_idle_commit_epoch = self.next_idle_commit_epoch.wrapping_add(1).max(1);
-                if !self.v2_commit_scratch.is_empty() {
-                    self.pending_idle_commits = Some((epoch, self.v2_commit_scratch.clone()));
-                } else {
-                    self.pending_idle_commits = None;
-                }
+            if used_v2 && use_hist && !self.v2_commit_scratch.is_empty() {
+                staged_history_commits = self.v2_commit_scratch.clone();
             }
             pkt
         } else {
@@ -1820,8 +1899,16 @@ impl HybridGfxHostScheduler {
         let emitted_bytes = out.len().saturating_sub(8);
         self.wire_buf = wire_buf;
         if self.record_tiles_elapsed(started.elapsed().as_micros(), patch_count) {
+            self.pending_idle_stage = None;
             return Err(HybridGfxFallbackReason::CpuOverload);
         }
+        let epoch = self.next_idle_commit_epoch;
+        self.next_idle_commit_epoch = self.next_idle_commit_epoch.wrapping_add(1).max(1);
+        self.pending_idle_stage = Some(PendingIdleStage {
+            epoch,
+            tiles: self.staged_tiles_scratch.clone(),
+            history_commits: staged_history_commits,
+        });
         self.diag_idle_batches = self.diag_idle_batches.saturating_add(1);
         self.diag_tiles_encoded = self.diag_tiles_encoded.saturating_add(patch_count as u64);
         self.diag_patch_bytes_emitted = self
@@ -2803,49 +2890,9 @@ impl HybridGfxHostScheduler {
             }
         }
 
-        // Fallback when incremental delta exceeds narrowband single-frame budget: emit HybridVideoWithMoveAssist.
-        let assist_end = write_ext_batch_header(
-            &mut wire_buf,
-            source_id,
-            frame_seq,
-            width as u16,
-            height as u16,
-            &[mv],
-        );
-        finalize_ext_batch_header(&mut wire_buf, assist_end, 0);
-        let move_ext_packet = wire_buf.clone();
+        // Fallback cleanly to full video when incremental delta exceeds single-frame budget.
         self.wire_buf = wire_buf;
-
-        if self.churn_ema.len() != self.states.len() {
-            self.churn_ema.resize(self.states.len(), 0);
-        }
-        let bitmap = self.dirty_mask_scratch.clone();
-        for gy in 0..self.grid_rows {
-            for gx in 0..self.grid_cols {
-                let byte_idx = gy * row_bytes_mask + (gx >> 3);
-                if (bitmap[byte_idx] & (1u8 << (gx & 7))) != 0 {
-                    let idx = gy * self.grid_cols + gx;
-                    if matches!(self.states[idx], HostTileState::LossyDirty { .. }) {
-                        self.churn_ema[idx] = self.churn_ema[idx].saturating_add(40);
-                    }
-                    self.states[idx] = HostTileState::LossyDirty {
-                        last_change_ms: now_ms,
-                        video_seq: frame_seq,
-                    };
-                }
-            }
-        }
-        self.ref_rgba.copy_from_slice(&frame_bytes[..expected_len]);
-        self.diag_move_rects_emitted = self.diag_move_rects_emitted.saturating_add(1);
-        self.diag_exact_partial_frames = self.diag_exact_partial_frames.saturating_add(1);
-        PreVideoBypassOutcome::HybridVideoWithMoveAssist {
-            prefix: OwnedHybridVideoPrefix {
-                color_flags: 0,
-                grid_cols: self.grid_cols as u8,
-                dirty_tile_bitmap: bitmap,
-            },
-            move_ext_packet,
-        }
+        PreVideoBypassOutcome::NeedFullVideo
     }
 
     /// Encodes a custom hardware cursor RGBA bitmap (`<= 128x128`) reusing `self.encoder`
@@ -3830,7 +3877,8 @@ impl HybridTileWatermarkTracker {
         for gy in gy0..=gy1 {
             for gx in gx0..=gx1 {
                 let wm = self.watermarks[gy * self.grid_cols + gx];
-                if (ref_frame_seq.wrapping_sub(wm) as i32) < 0 {
+                let diff = ref_frame_seq.wrapping_sub(wm) as i32;
+                if diff < 0 || (wm != 0 && diff == 0) {
                     return false;
                 }
             }
@@ -5285,7 +5333,7 @@ mod tests {
         );
         sched.seed_ref_rgba_from_video(w, h, &init_frame, 1, 100);
 
-        // Regression-test `HybridVideoWithMoveAssist` fallback when per-frame budget is tight (64 B).
+        // Regression-test clean `NeedFullVideo` fallback when per-frame budget is tight (64 B).
         {
             let mut probe = HybridGfxHostScheduler::new(150, 2_000);
             probe.set_batch_v2_enabled(true);
@@ -5294,10 +5342,8 @@ mod tests {
             probe.states.fill(HostTileState::SharpClean);
             let step0_frame = make_complex_drag_frame(w as usize, h as usize, (wx + 13) as usize, (wy + 9) as usize, win_w, win_h);
             match probe.try_pre_video_lossless_bypass(0, w, h, PixelFormat::Rgba8, &step0_frame, 2, 500, 64) {
-                PreVideoBypassOutcome::HybridVideoWithMoveAssist { move_ext_packet, .. } => {
-                    assert!(move_ext_packet.len() >= 14);
-                }
-                other => panic!("expected HybridVideoWithMoveAssist under 64 B cap, got {other:?}"),
+                PreVideoBypassOutcome::NeedFullVideo => {}
+                other => panic!("expected NeedFullVideo under 64 B cap, got {other:?}"),
             }
         }
 
@@ -5309,16 +5355,27 @@ mod tests {
         let mut wm = HybridTileWatermarkTracker::new();
         wm.on_video_frame(w as u16, h as u16, 1, true, None, None);
 
-        // Verify preempted idle batch staging NEVER desynchronizes host vs client history cache.
+        // Verify preempted idle batch staging reverts BOTH history cache AND SharpClean tile states.
         let idle_pkt = sched
             .poll_idle_convergence_packed(0, w, h, PixelFormat::Rgba8, &init_frame, 1, 400)
             .expect("idle poll ok")
             .expect("idle batch emitted");
         assert!(sched.last_staged_idle_epoch().is_some());
-        // Simulate PreemptibleTilePatchSlot drop before writer sent it:
-        sched.abort_pending_idle_commits();
+        // Simulate PreemptibleTilePatchSlot drop before writer popped it:
+        sched.reconcile_staged_idle_batch(0);
         assert!(sched.last_staged_idle_epoch().is_none());
+        assert!(sched.has_pending_dirty_tiles());
         let _ = idle_pkt;
+
+        // Verify committed idle batch advances and clears staged epoch cleanly.
+        let idle_pkt2 = sched
+            .poll_idle_convergence_packed(0, w, h, PixelFormat::Rgba8, &init_frame, 1, 420)
+            .expect("idle poll2 ok")
+            .expect("idle batch2 emitted");
+        let taken_epoch = sched.last_staged_idle_epoch().expect("staged epoch2");
+        sched.reconcile_staged_idle_batch(taken_epoch);
+        assert!(sched.last_staged_idle_epoch().is_none());
+        let _ = idle_pkt2;
 
         // First mark scheduler all-sharp matching seeded canvas so pure drag bypass keeps all tiles sharp.
         sched.states.fill(HostTileState::SharpClean);
@@ -5383,7 +5440,7 @@ mod tests {
                             batch.ref_frame_seq,
                         ));
                     }
-                    // Stale duplicate MoveRect must be rejected by watermark tracker!
+                    // Stale AND duplicate same-seq MoveRect must be rejected by watermark tracker!
                     let mv0 = batch.move_rects[0];
                     assert!(!wm.should_apply_move_rect(
                         batch.canvas_w,
@@ -5393,6 +5450,15 @@ mod tests {
                         mv0.width,
                         mv0.height,
                         batch.ref_frame_seq - 1,
+                    ));
+                    assert!(!wm.should_apply_move_rect(
+                        batch.canvas_w,
+                        batch.canvas_h,
+                        mv0.dst_x,
+                        mv0.dst_y,
+                        mv0.width,
+                        mv0.height,
+                        batch.ref_frame_seq,
                     ));
                     apply_batch_to_rgba(&mut client_canvas, w as usize, h as usize, &batch, &mut tile_dec);
                     assert_eq!(client_canvas, frame, "canvas mismatch after drag step {step}");
@@ -5479,5 +5545,49 @@ mod tests {
             flat_total_bytes < 32 * 1024,
             "24-frame flat/office desktop drag exceeded 32 KB/s budget: flat_total_bytes={flat_total_bytes}"
         );
+    }
+
+    #[test]
+    fn test_has_convergeable_dirty_tiles_allows_partial_motion_convergence() {
+        let mut sched = HybridGfxHostScheduler::new(150, 12_000);
+        let (w, h) = (256u32, 128u32); // 4x2 grid
+        let frame = vec![0x20u8; (w * h * 4) as usize];
+
+        // Full-motion frame resets all tiles to t=100.
+        let _ = sched.note_motion_video_frame(w, h, 1, 100);
+        assert!(!sched.has_convergeable_dirty_tiles(100));
+        assert!(!sched.has_convergeable_dirty_tiles(249));
+        assert!(sched.has_convergeable_dirty_tiles(250));
+
+        // Even while tile (0,0) keeps updating every 16ms via native partial dirty masks,
+        // untouched tiles still retain t=100 so convergence fires at t=250!
+        for i in 1u32..=10 {
+            let t = 100 + u64::from(i) * 16;
+            let _ = sched.note_native_dirty_video_frame(w, h, i + 1, t, false, 4, &[0b0001, 0]);
+            if t < 250 {
+                assert!(!sched.has_convergeable_dirty_tiles(t), "too early at t={t}");
+            } else {
+                assert!(sched.has_convergeable_dirty_tiles(t), "should converge at t={t}");
+            }
+        }
+        // Converging the aged tiles leaves only the actively updating hot tile (0,0) dirty.
+        let ext = sched
+            .poll_idle_convergence_packed(0, w, h, PixelFormat::Rgba8, &frame, 11, 260)
+            .unwrap()
+            .expect("aged tiles should converge despite ongoing partial motion");
+        assert!(!ext.is_empty());
+        assert!(!sched.has_convergeable_dirty_tiles(260));
+        assert!(sched.has_pending_dirty_tiles());
+
+        // Hot tile (0,0) updated at t=260 with churn >= HOT_TILE_CHURN_THRESHOLD must wait for
+        // hot_delay (150 * 4 = 600ms -> t=860), not ordinary idle_delay_ms (150ms -> t=410).
+        assert!(!sched.has_convergeable_dirty_tiles(410));
+        assert!(!sched.has_convergeable_dirty_tiles(859));
+        assert!(sched.has_convergeable_dirty_tiles(860));
+
+        // When token bucket is below 16 bytes at the same timestamp, avoid triggering RGBA readback.
+        sched.last_refill_ms = 860;
+        sched.token_bytes = 0.0;
+        assert!(!sched.has_convergeable_dirty_tiles(860));
     }
 }

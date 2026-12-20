@@ -74,9 +74,13 @@ import {
 } from "./utils/h264Decoder";
 import {
   EXT_ID_GFX_CURSOR_BITMAP_V1,
+  EXT_ID_GFX_TILE_PATCH_BATCH_V1,
+  EXT_ID_GFX_TILE_PATCH_BATCH_V2,
   KukuCursorBitmapLruCache,
   KukuTileDecoder,
   KukuTileHistoryCache,
+  LIVE_TILE_PATCH_FLAG_EPOCH_RESET,
+  LIVE_TILE_PATCH_FLAG_RING_GAP,
   LIVE_TILE_PATCH_MAGIC,
   parseLiveCursorBitmapPacket,
   parseLiveTilePatchPacket,
@@ -10491,10 +10495,6 @@ export default function App() {
           const drainDeadlineMs = performance.now() + 6;
           while (pendingTileBatches.length > 0) {
             const batch = pendingTileBatches.shift()!;
-            const seqDelta = (lastSeqRef.current - batch.refFrameSeq) >>> 0;
-            if (seqDelta > 0 && seqDelta < 0x80000000) {
-              continue;
-            }
             const isLast = pendingTileBatches.length === 0;
             const ok = glRenderer.applyHybridTilePatchBatch(batch, isLast);
             if (ok) anyBatchApplied = true;
@@ -10532,10 +10532,6 @@ export default function App() {
         const drainDeadlineMs = performance.now() + 6;
         while (pendingTileBatches.length > 0) {
           const batch = pendingTileBatches.shift()!;
-          const seqDelta = (lastSeqRef.current - batch.refFrameSeq) >>> 0;
-          if (seqDelta > 0 && seqDelta < 0x80000000) {
-            continue;
-          }
           const isLast = pendingTileBatches.length === 0;
           const ok = Boolean(glRenderer?.applyHybridTilePatchBatch(batch, isLast));
           if (ok) {
@@ -11247,7 +11243,9 @@ export default function App() {
       if (isTilePatchPkt) {
         tileWindowBytes += buf.byteLength;
         if (subscribeDispatched && hybridGfxEnabledRef.current) {
-          const extId = new DataView(buf).getUint16(4, true);
+          const dvTile = new DataView(buf);
+          const extId = dvTile.getUint16(4, true);
+          const ipcFlags = dvTile.getUint16(6, true);
           if (extId === EXT_ID_GFX_CURSOR_BITMAP_V1) {
             const curPkt = parseLiveCursorBitmapPacket(buf);
             if (curPkt) {
@@ -11259,16 +11257,33 @@ export default function App() {
                 setRemoteCursorCss((prev) => (prev === css ? prev : css));
               }
             }
-          } else {
-            const batch = parseLiveTilePatchPacket(buf, tileHistoryCache);
-            if (batch) {
-              lastVideoPacketAt = nowPerf;
-              if (pendingTileBatches.length >= 32) {
-                pendingTileBatches.shift();
-              }
-              pendingTileBatches.push(batch);
-              scheduleDrawLatest(nowPerf);
+          } else if (
+            extId === EXT_ID_GFX_TILE_PATCH_BATCH_V1 ||
+            extId === EXT_ID_GFX_TILE_PATCH_BATCH_V2
+          ) {
+            if ((ipcFlags & LIVE_TILE_PATCH_FLAG_EPOCH_RESET) !== 0) {
+              tileHistoryCache.clear();
             }
+            if ((ipcFlags & LIVE_TILE_PATCH_FLAG_RING_GAP) !== 0) {
+              tileHistoryCache.clear();
+              handleRendererHybridCircuitBreak("tile_ring_overflow");
+              return;
+            }
+            const batch = parseLiveTilePatchPacket(buf, tileHistoryCache);
+            if (!batch) {
+              tileHistoryCache.clear();
+              handleRendererHybridCircuitBreak("tile_batch_parse_error");
+              return;
+            }
+            lastVideoPacketAt = nowPerf;
+            if (pendingTileBatches.length >= 128) {
+              const oldest = pendingTileBatches.shift()!;
+              if (oldest.moveRects.length > 0) {
+                getRenderer()?.applyHybridTilePatchBatch(oldest, false);
+              }
+            }
+            pendingTileBatches.push(batch);
+            scheduleDrawLatest(nowPerf);
           }
         }
         return;
@@ -13516,34 +13531,34 @@ export default function App() {
   );
 
   const triggerSilentDirectUpgrade = useCallback(
-    (nicChanged: boolean) => {
+    (nicChanged: boolean): Promise<void> => {
       if (!activeHostId || !activeHostConnected || stageReconnectingBusyRef.current) {
-        return;
+        return Promise.resolve();
       }
       const forceSafeRelay = isForceRelayEnforcedForHost(activeHostId);
       if (forceSafeRelay) {
-        return;
+        return Promise.resolve();
       }
       if (!nicChanged && isZeroFrameRelayFailoverActive(activeHostId)) {
-        return;
+        return Promise.resolve();
       }
       if (!nicChanged && liveTransportKindRef.current === "direct_p2p") {
-        return;
+        return Promise.resolve();
       }
       if (!nicChanged && typeof document !== "undefined" && document.hidden) {
-        return;
+        return Promise.resolve();
       }
       if (silentUpgradeInFlightRef.current) {
         if (nicChanged) {
           pendingNicUpgradeRef.current = true;
         }
-        return;
+        return Promise.resolve();
       }
       silentUpgradeInFlightRef.current = true;
       pendingNicUpgradeRef.current = false;
       const savedPin =
         (activeHostAddr ? savedAddrPinsRef.current.get(activeHostAddr) : undefined) ?? null;
-      void remoteApi
+      return remoteApi
         .trySilentUpgradeConnection(activeHostId, savedPin, forceSafeRelay, nicChanged)
         .then((upgraded) => {
           if (upgraded && upgraded.connected) {
@@ -13570,7 +13585,7 @@ export default function App() {
           silentUpgradeInFlightRef.current = false;
           if (pendingNicUpgradeRef.current) {
             pendingNicUpgradeRef.current = false;
-            triggerSilentDirectUpgradeRef.current?.(true);
+            void triggerSilentDirectUpgradeRef.current?.(true);
           }
         });
     },
@@ -13586,7 +13601,7 @@ export default function App() {
   );
   triggerSilentDirectUpgradeRef.current = triggerSilentDirectUpgrade;
 
-  // Silent Relay -> Direct P2P / LAN background promotion with fast initial probe + progressive backoff (`1.6s -> 6s -> 15s -> 35s -> 90s`).
+  // Silent Relay -> Direct P2P / LAN background promotion with progressive backoff (`25s -> 60s -> 150s -> 300s`).
   // Skips polling entirely when `transportKind === "direct_p2p"` or when Force-Relay is active (global or per-device),
   // and resets immediately when `local_nic_hash` changes.
   useEffect(() => {
@@ -13600,7 +13615,7 @@ export default function App() {
     ) {
       return;
     }
-    const SILENT_UPGRADE_BACKOFF_MS = [1_600, 6_000, 15_000, 35_000, 90_000] as const;
+    const SILENT_UPGRADE_BACKOFF_MS = [25_000, 60_000, 150_000, 300_000] as const;
     let cancelled = false;
     let timer = 0;
     let step = 0;
@@ -13624,8 +13639,9 @@ export default function App() {
         ) {
           return;
         }
-        triggerSilentDirectUpgrade(false);
-        scheduleNext();
+        void triggerSilentDirectUpgrade(false).finally(() => {
+          scheduleNext();
+        });
       }, waitMs);
     };
     scheduleNext();

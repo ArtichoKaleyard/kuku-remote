@@ -767,6 +767,7 @@ pub(crate) async fn resolve_real_ipv4_via_physical_dns(
         SocketAddr::from(([223, 5, 5, 5], 53)),
         SocketAddr::from(([119, 29, 29, 29], 53)),
         SocketAddr::from(([114, 114, 114, 114], 53)),
+        SocketAddr::from(([1, 1, 1, 1], 53)),
     ] {
         let _ = sock.send_to(&q, ns).await;
     }
@@ -844,6 +845,42 @@ pub(crate) async fn resolve_real_ipv4_via_physical_dns(
 #[allow(clippy::type_complexity)]
 static DNS_CACHE: OnceLock<RwLock<HashMap<String, (Vec<SocketAddr>, Instant)>>> = OnceLock::new();
 
+const TUN_WS_PREFER_OS_ROUTE_TTL: Duration = Duration::from_secs(60);
+static TUN_WS_PREFER_OS_ROUTE: OnceLock<RwLock<HashMap<String, Instant>>> = OnceLock::new();
+
+fn prefers_os_tun_ws_route(host_only: &str) -> bool {
+    let key = host_only.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return false;
+    }
+    TUN_WS_PREFER_OS_ROUTE
+        .get_or_init(|| RwLock::new(HashMap::new()))
+        .read()
+        .ok()
+        .and_then(|g| g.get(&key).copied())
+        .is_some_and(|ts| ts.elapsed() < TUN_WS_PREFER_OS_ROUTE_TTL)
+}
+
+fn mark_prefer_os_tun_ws_route(host_only: &str, prefer: bool) {
+    let key = host_only.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = TUN_WS_PREFER_OS_ROUTE
+        .get_or_init(|| RwLock::new(HashMap::new()))
+        .write()
+    {
+        if prefer {
+            if g.len() > 128 {
+                g.retain(|_, ts| ts.elapsed() < TUN_WS_PREFER_OS_ROUTE_TTL);
+            }
+            g.insert(key, Instant::now());
+        } else {
+            g.remove(&key);
+        }
+    }
+}
+
 /// Clears cached DNS resolutions so reconnects after Windows sleep/wake or NIC switches resolve fresh routes.
 pub fn flush_dns_cache() {
     if let Some(cache) = DNS_CACHE.get()
@@ -851,9 +888,66 @@ pub fn flush_dns_cache() {
     {
         g.clear();
     }
+    if let Some(pref) = TUN_WS_PREFER_OS_ROUTE.get()
+        && let Ok(mut g) = pref.write()
+    {
+        g.clear();
+    }
+}
+
+pub(crate) fn invalidate_dns_cache_host(tcp_addr: &str) {
+    if let Some(cache) = DNS_CACHE.get()
+        && let Ok(mut g) = cache.write()
+    {
+        g.remove(tcp_addr);
+    }
+}
+
+fn sanitize_cached_dns_addrs(
+    addrs: Vec<SocketAddr>,
+    tun_active: bool,
+    is_explicit_direct: bool,
+) -> Option<Vec<SocketAddr>> {
+    if !tun_active {
+        let filtered: Vec<SocketAddr> = addrs
+            .into_iter()
+            .filter(|a| !is_fake_tun_ipv4(a.ip()))
+            .collect();
+        return (!filtered.is_empty()).then_some(filtered);
+    }
+    if is_explicit_direct {
+        if addrs.iter().all(|a| is_fake_tun_ipv4(a.ip())) {
+            return None;
+        }
+        let filtered: Vec<SocketAddr> = addrs
+            .into_iter()
+            .filter(|a| !is_fake_tun_ipv4(a.ip()))
+            .collect();
+        return (!filtered.is_empty()).then_some(filtered);
+    }
+    Some(addrs)
+}
+
+fn partition_primary_and_fake_tun_addrs(
+    addrs: Vec<SocketAddr>,
+) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
+    let mut real_addrs = Vec::new();
+    let mut fake_addrs = Vec::new();
+    for sa in addrs {
+        if is_fake_tun_ipv4(sa.ip()) {
+            fake_addrs.push(sa);
+        } else {
+            real_addrs.push(sa);
+        }
+    }
+    (real_addrs, fake_addrs)
 }
 
 fn promote_winning_addr(tcp_addr: &str, winner: SocketAddr) {
+    // Never promote a local userspace Fake-IP TUN SYN-ACK (`198.18.0.0/15`) ahead of real public IPs.
+    if is_fake_tun_ipv4(winner.ip()) {
+        return;
+    }
     let cache = DNS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
     if let Ok(mut g) = cache.write()
         && let Some((addrs, _)) = g.get_mut(tcp_addr) {
@@ -1170,7 +1264,74 @@ fn should_log_tun_bypass_warn() -> bool {
         .is_ok()
 }
 
-async fn connect_single_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpStream> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WsDialRouteMode {
+    Auto,
+    PhysicalBypassOnly,
+    OsTunOnly,
+}
+
+async fn connect_single_tuned_tcp_addr_with_mode(
+    sock_addr: SocketAddr,
+    route_mode: WsDialRouteMode,
+) -> io::Result<TcpStream> {
+    if route_mode == WsDialRouteMode::OsTunOnly {
+        let tcp = match sock_addr.ip() {
+            std::net::IpAddr::V4(v4) => connect_v4_fallback_virtual_or_os(sock_addr, v4).await?,
+            std::net::IpAddr::V6(_) => connect_v6_fallback_os(sock_addr).await?,
+        };
+        configure_low_latency_tcp(&tcp);
+        return Ok(tcp);
+    }
+
+    if route_mode == WsDialRouteMode::PhysicalBypassOnly {
+        let tcp = match sock_addr.ip() {
+            std::net::IpAddr::V4(v4) => {
+                let phys_bind = crate::discovery::find_local_physical_lan_bind_v4(v4)
+                    .or_else(|| {
+                        crate::discovery::should_bypass_tun_for_v4(v4)
+                            .then(crate::discovery::find_primary_physical_egress_v4_if_tun_active)
+                            .flatten()
+                    })
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::AddrNotAvailable,
+                            "no physical IPv4 egress for TUN bypass",
+                        )
+                    })?;
+                let phys_sock = build_tuned_v4_socket(Some(phys_bind)).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        "failed to bind physical IPv4 socket for TUN bypass",
+                    )
+                })?;
+                phys_sock.connect(sock_addr).await?
+            }
+            std::net::IpAddr::V6(v6) => {
+                let phys_v6 = if crate::discovery::is_global_unicast_ipv6(v6) {
+                    crate::discovery::find_primary_physical_egress_v6_if_tun_active()
+                } else {
+                    None
+                }
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        "no physical IPv6 egress for TUN bypass",
+                    )
+                })?;
+                let phys_sock = build_tuned_v6_socket(Some(phys_v6)).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        "failed to bind physical IPv6 socket for TUN bypass",
+                    )
+                })?;
+                phys_sock.connect(sock_addr).await?
+            }
+        };
+        configure_low_latency_tcp(&tcp);
+        return Ok(tcp);
+    }
+
     let is_explicit_direct = crate::system_proxy::current_user_proxy_settings().mode
         == crate::system_proxy::NetworkProxyMode::Direct;
     let tcp = match sock_addr.ip() {
@@ -1181,7 +1342,7 @@ async fn connect_single_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpS
                 } else if crate::discovery::should_bypass_tun_for_v4(v4) {
                     (
                         crate::discovery::find_primary_physical_egress_v4_if_tun_active(),
-                        if is_explicit_direct { 400u64 } else { 65u64 },
+                        if is_explicit_direct { 400u64 } else { 250u64 },
                     )
                 } else {
                     (None, 120u64)
@@ -1252,7 +1413,7 @@ async fn connect_single_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpS
                 let headstart = tokio::time::sleep(Duration::from_millis(if is_explicit_direct {
                     400
                 } else {
-                    65
+                    250
                 }));
                 tokio::pin!(headstart);
                 tokio::select! {
@@ -1285,12 +1446,15 @@ async fn connect_single_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpS
     Ok(tcp)
 }
 
-async fn connect_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpStream> {
+async fn connect_tuned_tcp_addr_with_mode(
+    sock_addr: SocketAddr,
+    route_mode: WsDialRouteMode,
+) -> io::Result<TcpStream> {
     let width = ecmp_race_width_for_ip(&sock_addr.ip());
     let (stream, _) = ecmp_race_with_dialer(
         width,
         ECMP_RERACE_FLOOR,
-        move |_| connect_single_tuned_tcp_addr(sock_addr),
+        move |_| connect_single_tuned_tcp_addr_with_mode(sock_addr, route_mode),
         abort_losing_tcp_stream,
     )
     .await?;
@@ -1313,156 +1477,13 @@ pub(crate) fn xor_mask_in_place(data: &mut [u8], mask: [u8; 4]) {
     }
 }
 
-/// Resolves `tcp_addr` (120s cached with winning-IP promotion) and races IPv4/IPv6 candidates
-/// concurrently (Happy Eyeballs) so dead addresses never stall connection setup sequentially.
-/// When `reject_non_global_dns` is `true` and `tcp_addr` is a domain name, filters out all
-/// non-global resolved IPs to defeat DNS-rebinding SSRF from untrusted community relay domains.
-async fn fast_tcp_connect_opts(
-    tcp_addr: &str,
+async fn race_tcp_addrs_with_mode(
+    addr_key: &str,
+    addrs: Vec<SocketAddr>,
     timeout: Duration,
-    reject_non_global_dns: bool,
+    route_mode: WsDialRouteMode,
 ) -> io::Result<TcpStream> {
-    if let Ok(sock_addr) = tcp_addr.parse::<SocketAddr>() {
-        let tcp = tokio::time::timeout(timeout, connect_tuned_tcp_addr(sock_addr))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WebSocket TCP connect timed out"))??;
-        return Ok(tcp);
-    }
-
-    let host_only = tcp_addr
-        .rsplit_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(tcp_addr);
-    let enforce_global_dns = reject_non_global_dns && is_domain_hostname(host_only);
-
-    let is_explicit_direct = crate::system_proxy::current_user_proxy_settings().mode
-        == crate::system_proxy::NetworkProxyMode::Direct;
-    let cached_addrs = DNS_CACHE
-        .get_or_init(|| RwLock::new(HashMap::new()))
-        .read()
-        .ok()
-        .and_then(|g| {
-            g.get(tcp_addr)
-                .filter(|(_, ts)| ts.elapsed() < Duration::from_secs(120))
-                .map(|(addrs, _)| addrs.clone())
-        })
-        .filter(|addrs| {
-            !(is_explicit_direct
-                && addrs.iter().all(|a| is_fake_tun_ipv4(a.ip()))
-                && crate::discovery::find_primary_physical_egress_v4_if_tun_active().is_some())
-        });
-
-    let addrs = if let Some(list) = cached_addrs {
-        if is_explicit_direct && list.iter().any(|a| a.is_ipv4() && !is_fake_tun_ipv4(a.ip())) {
-            list.into_iter()
-                .filter(|a| !is_fake_tun_ipv4(a.ip()))
-                .collect()
-        } else {
-            list
-        }
-    } else {
-        let lookup = tokio::time::timeout(timeout, tokio::net::lookup_host(tcp_addr))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS lookup timed out"))??;
-        let resolved: Vec<SocketAddr> = lookup.collect();
-        if resolved.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                format!("no resolved addresses for {tcp_addr}"),
-            ));
-        }
-        // Interleave IPv4 & IPv6 candidates per RFC 8305 Happy Eyeballs v2 (`[v4_0, v6_0, v4_1, v6_1, ...]`,
-        // starting with IPv4 first to avoid broken IPv6 blackholes while ensuring `take(6)` never
-        // starves IPv6 behind 6+ CDN IPv4 `A` records!).
-        let mut v4_list = Vec::new();
-        let mut v6_list = Vec::new();
-        for sa in resolved {
-            if sa.is_ipv4() {
-                v4_list.push(sa);
-            } else {
-                v6_list.push(sa);
-            }
-        }
-        let mut interleaved = Vec::with_capacity(v4_list.len() + v6_list.len());
-        let mut i4 = v4_list.into_iter();
-        let mut i6 = v6_list.into_iter();
-        loop {
-            let a4 = i4.next();
-            let a6 = i6.next();
-            if a4.is_none() && a6.is_none() {
-                break;
-            }
-            if let Some(v4) = a4 {
-                interleaved.push(v4);
-            }
-            if let Some(v6) = a6 {
-                interleaved.push(v6);
-            }
-        }
-        let mut resolved = interleaved;
-        // If OS DNS returned a `198.18.0.0/15` Fake-IP TUN address, query real public `A`
-        // records over the physical NIC (`223.5.5.5` / `119.29.29.29`) and try real direct IPs first
-        // while keeping the Fake-IP fallback for genuinely blocked/overseas domains (unless Direct
-        // proxy mode explicitly requires bypassing TUN when real IPv4s succeeded)!
-        if resolved.iter().any(|a| is_fake_tun_ipv4(a.ip()))
-            && let Some(phys_bind) = crate::discovery::find_primary_physical_egress_v4_if_tun_active()
-            && let Some((host_part, port_part)) = tcp_addr.rsplit_once(':')
-            && let Ok(port_num) = port_part.parse::<u16>()
-        {
-            let real_v4s = resolve_real_ipv4_via_physical_dns(
-                host_part,
-                port_num,
-                phys_bind,
-                Duration::from_millis(if is_explicit_direct { 400 } else { 220 }),
-            )
-            .await;
-            if !real_v4s.is_empty() {
-                let mut merged = real_v4s;
-                for orig in resolved {
-                    if is_explicit_direct && is_fake_tun_ipv4(orig.ip()) {
-                        continue;
-                    }
-                    if !merged.contains(&orig) {
-                        merged.push(orig);
-                    }
-                }
-                resolved = merged;
-            }
-        }
-        if is_explicit_direct
-            && resolved
-                .iter()
-                .any(|a| a.is_ipv4() && !is_fake_tun_ipv4(a.ip()))
-        {
-            resolved.retain(|a| !is_fake_tun_ipv4(a.ip()));
-        }
-        let cache = DNS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-        if let Ok(mut g) = cache.write() {
-            if g.len() > 256 {
-                g.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(120));
-            }
-            g.insert(tcp_addr.to_owned(), (resolved.clone(), Instant::now()));
-        }
-        resolved
-    };
-
-    let addrs = if enforce_global_dns {
-        let filtered: Vec<SocketAddr> = addrs
-            .into_iter()
-            .filter(|sa| !is_non_global_relay_ip(sa.ip()))
-            .collect();
-        if filtered.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("blocked non-global DNS resolution for public relay {tcp_addr}"),
-            ));
-        }
-        filtered
-    } else {
-        addrs
-    };
-
-    let addr_key = tcp_addr.to_owned();
+    let addr_key = addr_key.to_owned();
     tokio::time::timeout(timeout, async move {
         #[allow(clippy::type_complexity)]
         let mut set: tokio::task::JoinSet<(
@@ -1471,7 +1492,7 @@ async fn fast_tcp_connect_opts(
         )> = tokio::task::JoinSet::new();
         let spawn_guarded = |set: &mut tokio::task::JoinSet<_>, target: SocketAddr| {
             set.spawn(async move {
-                let res = connect_tuned_tcp_addr(target)
+                let res = connect_tuned_tcp_addr_with_mode(target, route_mode)
                     .await
                     .map(|s| RacedSocketGuard::new(s, abort_losing_tcp_stream as fn(TcpStream)));
                 (target, res)
@@ -1525,6 +1546,219 @@ async fn fast_tcp_connect_opts(
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WebSocket TCP connect timed out"))?
+}
+
+/// Resolves `tcp_addr` (120s cached with winning-IP promotion) and races IPv4/IPv6 candidates
+/// concurrently (Happy Eyeballs) so dead addresses never stall connection setup sequentially.
+/// When `reject_non_global_dns` is `true` and `tcp_addr` is a domain name, filters out all
+/// non-global resolved IPs to defeat DNS-rebinding SSRF from untrusted community relay domains.
+async fn fast_tcp_connect_opts_with_mode(
+    tcp_addr: &str,
+    timeout: Duration,
+    reject_non_global_dns: bool,
+    route_mode: WsDialRouteMode,
+) -> io::Result<TcpStream> {
+    if let Ok(sock_addr) = tcp_addr.parse::<SocketAddr>() {
+        let tcp = tokio::time::timeout(
+            timeout,
+            connect_tuned_tcp_addr_with_mode(sock_addr, route_mode),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WebSocket TCP connect timed out"))??;
+        return Ok(tcp);
+    }
+
+    let host_only = tcp_addr
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(tcp_addr);
+    let enforce_global_dns = reject_non_global_dns && is_domain_hostname(host_only);
+
+    let is_explicit_direct = crate::system_proxy::current_user_proxy_settings().mode
+        == crate::system_proxy::NetworkProxyMode::Direct;
+    let tun_active = crate::discovery::find_primary_physical_egress_v4_if_tun_active().is_some()
+        || crate::discovery::is_any_tun_adapter_active();
+    let cached_addrs = if route_mode == WsDialRouteMode::OsTunOnly {
+        None
+    } else {
+        DNS_CACHE
+            .get_or_init(|| RwLock::new(HashMap::new()))
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.get(tcp_addr)
+                    .filter(|(_, ts)| ts.elapsed() < Duration::from_secs(120))
+                    .map(|(addrs, _)| addrs.clone())
+            })
+            .and_then(|addrs| sanitize_cached_dns_addrs(addrs, tun_active, is_explicit_direct))
+            .filter(|addrs| {
+                route_mode != WsDialRouteMode::PhysicalBypassOnly
+                    || addrs.iter().any(|a| !is_fake_tun_ipv4(a.ip()))
+            })
+    };
+
+    let mut tried_physical_dns = false;
+    let addrs = if let Some(list) = cached_addrs {
+        list
+    } else {
+        let lookup = tokio::time::timeout(timeout, tokio::net::lookup_host(tcp_addr))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS lookup timed out"))??;
+        let resolved: Vec<SocketAddr> = lookup.collect();
+        if resolved.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("no resolved addresses for {tcp_addr}"),
+            ));
+        }
+        // Interleave IPv4 & IPv6 candidates per RFC 8305 Happy Eyeballs v2 (`[v4_0, v6_0, v4_1, v6_1, ...]`,
+        // starting with IPv4 first to avoid broken IPv6 blackholes while ensuring `take(6)` never
+        // starves IPv6 behind 6+ CDN IPv4 `A` records!).
+        let mut v4_list = Vec::new();
+        let mut v6_list = Vec::new();
+        for sa in resolved {
+            if sa.is_ipv4() {
+                v4_list.push(sa);
+            } else {
+                v6_list.push(sa);
+            }
+        }
+        let mut interleaved = Vec::with_capacity(v4_list.len() + v6_list.len());
+        let mut i4 = v4_list.into_iter();
+        let mut i6 = v6_list.into_iter();
+        loop {
+            let a4 = i4.next();
+            let a6 = i6.next();
+            if a4.is_none() && a6.is_none() {
+                break;
+            }
+            if let Some(v4) = a4 {
+                interleaved.push(v4);
+            }
+            if let Some(v6) = a6 {
+                interleaved.push(v6);
+            }
+        }
+        let mut resolved = interleaved;
+        // If OS DNS returned a `198.18.0.0/15` Fake-IP TUN address and we are not explicitly in
+        // `OsTunOnly` mode, query real public `A` records over the physical NIC and try real direct
+        // IPs first while keeping the Fake-IP fallback for genuinely proxy-only domains.
+        if route_mode != WsDialRouteMode::OsTunOnly
+            && resolved.iter().any(|a| is_fake_tun_ipv4(a.ip()))
+            && let Some(phys_bind) = crate::discovery::find_primary_physical_egress_v4_if_tun_active()
+            && let Some((host_part, port_part)) = tcp_addr.rsplit_once(':')
+            && let Ok(port_num) = port_part.parse::<u16>()
+        {
+            tried_physical_dns = true;
+            let real_v4s = resolve_real_ipv4_via_physical_dns(
+                host_part,
+                port_num,
+                phys_bind,
+                Duration::from_millis(if is_explicit_direct { 400 } else { 350 }),
+            )
+            .await;
+            if !real_v4s.is_empty() {
+                let mut merged = real_v4s;
+                for orig in resolved {
+                    if is_explicit_direct && is_fake_tun_ipv4(orig.ip()) {
+                        continue;
+                    }
+                    if !merged.contains(&orig) {
+                        merged.push(orig);
+                    }
+                }
+                resolved = merged;
+            }
+        }
+        if is_explicit_direct
+            && resolved
+                .iter()
+                .any(|a| a.is_ipv4() && !is_fake_tun_ipv4(a.ip()))
+        {
+            resolved.retain(|a| !is_fake_tun_ipv4(a.ip()));
+        }
+        if route_mode != WsDialRouteMode::OsTunOnly {
+            let cache = DNS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+            if let Ok(mut g) = cache.write() {
+                if g.len() > 256 {
+                    g.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(120));
+                }
+                g.insert(tcp_addr.to_owned(), (resolved.clone(), Instant::now()));
+            }
+        }
+        resolved
+    };
+
+    let mut addrs = if enforce_global_dns {
+        let filtered: Vec<SocketAddr> = addrs
+            .into_iter()
+            .filter(|sa| !is_non_global_relay_ip(sa.ip()))
+            .collect();
+        if filtered.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("blocked non-global DNS resolution for public relay {tcp_addr}"),
+            ));
+        }
+        filtered
+    } else {
+        addrs
+    };
+
+    if route_mode == WsDialRouteMode::PhysicalBypassOnly {
+        addrs.retain(|sa| !is_fake_tun_ipv4(sa.ip()));
+        if addrs.is_empty()
+            && !tried_physical_dns
+            && let Some(phys_bind) = crate::discovery::find_primary_physical_egress_v4_if_tun_active()
+            && let Some((host_part, port_part)) = tcp_addr.rsplit_once(':')
+            && let Ok(port_num) = port_part.parse::<u16>()
+        {
+            let real_v4s = resolve_real_ipv4_via_physical_dns(
+                host_part,
+                port_num,
+                phys_bind,
+                Duration::from_millis(350),
+            )
+            .await;
+            addrs = if enforce_global_dns {
+                real_v4s
+                    .into_iter()
+                    .filter(|sa| !is_non_global_relay_ip(sa.ip()))
+                    .collect()
+            } else {
+                real_v4s
+            };
+        }
+        if addrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("no non-Fake-IP addresses available for physical TUN bypass to {tcp_addr}"),
+            ));
+        }
+        return race_tcp_addrs_with_mode(tcp_addr, addrs, timeout, route_mode).await;
+    }
+
+    if route_mode == WsDialRouteMode::Auto {
+        let (real_addrs, fake_addrs) = partition_primary_and_fake_tun_addrs(addrs);
+        if !real_addrs.is_empty() && !fake_addrs.is_empty() {
+            let real_budget = timeout.min(Duration::from_millis(1_800));
+            match race_tcp_addrs_with_mode(tcp_addr, real_addrs, real_budget, route_mode).await {
+                Ok(s) => return Ok(s),
+                Err(_) => {
+                    return race_tcp_addrs_with_mode(tcp_addr, fake_addrs, timeout, route_mode)
+                        .await;
+                }
+            }
+        }
+        let combined = if !real_addrs.is_empty() {
+            real_addrs
+        } else {
+            fake_addrs
+        };
+        return race_tcp_addrs_with_mode(tcp_addr, combined, timeout, route_mode).await;
+    }
+
+    race_tcp_addrs_with_mode(tcp_addr, addrs, timeout, route_mode).await
 }
 
 /// Performs an HTTP/1.1 WebSocket client upgrade handshake (with native TLS for `wss://`).
@@ -1591,6 +1825,14 @@ fn is_lan_host(host: &str) -> bool {
 }
 
 async fn handshake_tls_ws_stream(tcp: TcpStream, host_hdr: &str) -> io::Result<WsStream> {
+    handshake_tls_ws_stream_with_timeout(tcp, host_hdr, Duration::from_secs(6)).await
+}
+
+async fn handshake_tls_ws_stream_with_timeout(
+    tcp: TcpStream,
+    host_hdr: &str,
+    tls_timeout: Duration,
+) -> io::Result<WsStream> {
     let tls_cfg = rustls_client_config()?;
     let connector = tokio_rustls::TlsConnector::from(tls_cfg);
     let sni_host = strip_port_for_sni(host_hdr).to_owned();
@@ -1598,7 +1840,7 @@ async fn handshake_tls_ws_stream(tcp: TcpStream, host_hdr: &str) -> io::Result<W
         io::Error::new(io::ErrorKind::InvalidInput, format!("invalid TLS host: {e}"))
     })?;
     let tls_stream = tokio::time::timeout(
-        Duration::from_secs(6),
+        tls_timeout,
         Box::pin(connector.connect(server_name, tcp)),
     )
     .await
@@ -1816,20 +2058,110 @@ pub(crate) async fn client_ws_connect_with_route(
                 );
                 (proxied, true)
             } else {
-                let direct_result: io::Result<WsStream> = async {
-                    let tcp = fast_tcp_connect_opts(
-                        &tcp_addr,
-                        Duration::from_secs(6),
-                        reject_non_global_dns,
-                    )
-                    .await?;
-                    if use_tls {
-                        handshake_tls_ws_stream(tcp, &host_hdr).await
-                    } else {
-                        Ok(WsStream::Plain(tcp))
+                let dial_and_tls = |mode: WsDialRouteMode, tcp_budget: Duration, tls_budget: Duration| {
+                    let tcp_addr_ref = &tcp_addr;
+                    let host_hdr_ref = &host_hdr;
+                    async move {
+                        let tcp = fast_tcp_connect_opts_with_mode(
+                            tcp_addr_ref,
+                            tcp_budget,
+                            reject_non_global_dns,
+                            mode,
+                        )
+                        .await?;
+                        if use_tls {
+                            handshake_tls_ws_stream_with_timeout(tcp, host_hdr_ref, tls_budget)
+                                .await
+                        } else {
+                            Ok(WsStream::Plain(tcp))
+                        }
                     }
-                }
-                .await;
+                };
+                let parsed_host = split_host_and_port(&tcp_addr).map(|(h, _)| h);
+                let target_is_wan = parsed_host.as_deref().is_some_and(|h| !is_lan_host(h));
+                let phys_tun_bypass_avail = target_is_wan
+                    && crate::discovery::find_primary_physical_egress_v4_if_tun_active().is_some();
+
+                let direct_result: io::Result<WsStream> = if phys_tun_bypass_avail
+                    && user_proxy_mode == crate::system_proxy::NetworkProxyMode::Direct
+                {
+                    dial_and_tls(
+                        WsDialRouteMode::PhysicalBypassOnly,
+                        Duration::from_secs(5),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                } else if phys_tun_bypass_avail {
+                    let host_key = parsed_host
+                        .as_deref()
+                        .map(|h| h.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if prefers_os_tun_ws_route(&host_key) {
+                        match dial_and_tls(
+                            WsDialRouteMode::OsTunOnly,
+                            Duration::from_secs(4),
+                            Duration::from_millis(4500),
+                        )
+                        .await
+                        {
+                            Ok(s) => Ok(s),
+                            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(e),
+                            Err(_) => {
+                                mark_prefer_os_tun_ws_route(&host_key, false);
+                                invalidate_dns_cache_host(&tcp_addr);
+                                dial_and_tls(
+                                    WsDialRouteMode::PhysicalBypassOnly,
+                                    Duration::from_millis(2500),
+                                    Duration::from_millis(3500),
+                                )
+                                .await
+                            }
+                        }
+                    } else {
+                        match dial_and_tls(
+                            WsDialRouteMode::PhysicalBypassOnly,
+                            Duration::from_millis(1600),
+                            Duration::from_millis(2800),
+                        )
+                        .await
+                        {
+                            Ok(s) => Ok(s),
+                            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(e),
+                            Err(phys_err) => {
+                                invalidate_dns_cache_host(&tcp_addr);
+                                if should_log_tun_bypass_warn() {
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Warn,
+                                        "net.tun_bypass",
+                                        &format!(
+                                            "physical bypass TCP+TLS to {tcp_addr} failed ({phys_err}); trying OS/TUN route"
+                                        ),
+                                    );
+                                }
+                                match dial_and_tls(
+                                    WsDialRouteMode::OsTunOnly,
+                                    Duration::from_secs(4),
+                                    Duration::from_millis(4500),
+                                )
+                                .await
+                                {
+                                    Ok(s) => {
+                                        mark_prefer_os_tun_ws_route(&host_key, true);
+                                        Ok(s)
+                                    }
+                                    Err(tun_err) => Err(tun_err),
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    dial_and_tls(
+                        WsDialRouteMode::Auto,
+                        Duration::from_secs(6),
+                        Duration::from_secs(6),
+                    )
+                    .await
+                };
 
                 match direct_result {
                     Ok(s) => (s, false),
@@ -1838,6 +2170,7 @@ pub(crate) async fn client_ws_connect_with_route(
                         if direct_err.kind() == io::ErrorKind::PermissionDenied {
                             return Err(direct_err);
                         }
+                        invalidate_dns_cache_host(&tcp_addr);
                         if let Some((target_host, target_port)) = split_host_and_port(&tcp_addr)
                             && !is_lan_host(&target_host)
                         {
@@ -1931,22 +2264,37 @@ pub(crate) async fn client_ws_connect_with_route(
             abort_losing_ws_reader as fn(BufReader<WsStream>),
         );
         let reader = reader_guard.inner.as_mut().expect("ws reader guard active");
-        reader.get_mut().write_all(req.as_bytes()).await?;
-        reader.get_mut().flush().await?;
+        if let Err(e) = reader.get_mut().write_all(req.as_bytes()).await {
+            invalidate_dns_cache_host(&tcp_addr);
+            return Err(e);
+        }
+        if let Err(e) = reader.get_mut().flush().await {
+            invalidate_dns_cache_host(&tcp_addr);
+            return Err(e);
+        }
 
         let mut status_line = String::new();
-        let status_n = tokio::time::timeout(
+        let status_n = match tokio::time::timeout(
             Duration::from_secs(10),
             read_bounded_line(reader, &mut status_line),
         )
         .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "WebSocket upgrade response timeout",
-            )
-        })??;
+        {
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                invalidate_dns_cache_host(&tcp_addr);
+                return Err(e);
+            }
+            Err(_) => {
+                invalidate_dns_cache_host(&tcp_addr);
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "WebSocket upgrade response timeout",
+                ));
+            }
+        };
         if status_n == 0 || !status_line.contains("101") {
+            invalidate_dns_cache_host(&tcp_addr);
             let trimmed_status = status_line.trim();
             let err_msg = if status_n == 0 || trimmed_status.is_empty() {
                 "WebSocket upgrade rejected (connection closed by host before HTTP response)"
@@ -1962,12 +2310,25 @@ pub(crate) async fn client_ws_connect_with_route(
         let mut saw_header_end = false;
         for _ in 0..MAX_HTTP_HEADER_LINES {
             let mut line = String::new();
-            let n = tokio::time::timeout(
+            let n = match tokio::time::timeout(
                 Duration::from_secs(10),
                 read_bounded_line(reader, &mut line),
             )
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WebSocket header timeout"))??;
+            {
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => {
+                    invalidate_dns_cache_host(&tcp_addr);
+                    return Err(e);
+                }
+                Err(_) => {
+                    invalidate_dns_cache_host(&tcp_addr);
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "WebSocket header timeout",
+                    ));
+                }
+            };
             if n == 0 || line == "\r\n" || line == "\n" {
                 saw_header_end = true;
                 break;
@@ -2865,5 +3226,114 @@ mod tests {
             "error must include proxy status line: {err}"
         );
         err_srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fake_ip_dns_cache_sanitization_and_no_promotion_prevent_stale_blackholes() {
+        let fake_sa: SocketAddr = "198.18.0.42:443".parse().unwrap();
+        let real_sa: SocketAddr = "104.22.72.67:443".parse().unwrap();
+
+        // 1. When TUN is inactive, cached Fake-IPs are stripped completely (forcing fresh DNS lookup).
+        assert_eq!(sanitize_cached_dns_addrs(vec![fake_sa], false, false), None);
+        assert_eq!(
+            sanitize_cached_dns_addrs(vec![fake_sa, real_sa], false, false),
+            Some(vec![real_sa])
+        );
+        // When explicit Direct mode is active with TUN on, Fake-IP-only cache returns None and mixed strips Fake-IP.
+        assert_eq!(sanitize_cached_dns_addrs(vec![fake_sa], true, true), None);
+        assert_eq!(
+            sanitize_cached_dns_addrs(vec![fake_sa, real_sa], true, true),
+            Some(vec![real_sa])
+        );
+        // When TUN is active and mode is System/Auto, both are kept so partition handles priority.
+        assert_eq!(
+            sanitize_cached_dns_addrs(vec![fake_sa, real_sa], true, false),
+            Some(vec![fake_sa, real_sa])
+        );
+        assert_eq!(
+            partition_primary_and_fake_tun_addrs(vec![fake_sa, real_sa]),
+            (vec![real_sa], vec![fake_sa])
+        );
+
+        // 2. promote_winning_addr refuses to promote Fake-IP ahead of real public IPs.
+        let key = "fakeip-promote-guard.kukuvm.example:443".to_owned();
+        {
+            let cache = DNS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+            let mut g = cache.write().unwrap();
+            g.insert(key.clone(), (vec![real_sa, fake_sa], Instant::now()));
+        }
+        promote_winning_addr(&key, fake_sa);
+        {
+            let cache = DNS_CACHE.get().unwrap();
+            let g = cache.read().unwrap();
+            assert_eq!(g.get(&key).unwrap().0, vec![real_sa, fake_sa]);
+        }
+        invalidate_dns_cache_host(&key);
+        {
+            let cache = DNS_CACHE.get().unwrap();
+            let g = cache.read().unwrap();
+            assert!(g.get(&key).is_none());
+        }
+
+        // 3. Route preference memory sets and clears cleanly via flush_dns_cache().
+        mark_prefer_os_tun_ws_route("Api.KuKuVM.com", true);
+        assert!(prefers_os_tun_ws_route("api.kukuvm.com"));
+        mark_prefer_os_tun_ws_route("api.kukuvm.com", false);
+        assert!(!prefers_os_tun_ws_route("api.kukuvm.com"));
+        mark_prefer_os_tun_ws_route("api.kukuvm.com", true);
+        flush_dns_cache();
+        assert!(!prefers_os_tun_ws_route("api.kukuvm.com"));
+
+        // 4. End-to-end: when TUN is inactive, a poisoned Fake-IP entry for `localhost:<port>`
+        // is purged and `client_ws_connect` connects to the real local listener.
+        if !crate::discovery::is_any_tun_adapter_active() {
+            use tokio::io::AsyncReadExt as _;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = Vec::new();
+                let mut b = [0u8; 1];
+                let mut ws_key = String::new();
+                while !req_buf.ends_with(b"\r\n\r\n") && req_buf.len() < 4096 {
+                    if sock.read(&mut b).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    req_buf.push(b[0]);
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                for line in req_str.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("sec-websocket-key")
+                    {
+                        ws_key = v.trim().to_owned();
+                    }
+                }
+                let accept = compute_ws_accept_key(&ws_key);
+                let resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            });
+            let host_key = format!("localhost:{port}");
+            {
+                let cache = DNS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+                let mut g = cache.write().unwrap();
+                g.insert(
+                    host_key.clone(),
+                    (
+                        vec![SocketAddr::new("198.18.0.254".parse().unwrap(), port)],
+                        Instant::now(),
+                    ),
+                );
+            }
+            let res = client_ws_connect(&format!("ws://localhost:{port}/v1/signal"), "/v1/signal").await;
+            if let Err(e) = res {
+                panic!("stale Fake-IP DNS cache must not block localhost reconnect: {e}");
+            }
+            let _ = srv.await;
+            invalidate_dns_cache_host(&host_key);
+        }
     }
 }

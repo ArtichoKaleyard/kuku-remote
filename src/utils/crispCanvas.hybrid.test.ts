@@ -604,4 +604,163 @@ void describe("CrispFrameRenderer KuKu-GFX hybrid compositor", () => {
     assert.equal(uploads[1].h, 41);
     renderer.dispose();
   });
+
+  void it("preserves static tile watermarks on Direct-2D fast-path while sharp_pct is 0", () => {
+    const g = globalThis as unknown as {
+      document?: unknown;
+      ImageData?: new (data: Uint8ClampedArray, w: number, h: number) => unknown;
+    };
+    const origDoc = g.document;
+    const origImageData = g.ImageData;
+    const makeMock2dCtx = () => ({
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: "high",
+      createImageData: (w: number, h: number) => ({
+        data: new Uint8ClampedArray(w * h * 4),
+        width: w,
+        height: h,
+      }),
+      putImageData: () => {},
+      drawImage: () => {},
+    });
+    const screenCtx = makeMock2dCtx();
+    const offCtx = makeMock2dCtx();
+    g.document = {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => offCtx,
+      }),
+    };
+    try {
+      const canvas = {
+        width: 128,
+        height: 64,
+        dataset: {},
+        style: { width: "128px", height: "64px" },
+        getBoundingClientRect: () => ({ width: 128, height: 64 }),
+        getContext: (id: string) => (id === "2d" ? screenCtx : null),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      } as unknown as HTMLCanvasElement;
+
+      const renderer = new CrispFrameRenderer(canvas, true);
+      renderer.setHybridGfxEnabled(true);
+
+      // Frame 1 (keyframe): seeds both tiles at watermark=1, sharpPct=0.
+      renderer.renderVideoFrame(createMockVideoFrame(128, 64), true, 128, 64, 1, {
+        colorFlags: 0,
+        isKeyframe: true,
+        gridCols: 2,
+        dirtyTileBitmap: new Uint8Array([0b11]),
+      });
+      assert.equal(renderer.getHybridSharpCoveragePct(), 0);
+
+      // Frame 2 (partial dirty mask touching ONLY tile (0,0) while sharpPct is still 0):
+      // Direct-2D fast-path must keep tile (1,0) at watermark=1 while bumping (0,0) to 2.
+      renderer.renderVideoFrame(createMockVideoFrame(128, 64), true, 128, 64, 2, {
+        colorFlags: 0,
+        isKeyframe: false,
+        gridCols: 2,
+        dirtyTileBitmap: new Uint8Array([0b01]),
+      });
+
+      const solidTile = new Uint8Array([0b00_000_0_0_1, 30, 60, 90]);
+      // Concurrent patch for static tile (1,0) with refFrameSeq=1 MUST be accepted.
+      const okStatic = renderer.applyHybridTilePatchBatch({
+        sourceId: 0,
+        refFrameSeq: 1,
+        canvasW: 128,
+        canvasH: 64,
+        moveRects: [],
+        patches: [{ gridX: 1, gridY: 0, payload: solidTile }],
+      });
+      assert.equal(okStatic, true);
+
+      // Stale patch for dirty tile (0,0) with refFrameSeq=1 MUST be rejected.
+      const okDirty = renderer.applyHybridTilePatchBatch({
+        sourceId: 0,
+        refFrameSeq: 1,
+        canvasW: 128,
+        canvasH: 64,
+        moveRects: [],
+        patches: [{ gridX: 0, gridY: 0, payload: solidTile }],
+      });
+      assert.equal(okDirty, false);
+
+      const snap = renderer.takeHybridDiagSnapshot(true);
+      assert.equal(snap.staleDropped, 1);
+      assert.equal(snap.tilesApplied, 1);
+      assert.equal(snap.sharpPct, 50);
+      renderer.dispose();
+    } finally {
+      g.document = origDoc;
+      g.ImageData = origImageData;
+    }
+  });
+
+  void it("keeps native 1:1 canvas backing and disables smoothing on desktop Direct-2D hybrid mode", () => {
+    const g = globalThis as unknown as {
+      document?: unknown;
+      navigator?: unknown;
+      ImageData?: new (data: Uint8ClampedArray, w: number, h: number) => unknown;
+    };
+    const origDoc = g.document;
+    const origNav = g.navigator;
+    const origImageData = g.ImageData;
+    const makeMock2dCtx = () => ({
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: "high",
+      createImageData: (w: number, h: number) => ({
+        data: new Uint8ClampedArray(w * h * 4),
+        width: w,
+        height: h,
+      }),
+      putImageData: () => {},
+      drawImage: () => {},
+    });
+    const screenCtx = makeMock2dCtx();
+    const offCtx = makeMock2dCtx();
+    g.document = {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => offCtx,
+      }),
+    };
+    Object.defineProperty(g, "navigator", {
+      value: { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", platform: "Win32", maxTouchPoints: 0 },
+      configurable: true,
+    });
+    try {
+      const canvas = {
+        width: 0,
+        height: 0,
+        dataset: {},
+        style: { width: "1740px", height: "979px" },
+        getBoundingClientRect: () => ({ width: 1740, height: 979 }),
+        getContext: (id: string) => (id === "2d" ? screenCtx : null),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      } as unknown as HTMLCanvasElement;
+
+      const renderer = new CrispFrameRenderer(canvas, true);
+      renderer.setHybridGfxEnabled(true);
+      renderer.renderVideoFrame(createMockVideoFrame(1920, 1080), true, 1920, 1080, 1, {
+        colorFlags: 0,
+        isKeyframe: true,
+        gridCols: 30,
+        dirtyTileBitmap: new Uint8Array(4 * 17).fill(0xff),
+      });
+
+      assert.equal(canvas.width, 1920);
+      assert.equal(canvas.height, 1080);
+      assert.equal(screenCtx.imageSmoothingEnabled, false);
+      renderer.dispose();
+    } finally {
+      g.document = origDoc;
+      Object.defineProperty(g, "navigator", { value: origNav, configurable: true });
+      g.ImageData = origImageData;
+    }
+  });
 });

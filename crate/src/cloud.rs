@@ -3550,7 +3550,14 @@ fn ota_direct_http_client() -> reqwest::Client {
 /// attempts dial over the newly active interface without hanging on blackholed sockets.
 pub fn reset_network_transports() {
     crate::system_proxy::invalidate_cache();
+    crate::ws::flush_dns_cache();
     PREFER_DIRECT_HTTP.store(false, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "cloud")]
+    if let Some(cache) = TUN_BYPASS_HTTP_CACHE.get()
+        && let Ok(mut g) = cache.write()
+    {
+        g.clear();
+    }
     if let Some(lock) = SHARED_HTTP_CLIENT.get()
         && let Ok(mut g) = lock.write() {
             *g = make_fresh_http_client();
@@ -3622,6 +3629,92 @@ fn extract_http_err_message(status: reqwest::StatusCode, text: &str) -> String {
     } else {
         format!("HTTP {status}: {text}")
     }
+}
+
+#[cfg(feature = "cloud")]
+#[allow(clippy::type_complexity)]
+static TUN_BYPASS_HTTP_CACHE: OnceLock<
+    RwLock<HashMap<(std::net::Ipv4Addr, String, u16), (reqwest::Client, Instant)>>,
+> = OnceLock::new();
+
+#[cfg(feature = "cloud")]
+const TUN_BYPASS_HTTP_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// Executes `build_req` directly over the primary physical NIC (`local_address` + real public DNS)
+/// when a VPN/TUN adapter is active and OS/proxy routing failed or timed out.
+#[cfg(feature = "cloud")]
+async fn try_send_via_physical_tun_bypass<F>(
+    direct_template: &reqwest::Client,
+    build_req: &F,
+) -> Option<reqwest::Response>
+where
+    F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+{
+    let phys_bind = crate::discovery::find_primary_physical_egress_v4_if_tun_active()?;
+    let req = build_req(direct_template).build().ok()?;
+    let url = req.url();
+    if url.scheme() != "https" && url.scheme() != "http" {
+        return None;
+    }
+    let host = url.host_str()?.trim().trim_matches(['[', ']']);
+    let lower_host = host.to_ascii_lowercase();
+    if lower_host.is_empty()
+        || !lower_host.contains('.')
+        || lower_host == "localhost"
+        || lower_host.ends_with(".localhost")
+        || lower_host.ends_with(".local")
+        || lower_host.parse::<std::net::IpAddr>().is_ok()
+    {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    let cache_key = (phys_bind.0, lower_host.clone(), port);
+    let cached_cli = TUN_BYPASS_HTTP_CACHE
+        .get_or_init(|| RwLock::new(HashMap::new()))
+        .read()
+        .ok()
+        .and_then(|g| {
+            g.get(&cache_key)
+                .filter(|(_, ts)| ts.elapsed() < TUN_BYPASS_HTTP_CACHE_TTL)
+                .map(|(cli, _)| cli.clone())
+        });
+    let cli = if let Some(c) = cached_cli {
+        c
+    } else {
+        let real_v4s = crate::ws::resolve_real_ipv4_via_physical_dns(
+            &lower_host,
+            port,
+            phys_bind,
+            Duration::from_millis(350),
+        )
+        .await;
+        if real_v4s.is_empty() {
+            return None;
+        }
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
+            .local_address(Some(std::net::IpAddr::V4(phys_bind.0)))
+            .resolve_to_addrs(&lower_host, &real_v4s)
+            .connect_timeout(Duration::from_millis(3000))
+            .timeout(Duration::from_secs(10))
+            .tcp_nodelay(true)
+            .user_agent(concat!("KuKuRemote/", env!("CARGO_PKG_VERSION")));
+        if let Ok(tls) = crate::ws::rustls_http_client_config() {
+            builder = builder.tls_backend_preconfigured(tls);
+        }
+        let built = builder.build().ok()?;
+        if let Ok(mut g) = TUN_BYPASS_HTTP_CACHE
+            .get_or_init(|| RwLock::new(HashMap::new()))
+            .write()
+        {
+            if g.len() > 32 {
+                g.retain(|_, (_, ts)| ts.elapsed() < TUN_BYPASS_HTTP_CACHE_TTL);
+            }
+            g.insert(cache_key, (built.clone(), Instant::now()));
+        }
+        built
+    };
+    build_req(&cli).send().await.ok()
 }
 
 /// Async REST client talking to `services/KuKu Cloud`.
@@ -3733,6 +3826,12 @@ impl CloudClient {
                                 Err(_) => Err(e),
                             }
                         } else {
+                            if let Some(resp) =
+                                try_send_via_physical_tun_bypass(&self.direct_http, &build_req)
+                                    .await
+                            {
+                                return Ok(resp);
+                            }
                             Err(e)
                         }
                     }
@@ -3767,8 +3866,23 @@ impl CloudClient {
                                     .store(true, std::sync::atomic::Ordering::Relaxed);
                                 Ok(resp)
                             }
-                            Err(_) => Err(e),
+                            Err(_) => {
+                                if let Some(resp) = try_send_via_physical_tun_bypass(
+                                    &self.direct_http,
+                                    &build_req,
+                                )
+                                .await
+                                {
+                                    Ok(resp)
+                                } else {
+                                    Err(e)
+                                }
+                            }
                         }
+                    } else if let Some(resp) =
+                        try_send_via_physical_tun_bypass(&self.direct_http, &build_req).await
+                    {
+                        Ok(resp)
                     } else {
                         Err(e)
                     }
@@ -4815,9 +4929,12 @@ impl CloudClient {
         access_token: &str,
         reg: &MeshDeviceRegistration,
     ) -> Result<MeshNodeSummary, String> {
-        let url = format!("{}/v1/mesh/devices/register", self.base_url);
         let resp = self
-            .send_resilient(|c| c.post(&url).bearer_auth(access_token).json(reg))
+            .send_resilient_with_base(|c, base| {
+                c.post(format!("{base}/v1/mesh/devices/register"))
+                    .bearer_auth(access_token)
+                    .json(reg)
+            })
             .await
             .map_err(|e| format!("device register failed: {e}"))?;
         if !resp.status().is_success() {
@@ -4885,10 +5002,13 @@ impl CloudClient {
         access_token: &str,
         peer_code: &str,
     ) -> Result<MeshNodeSummary, String> {
-        let url = format!("{}/v1/mesh/peers/resolve", self.base_url);
         let body = serde_json::json!({ "peer_code": peer_code.trim() });
         let resp = self
-            .send_resilient(|c| c.post(&url).bearer_auth(access_token).json(&body))
+            .send_resilient_with_base(|c, base| {
+                c.post(format!("{base}/v1/mesh/peers/resolve"))
+                    .bearer_auth(access_token)
+                    .json(&body)
+            })
             .await
             .map_err(|e| format!("resolve peer failed: {e}"))?;
         if !resp.status().is_success() {
@@ -5006,7 +5126,6 @@ impl CloudClient {
         node_rtts: &[RelayNodeRttProbe],
         exclude_node_ids: &[String],
     ) -> Result<RelaySessionTicket, String> {
-        let url = format!("{}/v1/mesh/relay/session", self.base_url);
         let req_body = RelaySessionRequest {
             target_device_id: target_device_id.to_owned(),
             controller_device_id: controller_device_id
@@ -5055,9 +5174,9 @@ impl CloudClient {
                 );
             }
             let resp = self
-                .send_resilient(|c| {
+                .send_resilient_with_base(|c, base| {
                     let mut rb = c
-                        .post(&url)
+                        .post(format!("{base}/v1/mesh/relay/session"))
                         .bearer_auth(access_token)
                         .header(kuku_proto::HEADER_SESSION_DPOP, &dpop_tok)
                         .header(
@@ -11766,6 +11885,9 @@ fn spawn_cloud_mesh_agent_inner(
             match client_ws_connect(&ws_url, "/v1/signal").await {
                 Err(err) => {
                     origin_idx = origin_idx.wrapping_add(1);
+                    if origin_idx.is_multiple_of(origins.len()) {
+                        crate::ws::flush_dns_cache();
+                    }
                     connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
                     if let Ok(mut eg) = last_error_task.write() {
                         *eg = Some(format!("signal connect failed: {err}"));

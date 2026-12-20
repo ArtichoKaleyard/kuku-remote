@@ -438,6 +438,25 @@ void describe("rewriteH264SpsForZeroLatency Annex E.1.1 color matrix", () => {
       const classicColor = parseVuiColor(extractSpsFromAvcC(configureDescs[1]));
       assert.equal(classicColor.colourDescPresent, 0);
 
+      // 5. Masked Keyframe (seq=5) with HYBRID_COLOR_FLAG_BYPASS_BRIDGE (0x08) strips bit 0x08
+      // from colorFlags so it still configures cleanly as BT.709 Limited (0) and never reconfigures on seq=8.
+      assert.equal(dec.decodePacket(makePkt(5, true, 0x08 | 0, [sps, pps, idr])), true);
+      assert.equal(configureDescs.length, 3);
+      assert.equal(fedChunks.length, 5);
+      const bridgeKfColor = parseVuiColor(extractSpsFromAvcC(configureDescs[2]));
+      assert.equal(bridgeKfColor.colourDescPresent, 1);
+      assert.equal(bridgeKfColor.colourPrimaries, 1);
+      assert.equal(bridgeKfColor.videoFullRange, 0);
+      const bridgeKfMask = dec.consumeHybridMaskForSeq(5);
+      assert.ok(bridgeKfMask);
+      assert.equal(bridgeKfMask.colorFlags, 0);
+
+      // 6. Bridged P-frame jumping seq=5 -> seq=8 with bypass-bridge bit 0x08 feeds without gap rejection.
+      assert.equal(dec.decodePacket(makePkt(8, false, 0x08 | 0, [pSlice])), true);
+      assert.equal(configureDescs.length, 3);
+      assert.equal(fedChunks.length, 6);
+      assert.equal(fedChunks[5].type, "delta");
+
       dec.dispose();
     } finally {
       g.VideoDecoder = origVideoDecoder;
@@ -572,5 +591,101 @@ void describe("rewriteH264SpsForZeroLatency Annex E.1.1 color matrix", () => {
       g.EncodedVideoChunk = origEncodedChunk;
       g.VideoFrame = origVideoFrame;
     }
+  });
+
+  it("consumeAccumulatedHybridMaskUpToSeq sorts oldest-to-newest across normal and u32 wrap sequences", () => {
+    const dec = new HardwareH264StreamDecoder(
+      "avc1.42e01e",
+      () => {},
+      () => {},
+      () => {}
+    );
+    const map = (
+      dec as unknown as {
+        pendingHybridMasksBySeq: Map<
+          number,
+          { colorFlags: number; gridCols: number; dirtyTileBitmap: Uint8Array; isKeyframe: boolean }
+        >;
+      }
+    ).pendingHybridMasksBySeq;
+
+    // Normal order inserted shuffled: keyframe at 98 followed by partial dirty masks at 99 & 100.
+    // Because 98 is oldest, sorting oldest->newest selects seq=100 as `latest` (`colorFlags=3`)
+    // and preserves `isKeyframe=true` (full-frame reset).
+    map.set(100, {
+      colorFlags: 3,
+      gridCols: 4,
+      dirtyTileBitmap: new Uint8Array([0b0100]),
+      isKeyframe: false,
+    });
+    map.set(98, {
+      colorFlags: 1,
+      gridCols: 4,
+      dirtyTileBitmap: new Uint8Array([0b0001]),
+      isKeyframe: true,
+    });
+    map.set(99, {
+      colorFlags: 2,
+      gridCols: 4,
+      dirtyTileBitmap: new Uint8Array([0b0010]),
+      isKeyframe: false,
+    });
+    const mergedNormal = dec.consumeAccumulatedHybridMaskUpToSeq(100);
+    assert.ok(mergedNormal);
+    assert.equal(mergedNormal.isKeyframe, true);
+    assert.equal(mergedNormal.colorFlags, 3);
+    assert.equal(mergedNormal.dirtyTileBitmap[0], 0b0100);
+
+    // Pure non-keyframe masks union all dirty bits while retaining newest `colorFlags`.
+    map.set(100, {
+      colorFlags: 7,
+      gridCols: 4,
+      dirtyTileBitmap: new Uint8Array([0b0100]),
+      isKeyframe: false,
+    });
+    map.set(98, {
+      colorFlags: 5,
+      gridCols: 4,
+      dirtyTileBitmap: new Uint8Array([0b0001]),
+      isKeyframe: false,
+    });
+    map.set(99, {
+      colorFlags: 6,
+      gridCols: 4,
+      dirtyTileBitmap: new Uint8Array([0b0010]),
+      isKeyframe: false,
+    });
+    const mergedUnion = dec.consumeAccumulatedHybridMaskUpToSeq(100);
+    assert.ok(mergedUnion);
+    assert.equal(mergedUnion.isKeyframe, false);
+    assert.equal(mergedUnion.colorFlags, 7);
+    assert.equal(mergedUnion.dirtyTileBitmap[0], 0b0111);
+
+    // Wrap-around u32 sequence: 0xffffffff (dirty) -> 0 (dirty) -> 1 (keyframe).
+    map.set(1, {
+      colorFlags: 9,
+      gridCols: 4,
+      dirtyTileBitmap: new Uint8Array([0b0100]),
+      isKeyframe: true,
+    });
+    map.set(0xffffffff, {
+      colorFlags: 7,
+      gridCols: 4,
+      dirtyTileBitmap: new Uint8Array([0b0001]),
+      isKeyframe: false,
+    });
+    map.set(0, {
+      colorFlags: 8,
+      gridCols: 4,
+      dirtyTileBitmap: new Uint8Array([0b0010]),
+      isKeyframe: false,
+    });
+    const mergedWrap = dec.consumeAccumulatedHybridMaskUpToSeq(1);
+    assert.ok(mergedWrap);
+    assert.equal(mergedWrap.isKeyframe, true);
+    assert.equal(mergedWrap.colorFlags, 9);
+    assert.equal(mergedWrap.dirtyTileBitmap[0], 0b0100);
+
+    dec.dispose();
   });
 });

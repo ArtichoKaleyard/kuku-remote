@@ -1093,7 +1093,10 @@ enum DecodeJob {
         reset_decoder: bool,
         is_yuv444_dual: bool,
     },
-    TilePatch(Arc<Vec<u8>>),
+    TilePatch {
+        pkt: Arc<Vec<u8>>,
+        reset_decoder: bool,
+    },
     Raw(kuku_remote::DecodedRemoteFrame),
 }
 
@@ -1115,6 +1118,8 @@ fn spawn_video_pump(
     let dec_ready = Arc::new(tokio::sync::Notify::new());
     let dec_ready_worker = Arc::clone(&dec_ready);
     let dec_host_id = host_id.clone();
+    let dec_target_id = session.selected_target_id.clone();
+    let pump_target_id = session.selected_target_id.clone();
     std::thread::Builder::new()
         .name("kuku-lite-vdec".to_owned())
         .spawn(move || {
@@ -1237,7 +1242,6 @@ fn spawn_video_pump(
                                 if consecutive_h264_errs >= 3 {
                                     consecutive_h264_errs = 0;
                                     decoder.reset();
-                                    tile_history_cache.clear();
                                 }
                                 if last_pli_req.elapsed() >= Duration::from_millis(500) {
                                     let _ = dec_client.request_keyframe_with_loss_hint();
@@ -1246,25 +1250,71 @@ fn spawn_video_pump(
                             }
                         }
                     }
-                    DecodeJob::TilePatch(pkt) => {
+                    DecodeJob::TilePatch { pkt, reset_decoder } => {
+                        if reset_decoder {
+                            decoder.reset();
+                            tile_history_cache.clear();
+                        }
                         if pkt.len() >= 22 {
                             let ext_id = u16::from_le_bytes([pkt[4], pkt[5]]);
-                            if (ext_id == kuku_proto::EXT_ID_GFX_TILE_PATCH_BATCH_V1
-                                || ext_id == kuku_proto::EXT_ID_GFX_TILE_PATCH_BATCH_V2)
-                                && let Ok(batch) =
-                                    kuku_remote::gfx_hybrid::decode_tile_patch_ext_payload_with_cache(
-                                        ext_id,
-                                        &pkt[8..],
-                                        Some(&mut tile_history_cache),
-                                    )
-                                && let Ok(Some(converged)) = decoder.apply_tile_patch_batch(&batch)
+                            if ext_id == kuku_proto::EXT_ID_GFX_TILE_PATCH_BATCH_V1
+                                || ext_id == kuku_proto::EXT_ID_GFX_TILE_PATCH_BATCH_V2
                             {
-                                dec_buf.set_hybrid_telemetry(
-                                    decoder.sharp_coverage_pct(),
-                                    decoder.last_tile_decode_us(),
-                                );
-                                dec_buf.publish(converged);
-                                dec_ui_port.wake();
+                                match kuku_remote::gfx_hybrid::decode_tile_patch_ext_payload_with_cache(
+                                    ext_id,
+                                    &pkt[8..],
+                                    Some(&mut tile_history_cache),
+                                ) {
+                                    Ok(batch) => match decoder.apply_tile_patch_batch(&batch) {
+                                        Ok(Some(converged)) => {
+                                            dec_buf.set_hybrid_telemetry(
+                                                decoder.sharp_coverage_pct(),
+                                                decoder.last_tile_decode_us(),
+                                            );
+                                            dec_buf.publish(converged);
+                                            dec_ui_port.wake();
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            tile_history_cache.clear();
+                                            dec_buf.set_hybrid_active(false);
+                                            kuku_proto::record_diag(
+                                                kuku_proto::DiagLevel::Warn,
+                                                "lite.gfx",
+                                                &format!(
+                                                    "tile apply failed host={} target={} ext_id=0x{ext_id:04x}: {err}; falling back to classic video",
+                                                    dec_host_id, dec_target_id
+                                                ),
+                                            );
+                                            let fb_client = Arc::clone(&dec_client);
+                                            let fb_tid = dec_target_id.clone();
+                                            kuku_remote_backend::spawn_bg(async move {
+                                                let _ = fb_client
+                                                    .set_hybrid_gfx_mode(&fb_tid, None, false, true, None, false)
+                                                    .await;
+                                            });
+                                        }
+                                    },
+                                    Err(err) => {
+                                        tile_history_cache.clear();
+                                        dec_buf.set_hybrid_active(false);
+                                        kuku_proto::record_diag(
+                                            kuku_proto::DiagLevel::Warn,
+                                            "lite.gfx",
+                                            &format!(
+                                                "tile batch decode failed host={} target={} ext_id=0x{ext_id:04x}: {err}; falling back to classic video",
+                                                dec_host_id, dec_target_id
+                                            ),
+                                        );
+                                        let fb_client = Arc::clone(&dec_client);
+                                        let fb_tid = dec_target_id.clone();
+                                        kuku_remote_backend::spawn_bg(async move {
+                                            let _ = fb_client
+                                                .set_hybrid_gfx_mode(&fb_tid, None, false, true, None, false)
+                                                .await;
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
@@ -1352,6 +1402,7 @@ fn spawn_video_pump(
         let mut last_tile_seq = 0u32;
         let mut last_raw_seq = 0u32;
         let mut observed_epoch = active_frames.stream_epoch();
+        let mut reset_decoder = false;
         let mut last_kf_req = Instant::now() - Duration::from_secs(5);
         let mut tick = tokio::time::interval(Duration::from_millis(200));
 
@@ -1369,7 +1420,6 @@ fn spawn_video_pump(
             }
 
             let cur_epoch = active_frames.stream_epoch();
-            let mut reset_decoder = false;
             if cur_epoch != observed_epoch {
                 observed_epoch = cur_epoch;
                 last_h264_seq = 0;
@@ -1450,14 +1500,41 @@ fn spawn_video_pump(
                 last_kf_req = Instant::now();
             }
 
-            let (next_tile_seq, tile_pkts) = active_frames.drain_tile_packets(last_tile_seq);
-            if !tile_pkts.is_empty() {
-                for tpkt in tile_pkts {
-                    if dec_tx.try_send(DecodeJob::TilePatch(tpkt)).is_err() {
+            let (tile_pkts, tile_gap) = active_frames.drain_tile_packets_with_seq(last_tile_seq);
+            if tile_gap {
+                video_buf.set_hybrid_active(false);
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "lite.gfx",
+                    &format!(
+                        "tile ring overflow host={} target={}; falling back to classic video",
+                        host_id, pump_target_id
+                    ),
+                );
+                let fb_client = Arc::clone(&client);
+                let fb_tid = pump_target_id.clone();
+                kuku_remote_backend::spawn_bg(async move {
+                    let _ = fb_client
+                        .set_hybrid_gfx_mode(&fb_tid, None, false, true, None, false)
+                        .await;
+                });
+                if let Some(&(newest_seq, _)) = tile_pkts.last() {
+                    last_tile_seq = newest_seq;
+                }
+            } else if !tile_pkts.is_empty() {
+                for (pseq, tpkt) in tile_pkts {
+                    if dec_tx
+                        .try_send(DecodeJob::TilePatch {
+                            pkt: tpkt,
+                            reset_decoder,
+                        })
+                        .is_err()
+                    {
                         break;
                     }
+                    last_tile_seq = pseq;
+                    reset_decoder = false;
                 }
-                last_tile_seq = next_tile_seq;
             }
 
             tokio::select! {
