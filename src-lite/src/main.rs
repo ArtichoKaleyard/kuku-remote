@@ -567,6 +567,10 @@ impl KuKuLiteApp {
             LiteMsg::UpdateCheck(Err(err)) => self.state.toast(err, true),
             LiteMsg::UpdateProgress(ev) => self.state.update_progress = Some(ev),
             LiteMsg::LanPeers(peers) => self.state.lan_peers = peers,
+            LiteMsg::EndpointProbeDone { device_id, results } => {
+                self.state.endpoint_probing.remove(&device_id);
+                self.state.endpoint_probes.insert(device_id, results);
+            }
             LiteMsg::RemoteConnected(res) => {
                 self.state.busy_flags.insert("remote_connect", false);
                 match res {
@@ -586,6 +590,8 @@ impl KuKuLiteApp {
                             prev.shutdown();
                         }
                         kuku_remote::zeroize_string(&mut self.state.direct_pin_input);
+                        self.state.failed_connect_ctx = None;
+                        self.state.last_mesh_connect_attempt = None;
                         self.state.active_remote = Some(session);
                         self.state.remote_needs_focus = true;
                         self.state.remote_hud_hidden = false;
@@ -605,7 +611,46 @@ impl KuKuLiteApp {
                             "lite.remote",
                             &format!("connect failed: {err}"),
                         );
-                        self.state.toast(err, true);
+                        let last_attempt = self.state.last_mesh_connect_attempt.take();
+                        let display_err = match crate::state::parse_lite_pinned_failed_error(&err) {
+                            Some((addr, reason)) if reason.to_ascii_lowercase().contains("timeout") => {
+                                if self.state.lang == Lang::Zh {
+                                    format!("指定连接地址 {addr} 响应超时")
+                                } else {
+                                    format!("Pinned endpoint {addr} timed out")
+                                }
+                            }
+                            Some((addr, reason)) => {
+                                if self.state.lang == Lang::Zh {
+                                    format!("指定连接地址 {addr} 连接失败（{reason}）")
+                                } else {
+                                    format!("Pinned endpoint {addr} failed ({reason})")
+                                }
+                            }
+                            None => err.clone(),
+                        };
+                        if let Some((node, used_pinned)) = last_attempt
+                            && crate::state::is_switchable_lite_connect_error(&err)
+                        {
+                            let failed_pinned = crate::state::parse_lite_pinned_failed_error(&err)
+                                .map(|(a, _)| a)
+                                .or(used_pinned);
+                            let cands = self.state.collect_device_endpoints(&node, None);
+                            let addrs: Vec<String> = cands.into_iter().map(|c| c.addr).collect();
+                            let default_port = if node.krp_port > 0 {
+                                node.krp_port
+                            } else {
+                                kuku_proto::DEFAULT_KRP_PORT
+                            };
+                            let dev_id = node.device_id.clone();
+                            self.state.failed_connect_ctx = Some(crate::state::FailedConnectContext {
+                                node,
+                                error: display_err.clone(),
+                                failed_pinned_addr: failed_pinned,
+                            });
+                            self.state.probe_device_endpoints(dev_id, addrs, default_port);
+                        }
+                        self.state.toast(display_err, true);
                     }
                 }
             }

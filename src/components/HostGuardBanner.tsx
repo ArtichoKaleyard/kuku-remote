@@ -181,6 +181,10 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
         setHidePauseHostBtn(readHideGuardPauseHostBtn());
       }
     };
+    const onCtxMenu = (ev: MouseEvent) => {
+      ev.preventDefault();
+    };
+    window.addEventListener("contextmenu", onCtxMenu);
     window.addEventListener("storage", onStorage);
     window.addEventListener(HOST_GUARD_PREFS_LOCAL_EVENT, onLocalPrefs);
     window.addEventListener("resize", syncCollapseWithViewport);
@@ -260,6 +264,7 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
     });
 
     return () => {
+      window.removeEventListener("contextmenu", onCtxMenu);
       window.removeEventListener("storage", onStorage);
       window.removeEventListener(HOST_GUARD_PREFS_LOCAL_EVENT, onLocalPrefs);
       window.removeEventListener("resize", syncCollapseWithViewport);
@@ -354,12 +359,20 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
   const pendingReq = pendingApprovals[0] ?? null;
   const extraPendingCount = Math.max(0, pendingApprovals.length - 1);
 
-  if (!primary && !pendingReq) return <div className="size-full bg-background" />;
+  if (!primary && !pendingReq) {
+    return (
+      <div
+        className="size-full bg-background"
+        onContextMenu={(e) => e.preventDefault()}
+      />
+    );
+  }
 
   return (
     <div
       className="ku-guard-window"
       data-theme={uiTheme}
+      onContextMenu={(e) => e.preventDefault()}
       onPointerDown={handleDragPointerDown}
       onPointerMove={handleDragPointerMove}
       onPointerUp={handleDragPointerUp}

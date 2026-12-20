@@ -17,11 +17,14 @@ const assert: NodeAssertStrict = (
 ).default;
 
 import {
+  DEVICE_PREFERRED_ENDPOINT_STORAGE_KEY,
   DEVICE_ROUTE_MODE_STORAGE_KEY,
   DEVICE_ROUTE_OVERRIDE_CHANNEL,
   DEVICE_ROUTE_OVERRIDE_EVENT,
+  getDevicePreferredEndpoint,
   getDeviceRouteModeOverride,
   resolveDeviceRouteModeOverrideForConnect,
+  setDevicePreferredEndpoint,
   setDeviceRouteModeOverride,
   subscribeDeviceRouteModeOverrides,
 } from "./deviceRouteOverride.ts";
@@ -72,6 +75,24 @@ await describe("deviceRouteOverride", async () => {
 
     setDeviceRouteModeOverride("dev-b", "inherit");
     assert.equal(storage.getItem(DEVICE_ROUTE_MODE_STORAGE_KEY), null);
+  });
+
+  await it("persists preferred endpoint and enforces mutual exclusion with force_relay", () => {
+    const storage = installMemoryLocalStorage();
+
+    assert.equal(getDevicePreferredEndpoint("dev-c"), null);
+    setDeviceRouteModeOverride("dev-c", "force_relay");
+    assert.equal(getDeviceRouteModeOverride("dev-c"), "force_relay");
+
+    // Pinning a direct IP automatically clears force_relay
+    setDevicePreferredEndpoint("dev-c", "100.64.1.2:17582");
+    assert.equal(getDevicePreferredEndpoint("dev-c"), "100.64.1.2:17582");
+    assert.equal(getDeviceRouteModeOverride("dev-c"), "inherit");
+
+    // Switching to force_relay automatically clears pinned IP
+    setDeviceRouteModeOverride("dev-c", "force_relay");
+    assert.equal(getDevicePreferredEndpoint("dev-c"), null);
+    assert.equal(storage.getItem(DEVICE_PREFERRED_ENDPOINT_STORAGE_KEY), null);
   });
 
   await it("subscribes to window events, storage events, and BroadcastChannel updates", () => {

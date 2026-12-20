@@ -234,9 +234,202 @@ pub fn trigger_signal_reconnect_on_network_change() {
     global_network_wake_sender().send_modify(|v| *v = v.wrapping_add(1));
 }
 
+pub const PINNED_DIRECT_FAILED_PREFIX: &str = "PINNED_DIRECT_FAILED";
+
 tokio::task_local! {
     static SCOPED_EXPECTED_HOST_ID: String;
     static SCOPED_EXPLICIT_CUSTOM_DIRECT_ADDRS: Vec<String>;
+    static SCOPED_PINNED_DIRECT_ADDR: String;
+}
+
+/// Pins a single direct endpoint address for the duration of a `smart_connect` call so
+/// unrelated LAN/WAN/relay candidates are skipped and failures surface cleanly with
+/// [`PINNED_DIRECT_FAILED_PREFIX`].
+pub async fn with_pinned_direct_addr<F: std::future::Future>(
+    addr: Option<String>,
+    fut: F,
+) -> F::Output {
+    match addr.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        Some(pinned) => SCOPED_PINNED_DIRECT_ADDR.scope(pinned, fut).await,
+        None => fut.await,
+    }
+}
+
+pub fn current_pinned_direct_addr() -> Option<String> {
+    SCOPED_PINNED_DIRECT_ADDR
+        .try_with(|s| s.trim().to_owned())
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+/// Normalizes a user-chosen or candidate direct endpoint (`ip`, `ip:port`, `[ipv6]`,
+/// `[ipv6]:port`, optional `udp://` / `tcp://`, or hostname) into a dialable endpoint string.
+/// Rejects relay URLs, `peer:` IDs, control characters, and malformed inputs.
+pub fn normalize_pinned_direct_addr(raw: &str, default_port: u16) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 260 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\' || c == '?' || c == '@')
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("peer:")
+        || lower.starts_with("relay://")
+        || lower.starts_with("ws://")
+        || lower.starts_with("wss://")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.contains("/v1/relay")
+        || lower.contains("/v1/self-relay")
+    {
+        return None;
+    }
+    let (is_udp, body) = if let Some(rest) = lower.strip_prefix("udp://") {
+        let _ = rest;
+        (true, &trimmed[6..])
+    } else if lower.starts_with("tcp://") {
+        (false, &trimmed[6..])
+    } else {
+        (false, trimmed)
+    };
+    if body.is_empty() || body.contains('/') {
+        return None;
+    }
+    let effective_port = if default_port > 0 {
+        default_port
+    } else {
+        kuku_proto::DEFAULT_KRP_PORT
+    };
+    let canonical_body = if let Ok(sa) = body.parse::<std::net::SocketAddr>() {
+        if sa.port() == 0 {
+            return None;
+        }
+        sa.to_string()
+    } else if let Ok(ip) = body.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(v4) => format!("{v4}:{effective_port}"),
+            std::net::IpAddr::V6(v6) => format!("[{v6}]:{effective_port}"),
+        }
+    } else if body.starts_with('[') && body.ends_with(']') {
+        let inner = &body[1..body.len() - 1];
+        let v6 = inner.parse::<std::net::Ipv6Addr>().ok()?;
+        format!("[{v6}]:{effective_port}")
+    } else if body.matches(':').count() == 1 {
+        let (host, port_str) = body.split_once(':')?;
+        let host = host.trim();
+        let port: u16 = port_str.trim().parse().ok()?;
+        if host.is_empty() || port == 0 {
+            return None;
+        }
+        format!("{host}:{port}")
+    } else if !body.contains(':') {
+        format!("{body}:{effective_port}")
+    } else {
+        return None;
+    };
+    if is_udp {
+        Some(format!("udp://{canonical_body}"))
+    } else {
+        Some(canonical_body)
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct DirectEndpointProbeResult {
+    pub addr: String,
+    pub reachable: bool,
+    pub rtt_ms: Option<u32>,
+    pub error: Option<String>,
+}
+
+/// Concurrently measures TCP reachability and RTT for candidate direct endpoints.
+/// Preserves deduplicated input order, caps concurrency to 16 endpoints, and clamps timeout
+/// to `300..=2500` ms.
+pub async fn probe_direct_endpoints(
+    addrs: Vec<String>,
+    default_port: u16,
+    timeout_ms: u64,
+) -> Vec<DirectEndpointProbeResult> {
+    let clamped_timeout = Duration::from_millis(timeout_ms.clamp(300, 2500));
+    let mut unique: Vec<String> = Vec::new();
+    for raw in addrs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if unique.iter().any(|u| u.eq_ignore_ascii_case(trimmed)) {
+            continue;
+        }
+        unique.push(trimmed.to_owned());
+        if unique.len() >= 16 {
+            break;
+        }
+    }
+    if unique.is_empty() {
+        return Vec::new();
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, addr) in unique.iter().cloned().enumerate() {
+        set.spawn(async move {
+            let Some(normalized) = normalize_pinned_direct_addr(&addr, default_port) else {
+                return (
+                    idx,
+                    DirectEndpointProbeResult {
+                        addr,
+                        reachable: false,
+                        rtt_ms: None,
+                        error: Some("invalid_addr".to_owned()),
+                    },
+                );
+            };
+            let dial = normalized
+                .strip_prefix("udp://")
+                .unwrap_or(normalized.as_str())
+                .to_owned();
+            let started = Instant::now();
+            let outcome = tokio::time::timeout(clamped_timeout, tokio::net::TcpStream::connect(&dial)).await;
+            let res = match outcome {
+                Ok(Ok(stream)) => {
+                    drop(stream);
+                    let ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    DirectEndpointProbeResult {
+                        addr,
+                        reachable: true,
+                        rtt_ms: Some(ms.max(1)),
+                        error: None,
+                    }
+                }
+                Ok(Err(err)) => DirectEndpointProbeResult {
+                    addr,
+                    reachable: false,
+                    rtt_ms: None,
+                    error: Some(err.to_string()),
+                },
+                Err(_) => DirectEndpointProbeResult {
+                    addr,
+                    reachable: false,
+                    rtt_ms: None,
+                    error: Some("timeout".to_owned()),
+                },
+            };
+            (idx, res)
+        });
+    }
+
+    let mut slots: Vec<Option<DirectEndpointProbeResult>> = vec![None; unique.len()];
+    while let Some(joined) = set.join_next().await {
+        if let Ok((idx, res)) = joined
+            && idx < slots.len()
+        {
+            slots[idx] = Some(res);
+        }
+    }
+    slots.into_iter().flatten().collect()
 }
 
 /// Marks user-configured direct bookmark endpoints for the duration of a `smart_connect` call
@@ -5114,6 +5307,30 @@ impl CloudClient {
         .await
     }
 
+    fn build_open_relay_session_attempt(
+        req_body: &RelaySessionRequest,
+        access_token: &str,
+        bind_hdr: Option<&str>,
+    ) -> (String, RelaySessionRequest) {
+        let dpop_tok = crate::session_pop::build_http_dpop_token(
+            "POST",
+            "/v1/mesh/relay/session",
+            Some(access_token),
+        );
+        let mut body_attempt = req_body.clone();
+        let _ = body_attempt.ext.insert_checked(
+            kuku_proto::EXT_KEY_SESSION_DPOP,
+            serde_json::Value::String(dpop_tok.clone()),
+        );
+        if let Some(b) = bind_hdr {
+            let _ = body_attempt.ext.insert_checked(
+                kuku_proto::EXT_KEY_SESSION_BIND,
+                serde_json::Value::String(b.to_owned()),
+            );
+        }
+        (dpop_tok, body_attempt)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn open_relay_session_smart_with_controller(
         &self,
@@ -5157,24 +5374,13 @@ impl CloudClient {
                     .ok()
             });
         for attempt in 0..3u8 {
-            let dpop_tok = crate::session_pop::build_http_dpop_token(
-                "POST",
-                "/v1/mesh/relay/session",
-                Some(access_token),
-            );
-            let mut body_attempt = req_body.clone();
-            let _ = body_attempt.ext.insert_checked(
-                kuku_proto::EXT_KEY_SESSION_DPOP,
-                serde_json::Value::String(dpop_tok.clone()),
-            );
-            if let Some(ref b) = bind_hdr {
-                let _ = body_attempt.ext.insert_checked(
-                    kuku_proto::EXT_KEY_SESSION_BIND,
-                    serde_json::Value::String(b.clone()),
-                );
-            }
             let resp = self
                 .send_resilient_with_base(|c, base| {
+                    let (dpop_tok, body_attempt) = Self::build_open_relay_session_attempt(
+                        &req_body,
+                        access_token,
+                        bind_hdr.as_deref(),
+                    );
                     let mut rb = c
                         .post(format!("{base}/v1/mesh/relay/session"))
                         .bearer_auth(access_token)
@@ -9470,6 +9676,87 @@ async fn smart_connect_mesh_node_internal_unboxed(
         })?;
         return finish_probe_stage_for_mode(ProbeStageAbortGuard::new(st), k, direct_only).await;
     }
+    let fallback_port = if node.krp_port > 0 {
+        node.krp_port
+    } else {
+        kuku_proto::DEFAULT_KRP_PORT
+    };
+    if !force_global_relay_only
+        && !force_self_hosted_relay_only
+        && let Some(raw_pinned) = current_pinned_direct_addr()
+    {
+        let Some(normalized) = normalize_pinned_direct_addr(&raw_pinned, fallback_port) else {
+            return Err(format!("{PINNED_DIRECT_FAILED_PREFIX}|{raw_pinned}|invalid_addr"));
+        };
+        let uid_for_pin = self_user_id.map(str::to_owned).or_else(|| {
+            preferred_self_hosted.map(|sh| private_node_scope_id(sh.access_token.as_deref()))
+        });
+        let tok_for_pin = access_token.map(str::to_owned);
+        let inherited_attempt_id = crate::client::current_connect_attempt_id();
+        let inherited_auto_reconnect = crate::client::is_current_connect_auto_reconnect();
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "net.connect",
+            &format!(
+                "smart_connect pinned_direct target={} addr={normalized}",
+                node.device_id
+            ),
+        );
+        let dial_addr = normalized.clone();
+        let target_id = node.device_id.clone();
+        let dname = self_device_name.to_owned();
+        let dos = self_os.to_owned();
+        let probe_fut = tokio::time::timeout(Duration::from_millis(4000), async move {
+            crate::client::KrpRemoteClient::connect_probe_with_account(
+                &dial_addr,
+                &dname,
+                &dos,
+                security_pin,
+                tok_for_pin,
+                uid_for_pin,
+            )
+            .await
+            .map(ProbeStageAbortGuard::new)
+        });
+        let custom_scoped = with_explicit_custom_direct_addrs(vec![normalized.clone()], probe_fut);
+        let auto_scoped =
+            crate::client::with_auto_reconnect_connect(inherited_auto_reconnect, custom_scoped);
+        let id_scoped = crate::client::with_direct_identity_verified(
+            false,
+            with_expected_target_host_id(target_id, auto_scoped),
+        );
+        let outcome = match inherited_attempt_id {
+            Some(att_id) => crate::client::with_connect_attempt_id(att_id, id_scoped).await,
+            None => id_scoped.await,
+        };
+        match outcome {
+            Ok(Ok(stage)) => {
+                return finish_probe_stage_for_mode(stage, TransportPathKind::DirectP2p, direct_only)
+                    .await;
+            }
+            Ok(Err(err)) => {
+                let lower = err.to_ascii_lowercase();
+                let is_policy_or_auth = is_terminal_host_auth_error(&err)
+                    || lower.contains("auth_host_key_mismatch")
+                    || lower.contains("totp")
+                    || lower.contains("kicked_by_host_user")
+                    || lower.contains("self_connection_forbidden")
+                    || lower.contains("agent_shield_paused")
+                    || lower.contains("manual_approval")
+                    || lower.contains("invalid_pin")
+                    || lower.contains("auth_failed")
+                    || lower.contains("permission_denied")
+                    || lower.contains("piv_required");
+                if is_policy_or_auth {
+                    return Err(err);
+                }
+                return Err(format!("{PINNED_DIRECT_FAILED_PREFIX}|{normalized}|{err}"));
+            }
+            Err(_) => {
+                return Err(format!("{PINNED_DIRECT_FAILED_PREFIX}|{normalized}|timeout"));
+            }
+        }
+    }
     let has_explicit_pin = security_pin
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
@@ -9497,11 +9784,6 @@ async fn smart_connect_mesh_node_internal_unboxed(
         .is_some_and(|sh| is_ws_endpoint_private_or_local(&sh.ws_url));
     let udp_punch_ok = (net_prof.enable_udp_hole_punch || net_prof.enable_tcp_simul_open)
         && crate::preflight::execute_udp_preflight().allows_punch_with_intranet(has_intranet_sh);
-    let fallback_port = if node.krp_port > 0 {
-        node.krp_port
-    } else {
-        kuku_proto::DEFAULT_KRP_PORT
-    };
     let SmartConnectDirectPartition {
         my_lan_prefixes,
         my_global_v6_prefixes,
@@ -9780,6 +10062,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
         // 2. Always fire multi-NIC + OS ARP neighbor + CIDR broadcast UDP discovery (`probe_lan_peer_instant`)
         //    whenever `target_device_id` is known so peers with stale/empty Cloud `lan_addrs` or
         //    proxy-polluted `wan_addrs` are still discovered directly on the local LAN!
+        let mut wan_direct = wan_direct;
         let mut lan_tcp_candidates: Vec<String> = Vec::new();
         let mut lan_udp_candidates: Vec<String> = Vec::new();
         for addr in &lan_only_direct {
@@ -10951,29 +11234,51 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         && !live_lan_addr.is_empty()
                         && !live_lan_addr.ends_with(":0")
                     {
-                        let mut spawned_live_lan = false;
-                        if tried.insert(live_lan_addr.clone()) {
-                            spawn_probe(&mut set, live_lan_addr.clone(), None, true);
-                            spawned_live_lan = true;
-                        }
-                        if enable_udp_punch_flag
-                            && let Ok(sa) = live_lan_addr.parse::<std::net::SocketAddr>()
-                            && sa.is_ipv4()
-                        {
-                            let live_udp = format!("udp://{sa}");
-                            if lan_udp_launched {
-                                if tried.insert(live_udp.clone()) {
-                                    spawn_probe(&mut set, live_udp, None, true);
-                                    spawned_live_lan = true;
-                                }
-                            } else if !lan_udp_candidates.contains(&live_udp) {
-                                lan_udp_candidates.push(live_udp);
+                        let live_sa = live_lan_addr.parse::<std::net::SocketAddr>().ok();
+                        let live_is_overlay = live_sa
+                            .map(|sa| crate::vault::is_overlay_ip(sa.ip()))
+                            .unwrap_or(false);
+                        if live_is_overlay && !wan_launched && !lan_only_direct.is_empty() {
+                            // Never let a warm Tailscale/overlay UDP reply bypass the Tier-1
+                            // physical-LAN hold window; queue it at the front of `wan_direct`
+                            // so it dials immediately only if physical LAN fails.
+                            if !wan_direct.contains(&live_lan_addr) {
+                                wan_direct.insert(0, live_lan_addr.clone());
                             }
-                        }
-                        if spawned_live_lan && !wan_launched {
-                            wan_defer_sleep
-                                .as_mut()
-                                .reset(tokio::time::Instant::now() + Duration::from_millis(280));
+                            if enable_udp_punch_flag
+                                && let Some(sa) = live_sa
+                                && sa.is_ipv4()
+                            {
+                                let live_udp = format!("udp://{sa}");
+                                if !wan_direct.contains(&live_udp) {
+                                    wan_direct.push(live_udp);
+                                }
+                            }
+                        } else {
+                            let mut spawned_live_lan = false;
+                            if tried.insert(live_lan_addr.clone()) {
+                                spawn_probe(&mut set, live_lan_addr.clone(), None, true);
+                                spawned_live_lan = true;
+                            }
+                            if enable_udp_punch_flag
+                                && let Some(sa) = live_sa
+                                && sa.is_ipv4()
+                            {
+                                let live_udp = format!("udp://{sa}");
+                                if lan_udp_launched {
+                                    if tried.insert(live_udp.clone()) {
+                                        spawn_probe(&mut set, live_udp, None, true);
+                                        spawned_live_lan = true;
+                                    }
+                                } else if !lan_udp_candidates.contains(&live_udp) {
+                                    lan_udp_candidates.push(live_udp);
+                                }
+                            }
+                            if spawned_live_lan && !live_is_overlay && !wan_launched {
+                                wan_defer_sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + Duration::from_millis(280));
+                            }
                         }
                     }
                 }
@@ -16895,5 +17200,154 @@ mod tests {
         let d6 = compute_self_hosted_worker_backoff_ms(transient, d5);
         let d7 = compute_self_hosted_worker_backoff_ms(transient, d6);
         assert_eq!((d1, d2, d3, d4, d5, d6, d7), (1_200, 2_400, 4_800, 9_600, 19_200, 30_000, 30_000));
+    }
+
+    #[test]
+    fn open_relay_session_attempt_mints_fresh_dpop_jti_per_retry() {
+        let req_body = RelaySessionRequest {
+            target_device_id: "kcremote-target01".into(),
+            controller_device_id: Some("kcremote-ctrl01".into()),
+            controller_device_name: Some("Controller".into()),
+            controller_os: Some("macos".into()),
+            preferred_relay_node_id: None,
+            node_rtts: Vec::new(),
+            exclude_node_ids: Vec::new(),
+            official_only: false,
+            require_wss: false,
+            force_http_tunnel: false,
+            ext: kuku_proto::KrpExtBag::new(),
+        };
+        let (tok1, body1) = CloudClient::build_open_relay_session_attempt(
+            &req_body,
+            "tok_test_abc",
+            Some("bind_envelope_1"),
+        );
+        let (tok2, body2) = CloudClient::build_open_relay_session_attempt(
+            &req_body,
+            "tok_test_abc",
+            Some("bind_envelope_1"),
+        );
+        assert_ne!(tok1, tok2, "each resilient retry attempt must mint a fresh DPoP token");
+        assert_eq!(
+            body1
+                .ext
+                .get(kuku_proto::EXT_KEY_SESSION_DPOP)
+                .and_then(|v| v.as_str()),
+            Some(tok1.as_str())
+        );
+        assert_eq!(
+            body2
+                .ext
+                .get(kuku_proto::EXT_KEY_SESSION_DPOP)
+                .and_then(|v| v.as_str()),
+            Some(tok2.as_str())
+        );
+        assert_eq!(
+            body1
+                .ext
+                .get(kuku_proto::EXT_KEY_SESSION_BIND)
+                .and_then(|v| v.as_str()),
+            Some("bind_envelope_1")
+        );
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let p1 = kuku_proto::verify_ed25519_dpop(
+            &tok1,
+            "POST",
+            "/v1/mesh/relay/session",
+            Some("tok_test_abc"),
+            now_ms,
+            60_000,
+        )
+        .expect("attempt 1 DPoP must verify");
+        let p2 = kuku_proto::verify_ed25519_dpop(
+            &tok2,
+            "POST",
+            "/v1/mesh/relay/session",
+            Some("tok_test_abc"),
+            now_ms,
+            60_000,
+        )
+        .expect("attempt 2 DPoP must verify");
+        assert_ne!(p1.jti, p2.jti, "each retry attempt must use a unique DPoP jti");
+    }
+
+    #[test]
+    fn normalize_pinned_direct_addr_handles_valid_and_rejects_relay_inputs() {
+        assert_eq!(
+            normalize_pinned_direct_addr("192.168.1.10", 17582).as_deref(),
+            Some("192.168.1.10:17582")
+        );
+        assert_eq!(
+            normalize_pinned_direct_addr("192.168.1.10:19000", 17582).as_deref(),
+            Some("192.168.1.10:19000")
+        );
+        assert_eq!(
+            normalize_pinned_direct_addr("2408:8207::1", 17582).as_deref(),
+            Some("[2408:8207::1]:17582")
+        );
+        assert_eq!(
+            normalize_pinned_direct_addr("[2408:8207::1]:18000", 17582).as_deref(),
+            Some("[2408:8207::1]:18000")
+        );
+        assert_eq!(
+            normalize_pinned_direct_addr("udp://100.64.1.2:17582", 17582).as_deref(),
+            Some("udp://100.64.1.2:17582")
+        );
+        assert_eq!(
+            normalize_pinned_direct_addr("tcp://10.0.0.8", 17582).as_deref(),
+            Some("10.0.0.8:17582")
+        );
+        assert_eq!(
+            normalize_pinned_direct_addr("myhost.local:17582", 17582).as_deref(),
+            Some("myhost.local:17582")
+        );
+        assert!(normalize_pinned_direct_addr("", 17582).is_none());
+        assert!(normalize_pinned_direct_addr("peer:123456789", 17582).is_none());
+        assert!(normalize_pinned_direct_addr("relay://node-1", 17582).is_none());
+        assert!(normalize_pinned_direct_addr("wss://relay.kukuvm.com/v1/relay/abc", 17582).is_none());
+        assert!(normalize_pinned_direct_addr("https://host/v1/self-relay/room", 17582).is_none());
+        assert!(normalize_pinned_direct_addr("192.168.1.10:0", 17582).is_none());
+    }
+
+    #[tokio::test]
+    async fn with_pinned_direct_addr_scopes_task_local_value() {
+        assert_eq!(current_pinned_direct_addr(), None);
+        let inside = with_pinned_direct_addr(Some(" 100.64.1.9:17582 ".to_owned()), async {
+            current_pinned_direct_addr()
+        })
+        .await;
+        assert_eq!(inside.as_deref(), Some("100.64.1.9:17582"));
+        assert_eq!(current_pinned_direct_addr(), None);
+    }
+
+    #[tokio::test]
+    async fn probe_direct_endpoints_measures_live_listener_and_invalid_addr() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local test listener");
+        let port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        let live_addr = format!("127.0.0.1:{port}");
+        let results = probe_direct_endpoints(
+            vec![live_addr.clone(), "relay://invalid".to_owned(), live_addr.clone()],
+            17582,
+            800,
+        )
+        .await;
+        accept_task.abort();
+
+        assert_eq!(results.len(), 2, "duplicate addresses must be deduplicated");
+        assert_eq!(results[0].addr, live_addr);
+        assert!(results[0].reachable);
+        assert!(results[0].rtt_ms.is_some());
+        assert_eq!(results[1].addr, "relay://invalid");
+        assert!(!results[1].reachable);
+        assert_eq!(results[1].error.as_deref(), Some("invalid_addr"));
     }
 }

@@ -1603,6 +1603,20 @@ export async function demoInvoke<T>(
       return connectDemoDeviceById(devId) as unknown as T;
     }
 
+    case "probe_direct_endpoints": {
+      const addrs = Array.isArray(args.addrs) ? (args.addrs as string[]) : [];
+      return addrs.map((addr, idx) => ({
+        addr,
+        reachable: true,
+        rtt_ms: /^(192\.168|10\.|172\.(1[6-9]|2\d|3[01]))/.test(addr)
+          ? 2 + (idx % 4)
+          : /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(addr)
+          ? 12 + (idx % 6)
+          : 24 + (idx % 10),
+        error: null,
+      })) as unknown as T;
+    }
+
     case "connect_cloud_relay_node":
       return connectDemoDeviceById(String(args.targetDeviceId ?? "482913075")) as unknown as T;
 

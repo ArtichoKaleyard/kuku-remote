@@ -2120,6 +2120,8 @@ impl RemoteAppState {
             account.lease.as_ref().map(|l| l.user_id.clone()),
         ));
         #[cfg(feature = "role-agent")]
+        agent_host::register_desktop_host_backend(&agent_backend);
+        #[cfg(feature = "role-agent")]
         let startup_handoff_armed = if portable_mode || piv_locked_boot {
             false
         } else {

@@ -72,6 +72,7 @@ import { hasActiveDevicePowerWebhook } from "../utils/devicePowerWebhook";
 import { isNodeWolConfigured } from "../utils/wolVisibility";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import type { DeviceRouteModeOverride } from "../utils/deviceRouteOverride";
+import type { EndpointSelectionPayload } from "./EndpointSwitchPopover";
 import type { ThemePreferencesV2 } from "../theme/themeEngine";
 import {
   formatRelativeOfflineAgo,
@@ -177,6 +178,7 @@ export interface DesktopSplitHomeProps {
   ) => void;
   onRefreshHostTargets: (hostId: string) => void;
   onDisconnectHost: (hostId: string) => void;
+  onHostPowerActionSent?: (hostId: string, action: "reboot" | "shutdown") => void;
   onToggleLocalHosting: (enable: boolean) => void;
   onDisconnectAllControllers: () => void;
   onUpdateHostPreferences?: (opts: {
@@ -230,6 +232,7 @@ export interface DesktopSplitHomeProps {
   selectedOfficialNodeId?: string | null;
   onWakeSuccess?: (deviceId: string) => void;
   onReconnectWithRouteMode?: (deviceId: string, nextMode: DeviceRouteModeOverride) => void;
+  onReconnectWithEndpoint?: (deviceId: string, payload: EndpointSelectionPayload) => void;
   /** Host currently shown in the inline terminal section (highlights its sidebar device cell). */
   terminalHostId?: string | null;
   terminalTargetId?: string | null;
@@ -342,6 +345,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     onControlTarget,
     onRefreshHostTargets,
     onDisconnectHost,
+    onHostPowerActionSent,
     onDisconnectAllControllers,
     onShowToast,
     pendingConnect = null,
@@ -360,6 +364,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     selectedOfficialNodeId = null,
     onWakeSuccess,
     onReconnectWithRouteMode,
+    onReconnectWithEndpoint,
     terminalHostId = null,
     terminalTargetId = null,
     agentOnlyModeEnabled = false,
@@ -461,8 +466,13 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     (deviceId: string): { addr: string; pin: string | null; requiresPin: boolean } | null => {
       const bm = bookmarksById.get(deviceId);
       if (!bm) return null;
+      const isDialableDirect = (raw: string | undefined | null) => {
+        const trimmed = (raw ?? "").trim();
+        return trimmed.length > 0 && !trimmed.toLowerCase().startsWith("peer:");
+      };
       const candidate =
-        (bm.endpoints ?? []).find((ep) => ep.addr.trim().length > 0)?.addr.trim() || bm.addr.trim();
+        (bm.endpoints ?? []).find((ep) => isDialableDirect(ep.addr))?.addr.trim() ||
+        (isDialableDirect(bm.addr) ? bm.addr.trim() : "");
       if (!candidate) return null;
       return {
         addr: candidate,
@@ -1753,6 +1763,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               layout={deviceLayout} setLayout={setDeviceLayout}
               t={t}
               items={filteredManagerItems}
+              discoveredPeers={discovered}
               searchQuery={searchQuery} setSearchQuery={setSearchQuery} loading={cloudNodesLoading}
               nowMs={nowTickMs}
               customGroups={customGroups}
@@ -2030,6 +2041,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                         }
                       }}
                       onDisconnectHost={onDisconnectHost}
+                      onHostPowerActionSent={onHostPowerActionSent}
                       onControlTarget={onControlTarget}
                       onInstallApkQuick={() => void handleInstallApkQuick()}
                       onLaunchAndroidApp={(hostId, target, pkg) => {
@@ -2076,8 +2088,12 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                           ? cloudNodeMap.get(selectedItem.host.host_id) ?? null
                           : selectedItem.node
                       }
+                      bookmarks={bookmarks}
+                      discoveredPeers={discovered}
                       onWakeSuccess={onWakeSuccess}
                       onReconnectWithRouteMode={onReconnectWithRouteMode}
+                      onReconnectWithEndpoint={onReconnectWithEndpoint}
+                      onUpdateHostEndpoints={onUpdateHostEndpoints}
                     />
 
                   </div>

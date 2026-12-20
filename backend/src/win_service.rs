@@ -961,6 +961,11 @@ pub fn run_headless_loginwindow_agent() {
                 if now_susp && !was_power_suspended {
                     was_power_suspended = true;
                     let _ = tokio::task::spawn_blocking(|| {
+                        #[cfg(feature = "role-agent")]
+                        crate::agent_host::notify_active_host_power_evict(
+                            "host_power_suspend",
+                            "被控端已进入休眠，远程连接已自动断开",
+                        );
                         kuku_remote::cloud::notify_host_power_suspending_and_wait(
                             std::time::Duration::from_millis(400),
                         );
@@ -1016,6 +1021,17 @@ pub fn run_headless_loginwindow_agent() {
                 }
             }
 
+            let is_os_shutdown = fs::read_to_string(&yield_flag)
+                .ok()
+                .is_some_and(|s| s.trim() == "service_shutdown");
+            #[cfg(feature = "role-agent")]
+            if is_os_shutdown && !crate::agent_host::is_host_reboot_in_progress() {
+                crate::agent_host::notify_active_host_power_evict(
+                    "host_power_shutdown",
+                    "被控端正在关机，远程连接已自动断开",
+                );
+            }
+            let _ = is_os_shutdown;
             sync_cloud_session_back_to_user_dir(&sys_dir);
             let _ = crate::desktop_host::set_privacy_blackout(false);
             crate::desktop_host::restore_all_display_resolutions();
@@ -1145,7 +1161,12 @@ unsafe extern "system" fn kuku_service_ctrl_handler(
         SERVICE_STOP_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
         let handoff = PathBuf::from(HANDOFF_DIR);
         let _ = fs::create_dir_all(&handoff);
-        let _ = fs::write(handoff.join("user_session_yield.flag"), b"service_stop");
+        let reason_bytes: &[u8] = if control == SERVICE_CONTROL_SHUTDOWN {
+            b"service_shutdown"
+        } else {
+            b"service_stop"
+        };
+        let _ = fs::write(handoff.join("user_session_yield.flag"), reason_bytes);
         notify_service_loop_wakeup();
     } else if control == SERVICE_CONTROL_POWEREVENT {
         let handoff = PathBuf::from(HANDOFF_DIR);
@@ -1817,7 +1838,18 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                         if let Some((h, _, _)) = worker_proc.take() {
                             worker_spawned_at = None;
                             let _ = fs::write(&yield_flag, b"user_session_present");
-                            sync_cloud_session_back_to_user_dir(&sys_dir);
+                            let is_os_shutdown = fs::read_to_string(&yield_flag)
+                .ok()
+                .is_some_and(|s| s.trim() == "service_shutdown");
+            #[cfg(feature = "role-agent")]
+            if is_os_shutdown && !crate::agent_host::is_host_reboot_in_progress() {
+                crate::agent_host::notify_active_host_power_evict(
+                    "host_power_shutdown",
+                    "被控端正在关机，远程连接已自动断开",
+                );
+            }
+            let _ = is_os_shutdown;
+            sync_cloud_session_back_to_user_dir(&sys_dir);
                             unsafe {
                                 if WaitForSingleObject(h, 2500) == WAIT_TIMEOUT {
                                     let _ = TerminateProcess(h, 0);
@@ -1916,7 +1948,18 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                                 ));
                         if should_yield {
                             let _ = fs::write(&yield_flag, b"user_logged_in");
-                            sync_cloud_session_back_to_user_dir(&sys_dir);
+                            let is_os_shutdown = fs::read_to_string(&yield_flag)
+                .ok()
+                .is_some_and(|s| s.trim() == "service_shutdown");
+            #[cfg(feature = "role-agent")]
+            if is_os_shutdown && !crate::agent_host::is_host_reboot_in_progress() {
+                crate::agent_host::notify_active_host_power_evict(
+                    "host_power_shutdown",
+                    "被控端正在关机，远程连接已自动断开",
+                );
+            }
+            let _ = is_os_shutdown;
+            sync_cloud_session_back_to_user_dir(&sys_dir);
                             if let Some((h, _, _)) = worker_proc.take() {
                                 worker_spawned_at = None;
                                 unsafe {

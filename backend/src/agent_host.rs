@@ -643,6 +643,7 @@ pub struct LocalAgentHostBackend {
     last_desktop_input_ms: AtomicU64,
     session_kick_epoch: AtomicU64,
     kick_notify: Arc<tokio::sync::Notify>,
+    last_kick_notice: RwLock<(String, String)>,
     kicked_client_cooldowns: Mutex<HashMap<String, u64>>,
     targeted_kicked_sessions: RwLock<HashMap<String, (String, String)>>,
     revoked_peer_devices: RwLock<HashMap<String, u64>>,
@@ -1031,6 +1032,10 @@ impl LocalAgentHostBackend {
             last_desktop_input_ms: AtomicU64::new(0),
             session_kick_epoch: AtomicU64::new(0),
             kick_notify: Arc::new(tokio::sync::Notify::new()),
+            last_kick_notice: RwLock::new((
+                "kicked_by_host_user".to_owned(),
+                "被控端用户已主动断开本次远程连接".to_owned(),
+            )),
             kicked_client_cooldowns: Mutex::new(HashMap::new()),
             targeted_kicked_sessions: RwLock::new(HashMap::new()),
             revoked_peer_devices: RwLock::new(HashMap::new()),
@@ -3407,6 +3412,12 @@ impl LocalAgentHostBackend {
                 }
             }
         }
+        if let Ok(mut notice) = self.last_kick_notice.write() {
+            *notice = (
+                "kicked_by_host_user".to_owned(),
+                "被控端用户已主动断开本次远程连接".to_owned(),
+            );
+        }
         self.session_kick_epoch.fetch_add(1, Ordering::SeqCst);
         self.kick_notify.notify_waiters();
         self.blackout_enabled.store(false, Ordering::SeqCst);
@@ -3464,6 +3475,12 @@ impl LocalAgentHostBackend {
         kuku_remote::rotate_host_reconnect_secret_epoch();
         if let Ok(mut cd) = self.kicked_client_cooldowns.lock() {
             cd.clear();
+        }
+        if let Ok(mut notice) = self.last_kick_notice.write() {
+            *notice = (
+                "kicked_by_host_user".to_owned(),
+                "被控端用户已主动断开本次远程连接".to_owned(),
+            );
         }
         self.session_kick_epoch.fetch_add(1, Ordering::SeqCst);
         self.kick_notify.notify_waiters();
@@ -4728,7 +4745,16 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         let _ = std::thread::Builder::new()
             .name("kuku-host-power".into())
             .spawn(move || {
+                if is_reboot {
+                    mark_host_reboot_in_progress(25_000);
+                }
                 std::thread::sleep(std::time::Duration::from_millis(350));
+                if !is_reboot {
+                    notify_active_host_power_evict(
+                        "host_power_shutdown",
+                        "被控端正在关机，远程连接已自动断开",
+                    );
+                }
                 // Notify Cloud immediately so the host transitions offline cleanly before poweroff
                 // instead of leaving a ghost online presence until signaling ping timeout.
                 kuku_remote::cloud::notify_host_power_suspending_and_wait(
@@ -5346,10 +5372,16 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     }
 
     fn session_kick_message(&self) -> (String, String) {
-        (
-            "kicked_by_host_user".into(),
-            "被控端用户已主动断开本次远程连接".into(),
-        )
+        self.last_kick_notice
+            .read()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_else(|| {
+                (
+                    "kicked_by_host_user".into(),
+                    "被控端用户已主动断开本次远程连接".into(),
+                )
+            })
     }
 
     fn session_kick_reason_for(&self, session_id: &str) -> Option<(String, String)> {
@@ -8550,6 +8582,71 @@ fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
         i += 4;
     }
     Some(out)
+}
+
+static DESKTOP_HOST_BACKEND: std::sync::OnceLock<
+    Mutex<Option<std::sync::Weak<LocalAgentHostBackend>>>,
+> = std::sync::OnceLock::new();
+static HOST_REBOOT_IN_PROGRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+impl LocalAgentHostBackend {
+    /// Gracefully notifies all active controllers with a power-state `SessionKicked`
+    /// (`host_power_suspend` / `host_power_shutdown`) WITHOUT setting `shield_paused = true`
+    /// or adding a kick cooldown, so reconnect immediately after wake works cleanly.
+    /// Returns `true` if at least one active controller session was present.
+    pub fn evict_sessions_for_host_power(&self, reason_code: &str, message: &str) -> bool {
+        let had_active = self
+            .active_controllers
+            .read()
+            .ok()
+            .is_some_and(|l| !l.is_empty());
+        if let Ok(mut notice) = self.last_kick_notice.write() {
+            *notice = (reason_code.to_owned(), message.to_owned());
+        }
+        self.session_kick_epoch.fetch_add(1, Ordering::SeqCst);
+        self.kick_notify.notify_waiters();
+        if let Ok(mut g) = self.last_disconnect_reason.write() {
+            *g = Some(reason_code.to_owned());
+        }
+        if let Ok(mut list) = self.active_controllers.write() {
+            list.clear();
+        }
+        if let Ok(mut meta) = self.session_handoff_meta.write() {
+            meta.clear();
+        }
+        had_active
+    }
+}
+
+pub fn register_desktop_host_backend(backend: &Arc<LocalAgentHostBackend>) {
+    let cell = DESKTOP_HOST_BACKEND.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = cell.lock() {
+        *g = Some(Arc::downgrade(backend));
+    }
+}
+
+pub fn mark_host_reboot_in_progress(duration_ms: u64) {
+    let until = now_epoch_ms().saturating_add(duration_ms);
+    HOST_REBOOT_IN_PROGRESS_UNTIL_MS.store(until, Ordering::Release);
+}
+
+pub fn is_host_reboot_in_progress() -> bool {
+    now_epoch_ms() < HOST_REBOOT_IN_PROGRESS_UNTIL_MS.load(Ordering::Acquire)
+}
+
+pub fn notify_active_host_power_evict(reason_code: &str, message: &str) -> bool {
+    let backend_opt = DESKTOP_HOST_BACKEND
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.as_ref().and_then(std::sync::Weak::upgrade));
+    let Some(backend) = backend_opt else {
+        return false;
+    };
+    let had_active = backend.evict_sessions_for_host_power(reason_code, message);
+    if had_active && !cfg!(test) {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+    had_active
 }
 
 #[cfg(target_os = "android")]
@@ -13924,5 +14021,48 @@ mod tests {
         assert!(kuku_remote::gfx_hybrid::host_allows_hybrid_gfx());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evict_sessions_for_host_power_updates_kick_notice_without_pausing_shield() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-power-evict-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let backend = LocalAgentHostBackend::new(
+            "host-power-test".into(),
+            "Power Host".into(),
+            "windows".into(),
+            dir.join("staging"),
+            None,
+        );
+        let prev_epoch = backend.session_kick_epoch();
+        let prev_paused = backend.is_shield_paused();
+        let _ = backend.evict_sessions_for_host_power(
+            "host_power_suspend",
+            "被控端已进入休眠，远程连接已自动断开",
+        );
+        assert_eq!(backend.session_kick_epoch(), prev_epoch + 1);
+        assert_eq!(
+            backend.session_kick_message(),
+            (
+                "host_power_suspend".to_owned(),
+                "被控端已进入休眠，远程连接已自动断开".to_owned()
+            )
+        );
+        assert_eq!(backend.is_shield_paused(), prev_paused);
+        assert!(backend.kicked_client_cooldowns.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_reboot_in_progress_guard_arms_and_expires() {
+        HOST_REBOOT_IN_PROGRESS_UNTIL_MS.store(0, Ordering::Release);
+        assert!(!is_host_reboot_in_progress());
+        mark_host_reboot_in_progress(5_000);
+        assert!(is_host_reboot_in_progress());
+        HOST_REBOOT_IN_PROGRESS_UNTIL_MS.store(0, Ordering::Release);
+        assert!(!is_host_reboot_in_progress());
     }
 }

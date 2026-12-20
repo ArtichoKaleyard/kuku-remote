@@ -435,6 +435,26 @@ impl HybridGfxHostScheduler {
         }
     }
 
+    /// Overwrites `ref_rgba` with the latest full frame without resetting tile convergence states
+    /// or `last_change_ms` timers (used after keyframes and full-motion fallbacks so subsequent
+    /// partial diffs track the current screen instead of a stale Frame 1 snapshot).
+    pub fn refresh_ref_rgba_only(&mut self, width: u32, height: u32, frame_bytes: &[u8]) {
+        let Some(expected) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return;
+        };
+        if width == 0 || height == 0 || frame_bytes.len() < expected {
+            return;
+        }
+        self.ensure_grid_matches(width, height);
+        if self.ref_rgba.len() != expected {
+            self.ref_rgba.resize(expected, 0);
+        }
+        self.ref_rgba.copy_from_slice(&frame_bytes[..expected]);
+    }
+
     /// Updates the normalized pointer/touch focus coordinate (`0..=65535`) used for foveated
     /// cursor-first idle tile convergence.
     pub fn set_focus_norm(&mut self, x_norm: u16, y_norm: u16) {
@@ -767,7 +787,6 @@ impl HybridGfxHostScheduler {
             || height > u16::MAX as u32
             || frame_bytes.len() < expected_len
             || !self.has_ref_frame(width, height)
-            || !self.has_any_sharp_clean_tiles()
             || self.grid_cols == 0
             || self.grid_rows == 0
             || self.grid_cols > u8::MAX as usize
@@ -775,23 +794,16 @@ impl HybridGfxHostScheduler {
         {
             return None;
         }
+        if self.churn_ema.len() != self.states.len() {
+            self.churn_ema.resize(self.states.len(), 0);
+        }
         let stride = (width as usize) * 4;
         let total_tiles = self.states.len();
         let max_new_dirty = (total_tiles.saturating_mul(max_dirty_pct.min(100)) / 100).max(1);
-        let max_total_dirty = (total_tiles.saturating_mul(65) / 100).max(max_new_dirty);
         self.dirty_indices_scratch.clear();
-        let mut already_dirty_count = 0usize;
 
         for gy in 0..self.grid_rows {
             for gx in 0..self.grid_cols {
-                let idx = gy * self.grid_cols + gx;
-                if !matches!(self.states[idx], HostTileState::SharpClean) {
-                    already_dirty_count += 1;
-                    if already_dirty_count + self.dirty_indices_scratch.len() > max_total_dirty {
-                        return None;
-                    }
-                    continue;
-                }
                 let (x0, y0, tw, th) = self.tile_rect(gx, gy);
                 let base_off = y0 * stride + x0 * 4;
                 let prev_view = TileView {
@@ -810,9 +822,7 @@ impl HybridGfxHostScheduler {
                 };
                 if has_tile_changed(&prev_view, &curr_view, SampleMode::Exact) {
                     self.dirty_indices_scratch.push((gx, gy));
-                    if self.dirty_indices_scratch.len() > max_new_dirty
-                        || already_dirty_count + self.dirty_indices_scratch.len() > max_total_dirty
-                    {
+                    if self.dirty_indices_scratch.len() > max_new_dirty {
                         return None;
                     }
                 }
@@ -823,7 +833,8 @@ impl HybridGfxHostScheduler {
         let row_bytes_mask = self.grid_cols.div_ceil(8);
         let mut bitmap = vec![0u8; row_bytes_mask * self.grid_rows];
 
-        // Mark already-dirty tiles in bitmap and decay churn on unchanged clean tiles.
+        // Mark already-dirty tiles in bitmap (preserving `last_change_ms` so static tiles keep
+        // aging toward `idle_delay_ms`) and decay churn on unchanged `SharpClean` tiles.
         for gy in 0..self.grid_rows {
             for gx in 0..self.grid_cols {
                 let idx = gy * self.grid_cols + gx;
@@ -850,7 +861,20 @@ impl HybridGfxHostScheduler {
         let new_count = self.dirty_indices_scratch.len();
         for ci in 0..new_count {
             let (gx, gy) = self.dirty_indices_scratch[ci];
-            if exact_frame_match {
+            let idx = gy * self.grid_cols + gx;
+            let was_sharp = matches!(self.states[idx], HostTileState::SharpClean);
+            if let HostTileState::LossyDirty {
+                last_change_ms: prev_ms,
+                ..
+            } = self.states[idx]
+            {
+                if now_ms.saturating_sub(prev_ms) < HIGH_FREQ_CHURN_WINDOW_MS {
+                    self.churn_ema[idx] = self.churn_ema[idx].saturating_add(40);
+                } else {
+                    self.churn_ema[idx] >>= 1;
+                }
+            }
+            if exact_frame_match || !was_sharp {
                 let (x0, y0, tw, th) = self.tile_rect(gx, gy);
                 let base_off = y0 * stride + x0 * 4;
                 for y in 0..th {
@@ -859,7 +883,6 @@ impl HybridGfxHostScheduler {
                         .copy_from_slice(&frame_bytes[row_off..row_off + tw * 4]);
                 }
             }
-            let idx = gy * self.grid_cols + gx;
             bitmap[gy * row_bytes_mask + (gx >> 3)] |= 1u8 << (gx & 7);
             self.states[idx] = HostTileState::LossyDirty {
                 last_change_ms: now_ms,
@@ -6353,5 +6376,129 @@ mod tests {
         sched.last_refill_ms = 860;
         sched.token_bytes = 0.0;
         assert!(!sched.has_convergeable_dirty_tiles(860));
+    }
+
+    #[test]
+    fn static_tiles_converge_under_continuous_high_fps_partial_animation_from_zero_sharp() {
+        // 640x320 => 10x5 = 50 tiles (starts at 0% SharpClean after full-motion IDR)
+        let (w, h) = (640u32, 320u32);
+        let stride = (w as usize) * 4;
+        let mut frame = vec![0x24u8; stride * (h as usize)];
+        for px in frame.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let mut sched = HybridGfxHostScheduler::new(75, 12_000);
+        assert!(sched.note_motion_video_frame(w, h, 1, 100).is_some());
+        sched.refresh_ref_rgba_only(w, h, &frame);
+        assert_eq!(sched.sharp_coverage_pct(), 0.0);
+
+        // Animate 4 tiles (gx = 0..4, gy = 0) every 20ms (50 FPS, faster than idle_delay_ms = 75ms).
+        for step in 1u32..=6 {
+            let t = 100 + u64::from(step) * 20;
+            for gx in 0..4 {
+                frame[(gx * 64 + 8) * 4] = (step * 37) as u8;
+            }
+            let (prefix, micro) = sched
+                .build_exact_video_mask_with_tolerance(
+                    0,
+                    w,
+                    h,
+                    PixelFormat::Rgba8,
+                    &frame,
+                    1 + step,
+                    t,
+                    55,
+                    false,
+                )
+                .expect("partial mask must succeed even when 0% tiles are SharpClean");
+            assert!(micro.is_none(), "non-exact frame skew must not emit micro patch");
+            assert_eq!(prefix.grid_cols, 10);
+            if t < 175 {
+                assert!(!sched.has_convergeable_dirty_tiles(t));
+            } else {
+                assert!(
+                    sched.has_convergeable_dirty_tiles(t),
+                    "static tiles must age past idle_delay_ms at t={t} despite 50 FPS partial animation"
+                );
+            }
+        }
+
+        // At t=220, 46 static tiles are aged while the 4 animated tiles accumulated churn heat.
+        let ext = sched
+            .poll_idle_convergence_packed(0, w, h, PixelFormat::Rgba8, &frame, 7, 220)
+            .unwrap()
+            .expect("aged static tiles should converge to SharpClean");
+        assert!(!ext.is_empty());
+        assert!(
+            sched.sharp_coverage_pct() >= 90.0,
+            "expected >= 90% sharp coverage, got {}",
+            sched.sharp_coverage_pct()
+        );
+        for gx in 0..4 {
+            assert!(matches!(
+                sched.states[gx],
+                HostTileState::LossyDirty { .. }
+            ));
+            assert!(sched.churn_ema[gx] >= 120);
+        }
+        assert_eq!(sched.peek_diag_stats().full_motion_frames, 1);
+        assert_eq!(sched.peek_diag_stats().exact_partial_frames, 6);
+    }
+
+    #[test]
+    fn full_motion_ref_rgba_refresh_recovers_partial_mask_after_large_window_switch() {
+        let (w, h) = (640u32, 320u32); // 10x5 = 50 tiles
+        let stride = (w as usize) * 4;
+        let mut frame = vec![0x10u8; stride * (h as usize)];
+        for px in frame.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let mut sched = HybridGfxHostScheduler::new(75, 12_000);
+        assert!(sched.note_motion_video_frame(w, h, 1, 100).is_some());
+        sched.refresh_ref_rgba_only(w, h, &frame);
+
+        // Simulate a large window switch (> 55% of screen changes).
+        for gy in 0..4 {
+            for gx in 0..10 {
+                let off = (gy * 64 + 10) * stride + (gx * 64 + 10) * 4;
+                frame[off] = 0xE0;
+            }
+        }
+        assert!(
+            sched
+                .build_exact_video_mask_with_tolerance(
+                    0,
+                    w,
+                    h,
+                    PixelFormat::Rgba8,
+                    &frame,
+                    2,
+                    120,
+                    55,
+                    false,
+                )
+                .is_none()
+        );
+        // Caller falls back to note_motion_video_frame + refresh_ref_rgba_only.
+        assert!(sched.note_motion_video_frame(w, h, 2, 120).is_some());
+        sched.refresh_ref_rgba_only(w, h, &frame);
+
+        // Next frame changes only 2 tiles -> partial mask succeeds immediately instead of looping!
+        frame[4] = 0x77;
+        frame[(64 + 4) * 4] = 0x88;
+        let _ = sched
+            .build_exact_video_mask_with_tolerance(
+                0,
+                w,
+                h,
+                PixelFormat::Rgba8,
+                &frame,
+                3,
+                140,
+                55,
+                false,
+            )
+            .expect("refresh_ref_rgba_only must prevent permanent >55% diff loop");
+        assert_eq!(sched.peek_diag_stats().exact_partial_frames, 1);
     }
 }

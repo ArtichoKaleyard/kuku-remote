@@ -1926,7 +1926,7 @@ pub fn update_saved_host_endpoints_inner(
 /// bookmarks, active clients, authorized leases, live cloud nodes, standby private cloud, and the
 /// persisted offline mesh cache (capped at 48 hints).
 pub fn collect_known_lan_unicast_hints(state: &RemoteAppState) -> Vec<String> {
-    const MAX_UNICAST_HINTS: usize = 48;
+    const MAX_UNICAST_HINTS: usize = 96;
     let lan_only = state.is_lan_only_mode();
     let allow_overlay = !lan_only || state.is_lan_allow_overlay_mesh();
     let mut hints: Vec<String> = Vec::new();
@@ -2045,7 +2045,8 @@ pub async fn probe_saved_custom_endpoints_tcp(
     exclude_host_ids: &std::collections::HashSet<String>,
     timeout_ms: u64,
 ) -> Vec<kuku_remote::DiscoveredPeer> {
-    const MAX_CUSTOM_TCP_PROBES: usize = 24;
+    const MAX_CUSTOM_TCP_PROBES: usize = 36;
+    let allow_overlay = !state.is_lan_only_mode() || state.is_lan_allow_overlay_mesh();
     let mut candidates: Vec<(String, String, bool, String, u16)> = Vec::new();
     let mut seen_pairs: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     if let Ok(bms) = state.bookmarks.read() {
@@ -2063,6 +2064,9 @@ pub async fn probe_saved_custom_endpoints_tcp(
                 .is_some_and(|p| !p.trim().is_empty());
             let mut push_ep = |raw: &str| {
                 if candidates.len() >= MAX_CUSTOM_TCP_PROBES {
+                    return;
+                }
+                if !allow_overlay && kuku_remote::is_overlay_peer_desc(raw) {
                     return;
                 }
                 if let Some((addr, port)) =
@@ -2084,6 +2088,59 @@ pub async fn probe_saved_custom_endpoints_tcp(
             }
             if candidates.len() >= MAX_CUSTOM_TCP_PROBES {
                 break;
+            }
+        }
+    }
+    // Also TCP-probe overlay mesh addresses (e.g. Tailscale 100.64.0.0/10) for cached/cloud nodes
+    // that haven't been saved as bookmarks, because cross-LAN Tailscale cold handshakes often drop
+    // initial UDP discovery probes while TCP SYN retries succeed reliably (#71).
+    if allow_overlay && candidates.len() < MAX_CUSTOM_TCP_PROBES {
+        let mut cloud_nodes = load_cached_mesh_peers(state);
+        #[cfg(feature = "cloud")]
+        {
+            if let Ok(ch) = state.cloud.handle.lock()
+                && let Some(ref handle) = *ch
+            {
+                let (_, live) = handle.latest_nodes();
+                for n in live {
+                    if !cloud_nodes.iter().any(|c| c.device_id == n.device_id) {
+                        cloud_nodes.push(n);
+                    }
+                }
+            }
+        }
+        let mut added_overlay = 0usize;
+        for node in cloud_nodes {
+            if candidates.len() >= MAX_CUSTOM_TCP_PROBES || added_overlay >= 16 {
+                break;
+            }
+            let hid = node.device_id.trim();
+            if hid.is_empty()
+                || hid.eq_ignore_ascii_case(&state.device_id)
+                || exclude_host_ids.contains(hid)
+            {
+                continue;
+            }
+            for raw in &node.lan_addrs {
+                if candidates.len() >= MAX_CUSTOM_TCP_PROBES || added_overlay >= 16 {
+                    break;
+                }
+                if !kuku_remote::is_overlay_peer_desc(raw) {
+                    continue;
+                }
+                if let Some((addr, port)) =
+                    normalize_tcp_probe_addr(raw, kuku_proto::DEFAULT_KRP_PORT)
+                    && seen_pairs.insert((hid.to_owned(), addr.clone()))
+                {
+                    candidates.push((
+                        hid.to_owned(),
+                        node.display_name.clone(),
+                        false,
+                        addr,
+                        port,
+                    ));
+                    added_overlay += 1;
+                }
             }
         }
     }
@@ -2109,6 +2166,12 @@ pub async fn probe_saved_custom_endpoints_tcp(
     while let Some(res) = join_set.join_next().await {
         if let Ok(Some((host_id, host_name, requires_pin, addr, port))) = res {
             if let Some(existing) = by_host.get_mut(&host_id) {
+                if kuku_remote::is_overlay_peer_desc(&existing.addr)
+                    && !kuku_remote::is_overlay_peer_desc(&addr)
+                {
+                    existing.addr = addr.clone();
+                    existing.beacon.krp_port = port;
+                }
                 if !existing.beacon.candidate_addrs.contains(&addr) {
                     existing.beacon.candidate_addrs.push(addr);
                 }

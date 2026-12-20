@@ -1,0 +1,101 @@
+interface NodeTestApi {
+  describe(name: string, fn: () => void | Promise<void>): Promise<void>;
+  it(name: string, fn: () => void | Promise<void>): Promise<void>;
+}
+
+interface NodeAssertStrict {
+  equal<T>(actual: T, expected: T, message?: string): void;
+  deepEqual<T>(actual: T, expected: T, message?: string): void;
+}
+
+const NODE_TEST_SPEC: string = "node:test";
+const NODE_ASSERT_SPEC: string = "node:assert/strict";
+
+const { describe, it }: NodeTestApi = (await import(NODE_TEST_SPEC)) as NodeTestApi;
+const assert: NodeAssertStrict = (
+  (await import(NODE_ASSERT_SPEC)) as { default: NodeAssertStrict }
+).default;
+
+import {
+  collectDeviceEndpointCandidates,
+  isSwitchableConnectError,
+  normalizeEndpointDialAddr,
+  parsePinnedDirectFailedError,
+} from "./deviceEndpoints.ts";
+import type { ConnectedHostView, MeshNodeSummary } from "../types/remote.ts";
+
+function makeNode(partial: Partial<MeshNodeSummary> = {}): MeshNodeSummary {
+  return {
+    device_id: "dev-1",
+    user_id: "user-1",
+    display_name: "Office PC",
+    os_platform: "windows",
+    node_kind: "windows_desktop",
+    online: true,
+    krp_port: 17582,
+    lan_addrs: [],
+    wan_addrs: [],
+    requires_pin: false,
+    targets: [],
+    last_seen_ms: 0,
+    ...partial,
+  };
+}
+
+await describe("deviceEndpoints", async () => {
+  await it("normalizes bare IPs, IPv6, and rejects relay URLs", () => {
+    assert.equal(normalizeEndpointDialAddr("192.168.1.20", 17582), "192.168.1.20:17582");
+    assert.equal(normalizeEndpointDialAddr("192.168.1.20:19000", 17582), "192.168.1.20:19000");
+    assert.equal(normalizeEndpointDialAddr("2408:8207::1", 17582), "[2408:8207::1]:17582");
+    assert.equal(normalizeEndpointDialAddr("udp://100.64.1.9:17582", 17582), "100.64.1.9:17582");
+    assert.equal(normalizeEndpointDialAddr("wss://relay.kukuvm.com/v1/relay/1", 17582), null);
+    assert.equal(normalizeEndpointDialAddr("peer:123456789", 17582), null);
+  });
+
+  await it("deduplicates, classifies, and sorts active -> lan -> overlay -> ipv6 -> wan", () => {
+    const node = makeNode({
+      lan_addrs: ["192.168.1.10", "udp://192.168.1.10:17582", "100.64.2.3:17582", "[2408:8207::5]:17582"],
+      wan_addrs: ["203.0.113.8:17582"],
+    });
+    const host = {
+      host_id: "dev-1",
+      connected: true,
+      addr: "100.64.2.3:17582",
+      transport_kind: "direct_p2p",
+    } as unknown as ConnectedHostView;
+
+    const list = collectDeviceEndpointCandidates({
+      node,
+      connectedHost: host,
+      pinnedAddr: "192.168.1.10:17582",
+    });
+
+    assert.equal(list.length, 4);
+    assert.deepEqual(
+      list.map((c) => `${c.kind}:${c.displayAddr}:${Boolean(c.isActive)}`),
+      [
+        "overlay:100.64.2.3:true",
+        "lan:192.168.1.10:false",
+        "ipv6:2408:8207::5:false",
+        "wan:203.0.113.8:false",
+      ]
+    );
+  });
+
+  await it("parses PINNED_DIRECT_FAILED and filters out auth errors from switchable fallback", () => {
+    assert.deepEqual(
+      parsePinnedDirectFailedError("PINNED_DIRECT_FAILED|100.64.2.3:17582|timeout"),
+      { addr: "100.64.2.3:17582", reason: "timeout" }
+    );
+    assert.equal(parsePinnedDirectFailedError("connection timed out"), null);
+
+    assert.equal(isSwitchableConnectError("PINNED_DIRECT_FAILED|10.0.0.1:17582|refused"), true);
+    assert.equal(isSwitchableConnectError("connection timed out"), true);
+    assert.equal(isSwitchableConnectError("pin_or_token_required"), false);
+    assert.equal(isSwitchableConnectError("invalid_pin_or_token"), false);
+    assert.equal(isSwitchableConnectError("AUTH_HOST_KEY_MISMATCH"), false);
+    assert.equal(isSwitchableConnectError("self_connection_forbidden"), false);
+    assert.equal(isSwitchableConnectError("HOST_TOTP_REQUIRED"), false);
+    assert.equal(isSwitchableConnectError("SELF_HOSTED_FALLBACK_CONSENT|my-relay|timeout"), false);
+  });
+});

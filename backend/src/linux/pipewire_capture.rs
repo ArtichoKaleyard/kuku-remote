@@ -122,6 +122,7 @@ fn reset_stream_format_on_param_null(
     shm_fallback_sent: &AtomicBool,
     dmabuf_fail_streak: &AtomicU32,
     renegotiating_since: &Mutex<Option<Instant>>,
+    idle_paused: bool,
     now: Instant,
 ) {
     if let Ok(mut g) = negotiated.lock() {
@@ -133,7 +134,7 @@ fn reset_stream_format_on_param_null(
     shm_fallback_sent.store(false, Ordering::Release);
     dmabuf_fail_streak.store(0, Ordering::Release);
     if let Ok(mut r) = renegotiating_since.lock() {
-        *r = Some(now);
+        *r = if idle_paused { None } else { Some(now) };
     }
 }
 
@@ -143,6 +144,7 @@ fn handle_unfixated_modifier_format(
     unfixated_since: &Mutex<Option<Instant>>,
     shm_fallback_sent: &AtomicBool,
     renegotiating_since: &Mutex<Option<Instant>>,
+    idle_paused: bool,
     now: Instant,
 ) {
     let had_negotiated = negotiated
@@ -150,6 +152,18 @@ fn handle_unfixated_modifier_format(
         .ok()
         .map(|mut g| g.take().is_some())
         .unwrap_or(false);
+    if idle_paused {
+        if let Ok(mut u) = unfixated_since.lock() {
+            *u = None;
+        }
+        if let Ok(mut r) = renegotiating_since.lock() {
+            *r = None;
+        }
+        if had_negotiated {
+            shm_fallback_sent.store(false, Ordering::Release);
+        }
+        return;
+    }
     let newly_unfixated = unfixated_since
         .lock()
         .ok()
@@ -164,6 +178,26 @@ fn handle_unfixated_modifier_format(
     }
     if let Ok(mut r) = renegotiating_since.lock() {
         r.get_or_insert(now);
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn reset_stream_timers_on_resume(
+    negotiated: &Mutex<Option<NegotiatedVideoFormat>>,
+    unexpected_pause_since: &Mutex<Option<Instant>>,
+    unfixated_since: &Mutex<Option<Instant>>,
+    renegotiating_since: &Mutex<Option<Instant>>,
+    now: Instant,
+) {
+    if let Ok(mut p) = unexpected_pause_since.lock() {
+        *p = None;
+    }
+    if let Ok(mut u) = unfixated_since.lock() {
+        *u = None;
+    }
+    let has_negotiated = negotiated.lock().ok().is_some_and(|g| g.is_some());
+    if let Ok(mut r) = renegotiating_since.lock() {
+        *r = if has_negotiated { None } else { Some(now) };
     }
 }
 
@@ -502,6 +536,7 @@ unsafe extern "C" fn on_pw_param_changed(
         return;
     }
     let ctx = unsafe { &*(data.cast::<StreamCallbackCtx>()) };
+    let is_idle_paused = ctx.idle_paused.load(Ordering::Acquire);
     if param.is_null() {
         reset_stream_format_on_param_null(
             &ctx.negotiated,
@@ -509,10 +544,12 @@ unsafe extern "C" fn on_pw_param_changed(
             &ctx.shm_fallback_sent,
             &ctx.dmabuf_fail_streak,
             &ctx.renegotiating_since,
+            is_idle_paused,
             Instant::now(),
         );
         tracing::info!(
             node_id = ctx.node_id,
+            idle_paused = is_idle_paused,
             "PipeWire SPA_PARAM_FORMAT cleared; awaiting stream renegotiation"
         );
         ctx.frame_cond.notify_all();
@@ -530,6 +567,7 @@ unsafe extern "C" fn on_pw_param_changed(
             &ctx.unfixated_since,
             &ctx.shm_fallback_sent,
             &ctx.renegotiating_since,
+            is_idle_paused,
             Instant::now(),
         );
         tracing::info!(
@@ -599,6 +637,15 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
         latest_buf = b;
     }
     if latest_buf.is_null() {
+        return;
+    }
+    // Keep the PipeWire stream alive while idle-paused so WirePlumber's 5s suspend timeout and
+    // Mutter/KWin `SPA_PARAM_FORMAT=NULL` / `UNCONNECTED` teardown never trigger; recycle incoming
+    // damage buffers immediately with zero EGL/mmap/copy work.
+    if ctx.idle_paused.load(Ordering::Acquire) {
+        unsafe {
+            let _ = (ctx.lib.pw_stream_queue_buffer)(ctx.stream, latest_buf);
+        }
         return;
     }
 
@@ -1223,28 +1270,54 @@ impl ActivePortalContext {
         {
             return;
         }
-        let Some(set_active) = self.lib.pw_stream_set_active else {
-            return;
-        };
-        unsafe { (self.lib.pw_thread_loop_lock)(self.pw_loop) };
+        let now = Instant::now();
+        let needs_pw_resume = self.lib.pw_stream_set_active.is_some()
+            && self
+                .streams
+                .iter()
+                .any(|(&nid, slot)| !slot.active && active_nodes.contains(&nid));
+        if needs_pw_resume {
+            unsafe { (self.lib.pw_thread_loop_lock)(self.pw_loop) };
+        }
         for (&nid, slot) in &mut self.streams {
             let want = active_nodes.contains(&nid);
             if slot.active != want {
-                slot.ctx.idle_paused.store(!want, Ordering::Release);
-                if !want
-                    && let Ok(mut p) = slot.ctx.unexpected_pause_since.lock()
-                {
-                    *p = None;
-                }
-                let rc = unsafe { set_active(slot.stream, want) };
-                if rc >= 0 {
-                    slot.active = want;
-                } else if !want {
+                if !want {
+                    // Mark idle-paused WITHOUT calling `pw_stream_set_active(stream, false)`:
+                    // on GNOME 46 Mutter + PipeWire 1.0 + WirePlumber, deactivating a ScreenCast
+                    // stream triggers WirePlumber's 5s suspend timeout (`SPA_PARAM_FORMAT=NULL`
+                    // or `PAUSED -> UNCONNECTED`), breaking subsequent reconnects. `on_pw_process`
+                    // recycles any buffer immediately when `idle_paused` is set.
+                    slot.ctx.idle_paused.store(true, Ordering::Release);
+                    if let Ok(mut p) = slot.ctx.unexpected_pause_since.lock() {
+                        *p = None;
+                    }
+                    if let Ok(mut u) = slot.ctx.unfixated_since.lock() {
+                        *u = None;
+                    }
+                    if let Ok(mut r) = slot.ctx.renegotiating_since.lock() {
+                        *r = None;
+                    }
+                    slot.active = false;
+                } else {
+                    reset_stream_timers_on_resume(
+                        &slot.ctx.negotiated,
+                        &slot.ctx.unexpected_pause_since,
+                        &slot.ctx.unfixated_since,
+                        &slot.ctx.renegotiating_since,
+                        now,
+                    );
                     slot.ctx.idle_paused.store(false, Ordering::Release);
+                    if let Some(set_active) = self.lib.pw_stream_set_active {
+                        let _ = unsafe { set_active(slot.stream, true) };
+                    }
+                    slot.active = true;
                 }
             }
         }
-        unsafe { (self.lib.pw_thread_loop_unlock)(self.pw_loop) };
+        if needs_pw_resume {
+            unsafe { (self.lib.pw_thread_loop_unlock)(self.pw_loop) };
+        }
     }
 
     fn current_streams(&self) -> Vec<PortalStreamInfo> {
@@ -1616,8 +1689,9 @@ fn lock_or_wait_stream_frame(
 #[cfg(target_os = "linux")]
 fn drop_broken_portal_session_and_invalidate() {
     PORTAL_SESSION_HEALTHY.store(false, Ordering::Release);
-    if let Ok(mut g) = portal_mgr().lock() {
-        *g = None;
+    let old_ctx = portal_mgr().lock().ok().and_then(|mut g| g.take());
+    if let Some(ctx) = old_ctx {
+        drop_portal_ctx_serialized(ctx);
     }
     crate::desktop_host::platform::invalidate_monitor_cache();
 }
@@ -1631,11 +1705,18 @@ pub fn capture_portal_monitor_arc(
 ) -> Option<PortalCaptureOutcome> {
     for attempt in 0..2 {
         let mut g = portal_mgr().lock().ok()?;
-        if let Some(ref ctx) = *g
+        let broken_ctx = if let Some(ref ctx) = *g
             && !ctx.is_healthy()
         {
             PORTAL_SESSION_HEALTHY.store(false, Ordering::Release);
-            *g = None;
+            g.take()
+        } else {
+            None
+        };
+        if let Some(old_ctx) = broken_ctx {
+            drop(g);
+            drop_portal_ctx_serialized(old_ctx);
+            g = portal_mgr().lock().ok()?;
         }
         if g.is_none() {
             drop(g);
@@ -1650,7 +1731,11 @@ pub fn capture_portal_monitor_arc(
         let ctx = g.as_mut()?;
         if !ctx.is_healthy() {
             PORTAL_SESSION_HEALTHY.store(false, Ordering::Release);
-            *g = None;
+            let old_ctx = g.take();
+            drop(g);
+            if let Some(c) = old_ctx {
+                drop_portal_ctx_serialized(c);
+            }
             return None;
         }
 
@@ -2004,6 +2089,7 @@ mod tests {
             &shm_fallback_sent,
             &dmabuf_fail_streak,
             &renegotiating_since,
+            false,
             now,
         );
         assert!(negotiated.lock().unwrap().is_none());
@@ -2018,6 +2104,7 @@ mod tests {
             &unfixated_since,
             &shm_fallback_sent,
             &renegotiating_since,
+            false,
             now + Duration::from_millis(50),
         );
         assert!(negotiated.lock().unwrap().is_none());
@@ -2128,5 +2215,87 @@ mod tests {
             t0 + Duration::from_millis(400),
         );
         assert!(unexpected_pause_since.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn idle_paused_param_null_and_unfixated_do_not_arm_stall_timers_and_resume_starts_fresh() {
+        let t0 = Instant::now();
+        let negotiated = Mutex::new(Some(NegotiatedVideoFormat {
+            spa_format: 8,
+            width: 2560,
+            height: 1440,
+            modifier: None,
+            modifier_fixated: false,
+            candidate_modifiers: Vec::new(),
+        }));
+        let unexpected_pause_since = Mutex::new(Some(t0));
+        let unfixated_since = Mutex::new(Some(t0));
+        let shm_fallback_sent = AtomicBool::new(true);
+        let dmabuf_fail_streak = AtomicU32::new(3);
+        let renegotiating_since = Mutex::new(Some(t0));
+
+        // Param NULL while idle-paused clears format without arming renegotiating_since
+        reset_stream_format_on_param_null(
+            &negotiated,
+            &unfixated_since,
+            &shm_fallback_sent,
+            &dmabuf_fail_streak,
+            &renegotiating_since,
+            true,
+            t0 + Duration::from_secs(5),
+        );
+        assert!(negotiated.lock().unwrap().is_none());
+        assert!(unfixated_since.lock().unwrap().is_none());
+        assert!(renegotiating_since.lock().unwrap().is_none());
+
+        // Unfixated modifier while idle-paused also leaves timers unarmed
+        handle_unfixated_modifier_format(
+            &negotiated,
+            &unfixated_since,
+            &shm_fallback_sent,
+            &renegotiating_since,
+            true,
+            t0 + Duration::from_secs(6),
+        );
+        assert!(unfixated_since.lock().unwrap().is_none());
+        assert!(renegotiating_since.lock().unwrap().is_none());
+
+        // Resuming at T=17s with no negotiated format starts a fresh 2s grace window at T=17s
+        let t_resume = t0 + Duration::from_secs(17);
+        reset_stream_timers_on_resume(
+            &negotiated,
+            &unexpected_pause_since,
+            &unfixated_since,
+            &renegotiating_since,
+            t_resume,
+        );
+        assert!(unexpected_pause_since.lock().unwrap().is_none());
+        assert!(unfixated_since.lock().unwrap().is_none());
+        assert_eq!(*renegotiating_since.lock().unwrap(), Some(t_resume));
+        assert!(!is_stream_stalled_without_fresh_frame(
+            t_resume + Duration::from_millis(50),
+            *unexpected_pause_since.lock().unwrap(),
+            *renegotiating_since.lock().unwrap(),
+            Some(t0),
+            Duration::from_millis(PW_STREAM_STALL_RECREATE_MS),
+        ));
+
+        // When a negotiated format is already present on resume, renegotiating_since clears to None
+        *negotiated.lock().unwrap() = Some(NegotiatedVideoFormat {
+            spa_format: 8,
+            width: 2560,
+            height: 1440,
+            modifier: None,
+            modifier_fixated: false,
+            candidate_modifiers: Vec::new(),
+        });
+        reset_stream_timers_on_resume(
+            &negotiated,
+            &unexpected_pause_since,
+            &unfixated_since,
+            &renegotiating_since,
+            t_resume + Duration::from_millis(100),
+        );
+        assert!(renegotiating_since.lock().unwrap().is_none());
     }
 }

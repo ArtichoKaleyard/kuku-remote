@@ -3906,9 +3906,14 @@ fn on_win_host_power_suspending() {
     kuku_proto::record_diag(
         kuku_proto::DiagLevel::Info,
         "power.win",
-        "host power suspending (PBT_APMSUSPEND); notifying cloud signal offline",
+        "host power suspending (PBT_APMSUSPEND); notifying controllers & cloud signal offline",
     );
     WIN_HOST_POWER_SUSPENDED.store(true, Ordering::Release);
+    #[cfg(feature = "role-agent")]
+    crate::agent_host::notify_active_host_power_evict(
+        "host_power_suspend",
+        "被控端已进入休眠，远程连接已自动断开",
+    );
     reapply_win_power_keepawake_for_current_state();
     kuku_remote::cloud::notify_host_power_suspending_and_wait(
         std::time::Duration::from_millis(450),
@@ -4104,6 +4109,23 @@ extern "system" fn topology_watch_wnd_proc(
                 }
             }
         }
+    }
+    const WM_QUERYENDSESSION: u32 = 0x0011;
+    const WM_ENDSESSION: u32 = 0x0016;
+    if msg == WM_QUERYENDSESSION {
+        return 1;
+    } else if msg == WM_ENDSESSION && wparam != 0 {
+        #[cfg(feature = "role-agent")]
+        if !crate::agent_host::is_host_reboot_in_progress() {
+            crate::agent_host::notify_active_host_power_evict(
+                "host_power_shutdown",
+                "被控端正在关机，远程连接已自动断开",
+            );
+        }
+        kuku_remote::cloud::notify_host_power_suspending_and_wait(
+            std::time::Duration::from_millis(300),
+        );
+        return 0;
     } else if msg == WM_DEVICECHANGE && wparam == DBT_DEVNODES_CHANGED {
         WIN_VDD_UNAVAILABLE_UNTIL_MS.store(0, Ordering::Release);
         let cur_fp = current_win_monitor_topology_fingerprint();
@@ -13263,6 +13285,24 @@ fn maybe_dodge_host_guard_from_remote_pointer(sx: i32, sy: i32) {
             0,
             SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         );
+        // Touch-mode taps and long-press right-clicks arrive with zero prior hover packets, so wait
+        // briefly (<=15ms bounded) for the GUI thread to apply `SWP_ASYNCWINDOWPOS` before `SendInput`
+        // so `win32k` never hit-tests the stale `host-guard-banner` rect.
+        for _ in 0..60 {
+            let mut live_rc: RECT = zeroed();
+            if GetWindowRect(ghwnd, &mut live_rc) == 0 {
+                break;
+            }
+            if sx < live_rc.left.saturating_sub(4)
+                || sx > live_rc.right.saturating_add(4)
+                || sy < live_rc.top.saturating_sub(4)
+                || sy > live_rc.bottom.saturating_add(4)
+                || (live_rc.left == new_x && live_rc.top == new_y)
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(250));
+        }
         if !HOST_GUARD_DODGE_RESTORE_RUNNING.swap(true, Ordering::AcqRel) {
             std::thread::spawn(|| {
                 loop {
@@ -13729,6 +13769,12 @@ fn dispatch_input_inner(
             dy,
             ..
         } => {
+            if !cfg!(test) {
+                let mut pt = POINT { x: 0, y: 0 };
+                if unsafe { GetCursorPos(&mut pt) } != 0 {
+                    maybe_dodge_host_guard_from_remote_pointer(pt.x, pt.y);
+                }
+            }
             let (v_opt, h_opt) = compute_windows_wheel_deltas(*line_units, *dx, *dy);
             let mut batch = Vec::with_capacity(2);
             if let Some(v) = v_opt {

@@ -244,6 +244,25 @@ export type RelayTransportMode = "auto" | "tcp_ws_only";
 
 export type DeviceRouteModeOverride = "inherit" | "p2p_first" | "force_relay";
 
+export type DeviceEndpointKind = "lan" | "overlay" | "ipv6" | "wan" | "custom";
+
+export interface DeviceEndpointCandidate {
+  /** Canonical dial string (e.g. `192.168.1.10:17582`, `[2408::1]:17582`, or hostname). */
+  addr: string;
+  /** Clean display string (default port stripped when redundant; custom port kept). */
+  displayAddr: string;
+  kind: DeviceEndpointKind;
+  isActive?: boolean;
+  isCustom?: boolean;
+}
+
+export interface DirectEndpointProbeResult {
+  addr: string;
+  reachable: boolean;
+  rtt_ms: number | null;
+  error?: string | null;
+}
+
 export interface BossKeyStatusView {
   enabled: boolean;
   shortcut: string;

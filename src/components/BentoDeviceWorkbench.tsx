@@ -63,10 +63,18 @@ import {
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
   DEVICE_ROUTE_OVERRIDE_EVENT,
+  getDevicePreferredEndpoint,
   getDeviceRouteModeOverride,
+  setDevicePreferredEndpoint,
   setDeviceRouteModeOverride,
+  subscribeDevicePreferredEndpoints,
   type DeviceRouteModeOverride,
 } from "../utils/deviceRouteOverride";
+import {
+  collectDeviceEndpointCandidates,
+  formatEndpointDisplayAddr,
+} from "../utils/deviceEndpoints";
+import { EndpointSwitchPopover, type EndpointSelectionPayload } from "./EndpointSwitchPopover";
 import {
   DEVICE_POWER_WEBHOOK_EVENT,
   getDevicePowerWebhook,
@@ -533,6 +541,7 @@ export interface BentoDeviceHomeViewProps {
   onOpenTerminal: (item: ActiveWorkbenchDeviceItem) => void;
   onRefreshDevice: (item: ActiveWorkbenchDeviceItem) => void;
   onDisconnectHost: (hostId: string) => void;
+  onHostPowerActionSent?: (hostId: string, action: "reboot" | "shutdown") => void;
   onControlTarget: (
     hostId: string,
     targetId: string,
@@ -558,8 +567,17 @@ export interface BentoDeviceHomeViewProps {
   canDeleteDevice?: (item: ActiveWorkbenchDeviceItem) => boolean;
   onRequestDeleteDevice?: (item: ActiveWorkbenchDeviceItem) => void;
   matchedCloudNode?: MeshNodeSummary | null;
+  bookmarks?: SavedHostBookmark[];
+  discoveredPeers?: DiscoveredPeer[];
   onWakeSuccess?: (deviceId: string) => void;
   onReconnectWithRouteMode?: (deviceId: string, nextMode: DeviceRouteModeOverride) => void;
+  onReconnectWithEndpoint?: (deviceId: string, payload: EndpointSelectionPayload) => void;
+  onUpdateHostEndpoints?: (
+    hostId: string,
+    addAddr?: string | null,
+    removeAddr?: string | null,
+    hostName?: string | null
+  ) => Promise<void> | void;
   effectiveSelfHostedRelayId?: string | null;
   selectedOfficialNodeId?: string | null;
 }
@@ -590,6 +608,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     onOpenTerminal,
     onRefreshDevice,
     onDisconnectHost,
+    onHostPowerActionSent,
     onControlTarget,
     onInstallApkQuick,
     onLaunchAndroidApp,
@@ -605,8 +624,12 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     canDeleteDevice,
     onRequestDeleteDevice,
     matchedCloudNode = null,
+    bookmarks = [],
+    discoveredPeers = [],
     onWakeSuccess,
     onReconnectWithRouteMode,
+    onReconnectWithEndpoint,
+    onUpdateHostEndpoints,
     effectiveSelfHostedRelayId = null,
     selectedOfficialNodeId = null,
   } = props;
@@ -622,9 +645,13 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
   const [routeModeOverride, setRouteModeOverride] = useState<DeviceRouteModeOverride>(() =>
     getDeviceRouteModeOverride(routeDeviceId)
   );
+  const [preferredEndpoint, setPreferredEndpoint] = useState<string | null>(() =>
+    getDevicePreferredEndpoint(routeDeviceId)
+  );
 
   useEffect(() => {
     setRouteModeOverride(getDeviceRouteModeOverride(routeDeviceId));
+    setPreferredEndpoint(getDevicePreferredEndpoint(routeDeviceId));
     const handler = (ev: Event) => {
       const detail = (ev as CustomEvent<{ deviceId?: string; mode?: DeviceRouteModeOverride }>)
         .detail;
@@ -633,8 +660,34 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
       }
     };
     window.addEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, handler);
-    return () => window.removeEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, handler);
+    const unsubEp = subscribeDevicePreferredEndpoints(() => {
+      setPreferredEndpoint(getDevicePreferredEndpoint(routeDeviceId));
+      setRouteModeOverride(getDeviceRouteModeOverride(routeDeviceId));
+    });
+    return () => {
+      window.removeEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, handler);
+      unsubEp();
+    };
   }, [routeDeviceId]);
+
+  const matchedBookmark = useMemo(
+    () => bookmarks.find((b) => b.host_id === routeDeviceId) ?? null,
+    [bookmarks, routeDeviceId]
+  );
+  const endpointCandidates = useMemo(
+    () =>
+      collectDeviceEndpointCandidates({
+        node: selectedItem.kind === "cloud" ? selectedItem.node : matchedCloudNode,
+        connectedHost: selectedItem.kind === "connected" ? selectedItem.host : null,
+        bookmark: matchedBookmark,
+        discoveredPeers,
+        pinnedAddr: preferredEndpoint,
+      }),
+    [selectedItem, matchedCloudNode, matchedBookmark, discoveredPeers, preferredEndpoint]
+  );
+  const endpointDefaultPort =
+    (selectedItem.kind === "cloud" ? selectedItem.node.krp_port : matchedCloudNode?.krp_port) ||
+    17582;
   const [selectedMonitorIdx, setSelectedMonitorIdx] = useState(0);
   const [remarkModalOpen, setRemarkModalOpen] = useState(false);
   const [remarkDraft, setRemarkDraft] = useState(selectedItem.remark ?? "");
@@ -1163,6 +1216,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
         conn.targetId,
         powerConfirmAction
       );
+      onHostPowerActionSent?.(conn.hostId, powerConfirmAction);
       onShowToast(msg || t("bento.powerCommandSentToast"));
       setPowerConfirmAction(null);
     } catch (e) {
@@ -1478,16 +1532,62 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           )}
         </div>
         <div className="ku-device-actions">
-          <Button className="h-11 w-full" size="lg" disabled={disabled} onClick={() => {
-            if (canForceDirect && customDirectAddr && onForceDirectConnect) {
-              onForceDirectConnect(customDirectAddr);
-            } else {
-              handleHeroEnter(false);
+          <Button
+            className="h-11 w-full"
+            size="lg"
+            disabled={disabled}
+            title={
+              canForceDirect && customDirectAddr
+                ? t("proHome.forceDirectConnectHint", { addr: customDirectAddr })
+                : undefined
             }
-          }}>
+            onClick={() => {
+              if (canForceDirect && customDirectAddr && onForceDirectConnect) {
+                onForceDirectConnect(customDirectAddr);
+              } else {
+                handleHeroEnter(false);
+              }
+            }}
+          >
             {connecting ? <LoaderCircle className="animate-spin" /> : isHeadless ? <SquareTerminal /> : <DeviceGlyph marker={marker} size={16}/>}
             {connecting?t("desk.connecting"):title}
           </Button>
+          {canForceDirect && customDirectAddr && (
+            <p
+              className="text-[11px] leading-snug text-muted-foreground text-center truncate px-1"
+              title={customDirectAddr}
+            >
+              {t("proHome.forceDirectConnectHint", { addr: customDirectAddr })}
+            </p>
+          )}
+          {!canForceDirect && preferredEndpoint && routeModeOverride !== "force_relay" && (
+            <p className="flex items-center justify-center gap-1.5 text-[11px] leading-snug text-muted-foreground px-1">
+              <span className="truncate font-mono">
+                {t("endpointSwitch.pinnedHintShort", {
+                  addr: formatEndpointDisplayAddr(preferredEndpoint, endpointDefaultPort),
+                })}
+              </span>
+              <button
+                type="button"
+                className="shrink-0 text-primary hover:underline cursor-pointer"
+                onClick={() => {
+                  setDevicePreferredEndpoint(routeDeviceId, null);
+                  setPreferredEndpoint(null);
+                  if (selectedItem.kind === "connected" && onReconnectWithEndpoint) {
+                    onReconnectWithEndpoint(routeDeviceId, {
+                      addr: null,
+                      forceRelay: false,
+                      persist: true,
+                    });
+                  } else {
+                    onShowToast(t("endpointSwitch.resetAutoToast"));
+                  }
+                }}
+              >
+                {t("endpointSwitch.resetAutoLink")}
+              </button>
+            </p>
+          )}
           {canWakeOnLan && (
             <Button className="w-full" variant="default" disabled={wolBusy} onClick={() => void triggerWolSend()}>
               {wolBusy ? <LoaderCircle className="animate-spin" /> : <Power />}
@@ -1627,6 +1727,9 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                       onClick={() => {
                         setDeviceRouteModeOverride(routeDeviceId, opt.mode);
                         setRouteModeOverride(opt.mode);
+                        if (opt.mode === "force_relay") {
+                          setPreferredEndpoint(null);
+                        }
                         if (selectedItem.kind === "connected" && onReconnectWithRouteMode) {
                           onReconnectWithRouteMode(routeDeviceId, opt.mode);
                         } else {
@@ -1642,6 +1745,59 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                     </Button>
                   ))}
                 </div>
+              </dd>
+            </div>
+            <div>
+              <dt>{t("endpointSwitch.label")}</dt>
+              <dd>
+                <EndpointSwitchPopover
+                  t={t}
+                  candidates={endpointCandidates}
+                  defaultPort={endpointDefaultPort}
+                  selectedAddr={preferredEndpoint}
+                  isForceRelay={routeModeOverride === "force_relay"}
+                  align="start"
+                  showAddCustom={Boolean(onUpdateHostEndpoints)}
+                  onShowToast={onShowToast}
+                  onAddCustomEndpoint={
+                    onUpdateHostEndpoints
+                      ? async (addr) => {
+                          await onUpdateHostEndpoints(
+                            routeDeviceId,
+                            addr,
+                            null,
+                            selectedItem.rawTitle
+                          );
+                        }
+                      : undefined
+                  }
+                  onSelect={(payload) => {
+                    if (payload.forceRelay) {
+                      setDeviceRouteModeOverride(routeDeviceId, "force_relay");
+                      setRouteModeOverride("force_relay");
+                      setPreferredEndpoint(null);
+                    } else {
+                      setDevicePreferredEndpoint(routeDeviceId, payload.addr);
+                      setPreferredEndpoint(payload.addr);
+                      if (routeModeOverride === "force_relay") {
+                        setRouteModeOverride("inherit");
+                      }
+                    }
+                    if (selectedItem.kind === "connected" && onReconnectWithEndpoint) {
+                      onReconnectWithEndpoint(routeDeviceId, { ...payload, persist: true });
+                    } else {
+                      onShowToast(
+                        payload.forceRelay
+                          ? t("bento.routeModeSavedToast")
+                          : payload.addr
+                          ? t("endpointSwitch.pinnedSavedToast", {
+                              addr: formatEndpointDisplayAddr(payload.addr, endpointDefaultPort),
+                            })
+                          : t("endpointSwitch.resetAutoToast")
+                      );
+                    }
+                  }}
+                />
               </dd>
             </div>
           </dl>
@@ -1792,6 +1948,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
 export function WorkbenchDeviceManagerView({
   t,
   items,
+  discoveredPeers = [],
   layout, setLayout,
   searchQuery, setSearchQuery, loading,
   nowMs,
@@ -1815,6 +1972,7 @@ export function WorkbenchDeviceManagerView({
 }: {
   t: (key: string, params?: Record<string, string | number>) => string;
   items: WorkbenchDeviceItem[];
+  discoveredPeers?: DiscoveredPeer[];
   layout: "list" | "cards"; setLayout: (layout: "list" | "cards") => void;
   searchQuery: string; setSearchQuery:(value:string)=>void; loading:boolean;
   nowMs: number;
@@ -1950,11 +2108,16 @@ export function WorkbenchDeviceManagerView({
         <span className="truncate">{item.displayTitle}</span>
       </Button>
     );
+    const matchedPeer =
+      item.kind === "cloud"
+        ? discoveredPeers.find((p) => p.beacon.host_id === item.deviceId)
+        : undefined;
     const overlayTag =
       item.kind === "cloud" &&
       item.online &&
-      item.node.lan_addrs.length > 0 &&
-      item.node.lan_addrs.every((a) => isOverlayMeshAddr(a))
+      (matchedPeer
+        ? isOverlayMeshAddr(matchedPeer.addr)
+        : item.node.lan_addrs.length > 0 && item.node.lan_addrs.every((a) => isOverlayMeshAddr(a)))
         ? t("hosts.badgeOverlayShort")
         : item.kind === "bookmark" && item.overlayMesh
           ? t("hosts.badgeOverlayShort")

@@ -2774,17 +2774,17 @@ where
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct HostGuardWorkRect {
+pub struct HostGuardWorkRect {
     pub left: i32,
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
 }
 
-#[cfg(any(target_os = "windows", test))]
-pub(crate) fn compute_host_guard_dodge_pos(
+#[cfg(any(not(any(target_os = "android", target_os = "ios")), test))]
+pub fn compute_host_guard_dodge_pos(
     work: HostGuardWorkRect,
     cur_pos: (i32, i32),
     win_size: (i32, i32),
@@ -2844,6 +2844,24 @@ pub(crate) fn compute_host_guard_dodge_pos(
     } else {
         (keep_x, max_y)
     }
+}
+
+/// Clears any temporary remote-pointer dodge state for `host-guard-banner` across desktop hosts.
+pub fn clear_host_guard_dodge_state() {
+    #[cfg(target_os = "windows")]
+    platform::clear_host_guard_dodge_state();
+    #[cfg(target_os = "macos")]
+    platform::clear_host_guard_dodge_state();
+    #[cfg(target_os = "linux")]
+    platform::clear_host_guard_dodge_state();
+}
+
+#[cfg(target_os = "linux")]
+pub fn register_linux_host_guard_dodge_hook<F>(cb: F)
+where
+    F: Fn(i32, i32) + Send + Sync + 'static,
+{
+    platform::register_linux_host_guard_dodge_hook(std::sync::Arc::new(cb));
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -3896,6 +3914,43 @@ mod tests {
         } else {
             assert!(dy3 < 300);
         }
+    }
+
+    #[test]
+    fn host_guard_dodge_clears_maximized_browser_tab_bar_taps_macos_and_windows() {
+        let hits = |x: i32, y: i32, (w, h): (i32, i32), (px, py): (i32, i32)| -> bool {
+            px >= x - 8 && px <= x + w + 8 && py >= y - 8 && py <= y + h + 8
+        };
+
+        // macOS Retina 2x (work_top = 25 below menu bar), default anchored at work_top + 44*2
+        let mac_work = HostGuardWorkRect {
+            left: 0,
+            top: 25,
+            right: 1728,
+            bottom: 1080,
+        };
+        let mac_size = (952, 116);
+        let mac_home = (1728 - 952 - 32, 25 + 88);
+        let mac_tap = (mac_home.0 + 300, mac_home.1 + 24);
+        let (mx, my) = compute_host_guard_dodge_pos(mac_work, mac_home, mac_size, mac_tap);
+        assert!(!hits(mx, my, mac_size, mac_tap), "macOS dodged rect still intersects tap");
+        assert!(mx >= mac_work.left && mx + mac_size.0 <= mac_work.right);
+        assert!(my >= mac_work.top && my + mac_size.1 <= mac_work.bottom);
+
+        // Windows 1080p (work_top = 0), touch tap lands directly inside banner
+        let win_work = HostGuardWorkRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let win_size = (476, 58);
+        let win_home = (1920 - 476 - 16, 44);
+        let win_tap = (win_home.0 + 240, win_home.1 + 18);
+        let (wx, wy) = compute_host_guard_dodge_pos(win_work, win_home, win_size, win_tap);
+        assert!(!hits(wx, wy, win_size, win_tap), "Windows dodged rect still intersects tap");
+        assert!(wx >= win_work.left && wx + win_size.0 <= win_work.right);
+        assert!(wy >= win_work.top && wy + win_size.1 <= win_work.bottom);
     }
 
     #[test]

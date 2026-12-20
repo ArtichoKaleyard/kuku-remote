@@ -2553,6 +2553,19 @@ async function tryInvokeCloudCommand<T>(
       return { handled: true, value: view as unknown as T };
     }
 
+    case "probe_direct_endpoints": {
+      const addrs = Array.isArray(args.addrs) ? (args.addrs as string[]) : [];
+      return {
+        handled: true,
+        value: addrs.map((addr) => ({
+          addr,
+          reachable: false,
+          rtt_ms: null,
+          error: "browser_unsupported",
+        })) as unknown as T,
+      };
+    }
+
     case "connect_cloud_relay_node": {
       const targetDeviceId = String(args.targetDeviceId ?? "");
       const securityPin =

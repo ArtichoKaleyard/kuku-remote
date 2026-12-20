@@ -4813,6 +4813,7 @@ impl SharedStreamHub {
     fn poll_delayed_encoder_units(
         enc: &mut VideoToolboxH264Encoder,
         rot: u16,
+        cap_seq: u32,
     ) -> Result<Vec<SharedEncodedVideoUnit>, String> {
         let out_codec = enc.wire_codec();
         let mut units = Vec::new();
@@ -4824,7 +4825,7 @@ impl SharedStreamHub {
                 width: out_w,
                 height: out_h,
                 seq: 0,
-                cap_seq: 0,
+                cap_seq,
                 rot,
                 keyframe: is_key,
                 annex_b: Arc::new(annex_b),
@@ -4838,7 +4839,7 @@ impl SharedStreamHub {
                         width: extra_w,
                         height: extra_h,
                         seq: 0,
-                        cap_seq: 0,
+                        cap_seq,
                         rot,
                         keyframe: extra_key,
                         annex_b: Arc::new(extra_b),
@@ -5357,7 +5358,7 @@ impl SharedStreamHub {
                     let t_cap = Instant::now();
                     let Some((w, h, s, rot, rgba)) = b_clone.latest_rgba_frame(&tid_clone) else {
                         if let Some(SharedVideoEncoder::Single(ref mut enc)) = enc_take {
-                            match Self::poll_delayed_encoder_units(enc, 0) {
+                            match Self::poll_delayed_encoder_units(enc, 0, prev_cap_seq) {
                                 Ok(units) if !units.is_empty() => {
                                     return SharedEncodeStepOut {
                                         encoder: enc_take,
@@ -5399,7 +5400,7 @@ impl SharedStreamHub {
                     let mut used_static_refinement = false;
                     if s == prev_cap_seq && !eff_force_kf {
                         if let Some(SharedVideoEncoder::Single(ref mut enc)) = enc_take {
-                            match Self::poll_delayed_encoder_units(enc, rot) {
+                            match Self::poll_delayed_encoder_units(enc, rot, s) {
                                 Ok(units) if !units.is_empty() => {
                                     return SharedEncodeStepOut {
                                         encoder: enc_take,
@@ -9835,15 +9836,28 @@ async fn serve_krp_ws_stream(
                                 if !is_same_cap_refinement {
                                     hg.last_video_sent_ms = now_ms;
                                 }
-                                if (hdr.keyframe || !hg.scheduler.has_ref_frame(hdr.width, hdr.height))
-                                    && hdr.rotation_deg == 0
-                                    && let Some((rw, rh, _rseq, 0, rgba)) =
-                                        backend.lazy_idle_rgba_frame(tid)
-                                    && (rw, rh) == (hdr.width, hdr.height)
+                                let latest_idle_rgba = if hdr.rotation_deg == 0 {
+                                    backend.lazy_idle_rgba_frame(tid).filter(
+                                        |(rw, rh, _, rot, _)| {
+                                            (*rw, *rh) == (hdr.width, hdr.height) && *rot == 0
+                                        },
+                                    )
+                                } else {
+                                    None
+                                };
+                                if (hdr.keyframe
+                                    || !hg.scheduler.has_ref_frame(hdr.width, hdr.height))
+                                    && let Some((_, _, _, _, ref rgba)) = latest_idle_rgba
                                 {
-                                    hg.scheduler.seed_ref_rgba_from_video(
-                                        hdr.width, hdr.height, &rgba, hdr.seq, now_ms,
-                                    );
+                                    if !hg.scheduler.has_ref_frame(hdr.width, hdr.height) {
+                                        hg.scheduler.seed_ref_rgba_from_video(
+                                            hdr.width, hdr.height, rgba, hdr.seq, now_ms,
+                                        );
+                                    } else {
+                                        hg.scheduler.refresh_ref_rgba_only(
+                                            hdr.width, hdr.height, rgba,
+                                        );
+                                    }
                                 }
                                 let mut pending_micro_ext: Option<Vec<u8>> = None;
                                 let mut prefix_opt = if is_same_cap_refinement {
@@ -9854,9 +9868,15 @@ async fn serve_krp_ws_stream(
                                         .or_else(|| {
                                             let taken = tile_patch_slot.preempt_and_taken_epoch();
                                             hg.scheduler.reconcile_staged_idle_batch(taken);
-                                            hg.scheduler.note_motion_video_frame(
+                                            let p = hg.scheduler.note_motion_video_frame(
                                                 hdr.width, hdr.height, hdr.seq, now_ms,
-                                            )
+                                            );
+                                            if let Some((_, _, _, _, ref rgba)) = latest_idle_rgba {
+                                                hg.scheduler.refresh_ref_rgba_only(
+                                                    hdr.width, hdr.height, rgba,
+                                                );
+                                            }
+                                            p
                                         })
                                 } else {
                                     hg.pending_motion_mask
@@ -9867,13 +9887,11 @@ async fn serve_krp_ws_stream(
                                             if !hdr.keyframe
                                                 && hdr.rotation_deg == 0
                                                 && unit.cap_seq > 0
-                                                && hg.scheduler.has_any_sharp_clean_tiles()
                                                 && hg.scheduler.has_ref_frame(hdr.width, hdr.height)
-                                                && let Some((rw, rh, rseq, 0, rgba)) =
-                                                    backend.lazy_idle_rgba_frame(tid)
-                                                && (rw, rh) == (hdr.width, hdr.height)
+                                                && let Some((_, _, rseq, _, ref rgba)) =
+                                                    latest_idle_rgba
                                                 && rseq >= unit.cap_seq
-                                                && rseq <= unit.cap_seq.saturating_add(2)
+                                                && rseq <= unit.cap_seq.saturating_add(24)
                                             {
                                                 let taken = tile_patch_slot.preempt_and_taken_epoch();
                                                 hg.scheduler.reconcile_staged_idle_batch(taken);
@@ -9884,7 +9902,7 @@ async fn serve_krp_ws_stream(
                                                         hdr.width,
                                                         hdr.height,
                                                         kuku_gfx::PixelFormat::Rgba8,
-                                                        &rgba,
+                                                        rgba,
                                                         hdr.seq,
                                                         now_ms,
                                                         55,
@@ -9903,9 +9921,15 @@ async fn serve_krp_ws_stream(
                                         .or_else(|| {
                                             let taken = tile_patch_slot.preempt_and_taken_epoch();
                                             hg.scheduler.reconcile_staged_idle_batch(taken);
-                                            hg.scheduler.note_motion_video_frame(
+                                            let p = hg.scheduler.note_motion_video_frame(
                                                 hdr.width, hdr.height, hdr.seq, now_ms,
-                                            )
+                                            );
+                                            if let Some((_, _, _, _, ref rgba)) = latest_idle_rgba {
+                                                hg.scheduler.refresh_ref_rgba_only(
+                                                    hdr.width, hdr.height, rgba,
+                                                );
+                                            }
+                                            p
                                         })
                                 };
                                 if hdr.keyframe {

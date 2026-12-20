@@ -4282,8 +4282,11 @@ pub fn wake_capture(wake_fps: u32) {
                 && let Some(first_mon) = g.monitor.clone().or_else(|| list_monitors().into_iter().next())
             {
                 let needs_spawn = !g.worker_started;
+                crate::linux::pipewire_capture::reset_portal_silent_restore_backoff();
                 g.monitor = Some(first_mon);
+                g.defer_portal_close = false;
                 g.active = true;
+                LINUX_CAPTURE_ACTIVE.store(true, Ordering::Release);
                 g.worker_started = true;
                 drop(g);
                 if needs_spawn {
@@ -5859,6 +5862,12 @@ fn try_dispatch_via_uinput(
                 };
                 let (abs_x, abs_y) =
                     map_monitor_point_to_uinput_abs(target, outputs, *x_or_dx, *y_or_dy);
+                let (dodge_gx, dodge_gy) =
+                    super::map_pointer_to_monitor(target, *x_or_dx, *y_or_dy);
+                fire_linux_host_guard_dodge_hook(
+                    dodge_gx.round() as i32,
+                    dodge_gy.round() as i32,
+                );
                 let ok = with_uinput_injector(|inj| {
                     if inj.inject_pointer_abs(abs_x, abs_y, cur_btns) {
                         Ok(())
@@ -6077,6 +6086,7 @@ fn try_dispatch_via_xtest(
                 }
                 let px = state.last_abs_x.round() as c_int;
                 let py = state.last_abs_y.round() as c_int;
+                fire_linux_host_guard_dodge_hook(px, py);
                 let (_, had_err) = conn.x11.with_error_trap(|| unsafe {
                     if *relative {
                         if *x_or_dx != 0 || *y_or_dy != 0 {
@@ -6757,6 +6767,11 @@ fn schedule_linux_power_suspend(hibernate: bool) -> Result<String, String> {
             .name("kuku-linux-pwr".into())
             .spawn(move || {
                 std::thread::sleep(Duration::from_millis(800));
+                #[cfg(feature = "role-agent")]
+                crate::agent_host::notify_active_host_power_evict(
+                    "host_power_suspend",
+                    "被控端已进入休眠，远程连接已自动断开",
+                );
                 kuku_remote::cloud::notify_host_power_suspending_and_wait(
                     Duration::from_millis(400),
                 );
@@ -9065,6 +9080,30 @@ pub fn register_privacy_emergency_exit_callback(
     let cell = PRIVACY_EMERGENCY_CALLBACK.get_or_init(|| Mutex::new(None));
     if let Ok(mut g) = cell.lock() {
         *g = Some(cb);
+    }
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_HOST_GUARD_DODGE_HOOK: OnceLock<
+    std::sync::Arc<dyn Fn(i32, i32) + Send + Sync + 'static>,
+> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub fn register_linux_host_guard_dodge_hook(
+    cb: std::sync::Arc<dyn Fn(i32, i32) + Send + Sync + 'static>,
+) {
+    let _ = LINUX_HOST_GUARD_DODGE_HOOK.set(cb);
+}
+
+#[cfg(target_os = "linux")]
+pub fn clear_host_guard_dodge_state() {
+    // Dodge state is cleared synchronously inside `desktop_tray.rs` when repositioning/hiding.
+}
+
+#[cfg(target_os = "linux")]
+fn fire_linux_host_guard_dodge_hook(sx: i32, sy: i32) {
+    if let Some(cb) = LINUX_HOST_GUARD_DODGE_HOOK.get() {
+        cb(sx, sy);
     }
 }
 

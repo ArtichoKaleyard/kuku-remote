@@ -795,18 +795,25 @@ async fn emit_lan_discovery_probe_wave(
             .send_to(DISCOVERY_PROBE_MAGIC, ("127.0.0.1", target_port))
             .await;
 
-        // 1. Explicit hint LAN IPs (survives AP broadcast isolation & multi-VLAN L3 routing)
+        // 1. Explicit hint LAN IPs (survives AP broadcast isolation & multi-VLAN L3 routing).
+        // Overlay/Tailscale IPs (e.g. 100.64.0.0/10) must NOT be sent through sockets pinned to
+        // physical LAN adapters (`phys_socks`), which blackhole overlay traffic; send them via
+        // the OS-routed `wildcard` socket instead (#71).
         for &v4 in unicast_hints {
-            let mut sent_phys = false;
-            for (iface, ps) in phys_socks {
-                if iface_matches_target_v4(iface, v4) {
-                    let _ = ps.send_to(DISCOVERY_PROBE_MAGIC, (v4, target_port)).await;
-                    sent_phys = true;
+            let is_overlay_v4 = is_cgnat_or_sdwan_ipv4(v4)
+                || crate::vault::is_overlay_ip(std::net::IpAddr::V4(v4));
+            if !is_overlay_v4 {
+                let mut sent_phys = false;
+                for (iface, ps) in phys_socks {
+                    if iface_matches_target_v4(iface, v4) {
+                        let _ = ps.send_to(DISCOVERY_PROBE_MAGIC, (v4, target_port)).await;
+                        sent_phys = true;
+                    }
                 }
-            }
-            if !sent_phys {
-                for (_, ps) in phys_socks {
-                    let _ = ps.send_to(DISCOVERY_PROBE_MAGIC, (v4, target_port)).await;
+                if !sent_phys {
+                    for (_, ps) in phys_socks {
+                        let _ = ps.send_to(DISCOVERY_PROBE_MAGIC, (v4, target_port)).await;
+                    }
                 }
             }
             let _ = wildcard
@@ -937,7 +944,7 @@ pub(crate) fn extract_lan_unicast_hint_v4s_with_context(
             && !hint_v4s.contains(&v4)
         {
             hint_v4s.push(v4);
-            if hint_v4s.len() >= 32 {
+            if hint_v4s.len() >= 64 {
                 break;
             }
         }
@@ -1000,8 +1007,20 @@ pub async fn scan_lan_peers_with_hints_excluding_self_with_policy(
     let mut by_host_id: HashMap<String, DiscoveredPeer> = HashMap::new();
     let clamped_ms = timeout_ms.clamp(80, 3_000);
     let mut deadline = Instant::now() + Duration::from_millis(clamped_ms);
+    let has_overlay_hints = allow_overlay
+        && hint_v4s.iter().any(|&v4| {
+            is_cgnat_or_sdwan_ipv4(v4) || crate::vault::is_overlay_ip(std::net::IpAddr::V4(v4))
+        });
     let mut second_wave_at = if clamped_ms >= 110 {
         Some(Instant::now() + Duration::from_millis(55))
+    } else {
+        None
+    };
+    // Cross-LAN Tailscale/WireGuard handshakes woken by wave 1 typically finish in 120–200ms,
+    // dropping wave 2 (55ms) in WireGuard's staging queue; send a 3rd wave at 220ms for overlay
+    // hints so remote-LAN Tailscale peers answer reliably (#71).
+    let mut third_wave_at = if has_overlay_hints && clamped_ms >= 320 {
+        Some(Instant::now() + Duration::from_millis(220))
     } else {
         None
     };
@@ -1026,10 +1045,35 @@ pub async fn scan_lan_peers_with_hints_excluding_self_with_policy(
             )
             .await;
         }
-        let wait_until = match second_wave_at {
-            Some(sw) if sw < deadline => sw,
-            _ => deadline,
-        };
+        if let Some(tw) = third_wave_at
+            && now >= tw
+        {
+            third_wave_at = None;
+            let overlay_only: Vec<std::net::Ipv4Addr> = hint_v4s
+                .iter()
+                .copied()
+                .filter(|&v4| {
+                    is_cgnat_or_sdwan_ipv4(v4)
+                        || crate::vault::is_overlay_ip(std::net::IpAddr::V4(v4))
+                })
+                .collect();
+            for target_port in ports {
+                for &ov in &overlay_only {
+                    let _ = sock.send_to(DISCOVERY_PROBE_MAGIC, (ov, target_port)).await;
+                }
+            }
+        }
+        let mut wait_until = deadline;
+        if let Some(sw) = second_wave_at
+            && sw < wait_until
+        {
+            wait_until = sw;
+        }
+        if let Some(tw) = third_wave_at
+            && tw < wait_until
+        {
+            wait_until = tw;
+        }
         let rem = wait_until.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             continue;
@@ -1048,10 +1092,11 @@ pub async fn scan_lan_peers_with_hints_excluding_self_with_policy(
                         continue;
                     }
                     let connect_addr = SocketAddr::new(src_ip, beacon.krp_port).to_string();
-                    // Prefer non-loopback LAN address when both loopback and LAN reply for the same host_id.
+                    // Prefer non-loopback physical LAN address over loopback or virtual overlay
+                    // (e.g. Tailscale 100.64/10) when multiple paths reply for the same host_id.
                     let replace = by_host_id
                         .get(&beacon.host_id)
-                        .map(|prev| prev.addr.starts_with("127."))
+                        .map(|prev| should_replace_discovered_peer_addr(&prev.addr, src_ip))
                         .unwrap_or(true);
                     if replace {
                         by_host_id.insert(
@@ -1062,10 +1107,12 @@ pub async fn scan_lan_peers_with_hints_excluding_self_with_policy(
                             },
                         );
                     }
-                    // Once a non-loopback remote peer responds, collect stragglers for 450ms instead of dropping slower hosts.
+                    // Once a non-loopback remote peer responds, collect stragglers (longer grace
+                    // when overlay/Tailscale hints exist so cross-LAN DERP replies aren't truncated).
                     if !tightened_after_hit && !src_ip.to_canonical().is_loopback() {
                         tightened_after_hit = true;
-                        deadline = deadline.min(Instant::now() + Duration::from_millis(450));
+                        let grace_ms = if has_overlay_hints { 650 } else { 450 };
+                        deadline = deadline.min(Instant::now() + Duration::from_millis(grace_ms));
                     }
                 }
             }
@@ -1149,7 +1196,8 @@ pub async fn probe_lan_peer_instant(
     let first_hint_v4 = hint_v4s
         .iter()
         .copied()
-        .find(|v4| v4.is_private() || is_cgnat_or_sdwan_ipv4(*v4));
+        .find(|v4| v4.is_private())
+        .or_else(|| hint_v4s.iter().copied().find(|v4| is_cgnat_or_sdwan_ipv4(*v4)));
     let phys_socks = bind_all_physical_lan_probe_udps();
     let ifaces: Vec<PhysicalLanIfaceV4> = phys_socks.iter().map(|(i, _)| *i).collect();
     let arp_neighbors = read_local_arp_lan_neighbors_v4(&ifaces);
@@ -1158,7 +1206,8 @@ pub async fn probe_lan_peer_instant(
     emit_lan_discovery_probe_wave(&sock, &phys_socks, ports, &hint_v4s, &arp_neighbors, true).await;
 
     let clamped_ms = timeout_ms.clamp(20, 600);
-    let deadline = Instant::now() + Duration::from_millis(clamped_ms);
+    let mut deadline = Instant::now() + Duration::from_millis(clamped_ms);
+    let mut overlay_fallback: Option<String> = None;
     let mut second_wave_at = if clamped_ms >= 90 {
         Some(Instant::now() + Duration::from_millis(45))
     } else {
@@ -1206,14 +1255,41 @@ pub async fn probe_lan_peer_instant(
                     } else {
                         src_addr.ip()
                     };
-                    return Some(SocketAddr::new(ip, beacon.krp_port).to_string());
+                    let addr_str = SocketAddr::new(ip, beacon.krp_port).to_string();
+                    if !crate::vault::is_overlay_ip(ip) {
+                        return Some(addr_str);
+                    }
+                    // Warm Tailscale/overlay replies can arrive 1-2ms ahead of physical LAN on
+                    // reconnect; hold briefly (80ms) so physical LAN wins deterministically.
+                    if overlay_fallback.is_none() {
+                        overlay_fallback = Some(addr_str);
+                        deadline = deadline.min(Instant::now() + Duration::from_millis(80));
+                    }
                 }
             }
             Ok(Err(_)) => continue,
             Err(_) => continue,
         }
     }
-    None
+    overlay_fallback
+}
+
+/// Returns `true` when `new_ip` should replace `prev_addr` in LAN peer discovery:
+/// always prefer non-loopback physical LAN over loopback and virtual overlay IPs
+/// (such as Tailscale `100.64.0.0/10` or `fd7a:115c::/32`).
+#[inline]
+pub(crate) fn should_replace_discovered_peer_addr(
+    prev_addr: &str,
+    new_ip: std::net::IpAddr,
+) -> bool {
+    if prev_addr.starts_with("127.") {
+        return true;
+    }
+    let prev_is_overlay = prev_addr
+        .parse::<SocketAddr>()
+        .map(|sa| crate::vault::is_overlay_ip(sa.ip()))
+        .unwrap_or(false);
+    prev_is_overlay && !crate::vault::is_overlay_ip(new_ip)
 }
 
 #[cfg(unix)]
@@ -5389,6 +5465,33 @@ mod tests {
             &[std::net::IpAddr::V4(Ipv4Addr::new(172, 19, 5, 10))],
             true,
             &tun_172_19,
+        ));
+    }
+
+    #[test]
+    fn discovered_peer_prefers_physical_lan_over_overlay_and_loopback() {
+        let lan_ip = std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
+        let tailscale_v4 = std::net::IpAddr::V4(Ipv4Addr::new(100, 78, 1, 2));
+        let tailscale_v6 = std::net::IpAddr::V6("fd7a:115c:a1e0::2".parse().unwrap());
+
+        assert!(should_replace_discovered_peer_addr("127.0.0.1:17582", lan_ip));
+        assert!(should_replace_discovered_peer_addr("100.78.1.2:17582", lan_ip));
+        assert!(should_replace_discovered_peer_addr(
+            "[fd7a:115c:a1e0::2]:17582",
+            lan_ip
+        ));
+        // Overlay must NOT overwrite physical LAN or another overlay
+        assert!(!should_replace_discovered_peer_addr(
+            "192.168.1.20:17582",
+            tailscale_v4
+        ));
+        assert!(!should_replace_discovered_peer_addr(
+            "192.168.1.20:17582",
+            tailscale_v6
+        ));
+        assert!(!should_replace_discovered_peer_addr(
+            "100.78.1.2:17582",
+            tailscale_v6
         ));
     }
 }

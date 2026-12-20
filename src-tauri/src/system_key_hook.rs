@@ -27,10 +27,19 @@ pub(crate) const LLKHF_EXTENDED: u32 = 0x01;
 pub(crate) const LLKHF_LOWER_IL_INJECTED: u32 = 0x02;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) const LLKHF_INJECTED: u32 = 0x10;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const LLKHF_ALTDOWN: u32 = 0x20;
 /// Tagged on KuKu's own Windows `SendInput` keyboard events so `WH_KEYBOARD_LL` skips only
 /// self-loopback while preserving OEM/vendor keyboard filter/remapper `LLKHF_INJECTED` Win keys.
 #[cfg(any(target_os = "windows", test))]
 pub(crate) use kuku_remote_backend::desktop_host::KUKU_SYNTHETIC_WIN_EXTRA_INFO;
+
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+pub(crate) fn is_self_injected_kuku_key(flags: u32, extra_info: usize) -> bool {
+    (flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0
+        && extra_info == KUKU_SYNTHETIC_WIN_EXTRA_INFO
+}
 
 #[cfg(any(target_os = "windows", test))]
 pub(crate) const WM_SYSCOMMAND_MSG: u32 = 0x0112;
@@ -394,6 +403,31 @@ impl WinSystemKeyFilter {
         }
     }
 
+    /// Clears stale unswallowed keys from `held_vks` (e.g. `VK_TAB` left behind after an
+    /// `Alt+Tab` into KuKu Remote whose matching `WM_KEYUP` was dropped by UIPI while the
+    /// DWM Task Switcher held foreground) so future `Alt+Tab` presses are never misclassified
+    /// as auto-repeats and passed through unswallowed.
+    pub(crate) fn reconcile_unswallowed_held_keys<F>(&mut self, mut is_vk_down: F)
+    where
+        F: FnMut(u32) -> bool,
+    {
+        for w in 0..4usize {
+            let mut mask = self.held_vks[w] & !self.swallowed_vks[w];
+            while mask != 0 {
+                let bit = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let vk = (w << 6) | bit;
+                if vk == 0 || vk >= 256 {
+                    continue;
+                }
+                if !is_vk_down(vk as u32) {
+                    Self::clear_bit(&mut self.held_vks, vk);
+                    self.phys_mods &= !modifier_bit_for_vk(vk as u32, 0, 0);
+                }
+            }
+        }
+    }
+
     /// Drains all keys still marked in `swallowed_vks` (for example when the hook is disarmed
     /// while `Alt` or `Win` is held) so synthetic key-up releases can be emitted before reset.
     pub(crate) fn drain_swallowed_releases(&mut self) -> Vec<(&'static str, u8)> {
@@ -518,8 +552,7 @@ impl WinSystemKeyFilter {
         flags: u32,
         extra_info: usize,
     ) -> bool {
-        let is_self_injected = (flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0
-            && extra_info == KUKU_SYNTHETIC_WIN_EXTRA_INFO;
+        let is_self_injected = is_self_injected_kuku_key(flags, extra_info);
         if is_self_injected || vk_code == 0 || vk_code >= 256 {
             return false;
         }
@@ -530,7 +563,10 @@ impl WinSystemKeyFilter {
         if was_held && !was_swallowed {
             return false;
         }
-        let next_mods = self.phys_mods | modifier_bit_for_vk(canon_vk, scan_code, flags);
+        let mut next_mods = self.phys_mods | modifier_bit_for_vk(canon_vk, scan_code, flags);
+        if (flags & LLKHF_ALTDOWN) != 0 && (next_mods & (MOD_LALT | MOD_RALT)) == 0 {
+            next_mods |= MOD_LALT;
+        }
         was_swallowed || Self::is_system_chord(canon_vk, next_mods, self.capture_bare_modifiers)
     }
 
@@ -545,8 +581,7 @@ impl WinSystemKeyFilter {
         is_down: bool,
         stage_focused: bool,
     ) -> (bool, Option<(&'static str, bool, u8)>) {
-        let is_self_injected = (flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0
-            && extra_info == KUKU_SYNTHETIC_WIN_EXTRA_INFO;
+        let is_self_injected = is_self_injected_kuku_key(flags, extra_info);
         if is_self_injected || vk_code == 0 || vk_code >= 256 {
             return (false, None);
         }
@@ -596,13 +631,19 @@ impl WinSystemKeyFilter {
             return (false, None);
         };
 
+        let effective_mods =
+            if (flags & LLKHF_ALTDOWN) != 0 && (next_mods & (MOD_LALT | MOD_RALT)) == 0 {
+                next_mods | MOD_LALT
+            } else {
+                next_mods
+            };
         let should_swallow = was_swallowed
-            || Self::is_system_chord(canon_vk, next_mods, self.capture_bare_modifiers);
+            || Self::is_system_chord(canon_vk, effective_mods, self.capture_bare_modifiers);
 
         self.phys_mods = next_mods;
         if should_swallow {
             Self::set_bit(&mut self.swallowed_vks, vk);
-            (true, Some((code, was_held, self.phys_mods)))
+            (true, Some((code, was_held, effective_mods)))
         } else {
             (false, None)
         }
@@ -623,6 +664,21 @@ pub(crate) fn refresh_reason_code(reason: Option<&str>) -> usize {
 #[inline]
 pub(crate) fn is_hook_liveness_stale(cb_count: u64, last_cb_ms: u64, now_ms: u64) -> bool {
     cb_count == 0 || now_ms.saturating_sub(last_cb_ms) >= 1_500
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+pub(crate) fn should_reconcile_swallowed_on_refresh(
+    reason_code: usize,
+    has_swallowed: bool,
+    cb_count: u64,
+    last_cb_ms: u64,
+    now_ms: u64,
+) -> bool {
+    if !has_swallowed || matches!(reason_code, 3 | 4) {
+        return true;
+    }
+    is_hook_liveness_stale(cb_count, last_cb_ms, now_ms)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1393,6 +1449,7 @@ mod imp {
     static LAST_SWALLOWED_WIN_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_WIN_PASS_DIAG_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_WIN_ORPHAN_UP_DIAG_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_ALT_TAB_PASS_DIAG_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_REARM_DIAG_MS: AtomicU64 = AtomicU64::new(0);
     static LAST_WATCHDOG_REARM_MS: AtomicU64 = AtomicU64::new(0);
     static WATCHDOG_ZERO_DELTA_STREAK: AtomicU32 = AtomicU32::new(0);
@@ -1792,6 +1849,9 @@ mod imp {
     fn sync_unswallowed_os_modifiers(filter: &mut WinSystemKeyFilter) {
         let os_mods = query_async_os_modifiers();
         filter.reconcile_os_modifiers(os_mods);
+        filter.reconcile_unswallowed_held_keys(|vk| unsafe {
+            (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0
+        });
     }
 
     fn emit_key_releases(releases: Vec<(&'static str, u8)>) {
@@ -1849,6 +1909,7 @@ mod imp {
 
         let kb = unsafe { *(l_param as *const KBDLLHOOKSTRUCT) };
         let canon_vk = super::canonical_win_vk(kb.vk_code, kb.scan_code, kb.flags);
+        let is_self_injected = super::is_self_injected_kuku_key(kb.flags, kb.dw_extra_info);
         let fg_hwnd = active_armed_foreground_hwnd();
         if fg_hwnd.is_some() && (kb.flags & crate::system_key_hook::LLKHF_INJECTED) == 0 {
             let os_mods = query_async_os_modifiers();
@@ -1907,33 +1968,57 @@ mod imp {
                     num_lock,
                 }));
             }
-        } else if !swallow && matches!(canon_vk, 0x5B | 0x5C) {
+        } else if !swallow && !is_self_injected {
             let armed_count = ARMED_COUNT.load(Ordering::Acquire);
-            let is_orphan_up = !is_down && fg_hwnd.is_none();
-            if armed_count > 0 && (is_down || is_orphan_up) {
-                let diag_slot = if is_down {
-                    &LAST_WIN_PASS_DIAG_MS
-                } else {
-                    &LAST_WIN_ORPHAN_UP_DIAG_MS
-                };
-                if try_claim_diag_window(diag_slot, now_ms, 2_000)
-                    && let Some(tx) = EMIT_TX.get()
-                {
-                    let raw_fg = unsafe { GetForegroundWindow() } as isize;
-                    let since_swallowed_win_ms = compute_since_swallowed_win_ms(now_ms);
-                    let _ = tx.try_send(HookWorkerMsg::DiagWinPassThrough {
-                        vk: kb.vk_code,
-                        scan: kb.scan_code,
-                        flags: kb.flags,
-                        extra_info: kb.dw_extra_info,
-                        fg_hwnd: raw_fg,
-                        matched_hwnd: fg_hwnd.unwrap_or(0),
-                        armed_count,
-                        cb_count,
-                        is_down,
-                        since_swallowed_win_ms,
-                    });
+            if armed_count > 0 && matches!(canon_vk, 0x5B | 0x5C) {
+                let is_orphan_up = !is_down && fg_hwnd.is_none();
+                if is_down || is_orphan_up {
+                    let diag_slot = if is_down {
+                        &LAST_WIN_PASS_DIAG_MS
+                    } else {
+                        &LAST_WIN_ORPHAN_UP_DIAG_MS
+                    };
+                    if try_claim_diag_window(diag_slot, now_ms, 2_000)
+                        && let Some(tx) = EMIT_TX.get()
+                    {
+                        let raw_fg = unsafe { GetForegroundWindow() } as isize;
+                        let since_swallowed_win_ms = compute_since_swallowed_win_ms(now_ms);
+                        let _ = tx.try_send(HookWorkerMsg::DiagWinPassThrough {
+                            vk: kb.vk_code,
+                            scan: kb.scan_code,
+                            flags: kb.flags,
+                            extra_info: kb.dw_extra_info,
+                            fg_hwnd: raw_fg,
+                            matched_hwnd: fg_hwnd.unwrap_or(0),
+                            armed_count,
+                            cb_count,
+                            is_down,
+                            since_swallowed_win_ms,
+                        });
+                    }
                 }
+            } else if armed_count > 0
+                && is_down
+                && canon_vk == 0x09
+                && ((kb.flags & super::LLKHF_ALTDOWN) != 0
+                    || (query_async_os_modifiers() & (MOD_LALT | MOD_RALT)) != 0)
+                && try_claim_diag_window(&LAST_ALT_TAB_PASS_DIAG_MS, now_ms, 2_000)
+                && let Some(tx) = EMIT_TX.get()
+            {
+                let raw_fg = unsafe { GetForegroundWindow() } as isize;
+                let since_swallowed_win_ms = compute_since_swallowed_win_ms(now_ms);
+                let _ = tx.try_send(HookWorkerMsg::DiagWinPassThrough {
+                    vk: kb.vk_code,
+                    scan: kb.scan_code,
+                    flags: kb.flags,
+                    extra_info: kb.dw_extra_info,
+                    fg_hwnd: raw_fg,
+                    matched_hwnd: fg_hwnd.unwrap_or(0),
+                    armed_count,
+                    cb_count,
+                    is_down,
+                    since_swallowed_win_ms,
+                });
             }
         }
         if !is_down
@@ -2020,11 +2105,12 @@ mod imp {
                                 let is_elevated = crate::desktop_host::is_process_elevated();
                                 let armed_hwnds = format_armed_hwnds_hex();
                                 let phase = if is_down { "down" } else { "orphan_up" };
+                                let key_label = if vk == 0x09 { "Alt+Tab" } else { "Win key" };
                                 kuku_proto::record_diag(
                                     kuku_proto::DiagLevel::Warn,
                                     "input.keyhook",
                                     &format!(
-                                        "WH_KEYBOARD_LL Win key passed through unswallowed phase={phase} vk=0x{vk:02x} scan=0x{scan:02x} flags=0x{flags:02x} extra=0x{extra_info:x} fg=0x{:x} fg_class=\"{fg_class}\" fg_pid={fg_pid} fg_exe=\"{fg_exe}\" self_pid={self_pid} is_elevated={is_elevated} matched=0x{:x} armed={armed_count} armed_hwnds=[{armed_hwnds}] cb_count={cb_count} since_swallowed_win_ms={since_swallowed_win_ms}",
+                                        "WH_KEYBOARD_LL {key_label} passed through unswallowed phase={phase} vk=0x{vk:02x} scan=0x{scan:02x} flags=0x{flags:02x} extra=0x{extra_info:x} fg=0x{:x} fg_class=\"{fg_class}\" fg_pid={fg_pid} fg_exe=\"{fg_exe}\" self_pid={self_pid} is_elevated={is_elevated} matched=0x{:x} armed={armed_count} armed_hwnds=[{armed_hwnds}] cb_count={cb_count} since_swallowed_win_ms={since_swallowed_win_ms}",
                                         fg_hwnd as usize, matched_hwnd as usize
                                     ),
                                 );
@@ -2267,11 +2353,22 @@ mod imp {
                                         LAST_HOOK_INSTALL_MS.load(Ordering::Acquire),
                                     ) >= 300
                                 {
-                                    let releases = filter.reconcile_on_hook_refresh(
-                                        query_async_os_modifiers(),
-                                        |vk| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0,
-                                    );
-                                    emit_key_releases(releases);
+                                    let last_cb_ms = LAST_CALLBACK_MS.load(Ordering::Relaxed);
+                                    if super::should_reconcile_swallowed_on_refresh(
+                                        reason_code,
+                                        filter.has_any_swallowed(),
+                                        cb_count,
+                                        last_cb_ms,
+                                        now_ms,
+                                    ) {
+                                        let releases = filter.reconcile_on_hook_refresh(
+                                            query_async_os_modifiers(),
+                                            |vk| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0,
+                                        );
+                                        emit_key_releases(releases);
+                                    } else {
+                                        sync_unswallowed_os_modifiers(filter);
+                                    }
                                     // Make-before-break: install replacement hook BEFORE unhooking
                                     // the active hook so there is zero unhooked race window and
                                     // transient install failures never leave `active_hook = NULL`.
@@ -4529,6 +4626,98 @@ mod tests {
         assert_eq!(f.process_key(0x3A, 0, false, false, true), (false, None));
         assert!(!f.has_any_swallowed());
         assert_eq!(f.phys_mods, 0);
+    }
+
+    #[test]
+    fn win_stale_unswallowed_tab_from_alt_tab_entry_self_heals_for_next_alt_tab() {
+        let mut f = WinSystemKeyFilter::new();
+        // User enters KuKu Remote via Alt+Tab (initial downs occur while unfocused):
+        assert_eq!(f.process_key(0xA4, 0x38, 0, 0, true, false), (false, None));
+        assert_eq!(
+            f.process_key(0x09, 0x0F, LLKHF_ALTDOWN, 0, true, false),
+            (false, None)
+        );
+        // Simulate UIPI dropping both WM_KEYUPs while DWM Task Switcher owned foreground.
+        // KeyA (0x41) is pressed while unfocused and remains genuinely held, while Alt/Tab are up:
+        assert_eq!(f.process_key(0x41, 0x1E, 0, 0, true, false), (false, None));
+        f.reconcile_os_modifiers(0);
+        f.reconcile_unswallowed_held_keys(|vk| vk == 0x41);
+
+        // Actually-held KeyA stays held (auto-repeat is not lost):
+        assert!(WinSystemKeyFilter::is_bit_set(&f.held_vks, 0x41));
+        assert!(!WinSystemKeyFilter::is_bit_set(&f.held_vks, 0x09));
+        assert!(!WinSystemKeyFilter::is_bit_set(&f.held_vks, 0xA4));
+        assert_eq!(f.phys_mods, 0);
+
+        // Next focused Alt+Tab down/up MUST be swallowed and emitted cleanly!
+        assert_eq!(
+            f.process_key(0xA4, 0x38, 0, 0, true, true),
+            (true, Some(("AltLeft", false, MOD_LALT)))
+        );
+        assert_eq!(
+            f.process_key(0x09, 0x0F, LLKHF_ALTDOWN, 0, true, true),
+            (true, Some(("Tab", false, MOD_LALT)))
+        );
+        assert_eq!(
+            f.process_key(0x09, 0x0F, LLKHF_ALTDOWN, 0, false, true),
+            (true, Some(("Tab", false, MOD_LALT)))
+        );
+        assert_eq!(
+            f.process_key(0xA4, 0x38, 0, 0, false, true),
+            (true, Some(("AltLeft", false, 0)))
+        );
+        assert!(!f.has_any_swallowed());
+        assert_eq!(f.phys_mods, 0);
+    }
+
+    #[test]
+    fn win_llkhf_altdown_swallows_alt_tab_even_if_phys_mods_lost_alt() {
+        let mut f = WinSystemKeyFilter::new();
+        assert_eq!(f.phys_mods, 0);
+        assert!(f.is_system_key_candidate(0x09, 0x0F, LLKHF_ALTDOWN, 0));
+        assert_eq!(
+            f.process_key(0x09, 0x0F, LLKHF_ALTDOWN, 0, true, true),
+            (true, Some(("Tab", false, MOD_LALT)))
+        );
+        // Must NOT leave a phantom MOD_LALT stuck in phys_mods after release!
+        assert_eq!(f.phys_mods, 0);
+        assert_eq!(
+            f.process_key(0x09, 0x0F, LLKHF_ALTDOWN, 0, false, true),
+            (true, Some(("Tab", false, 0)))
+        );
+        assert!(!f.has_any_swallowed());
+        assert_eq!(f.phys_mods, 0);
+    }
+
+    #[test]
+    fn win_routine_fullscreen_refresh_preserves_active_swallowed_alt_while_stale_or_leak_reconciles() {
+        // Nothing swallowed -> always reconcile.
+        assert!(should_reconcile_swallowed_on_refresh(1, false, 10, 1_000, 1_100));
+        assert!(should_reconcile_swallowed_on_refresh(2, false, 10, 1_000, 1_100));
+        // Routine focus (1) / fullscreen (2) refresh while hook is actively alive -> preserve swallowed keys.
+        assert!(!should_reconcile_swallowed_on_refresh(1, true, 10, 1_000, 2_499));
+        assert!(!should_reconcile_swallowed_on_refresh(2, true, 10, 1_000, 2_499));
+        // Hook liveness stale -> reconcile even for focus/fullscreen.
+        assert!(should_reconcile_swallowed_on_refresh(1, true, 10, 1_000, 2_500));
+        assert!(should_reconcile_swallowed_on_refresh(2, true, 0, 0, 100));
+        // Watchdog (3) / leak (4) -> always reconcile.
+        assert!(should_reconcile_swallowed_on_refresh(3, true, 10, 1_000, 1_100));
+        assert!(should_reconcile_swallowed_on_refresh(4, true, 10, 1_000, 1_100));
+    }
+
+    #[test]
+    fn win_self_injected_helper_distinguishes_kuku_sendinput_from_oem() {
+        assert!(is_self_injected_kuku_key(
+            LLKHF_INJECTED,
+            KUKU_SYNTHETIC_WIN_EXTRA_INFO
+        ));
+        assert!(is_self_injected_kuku_key(
+            LLKHF_LOWER_IL_INJECTED,
+            KUKU_SYNTHETIC_WIN_EXTRA_INFO
+        ));
+        assert!(!is_self_injected_kuku_key(LLKHF_INJECTED, 0));
+        assert!(!is_self_injected_kuku_key(0, KUKU_SYNTHETIC_WIN_EXTRA_INFO));
+        assert!(!is_self_injected_kuku_key(0, 0));
     }
 
 }

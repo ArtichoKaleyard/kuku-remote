@@ -2644,6 +2644,7 @@ pub struct KrpRemoteClient {
     connected: Arc<AtomicBool>,
     kicked_by_host: AtomicBool,
     kicked_reason: RwLock<Option<String>>,
+    kicked_reason_code: RwLock<Option<String>>,
     handoff_in_progress: AtomicBool,
     control_events_tx: tokio::sync::broadcast::Sender<KrpRpcMessage>,
     dead_tx: watch::Sender<bool>,
@@ -4246,6 +4247,7 @@ impl KrpRemoteClient {
             connected: Arc::clone(&connected),
             kicked_by_host: AtomicBool::new(false),
             kicked_reason: RwLock::new(None),
+            kicked_reason_code: RwLock::new(None),
             handoff_in_progress: AtomicBool::new(false),
             control_events_tx,
             dead_tx: dead_tx.clone(),
@@ -5448,6 +5450,9 @@ impl KrpRemoteClient {
                                     if let Ok(mut g) = client_reader.kicked_reason.write() {
                                         *g = Some(message.clone());
                                     }
+                                    if let Ok(mut g) = client_reader.kicked_reason_code.write() {
+                                        *g = Some(reason_code.clone());
+                                    }
                                     client_reader.connected.store(false, Ordering::SeqCst);
                                     let _ = client_reader.control_events_tx.send(
                                         KrpRpcMessage::SessionKicked {
@@ -6640,6 +6645,10 @@ impl KrpRemoteClient {
 
     pub fn kicked_by_host_reason(&self) -> Option<String> {
         self.kicked_reason.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn kicked_by_host_reason_code(&self) -> Option<String> {
+        self.kicked_reason_code.read().ok().and_then(|g| g.clone())
     }
 
     pub fn host_app_version(&self) -> Option<String> {

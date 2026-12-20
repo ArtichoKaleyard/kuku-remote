@@ -96,6 +96,19 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
     .trim();
   if (!raw) return t("errors.genericOperationFailed");
 
+  if (raw.startsWith("PINNED_DIRECT_FAILED|")) {
+    const parts = raw.split("|");
+    const addr = parts[1]?.trim() || "";
+    const reason = parts.slice(2).join("|").trim();
+    if (/timeout/i.test(reason)) {
+      return t("errors.pinnedDirectFailedTimeout", { addr });
+    }
+    return t("errors.pinnedDirectFailedUnreachable", {
+      addr,
+      reason: reason || "unreachable",
+    });
+  }
+
   // 1. Authentication, Cooldown & Manual Approval
   if (/AGENT_ONLY_MODE_LOCKED|agent_only_mode_locked/i.test(raw)) {
     return t("errors.agentOnlyModeLocked");

@@ -245,6 +245,57 @@ pub fn render_mesh_device_row(
                         .disabled(true);
                 }
                 DeviceStatus::OnlineReady => {
+                    let route_override = state.device_route_overrides.get(&node.device_id).copied();
+                    let is_force_relay =
+                        route_override == Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay);
+                    let pinned_addr = state.preferred_endpoints.get(&node.device_id).cloned();
+                    let candidates = state.collect_device_endpoints(&node, None);
+                    let default_port = if node.krp_port > 0 {
+                        node.krp_port
+                    } else {
+                        kuku_proto::DEFAULT_KRP_PORT
+                    };
+                    let route_btn_label = if is_force_relay {
+                        lang.pick("中继", "Relay").to_owned()
+                    } else if let Some(ref p) = pinned_addr {
+                        p.strip_suffix(&format!(":{default_port}"))
+                            .unwrap_or(p.as_str())
+                            .to_owned()
+                    } else {
+                        lang.pick("线路", "Route").to_owned()
+                    };
+                    let route_btn = ui
+                        .button(&route_btn_label)
+                        .icon(IconName::Globe)
+                        .outline()
+                        .small()
+                        .tooltip(lang.pick(
+                            "探测并切换连接 IP / 线路（默认自动探测最优）",
+                            "Probe & switch connection IP / route (Auto optimal by default)",
+                        ))
+                        .response();
+                    if route_btn.clicked() && !candidates.is_empty() {
+                        let addrs = candidates.iter().map(|c| c.addr.clone()).collect();
+                        state.probe_device_endpoints(node.device_id.clone(), addrs, default_port);
+                    }
+                    let probing = state.endpoint_probing.contains(&node.device_id);
+                    let probe_results = state.endpoint_probes.get(&node.device_id).cloned().unwrap_or_default();
+                    let _ = ui.popover(&route_btn).w(330).children(|ui| {
+                        render_endpoint_popover_body(
+                            state,
+                            &node,
+                            &candidates,
+                            &probe_results,
+                            probing,
+                            default_port,
+                            pinned_addr.as_deref(),
+                            is_force_relay,
+                            false,
+                            None,
+                            ui,
+                        );
+                    });
+
                     if ui
                         .button(lang.pick("连接控制", "Connect"))
                         .icon(IconName::Play)
@@ -516,6 +567,165 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     let theme = ui.theme();
 
     ui.column().w_fill().gap(14).children(|ui| {
+        // Inline Failure / Timeout Switch-IP Retry Card (Option 1a)
+        if let Some(ctx) = state.failed_connect_ctx.clone() {
+            let candidates = state.collect_device_endpoints(&ctx.node, None);
+            let default_port = if ctx.node.krp_port > 0 {
+                ctx.node.krp_port
+            } else {
+                kuku_proto::DEFAULT_KRP_PORT
+            };
+            let probing = state.endpoint_probing.contains(&ctx.node.device_id);
+            let probes = state
+                .endpoint_probes
+                .get(&ctx.node.device_id)
+                .cloned()
+                .unwrap_or_default();
+            let mut dismiss = false;
+            ui.card().w_fill().children(|ui| {
+                ui.column().w_fill().gap(8).children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.icon(IconName::Warning)
+                            .size(18)
+                            .text_color(Color::hex(0xf59e0b));
+                        ui.heading(if ctx.failed_pinned_addr.is_some() {
+                            if lang == Lang::Zh {
+                                format!("指定地址连接「{}」失败", ctx.node.display_name)
+                            } else {
+                                format!("Pinned address failed for {}", ctx.node.display_name)
+                            }
+                        } else if lang == Lang::Zh {
+                            format!("连接「{}」失败 — 换条线路试试", ctx.node.display_name)
+                        } else {
+                            format!("Failed to connect to {} — Try another route", ctx.node.display_name)
+                        });
+                        ui.spacer();
+                        if ui
+                            .button(lang.pick("测速", "Probe"))
+                            .icon(IconName::Refresh)
+                            .outline()
+                            .small()
+                            .loading(probing)
+                            .clicked()
+                        {
+                            let addrs = candidates.iter().map(|c| c.addr.clone()).collect();
+                            state.probe_device_endpoints(
+                                ctx.node.device_id.clone(),
+                                addrs,
+                                default_port,
+                            );
+                        }
+                        if ui
+                            .button(lang.pick("关闭", "Dismiss"))
+                            .icon(IconName::Close)
+                            .icon_only()
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            dismiss = true;
+                        }
+                    });
+                    ui.text(&ctx.error).text_sm().muted();
+                    ui.row().w_fill().gap(6).flex_wrap().items_center().children(|ui| {
+                        if ctx.failed_pinned_addr.is_some() {
+                            if ui
+                                .button(lang.pick(
+                                    "一键切回自动探测最优并重试",
+                                    "Switch back to Auto Optimal & Retry",
+                                ))
+                                .icon(IconName::Refresh)
+                                .primary()
+                                .small()
+                                .disabled(connecting)
+                                .clicked()
+                            {
+                                state.set_preferred_endpoint(&ctx.node.device_id, None);
+                                state.set_device_route_override(&ctx.node.device_id, None);
+                                state.failed_connect_ctx = None;
+                                state.connect_mesh_node_with_options(
+                                    ctx.node.clone(),
+                                    Some(None),
+                                    Some(None),
+                                );
+                            }
+                        } else if ui
+                            .button(lang.pick("自动探测重试", "Retry Auto Optimal"))
+                            .primary()
+                            .small()
+                            .disabled(connecting)
+                            .clicked()
+                        {
+                            state.failed_connect_ctx = None;
+                            state.connect_mesh_node_with_options(
+                                ctx.node.clone(),
+                                Some(None),
+                                Some(None),
+                            );
+                        }
+
+                        if ui
+                            .button(lang.pick("强制中继重试", "Retry via Relay"))
+                            .outline()
+                            .small()
+                            .disabled(connecting)
+                            .clicked()
+                        {
+                            state.failed_connect_ctx = None;
+                            state.connect_mesh_node_with_options(
+                                ctx.node.clone(),
+                                Some(Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay)),
+                                Some(None),
+                            );
+                        }
+                    });
+                    if !candidates.is_empty() {
+                        ui.row().w_fill().gap(6).flex_wrap().children(|ui| {
+                            for cand in &candidates {
+                                let probe = probes
+                                    .iter()
+                                    .find(|p| p.addr.eq_ignore_ascii_case(&cand.addr));
+                                let rtt_suffix = if probing && probe.is_none() {
+                                    " …".to_owned()
+                                } else if let Some(p) = probe {
+                                    if p.reachable {
+                                        format!(" · {}ms", p.rtt_ms.unwrap_or(1))
+                                    } else {
+                                        lang.pick(" · 超时", " · timeout").to_owned()
+                                    }
+                                } else {
+                                    String::new()
+                                };
+                                let label = format!(
+                                    "[{}] {}{}",
+                                    cand.kind_label, cand.display_addr, rtt_suffix
+                                );
+                                if ui
+                                    .button(&label)
+                                    .outline()
+                                    .small()
+                                    .disabled(connecting)
+                                    .clicked()
+                                {
+                                    state.failed_connect_ctx = None;
+                                    state.connect_mesh_node_with_options(
+                                        ctx.node.clone(),
+                                        Some(Some(
+                                            kuku_remote::p2p_config::ConnectionRouteMode::P2pFirst,
+                                        )),
+                                        Some(Some(cand.addr.clone())),
+                                    );
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+            if dismiss {
+                state.failed_connect_ctx = None;
+            }
+        }
+
         // Card 1: Quick Remote Connect (Direct IP:Port or Self-Hosted Relay Peer Code)
         ui.card().w_fill().children(|ui| {
             ui.column().w_fill().gap(10).children(|ui| {
@@ -1222,8 +1432,190 @@ struct HudBarActions {
     create_virtual_display: Option<(u32, u32, u32, bool)>,
     remove_virtual_display: Option<String>,
     display_popover_open: bool,
+    switch_route: Option<(Option<kuku_remote::p2p_config::ConnectionRouteMode>, Option<String>)>,
     disconnect_now: bool,
     toggle_fullscreen: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_endpoint_popover_body(
+    state: &mut LiteAppState,
+    node: &MeshNodeSummary,
+    candidates: &[crate::state::LiteEndpointCandidate],
+    probes: &[kuku_remote::DirectEndpointProbeResult],
+    probing: bool,
+    default_port: u16,
+    pinned_addr: Option<&str>,
+    is_force_relay: bool,
+    in_session: bool,
+    mut hud_out: Option<&mut HudBarActions>,
+    ui: &mut Ui<'_>,
+) {
+    let lang = state.lang;
+    let is_auto = !is_force_relay && pinned_addr.is_none();
+    ui.column().w_fill().gap(6).children(|ui| {
+        ui.row().w_fill().gap(6).items_center().children(|ui| {
+            ui.text(lang.pick("选择连接线路 / IP", "Choose Route / IP"))
+                .font_semibold();
+            ui.spacer();
+            if !candidates.is_empty()
+                && ui
+                    .button(lang.pick("测速", "Probe"))
+                    .icon(IconName::Refresh)
+                    .outline()
+                    .small()
+                    .loading(probing)
+                    .clicked()
+            {
+                let addrs = candidates.iter().map(|c| c.addr.clone()).collect();
+                state.probe_device_endpoints(node.device_id.clone(), addrs, default_port);
+            }
+        });
+
+        let auto_btn = ui
+            .button(lang.pick("自动探测最优", "Auto Optimal"))
+            .small()
+            .w_fill();
+        let auto_resp = if is_auto {
+            auto_btn.primary()
+        } else {
+            auto_btn.outline()
+        };
+        if auto_resp.clicked() {
+            state.set_preferred_endpoint(&node.device_id, None);
+            state.set_device_route_override(&node.device_id, None);
+            if let Some(ref mut out) = hud_out {
+                out.switch_route = Some((None, None));
+            } else {
+                state.toast(
+                    lang.pick("已恢复自动探测最优线路", "Reset to Auto Optimal"),
+                    false,
+                );
+            }
+        }
+
+        if !candidates.is_empty() {
+            ui.scroll().w_fill().max_h(170).children(|ui| {
+                ui.column().w_fill().gap(4).children(|ui| {
+                    for cand in candidates {
+                        let is_selected = !is_force_relay
+                            && pinned_addr.is_some_and(|p| p.eq_ignore_ascii_case(&cand.addr));
+                        let probe = probes
+                            .iter()
+                            .find(|p| p.addr.eq_ignore_ascii_case(&cand.addr));
+                        let rtt_suffix = if probing && probe.is_none() {
+                            " · …".to_owned()
+                        } else if let Some(p) = probe {
+                            if p.reachable {
+                                format!(" · {} ms", p.rtt_ms.unwrap_or(1))
+                            } else {
+                                lang.pick(" · 超时", " · timeout").to_owned()
+                            }
+                        } else {
+                            String::new()
+                        };
+                        let active_tag = if cand.is_active {
+                            lang.pick(" · 当前", " · Active")
+                        } else {
+                            ""
+                        };
+                        let label = format!(
+                            "[{}] {}{}{}",
+                            cand.kind_label, cand.display_addr, active_tag, rtt_suffix
+                        );
+                        let btn = ui.button(&label).small().w_fill();
+                        let resp = if is_selected {
+                            btn.primary()
+                        } else {
+                            btn.outline()
+                        };
+                        if resp.clicked() {
+                            state.set_preferred_endpoint(&node.device_id, Some(cand.addr.clone()));
+                            if let Some(ref mut out) = hud_out {
+                                out.switch_route = Some((
+                                    Some(kuku_remote::p2p_config::ConnectionRouteMode::P2pFirst),
+                                    Some(cand.addr.clone()),
+                                ));
+                            } else {
+                                state.toast(
+                                    if lang == Lang::Zh {
+                                        format!("已设为优先直连：{}", cand.display_addr)
+                                    } else {
+                                        format!("Pinned endpoint: {}", cand.display_addr)
+                                    },
+                                    false,
+                                );
+                            }
+                        }
+                    }
+                });
+            });
+        }
+
+        let relay_btn = ui
+            .button(lang.pick("强制走中继", "Force Relay"))
+            .small()
+            .w_fill();
+        let relay_resp = if is_force_relay {
+            relay_btn.primary()
+        } else {
+            relay_btn.outline()
+        };
+        if relay_resp.clicked() {
+            state.set_device_route_override(
+                &node.device_id,
+                Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay),
+            );
+            if let Some(ref mut out) = hud_out {
+                out.switch_route = Some((
+                    Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay),
+                    None,
+                ));
+            } else {
+                state.toast(
+                    lang.pick("已设为强制走中继", "Set to Force Relay"),
+                    false,
+                );
+            }
+        }
+
+        if !in_session {
+            ui.separator();
+            ui.row().w_fill().gap(4).items_center().children(|ui| {
+                ui.text_input(&mut state.custom_endpoint_draft)
+                    .placeholder(lang.pick("输入 IP 或 IP:端口", "IP or IP:port"))
+                    .w_fill();
+                if ui
+                    .button(lang.pick("使用", "Use"))
+                    .outline()
+                    .small()
+                    .disabled(state.custom_endpoint_draft.trim().is_empty())
+                    .clicked()
+                {
+                    if let Some(norm) = kuku_remote::normalize_pinned_direct_addr(
+                        &state.custom_endpoint_draft,
+                        default_port,
+                    ) {
+                        state.custom_endpoint_draft.clear();
+                        state.set_preferred_endpoint(&node.device_id, Some(norm.clone()));
+                        state.toast(
+                            if lang == Lang::Zh {
+                                format!("已设为优先直连：{norm}")
+                            } else {
+                                format!("Pinned endpoint: {norm}")
+                            },
+                            false,
+                        );
+                    } else {
+                        state.toast(
+                            lang.pick("地址格式无效", "Invalid endpoint address"),
+                            true,
+                        );
+                    }
+                }
+            });
+        }
+    });
 }
 
 pub(crate) fn hud_hover_hide_y(measured_bottom_px: Option<f32>) -> f32 {
@@ -1276,6 +1668,59 @@ fn render_hud_bar(
                 _ => session.transport_label(),
             };
             ui.badge(transport).success();
+            if let Some(src_node) = session.source_node.clone() {
+                let candidates = state.collect_device_endpoints(&src_node, Some(&session.addr));
+                let default_port = if src_node.krp_port > 0 {
+                    src_node.krp_port
+                } else {
+                    kuku_proto::DEFAULT_KRP_PORT
+                };
+                let pinned_addr = state.preferred_endpoints.get(&src_node.device_id).cloned();
+                let is_force_relay = state.device_route_overrides.get(&src_node.device_id).copied()
+                    == Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay);
+                let probing = state.endpoint_probing.contains(&src_node.device_id);
+                let probes = state
+                    .endpoint_probes
+                    .get(&src_node.device_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let route_btn = ui
+                    .button(lang.pick("换线", "Switch IP"))
+                    .icon(IconName::Globe)
+                    .outline()
+                    .small()
+                    .tooltip(lang.pick(
+                        "探测并热切换连接 IP / 中继",
+                        "Probe & hot-switch connection IP / relay",
+                    ))
+                    .response();
+                if route_btn.clicked() && !candidates.is_empty() {
+                    let addrs = candidates.iter().map(|c| c.addr.clone()).collect();
+                    state.probe_device_endpoints(src_node.device_id.clone(), addrs, default_port);
+                }
+                if ui
+                    .popover(&route_btn)
+                    .w(330)
+                    .children(|ui| {
+                        render_endpoint_popover_body(
+                            state,
+                            &src_node,
+                            &candidates,
+                            &probes,
+                            probing,
+                            default_port,
+                            pinned_addr.as_deref(),
+                            is_force_relay,
+                            true,
+                            Some(out),
+                            ui,
+                        );
+                    })
+                    .is_some()
+                {
+                    out.display_popover_open = true;
+                }
+            }
             match session.client.effective_encryption_mode {
                 kuku_proto::DirectCipherMode::Full => {
                     ui.badge(lang.pick("完全加密", "Full E2EE")).primary();
@@ -1988,6 +2433,7 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         create_virtual_display: None,
         remove_virtual_display: None,
         display_popover_open: false,
+        switch_route: None,
         disconnect_now: false,
         toggle_fullscreen: false,
     };
@@ -2310,6 +2756,18 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 ui_port.wake();
             }
         });
+    }
+
+    if let Some((next_route, next_pinned)) = hud_out.switch_route.take()
+        && let Some(src_node) = session.source_node.clone()
+    {
+        session.shutdown();
+        state.toast(
+            lang.pick("正在切换连接线路…", "Switching connection route…"),
+            false,
+        );
+        state.connect_mesh_node_with_options(src_node, Some(next_route), Some(next_pinned));
+        return;
     }
 
     if hud_out.disconnect_now {

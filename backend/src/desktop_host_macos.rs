@@ -254,9 +254,12 @@ unsafe extern "C" {
     fn kuku_macos_install_power_sleep_observer(
         on_suspend: extern "C" fn(),
         on_resume: extern "C" fn(),
+        on_poweroff: extern "C" fn(),
     );
     fn kuku_macos_wake_display() -> i32;
     fn kuku_macos_set_controller_app_nap_disabled(active: i32);
+    fn kuku_macos_dodge_host_guard_for_remote_point(gx: f64, gy: f64);
+    fn kuku_macos_clear_host_guard_dodge_state();
     fn kuku_macos_trigger_dock_action(kind: i32) -> i32;
     fn kuku_macos_post_media_key(nx_key_type: i32, is_down: i32);
     fn kuku_macos_post_trackpad_gesture(
@@ -2020,6 +2023,11 @@ pub fn restore_all_display_resolutions() {
 pub fn init_process_dpi_awareness() {}
 
 extern "C" fn macos_power_will_sleep_cb() {
+    #[cfg(feature = "role-agent")]
+    crate::agent_host::notify_active_host_power_evict(
+        "host_power_suspend",
+        "被控端已进入休眠，远程连接已自动断开",
+    );
     kuku_remote::cloud::notify_host_power_suspending_and_wait(
         std::time::Duration::from_millis(400),
     );
@@ -2029,12 +2037,29 @@ extern "C" fn macos_power_did_wake_cb() {
     kuku_remote::cloud::set_host_power_suspended(false);
 }
 
+extern "C" fn macos_power_will_poweroff_cb() {
+    #[cfg(feature = "role-agent")]
+    if !crate::agent_host::is_host_reboot_in_progress() {
+        crate::agent_host::notify_active_host_power_evict(
+            "host_power_shutdown",
+            "被控端正在关机，远程连接已自动断开",
+        );
+    }
+    kuku_remote::cloud::notify_host_power_suspending_and_wait(
+        std::time::Duration::from_millis(400),
+    );
+}
+
 pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
     if cfg!(test) {
         return;
     }
     unsafe {
-        kuku_macos_install_power_sleep_observer(macos_power_will_sleep_cb, macos_power_did_wake_cb);
+        kuku_macos_install_power_sleep_observer(
+            macos_power_will_sleep_cb,
+            macos_power_did_wake_cb,
+            macos_power_will_poweroff_cb,
+        );
     }
     if kuku_remote::cloud::is_host_power_suspended() {
         unsafe {
@@ -4068,6 +4093,14 @@ fn unobscure_cursor_after_keystroke_if_captured(
     );
 }
 
+pub fn clear_host_guard_dodge_state() {
+    if !cfg!(test) {
+        unsafe {
+            kuku_macos_clear_host_guard_dodge_state();
+        }
+    }
+}
+
 pub fn dispatch_input(
     monitor: &DesktopMonitorInfo,
     state: &mut DesktopInputState,
@@ -4134,6 +4167,11 @@ pub fn dispatch_input(
             );
             if *relative && (*x_or_dx != 0 || *y_or_dy != 0) {
                 state.last_rel_move_ms = now_ms;
+            }
+            if !cfg!(test) {
+                unsafe {
+                    kuku_macos_dodge_host_guard_for_remote_point(gx, gy);
+                }
             }
             let pt = CGPoint { x: gx, y: gy };
             let prev = state.last_buttons;
@@ -4281,6 +4319,7 @@ pub fn dispatch_input(
                 let (gx, gy) = resolve_macos_cursor_point(monitor, state);
                 let flags = modifiers_to_cg_flags(state.held_modifier_mask);
                 unsafe {
+                    kuku_macos_dodge_host_guard_for_remote_point(gx, gy);
                     let ev = with_private_cg_event_source(|src| {
                         CGEventCreateScrollWheelEvent2(
                             src,
@@ -4373,6 +4412,7 @@ pub fn dispatch_input(
                         let (gx, gy) = resolve_macos_cursor_point(monitor, state);
                         let cg_flags = modifiers_to_cg_flags(state.held_modifier_mask);
                         unsafe {
+                            kuku_macos_dodge_host_guard_for_remote_point(gx, gy);
                             kuku_macos_post_trackpad_gesture(
                                 *kind as u8,
                                 *phase as u8,
@@ -5555,6 +5595,11 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                         .name("kuku-mac-sleep".into())
                         .spawn(|| {
                             std::thread::sleep(std::time::Duration::from_millis(800));
+                            #[cfg(feature = "role-agent")]
+                            crate::agent_host::notify_active_host_power_evict(
+                                "host_power_suspend",
+                                "被控端已进入休眠，远程连接已自动断开",
+                            );
                             kuku_remote::cloud::notify_host_power_suspending_and_wait(
                                 std::time::Duration::from_millis(400),
                             );

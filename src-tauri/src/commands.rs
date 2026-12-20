@@ -1365,6 +1365,7 @@ pub async fn smart_connect_mesh_node(
     allow_official_relay_fallback: Option<bool>,
     route_mode_override: Option<String>,
     relay_transport_override: Option<String>,
+    preferred_direct_addr: Option<String>,
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
@@ -1381,9 +1382,27 @@ pub async fn smart_connect_mesh_node(
         allow_official_relay_fallback,
         route_mode_override,
         relay_transport_override,
+        preferred_direct_addr,
         state,
         app,
     ))
+    .await
+}
+
+#[tauri::command]
+pub async fn probe_direct_endpoints(
+    addrs: Vec<String>,
+    default_port: Option<u16>,
+    timeout_ms: Option<u64>,
+) -> Result<Vec<kuku_remote::DirectEndpointProbeResult>, String> {
+    Box::pin(async move {
+        Ok(kuku_remote::probe_direct_endpoints(
+            addrs,
+            default_port.unwrap_or(kuku_proto::DEFAULT_KRP_PORT),
+            timeout_ms.unwrap_or(1200),
+        )
+        .await)
+    })
     .await
 }
 
@@ -1398,6 +1417,7 @@ async fn smart_connect_mesh_node_inner(
     allow_official_relay_fallback: Option<bool>,
     route_mode_override: Option<String>,
     relay_transport_override: Option<String>,
+    preferred_direct_addr: Option<String>,
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
@@ -1593,15 +1613,49 @@ async fn smart_connect_mesh_node_inner(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("inherit"))
         .map(kuku_remote::p2p_config::RelayTransportMode::parse);
+    let clean_pinned_addr = if route_ov == Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay) {
+        None
+    } else {
+        preferred_direct_addr
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    if let Some(ref addr) = clean_pinned_addr {
+        explicit_custom_addrs.push(addr.clone());
+    }
     let connect_res = {
         #[cfg(feature = "cloud")]
-        let primary_res = kuku_remote::with_explicit_custom_direct_addrs(
-            explicit_custom_addrs.clone(),
+        let primary_res = kuku_remote::with_pinned_direct_addr(
+            clean_pinned_addr.clone(),
+            kuku_remote::with_explicit_custom_direct_addrs(
+                explicit_custom_addrs.clone(),
+                kuku_remote::with_auto_reconnect_connect(
+                    is_auto,
+                    core_smart_connect_with_options(
+                        cloud_client.as_ref(),
+                        effective_token,
+                        effective_uid.as_deref(),
+                        &state.device_id,
+                        &local_client_name,
+                        current_os_label(),
+                        &effective_node,
+                        clean_pin.clone(),
+                        chosen_sh.as_ref(),
+                        preferred_official_node_id.as_deref(),
+                        allow_official_relay_fallback.unwrap_or(false),
+                        route_ov,
+                        relay_transport_ov,
+                    ),
+                ),
+            ),
+        )
+        .await;
+        #[cfg(not(feature = "cloud"))]
+        let primary_res = kuku_remote::with_pinned_direct_addr(
+            clean_pinned_addr.clone(),
             kuku_remote::with_auto_reconnect_connect(
                 is_auto,
-                core_smart_connect_with_options(
-                    cloud_client.as_ref(),
-                    effective_token,
+                smart_connect_local_peer(
                     effective_uid.as_deref(),
                     &state.device_id,
                     &local_client_name,
@@ -1609,27 +1663,9 @@ async fn smart_connect_mesh_node_inner(
                     &effective_node,
                     clean_pin.clone(),
                     chosen_sh.as_ref(),
-                    preferred_official_node_id.as_deref(),
-                    allow_official_relay_fallback.unwrap_or(false),
                     route_ov,
                     relay_transport_ov,
                 ),
-            ),
-        )
-        .await;
-        #[cfg(not(feature = "cloud"))]
-        let primary_res = kuku_remote::with_auto_reconnect_connect(
-            is_auto,
-            smart_connect_local_peer(
-                effective_uid.as_deref(),
-                &state.device_id,
-                &local_client_name,
-                current_os_label(),
-                &effective_node,
-                clean_pin.clone(),
-                chosen_sh.as_ref(),
-                route_ov,
-                relay_transport_ov,
             ),
         )
         .await;
@@ -1642,7 +1678,8 @@ async fn smart_connect_mesh_node_inner(
                     && !err.contains("pin_or_token_required")
                     && !err.contains("AUTH_HOST_KEY_MISMATCH")
                     && !err.contains("self_connection_forbidden")
-                    && !err.contains("SELF_HOSTED_FALLBACK_CONSENT") =>
+                    && !err.contains("SELF_HOSTED_FALLBACK_CONSENT")
+                    && !err.contains(kuku_remote::PINNED_DIRECT_FAILED_PREFIX) =>
             {
                 kuku_remote::with_auto_reconnect_connect(
                     is_auto,
@@ -2786,7 +2823,7 @@ pub fn remove_saved_bookmark(
 }
 
 pub(crate) fn evict_kicked_remote_hosts(state: &RemoteAppState, app: &AppHandle) {
-    let mut kicked: Vec<(String, String)> = Vec::new();
+    let mut kicked: Vec<(String, String, String)> = Vec::new();
     let mut dropped: Vec<String> = Vec::new();
     let mut handoff_dropped: Vec<Arc<KrpRemoteClient>> = Vec::new();
     if let Ok(mut map) = state.clients.lock() {
@@ -2800,7 +2837,8 @@ pub(crate) fn evict_kicked_remote_hosts(state: &RemoteAppState, app: &AppHandle)
                 let reason = c
                     .kicked_by_host_reason()
                     .unwrap_or_else(|| "被控端用户已主动断开本次远程连接".to_owned());
-                kicked.push((c.host_id.clone(), reason));
+                let reason_code = c.kicked_by_host_reason_code().unwrap_or_default();
+                kicked.push((c.host_id.clone(), reason, reason_code));
                 false
             } else if !c.is_connected() {
                 dropped.push(c.host_id.clone());
@@ -2823,7 +2861,7 @@ pub(crate) fn evict_kicked_remote_hosts(state: &RemoteAppState, app: &AppHandle)
             serde_json::json!({ "host_id": hid }),
         );
     }
-    for (hid, reason) in kicked {
+    for (hid, reason, reason_code) in kicked {
         state.record_recently_kicked_host(&hid, &reason);
         state.clear_silent_upgrade_backoff(&hid);
         state.remove_authorized_session_lease(&hid);
@@ -2837,7 +2875,7 @@ pub(crate) fn evict_kicked_remote_hosts(state: &RemoteAppState, app: &AppHandle)
         crate::desktop_tray::show_main_window(app, Some("devices"));
         let _ = app.emit(
             "remote-host-kicked-by-peer",
-            serde_json::json!({ "host_id": hid, "reason": reason }),
+            serde_json::json!({ "host_id": hid, "reason": reason, "reason_code": reason_code }),
         );
     }
 }
@@ -12878,6 +12916,13 @@ mod ipc_stack_budget_tests {
         std::mem::size_of::<R>()
     }
 
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn ret_sz_12<A1, A2, A3, A4, A5, A6, A7, A8, A9, A10, A11, A12, R>(
+        _: fn(A1, A2, A3, A4, A5, A6, A7, A8, A9, A10, A11, A12) -> R,
+    ) -> usize {
+        std::mem::size_of::<R>()
+    }
+
     /// Android's `Ipc.kt` dispatches `Rust.ipc(...)` on a 1 MiB JVM `Executors.newSingleThreadExecutor()`
     /// thread (~800 KiB usable native stack above ART guard pages) and passes the command `Future`
     /// by value across 4 stack frames (`generate_handler!` -> `respond_async_serialized` ->
@@ -12889,7 +12934,11 @@ mod ipc_stack_budget_tests {
         let checks: &[(&str, usize)] = &[
             (
                 "smart_connect_mesh_node",
-                ret_sz_11::<_, _, _, _, _, _, _, _, _, St, AppHandle, _>(smart_connect_mesh_node),
+                ret_sz_12::<_, _, _, _, _, _, _, _, _, _, St, AppHandle, _>(smart_connect_mesh_node),
+            ),
+            (
+                "probe_direct_endpoints",
+                ret_sz_3::<_, _, _, _>(probe_direct_endpoints),
             ),
             (
                 "connect_remote_host",

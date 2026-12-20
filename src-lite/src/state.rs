@@ -1,6 +1,6 @@
 //! Application state, bilingual localization helpers, and `UiPort` adapter for `kuku-remote-lite`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,6 +64,108 @@ pub enum Tab {
     Service,
 }
 
+#[derive(Debug, Clone)]
+pub struct LiteEndpointCandidate {
+    pub addr: String,
+    pub display_addr: String,
+    pub kind_label: &'static str,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FailedConnectContext {
+    pub node: MeshNodeSummary,
+    pub error: String,
+    pub failed_pinned_addr: Option<String>,
+}
+
+const LITE_DEVICE_ENDPOINTS_FILE: &str = "lite_device_endpoints.json";
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct PersistedLiteEndpointPrefs {
+    #[serde(default)]
+    preferred_endpoints: HashMap<String, String>,
+    #[serde(default)]
+    route_overrides: HashMap<String, String>,
+}
+
+fn load_lite_endpoint_prefs(data_dir: &Path) -> (HashMap<String, String>, HashMap<String, kuku_remote::p2p_config::ConnectionRouteMode>) {
+    let path = data_dir.join(LITE_DEVICE_ENDPOINTS_FILE);
+    let Ok(bytes) = std::fs::read(path) else {
+        return (HashMap::new(), HashMap::new());
+    };
+    let Ok(parsed) = serde_json::from_slice::<PersistedLiteEndpointPrefs>(&bytes) else {
+        return (HashMap::new(), HashMap::new());
+    };
+    let routes = parsed
+        .route_overrides
+        .into_iter()
+        .map(|(k, v)| (k, kuku_remote::p2p_config::ConnectionRouteMode::parse(&v)))
+        .collect();
+    (parsed.preferred_endpoints, routes)
+}
+
+fn save_lite_endpoint_prefs(
+    data_dir: &Path,
+    preferred_endpoints: &HashMap<String, String>,
+    route_overrides: &HashMap<String, kuku_remote::p2p_config::ConnectionRouteMode>,
+) {
+    let payload = PersistedLiteEndpointPrefs {
+        preferred_endpoints: preferred_endpoints.clone(),
+        route_overrides: route_overrides
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_str().to_owned()))
+            .collect(),
+    };
+    if let Ok(json) = serde_json::to_vec_pretty(&payload) {
+        let _ = std::fs::create_dir_all(data_dir);
+        let _ = std::fs::write(data_dir.join(LITE_DEVICE_ENDPOINTS_FILE), json);
+    }
+}
+
+pub fn is_switchable_lite_connect_error(err: &str) -> bool {
+    if err.starts_with(kuku_remote::PINNED_DIRECT_FAILED_PREFIX) {
+        return true;
+    }
+    if err.contains("SELF_HOSTED_FALLBACK_CONSENT") || err.contains("HOST_KEY_CHANGED") {
+        return false;
+    }
+    let lower = err.to_ascii_lowercase();
+    let non_switchable = [
+        "pin_or_token_required",
+        "invalid_pin",
+        "auth_failed",
+        "auth_locked",
+        "auth_host_key_mismatch",
+        "host_identity_mismatch",
+        "totp",
+        "kicked_by_host_user",
+        "self_connection_forbidden",
+        "agent_shield_paused",
+        "manual_approval",
+        "manual_rejected",
+        "remote_control_disabled",
+        "host_unconfigured_security",
+        "rate_limited",
+        "permission_denied",
+        "piv_required",
+        "不能远程连接本机自身",
+        "安全码",
+        "连接密码",
+    ];
+    !non_switchable.iter().any(|tok| lower.contains(tok))
+}
+
+pub fn parse_lite_pinned_failed_error(err: &str) -> Option<(String, String)> {
+    let rest = err.trim().strip_prefix(kuku_remote::PINNED_DIRECT_FAILED_PREFIX)?;
+    let rest = rest.strip_prefix('|')?;
+    let (addr, reason) = match rest.split_once('|') {
+        Some((a, r)) => (a.trim(), r.trim()),
+        None => (rest.trim(), "unreachable"),
+    };
+    Some((addr.to_owned(), reason.to_owned()))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectMode {
     Direct,
@@ -118,6 +220,10 @@ pub enum LiteMsg {
     HostTotpRecovery(Result<kuku_remote_backend::HostTotpRecoveryCodesView, String>),
     HostTotpPolicy(Result<kuku_remote_backend::HostTotpStatusView, String>),
     LanPeers(Vec<DiscoveredPeer>),
+    EndpointProbeDone {
+        device_id: String,
+        results: Vec<kuku_remote::DirectEndpointProbeResult>,
+    },
     RemoteConnected(Result<ActiveRemoteSession, String>),
     RemoteDisconnected {
         host_id: String,
@@ -563,6 +669,13 @@ pub struct LiteAppState {
     pub peer_code_input: String,
     pub selected_relay_idx: usize,
     pub active_remote: Option<ActiveRemoteSession>,
+    pub preferred_endpoints: HashMap<String, String>,
+    pub device_route_overrides: HashMap<String, kuku_remote::p2p_config::ConnectionRouteMode>,
+    pub endpoint_probes: HashMap<String, Vec<kuku_remote::DirectEndpointProbeResult>>,
+    pub endpoint_probing: HashSet<String>,
+    pub last_mesh_connect_attempt: Option<(MeshNodeSummary, Option<String>)>,
+    pub failed_connect_ctx: Option<FailedConnectContext>,
+    pub custom_endpoint_draft: String,
     pub prev_mouse_buttons: u8,
     pub prev_mouse_norm: Option<(i32, i32)>,
     pub remote_fullscreen: bool,
@@ -617,6 +730,8 @@ impl LiteAppState {
         #[cfg(feature = "cloud")]
         let skipped_update_version = load_skipped_update_version(&backend.data_dir);
 
+        let (preferred_endpoints, device_route_overrides) =
+            load_lite_endpoint_prefs(&backend.data_dir);
         Self {
             rt,
             backend: Arc::clone(&backend),
@@ -760,6 +875,13 @@ impl LiteAppState {
             peer_code_input: String::new(),
             selected_relay_idx: 0,
             active_remote: None,
+            preferred_endpoints,
+            device_route_overrides,
+            endpoint_probes: HashMap::new(),
+            endpoint_probing: HashSet::new(),
+            last_mesh_connect_attempt: None,
+            failed_connect_ctx: None,
+            custom_endpoint_draft: String::new(),
             prev_mouse_buttons: 0,
             prev_mouse_norm: None,
             remote_fullscreen: false,
@@ -1046,8 +1168,193 @@ impl LiteAppState {
         });
     }
 
+    pub fn set_preferred_endpoint(&mut self, device_id: &str, addr: Option<String>) {
+        let key = device_id.trim();
+        if key.is_empty() {
+            return;
+        }
+        match addr.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+            Some(clean) => {
+                self.preferred_endpoints.insert(key.to_owned(), clean);
+                if self.device_route_overrides.get(key)
+                    == Some(&kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay)
+                {
+                    self.device_route_overrides.remove(key);
+                }
+            }
+            None => {
+                self.preferred_endpoints.remove(key);
+            }
+        }
+        save_lite_endpoint_prefs(
+            &self.backend.data_dir,
+            &self.preferred_endpoints,
+            &self.device_route_overrides,
+        );
+    }
+
+    pub fn set_device_route_override(
+        &mut self,
+        device_id: &str,
+        mode: Option<kuku_remote::p2p_config::ConnectionRouteMode>,
+    ) {
+        let key = device_id.trim();
+        if key.is_empty() {
+            return;
+        }
+        match mode {
+            Some(m) => {
+                self.device_route_overrides.insert(key.to_owned(), m);
+                if m == kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay {
+                    self.preferred_endpoints.remove(key);
+                }
+            }
+            None => {
+                self.device_route_overrides.remove(key);
+            }
+        }
+        save_lite_endpoint_prefs(
+            &self.backend.data_dir,
+            &self.preferred_endpoints,
+            &self.device_route_overrides,
+        );
+    }
+
+    pub fn collect_device_endpoints(
+        &self,
+        node: &MeshNodeSummary,
+        active_addr: Option<&str>,
+    ) -> Vec<LiteEndpointCandidate> {
+        let default_port = if node.krp_port > 0 {
+            node.krp_port
+        } else {
+            kuku_proto::DEFAULT_KRP_PORT
+        };
+        let active_norm = active_addr
+            .and_then(|a| kuku_remote::normalize_pinned_direct_addr(a, default_port));
+        let mut seen: Vec<LiteEndpointCandidate> = Vec::new();
+        let mut push_raw = |raw: &str, kind_override: Option<&'static str>| {
+            let Some(norm) = kuku_remote::normalize_pinned_direct_addr(raw, default_port) else {
+                return;
+            };
+            let clean_norm = norm.strip_prefix("udp://").unwrap_or(&norm).to_owned();
+            let is_active = active_norm
+                .as_deref()
+                .map(|a| a.strip_prefix("udp://").unwrap_or(a))
+                .is_some_and(|a| a.eq_ignore_ascii_case(&clean_norm));
+            if let Some(existing) = seen
+                .iter_mut()
+                .find(|c| c.addr.eq_ignore_ascii_case(&clean_norm))
+            {
+                if is_active {
+                    existing.is_active = true;
+                }
+                return;
+            }
+            let suffix = format!(":{default_port}");
+            let display_addr = clean_norm
+                .strip_suffix(&suffix)
+                .map(|h| {
+                    h.strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .unwrap_or(h)
+                        .to_owned()
+                })
+                .unwrap_or_else(|| clean_norm.clone());
+            let kind_label = if let Some(k) = kind_override {
+                k
+            } else if kuku_remote::is_overlay_peer_desc(&clean_norm) {
+                "Overlay"
+            } else if clean_norm.starts_with('[') {
+                "IPv6"
+            } else if clean_norm
+                .parse::<std::net::SocketAddr>()
+                .ok()
+                .is_some_and(|sa| kuku_remote::ws::is_private_lan_ip(&sa.ip()))
+            {
+                "LAN"
+            } else {
+                "WAN"
+            };
+            seen.push(LiteEndpointCandidate {
+                addr: clean_norm,
+                display_addr,
+                kind_label,
+                is_active,
+            });
+        };
+
+        if let Some(a) = active_addr {
+            push_raw(a, None);
+        }
+        for p in &self.lan_peers {
+            if p.beacon.host_id == node.device_id {
+                push_raw(&p.addr, Some("LAN"));
+                for cand in &p.beacon.candidate_addrs {
+                    push_raw(cand, None);
+                }
+            }
+        }
+        if let Some(bm) = self.bookmarks.iter().find(|b| b.host_id == node.device_id) {
+            push_raw(&bm.addr, None);
+            for ep in &bm.endpoints {
+                push_raw(
+                    &ep.addr,
+                    match ep.scope {
+                        kuku_remote::SavedHostEndpointScope::LocalLan => Some("LAN"),
+                        kuku_remote::SavedHostEndpointScope::OverlayMesh => Some("Overlay"),
+                        kuku_remote::SavedHostEndpointScope::Custom => Some("Custom"),
+                    },
+                );
+            }
+        }
+        for a in &node.lan_addrs {
+            push_raw(a, None);
+        }
+        for a in &node.wan_addrs {
+            push_raw(a, None);
+        }
+        if let Some(pinned) = self.preferred_endpoints.get(&node.device_id) {
+            push_raw(pinned, None);
+        }
+
+        seen.sort_by_key(|c| {
+            let active_rank = if c.is_active { 0u8 } else { 1u8 };
+            let kind_rank = match c.kind_label {
+                "LAN" => 1u8,
+                "Overlay" => 2u8,
+                "IPv6" => 3u8,
+                "WAN" => 4u8,
+                _ => 5u8,
+            };
+            (active_rank, kind_rank)
+        });
+        seen
+    }
+
+    pub fn probe_device_endpoints(&mut self, device_id: String, addrs: Vec<String>, default_port: u16) {
+        if device_id.trim().is_empty() || addrs.is_empty() || self.endpoint_probing.contains(&device_id) {
+            return;
+        }
+        self.endpoint_probing.insert(device_id.clone());
+        self.spawn_backend(async move {
+            let results = kuku_remote::probe_direct_endpoints(addrs, default_port, 1200).await;
+            LiteMsg::EndpointProbeDone { device_id, results }
+        });
+    }
+
     #[cfg(feature = "cloud")]
     pub fn connect_mesh_node(&mut self, node: MeshNodeSummary) {
+        self.connect_mesh_node_with_options(node, None, None);
+    }
+
+    #[cfg(feature = "cloud")]
+    pub fn connect_mesh_node_with_options(
+        &mut self,
+        node: MeshNodeSummary,
+        route_override: Option<Option<kuku_remote::p2p_config::ConnectionRouteMode>>,
+        pinned_override: Option<Option<String>>,
+    ) {
         if self.is_busy("remote_connect") {
             return;
         }
@@ -1058,18 +1365,31 @@ impl LiteAppState {
             self.connect_direct_addr(format!("127.0.0.1:{port}"), None);
             return;
         }
+        let eff_route = route_override.unwrap_or_else(|| {
+            self.device_route_overrides.get(&node.device_id).copied()
+        });
+        let eff_pinned = if eff_route == Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay) {
+            None
+        } else {
+            pinned_override.unwrap_or_else(|| {
+                self.preferred_endpoints.get(&node.device_id).cloned()
+            })
+        };
         kuku_proto::record_diag(
             kuku_proto::DiagLevel::Info,
             "lite.remote",
             &format!(
-                "connect_mesh_node start target={} name={} os={} sh_pref={:?} official_pref={:?}",
+                "connect_mesh_node start target={} name={} os={} route={:?} pinned={:?} sh_pref={:?} official_pref={:?}",
                 node.device_id,
                 node.display_name,
                 node.os_platform,
+                eff_route,
+                eff_pinned,
                 self.preferred_self_hosted_relay_id,
                 self.preferred_official_relay_id
             ),
         );
+        self.last_mesh_connect_attempt = Some((node.clone(), eff_pinned.clone()));
         let pin = (!self.direct_pin_input.trim().is_empty())
             .then(|| self.direct_pin_input.trim().to_owned());
         let preferred_official = (!self.preferred_official_relay_id.trim().is_empty())
@@ -1084,6 +1404,8 @@ impl LiteAppState {
                     node,
                     pin,
                     preferred_official,
+                    eff_route,
+                    eff_pinned,
                     b,
                     ui_port,
                     tx,

@@ -86,7 +86,10 @@ import {
   encodeRelayBundleCode,
   upsertImportedRelayNodes,
 } from "../utils/relayNodeCode";
-import { resolveDeviceRouteModeOverrideForConnect } from "../utils/deviceRouteOverride";
+import {
+  getDevicePreferredEndpoint,
+  resolveDeviceRouteModeOverrideForConnect,
+} from "../utils/deviceRouteOverride";
 
 export interface MobileCameraPermissionStatus {
   granted: boolean;
@@ -1218,12 +1221,19 @@ export const remoteApi = {
     autoReconnect = false,
     allowOfficialRelayFallback?: boolean,
     routeModeOverride?: string | null,
-    relayTransportOverride?: string | null
+    relayTransportOverride?: string | null,
+    preferredDirectAddr?: string | null
   ): Promise<ConnectedHostView> {
     const effectiveRouteOverride =
       routeModeOverride !== undefined
         ? routeModeOverride
         : resolveDeviceRouteModeOverrideForConnect(node.device_id);
+    const effectivePinnedAddr =
+      effectiveRouteOverride === "force_relay"
+        ? null
+        : preferredDirectAddr !== undefined
+        ? preferredDirectAddr
+        : getDevicePreferredEndpoint(node.device_id);
     return invoke<ConnectedHostView>("smart_connect_mesh_node", {
       node,
       securityPin: securityPin && securityPin.trim() ? securityPin.trim() : null,
@@ -1244,7 +1254,26 @@ export const remoteApi = {
         relayTransportOverride && relayTransportOverride.trim()
           ? relayTransportOverride.trim()
           : null,
+      preferredDirectAddr:
+        effectivePinnedAddr && effectivePinnedAddr.trim()
+          ? effectivePinnedAddr.trim()
+          : null,
     });
+  },
+
+  probeDirectEndpoints(
+    addrs: string[],
+    defaultPort?: number,
+    timeoutMs?: number
+  ): Promise<import("../types/remote").DirectEndpointProbeResult[]> {
+    return invoke<import("../types/remote").DirectEndpointProbeResult[]>(
+      "probe_direct_endpoints",
+      {
+        addrs,
+        defaultPort: defaultPort && defaultPort > 0 ? defaultPort : null,
+        timeoutMs: timeoutMs && timeoutMs > 0 ? timeoutMs : null,
+      }
+    );
   },
 
   resetNetworkStack(evictHostId?: string | null, onlyIfNicChanged = false): Promise<boolean> {

@@ -78,6 +78,7 @@ import {
   type ConnectionRouteMode,
   type DesktopPermissionStatus,
   type DirectCipherMode,
+  type DiscoveredPeer,
   type DynamicNetworkProfile,
   type EntitlementPolicy,
   type HostTotpStatusView,
@@ -211,6 +212,7 @@ interface SettingsCenterViewProps {
   desktopPermissions?: DesktopPermissionStatus | null;
   cloudNodes?: MeshNodeSummary[];
   hosts?: ConnectedHostView[];
+  discovered?: DiscoveredPeer[];
   onSaveDeviceName?: (deviceName: string | null) => void;
   onRefreshMyDevices?: () => void;
   onRemoteSignOutDevice?: (deviceId: string, lanAddrs: string[], displayName: string) => void;
@@ -588,6 +590,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     desktopPermissions,
     cloudNodes = [],
     hosts = [],
+    discovered = [],
     onSaveDeviceName,
     onRefreshMyDevices,
     onRemoteSignOutDevice,
@@ -698,6 +701,32 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         : props.initialMenuSection
       : null
   );
+  const discoveredById = useMemo(() => {
+    const map = new Map<string, DiscoveredPeer>();
+    for (const p of discovered) {
+      if (p.beacon.host_id) {
+        map.set(p.beacon.host_id, p);
+      }
+    }
+    return map;
+  }, [discovered]);
+  const isBoundDeviceOnline = useCallback(
+    (dev: MeshNodeSummary) => {
+      const liveConn = hosts.find((h) => h.host_id === dev.device_id && h.connected);
+      const lanPeer = discoveredById.get(dev.device_id);
+      return Boolean(dev.online || liveConn || (lanPeer && lanPeer.beacon.krp_port > 0));
+    },
+    [hosts, discoveredById]
+  );
+  const lastAccountRefreshRef = useRef(0);
+  useEffect(() => {
+    if (!account?.signed_in || !onRefreshMyDevices) return;
+    if (isMobile && mobileSubpage !== "account") return;
+    const now = Date.now();
+    if (now - lastAccountRefreshRef.current < 4000) return;
+    lastAccountRefreshRef.current = now;
+    onRefreshMyDevices();
+  }, [account?.signed_in, isMobile, mobileSubpage, onRefreshMyDevices]);
   const edgeSwipeStartRef = useRef<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
@@ -2709,7 +2738,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
   if (isMobile && mobileSubpage === null) {
     const totalBoundCount = (cloudNodes ?? []).length;
-    const onlineBoundCount = (cloudNodes ?? []).filter((n) => n.online).length;
+    const onlineBoundCount = (cloudNodes ?? []).filter((n) => isBoundDeviceOnline(n)).length;
     const localCodeRaw = privateCloud?.peer_code ?? "";
     const formattedLocalCode = localCodeRaw
       ? localCodeRaw.replace(/(\d{3})(?=\d)/g, "$1 ")
@@ -3892,10 +3921,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               {account?.signed_in &&
                 (() => {
                   const otherDevices = cloudNodes.filter(
-                    (n) => !selfDeviceId || n.device_id !== selfDeviceId
+                    (n) =>
+                      (!selfDeviceId || n.device_id !== selfDeviceId) &&
+                      (!account?.device_id || n.device_id !== account.device_id)
                   );
                   const selfMeshEntry = cloudNodes.find(
-                    (n) => Boolean(selfDeviceId) && n.device_id === selfDeviceId
+                    (n) =>
+                      (Boolean(selfDeviceId) && n.device_id === selfDeviceId) ||
+                      (Boolean(account?.device_id) && n.device_id === account.device_id)
                   );
                   const selfName =
                     agentHostStatus?.host_name ||
@@ -3976,13 +4009,16 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         {otherDevices.map((dev) => {
                           const isConfirming = confirmSignOutDeviceId === dev.device_id;
                           const liveConn = hosts.find((h) => h.host_id === dev.device_id && h.connected);
-                          const isOnline = Boolean(dev.online || liveConn);
+                          const lanPeer = discoveredById.get(dev.device_id);
+                          const isOnline = isBoundDeviceOnline(dev);
                           const addrs =
                             dev.lan_addrs && dev.lan_addrs.length > 0
                               ? dev.lan_addrs
-                              : liveConn
-                                ? [liveConn.addr]
-                                : [];
+                              : lanPeer?.addr
+                                ? [lanPeer.addr]
+                                : liveConn
+                                  ? [liveConn.addr]
+                                  : [];
 
                           return (
                             <div

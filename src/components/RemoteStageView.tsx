@@ -113,11 +113,17 @@ import {
   saveTouchVirtualMouseEnabled,
 } from "../utils/touchVirtualMouseEngine";
 import {
+  DEVICE_PREFERRED_ENDPOINT_STORAGE_KEY,
   DEVICE_ROUTE_OVERRIDE_EVENT,
+  getDevicePreferredEndpoint,
   getDeviceRouteModeOverride,
+  setDevicePreferredEndpoint,
   setDeviceRouteModeOverride,
+  subscribeDevicePreferredEndpoints,
   type DeviceRouteModeOverride,
 } from "../utils/deviceRouteOverride";
+import type { DeviceEndpointCandidate } from "../types/remote";
+import { EndpointSwitchPopover, type EndpointSelectionPayload } from "./EndpointSwitchPopover";
 import {
   computeFullscreenTargetDimensions,
   FitOscillationGuard,
@@ -288,6 +294,12 @@ interface RemoteStageViewProps {
   forceSafeRelay?: boolean;
   onToggleForceSafeRelay?: () => void;
   onReconnectWithRouteMode?: (deviceId: string, nextMode: DeviceRouteModeOverride) => void;
+  endpointCandidates?: DeviceEndpointCandidate[];
+  endpointDefaultPort?: number;
+  onReconnectWithEndpoint?: (deviceId: string, payload: EndpointSelectionPayload) => void;
+  onAddCustomEndpoint?: (hostId: string, addr: string) => Promise<void> | void;
+  onOpenEndpointSwitchForHost?: (hostId: string) => void;
+  onOpenEndpointSwitchForPending?: () => void;
   onEnterMiniWindow?: () => void;
   onOpenFileTransfer?: () => void;
   onOpenPortMapping?: () => void;
@@ -960,6 +972,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     forceSafeRelay = false,
     onToggleForceSafeRelay,
     onReconnectWithRouteMode,
+    endpointCandidates = [],
+    endpointDefaultPort = 17582,
+    onReconnectWithEndpoint,
+    onAddCustomEndpoint,
+    onOpenEndpointSwitchForHost,
+    onOpenEndpointSwitchForPending,
     onEnterMiniWindow,
     onOpenFileTransfer,
     onOpenPortMapping,
@@ -1319,10 +1337,27 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const [deviceRouteMode, setDeviceRouteMode] = useState<DeviceRouteModeOverride>(() =>
     activeHost?.host_id ? getDeviceRouteModeOverride(activeHost.host_id) : "inherit"
   );
+  const [preferredEndpoint, setPreferredEndpoint] = useState<string | null>(() =>
+    activeHost?.host_id ? getDevicePreferredEndpoint(activeHost.host_id) : null
+  );
+  const [pendingSlowHint, setPendingSlowHint] = useState(false);
+
+  useEffect(() => {
+    if (!pendingConnect) {
+      setPendingSlowHint(false);
+      return;
+    }
+    setPendingSlowHint(false);
+    const timer = window.setTimeout(() => {
+      setPendingSlowHint(true);
+    }, 3200);
+    return () => window.clearTimeout(timer);
+  }, [pendingConnect?.hostId, pendingConnect?.label]);
 
   useEffect(() => {
     const hid = activeHost?.host_id ?? "";
     setDeviceRouteMode(hid ? getDeviceRouteModeOverride(hid) : "inherit");
+    setPreferredEndpoint(hid ? getDevicePreferredEndpoint(hid) : null);
     const onRouteChange = (ev: Event) => {
       const detail = (ev as CustomEvent<{ deviceId?: string; mode?: DeviceRouteModeOverride }>)
         .detail;
@@ -1334,12 +1369,20 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       if (!ev.key || ev.key === "kuku.remote.deviceRouteMode.v1") {
         setDeviceRouteMode(hid ? getDeviceRouteModeOverride(hid) : "inherit");
       }
+      if (!ev.key || ev.key === DEVICE_PREFERRED_ENDPOINT_STORAGE_KEY) {
+        setPreferredEndpoint(hid ? getDevicePreferredEndpoint(hid) : null);
+      }
     };
     window.addEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteChange);
     window.addEventListener("storage", onStorage);
+    const unsubEp = subscribeDevicePreferredEndpoints(() => {
+      setPreferredEndpoint(hid ? getDevicePreferredEndpoint(hid) : null);
+      setDeviceRouteMode(hid ? getDeviceRouteModeOverride(hid) : "inherit");
+    });
     return () => {
       window.removeEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteChange);
       window.removeEventListener("storage", onStorage);
+      unsubEp();
     };
   }, [activeHost?.host_id]);
   const [zeroFrameSlowHint, setZeroFrameSlowHint] = useState(false);
@@ -4486,6 +4529,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onUntrackVirtualDisplay={onUntrackVirtualDisplay}
           onDisconnectSession={onDisconnectSession}
           onReconnectWithRouteMode={onReconnectWithRouteMode}
+          endpointCandidates={endpointCandidates}
+          endpointDefaultPort={endpointDefaultPort}
+          onReconnectWithEndpoint={onReconnectWithEndpoint}
+          onAddCustomEndpoint={onAddCustomEndpoint}
           remoteHostUpdateStatus={remoteHostUpdateStatus}
           onUpdateRemoteHostUpdateStatus={onUpdateRemoteHostUpdateStatus}
         />
@@ -5452,6 +5499,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                         onClick={() => {
                                           setDeviceRouteModeOverride(activeHost.host_id, opt.mode);
                                           setDeviceRouteMode(opt.mode);
+                                          if (opt.mode === "force_relay") {
+                                            setPreferredEndpoint(null);
+                                          }
                                           if (onReconnectWithRouteMode) {
                                             onReconnectWithRouteMode(activeHost.host_id, opt.mode);
                                           } else {
@@ -5482,6 +5532,59 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                     );
                                   })}
                                 </div>
+                                {(endpointCandidates.length > 0 || preferredEndpoint) && (
+                                  <div
+                                    style={{
+                                      display: "flex",
+                                      alignItems: "center",
+                                      justifyContent: "space-between",
+                                      gap: 8,
+                                      marginTop: 4,
+                                    }}
+                                  >
+                                    <span style={{ fontSize: 10.5, color: "rgba(161, 161, 170, 0.92)" }}>
+                                      {t("endpointSwitch.label")}
+                                    </span>
+                                    <EndpointSwitchPopover
+                                      t={t}
+                                      candidates={endpointCandidates}
+                                      defaultPort={endpointDefaultPort}
+                                      selectedAddr={preferredEndpoint}
+                                      isForceRelay={deviceRouteMode === "force_relay"}
+                                      variant="dark-hud"
+                                      align="end"
+                                      showAddCustom={Boolean(onAddCustomEndpoint)}
+                                      onShowToast={onShowToast}
+                                      onAddCustomEndpoint={
+                                        onAddCustomEndpoint
+                                          ? (addr) => onAddCustomEndpoint(activeHost.host_id, addr)
+                                          : undefined
+                                      }
+                                      onSelect={(payload) => {
+                                        if (payload.forceRelay) {
+                                          setDeviceRouteModeOverride(activeHost.host_id, "force_relay");
+                                          setDeviceRouteMode("force_relay");
+                                          setPreferredEndpoint(null);
+                                        } else {
+                                          setDevicePreferredEndpoint(activeHost.host_id, payload.addr);
+                                          setPreferredEndpoint(payload.addr);
+                                          if (deviceRouteMode === "force_relay") {
+                                            setDeviceRouteMode("inherit");
+                                          }
+                                        }
+                                        if (onReconnectWithEndpoint) {
+                                          onReconnectWithEndpoint(activeHost.host_id, {
+                                            ...payload,
+                                            persist: true,
+                                          });
+                                        } else {
+                                          onShowToast?.(t("bento.routeModeSavedReconnectToast"));
+                                        }
+                                        setSignalPopupOpen(false);
+                                      }}
+                                    />
+                                  </div>
+                                )}
                               </div>
                             )}
                             <div style={{ display: "flex", justifyContent: "space-between", gap: 8, marginTop: 4 }}>
@@ -6283,6 +6386,15 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             <Button type="button" onClick={() => onRetryReconnectNow?.()}>
                               {t("kuku.reconnectRetryBtn")}
                             </Button>
+                            {onOpenEndpointSwitchForHost && activeHost?.host_id && (
+                              <Button
+                                type="button"
+                                variant="outline"
+                                onClick={() => onOpenEndpointSwitchForHost(activeHost.host_id)}
+                              >
+                                {t("endpointSwitch.switchRouteBtn")}
+                              </Button>
+                            )}
                             <Button type="button" variant="outline" onClick={onBackToDevices}>
                               {t("kuku.reconnectExitBtn")}
                             </Button>
@@ -7733,6 +7845,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     forceSafeRelay={forceSafeRelay}
                     onToggleForceSafeRelay={() => onToggleForceSafeRelay?.()}
                     onReconnectWithRouteMode={onReconnectWithRouteMode}
+                    endpointCandidates={endpointCandidates}
+                    endpointDefaultPort={endpointDefaultPort}
+                    onReconnectWithEndpoint={onReconnectWithEndpoint}
+                    onAddCustomEndpoint={onAddCustomEndpoint}
                     presets={presets}
                     activeKeymap={activeKeymap}
                     onToggleKeymapMaster={() => onToggleKeymapMaster?.()}
@@ -7806,9 +7922,20 @@ export function RemoteStageView(props: RemoteStageViewProps) {
               <li><Circle />{t("proHome.connStep4")}</li>
             </ol>
             <p role="status" className="text-xs text-muted-foreground">{t("stage.fastConnectingHint")}</p>
-            <Button type="button" variant="outline" onClick={() => (onCancelPendingConnect ?? onBackToDevices)()}>
-              {t("stage.cancelConnectBtn")}
-            </Button>
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              {pendingSlowHint && onOpenEndpointSwitchForPending && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  onClick={onOpenEndpointSwitchForPending}
+                >
+                  {t("endpointSwitch.slowConnectSwitchBtn")}
+                </Button>
+              )}
+              <Button type="button" variant="outline" onClick={() => (onCancelPendingConnect ?? onBackToDevices)()}>
+                {t("stage.cancelConnectBtn")}
+              </Button>
+            </div>
           </Card>
         </div>
       ) : (

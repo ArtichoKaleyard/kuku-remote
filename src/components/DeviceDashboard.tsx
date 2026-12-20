@@ -81,11 +81,22 @@ import {
 } from "../utils/wolVisibility";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
-  hasSmartConnectRelayOrCloud,
   resolveBookmarkConnectAction,
   resolveDiscoveredPeerConnectAction,
+  hasSmartConnectRelayOrCloud,
   type BookmarkConnectAction,
 } from "../utils/bookmarkConnectRouting";
+import {
+  collectDeviceEndpointCandidates,
+  formatEndpointDisplayAddr,
+} from "../utils/deviceEndpoints";
+import {
+  getDevicePreferredEndpoint,
+  getDeviceRouteModeOverride,
+  setDevicePreferredEndpoint,
+  setDeviceRouteModeOverride,
+} from "../utils/deviceRouteOverride";
+import { EndpointSwitchPopover, type EndpointSelectionPayload } from "./EndpointSwitchPopover";
 import { SwipeableDeviceRow } from "./SwipeableDeviceRow";
 import {
   GroupFolderIcon,
@@ -156,6 +167,7 @@ interface DeviceDashboardProps {
   ) => void;
   onRefreshHostTargets: (hostId: string) => void;
   onDisconnectHost: (hostId: string) => void;
+  onHostPowerActionSent?: (hostId: string, action: "reboot" | "shutdown") => void;
   outgoingConnectedCount?: number;
   onDisconnectAllHosts?: () => void;
   onRemoveCloudDevice?: (deviceId: string, lanAddrs: string[], displayName: string) => void;
@@ -166,6 +178,7 @@ interface DeviceDashboardProps {
     removeAddr?: string | null,
     hostName?: string | null
   ) => Promise<void> | void;
+  onReconnectWithEndpoint?: (deviceId: string, payload: EndpointSelectionPayload) => void;
   onShowToast?: (msg: string) => void;
   deviceMetaMap?: DeviceUserMetaMap;
   onSetDeviceRemark?: (deviceId: string, remark: string) => void;
@@ -364,11 +377,13 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onControlTarget,
     onRefreshHostTargets,
     onDisconnectHost,
+    onHostPowerActionSent,
     outgoingConnectedCount,
     onDisconnectAllHosts,
     onRemoveCloudDevice,
     onRemoveBookmark,
     onUpdateHostEndpoints,
+    onReconnectWithEndpoint,
     onShowToast,
     deviceMetaMap,
     onSetDeviceRemark,
@@ -700,6 +715,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
         targetId || "display-0",
         powerConfirmAction.action
       );
+      onHostPowerActionSent?.(hostId, powerConfirmAction.action);
       onShowToast?.(msg || t("bento.powerCommandSentToast"));
       setPowerConfirmAction(null);
       setMobileDetail(null);
@@ -3053,6 +3069,74 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             </Button>
                           </CollapsibleTrigger>
                           <CollapsibleContent className="grid gap-2 py-2">
+                            {Boolean(devId) && (() => {
+                              const curNode =
+                                d.kind === "cloud"
+                                  ? liveNode ?? d.node
+                                  : cloudNodes.find((n) => n.device_id === devId) ?? null;
+                              const curHost =
+                                d.kind === "connected"
+                                  ? d.host
+                                  : liveHosts.find((h) => h.host_id === devId) ?? null;
+                              const curPinned = getDevicePreferredEndpoint(devId);
+                              const curRoute = getDeviceRouteModeOverride(devId);
+                              const mobileCandidates = collectDeviceEndpointCandidates({
+                                node: curNode,
+                                connectedHost: curHost,
+                                bookmark: matchedBookmark ?? null,
+                                discoveredPeers: discovered,
+                                pinnedAddr: curPinned,
+                              });
+                              const mobileDefaultPort = curNode?.krp_port || 17582;
+                              return (
+                                <div className="flex items-center justify-between gap-2 rounded-md border bg-muted/20 px-2.5 py-2">
+                                  <span className="text-xs font-medium text-muted-foreground">
+                                    {t("endpointSwitch.label")}
+                                  </span>
+                                  <EndpointSwitchPopover
+                                    t={t}
+                                    candidates={mobileCandidates}
+                                    defaultPort={mobileDefaultPort}
+                                    selectedAddr={curPinned}
+                                    isForceRelay={curRoute === "force_relay"}
+                                    align="end"
+                                    showAddCustom={Boolean(onUpdateHostEndpoints)}
+                                    onShowToast={onShowToast}
+                                    onAddCustomEndpoint={
+                                      onUpdateHostEndpoints
+                                        ? async (addr) => {
+                                            await onUpdateHostEndpoints(devId, addr, null, originalName);
+                                          }
+                                        : undefined
+                                    }
+                                    onSelect={(payload) => {
+                                      if (payload.forceRelay) {
+                                        setDeviceRouteModeOverride(devId, "force_relay");
+                                      } else {
+                                        setDevicePreferredEndpoint(devId, payload.addr);
+                                      }
+                                      if (curHost?.connected && onReconnectWithEndpoint) {
+                                        onReconnectWithEndpoint(devId, { ...payload, persist: true });
+                                        setMobileDetail(null);
+                                      } else {
+                                        onShowToast?.(
+                                          payload.forceRelay
+                                            ? t("bento.routeModeSavedToast")
+                                            : payload.addr
+                                            ? t("endpointSwitch.pinnedSavedToast", {
+                                                addr: formatEndpointDisplayAddr(
+                                                  payload.addr,
+                                                  mobileDefaultPort
+                                                ),
+                                              })
+                                            : t("endpointSwitch.resetAutoToast")
+                                        );
+                                      }
+                                    }}
+                                  />
+                                </div>
+                              );
+                            })()}
                             {resolvedEndpoints.length === 0 ? (
                               <p className="text-xs text-muted-foreground">{t("hosts.endpointsEmpty")}</p>
                             ) : (

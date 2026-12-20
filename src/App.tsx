@@ -315,11 +315,24 @@ import {
   type AppLockConfig,
 } from "./components/MobileAppLockOverlay";
 import {
+  getDevicePreferredEndpoint,
+  getDeviceRouteModeOverride,
   resolveDeviceRouteModeOverrideForConnect,
+  setDevicePreferredEndpoint,
   setDeviceRouteModeOverride,
+  subscribeDevicePreferredEndpoints,
   subscribeDeviceRouteModeOverrides,
   type DeviceRouteModeOverride,
 } from "./utils/deviceRouteOverride";
+import {
+  collectDeviceEndpointCandidates,
+  isSwitchableConnectError,
+  parsePinnedDirectFailedError,
+} from "./utils/deviceEndpoints";
+import {
+  ConnectRouteFallbackDialog,
+  type EndpointSelectionPayload,
+} from "./components/EndpointSwitchPopover";
 import { useI18n } from "./i18n";
 import type {
   AccountSessionView,
@@ -767,6 +780,16 @@ export default function App() {
   const [fallbackConsentPrompt, setFallbackConsentPrompt] =
     useState<SelfHostedFallbackPromptState | null>(null);
   const [fallbackConsentBusy, setFallbackConsentBusy] = useState<boolean>(false);
+  const [connectFallbackPrompt, setConnectFallbackPrompt] = useState<{
+    node: MeshNodeSummary;
+    displayTitle: string;
+    targetId?: string;
+    dest: "window" | "wall" | "transfer" | "terminal" | "none";
+    viewOnly: boolean;
+    errorText: string;
+    failedPinnedAddr: string | null;
+    isHotReconnect?: boolean;
+  } | null>(null);
   const relaySyncEnabledRef = useRef<boolean>(false);
   relaySyncEnabledRef.current = relaySyncEnabled;
   const relaySyncIncludeKeysRef = useRef<boolean>(false);
@@ -1565,6 +1588,7 @@ export default function App() {
     []
   );
   const manualDisconnectIdsRef = useRef<Set<string>>(new Set());
+  const rebootExpectedUntilRef = useRef<Map<string, number>>(new Map());
   const autoConnectingIdsRef = useRef<Set<string>>(new Set());
   const knownConnectedRef = useRef<
     Map<string, { addr: string; pin?: string | null; isDirect: boolean }>
@@ -3579,13 +3603,16 @@ export default function App() {
         unlistenManualDisc = fn;
       }
     });
-    void listen<{ host_id?: string; reason?: string }>("remote-host-kicked-by-peer", (ev) => {
-      if (cancelled) return;
-      const hid = ev.payload?.host_id;
-      if (!hid) return;
-      const cur = disconnectEventHandlersRef.current;
-      manualDisconnectIdsRef.current.add(hid);
-      knownConnectedRef.current.delete(hid);
+    void listen<{ host_id?: string; reason?: string; reason_code?: string }>(
+      "remote-host-kicked-by-peer",
+      (ev) => {
+        if (cancelled) return;
+        const hid = ev.payload?.host_id;
+        if (!hid) return;
+        const cur = disconnectEventHandlersRef.current;
+        manualDisconnectIdsRef.current.add(hid);
+        rebootExpectedUntilRef.current.delete(hid);
+        knownConnectedRef.current.delete(hid);
       pendingReconnectRef.current.delete(hid);
       setHasPendingReconnect(pendingReconnectRef.current.size > 0);
       setHosts((prev) => prev.filter((h) => h.host_id !== hid));
@@ -3636,11 +3663,16 @@ export default function App() {
       } else if (cur.windowView.kind === "main") {
         setActiveSection("devices");
         const kickReason = ev.payload?.reason;
-        cur.showToast(
-          kickReason && /lan_only_mode|lan_overlay_disabled/i.test(kickReason)
+        const kickReasonCode = ev.payload?.reason_code ?? "";
+        const toastMsg =
+          kickReasonCode === "host_power_suspend"
+            ? cur.t("kuku.hostPowerSuspendedToast")
+            : kickReasonCode === "host_power_shutdown"
+            ? cur.t("kuku.hostPowerShutdownToast")
+            : kickReason && /lan_only_mode|lan_overlay_disabled/i.test(kickReason)
             ? localizeRemoteError(kickReason, cur.t)
-            : cur.t("kuku.kickedByHostToast")
-        );
+            : cur.t("kuku.kickedByHostToast");
+        cur.showToast(toastMsg);
       }
     }).then((fn) => {
       if (cancelled) {
@@ -4471,6 +4503,12 @@ export default function App() {
         }
         const discoveredMatch = discovered.find((d) => d.beacon.host_id === hostId);
         const meshMatch = cloudNodesLatestRef.current.find((n) => n.device_id === hostId);
+        const rebootGrace = (rebootExpectedUntilRef.current.get(hostId) ?? 0) > now;
+        if (meshMatch && !meshMatch.online && !discoveredMatch && !rebootGrace && entry.attempts >= 2) {
+          pendingReconnectRef.current.delete(hostId);
+          setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+          continue;
+        }
         const forceRelayForHost = isForceRelayEnforcedForHost(hostId);
         const routeOverride = resolveDeviceRouteModeOverrideForConnect(hostId);
         entry.attempts += 1;
@@ -4637,7 +4675,27 @@ export default function App() {
       if (CLOUD_COMPILED_IN) {
         void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
       }
-      return;
+      const onSettingsFocusRefresh = () => {
+        if (typeof document !== "undefined" && document.hidden) return;
+        void remoteApi.scanLanHosts(600).then(setDiscovered).catch(() => {});
+        if (CLOUD_COMPILED_IN) {
+          void remoteApi
+            .getAccountSession()
+            .then((acc) => {
+              if (acc.signed_in && acc.cloud_url) {
+                void remoteApi
+                  .listCloudMeshNodes()
+                  .then((nodes) => applyCloudNodeSources({ official: nodes }))
+                  .catch(() => {});
+              }
+            })
+            .catch(() => {});
+        }
+      };
+      window.addEventListener("focus", onSettingsFocusRefresh);
+      return () => {
+        window.removeEventListener("focus", onSettingsFocusRefresh);
+      };
     }
 
     let lastUnfocusedAgentPollAt = 0;
@@ -5330,6 +5388,7 @@ export default function App() {
         (pinInputLatestRef.current.trim() ? pinInputLatestRef.current.trim() : null);
 
       const transientRejectStart = { streak: 0, firstAtMs: 0 };
+      let confirmedOfflineStreak = 0;
       for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
         if (
           cancelled ||
@@ -5458,7 +5517,33 @@ export default function App() {
               const meshNode =
                 freshMeshNodes.find((n) => n.device_id === hostId) ??
                 cloudNodesLatestRef.current.find((n) => n.device_id === hostId);
-              if (meshNode) {
+              const rebootGraceActive =
+                (rebootExpectedUntilRef.current.get(hostId) ?? 0) > Date.now();
+              const cloudConfirmsOffline = Boolean(
+                freshOfficial && meshNode && !meshNode.online && !lanHit
+              );
+              confirmedOfflineStreak = cloudConfirmsOffline ? confirmedOfflineStreak + 1 : 0;
+              if (confirmedOfflineStreak >= 3 && !rebootGraceActive) {
+                if (!cancelled) {
+                  manualDisconnectIdsRef.current.add(hostId);
+                  pendingReconnectRef.current.delete(hostId);
+                  setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+                  setRetainedStage(null);
+                  setStageReconnectStatus(null);
+                  if (windowView.kind === "vm") {
+                    void remoteApi.showMainAppWindow("devices").catch(() => {});
+                    void remoteApi
+                      .closeCurrentRemoteWindow(hostId, !isDedicatedSlotWindowRef.current)
+                      .catch(() => {});
+                  } else {
+                    setActiveSection("devices");
+                    showToast(t("kuku.hostOfflineAutoExitToast"));
+                  }
+                }
+                return;
+              }
+              const skipDeadMeshDial = confirmedOfflineStreak >= 2 && !rebootGraceActive;
+              if (meshNode && !skipDeadMeshDial) {
                 reconnectedView = await remoteApi
                   .smartConnectMeshNode(
                     meshNode,
@@ -8544,6 +8629,7 @@ export default function App() {
           effCode === "MetaRight" ||
           effCode === "AltLeft" ||
           effCode === "AltRight" ||
+          (effCode === "Tab" && e.altKey) ||
           effCode === "PrintScreen" ||
           /^F(?:[1-9]|1[0-2])$/.test(effCode);
         if (
@@ -9595,17 +9681,28 @@ export default function App() {
         prevGrab.suppressSysmenu !== wantSuppressSysmenu ||
         (allowDesktopGrab && Boolean(forceReason))
       ) {
-        lastSentSystemKeyGrabRef.current = {
+        const nextGrab = {
           allowDesktopGrab,
           captureBareModifiers: wantBareModifiers,
           suppressSysmenu: wantSuppressSysmenu,
         };
-        void remoteApi.setNativeSystemKeyCapture(
-          allowDesktopGrab,
-          allowDesktopGrab ? forceReason : undefined,
-          wantBareModifiers,
-          wantSuppressSysmenu
-        );
+        lastSentSystemKeyGrabRef.current = nextGrab;
+        void remoteApi
+          .setNativeSystemKeyCapture(
+            allowDesktopGrab,
+            allowDesktopGrab ? forceReason : undefined,
+            wantBareModifiers,
+            wantSuppressSysmenu
+          )
+          .then((applied) => {
+            if (
+              allowDesktopGrab &&
+              !applied &&
+              lastSentSystemKeyGrabRef.current === nextGrab
+            ) {
+              lastSentSystemKeyGrabRef.current = null;
+            }
+          });
       }
 
       const allowTrackpadGrab = Boolean(
@@ -13373,9 +13470,16 @@ export default function App() {
   triggerZeroFrameRelayFailoverRef.current = triggerZeroFrameRelayFailover;
 
   useEffect(() => {
-    return subscribeDeviceRouteModeOverrides(() => {
+    const unsubRoute = subscribeDeviceRouteModeOverrides(() => {
       setDeviceRouteOverrideRev((n) => n + 1);
     });
+    const unsubEp = subscribeDevicePreferredEndpoints(() => {
+      setDeviceRouteOverrideRev((n) => n + 1);
+    });
+    return () => {
+      unsubRoute();
+      unsubEp();
+    };
   }, []);
 
   const activeHostForceRelay = useMemo(() => {
@@ -16298,6 +16402,23 @@ export default function App() {
     return Array.from(map.values());
   }, [hosts, cloudNodes, bookmarks, deviceMetaMap, agentHostStatus?.host_id]);
 
+  const handleHostPowerActionSent = useCallback(
+    (hostId: string, action: "reboot" | "shutdown") => {
+      if (action === "reboot") {
+        rebootExpectedUntilRef.current.set(hostId, Date.now() + 120_000);
+        return;
+      }
+      rebootExpectedUntilRef.current.delete(hostId);
+      manualDisconnectIdsRef.current.add(hostId);
+      pendingReconnectRef.current.delete(hostId);
+      setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+      setRetainedStage((prev) => (prev?.host.host_id === hostId ? null : prev));
+      setStageReconnectStatus(null);
+      void disconnectHostCleanly(hostId);
+    },
+    [disconnectHostCleanly]
+  );
+
   const requestDisconnectHostWithConfirm = useCallback(
     (hostId: string) => {
       if ((portMappingActiveCountByDevice[hostId] ?? 0) > 0) {
@@ -16476,16 +16597,255 @@ export default function App() {
     setActiveSection(dest);
   };
 
+  const handleReconnectWithEndpoint = useCallback(
+    (
+      deviceId: string,
+      payload: EndpointSelectionPayload,
+      allowOfficialFallback = false
+    ) => {
+      const cleanId = deviceId.trim();
+      if (!cleanId) return;
+      const shouldPersist = payload.persist !== false;
+      const cleanAddr = payload.forceRelay ? null : payload.addr?.trim() || null;
+
+      if (shouldPersist) {
+        if (payload.forceRelay) {
+          setDeviceRouteModeOverride(cleanId, "force_relay");
+        } else {
+          setDevicePreferredEndpoint(cleanId, cleanAddr);
+          if (getDeviceRouteModeOverride(cleanId) === "force_relay") {
+            setDeviceRouteModeOverride(cleanId, "inherit");
+          }
+        }
+      }
+
+      const isCurrentlyConnected = hostsLatestRef.current.some(
+        (h) => h.host_id === cleanId && h.connected
+      );
+      if (!isCurrentlyConnected) {
+        if (shouldPersist) {
+          showToast(
+            payload.forceRelay
+              ? t("bento.routeModeSavedToast")
+              : cleanAddr
+              ? t("endpointSwitch.pinnedSavedToast", { addr: cleanAddr })
+              : t("endpointSwitch.resetAutoToast")
+          );
+        }
+        return;
+      }
+      if (routeModeReconnectBusyRef.current) return;
+
+      const runSwitch = async () => {
+        routeModeReconnectBusyRef.current = true;
+        stageReconnectingBusyRef.current = true;
+        let matchedNode = cloudNodesLatestRef.current.find((n) => n.device_id === cleanId);
+        try {
+          if (!matchedNode) {
+            const officialNodes =
+              accountLatestRef.current?.signed_in && accountLatestRef.current?.cloud_url
+                ? await remoteApi.listCloudMeshNodes().catch(() => [])
+                : [];
+            if (officialNodes.length > 0) {
+              applyCloudNodeSources({ official: officialNodes });
+            }
+            matchedNode = officialNodes.find((n) => n.device_id === cleanId);
+          }
+
+          if (!matchedNode) {
+            showToast(t("bento.routeModeCloudOnlyToast"));
+            return;
+          }
+
+          showToast(
+            payload.forceRelay
+              ? t("bento.routeModeSwitchingToast", { mode: t("bento.routeModeForceRelay") })
+              : cleanAddr
+              ? t("endpointSwitch.switchingAddrToast", { addr: cleanAddr })
+              : t("endpointSwitch.switchingAutoToast")
+          );
+
+          const existingHost = hostsLatestRef.current.find((h) => h.host_id === cleanId);
+          const matchedBookmark = bookmarksLatestRef.current.find((b) => b.host_id === cleanId);
+          const savedPin =
+            (existingHost?.addr ? savedAddrPinsRef.current.get(existingHost.addr) : undefined) ??
+            savedAddrPinsRef.current.get(cleanId) ??
+            (matchedBookmark?.addr
+              ? savedAddrPinsRef.current.get(matchedBookmark.addr)
+              : undefined) ??
+            matchedBookmark?.security_pin ??
+            (pinInputLatestRef.current.trim() ? pinInputLatestRef.current.trim() : null);
+
+          const routeOverride = payload.forceRelay
+            ? "force_relay"
+            : cleanAddr
+            ? "p2p_first"
+            : null;
+          const nextView = await remoteApi.smartConnectMeshNode(
+            matchedNode,
+            savedPin,
+            selectedSelfHostedLatestRef.current || null,
+            selectedOfficialLatestRef.current || null,
+            true,
+            false,
+            allowOfficialFallback,
+            routeOverride,
+            null,
+            cleanAddr
+          );
+          if (!nextView || !nextView.connected) return;
+          if (nextView.transport_kind) {
+            liveTransportKindRef.current = nextView.transport_kind;
+          }
+          setHosts((prev) => {
+            const idx = prev.findIndex((h) => h.host_id === nextView.host_id);
+            if (idx >= 0) {
+              const next = [...prev];
+              next[idx] = nextView;
+              return next;
+            }
+            return [...prev, nextView];
+          });
+          const curActiveHost = activeHostObjRef.current;
+          if (curActiveHost?.host_id === nextView.host_id) {
+            const resolvedTarget =
+              (activeTargetIdRef.current
+                ? nextView.targets.find((tg) => tg.id === activeTargetIdRef.current)
+                : undefined) ??
+              nextView.targets[0] ??
+              activeTargetObjRef.current;
+            if (resolvedTarget) {
+              setRetainedStage((prev) =>
+                prev && prev.host.host_id === nextView.host_id
+                  ? { host: nextView, target: resolvedTarget }
+                  : prev
+              );
+            }
+            const tid = resolvedTarget?.id ?? activeTargetIdRef.current;
+            if (tid && streamShouldRunRef.current) {
+              const qCfg = latestQualityConfigRef.current;
+              const rawFps = Math.max(
+                15,
+                qCfg.targetStreamFps ||
+                  resolvedTarget?.refresh_rate ||
+                  activeTargetRefreshRef.current ||
+                  60
+              );
+              const reqFps = resolveRequestedStreamFps({
+                rawDesiredFps: rawFps,
+                autoFpsActive: qCfg.userStreamFps == null,
+                dataSaver: qCfg.dataSaver,
+                transportKind: nextView.transport_kind,
+                rttMs: nextView.rtt_ms,
+              });
+              const codecFlags = computeCodecSubscriptionFlags(
+                h264CodecRef.current,
+                preferredCodecRef.current,
+                {
+                  h264: h264RuntimeFailedRef.current,
+                  hevc: hevcRuntimeFailedRef.current,
+                  av1: av1RuntimeFailedRef.current,
+                  vp9: vp9RuntimeFailedRef.current,
+                }
+              );
+              subscribedHostInWindowRef.current = nextView.host_id;
+              activeStreamTargetIdInSessionRef.current = tid;
+              lastSeqRef.current = 0;
+              latestBackendFrameSeqRef.current = 0;
+              activeH264DecoderRef.current?.resetForResubscribe();
+              await remoteApi
+                .subscribeRemoteStream(
+                  nextView.host_id,
+                  tid,
+                  reqFps,
+                  codecFlags.preferH264,
+                  codecFlags.preferHevc,
+                  isDedicatedSlotWindowRef.current,
+                  codecFlags.preferAv1,
+                  codecFlags.preferVp9,
+                  codecFlags.preferredCodec
+                )
+                .catch(() => {});
+            }
+            if (streamShouldRunRef.current) {
+              setStreamStale(false);
+              setStreamReconnectNonce((n) => n + 1);
+            }
+          }
+          void refreshHosts();
+          showToast(
+            payload.forceRelay
+              ? t("bento.routeModeSwitchedToast", { mode: t("bento.routeModeForceRelay") })
+              : cleanAddr
+              ? t("endpointSwitch.switchedAddrToast", { addr: cleanAddr })
+              : t("endpointSwitch.switchedAutoToast")
+          );
+        } catch (err) {
+          const fb = parseFallbackConsentError(err);
+          if (fb && !allowOfficialFallback) {
+            setFallbackConsentPrompt({
+              relayName: fb.relayName,
+              detail: fb.detail,
+              targetLabel: cleanId,
+              onApproveOnce: () => {
+                handleReconnectWithEndpoint(cleanId, payload, true);
+              },
+            });
+            return;
+          }
+          const pinnedFail = parsePinnedDirectFailedError(err);
+          if (matchedNode && isSwitchableConnectError(err)) {
+            setConnectFallbackPrompt({
+              node: matchedNode,
+              displayTitle: matchedNode.display_name,
+              dest: "window",
+              viewOnly: false,
+              errorText: localizeRemoteError(err, t),
+              failedPinnedAddr: pinnedFail?.addr ?? cleanAddr,
+              isHotReconnect: true,
+            });
+            return;
+          }
+          showToast(localizeRemoteError(err, t));
+        } finally {
+          routeModeReconnectBusyRef.current = false;
+          stageReconnectingBusyRef.current = false;
+        }
+      };
+
+      void runSwitch();
+    },
+    [applyCloudNodeSources, refreshHosts, showToast, t]
+  );
+
   const handleConnectCloudMesh = (
     node: MeshNodeSummary,
     targetId?: string,
     dest: "window" | "wall" | "transfer" | "terminal" | "none" = "window",
     viewOnly = false,
-    allowOfficialFallback = false
+    allowOfficialFallback = false,
+    routeOverrides?: {
+      routeModeOverride?: string | null;
+      preferredDirectAddr?: string | null;
+      persist?: boolean;
+    }
   ) => {
     if (agentOnlyModeRef.current) {
       showToast(t("errors.agentOnlyModeLocked"));
       return;
+    }
+    if (routeOverrides?.persist) {
+      if (routeOverrides.routeModeOverride === "force_relay") {
+        setDeviceRouteModeOverride(node.device_id, "force_relay");
+      } else if (routeOverrides.preferredDirectAddr !== undefined) {
+        setDevicePreferredEndpoint(node.device_id, routeOverrides.preferredDirectAddr);
+        if (
+          routeOverrides.routeModeOverride === null &&
+          getDeviceRouteModeOverride(node.device_id) === "force_relay"
+        ) {
+          setDeviceRouteModeOverride(node.device_id, "inherit");
+        }
+      }
     }
     setViewOnlyMode(viewOnly);
     try {
@@ -16536,7 +16896,10 @@ export default function App() {
         selectedOfficialNodeId || null,
         false,
         false,
-        allowOfficialFallback
+        allowOfficialFallback,
+        routeOverrides?.routeModeOverride,
+        undefined,
+        routeOverrides?.preferredDirectAddr
       )
       .then((view) => {
         if (mySeq !== connectSeqRef.current) {
@@ -16631,6 +16994,24 @@ export default function App() {
           setPinPrompt(null);
           setPinPromptError(null);
           setPinPromptSubmitting(false);
+        }
+        const pinnedFail = parsePinnedDirectFailedError(e);
+        if (isSwitchableConnectError(e)) {
+          const usedPinned =
+            pinnedFail?.addr ??
+            (routeOverrides?.preferredDirectAddr !== undefined
+              ? routeOverrides.preferredDirectAddr
+              : getDevicePreferredEndpoint(node.device_id));
+          setConnectFallbackPrompt({
+            node,
+            displayTitle: node.display_name,
+            targetId,
+            dest,
+            viewOnly,
+            errorText: formatConnectError(e),
+            failedPinnedAddr: usedPinned || null,
+          });
+          return;
         }
         showToast(formatConnectError(e));
       })
@@ -18032,6 +18413,64 @@ export default function App() {
       onReconnectWithRouteMode={(devId, nextMode) =>
         handleReconnectWithRouteMode(devId, nextMode)
       }
+      endpointCandidates={
+        activeHost
+          ? collectDeviceEndpointCandidates({
+              node: cloudNodes.find((n) => n.device_id === activeHost.host_id) ?? null,
+              connectedHost: activeHost,
+              bookmark: bookmarks.find((b) => b.host_id === activeHost.host_id) ?? null,
+              discoveredPeers: discovered,
+              pinnedAddr: getDevicePreferredEndpoint(activeHost.host_id),
+            })
+          : []
+      }
+      endpointDefaultPort={
+        (activeHost
+          ? cloudNodes.find((n) => n.device_id === activeHost.host_id)?.krp_port
+          : undefined) || 17582
+      }
+      onReconnectWithEndpoint={(devId, payload) =>
+        handleReconnectWithEndpoint(devId, payload)
+      }
+      onAddCustomEndpoint={(hostId, addr) =>
+        handleUpdateHostEndpoints(
+          hostId,
+          addr,
+          null,
+          activeHost?.host_id === hostId ? activeHost.host_name : null
+        )
+      }
+      onOpenEndpointSwitchForHost={(hostId) => {
+        const matchedNode = cloudNodes.find((n) => n.device_id === hostId);
+        if (!matchedNode) {
+          showToast(t("bento.routeModeCloudOnlyToast"));
+          return;
+        }
+        setConnectFallbackPrompt({
+          node: matchedNode,
+          displayTitle: matchedNode.display_name,
+          dest: "window",
+          viewOnly: false,
+          errorText: t("endpointSwitch.manualSwitchPromptDesc"),
+          failedPinnedAddr: getDevicePreferredEndpoint(hostId),
+          isHotReconnect: true,
+        });
+      }}
+      onOpenEndpointSwitchForPending={() => {
+        const pend = pendingStageConnect;
+        if (!pend?.hostId) return;
+        const matchedNode = cloudNodes.find((n) => n.device_id === pend.hostId);
+        if (!matchedNode) return;
+        cancelPendingConnect();
+        setConnectFallbackPrompt({
+          node: matchedNode,
+          displayTitle: matchedNode.display_name,
+          dest: pend.dest ?? "window",
+          viewOnly: viewOnlyMode,
+          errorText: t("endpointSwitch.slowConnectPromptDesc"),
+          failedPinnedAddr: getDevicePreferredEndpoint(pend.hostId),
+        });
+      }}
       onEnterMiniWindow={() => {
         setCssRotated90(0);
         if (isAndroidMobile || isIosMobile) {
@@ -18894,6 +19333,7 @@ export default function App() {
       desktopPermissions={desktopPermissions}
       cloudNodes={cloudNodes}
       hosts={hosts}
+      discovered={discovered}
       onSaveDeviceName={(deviceName) => {
         void remoteApi
           .setLocalDeviceName(deviceName)
@@ -18910,6 +19350,7 @@ export default function App() {
           .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onRefreshMyDevices={() => {
+        void handleScanLan();
         void refreshHosts();
         if (account?.signed_in && account.cloud_url) {
           void remoteApi
@@ -20226,6 +20667,50 @@ export default function App() {
         t={t}
       />
 
+      {connectFallbackPrompt && (() => {
+        const cf = connectFallbackPrompt;
+        const cfHost = hosts.find((h) => h.host_id === cf.node.device_id) ?? null;
+        const cfBookmark = bookmarks.find((b) => b.host_id === cf.node.device_id) ?? null;
+        const cfPinned = getDevicePreferredEndpoint(cf.node.device_id);
+        const cfRoute = getDeviceRouteModeOverride(cf.node.device_id);
+        const cfCandidates = collectDeviceEndpointCandidates({
+          node: cf.node,
+          connectedHost: cfHost,
+          bookmark: cfBookmark,
+          discoveredPeers: discovered,
+          pinnedAddr: cfPinned || cf.failedPinnedAddr,
+        });
+        return (
+          <ConnectRouteFallbackDialog
+            t={t}
+            open
+            deviceTitle={cf.displayTitle}
+            errorText={cf.errorText}
+            failedPinnedAddr={cf.failedPinnedAddr}
+            candidates={cfCandidates}
+            defaultPort={cf.node.krp_port || 17582}
+            currentPinnedAddr={cfPinned}
+            isForceRelay={cfRoute === "force_relay"}
+            onClose={() => setConnectFallbackPrompt(null)}
+            onShowToast={showToast}
+            onAddCustomEndpoint={(addr) =>
+              handleUpdateHostEndpoints(cf.node.device_id, addr, null, cf.node.display_name)
+            }
+            onRetryWith={(payload) => {
+              if (cf.isHotReconnect) {
+                handleReconnectWithEndpoint(cf.node.device_id, payload);
+                return;
+              }
+              handleConnectCloudMesh(cf.node, cf.targetId, cf.dest, cf.viewOnly, false, {
+                routeModeOverride: payload.forceRelay ? "force_relay" : null,
+                preferredDirectAddr: payload.forceRelay ? null : payload.addr,
+                persist: Boolean(payload.persist),
+              });
+            }}
+          />
+        );
+      })()}
+
       <HostKeyChangedModal
         prompt={hostKeyChangedPrompt}
         busy={hostKeyRetrustBusy}
@@ -21409,6 +21894,7 @@ export default function App() {
               });
           }}
           onDisconnectHost={(hostId) => requestDisconnectHostWithConfirm(hostId)}
+          onHostPowerActionSent={handleHostPowerActionSent}
           onToggleLocalHosting={(enable) => {
             if (enable) {
               startEnableHostFlow({
@@ -21494,6 +21980,9 @@ export default function App() {
           onWakeSuccess={handleWolWakeSuccess}
           onReconnectWithRouteMode={(devId, nextMode) =>
             handleReconnectWithRouteMode(devId, nextMode)
+          }
+          onReconnectWithEndpoint={(devId, payload) =>
+            handleReconnectWithEndpoint(devId, payload)
           }
           agentOnlyModeEnabled={Boolean(agentHostStatus?.agent_only_mode_enabled)}
           onOpenSecuritySettings={() => openSettings("security")}
@@ -21755,6 +22244,7 @@ export default function App() {
                 });
             }}
             onDisconnectHost={(hostId) => requestDisconnectHostWithConfirm(hostId)}
+            onHostPowerActionSent={handleHostPowerActionSent}
             outgoingConnectedCount={outgoingConnectedCount}
             onDisconnectAllHosts={handleDisconnectAllHosts}
             deviceMetaMap={deviceMetaMap}
@@ -21772,6 +22262,9 @@ export default function App() {
                 .catch((e) => showToast(localizeRemoteError(e, t)));
             }}
             onUpdateHostEndpoints={handleUpdateHostEndpoints}
+            onReconnectWithEndpoint={(devId, payload) =>
+              handleReconnectWithEndpoint(devId, payload)
+            }
             onShowToast={showToast}
             hasWirelessSecondDisplayTarget={eligibleSecondDisplayHosts.length > 0}
             onOpenWirelessSecondDisplay={(preferredHostId) =>

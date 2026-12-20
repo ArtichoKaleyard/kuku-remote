@@ -62,10 +62,15 @@ import {
 } from "../utils/remoteHostOta";
 import {
   DEVICE_ROUTE_OVERRIDE_EVENT,
+  getDevicePreferredEndpoint,
   getDeviceRouteModeOverride,
+  setDevicePreferredEndpoint,
   setDeviceRouteModeOverride,
+  subscribeDevicePreferredEndpoints,
   type DeviceRouteModeOverride,
 } from "../utils/deviceRouteOverride";
+import type { DeviceEndpointCandidate } from "../types/remote";
+import { EndpointSwitchPopover, type EndpointSelectionPayload } from "./EndpointSwitchPopover";
 import {
   computeToggleLockHideTopBarPatch,
   DEFAULT_WIN_TO_MAC_MODIFIER_MAP,
@@ -180,6 +185,10 @@ interface MobileControlCenterProps {
   forceSafeRelay: boolean;
   onToggleForceSafeRelay: () => void;
   onReconnectWithRouteMode?: (deviceId: string, nextMode: DeviceRouteModeOverride) => void;
+  endpointCandidates?: DeviceEndpointCandidate[];
+  endpointDefaultPort?: number;
+  onReconnectWithEndpoint?: (deviceId: string, payload: EndpointSelectionPayload) => void;
+  onAddCustomEndpoint?: (hostId: string, addr: string) => Promise<void> | void;
   presets: BuiltinKeymapSummary[];
   activeKeymap: KeymapProfile | null;
   onToggleKeymapMaster: () => void;
@@ -499,6 +508,10 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     forceSafeRelay: _forceSafeRelay,
     onToggleForceSafeRelay: _onToggleForceSafeRelay,
     onReconnectWithRouteMode,
+    endpointCandidates = [],
+    endpointDefaultPort = 17582,
+    onReconnectWithEndpoint,
+    onAddCustomEndpoint,
     presets,
     activeKeymap,
     onToggleKeymapMaster,
@@ -556,10 +569,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   const [routeModeOverride, setRouteModeOverride] = useState<DeviceRouteModeOverride>(() =>
     activeHost?.host_id ? getDeviceRouteModeOverride(activeHost.host_id) : "inherit"
   );
+  const [preferredEndpoint, setPreferredEndpoint] = useState<string | null>(() =>
+    activeHost?.host_id ? getDevicePreferredEndpoint(activeHost.host_id) : null
+  );
 
   useEffect(() => {
     const hid = activeHost?.host_id ?? "";
     setRouteModeOverride(hid ? getDeviceRouteModeOverride(hid) : "inherit");
+    setPreferredEndpoint(hid ? getDevicePreferredEndpoint(hid) : null);
     const onRouteChange = (ev: Event) => {
       const detail = (ev as CustomEvent<{ deviceId?: string; mode?: DeviceRouteModeOverride }>)
         .detail;
@@ -568,7 +585,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
       }
     };
     window.addEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteChange);
-    return () => window.removeEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteChange);
+    const unsubEp = subscribeDevicePreferredEndpoints(() => {
+      setPreferredEndpoint(hid ? getDevicePreferredEndpoint(hid) : null);
+      setRouteModeOverride(hid ? getDeviceRouteModeOverride(hid) : "inherit");
+    });
+    return () => {
+      window.removeEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteChange);
+      unsubEp();
+    };
   }, [activeHost?.host_id]);
 
   const handleSelectRouteMode = (nextMode: DeviceRouteModeOverride) => {
@@ -576,6 +600,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     if (!hid) return;
     setDeviceRouteModeOverride(hid, nextMode);
     setRouteModeOverride(nextMode);
+    if (nextMode === "force_relay") {
+      setPreferredEndpoint(null);
+    }
     if (onReconnectWithRouteMode) {
       onReconnectWithRouteMode(hid, nextMode);
     } else {
@@ -864,6 +891,57 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
             );
           })}
         </div>
+        {(endpointCandidates.length > 0 || preferredEndpoint) && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              padding: "4px 2px 0",
+            }}
+          >
+            <span style={{ fontSize: 12, color: "var(--muted-foreground)" }}>
+              {t("endpointSwitch.label")}
+            </span>
+            <EndpointSwitchPopover
+              t={t}
+              candidates={endpointCandidates}
+              defaultPort={endpointDefaultPort}
+              selectedAddr={preferredEndpoint}
+              isForceRelay={routeModeOverride === "force_relay"}
+              align="end"
+              showAddCustom={Boolean(onAddCustomEndpoint)}
+              onShowToast={onShowToast}
+              onAddCustomEndpoint={
+                onAddCustomEndpoint
+                  ? (addr) => onAddCustomEndpoint(activeHost.host_id, addr)
+                  : undefined
+              }
+              onSelect={(payload) => {
+                if (payload.forceRelay) {
+                  setDeviceRouteModeOverride(activeHost.host_id, "force_relay");
+                  setRouteModeOverride("force_relay");
+                  setPreferredEndpoint(null);
+                } else {
+                  setDevicePreferredEndpoint(activeHost.host_id, payload.addr);
+                  setPreferredEndpoint(payload.addr);
+                  if (routeModeOverride === "force_relay") {
+                    setRouteModeOverride("inherit");
+                  }
+                }
+                if (onReconnectWithEndpoint) {
+                  onReconnectWithEndpoint(activeHost.host_id, {
+                    ...payload,
+                    persist: true,
+                  });
+                } else {
+                  onShowToast?.(t("bento.routeModeSavedReconnectToast"));
+                }
+              }}
+            />
+          </div>
+        )}
       </div>
     ) : null;
 

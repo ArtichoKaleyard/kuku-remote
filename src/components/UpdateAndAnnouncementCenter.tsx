@@ -1160,7 +1160,7 @@ export function AppUpdateCard({
           >
             {checking ? t("proHome.updCheckingBtn") : t("proHome.updCheckBtn")}
           </Button>
-          {updateInfo?.has_update && !isUserSkippedTarget && (
+          {updateInfo?.has_update && !isUserSkippedTarget && !installing && (
             <Button
               type="button"
               variant="outline"

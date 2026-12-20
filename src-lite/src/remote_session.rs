@@ -183,6 +183,7 @@ pub struct ActiveRemoteSession {
     pub host_name: String,
     pub host_platform: String,
     pub addr: String,
+    pub source_node: Option<MeshNodeSummary>,
     pub transport_kind: TransportPathKind,
     pub targets: Vec<RemoteTargetSummary>,
     pub selected_target_id: String,
@@ -337,10 +338,13 @@ fn is_peer_connect_auth_error(err: &str) -> bool {
 }
 
 #[cfg(any(feature = "cloud", test))]
+#[allow(clippy::too_many_arguments)]
 pub async fn connect_mesh_node(
     node: MeshNodeSummary,
     pin: Option<String>,
     preferred_official_node_id: Option<String>,
+    route_mode_override: Option<kuku_remote::p2p_config::ConnectionRouteMode>,
+    preferred_direct_addr: Option<String>,
     backend: Arc<RemoteAppState>,
     ui_port: Arc<LiteUiPort>,
     tx: UnboundedSender<LiteMsg>,
@@ -388,6 +392,7 @@ pub async fn connect_mesh_node(
 
     let allow_overlay = !backend.is_lan_only_mode() || backend.is_lan_allow_overlay_mesh();
     let mut effective_node = node.clone();
+    let mut explicit_custom_addrs: Vec<String> = Vec::new();
     let push_node_addr = |dest: &mut Vec<String>, raw: &str| {
         let Some(norm) = kuku_remote::vault::normalize_direct_endpoint_candidate(raw) else {
             return;
@@ -399,8 +404,14 @@ pub async fn connect_mesh_node(
     if let Ok(bms) = backend.bookmarks.read()
         && let Some(bm) = bms.iter().find(|b| b.host_id == effective_node.device_id)
     {
+        if !bm.addr.trim().is_empty() {
+            explicit_custom_addrs.push(bm.addr.trim().to_owned());
+        }
         push_node_addr(&mut effective_node.lan_addrs, &bm.addr);
         for ep in &bm.endpoints {
+            if !ep.addr.trim().is_empty() {
+                explicit_custom_addrs.push(ep.addr.trim().to_owned());
+            }
             push_node_addr(&mut effective_node.lan_addrs, &ep.addr);
         }
     }
@@ -442,37 +453,61 @@ pub async fn connect_mesh_node(
             .retain(|a| !kuku_remote::is_overlay_peer_desc(a));
     }
 
+    let effective_pinned_addr =
+        if route_mode_override == Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay) {
+            None
+        } else {
+            preferred_direct_addr
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+    if let Some(ref addr) = effective_pinned_addr {
+        explicit_custom_addrs.push(addr.clone());
+    }
+
     let (client, transport_kind) = {
         #[cfg(feature = "cloud")]
-        let res = smart_connect_mesh_node_with_options(
-            cloud_client.as_ref(),
-            tok.as_deref(),
-            effective_uid.as_deref(),
-            &self_device_id,
-            &self_name,
-            self_os,
-            &effective_node,
-            clean_pin.clone(),
-            preferred_sh.as_ref(),
-            clean_official.as_deref(),
-            false,
-            None,
-            None,
+        let res = kuku_remote::with_pinned_direct_addr(
+            effective_pinned_addr.clone(),
+            kuku_remote::with_explicit_custom_direct_addrs(
+                explicit_custom_addrs.clone(),
+                smart_connect_mesh_node_with_options(
+                    cloud_client.as_ref(),
+                    tok.as_deref(),
+                    effective_uid.as_deref(),
+                    &self_device_id,
+                    &self_name,
+                    self_os,
+                    &effective_node,
+                    clean_pin.clone(),
+                    preferred_sh.as_ref(),
+                    clean_official.as_deref(),
+                    false,
+                    route_mode_override,
+                    None,
+                ),
+            ),
         )
         .await;
         #[cfg(not(feature = "cloud"))]
         let res = {
             let _ = &clean_official;
-            smart_connect_local_peer(
-                effective_uid.as_deref(),
-                &self_device_id,
-                &self_name,
-                self_os,
-                &effective_node,
-                clean_pin.clone(),
-                preferred_sh.as_ref(),
-                None,
-                None,
+            kuku_remote::with_pinned_direct_addr(
+                effective_pinned_addr.clone(),
+                kuku_remote::with_explicit_custom_direct_addrs(
+                    explicit_custom_addrs.clone(),
+                    smart_connect_local_peer(
+                        effective_uid.as_deref(),
+                        &self_device_id,
+                        &self_name,
+                        self_os,
+                        &effective_node,
+                        clean_pin.clone(),
+                        preferred_sh.as_ref(),
+                        route_mode_override,
+                        None,
+                    ),
+                ),
             )
             .await
         };
@@ -485,7 +520,8 @@ pub async fn connect_mesh_node(
                     && !err.contains("pin_or_token_required")
                     && !err.contains("AUTH_HOST_KEY_MISMATCH")
                     && !err.contains("self_connection_forbidden")
-                    && !err.contains(SELF_HOSTED_FALLBACK_CONSENT_PREFIX) =>
+                    && !err.contains(SELF_HOSTED_FALLBACK_CONSENT_PREFIX)
+                    && !err.contains(kuku_remote::PINNED_DIRECT_FAILED_PREFIX) =>
             {
                 kuku_remote::cloud::probe_lan_only_direct_mesh_node(
                     effective_uid.as_deref(),
@@ -537,8 +573,9 @@ pub async fn connect_mesh_node(
     {
         candidates.push(direct_norm);
     }
-    let session =
+    let mut session =
         setup_session_after_connect(client, transport_kind, &backend, ui_port, tx).await?;
+    session.source_node = Some(node);
     kuku_remote_backend::ops::record_connected_host_bookmark_with_candidates(
         &backend,
         &session.host_id,
@@ -729,6 +766,8 @@ pub async fn connect_by_peer_id(
                     matched,
                     pin,
                     preferred_official_node_id,
+                    None,
+                    None,
                     backend,
                     ui_port,
                     tx,
@@ -1008,6 +1047,7 @@ async fn setup_session_after_connect(
         },
         host_platform: client.host_platform.clone(),
         addr: client.addr.clone(),
+        source_node: None,
         transport_kind,
         targets,
         selected_target_id,
@@ -1411,10 +1451,10 @@ fn spawn_video_pump(
                 break;
             }
             if !client.is_connected() || *disc_rx.borrow() {
-                let _ = tx.send(LiteMsg::RemoteDisconnected {
-                    host_id,
-                    reason: "Connection closed by remote host".to_owned(),
-                });
+                let reason = client
+                    .kicked_by_host_reason()
+                    .unwrap_or_else(|| "Connection closed by remote host".to_owned());
+                let _ = tx.send(LiteMsg::RemoteDisconnected { host_id, reason });
                 ui_port.wake();
                 break;
             }
@@ -3109,6 +3149,8 @@ mod tests {
             .block_on(connect_mesh_node(
                 wan_only_node,
                 Some("654321".to_owned()),
+                None,
+                None,
                 None,
                 Arc::clone(&backend),
                 ui_port,

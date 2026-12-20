@@ -2513,6 +2513,223 @@ int kuku_macos_selftest_audio_planar_f32_decode(
 static _Atomic uint64_t gExclusionGen = 1;
 static BOOL kuku_is_own_excluded_window_title(NSString * _Nullable title);
 
+static BOOL kuku_is_host_guard_window_title(NSString * _Nullable title) {
+    if (!title || title.length == 0) {
+        return NO;
+    }
+    return [title isEqualToString:@"KuKu 远程安全提示"]
+        || [title rangeOfString:@"KuKu 远程安全提示"].location != NSNotFound;
+}
+
+static os_unfair_lock gHostGuardDodgeLock = OS_UNFAIR_LOCK_INIT;
+static uint64_t gHostGuardSyncedExclGen = 0;
+static BOOL gHostGuardKnownVisible = NO;
+static CGRect gHostGuardQuartzRect = { {0, 0}, {0, 0} };
+static BOOL gHostGuardDodgeActive = NO;
+static CGRect gHostGuardHomeQuartzRect = { {0, 0}, {0, 0} };
+static uint64_t gHostGuardLastHitNs = 0;
+static BOOL gHostGuardRestoreScheduled = NO;
+static BOOL gHostGuardInternalMove = NO;
+
+static void kuku_compute_host_guard_dodge_pos_c(
+    int32_t wl,
+    int32_t wt,
+    int32_t wr,
+    int32_t wb,
+    int32_t cur_x,
+    int32_t cur_y,
+    int32_t win_w,
+    int32_t win_h,
+    int32_t ptr_x,
+    int32_t ptr_y,
+    int32_t *out_x,
+    int32_t *out_y
+) {
+    int32_t w = win_w < 80 ? 80 : win_w;
+    int32_t h = win_h < 24 ? 24 : win_h;
+    int32_t min_x = wl + 16;
+    int32_t max_x = wr - w - 16;
+    if (max_x < min_x) max_x = min_x;
+    int32_t min_y = wt + 12;
+    int32_t max_y = wb - h - 16;
+    if (max_y < min_y) max_y = min_y;
+    int32_t mid_y = wt + (wb - wt) / 2;
+
+    int32_t keep_x = cur_x < min_x ? min_x : (cur_x > max_x ? max_x : cur_x);
+    int32_t keep_y = cur_y < min_y ? min_y : (cur_y > max_y ? max_y : cur_y);
+
+    int32_t down_y_a = ptr_y + 24;
+    int32_t down_y_b = cur_y + h + 16;
+    int32_t down_y = down_y_a > down_y_b ? down_y_a : down_y_b;
+    int32_t up_y_a = ptr_y - h - 24;
+    int32_t up_y_b = cur_y - h - 16;
+    int32_t up_y = up_y_a < up_y_b ? up_y_a : up_y_b;
+
+    if (cur_y > wt + 80 && up_y >= min_y && !(ptr_x >= keep_x - 8 && ptr_x <= keep_x + w + 8 && ptr_y >= up_y - 8 && ptr_y <= up_y + h + 8)) {
+        *out_x = keep_x;
+        *out_y = up_y;
+        return;
+    }
+    if (down_y <= max_y && down_y <= mid_y && !(ptr_x >= keep_x - 8 && ptr_x <= keep_x + w + 8 && ptr_y >= down_y - 8 && ptr_y <= down_y + h + 8)) {
+        *out_x = keep_x;
+        *out_y = down_y;
+        return;
+    }
+    if (up_y >= min_y && !(ptr_x >= keep_x - 8 && ptr_x <= keep_x + w + 8 && ptr_y >= up_y - 8 && ptr_y <= up_y + h + 8)) {
+        *out_x = keep_x;
+        *out_y = up_y;
+        return;
+    }
+    int32_t left_x = cur_x - w - 24;
+    if (left_x < min_x) left_x = min_x;
+    if (!(ptr_x >= left_x - 8 && ptr_x <= left_x + w + 8 && ptr_y >= keep_y - 8 && ptr_y <= keep_y + h + 8)) {
+        *out_x = left_x;
+        *out_y = keep_y;
+        return;
+    }
+    int32_t right_x = cur_x + w + 24;
+    if (right_x > max_x) right_x = max_x;
+    if (!(ptr_x >= right_x - 8 && ptr_x <= right_x + w + 8 && ptr_y >= keep_y - 8 && ptr_y <= keep_y + h + 8)) {
+        *out_x = right_x;
+        *out_y = keep_y;
+        return;
+    }
+    if (cur_y + h / 2 >= mid_y) {
+        int32_t fy = wt + 44;
+        if (fy < min_y) fy = min_y;
+        if (fy > max_y) fy = max_y;
+        *out_x = keep_x;
+        *out_y = fy;
+    } else {
+        *out_x = keep_x;
+        *out_y = max_y;
+    }
+}
+
+static CGFloat kuku_primary_screen_height_on_main(void) {
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    if (screens.count > 0) {
+        return screens.firstObject.frame.size.height;
+    }
+    return CGDisplayBounds(CGMainDisplayID()).size.height;
+}
+
+static CGRect kuku_cocoa_rect_to_quartz(NSRect f, CGFloat primaryH) {
+    return CGRectMake(f.origin.x, primaryH - (f.origin.y + f.size.height), f.size.width, f.size.height);
+}
+
+static NSWindow * _Nullable kuku_find_visible_host_guard_window_on_main(void) {
+    if (NSApp == nil) {
+        return nil;
+    }
+    for (NSWindow *w in NSApp.windows) {
+        if (w.isVisible && kuku_is_host_guard_window_title(w.title)) {
+            return w;
+        }
+    }
+    return nil;
+}
+
+static void kuku_refresh_host_guard_rect_on_main(NSWindow * _Nullable w, BOOL forceHidden) {
+    CGFloat primaryH = kuku_primary_screen_height_on_main();
+    BOOL visible = (!forceHidden && w != nil && w.isVisible);
+    CGRect qRect = visible ? kuku_cocoa_rect_to_quartz(w.frame, primaryH) : CGRectZero;
+    uint64_t curGen = atomic_load_explicit(&gExclusionGen, memory_order_acquire);
+    os_unfair_lock_lock(&gHostGuardDodgeLock);
+    gHostGuardSyncedExclGen = curGen;
+    gHostGuardKnownVisible = visible;
+    gHostGuardQuartzRect = qRect;
+    if (visible && !gHostGuardDodgeActive) {
+        gHostGuardHomeQuartzRect = qRect;
+    }
+    os_unfair_lock_unlock(&gHostGuardDodgeLock);
+}
+
+static void kuku_schedule_host_guard_restore_on_main(void) {
+    os_unfair_lock_lock(&gHostGuardDodgeLock);
+    if (gHostGuardRestoreScheduled) {
+        os_unfair_lock_unlock(&gHostGuardDodgeLock);
+        return;
+    }
+    gHostGuardRestoreScheduled = YES;
+    os_unfair_lock_unlock(&gHostGuardDodgeLock);
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250ULL * 1000000ULL)), dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            NSWindow *guardWin = kuku_find_visible_host_guard_window_on_main();
+            if (guardWin == nil) {
+                os_unfair_lock_lock(&gHostGuardDodgeLock);
+                gHostGuardDodgeActive = NO;
+                gHostGuardKnownVisible = NO;
+                gHostGuardQuartzRect = CGRectZero;
+                gHostGuardRestoreScheduled = NO;
+                os_unfair_lock_unlock(&gHostGuardDodgeLock);
+                return;
+            }
+            CGPoint cur = CGPointMake(-99999.0, -99999.0);
+            CGEventRef ev = CGEventCreate(NULL);
+            if (ev != NULL) {
+                cur = CGEventGetLocation(ev);
+                CFRelease(ev);
+            }
+            uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            CGRect homeQ = CGRectZero;
+            BOOL shouldReschedule = NO;
+            BOOL shouldRestore = NO;
+            os_unfair_lock_lock(&gHostGuardDodgeLock);
+            if (!gHostGuardDodgeActive) {
+                gHostGuardRestoreScheduled = NO;
+            } else if (CGRectContainsPoint(CGRectInset(gHostGuardHomeQuartzRect, -16.0, -16.0), cur)) {
+                gHostGuardLastHitNs = nowNs;
+                shouldReschedule = YES;
+            } else if (nowNs > gHostGuardLastHitNs && (nowNs - gHostGuardLastHitNs) < (900ULL * 1000000ULL)) {
+                shouldReschedule = YES;
+            } else {
+                homeQ = gHostGuardHomeQuartzRect;
+                gHostGuardDodgeActive = NO;
+                gHostGuardRestoreScheduled = NO;
+                shouldRestore = YES;
+            }
+            if (shouldReschedule) {
+                gHostGuardRestoreScheduled = NO;
+            }
+            os_unfair_lock_unlock(&gHostGuardDodgeLock);
+
+            if (shouldReschedule) {
+                kuku_schedule_host_guard_restore_on_main();
+                return;
+            }
+            if (shouldRestore) {
+                CGFloat primaryH = kuku_primary_screen_height_on_main();
+                NSScreen *scr = guardWin.screen ?: [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
+                NSRect f = guardWin.frame;
+                CGFloat targetX = homeQ.origin.x;
+                CGFloat targetY = homeQ.origin.y;
+                if (scr != nil) {
+                    CGRect workQ = kuku_cocoa_rect_to_quartz(scr.visibleFrame, primaryH);
+                    CGFloat minX = workQ.origin.x + 8.0;
+                    CGFloat maxX = workQ.origin.x + workQ.size.width - f.size.width - 12.0;
+                    if (maxX < minX) maxX = minX;
+                    CGFloat minY = workQ.origin.y + 8.0;
+                    CGFloat maxY = workQ.origin.y + workQ.size.height - f.size.height - 8.0;
+                    if (maxY < minY) maxY = minY;
+                    if (targetX < minX) targetX = minX;
+                    if (targetX > maxX) targetX = maxX;
+                    if (targetY < minY) targetY = minY;
+                    if (targetY > maxY) targetY = maxY;
+                }
+                gHostGuardInternalMove = YES;
+                [guardWin setFrameOrigin:NSMakePoint(targetX, primaryH - targetY - f.size.height)];
+                gHostGuardInternalMove = NO;
+                guardWin.ignoresMouseEvents = NO;
+                kuku_refresh_host_guard_rect_on_main(guardWin, NO);
+            } else {
+                guardWin.ignoresMouseEvents = NO;
+            }
+        }
+    });
+}
+
 void kuku_macos_bump_exclusion_gen(void) {
     atomic_fetch_add_explicit(&gExclusionGen, 1, memory_order_release);
 }
@@ -2530,13 +2747,161 @@ static void kuku_ensure_exclusion_window_observers(void) {
                         if (kuku_is_own_excluded_window_title(w.title)) {
                             kuku_macos_bump_exclusion_gen();
                         }
+                        if (kuku_is_host_guard_window_title(w.title)) {
+                            BOOL closing = [note.name isEqualToString:NSWindowWillCloseNotification];
+                            kuku_refresh_host_guard_rect_on_main(closing ? nil : w, closing);
+                        }
+                    }
+                };
+                void (^onWinGeomEvt)(NSNotification *) = ^(NSNotification *note) {
+                    if (gHostGuardInternalMove) {
+                        return;
+                    }
+                    if ([note.object isKindOfClass:[NSWindow class]]) {
+                        NSWindow *w = (NSWindow *)note.object;
+                        if (kuku_is_host_guard_window_title(w.title)) {
+                            kuku_refresh_host_guard_rect_on_main(w, NO);
+                        }
                     }
                 };
                 [nc addObserverForName:NSWindowDidChangeOcclusionStateNotification object:nil queue:mq usingBlock:onWinEvt];
                 [nc addObserverForName:NSWindowWillCloseNotification object:nil queue:mq usingBlock:onWinEvt];
+                [nc addObserverForName:NSWindowDidMoveNotification object:nil queue:mq usingBlock:onWinGeomEvt];
+                [nc addObserverForName:NSWindowDidResizeNotification object:nil queue:mq usingBlock:onWinGeomEvt];
             }
         });
     });
+}
+
+void kuku_macos_clear_host_guard_dodge_state(void) {
+    os_unfair_lock_lock(&gHostGuardDodgeLock);
+    gHostGuardDodgeActive = NO;
+    gHostGuardSyncedExclGen = 0;
+    os_unfair_lock_unlock(&gHostGuardDodgeLock);
+    if (NSApp == nil) {
+        return;
+    }
+    void (^resetBlock)(void) = ^{
+        @autoreleasepool {
+            NSWindow *guardWin = kuku_find_visible_host_guard_window_on_main();
+            if (guardWin != nil) {
+                guardWin.ignoresMouseEvents = NO;
+                kuku_refresh_host_guard_rect_on_main(guardWin, NO);
+            } else {
+                kuku_refresh_host_guard_rect_on_main(nil, YES);
+            }
+        }
+    };
+    if (pthread_main_np() != 0) {
+        resetBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), resetBlock);
+    }
+}
+
+void kuku_macos_dodge_host_guard_for_remote_point(double gx, double gy) {
+    kuku_ensure_exclusion_window_observers();
+    uint64_t curGen = atomic_load_explicit(&gExclusionGen, memory_order_acquire);
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    CGPoint pt = CGPointMake((CGFloat)gx, (CGFloat)gy);
+
+    os_unfair_lock_lock(&gHostGuardDodgeLock);
+    if (gHostGuardDodgeActive && CGRectContainsPoint(CGRectInset(gHostGuardHomeQuartzRect, -16.0, -16.0), pt)) {
+        gHostGuardLastHitNs = nowNs;
+    }
+    if (gHostGuardSyncedExclGen == curGen) {
+        if (!gHostGuardKnownVisible || !CGRectContainsPoint(CGRectInset(gHostGuardQuartzRect, -10.0, -10.0), pt)) {
+            os_unfair_lock_unlock(&gHostGuardDodgeLock);
+            return;
+        }
+    }
+    os_unfair_lock_unlock(&gHostGuardDodgeLock);
+
+    if (NSApp == nil) {
+        return;
+    }
+
+    void (^dodgeWork)(void) = ^{
+        @autoreleasepool {
+            NSWindow *guardWin = kuku_find_visible_host_guard_window_on_main();
+            if (guardWin == nil) {
+                kuku_refresh_host_guard_rect_on_main(nil, YES);
+                return;
+            }
+            CGFloat primaryH = kuku_primary_screen_height_on_main();
+            NSRect f = guardWin.frame;
+            CGRect qRect = kuku_cocoa_rect_to_quartz(f, primaryH);
+            uint64_t liveGen = atomic_load_explicit(&gExclusionGen, memory_order_acquire);
+            os_unfair_lock_lock(&gHostGuardDodgeLock);
+            gHostGuardSyncedExclGen = liveGen;
+            gHostGuardKnownVisible = YES;
+            gHostGuardQuartzRect = qRect;
+            if (!gHostGuardDodgeActive) {
+                gHostGuardHomeQuartzRect = qRect;
+            }
+            os_unfair_lock_unlock(&gHostGuardDodgeLock);
+
+            if (!CGRectContainsPoint(CGRectInset(qRect, -10.0, -10.0), pt)) {
+                return;
+            }
+            guardWin.ignoresMouseEvents = YES;
+            NSScreen *scr = guardWin.screen ?: [NSScreen mainScreen] ?: NSScreen.screens.firstObject;
+            CGRect workQ = scr != nil
+                ? kuku_cocoa_rect_to_quartz(scr.visibleFrame, primaryH)
+                : CGDisplayBounds(CGMainDisplayID());
+
+            uint64_t hitNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            os_unfair_lock_lock(&gHostGuardDodgeLock);
+            if (!gHostGuardDodgeActive) {
+                gHostGuardHomeQuartzRect = qRect;
+                gHostGuardDodgeActive = YES;
+            }
+            gHostGuardLastHitNs = hitNs;
+            os_unfair_lock_unlock(&gHostGuardDodgeLock);
+
+            int32_t newQx = (int32_t)llround(qRect.origin.x);
+            int32_t newQy = (int32_t)llround(qRect.origin.y);
+            kuku_compute_host_guard_dodge_pos_c(
+                (int32_t)llround(workQ.origin.x),
+                (int32_t)llround(workQ.origin.y),
+                (int32_t)llround(workQ.origin.x + workQ.size.width),
+                (int32_t)llround(workQ.origin.y + workQ.size.height),
+                (int32_t)llround(qRect.origin.x),
+                (int32_t)llround(qRect.origin.y),
+                (int32_t)llround(f.size.width),
+                (int32_t)llround(f.size.height),
+                (int32_t)llround(gx),
+                (int32_t)llround(gy),
+                &newQx,
+                &newQy
+            );
+
+            gHostGuardInternalMove = YES;
+            [guardWin setFrameOrigin:NSMakePoint((CGFloat)newQx, primaryH - (CGFloat)newQy - f.size.height)];
+            gHostGuardInternalMove = NO;
+
+            CGRect newQRect = CGRectMake((CGFloat)newQx, (CGFloat)newQy, f.size.width, f.size.height);
+            os_unfair_lock_lock(&gHostGuardDodgeLock);
+            gHostGuardQuartzRect = newQRect;
+            os_unfair_lock_unlock(&gHostGuardDodgeLock);
+
+            if (!CGRectContainsPoint(CGRectInset(newQRect, -4.0, -4.0), pt)) {
+                guardWin.ignoresMouseEvents = NO;
+            }
+            kuku_schedule_host_guard_restore_on_main();
+        }
+    };
+
+    if (pthread_main_np() != 0) {
+        dodgeWork();
+    } else {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            dodgeWork();
+            dispatch_semaphore_signal(sem);
+        });
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15ULL * 1000000ULL)));
+    }
 }
 
 static NSMutableDictionary<NSNumber *, KukuMacCaptureOutput *> *gCapturesByDisplay = nil;
@@ -6284,13 +6649,19 @@ void kuku_macos_sync_power_assertion(int listening, int active_controllers) {
     }
 }
 
-void kuku_macos_install_power_sleep_observer(void (*on_suspend)(void), void (*on_resume)(void)) {
+void kuku_macos_install_power_sleep_observer(
+    void (*on_suspend)(void),
+    void (*on_resume)(void),
+    void (*on_poweroff)(void)
+) {
     @autoreleasepool {
         static dispatch_once_t sOnce;
         static void (*sOnSuspend)(void) = NULL;
         static void (*sOnResume)(void) = NULL;
+        static void (*sOnPowerOff)(void) = NULL;
         sOnSuspend = on_suspend;
         sOnResume = on_resume;
+        sOnPowerOff = on_poweroff;
         dispatch_once(&sOnce, ^{
             NSNotificationCenter *nc = [[NSWorkspace sharedWorkspace] notificationCenter];
             [nc addObserverForName:NSWorkspaceWillSleepNotification
@@ -6309,6 +6680,15 @@ void kuku_macos_install_power_sleep_observer(void (*on_suspend)(void), void (*on
                 (void)note;
                 if (sOnResume != NULL) {
                     sOnResume();
+                }
+            }];
+            [nc addObserverForName:NSWorkspaceWillPowerOffNotification
+                            object:nil
+                             queue:nil
+                        usingBlock:^(NSNotification * _Nonnull note) {
+                (void)note;
+                if (sOnPowerOff != NULL) {
+                    sOnPowerOff();
                 }
             }];
         });

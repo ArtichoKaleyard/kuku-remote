@@ -3784,6 +3784,7 @@ pub fn run() {
             commands::list_private_cloud_peers,
             commands::connect_private_cloud_peer_id,
             commands::smart_connect_mesh_node,
+            commands::probe_direct_endpoints,
             commands::reset_remote_network_stack,
             commands::get_dynamic_network_profile,
             commands::get_local_network_profile_override,

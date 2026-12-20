@@ -93,10 +93,15 @@ import type {
 } from "../utils/displayResolutionPolicy";
 import {
   DEVICE_ROUTE_OVERRIDE_EVENT,
+  getDevicePreferredEndpoint,
   getDeviceRouteModeOverride,
+  setDevicePreferredEndpoint,
   setDeviceRouteModeOverride,
+  subscribeDevicePreferredEndpoints,
   type DeviceRouteModeOverride,
 } from "../utils/deviceRouteOverride";
+import type { DeviceEndpointCandidate } from "../types/remote";
+import { EndpointSwitchPopover, type EndpointSelectionPayload } from "./EndpointSwitchPopover";
 import {
   clearSavedDisplaySystemScale,
   getSavedDisplaySystemScale,
@@ -280,6 +285,10 @@ export interface DesktopStageBarProps {
   onUntrackVirtualDisplay?: (hostId: string, targetId: string) => void;
   onDisconnectSession?: () => void;
   onReconnectWithRouteMode?: (deviceId: string, nextMode: DeviceRouteModeOverride) => void;
+  endpointCandidates?: DeviceEndpointCandidate[];
+  endpointDefaultPort?: number;
+  onReconnectWithEndpoint?: (deviceId: string, payload: EndpointSelectionPayload) => void;
+  onAddCustomEndpoint?: (hostId: string, addr: string) => Promise<void> | void;
   remoteHostUpdateStatus?: RemoteHostUpdateStatus | null;
   onUpdateRemoteHostUpdateStatus?: (status: RemoteHostUpdateStatus) => void;
 }
@@ -569,6 +578,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onUntrackVirtualDisplay,
     onDisconnectSession,
     onReconnectWithRouteMode,
+  endpointCandidates = [],
+  endpointDefaultPort = 17582,
+  onReconnectWithEndpoint,
+  onAddCustomEndpoint,
     onRefreshHosts,
     onShowToast,
     onShowStageHudToast,
@@ -652,10 +665,14 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   const [deviceRouteMode, setDeviceRouteMode] = useState<DeviceRouteModeOverride>(() =>
     activeHost?.host_id ? getDeviceRouteModeOverride(activeHost.host_id) : "inherit"
   );
+  const [preferredEndpoint, setPreferredEndpoint] = useState<string | null>(() =>
+    activeHost?.host_id ? getDevicePreferredEndpoint(activeHost.host_id) : null
+  );
 
   useEffect(() => {
     const hid = activeHost?.host_id ?? "";
     setDeviceRouteMode(hid ? getDeviceRouteModeOverride(hid) : "inherit");
+    setPreferredEndpoint(hid ? getDevicePreferredEndpoint(hid) : null);
     const onRouteChange = (ev: Event) => {
       const detail = (ev as CustomEvent<{ deviceId?: string; mode?: DeviceRouteModeOverride }>)
         .detail;
@@ -664,7 +681,14 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       }
     };
     window.addEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteChange);
-    return () => window.removeEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteChange);
+    const unsubEp = subscribeDevicePreferredEndpoints(() => {
+      setPreferredEndpoint(hid ? getDevicePreferredEndpoint(hid) : null);
+      setDeviceRouteMode(hid ? getDeviceRouteModeOverride(hid) : "inherit");
+    });
+    return () => {
+      window.removeEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteChange);
+      unsubEp();
+    };
   }, [activeHost?.host_id]);
   const [viewBarHidden, setViewBarHidden] = useState(false);
   const [displayModesInfo, setDisplayModesInfo] = useState<RemoteDisplayModesView | null>(null);
@@ -3154,6 +3178,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 onClick={() => {
                                   setDeviceRouteModeOverride(activeHost.host_id, opt.mode);
                                   setDeviceRouteMode(opt.mode);
+                                  if (opt.mode === "force_relay") {
+                                    setPreferredEndpoint(null);
+                                  }
                                   if (onReconnectWithRouteMode) {
                                     onReconnectWithRouteMode(activeHost.host_id, opt.mode);
                                   } else {
@@ -3166,6 +3193,57 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             );
                           })}
                         </div>
+                        {(endpointCandidates.length > 0 || preferredEndpoint) && (
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                              marginTop: 8,
+                            }}
+                          >
+                            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                              {t("endpointSwitch.label")}
+                            </span>
+                            <EndpointSwitchPopover
+                              t={t}
+                              candidates={endpointCandidates}
+                              defaultPort={endpointDefaultPort}
+                              selectedAddr={preferredEndpoint}
+                              isForceRelay={deviceRouteMode === "force_relay"}
+                              align="end"
+                              showAddCustom={Boolean(onAddCustomEndpoint)}
+                              onShowToast={onShowToast}
+                              onAddCustomEndpoint={
+                                onAddCustomEndpoint
+                                  ? (addr) => onAddCustomEndpoint(activeHost.host_id, addr)
+                                  : undefined
+                              }
+                              onSelect={(payload) => {
+                                if (payload.forceRelay) {
+                                  setDeviceRouteModeOverride(activeHost.host_id, "force_relay");
+                                  setDeviceRouteMode("force_relay");
+                                  setPreferredEndpoint(null);
+                                } else {
+                                  setDevicePreferredEndpoint(activeHost.host_id, payload.addr);
+                                  setPreferredEndpoint(payload.addr);
+                                  if (deviceRouteMode === "force_relay") {
+                                    setDeviceRouteMode("inherit");
+                                  }
+                                }
+                                if (onReconnectWithEndpoint) {
+                                  onReconnectWithEndpoint(activeHost.host_id, {
+                                    ...payload,
+                                    persist: true,
+                                  });
+                                } else {
+                                  onShowToast?.(t("bento.routeModeSavedReconnectToast"));
+                                }
+                              }}
+                            />
+                          </div>
+                        )}
                       </div>
                     )}
 
