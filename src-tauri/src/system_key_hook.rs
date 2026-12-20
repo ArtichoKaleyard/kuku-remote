@@ -2648,11 +2648,15 @@ mod imp {
         }
         let prev_cb = LAST_WATCHDOG_CB_COUNT.swap(cb_count, Ordering::AcqRel);
         if prev_cb == cb_count {
-            let _ = WATCHDOG_ZERO_DELTA_STREAK.fetch_update(
+            let mut cur = WATCHDOG_ZERO_DELTA_STREAK.load(Ordering::Acquire);
+            while let Err(next) = WATCHDOG_ZERO_DELTA_STREAK.compare_exchange_weak(
+                cur,
+                cur.saturating_add(1),
                 Ordering::AcqRel,
                 Ordering::Acquire,
-                |v| Some(v.saturating_add(1)),
-            );
+            ) {
+                cur = next;
+            }
         } else {
             WATCHDOG_ZERO_DELTA_STREAK.store(0, Ordering::Release);
         }
