@@ -1792,7 +1792,21 @@ void main() {
               mv.dstX + mv.width <= bw &&
               mv.dstY + mv.height <= bh
             ) {
-              // Copy via staging FBO so overlapping vertical scrolls never corrupt source rows.
+              if (
+                !this.hybridWatermarks.shouldApplyMoveRect(
+                  bw,
+                  bh,
+                  mv.dstX,
+                  mv.dstY,
+                  mv.width,
+                  mv.height,
+                  batch.refFrameSeq
+                )
+              ) {
+                this.hybridDiagStaleDropped++;
+                continue;
+              }
+              // Copy via staging FBO so overlapping 2D scrolls/drags never corrupt source pixels.
               gl2.blitFramebuffer(
                 mv.srcX,
                 mv.srcY,
@@ -1859,7 +1873,11 @@ void main() {
         const start = vi;
         const rowY = validItems[start].gridY;
         while (
+          validItems[start].payload.byteLength > 0 &&
+          (validItems[start].payload[0] & 1) !== 0 &&
           vi + 1 < validItems.length &&
+          validItems[vi + 1].payload.byteLength > 0 &&
+          (validItems[vi + 1].payload[0] & 1) !== 0 &&
           validItems[vi + 1].gridY === rowY &&
           validItems[vi + 1].gridX === validItems[vi].gridX + 1
         ) {
@@ -2027,18 +2045,33 @@ void main() {
     }
     for (const mv of batch.moveRects) {
       if (
+        mv.width > 0 &&
+        mv.height > 0 &&
         mv.srcX + mv.width <= bw &&
         mv.srcY + mv.height <= bh &&
         mv.dstX + mv.width <= bw &&
         mv.dstY + mv.height <= bh
       ) {
-        const overlapsDown =
-          mv.dstY > mv.srcY &&
-          mv.srcY < mv.dstY + mv.height &&
-          mv.dstY < mv.srcY + mv.height &&
+        if (
+          !this.hybridWatermarks.shouldApplyMoveRect(
+            bw,
+            bh,
+            mv.dstX,
+            mv.dstY,
+            mv.width,
+            mv.height,
+            batch.refFrameSeq
+          )
+        ) {
+          this.hybridDiagStaleDropped++;
+          continue;
+        }
+        const overlapsAny =
           mv.srcX < mv.dstX + mv.width &&
-          mv.dstX < mv.srcX + mv.width;
-        if (overlapsDown && typeof document !== "undefined") {
+          mv.dstX < mv.srcX + mv.width &&
+          mv.srcY < mv.dstY + mv.height &&
+          mv.dstY < mv.srcY + mv.height;
+        if (overlapsAny && typeof document !== "undefined") {
           if (!this.hybrid2dMoveScratchCanvas) {
             this.hybrid2dMoveScratchCanvas = document.createElement("canvas");
             this.hybrid2dMoveScratchCtx = this.hybrid2dMoveScratchCanvas.getContext("2d");
@@ -2112,7 +2145,11 @@ void main() {
       const start = vi2d;
       const rowY = valid2d[start].gridY;
       while (
+        valid2d[start].payload.byteLength > 0 &&
+        (valid2d[start].payload[0] & 1) !== 0 &&
         vi2d + 1 < valid2d.length &&
+        valid2d[vi2d + 1].payload.byteLength > 0 &&
+        (valid2d[vi2d + 1].payload[0] & 1) !== 0 &&
         valid2d[vi2d + 1].gridY === rowY &&
         valid2d[vi2d + 1].gridX === valid2d[vi2d].gridX + 1
       ) {

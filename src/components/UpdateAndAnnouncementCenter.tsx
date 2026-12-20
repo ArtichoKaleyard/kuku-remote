@@ -74,6 +74,19 @@ function isIosExternalUpdateInfo(info: AppUpdateCheckView | null | undefined): b
   );
 }
 
+function isNativeCoreCatchupUpdate(
+  info: AppUpdateCheckView | null | undefined,
+  displayVersion?: string
+): boolean {
+  if (!info?.has_update || info.update_mode === "ui_hot") return false;
+  const nat = normalizeVersionTag(info.native_version || "");
+  const lat = normalizeVersionTag(info.latest_version || "");
+  const ui = normalizeVersionTag(
+    info.active_ui_version || displayVersion || info.current_version || ""
+  );
+  return Boolean(nat && lat && nat !== lat && ui === lat);
+}
+
 function formatBytesSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0.0 MB";
   if (bytes < 1024 * 1024) {
@@ -759,16 +772,33 @@ export function StartupUpdateAndAnnouncementPopups({
 
   if (showUpdateModal && updatePrompt) {
     const isIosExternalUpdate = isIosExternalUpdateInfo(updatePrompt);
+    const isNativeCatchup = isNativeCoreCatchupUpdate(updatePrompt);
+    const catchupNativeVer = updatePrompt.native_version || updatePrompt.current_version;
+    const catchupUiVer = updatePrompt.active_ui_version || updatePrompt.latest_version;
     return (
       <DecisionDialog
-        title={t("proHome.updAvailableTitle", { version: updatePrompt.latest_version })}
+        title={
+          isNativeCatchup
+            ? t("proHome.updNativeCatchupTitle", { version: updatePrompt.latest_version })
+            : t("proHome.updAvailableTitle", { version: updatePrompt.latest_version })
+        }
         description={updatePrompt.update_mode === "ui_hot"
               ? t("proHome.updUiHotDesc")
               : updatePrompt.update_mode === "core_silent"
-                ? t("proHome.updCoreSilentDesc")
+                ? isNativeCatchup
+                  ? t("proHome.updNativeCatchupDesc", {
+                      nativeVersion: catchupNativeVer,
+                      uiVersion: catchupUiVer,
+                    })
+                  : t("proHome.updCoreSilentDesc")
                 : isIosExternalUpdate
                   ? t("proHome.updIosAvailableDesc")
-                  : t("proHome.updAvailableDesc")}
+                  : isNativeCatchup
+                    ? t("proHome.updNativeCatchupDesc", {
+                        nativeVersion: catchupNativeVer,
+                        uiVersion: catchupUiVer,
+                      })
+                    : t("proHome.updAvailableDesc")}
         icon={Download}
         closeLabel={t("common.close")}
         onCancel={() => setDismissedUpdateVer(updatePrompt.latest_version)}
@@ -876,7 +906,17 @@ export function StartupUpdateAndAnnouncementPopups({
         }
       >
         <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-          {updatePrompt.current_version} → <strong>{updatePrompt.latest_version}</strong>
+          {isNativeCatchup ? (
+            t("proHome.updNativeCatchupVersionLine", {
+              nativeVersion: catchupNativeVer,
+              latestVersion: updatePrompt.latest_version,
+              uiVersion: catchupUiVer,
+            })
+          ) : (
+            <>
+              {updatePrompt.current_version} → <strong>{updatePrompt.latest_version}</strong>
+            </>
+          )}
           {updatePrompt.file_size_bytes > 0
             ? updatePrompt.file_size_bytes < 1024 * 1024
               ? ` · ${Math.max(1, Math.round(updatePrompt.file_size_bytes / 1024))} KB`
@@ -1066,6 +1106,9 @@ export function AppUpdateCard({
     updateInfo?.has_update && isUpdateVersionSkipped(updateInfo.latest_version, skippedVersion)
   );
   const isIosExternalUpdate = isIosExternalUpdateInfo(updateInfo);
+  const isNativeCatchup = isNativeCoreCatchupUpdate(updateInfo, currentVersion);
+  const catchupNativeVer = updateInfo?.native_version || updateInfo?.current_version || currentVersion;
+  const catchupUiVer = updateInfo?.active_ui_version || currentVersion;
 
   return (
     <Card className="overflow-visible p-5 shadow-none" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -1073,8 +1116,18 @@ export function AppUpdateCard({
         <div>
           <div style={{ fontSize: 14.5, fontWeight: 700 }}>{t("proHome.updCardTitle")}</div>
           <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3 }}>
-            v{currentVersion}
-            {updateInfo?.has_update ? ` → v${updateInfo.latest_version}` : ""}
+            {isNativeCatchup && updateInfo
+              ? t("proHome.updNativeCatchupVersionLine", {
+                  nativeVersion: catchupNativeVer,
+                  latestVersion: updateInfo.latest_version,
+                  uiVersion: catchupUiVer,
+                })
+              : (
+                <>
+                  v{currentVersion}
+                  {updateInfo?.has_update ? ` → v${updateInfo.latest_version}` : ""}
+                </>
+              )}
             {updateInfo?.has_update && updateInfo.file_size_bytes > 0
               ? ` · ${formatBytesSize(updateInfo.file_size_bytes)}`
               : ""}
@@ -1213,24 +1266,6 @@ export function AppUpdateCard({
             t={t}
           />
         )}
-          {updateInfo?.has_update && !isUserSkippedTarget && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={checking || installing}
-              onClick={() => {
-                saveSkippedUpdateVersion(updateInfo.latest_version);
-                onShowToast?.(
-                  t("proHome.updSkippedVersionToast", {
-                    version: updateInfo.latest_version,
-                  })
-                );
-              }}
-            >
-              {t("proHome.updSkipVersionBtn")}
-            </Button>
-          )}
       {updateInfo?.has_update && (
         <>
           {isSuppressedTarget && (
@@ -1267,10 +1302,20 @@ export function AppUpdateCard({
             {updateInfo.update_mode === "ui_hot"
               ? t("proHome.updUiHotDesc")
               : updateInfo.update_mode === "core_silent"
-                ? t("proHome.updCoreSilentDesc")
+                ? isNativeCatchup
+                  ? t("proHome.updNativeCatchupDesc", {
+                      nativeVersion: catchupNativeVer,
+                      uiVersion: catchupUiVer,
+                    })
+                  : t("proHome.updCoreSilentDesc")
                 : isIosExternalUpdate
                   ? t("proHome.updIosAvailableDesc")
-                  : t("proHome.updAvailableDesc")}
+                  : isNativeCatchup
+                    ? t("proHome.updNativeCatchupDesc", {
+                        nativeVersion: catchupNativeVer,
+                        uiVersion: catchupUiVer,
+                      })
+                    : t("proHome.updAvailableDesc")}
           </div>
           <UpdateReleaseNotesAndProgress
             updateInfo={updateInfo}

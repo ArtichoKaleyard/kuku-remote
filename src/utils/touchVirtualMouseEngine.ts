@@ -18,6 +18,29 @@ export const CROSS_DEADZONE_PX = 5;
 export const DIRECT_WHEEL_DRAG_SLOP_PX = 3;
 export const WHEEL_CROSS_DRAG_SLOP_PX = 4;
 export const WHEEL_CROSS_TICK_MS = 200;
+export const VIRTUAL_MOUSE_DPI_PRESETS = [1, 1.2, 1.5, 2, 0.7] as const;
+
+const ASCENDING_DPI_PRESETS = [0.7, 1, 1.2, 1.5, 2] as const;
+
+/** Cycles the virtual mouse pointer speed through 1 -> 1.2 -> 1.5 -> 2 -> 0.7 -> 1. */
+export function cycleVirtualMouseDpi(currentSpeed: number): number {
+  const speed = Number.isFinite(currentSpeed) ? currentSpeed : 1;
+  const matchIdx = VIRTUAL_MOUSE_DPI_PRESETS.findIndex(
+    (preset) => Math.abs(speed - preset) < 0.05
+  );
+  if (matchIdx !== -1) {
+    return VIRTUAL_MOUSE_DPI_PRESETS[(matchIdx + 1) % VIRTUAL_MOUSE_DPI_PRESETS.length];
+  }
+  const nextAsc = ASCENDING_DPI_PRESETS.find((preset) => preset > speed + 0.05);
+  return nextAsc ?? 0.7;
+}
+
+/** Formats pointer speed for the compact center DPI badge ("1", "1.2", "1.5", "2", "0.7"). */
+export function formatVirtualMouseDpiLabel(speed: number): string {
+  const clamped = Number.isFinite(speed) ? Math.min(3.0, Math.max(0.4, speed)) : 1;
+  const rounded = Math.round(clamped * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
 
 /** Computes incremental 2D wheel deltas directly while dragging the virtual mouse scroll wheel. */
 export function computeDirectWheelDragDelta(

@@ -1,4 +1,9 @@
-import { touchMetrics, type GestureFeedback } from "../utils/mobileMouseGestures";
+import {
+  resolveFloatingWheelStripTapDy,
+  touchMetrics,
+  type GestureFeedback,
+  type WheelGesturePhase,
+} from "../utils/mobileMouseGestures";
 import { panelNavigation } from "./stagePanelKeys";
 import { ArrowLeft, Check, Circle, Loader2, X } from "lucide-react";
 import { Card } from "@/components/ui/card";
@@ -189,7 +194,7 @@ interface RemoteStageViewProps {
   onCanvasWheel?: (e: React.WheelEvent<HTMLElement>) => void;
   onDesktopRightClick?: () => void;
   onFloatingMouseButton?: (buttonMask: number, pressed: boolean) => void;
-  onFloatingWheelDelta?: (dy: number, dx?: number) => void;
+  onFloatingWheelDelta?: (dy: number, dx?: number, phase?: WheelGesturePhase) => void;
   onVirtualMousePointer?: (buttonsMask: number, normX: number, normY: number) => void;
   onApplyMobileViewportPan?: (nextVp: ViewportTransform, commitState?: boolean) => void;
   lastDesktopFocusNormRef?: RefObject<{ x: number; y: number }>;
@@ -1676,19 +1681,41 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const floatingLayerRef = useRef<HTMLDivElement | null>(null);
   const wheelGroupRef = useRef<HTMLDivElement | null>(null);
   const [wheelThumbOffsetPx, setWheelThumbOffsetPx] = useState(0);
-  const wheelDragRef = useRef<{ id: number | null; lastY: number; startY: number }>({
-    id: null, lastY: 0, startY: 0,
+  const wheelDragRef = useRef<{
+    id: number | null;
+    lastY: number;
+    startY: number;
+    startedPhase: boolean;
+    didScroll: boolean;
+  }>({
+    id: null,
+    lastY: 0,
+    startY: 0,
+    startedPhase: false,
+    didScroll: false,
   });
   const floatingMouseCallback = useRef(onFloatingMouseButton);
   floatingMouseCallback.current = onFloatingMouseButton;
+  const floatingWheelCallback = useRef(onFloatingWheelDelta);
+  floatingWheelCallback.current = onFloatingWheelDelta;
   useLayoutEffect(() => {
     const oldCallback = floatingMouseCallback.current;
+    const oldWheelCallback = floatingWheelCallback.current;
     const resetButtons = () => {
       for (const [mask, contact] of buttonContacts.current) {
         if (!contact.repositioning) oldCallback?.(mask, false);
       }
       buttonContacts.current.clear();
-      wheelDragRef.current.id = null;
+      if (wheelDragRef.current.startedPhase) {
+        oldWheelCallback?.(0, 0, "cancelled");
+      }
+      wheelDragRef.current = {
+        id: null,
+        lastY: 0,
+        startY: 0,
+        startedPhase: false,
+        didScroll: false,
+      };
       setLeftBtnHeld(false);
       setRightBtnHeld(false);
       setMidBtnHeld(false);
@@ -6820,6 +6847,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       isLandscapeStage={isLandscapeStage}
                       cssRotated90={mobileCssRotated90Prop}
                       pointerSpeed={pointerSpeed}
+                      onChangePointerSpeed={(s) => onChangePointerSpeed?.(s)}
                       bottomObstaclePx={effectiveObstaclePx}
                       stageWrapRef={stageWrapRef}
                       stageBoxRef={stageBoxRef}
@@ -6828,8 +6856,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       onPointerEvent={(buttonsMask, normX, normY) => {
                         onVirtualMousePointer?.(buttonsMask, normX, normY);
                       }}
-                      onWheelDelta2D={(dx, dy) => {
-                        onFloatingWheelDelta?.(dy, dx);
+                      onWheelDelta2D={(dx, dy, phase) => {
+                        onFloatingWheelDelta?.(dy, dx, phase);
                       }}
                       backInterceptorRef={touchVmouseBackRef}
                     />
@@ -6850,8 +6878,29 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     const endWheel = (e: ReactPointerEvent<HTMLDivElement>) => {
                       e.stopPropagation();
                       if (wheelDragRef.current.id !== e.pointerId) return;
-                      wheelDragRef.current.id = null;
+                      const cancelled =
+                        e.type === "pointercancel" || e.type === "lostpointercapture";
+                      const { startedPhase, didScroll } = wheelDragRef.current;
+                      wheelDragRef.current = {
+                        id: null,
+                        lastY: 0,
+                        startY: 0,
+                        startedPhase: false,
+                        didScroll: false,
+                      };
                       setWheelThumbOffsetPx(0);
+                      if (startedPhase) {
+                        onFloatingWheelDelta?.(0, 0, cancelled ? "cancelled" : "ended");
+                      } else if (!cancelled && !didScroll) {
+                        const notchDy = resolveFloatingWheelStripTapDy(
+                          e.clientX,
+                          e.clientY,
+                          e.currentTarget.getBoundingClientRect(),
+                          cssRotDeg
+                        );
+                        onFloatingWheelDelta?.(notchDy, 0, "began");
+                        onFloatingWheelDelta?.(0, 0, "ended");
+                      }
                     };
 
                     const handleMouseBtnDown = (
@@ -7051,6 +7100,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                 id: e.pointerId,
                                 lastY: coord,
                                 startY: coord,
+                                startedPhase: false,
+                                didScroll: false,
                               };
                             }}
                             onPointerMove={(e) => {
@@ -7065,8 +7116,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               const dy = (coord - wheelDragRef.current.lastY) * (window.devicePixelRatio || 1);
                               setWheelThumbOffsetPx(Math.max(-28, Math.min(28, coord - wheelDragRef.current.startY)));
                               if (Math.abs(dy) >= 5) {
+                                const phase: WheelGesturePhase = wheelDragRef.current.startedPhase
+                                  ? "changed"
+                                  : "began";
+                                wheelDragRef.current.startedPhase = true;
+                                wheelDragRef.current.didScroll = true;
                                 wheelDragRef.current.lastY = coord;
-                                onFloatingWheelDelta?.(-Math.round(Math.trunc(dy) * 2.2));
+                                onFloatingWheelDelta?.(-Math.round(Math.trunc(dy) * 2.2), 0, phase);
                               }
                             }}
                             onPointerUp={endWheel}

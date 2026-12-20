@@ -1507,7 +1507,7 @@ impl LatestRemoteFrameStore {
         buf.extend_from_slice(payload);
         let seq = self.next_tile_seq.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut tq) = self.tile_packets.lock() {
-            if tq.len() >= 64 {
+            if tq.len() >= 256 {
                 tq.pop_front();
             }
             tq.push_back((seq, Arc::new(buf)));
@@ -7234,6 +7234,7 @@ impl KrpRemoteClient {
                     max_patch_kbps: max_patch_kbps.unwrap_or(12_000),
                     allow_pure_tile_lite,
                     accepts_tile_batch_v2: true,
+                    accepts_tile_history_cache: true,
                 },
                 6,
             )

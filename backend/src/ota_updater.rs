@@ -152,6 +152,8 @@ struct InstalledUiMetaFile {
     version: String,
     baseline_semver: String,
     required_ipc_abi: u32,
+    #[serde(default)]
+    min_native_version: String,
     installed_at_ms: u64,
 }
 
@@ -725,6 +727,8 @@ fn is_installed_ui_dir_compatible(root: &Path, ver: &str, native_ver: &str) -> b
         return false;
     };
     meta.required_ipc_abi == kuku_proto::KUKU_REMOTE_IPC_ABI
+        && (meta.min_native_version.is_empty()
+            || !kuku_proto::is_newer_semver(&meta.min_native_version, native_ver))
         && ver_dir.join("kuku-ui-entry.json").is_file()
 }
 
@@ -2953,6 +2957,7 @@ async fn download_and_stage_ui_bundle_unboxed(
     let ver_bg = clean_ver.clone();
     let baseline_bg = artifact.baseline_semver.clone();
     let abi_bg = artifact.required_ipc_abi;
+    let min_native_bg = artifact.min_native_version.clone();
     let allow_rb_bg = artifact.allow_rollback;
     let saved_bg = saved_archive.clone();
     let data_dir_bg = data_dir.to_path_buf();
@@ -2985,6 +2990,7 @@ async fn download_and_stage_ui_bundle_unboxed(
             version: ver_bg.clone(),
             baseline_semver: baseline_bg,
             required_ipc_abi: abi_bg,
+            min_native_version: min_native_bg,
             installed_at_ms: now_epoch_ms(),
         };
         let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;

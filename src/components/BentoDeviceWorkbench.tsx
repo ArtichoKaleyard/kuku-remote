@@ -1059,7 +1059,11 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
       };
     }
     if (!selectedItem.online || selectedItem.hostDisabled) {
-      onShowToast(t("bento.deviceOfflineHint"));
+      onShowToast(
+        selectedItem.online && selectedItem.hostDisabled
+          ? t("kuku.targetHostingDisabledToast")
+          : t("bento.deviceOfflineHint")
+      );
       return null;
     }
     try {

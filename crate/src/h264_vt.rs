@@ -4064,9 +4064,14 @@ mod win_mf {
                 let min_idr_bytes =
                     ((u64::from(w_px) * u64::from(h_px)) / 4).clamp(256 * 1024, 4_000_000) as u32;
                 let max_bps = if is_hw_mft {
-                    ((u64::from(bps_clamped) * 3) / 2)
-                        .max(u64::from(min_idr_bytes) * 4)
-                        .clamp(500_000, 150_000_000) as u32
+                    if bps_clamped <= 3_500_000 {
+                        // Ultra-narrowband relay peak clamp: prevent huge IDR/drag spikes from starving 256KB/s relays.
+                        ((u64::from(bps_clamped) * 5) / 4).clamp(300_000, 4_375_000) as u32
+                    } else {
+                        ((u64::from(bps_clamped) * 3) / 2)
+                            .max(u64::from(min_idr_bytes) * 4)
+                            .clamp(500_000, 150_000_000) as u32
+                    }
                 } else {
                     ((u64::from(bps_clamped) * 5) / 4).clamp(250_000, 75_000_000) as u32
                 };
@@ -4077,7 +4082,10 @@ mod win_mf {
                 // of 2K/3K+ IDRs never starve into macroblock mosaic, while capping <= 6.0 MB keeps
                 // single access units strictly below the 8 MiB relay WebSocket frame ceiling.
                 let vbv_bytes = if is_hw_mft {
-                    if bps_clamped <= 8_000_000 {
+                    if bps_clamped <= 3_000_000 {
+                        // Narrowband <= 3 Mbps relay VBV: tightly bound burst buffer against window-drag spikes.
+                        (bps_clamped / 12).clamp(40 * 1024, 220 * 1024)
+                    } else if bps_clamped <= 8_000_000 {
                         // Narrowband 3M–8M relay VBV: tighten burst buffer to keep Frame-0 IDR compact.
                         (bps_clamped / 8).clamp(96 * 1024, 1_200_000)
                     } else {
@@ -4085,6 +4093,8 @@ mod win_mf {
                             .max(min_idr_bytes)
                             .clamp(256 * 1024, 6_000_000)
                     }
+                } else if bps_clamped <= 3_000_000 {
+                    (bps_clamped / 12).clamp(40 * 1024, 220 * 1024)
                 } else {
                     (bps_clamped / 16).clamp(128 * 1024, 2_500_000)
                 };

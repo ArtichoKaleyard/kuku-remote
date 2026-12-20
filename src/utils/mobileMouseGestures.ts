@@ -20,6 +20,64 @@ type Pair = {
 export type GestureFeedback = "drag" | "scroll" | "right" | null;
 export type WheelGesturePhase = "began" | "changed" | "ended" | "cancelled";
 
+/**
+ * Encodes a semantic wheel gesture phase to KRP wire `phase_flags`
+ * (`shared/kuku-proto/src/wire.rs`: BEGAN=1, CHANGED=2, ENDED=3, CANCELLED=4).
+ */
+export function encodeWheelGesturePhaseFlags(
+  phase: WheelGesturePhase | undefined,
+  supportsTrackpadPhases: boolean
+): number {
+  if (!supportsTrackpadPhases || !phase) return 0;
+  return phase === "began"
+    ? 1
+    : phase === "changed"
+      ? 2
+      : phase === "ended"
+        ? 3
+        : 4;
+}
+
+/** Suppresses pure zero-delta unphased wheel packets while preserving phase boundaries. */
+export function shouldSendRemoteWheelPacket(
+  dx: number,
+  dy: number,
+  phaseFlags: number
+): boolean {
+  return dx !== 0 || dy !== 0 || phaseFlags !== 0;
+}
+
+/**
+ * Maps a tap on the trackpad floating wheel strip into a single notch scroll delta
+ * (`+notchPx` scroll up for visual upper half, `-notchPx` scroll down for lower half),
+ * accounting for `0° / +90° / -90° / 180°` stage rotation.
+ */
+export function resolveFloatingWheelStripTapDy(
+  clientX: number,
+  clientY: number,
+  rect: { left: number; top: number; width: number; height: number },
+  cssRotDeg: 0 | 90 | 180 | -90,
+  notchPx = 48
+): number {
+  const coord =
+    cssRotDeg === 90
+      ? -clientX
+      : cssRotDeg === -90
+        ? clientX
+        : cssRotDeg === 180
+          ? -clientY
+          : clientY;
+  const mid =
+    cssRotDeg === 90
+      ? -(rect.left + rect.width / 2)
+      : cssRotDeg === -90
+        ? rect.left + rect.width / 2
+        : cssRotDeg === 180
+          ? -(rect.top + rect.height / 2)
+          : rect.top + rect.height / 2;
+  return coord <= mid ? notchPx : -notchPx;
+}
+
 /** All contact geometry is in local, orientation-corrected CSS pixels. */
 export interface MouseSurface {
   mode: DesktopTouchMode;

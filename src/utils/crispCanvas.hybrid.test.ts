@@ -562,4 +562,46 @@ void describe("CrispFrameRenderer KuKu-GFX hybrid compositor", () => {
     assert.equal(staleOk, false);
     renderer.dispose();
   });
+
+  void it("does not coalesce adjacent sub-64x64 cropped tiles into a 64px-tall strip", () => {
+    const rec = createMockWebGL2();
+    const canvas = createMockCanvas(rec.gl);
+    const renderer = new CrispFrameRenderer(canvas, false);
+    renderer.setHybridGfxEnabled(true);
+
+    renderer.renderVideoFrame(createMockVideoFrame(128, 64), true, 128, 64, 1, {
+      colorFlags: 0,
+      isKeyframe: true,
+      gridCols: 2,
+      dirtyTileBitmap: new Uint8Array([0x03]),
+    });
+    const canvasTex = rec.getCanvasTex();
+    const beforeLen = rec.subImageUploads.length;
+
+    // IS_64X64 = 0, Solid opaque, width = 64 (63 + 1), height = 41 (40 + 1), RGB = (20, 40, 60)
+    const croppedTile = new Uint8Array([0b00_000_0_0_0, 63, 40, 20, 40, 60]);
+    const ok = renderer.applyHybridTilePatchBatch({
+      sourceId: 0,
+      refFrameSeq: 1,
+      canvasW: 128,
+      canvasH: 64,
+      moveRects: [],
+      patches: [
+        { gridX: 0, gridY: 0, payload: croppedTile },
+        { gridX: 1, gridY: 0, payload: croppedTile },
+      ],
+    });
+    assert.equal(ok, true);
+    const uploads = rec.subImageUploads.slice(beforeLen).filter((u) => u.tex === canvasTex);
+    assert.equal(uploads.length, 2, "sub-64x64 cropped tiles must upload separately");
+    assert.equal(uploads[0].x, 0);
+    assert.equal(uploads[0].y, 0);
+    assert.equal(uploads[0].w, 64);
+    assert.equal(uploads[0].h, 41);
+    assert.equal(uploads[1].x, 64);
+    assert.equal(uploads[1].y, 0);
+    assert.equal(uploads[1].w, 64);
+    assert.equal(uploads[1].h, 41);
+    renderer.dispose();
+  });
 });

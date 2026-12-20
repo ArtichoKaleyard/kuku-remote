@@ -24,10 +24,13 @@ import {
   HybridTileWatermarkTracker,
   KukuCursorBitmapLruCache,
   KukuTileDecoder,
+  KukuTileHistoryCache,
   LIVE_TILE_PATCH_MAGIC,
+  TILE_PATCH_BATCH_V2_FLAG_HISTORY_CACHE,
   TILE_PATCH_BATCH_V2_FLAG_LZ4,
   decompressLz4RawBlock,
   encodeRgbaToPngDataUrl,
+  fnv1a64Slot10,
   mergeHybridVideoMasks,
   parseLiveCursorBitmapPacket,
   parseLiveTilePatchPacket,
@@ -497,5 +500,80 @@ void describe("kukuTileDecoder", () => {
     const mergedResize = mergeHybridVideoMasks([m1, resized]);
     assert.ok(mergedResize !== null);
     assert.equal(mergedResize.isKeyframe, true);
+  });
+
+  void it("fnv1a64Slot10 matches Rust vectors, decodes 0x7800 HistoryCacheRef + 0x8000 DedupRun, and gates MoveRectOp", () => {
+    // Bit-exact parity with Rust `tile_payload_history_slot`.
+    assert.equal(fnv1a64Slot10(new Uint8Array([])), 805);
+    assert.equal(fnv1a64Slot10(new TextEncoder().encode("kuku-tile-v1")), 266);
+    const solidTile = new Uint8Array([0x01, 0x1e, 0x1e, 0x1e]);
+    const solidSlot = fnv1a64Slot10(solidTile);
+    assert.equal(solidSlot, 146);
+
+    const cache = new KukuTileHistoryCache();
+
+    // Batch 1: literal `solidTile` with HISTORY_CACHE flag populates cache slot 146.
+    const body1 = new Uint8Array([
+      0, 0, // move_count = 0
+      1, 0, // op_count = 1
+      0, 0, 4, 0, // (0, 0), len = 4
+      ...solidTile,
+    ]);
+    const pkt1 = new Uint8Array(8 + 16 + body1.length);
+    const dv1 = new DataView(pkt1.buffer);
+    dv1.setUint32(0, LIVE_TILE_PATCH_MAGIC, true);
+    dv1.setUint16(4, EXT_ID_GFX_TILE_PATCH_BATCH_V2, true);
+    dv1.setUint16(8, 0, true);
+    dv1.setUint32(10, 5, true);
+    dv1.setUint16(14, 1280, true);
+    dv1.setUint16(16, 720, true);
+    pkt1[18] = TILE_PATCH_BATCH_V2_FLAG_HISTORY_CACHE;
+    dv1.setUint32(20, body1.length, true);
+    pkt1.set(body1, 24);
+
+    // Without cache, flag 0x02 must fail cleanly.
+    assert.equal(parseLiveTilePatchPacket(pkt1.buffer), null);
+
+    const parsed1 = parseLiveTilePatchPacket(pkt1.buffer, cache);
+    assert.ok(parsed1 !== null);
+    assert.equal(parsed1.patches.length, 1);
+    assert.deepEqual(parsed1.patches[0].payload, solidTile);
+    assert.deepEqual(cache.get(solidSlot), solidTile);
+
+    // Batch 2: op 0 is 0x7800 | solidSlot (HistoryCacheRef), op 1 is 0x8000 | ((2 - 1) << 10) | 0 (DedupRun x2).
+    const histTag = 0x7800 | solidSlot;
+    const runTag = 0x8000 | (1 << 10) | 0;
+    const body2 = new Uint8Array([
+      0, 0, // move_count = 0
+      2, 0, // op_count = 2
+      2, 3, histTag & 0xff, histTag >>> 8,
+      3, 3, runTag & 0xff, runTag >>> 8,
+    ]);
+    const pkt2 = new Uint8Array(8 + 16 + body2.length);
+    const dv2 = new DataView(pkt2.buffer);
+    dv2.setUint32(0, LIVE_TILE_PATCH_MAGIC, true);
+    dv2.setUint16(4, EXT_ID_GFX_TILE_PATCH_BATCH_V2, true);
+    dv2.setUint16(8, 0, true);
+    dv2.setUint32(10, 6, true);
+    dv2.setUint16(14, 1280, true);
+    dv2.setUint16(16, 720, true);
+    pkt2[18] = TILE_PATCH_BATCH_V2_FLAG_HISTORY_CACHE;
+    dv2.setUint32(20, body2.length, true);
+    pkt2.set(body2, 24);
+
+    const parsed2 = parseLiveTilePatchPacket(pkt2.buffer, cache);
+    assert.ok(parsed2 !== null);
+    assert.equal(parsed2.patches.length, 3);
+    assert.deepEqual(parsed2.patches[0], { gridX: 2, gridY: 3, payload: solidTile });
+    assert.deepEqual(parsed2.patches[1], { gridX: 3, gridY: 3, payload: solidTile });
+    assert.deepEqual(parsed2.patches[2], { gridX: 4, gridY: 3, payload: solidTile });
+
+    // Watermark gating on MoveRectOp: stale move rejected, newer move accepted and advances watermark.
+    const wm = new HybridTileWatermarkTracker();
+    wm.onVideoFrame(1280, 720, 10, true, undefined, null);
+    assert.equal(wm.shouldApplyMoveRect(1280, 720, 64, 64, 256, 192, 9), false);
+    assert.equal(wm.shouldApplyMoveRect(1280, 720, 64, 64, 256, 192, 11), true);
+    assert.equal(wm.shouldApplyMoveRect(1280, 720, 64, 64, 256, 192, 10), false);
+    assert.equal(wm.shouldApplyMoveRect(1280, 720, 64, 64, 256, 192, 11), true);
   });
 });

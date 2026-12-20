@@ -5895,8 +5895,15 @@ impl CloudClient {
                 let target_changelog = self
                     .resolve_target_changelog_fallback(product, &c.version, manifest_changelog)
                     .await;
+                let core_current_ver = if !kuku_proto::is_newer_semver(&c.version, effective_version)
+                    && kuku_proto::is_newer_semver(&c.version, native_version)
+                {
+                    native_version.to_owned()
+                } else {
+                    effective_version.to_owned()
+                };
                 Ok(AppUpdateCheckView {
-                    current_version: effective_version.to_owned(),
+                    current_version: core_current_ver,
                     latest_version: c.version.clone(),
                     has_update: true,
                     product: product.to_owned(),
@@ -5949,8 +5956,16 @@ impl CloudClient {
                 } else {
                     manifest_changelog
                 };
+                let full_current_ver = if has_upd
+                    && !kuku_proto::is_newer_semver(&latest_ver, effective_version)
+                    && kuku_proto::is_newer_semver(&latest_ver, native_version)
+                {
+                    native_version.to_owned()
+                } else {
+                    effective_version.to_owned()
+                };
                 Ok(AppUpdateCheckView {
-                    current_version: effective_version.to_owned(),
+                    current_version: full_current_ver,
                     latest_version: latest_ver,
                     has_update: has_upd,
                     product: product.to_owned(),
@@ -11944,6 +11959,10 @@ fn spawn_cloud_mesh_agent_inner(
                     tx: broker_tx.clone(),
                 };
                 let mut pending_reauth_nonce: Option<String> = None;
+                // Drain wake/reconnect signals queued while this fresh handshake/register was
+                // already in flight so they don't immediately tear down the brand-new socket.
+                let _ = reconnect_rx.borrow_and_update();
+                let _ = net_wake_rx.borrow_and_update();
 
                 loop {
                     let mut peer_closed = false;
@@ -12746,6 +12765,7 @@ fn spawn_cloud_mesh_agent_inner(
                             break;
                         }
                         _ = reconnect_rx.changed() => {
+                            let _ = reconnect_rx.borrow_and_update();
                             connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
                             kuku_proto::record_diag(
                                 kuku_proto::DiagLevel::Warn,

@@ -18,7 +18,16 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { getCurrentWindow, ProgressBarStatus } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { MobileMouseGestures, readMouseInsets, type GestureFeedback, type MouseSurface, type Point } from "./utils/mobileMouseGestures";
+import {
+  MobileMouseGestures,
+  encodeWheelGesturePhaseFlags,
+  readMouseInsets,
+  shouldSendRemoteWheelPacket,
+  type GestureFeedback,
+  type MouseSurface,
+  type Point,
+  type WheelGesturePhase,
+} from "./utils/mobileMouseGestures";
 import {
   capturePointerSafe,
   copyTextSafe,
@@ -67,6 +76,7 @@ import {
   EXT_ID_GFX_CURSOR_BITMAP_V1,
   KukuCursorBitmapLruCache,
   KukuTileDecoder,
+  KukuTileHistoryCache,
   LIVE_TILE_PATCH_MAGIC,
   parseLiveCursorBitmapPacket,
   parseLiveTilePatchPacket,
@@ -1291,6 +1301,7 @@ export default function App() {
   const [hybridTileKbps, setHybridTileKbps] = useState<number>(0);
   const [hybridTileDecodeMs, setHybridTileDecodeMs] = useState<number>(0);
   const cursorBitmapLruRef = useRef<KukuCursorBitmapLruCache | null>(null);
+  const tileHistoryCacheRef = useRef<KukuTileHistoryCache | null>(null);
   useEffect(() => {
     if (!hybridGfxEnabled) return;
     let active = true;
@@ -10195,6 +10206,8 @@ export default function App() {
     let renderer: CrispFrameRenderer | null = null;
     let h264Decoder: HardwareH264StreamDecoder | null = null;
     const pendingTileBatches: ParsedTilePatchBatch[] = [];
+    const tileHistoryCache = new KukuTileHistoryCache();
+    tileHistoryCacheRef.current = tileHistoryCache;
     let tileWindowBytes = 0;
     const handleRendererHybridCircuitBreak = (reason: string) => {
       if (cancelled) return;
@@ -11247,7 +11260,7 @@ export default function App() {
               }
             }
           } else {
-            const batch = parseLiveTilePatchPacket(buf);
+            const batch = parseLiveTilePatchPacket(buf, tileHistoryCache);
             if (batch) {
               lastVideoPacketAt = nowPerf;
               if (pendingTileBatches.length >= 32) {
@@ -12239,27 +12252,11 @@ export default function App() {
               const supportsTrackpadPhases = Boolean(
                 activeTargetObjRef.current?.capabilities.input.trackpad_gestures
               );
-              if (supportsTrackpadPhases) {
-                // Wire constants from `shared/kuku-proto/src/wire.rs`:
-                // WHEEL_PHASE_BEGAN=1, WHEEL_PHASE_CHANGED=2, WHEEL_PHASE_ENDED=3, WHEEL_PHASE_CANCELLED=4.
-                const phaseFlags =
-                  phase === "began"
-                    ? 1
-                    : phase === "changed"
-                    ? 2
-                    : phase === "ended"
-                    ? 3
-                    : phase === "cancelled"
-                    ? 4
-                    : 0;
-                if (dx === 0 && dy === 0 && phaseFlags === 0) return;
-                void remoteApi
-                  .sendRemoteWheel(activeHost.host_id, false, dx, dy, phaseFlags)
-                  .catch(() => {});
-                return;
-              }
-              if (dx === 0 && dy === 0) return;
-              void remoteApi.sendRemoteWheel(activeHost.host_id, false, dx, dy, 0).catch(() => {});
+              const phaseFlags = encodeWheelGesturePhaseFlags(phase, supportsTrackpadPhases);
+              if (!shouldSendRemoteWheelPacket(dx, dy, phaseFlags)) return;
+              void remoteApi
+                .sendRemoteWheel(activeHost.host_id, false, dx, dy, phaseFlags)
+                .catch(() => {});
             },
             pan: (dx, dy) => setVp(panViewportByPixels(viewportRef.current, dx, dy, ...box, false, ...obstacles)),
             pinch: (factor, anchor, dx, dy) => {
@@ -14527,6 +14524,7 @@ export default function App() {
         setHybridTileKbps(0);
         setHybridTileDecodeMs(0);
         cursorBitmapLruRef.current?.clear();
+        tileHistoryCacheRef.current?.clear();
       }
       const hostId = activeHost?.host_id ?? activeHostIdRef.current;
       const tid = activeTarget?.id ?? activeTargetIdRef.current;
@@ -15092,6 +15090,7 @@ export default function App() {
       );
       if (!isActive) {
         cursorBitmapLruRef.current?.clear();
+        tileHistoryCacheRef.current?.clear();
         if (activeHost?.host_id) {
           void remoteApi.requestRemoteKeyframe(activeHost.host_id).catch(() => {});
         }
@@ -17613,9 +17612,16 @@ export default function App() {
           py
         );
       }}
-      onFloatingWheelDelta={(dy, dx = 0) => {
+      onFloatingWheelDelta={(dy, dx = 0, phase?: WheelGesturePhase) => {
         if (!activeHost || viewOnlyModeRef.current) return;
-        void remoteApi.sendRemoteWheel(activeHost.host_id, false, dx, dy);
+        const supportsTrackpadPhases = Boolean(
+          activeTargetObjRef.current?.capabilities.input.trackpad_gestures
+        );
+        const phaseFlags = encodeWheelGesturePhaseFlags(phase, supportsTrackpadPhases);
+        if (!shouldSendRemoteWheelPacket(dx, dy, phaseFlags)) return;
+        void remoteApi
+          .sendRemoteWheel(activeHost.host_id, false, dx, dy, phaseFlags)
+          .catch(() => {});
       }}
       onVirtualMousePointer={(buttonsMask, normX, normY) => {
         if (!activeHost || viewOnlyModeRef.current) return;

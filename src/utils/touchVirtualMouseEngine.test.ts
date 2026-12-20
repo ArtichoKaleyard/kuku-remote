@@ -29,6 +29,7 @@ import {
   SILENT_FAB_SIZE_PX,
   TOUCH_VMOUSE_ENABLED_KEY,
   TOUCH_VMOUSE_LAYOUT_KEY,
+  VIRTUAL_MOUSE_DPI_PRESETS,
   WHEEL_CROSS_DRAG_SLOP_PX,
   WHEEL_CROSS_TICK_MS,
   clampExpandedMousePos,
@@ -42,7 +43,9 @@ import {
   computeWheelCrossFrameStep,
   computeWheelCrossPadOffset,
   computeWheelCrossVector,
+  cycleVirtualMouseDpi,
   expandedMousePosToRatio,
+  formatVirtualMouseDpiLabel,
   loadTouchVirtualMouseEnabled,
   loadTouchVirtualMouseLayout,
   ratioToExpandedMousePos,
@@ -1628,5 +1631,38 @@ describe("fb_afe10faa regressions - 4-edge blank margins, zero bounce & 104x120 
       false
     );
     assert.equal(tipRight.nx, 1);
+  });
+});
+
+describe("touchVirtualMouseEngine - center DPI cycle button", () => {
+  it("cycles presets 1 -> 1.2 -> 1.5 -> 2 -> 0.7 -> 1 and handles custom/non-finite speeds", () => {
+    assert.deepEqual([...VIRTUAL_MOUSE_DPI_PRESETS], [1, 1.2, 1.5, 2, 0.7]);
+    assert.equal(cycleVirtualMouseDpi(1), 1.2);
+    assert.equal(cycleVirtualMouseDpi(1.2), 1.5);
+    assert.equal(cycleVirtualMouseDpi(1.5), 2);
+    assert.equal(cycleVirtualMouseDpi(2), 0.7);
+    assert.equal(cycleVirtualMouseDpi(0.7), 1);
+
+    // Floating-point tolerance matches preset
+    assert.equal(cycleVirtualMouseDpi(1.2000001), 1.5);
+
+    // Custom slider values step to next higher ascending preset and wrap past 2.05
+    assert.equal(cycleVirtualMouseDpi(0.6), 0.7);
+    assert.equal(cycleVirtualMouseDpi(0.8), 1);
+    assert.equal(cycleVirtualMouseDpi(1.3), 1.5);
+    assert.equal(cycleVirtualMouseDpi(1.8), 2);
+    assert.equal(cycleVirtualMouseDpi(2.2), 0.7);
+
+    // Non-finite falls back to 1 -> 1.2
+    assert.equal(cycleVirtualMouseDpi(Number.NaN), 1.2);
+  });
+
+  it("formats compact DPI labels cleanly without trailing .0", () => {
+    assert.equal(formatVirtualMouseDpiLabel(1), "1");
+    assert.equal(formatVirtualMouseDpiLabel(1.2), "1.2");
+    assert.equal(formatVirtualMouseDpiLabel(1.5), "1.5");
+    assert.equal(formatVirtualMouseDpiLabel(2.0), "2");
+    assert.equal(formatVirtualMouseDpiLabel(0.7), "0.7");
+    assert.equal(formatVirtualMouseDpiLabel(Number.NaN), "1");
   });
 });

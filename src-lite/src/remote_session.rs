@@ -1119,6 +1119,7 @@ fn spawn_video_pump(
         .name("kuku-lite-vdec".to_owned())
         .spawn(move || {
             let mut decoder = SoftwareVideoDecoder::new();
+            let mut tile_history_cache = kuku_remote::gfx_hybrid::KukuTileHistoryCache::new();
             let mut first_h264_logged = false;
             let mut first_raw_logged = false;
             let mut last_dims: Option<(u32, u32)> = None;
@@ -1139,6 +1140,7 @@ fn spawn_video_pump(
                     } => {
                         if reset_decoder {
                             decoder.reset();
+                            tile_history_cache.clear();
                             consecutive_h264_errs = 0;
                             consecutive_h264_none = 0;
                         }
@@ -1235,6 +1237,7 @@ fn spawn_video_pump(
                                 if consecutive_h264_errs >= 3 {
                                     consecutive_h264_errs = 0;
                                     decoder.reset();
+                                    tile_history_cache.clear();
                                 }
                                 if last_pli_req.elapsed() >= Duration::from_millis(500) {
                                     let _ = dec_client.request_keyframe_with_loss_hint();
@@ -1249,9 +1252,10 @@ fn spawn_video_pump(
                             if (ext_id == kuku_proto::EXT_ID_GFX_TILE_PATCH_BATCH_V1
                                 || ext_id == kuku_proto::EXT_ID_GFX_TILE_PATCH_BATCH_V2)
                                 && let Ok(batch) =
-                                    kuku_remote::gfx_hybrid::decode_tile_patch_ext_payload(
+                                    kuku_remote::gfx_hybrid::decode_tile_patch_ext_payload_with_cache(
                                         ext_id,
                                         &pkt[8..],
+                                        Some(&mut tile_history_cache),
                                     )
                                 && let Ok(Some(converged)) = decoder.apply_tile_patch_batch(&batch)
                             {

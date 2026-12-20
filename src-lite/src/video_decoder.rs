@@ -471,6 +471,7 @@ impl SoftwareVideoDecoder {
             return Err("tile canvas seed unavailable".into());
         }
         let stride = (bw as usize) * 4;
+        let mut applied_moves = 0usize;
         for mv in &batch.move_rects {
             let sx = mv.src_x as usize;
             let sy = mv.src_y as usize;
@@ -485,6 +486,18 @@ impl SoftwareVideoDecoder {
             {
                 return Err("tile move_rect out of bounds".into());
             }
+            if !self.tile_watermarks.should_apply_move_rect(
+                batch.canvas_w,
+                batch.canvas_h,
+                mv.dst_x,
+                mv.dst_y,
+                mv.width,
+                mv.height,
+                batch.ref_frame_seq,
+            ) {
+                continue;
+            }
+            applied_moves += 1;
             let row_bytes = rw * 4;
             if dy < sy {
                 for y in 0..rh {
@@ -542,7 +555,7 @@ impl SoftwareVideoDecoder {
         }
 
         self.last_tile_decode_us = t0.elapsed().as_micros().min(u32::MAX as u128) as u32;
-        if applied == 0 && batch.move_rects.is_empty() {
+        if applied == 0 && applied_moves == 0 {
             return Ok(None);
         }
         let rgba = self.snapshot_canvas_arc();

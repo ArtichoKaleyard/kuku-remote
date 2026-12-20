@@ -2054,6 +2054,7 @@ async function dispatchWorkerRpc(
             max_patch_kbps: params.maxPatchKbps ?? 12000,
             allow_pure_tile_lite: Boolean(params.allowPureTileLite),
             accepts_tile_batch_v2: true,
+            accepts_tile_history_cache: true,
           },
         },
         (ev) => ev === "hybrid_gfx_mode_ack"

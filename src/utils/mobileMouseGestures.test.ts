@@ -53,7 +53,12 @@ function advanceTimersTo(targetMs: number) {
   }
 }
 
-const { MobileMouseGestures } = await import("./mobileMouseGestures.ts");
+const {
+  MobileMouseGestures,
+  encodeWheelGesturePhaseFlags,
+  resolveFloatingWheelStripTapDy,
+  shouldSendRemoteWheelPacket,
+} = await import("./mobileMouseGestures.ts");
 const { normalizeMobileLongPressAction, loadStageShortcutPreferences } = await import(
   "./stageViewportPreferences.ts"
 );
@@ -238,5 +243,34 @@ describe("mobileMouseGestures long-press configurability & handoff", () => {
       1,
       "cancelled phase must emit exactly once"
     );
+  });
+
+  it("encodes wheel phase flags for trackpad hosts and resolves rotated tap notches", () => {
+    assert.equal(encodeWheelGesturePhaseFlags("began", true), 1);
+    assert.equal(encodeWheelGesturePhaseFlags("changed", true), 2);
+    assert.equal(encodeWheelGesturePhaseFlags("ended", true), 3);
+    assert.equal(encodeWheelGesturePhaseFlags("cancelled", true), 4);
+    assert.equal(encodeWheelGesturePhaseFlags("began", false), 0);
+    assert.equal(encodeWheelGesturePhaseFlags("ended", false), 0);
+    assert.equal(encodeWheelGesturePhaseFlags(undefined, true), 0);
+
+    assert.equal(shouldSendRemoteWheelPacket(0, 0, 0), false);
+    assert.equal(shouldSendRemoteWheelPacket(0, 0, 3), true);
+    assert.equal(shouldSendRemoteWheelPacket(0, -12, 0), true);
+    assert.equal(shouldSendRemoteWheelPacket(8, 0, 0), true);
+
+    const rect = { left: 100, top: 200, width: 40, height: 120 };
+    // 0 deg: visual upper half has smaller clientY
+    assert.equal(resolveFloatingWheelStripTapDy(120, 220, rect, 0), 48);
+    assert.equal(resolveFloatingWheelStripTapDy(120, 300, rect, 0), -48);
+    // +90 deg: visual upper half has larger clientX (-clientX is smaller)
+    assert.equal(resolveFloatingWheelStripTapDy(135, 260, rect, 90), 48);
+    assert.equal(resolveFloatingWheelStripTapDy(105, 260, rect, 90), -48);
+    // -90 deg: visual upper half has smaller clientX
+    assert.equal(resolveFloatingWheelStripTapDy(105, 260, rect, -90), 48);
+    assert.equal(resolveFloatingWheelStripTapDy(135, 260, rect, -90), -48);
+    // 180 deg: visual upper half has larger clientY (-clientY is smaller)
+    assert.equal(resolveFloatingWheelStripTapDy(120, 300, rect, 180), 48);
+    assert.equal(resolveFloatingWheelStripTapDy(120, 220, rect, 180), -48);
   });
 });

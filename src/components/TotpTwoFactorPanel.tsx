@@ -1,5 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Switch } from '@/components/ui/switch';
 import { useI18n } from '../i18n';
+import { localizeRemoteError } from '../utils/errorLocalizer';
 import { buildQrSvgPath, encodeQrMatrix } from '../utils/qrCodeSvg';
 
 export interface TotpStatusData {
@@ -79,7 +84,7 @@ export const TotpTwoFactorPanel: React.FC<TotpTwoFactorPanelProps> = ({
       setSetupData(data);
       setSetupPassword('');
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      setErr(localizeRemoteError(e, t));
     } finally {
       setBusy(false);
     }
@@ -97,7 +102,7 @@ export const TotpTwoFactorPanel: React.FC<TotpTwoFactorPanelProps> = ({
       setMsg(t('totp2fa.enabledMsg'));
       await onRefresh();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      setErr(localizeRemoteError(e, t));
     } finally {
       setBusy(false);
     }
@@ -118,7 +123,7 @@ export const TotpTwoFactorPanel: React.FC<TotpTwoFactorPanelProps> = ({
       setMsg(t('totp2fa.disabledMsg'));
       await onRefresh();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      setErr(localizeRemoteError(e, t));
     } finally {
       setBusy(false);
     }
@@ -135,7 +140,7 @@ export const TotpTwoFactorPanel: React.FC<TotpTwoFactorPanelProps> = ({
       setMsg(t('totp2fa.regeneratedMsg'));
       await onRefresh();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      setErr(localizeRemoteError(e, t));
     } finally {
       setBusy(false);
     }
@@ -148,7 +153,7 @@ export const TotpTwoFactorPanel: React.FC<TotpTwoFactorPanelProps> = ({
       await onUpdatePolicy(checked);
       await onRefresh();
     } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
+      setErr(localizeRemoteError(e, t));
     } finally {
       setBusy(false);
     }
@@ -175,36 +180,53 @@ export const TotpTwoFactorPanel: React.FC<TotpTwoFactorPanelProps> = ({
         gap: 12,
       }}
     >
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
-        <div>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12 }}>
+        <div style={{ flex: 1, minWidth: 0 }}>
           <h4 style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
             {t('totp2fa.title')}
           </h4>
-          <p style={{ margin: '4px 0 0', fontSize: 12, opacity: 0.72 }}>
+          <p style={{ margin: '4px 0 0', fontSize: 12, opacity: 0.72, lineHeight: 1.45 }}>
             {t('totp2fa.subtitle')}
           </p>
         </div>
-        <span
-          style={{
-            padding: '2px 10px',
-            borderRadius: 999,
-            fontSize: 11,
-            fontWeight: 600,
-            background: status?.totp_enabled ? 'rgba(16,185,129,0.16)' : 'rgba(148,163,184,0.18)',
-            color: status?.totp_enabled ? '#10b981' : 'inherit',
-          }}
+        <Badge
+          variant={status?.totp_enabled ? 'default' : 'secondary'}
+          className="shrink-0 whitespace-nowrap"
+          style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
         >
           {loading ? t('totp2fa.loading') : status?.totp_enabled ? t('totp2fa.enabled') : t('totp2fa.disabled')}
-        </span>
+        </Badge>
       </div>
 
       {err && (
-        <div style={{ padding: '8px 10px', borderRadius: 8, background: 'rgba(239,68,68,0.12)', color: '#ef4444', fontSize: 12 }}>
+        <div
+          role="alert"
+          style={{
+            padding: '8px 10px',
+            borderRadius: 8,
+            background: 'rgba(239,68,68,0.12)',
+            border: '1px solid rgba(239,68,68,0.28)',
+            color: '#ef4444',
+            fontSize: 12,
+            lineHeight: 1.45,
+            wordBreak: 'break-word',
+          }}
+        >
           {err}
         </div>
       )}
       {msg && (
-        <div style={{ padding: '8px 10px', borderRadius: 8, background: 'rgba(16,185,129,0.12)', color: '#10b981', fontSize: 12 }}>
+        <div
+          style={{
+            padding: '8px 10px',
+            borderRadius: 8,
+            background: 'rgba(16,185,129,0.12)',
+            border: '1px solid rgba(16,185,129,0.28)',
+            color: '#10b981',
+            fontSize: 12,
+            lineHeight: 1.45,
+          }}
+        >
           {msg}
         </div>
       )}
@@ -231,29 +253,59 @@ export const TotpTwoFactorPanel: React.FC<TotpTwoFactorPanelProps> = ({
               </code>
             ))}
           </div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <button type="button" onClick={copyRecoveryCodes}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <Button type="button" size="sm" variant="outline" onClick={copyRecoveryCodes}>
               {t('totp2fa.copyAllBtn')}
-            </button>
-            <button type="button" onClick={() => setRecoveryCodes(null)}>
+            </Button>
+            <Button type="button" size="sm" onClick={() => setRecoveryCodes(null)}>
               {t('totp2fa.savedBtn')}
-            </button>
+            </Button>
           </div>
         </div>
       )}
 
       {!status?.totp_enabled && !setupData && (
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-          <input
-            type="password"
-            value={setupPassword}
-            onChange={(e) => setSetupPassword(e.target.value)}
-            placeholder={t('totp2fa.currentPasswordReauth')}
-            style={{ minWidth: 200 }}
-          />
-          <button type="button" disabled={busy} onClick={handleStartSetup}>
-            {t('totp2fa.startSetupBtn')}
-          </button>
+        <div
+          style={{
+            padding: 12,
+            borderRadius: 10,
+            background: 'var(--bg-elevated, rgba(148,163,184,0.08))',
+            border: '1px solid var(--border-subtle, rgba(148,163,184,0.28))',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 10,
+          }}
+        >
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <span style={{ fontSize: 12, fontWeight: 600 }}>
+              {t('totp2fa.currentPasswordReauth')}
+            </span>
+            <Input
+              type="password"
+              className="h-10 w-full text-sm"
+              value={setupPassword}
+              onChange={(e) => setSetupPassword(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !busy) {
+                  void handleStartSetup();
+                }
+              }}
+              placeholder={t('totp2fa.currentPasswordReauth')}
+              disabled={busy}
+              autoComplete="current-password"
+              style={{ width: '100%', minHeight: 40 }}
+            />
+          </label>
+          <div style={{ display: 'flex', justifyContent: 'flex-start' }}>
+            <Button
+              type="button"
+              className="h-10 w-full sm:w-auto"
+              disabled={busy}
+              onClick={handleStartSetup}
+            >
+              {t('totp2fa.startSetupBtn')}
+            </Button>
+          </div>
         </div>
       )}
 
@@ -271,7 +323,7 @@ export const TotpTwoFactorPanel: React.FC<TotpTwoFactorPanelProps> = ({
               <path d={qrSvg.path} fill="#000" />
             </svg>
           )}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: 1, minWidth: 220 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: 1, minWidth: 200 }}>
             <div style={{ fontSize: 12, opacity: 0.78 }}>
               {t('totp2fa.step1')}
             </div>
@@ -281,22 +333,23 @@ export const TotpTwoFactorPanel: React.FC<TotpTwoFactorPanelProps> = ({
             <div style={{ fontSize: 12, opacity: 0.78 }}>
               {t('totp2fa.step2')}
             </div>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <input
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <Input
                 type="text"
                 inputMode="numeric"
                 maxLength={6}
+                className="h-10 text-sm"
                 value={confirmCode}
                 onChange={(e) => setConfirmCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
                 placeholder="000000"
-                style={{ width: 120, fontFamily: 'monospace', letterSpacing: 2 }}
+                style={{ width: 124, minHeight: 40, fontFamily: 'monospace', letterSpacing: 2 }}
               />
-              <button type="button" disabled={busy || confirmCode.length !== 6} onClick={handleConfirm}>
+              <Button type="button" size="sm" disabled={busy || confirmCode.length !== 6} onClick={handleConfirm}>
                 {t('totp2fa.verifyEnableBtn')}
-              </button>
-              <button type="button" disabled={busy} onClick={() => setSetupData(null)}>
+              </Button>
+              <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => setSetupData(null)}>
                 {t('totp2fa.cancelBtn')}
-              </button>
+              </Button>
             </div>
           </div>
         </div>
@@ -313,57 +366,62 @@ export const TotpTwoFactorPanel: React.FC<TotpTwoFactorPanelProps> = ({
             </span>
           </div>
 
-          <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12 }}>
-            <input
-              type="checkbox"
+          <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, cursor: busy ? 'not-allowed' : 'pointer' }}>
+            <Switch
               checked={status.require_totp_even_with_piv}
               disabled={busy}
-              onChange={(e) => handleTogglePivPolicy(e.target.checked)}
+              onCheckedChange={(checked) => void handleTogglePivPolicy(checked)}
             />
-            {t('totp2fa.requireWithPiv')}
+            <span>{t('totp2fa.requireWithPiv')}</span>
           </label>
 
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-            <input
+            <Input
               type="text"
               inputMode="numeric"
               maxLength={6}
+              className="h-10 text-sm"
               value={regenCode}
               onChange={(e) => setRegenCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
               placeholder={t('totp2fa.codePlaceholder')}
-              style={{ width: 120, fontFamily: 'monospace' }}
+              style={{ width: 124, minHeight: 40, fontFamily: 'monospace' }}
             />
-            <button type="button" disabled={busy || regenCode.length !== 6} onClick={handleRegenerate}>
+            <Button type="button" size="sm" variant="outline" disabled={busy || regenCode.length !== 6} onClick={handleRegenerate}>
               {t('totp2fa.regenBtn')}
-            </button>
+            </Button>
           </div>
 
           <div style={{ borderTop: '1px solid rgba(148,163,184,0.2)', paddingTop: 10, display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-            <input
+            <Input
               type="password"
+              className="h-10 text-sm"
               value={disablePassword}
               onChange={(e) => setDisablePassword(e.target.value)}
               placeholder={t('totp2fa.currentPassword')}
-              style={{ width: 160 }}
+              autoComplete="current-password"
+              style={{ flex: '1 1 160px', minWidth: 140, minHeight: 40 }}
             />
-            <input
+            <Input
               type="text"
+              inputMode={disableUseRecovery ? 'text' : 'numeric'}
+              className="h-10 text-sm"
               value={disableCode}
               onChange={(e) => setDisableCode(e.target.value)}
               placeholder={disableUseRecovery ? 'XXXX-XXXX' : t('totp2fa.codePlaceholder')}
-              style={{ width: 130, fontFamily: 'monospace' }}
+              style={{ width: 132, minHeight: 40, fontFamily: 'monospace' }}
             />
-            <button type="button" onClick={() => setDisableUseRecovery((v) => !v)}>
+            <Button type="button" size="sm" variant="outline" onClick={() => setDisableUseRecovery((v) => !v)}>
               {disableUseRecovery ? t('totp2fa.useTotp') : t('totp2fa.useRecovery')}
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
+              size="sm"
+              variant="destructive"
               disabled={busy || !disableCode.trim()}
               onClick={handleDisable}
-              style={{ color: '#ef4444' }}
             >
               {t('totp2fa.disableBtn')}
-            </button>
+            </Button>
           </div>
         </div>
       )}
@@ -451,12 +509,24 @@ export const MfaLoginChallengeDialog: React.FC<MfaLoginChallengeDialogProps> = (
           {t(useRecovery ? 'totp2fa.challengeDescRecovery' : 'totp2fa.challengeDescCode', { email: emailHint || t('totp2fa.currentAccountFallback') })}
         </p>
         {error && (
-          <div style={{ padding: '8px 10px', borderRadius: 8, background: 'rgba(239,68,68,0.16)', color: '#fca5a5', fontSize: 12 }}>
-            {error}
+          <div
+            role="alert"
+            style={{
+              padding: '8px 10px',
+              borderRadius: 8,
+              background: 'rgba(239,68,68,0.16)',
+              border: '1px solid rgba(239,68,68,0.32)',
+              color: '#fca5a5',
+              fontSize: 12,
+              lineHeight: 1.45,
+            }}
+          >
+            {localizeRemoteError(error, t)}
           </div>
         )}
-        <input
+        <Input
           type="text"
+          inputMode={useRecovery ? 'text' : 'numeric'}
           value={value}
           onChange={(e) =>
             setValue(
@@ -470,26 +540,27 @@ export const MfaLoginChallengeDialog: React.FC<MfaLoginChallengeDialogProps> = (
           }}
           placeholder={useRecovery ? 'XXXX-XXXX' : '000000'}
           autoFocus
-          style={{ fontFamily: 'monospace', fontSize: 18, letterSpacing: 3, textAlign: 'center', padding: '10px 12px' }}
+          style={{ fontFamily: 'monospace', fontSize: 18, letterSpacing: 3, textAlign: 'center', height: 42 }}
         />
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <button
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <Button
             type="button"
+            variant="ghost"
+            size="sm"
             onClick={() => {
               setUseRecovery((v) => !v);
               setValue('');
             }}
-            style={{ fontSize: 12 }}
           >
             {useRecovery ? t('totp2fa.switchToCode') : t('totp2fa.switchToRecovery')}
-          </button>
+          </Button>
           <div style={{ display: 'flex', gap: 8 }}>
-            <button type="button" disabled={busy} onClick={onCancel}>
+            <Button type="button" variant="outline" size="sm" disabled={busy} onClick={onCancel}>
               {t('totp2fa.cancelBtn')}
-            </button>
-            <button type="button" disabled={busy || !value.trim()} onClick={submit}>
+            </Button>
+            <Button type="button" size="sm" disabled={busy || !value.trim()} onClick={submit}>
               {busy ? t('totp2fa.verifying') : t('totp2fa.verifyLoginBtn')}
-            </button>
+            </Button>
           </div>
         </div>
       </div>

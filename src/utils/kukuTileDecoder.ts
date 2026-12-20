@@ -12,11 +12,55 @@ export const EXT_ID_GFX_TILE_PATCH_BATCH_V1 = 0x0102;
 export const EXT_ID_GFX_CURSOR_BITMAP_V1 = 0x0103;
 export const EXT_ID_GFX_TILE_PATCH_BATCH_V2 = 0x0104;
 export const TILE_PATCH_BATCH_V2_FLAG_LZ4 = 0x01;
+export const TILE_PATCH_BATCH_V2_FLAG_HISTORY_CACHE = 0x02;
+export const TILE_PATCH_HISTORY_CACHE_SLOTS = 1024;
 const TILE_PATCH_V2_OP_DEDUP_RUN_TAG = 0x8000;
+const TILE_PATCH_V2_OP_HISTORY_REF_BASE = 0x7800;
+const TILE_PATCH_V2_OP_HISTORY_REF_END = 0x7bff;
 const TILE_PATCH_V2_OP_ESCAPE_LEN = 0x7fff;
 const TILE_PATCH_V2_HEADER_LEN = 16;
 const MAX_TILE_PATCH_V2_BODY_BYTES = 4 * 1024 * 1024;
 let sharedV2Lz4Scratch = new Uint8Array(64 * 1024);
+
+const FNV1A_64_OFFSET = 0xcbf29ce484222325n;
+const FNV1A_64_PRIME = 0x00000100000001b3n;
+const FNV1A_64_MASK = 0xffffffffffffffffn;
+
+/**
+ * Computes the 10-bit direct-mapped slot index (`FNV-1a 64-bit & 1023`), matching
+ * Rust `tile_payload_history_slot` bit-for-bit.
+ */
+export function fnv1a64Slot10(bytes: Uint8Array): number {
+  let h = FNV1A_64_OFFSET;
+  for (let i = 0; i < bytes.byteLength; i++) {
+    h ^= BigInt(bytes[i]);
+    h = (h * FNV1A_64_PRIME) & FNV1A_64_MASK;
+  }
+  return Number(h & 1023n);
+}
+
+/**
+ * Synchronized 1024-slot direct-mapped cross-frame tile payload cache (`docs/34` §12.2).
+ */
+export class KukuTileHistoryCache {
+  private readonly slots: Array<Uint8Array | null> = new Array(TILE_PATCH_HISTORY_CACHE_SLOTS).fill(null);
+
+  public clear(): void {
+    this.slots.fill(null);
+  }
+
+  public get(slot: number): Uint8Array | null {
+    if (slot < 0 || slot >= TILE_PATCH_HISTORY_CACHE_SLOTS) return null;
+    return this.slots[slot];
+  }
+
+  public insert(payload: Uint8Array): number {
+    const slot = fnv1a64Slot10(payload);
+    // Copy into an owned slice so callers mutating/reusing input views cannot corrupt history.
+    this.slots[slot] = payload.slice();
+    return slot;
+  }
+}
 
 export const DEFAULT_TILE_DIM = 64;
 export const MAX_TILE_DIM = 128;
@@ -103,7 +147,10 @@ export function mergeHybridVideoMasks(entries: readonly HybridVideoMaskMeta[]): 
  * Parses a localhost `frame_ws` or Web Worker KuKu-GFX packet framed as:
  * `[LIVE_TILE_PATCH_MAGIC: u32 LE][ext_id: u16 LE][flags: u16 LE][batch_payload...]`.
  */
-export function parseLiveTilePatchPacket(buf: ArrayBuffer): ParsedTilePatchBatch | null {
+export function parseLiveTilePatchPacket(
+  buf: ArrayBuffer,
+  historyCache?: KukuTileHistoryCache
+): ParsedTilePatchBatch | null {
   if (buf.byteLength < 22) return null;
   const dv = new DataView(buf);
   if (dv.getUint32(0, true) !== LIVE_TILE_PATCH_MAGIC) return null;
@@ -112,19 +159,23 @@ export function parseLiveTilePatchPacket(buf: ArrayBuffer): ParsedTilePatchBatch
     return parseTilePatchBatchPayload(new Uint8Array(buf, 8));
   }
   if (extId === EXT_ID_GFX_TILE_PATCH_BATCH_V2) {
-    return parseTilePatchBatchV2Payload(new Uint8Array(buf, 8));
+    return parseTilePatchBatchV2Payload(new Uint8Array(buf, 8), historyCache);
   }
   return null;
 }
 
 /**
  * Parses a raw `TilePatchBatch v2` payload (inside `OP_EXT_ENVELOPE` `0x0104`) with optional
- * outer LZ4 raw block decompression and horizontal identical-tile run expansion.
+ * outer LZ4 raw block decompression, horizontal identical-tile run expansion, and optional
+ * cross-frame 1024-slot history cache refs (`0x7800..=0x7BFF`).
  *
  * When LZ4-compressed, the decompressed body is copied once into an immutable batch-owned
  * `Uint8Array` so queued `ParsedTilePatchBatch` objects never alias each other across frames.
  */
-export function parseTilePatchBatchV2Payload(payload: Uint8Array): ParsedTilePatchBatch | null {
+export function parseTilePatchBatchV2Payload(
+  payload: Uint8Array,
+  historyCache?: KukuTileHistoryCache
+): ParsedTilePatchBatch | null {
   if (payload.byteLength < TILE_PATCH_V2_HEADER_LEN) return null;
   const hdv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   const sourceId = hdv.getUint16(0, true);
@@ -133,7 +184,10 @@ export function parseTilePatchBatchV2Payload(payload: Uint8Array): ParsedTilePat
   const canvasH = hdv.getUint16(8, true);
   const batchFlags = payload[10];
   const uncompLen = hdv.getUint32(12, true);
-  if ((batchFlags & ~TILE_PATCH_BATCH_V2_FLAG_LZ4) !== 0) return null;
+  const allowedFlags = TILE_PATCH_BATCH_V2_FLAG_LZ4 | TILE_PATCH_BATCH_V2_FLAG_HISTORY_CACHE;
+  if ((batchFlags & ~allowedFlags) !== 0) return null;
+  const useHistory = (batchFlags & TILE_PATCH_BATCH_V2_FLAG_HISTORY_CACHE) !== 0;
+  if (useHistory && !historyCache) return null;
   if (uncompLen < 4 || uncompLen > MAX_TILE_PATCH_V2_BODY_BYTES) return null;
 
   let body: Uint8Array;
@@ -195,6 +249,15 @@ export function parseTilePatchBatchV2Payload(payload: Uint8Array): ParsedTilePat
       for (let step = 0; step < runLen; step++) {
         patches.push({ gridX: gx + step, gridY: gy, payload: lit });
       }
+    } else if (tag >= TILE_PATCH_V2_OP_HISTORY_REF_BASE && tag <= TILE_PATCH_V2_OP_HISTORY_REF_END) {
+      if (!useHistory || !historyCache) return null;
+      const histSlot = tag & 0x03ff;
+      const cached = historyCache.get(histSlot);
+      if (!cached || patches.length >= 4096) return null;
+      if (literals.length < 1024) {
+        literals.push(cached);
+      }
+      patches.push({ gridX: gx, gridY: gy, payload: cached });
     } else {
       let itemLen = tag;
       if (tag === TILE_PATCH_V2_OP_ESCAPE_LEN) {
@@ -205,6 +268,9 @@ export function parseTilePatchBatchV2Payload(payload: Uint8Array): ParsedTilePat
       if (pos + itemLen > body.byteLength || patches.length >= 4096) return null;
       const slice = body.subarray(pos, pos + itemLen);
       pos += itemLen;
+      if (useHistory && historyCache) {
+        historyCache.insert(slice);
+      }
       if (literals.length < 1024) {
         literals.push(slice);
       }
@@ -824,6 +890,42 @@ export class HybridTileWatermarkTracker {
     if (this.sharpMask[idx] === 0) {
       this.sharpMask[idx] = 1;
       this.sharpCount++;
+    }
+    return true;
+  }
+
+  public shouldApplyMoveRect(
+    canvasW: number,
+    canvasH: number,
+    dstX: number,
+    dstY: number,
+    width: number,
+    height: number,
+    refFrameSeq: number
+  ): boolean {
+    if (this.canvasW !== canvasW || this.canvasH !== canvasH || width <= 0 || height <= 0) {
+      return false;
+    }
+    const x0 = Math.max(0, dstX);
+    const y0 = Math.max(0, dstY);
+    const x1 = Math.min(canvasW, dstX + width);
+    const y1 = Math.min(canvasH, dstY + height);
+    if (x1 <= x0 || y1 <= y0 || this.gridCols <= 0 || this.gridRows <= 0) return false;
+    const gx0 = x0 >>> 6;
+    const gy0 = y0 >>> 6;
+    const gx1 = Math.min(this.gridCols - 1, (x1 - 1) >>> 6);
+    const gy1 = Math.min(this.gridRows - 1, (y1 - 1) >>> 6);
+    for (let gy = gy0; gy <= gy1; gy++) {
+      for (let gx = gx0; gx <= gx1; gx++) {
+        const wm = this.watermarks[gy * this.gridCols + gx];
+        if (((refFrameSeq - wm) | 0) < 0) return false;
+      }
+    }
+    const uSeq = refFrameSeq >>> 0;
+    for (let gy = gy0; gy <= gy1; gy++) {
+      for (let gx = gx0; gx <= gx1; gx++) {
+        this.watermarks[gy * this.gridCols + gx] = uSeq;
+      }
     }
     return true;
   }

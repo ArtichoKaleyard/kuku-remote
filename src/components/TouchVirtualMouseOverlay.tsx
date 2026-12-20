@@ -1,5 +1,5 @@
 import { Mouse, X } from "lucide-react";
-import { touchMetrics } from "../utils/mobileMouseGestures";
+import { touchMetrics, type WheelGesturePhase } from "../utils/mobileMouseGestures";
 import { Button } from "@/components/ui/button";
 import {
   useCallback,
@@ -37,7 +37,9 @@ import {
   computeWheelCrossFrameStep,
   computeWheelCrossPadOffset,
   computeWheelCrossVector,
+  cycleVirtualMouseDpi,
   expandedMousePosToRatio,
+  formatVirtualMouseDpiLabel,
   loadTouchVirtualMouseLayout,
   ratioToExpandedMousePos,
   ratioToSilentButtonPos,
@@ -58,13 +60,14 @@ export interface TouchVirtualMouseOverlayProps {
   isLandscapeStage: boolean;
   cssRotated90: boolean | 0 | 90 | -90;
   pointerSpeed: number;
+  onChangePointerSpeed?: (speed: number) => void;
   bottomObstaclePx?: number;
   stageWrapRef: RefObject<HTMLDivElement | null>;
   stageBoxRef: RefObject<HTMLDivElement | null>;
   viewportLiveRef: RefObject<ViewportTransform>;
   onApplyEdgeViewportPan?: (nextVp: ViewportTransform, commitState?: boolean) => void;
   onPointerEvent: (buttonsMask: number, normX: number, normY: number) => void;
-  onWheelDelta2D: (dx: number, dy: number) => void;
+  onWheelDelta2D: (dx: number, dy: number, phase?: WheelGesturePhase) => void;
   backInterceptorRef?: MutableRefObject<(() => boolean) | null>;
 }
 
@@ -210,6 +213,7 @@ export function TouchVirtualMouseOverlay({
   isLandscapeStage,
   cssRotated90,
   pointerSpeed,
+  onChangePointerSpeed,
   bottomObstaclePx = 0,
   stageWrapRef,
   stageBoxRef,
@@ -223,6 +227,7 @@ export function TouchVirtualMouseOverlay({
   const [mode, setMode] = useState<TouchVirtualMouseMode>("silent");
   const [silentDragging, setSilentDragging] = useState(false);
   const [toggleActive, setToggleActive] = useState(false);
+  const [toggleDragging, setToggleDragging] = useState(false);
   const [palmActive, setPalmActive] = useState(false);
   const [pressedMask, setPressedMask] = useState(0);
   const [wheelPillActive, setWheelPillActive] = useState(false);
@@ -248,6 +253,7 @@ export function TouchVirtualMouseOverlay({
   const wheelCarryRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const wheelRafIdRef = useRef<number | null>(null);
   const wheelLastFrameMsRef = useRef<number>(0);
+  const wheelCrossPhaseActiveRef = useRef<boolean>(false);
 
   const silentPosRef = useRef<{ leftPx: number; topPx: number }>({ leftPx: 300, topPx: 260 });
   const mousePosRef = useRef<{ leftPx: number; topPx: number }>({ leftPx: 220, topPx: 240 });
@@ -530,7 +536,7 @@ export function TouchVirtualMouseOverlay({
     edgeStep.current = { x: 0, y: 0 };
   }, []);
 
-  const stopWheelCrossLoop = useCallback(() => {
+  const stopWheelCrossLoop = useCallback((cancelled = false) => {
     if (wheelRafIdRef.current !== null && typeof window !== "undefined") {
       window.cancelAnimationFrame(wheelRafIdRef.current);
       wheelRafIdRef.current = null;
@@ -542,6 +548,10 @@ export function TouchVirtualMouseOverlay({
       crossPuckDomRef.current.style.transform = "translate3d(0px, 0px, 0)";
     }
     setCrossDirMask(0);
+    if (wheelCrossPhaseActiveRef.current) {
+      wheelCrossPhaseActiveRef.current = false;
+      onWheelDelta2DRef.current(0, 0, cancelled ? "cancelled" : "ended");
+    }
   }, []);
 
   const startWheelCrossLoop = useCallback(() => {
@@ -552,6 +562,10 @@ export function TouchVirtualMouseOverlay({
         wheelRafIdRef.current = null;
         wheelLastFrameMsRef.current = 0;
         wheelCarryRef.current = { x: 0, y: 0 };
+        if (wheelCrossPhaseActiveRef.current) {
+          wheelCrossPhaseActiveRef.current = false;
+          onWheelDelta2DRef.current(0, 0, "ended");
+        }
         return;
       }
       const prevMs = wheelLastFrameMsRef.current;
@@ -565,7 +579,11 @@ export function TouchVirtualMouseOverlay({
       );
       wheelCarryRef.current = { x: step.nextCarryX, y: step.nextCarryY };
       if (step.emitDx !== 0 || step.emitDy !== 0) {
-        onWheelDelta2DRef.current(step.emitDx, step.emitDy);
+        const phase: WheelGesturePhase = wheelCrossPhaseActiveRef.current
+          ? "changed"
+          : "began";
+        wheelCrossPhaseActiveRef.current = true;
+        onWheelDelta2DRef.current(step.emitDx, step.emitDy, phase);
       }
       wheelRafIdRef.current = window.requestAnimationFrame(tick);
     };
@@ -644,7 +662,7 @@ export function TouchVirtualMouseOverlay({
 
   const releaseAllActiveInteractions = useCallback(() => {
     stopEdge();
-    stopWheelCrossLoop();
+    stopWheelCrossLoop(true);
 
     const silent = silentGestureRef.current;
     if (silent.timerId !== null) window.clearTimeout(silent.timerId);
@@ -688,6 +706,7 @@ export function TouchVirtualMouseOverlay({
 
     setSilentDragging(false);
     setToggleActive(false);
+    setToggleDragging(false);
     setPalmActive(false);
     setPressedMask(0);
     setWheelPillActive(false);
@@ -1194,7 +1213,7 @@ export function TouchVirtualMouseOverlay({
     onLostPointerCapture: bodyEnd,
   });
 
-  // --- Fig. 4: Center `=` Toggle / 1:1 Move Button Handlers ---
+  // --- Midline Center DPI Cycle / 1:1 Move Button Handlers ---
   const handleTogglePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
     e.preventDefault();
@@ -1241,6 +1260,7 @@ export function TouchVirtualMouseOverlay({
           g.timerId = null;
         }
         g.dragging = true;
+        setToggleDragging(true);
         g.lastClientX = e.clientX;
         g.lastClientY = e.clientY;
         return;
@@ -1275,15 +1295,17 @@ export function TouchVirtualMouseOverlay({
       cssRotated90
     );
     const distFromStart = Math.hypot(fromStart.dx, fromStart.dy);
-    const wasDragging = g.dragging || g.longReady;
+    const wasDragging = g.dragging;
     g.active = false;
     g.dragging = false;
     g.longReady = false;
     setToggleActive(false);
+    setToggleDragging(false);
 
     if (cancelled) return;
     if (!wasDragging && distFromStart < 6) {
-      collapseToSilent();
+      onChangePointerSpeed?.(cycleVirtualMouseDpi(pointerSpeed));
+      triggerHapticSafe("light");
     } else {
       saveCurrentExpandedRatio();
       if (didEdgePanDuringDragRef.current && viewportLiveRef.current) {
@@ -1474,7 +1496,7 @@ export function TouchVirtualMouseOverlay({
     setWheelPillActive(false);
 
     if (cancelled) {
-      stopWheelCrossLoop();
+      stopWheelCrossLoop(true);
       if (phase === "cross_hold_slide") {
         crossLatchedRef.current = false;
         modeRef.current = "expanded";
@@ -1496,7 +1518,9 @@ export function TouchVirtualMouseOverlay({
         isTopHalf = local.localY <= 0;
       }
       triggerHapticSafe("light");
-      onWheelDelta2DRef.current(0, isTopHalf ? 48 : -48);
+      const notchDy = isTopHalf ? 48 : -48;
+      onWheelDelta2DRef.current(0, notchDy, "began");
+      onWheelDelta2DRef.current(0, 0, "ended");
       return;
     }
 
@@ -1534,6 +1558,8 @@ export function TouchVirtualMouseOverlay({
   const crossDownActive = (crossDirMask & 2) !== 0;
   const crossLeftActive = (crossDirMask & 4) !== 0;
   const crossRightActive = (crossDirMask & 8) !== 0;
+  const dpiLabel = formatVirtualMouseDpiLabel(pointerSpeed);
+  const isCustomDpi = Math.abs((Number.isFinite(pointerSpeed) ? pointerSpeed : 1) - 1) >= 0.05;
 
   return (
     <div
@@ -1662,7 +1688,7 @@ export function TouchVirtualMouseOverlay({
           {mode === "expanded" && (
             <>
               <SplitWingPointerGraphic
-                showMoveCross={toggleActive}
+                showMoveCross={toggleDragging}
                 leftPressed={leftPressed}
                 rightPressed={rightPressed}
               />
@@ -1739,35 +1765,50 @@ export function TouchVirtualMouseOverlay({
                     fill={wheelPillActive ? "#171717" : "#525252"}
                   />
 
-                  {/* Midline Center `=` Toggle & 1:1 Move Button (26x26, rx=7) */}
+                  {/* Midline Center DPI Cycle & 1:1 Move Button (26x26, rx=7) */}
                   <rect
                     x="39"
                     y="47"
                     width="26"
                     height="26"
                     rx="7"
-                    fill={toggleActive ? "#a3a3a3" : "rgb(245 245 245 / .98)"}
-                    stroke="#737373"
+                    fill={
+                      toggleActive
+                        ? "#a3a3a3"
+                        : isCustomDpi
+                          ? "#e5e5e5"
+                          : "rgb(245 245 245 / .98)"
+                    }
+                    stroke={isCustomDpi || toggleActive ? "#404040" : "#737373"}
                     strokeWidth="1.5"
                   />
-                  <line
-                    x1="46.2"
-                    y1="57.4"
-                    x2="57.8"
-                    y2="57.4"
-                    stroke={toggleActive ? "#171717" : "#525252"}
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                  />
-                  <line
-                    x1="46.2"
-                    y1="62.6"
-                    x2="57.8"
-                    y2="62.6"
-                    stroke={toggleActive ? "#171717" : "#525252"}
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                  />
+                  <text
+                    x="52"
+                    y="56.2"
+                    textAnchor="middle"
+                    fill={toggleActive ? "#262626" : "#737373"}
+                    fontSize="5.6"
+                    fontWeight="700"
+                    letterSpacing="0.4"
+                    style={{ pointerEvents: "none", userSelect: "none" }}
+                  >
+                    DPI
+                  </text>
+                  <text
+                    x="52"
+                    y="68.0"
+                    textAnchor="middle"
+                    fill={toggleActive || isCustomDpi ? "#171717" : "#404040"}
+                    fontSize="9.8"
+                    fontWeight="700"
+                    style={{
+                      pointerEvents: "none",
+                      userSelect: "none",
+                      fontVariantNumeric: "tabular-nums",
+                    }}
+                  >
+                    {dpiLabel}
+                  </text>
                 </svg>
 
                 {/* Hit Zone 1: Upper-Left Quadrant -> Left Mouse Button (0x01) */}
@@ -1843,10 +1884,11 @@ export function TouchVirtualMouseOverlay({
                   }}
                 />
 
-                {/* Hit Zone 5 (Higher Z): Midline Center `=` Toggle / Move Button */}
+                {/* Hit Zone 5 (Higher Z): Midline Center DPI Cycle / Move Button */}
                 <div
                   role="button"
-                  aria-label={t("kuku.vmouseToggleSilentAria")}
+                  aria-label={t("kuku.vmouseDpiCycleAria", { speed: dpiLabel })}
+                  title={t("kuku.vmouseDpiCycleAria", { speed: dpiLabel })}
                   aria-pressed={toggleActive}
                   onPointerDown={handleTogglePointerDown}
                   onPointerMove={handleTogglePointerMove}

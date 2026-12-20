@@ -5981,6 +5981,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 });
                 caps.media.supports_hybrid_gfx_v1 = self.allow_host_hybrid_gfx() && host_has_hw_video;
                 caps.media.supports_hybrid_gfx_batch_v2 = caps.media.supports_hybrid_gfx_v1;
+                caps.media.supports_hybrid_gfx_history_cache = caps.media.supports_hybrid_gfx_v1;
                 caps.media.supports_pure_tile_lite = self.allow_host_hybrid_gfx();
                 if let Some(ref mut d) = caps.desktop {
                     d.supports_hide_host_cursor = supports_hide_cursor;
@@ -5995,6 +5996,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     caps.media.supports_yuv444 = false;
                     caps.media.supports_hybrid_gfx_v1 = false;
                     caps.media.supports_hybrid_gfx_batch_v2 = false;
+                    caps.media.supports_hybrid_gfx_history_cache = false;
                     caps.media.supports_pure_tile_lite = false;
                     caps.media.max_refresh_rate = 0;
                     caps.input = kuku_proto::InputCapabilities {
@@ -6049,6 +6051,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     caps.media.supports_hybrid_gfx_v1 =
                         self.allow_host_hybrid_gfx() && host_has_hw_video;
                     caps.media.supports_hybrid_gfx_batch_v2 = caps.media.supports_hybrid_gfx_v1;
+                    caps.media.supports_hybrid_gfx_history_cache =
+                        caps.media.supports_hybrid_gfx_v1;
                     caps.media.supports_pure_tile_lite = self.allow_host_hybrid_gfx();
                     if let Some(ref mut d) = caps.desktop {
                         d.is_virtual = desktop_host::is_managed_virtual_monitor(&m);
@@ -6094,6 +6098,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 });
                 caps.media.supports_hybrid_gfx_v1 = self.allow_host_hybrid_gfx() && host_has_hw_video;
                 caps.media.supports_hybrid_gfx_batch_v2 = caps.media.supports_hybrid_gfx_v1;
+                caps.media.supports_hybrid_gfx_history_cache = caps.media.supports_hybrid_gfx_v1;
                 caps.media.supports_pure_tile_lite = self.allow_host_hybrid_gfx();
                 if let Some(ref mut d) = caps.desktop {
                     d.is_virtual = false;
@@ -6147,6 +6152,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             // Android hosts support idle-only hybrid tile convergence (250ms delay); iOS stays ClassicVideo (`docs/34` §3.2).
             caps.media.supports_hybrid_gfx_v1 = self.allow_host_hybrid_gfx();
             caps.media.supports_hybrid_gfx_batch_v2 = caps.media.supports_hybrid_gfx_v1;
+            caps.media.supports_hybrid_gfx_history_cache = caps.media.supports_hybrid_gfx_v1;
             caps.media.supports_pure_tile_lite = false;
         }
         if self.os_platform == "android" && self.android_status_synced.load(Ordering::Relaxed) {

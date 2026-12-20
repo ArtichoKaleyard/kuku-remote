@@ -3630,7 +3630,8 @@ enum ServerCtrlOutbound {
 
 #[derive(Default)]
 struct PreemptibleTilePatchSlot {
-    pending: std::sync::Mutex<Option<(u32, Vec<u8>)>>,
+    pending: std::sync::Mutex<Option<(u32, u64, Vec<u8>)>>,
+    last_sent_epoch: std::sync::atomic::AtomicU64,
     notify: tokio::sync::Notify,
 }
 
@@ -3641,15 +3642,15 @@ impl PreemptibleTilePatchSlot {
     }
 
     #[inline]
-    fn store(&self, ref_seq: u32, payload: Vec<u8>) {
+    fn store(&self, ref_seq: u32, commit_epoch: u64, payload: Vec<u8>) {
         if let Ok(mut g) = self.pending.lock() {
-            *g = Some((ref_seq, payload));
+            *g = Some((ref_seq, commit_epoch, payload));
         }
         self.notify.notify_one();
     }
 
     #[inline]
-    fn take(&self) -> Option<(u32, Vec<u8>)> {
+    fn take(&self) -> Option<(u32, u64, Vec<u8>)> {
         self.pending.lock().ok().and_then(|mut g| g.take())
     }
 
@@ -3658,6 +3659,18 @@ impl PreemptibleTilePatchSlot {
         if let Ok(mut g) = self.pending.lock() {
             *g = None;
         }
+    }
+
+    #[inline]
+    fn mark_sent_epoch(&self, epoch: u64) {
+        self.last_sent_epoch
+            .fetch_max(epoch, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    fn last_sent_epoch(&self) -> u64 {
+        self.last_sent_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -3811,6 +3824,7 @@ struct SubscriberStreamSpec {
     accepts_yuv444: bool,
     want_yuv444: bool,
     want_shared_sw_enc: bool,
+    pause_shared_enc: bool,
 }
 
 #[derive(Default)]
@@ -4839,6 +4853,8 @@ impl SharedStreamHub {
                         .iter()
                         .filter(|(_, s)| s.want_shared_sw_enc)
                         .collect();
+                    let all_paused = !active_subs.is_empty()
+                        && active_subs.iter().all(|(_, s)| s.pause_shared_enc);
                     let all_av1 = !active_subs.is_empty()
                         && active_subs.iter().all(|(k, _)| {
                             st.subscriber_codec_prefs.get(*k).is_some_and(|p| p.0)
@@ -4877,6 +4893,7 @@ impl SharedStreamHub {
                         force_kf,
                         dispatched_kf_epoch,
                         eff_backlog,
+                        all_paused,
                     )
                 };
 
@@ -4899,7 +4916,14 @@ impl SharedStreamHub {
                     force_kf,
                     dispatched_kf_epoch,
                     ring_backlog,
+                    all_paused,
                 ) = step_cfg;
+                if all_paused && !force_kf && pending_async_polls == 0 {
+                    // Keep warm hardware MFT/VT encoder alive without submitting redundant frames during lossless drag bypass.
+                    tokio::time::sleep(Duration::from_millis(4)).await;
+                    next_tick = tokio::time::Instant::now();
+                    continue;
+                }
                 if ring_backlog >= backlog_cap && !force_kf {
                     tokio::time::sleep(Duration::from_millis(2)).await;
                     next_tick = tokio::time::Instant::now();
@@ -6495,6 +6519,19 @@ async fn serve_krp_ws_stream(
         last_cursor_bitmap_hash: Option<u64>,
         scaled_rgba_scratch: Vec<u8>,
         use_batch_v2: bool,
+        use_history_cache: bool,
+        next_media_seq: u32,
+        video_burst_until: Option<Instant>,
+        next_drag_eval_at: Option<Instant>,
+        pending_move_assist_ext: Option<(u32, Vec<u8>)>,
+    }
+    impl SessionHybridGfxState {
+        #[inline]
+        fn alloc_media_seq(&mut self, hint: u32) -> u32 {
+            let next = self.next_media_seq.max(hint).max(1);
+            self.next_media_seq = next.wrapping_add(1).max(1);
+            next
+        }
     }
     let mut hybrid_gfx_state: Option<SessionHybridGfxState> = None;
     let link_profile = if is_self_hosted_relay {
@@ -6635,7 +6672,7 @@ async fn serve_krp_ws_stream(
                 DemoteUnackedUdp,
                 TcpKeepWarm,
                 IncomingVideo(ServerVideoOutbound),
-                PreemptibleTilePatch(Vec<u8>),
+                PreemptibleTilePatch(u64, Vec<u8>),
                 Exit,
             }
             let now_wall = Instant::now();
@@ -6679,9 +6716,9 @@ async fn serve_krp_ws_stream(
             let action = if pending_video.is_none()
                 && ctrl_rx.is_empty()
                 && video_rx.is_empty()
-                && let Some((_, bin)) = writer_tile_patch_slot.take()
+                && let Some((_, epoch, bin)) = writer_tile_patch_slot.take()
             {
-                WriterAction::PreemptibleTilePatch(bin)
+                WriterAction::PreemptibleTilePatch(epoch, bin)
             } else {
                 tokio::select! {
                     biased;
@@ -6701,7 +6738,7 @@ async fn serve_krp_ws_stream(
                     },
                     _ = writer_tile_patch_slot.notify.notified(), if pending_video.is_none() => {
                         match writer_tile_patch_slot.take() {
-                            Some((_, bin)) => WriterAction::PreemptibleTilePatch(bin),
+                            Some((_, epoch, bin)) => WriterAction::PreemptibleTilePatch(epoch, bin),
                             None => continue,
                         }
                     },
@@ -6812,8 +6849,7 @@ async fn serve_krp_ws_stream(
                     }
                     last_tcp_write_at = Instant::now();
                 }
-                WriterAction::Ctrl(ServerCtrlOutbound::Binary(bin))
-                | WriterAction::PreemptibleTilePatch(bin) => {
+                WriterAction::Ctrl(ServerCtrlOutbound::Binary(bin)) => {
                     let send_res = if let Some(ref mut cipher) = active_tx_cipher {
                         if !cipher.is_relay_locked()
                             && crate::e2ee::is_direct_bulk_media_binary(&bin)
@@ -6854,6 +6890,53 @@ async fn serve_krp_ws_stream(
                     };
                     if send_res.is_err() {
                         break;
+                    }
+                    last_tcp_write_at = Instant::now();
+                }
+                WriterAction::PreemptibleTilePatch(epoch, bin) => {
+                    let send_res = if let Some(ref mut cipher) = active_tx_cipher {
+                        if !cipher.is_relay_locked()
+                            && crate::e2ee::is_direct_bulk_media_binary(&bin)
+                        {
+                            match cipher.seal_bulk_split(
+                                crate::e2ee::E2EE_INNER_BINARY,
+                                &bin,
+                                &mut weak_head_buf,
+                                &mut sealed_scratch,
+                            ) {
+                                Ok((head, tail)) => {
+                                    crate::ws::write_ws_frame_split(
+                                        &mut writer,
+                                        0x2,
+                                        head,
+                                        tail,
+                                        mask_outbound,
+                                    )
+                                    .await
+                                }
+                                Err(_) => break,
+                            }
+                        } else {
+                            match cipher.seal_into(
+                                crate::e2ee::E2EE_INNER_BINARY,
+                                &bin,
+                                &mut sealed_scratch,
+                            ) {
+                                Ok(()) => {
+                                    write_ws_frame(&mut writer, 0x2, &sealed_scratch, mask_outbound)
+                                        .await
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    } else {
+                        write_ws_frame(&mut writer, 0x2, &bin, mask_outbound).await
+                    };
+                    if send_res.is_err() {
+                        break;
+                    }
+                    if epoch > 0 {
+                        writer_tile_patch_slot.mark_sent_epoch(epoch);
                     }
                     last_tcp_write_at = Instant::now();
                 }
@@ -8064,6 +8147,14 @@ async fn serve_krp_ws_stream(
                             .and_then(|p| p.get("accepts_tile_batch_v2"))
                             .and_then(|b| b.as_bool())
                     });
+                    let requested_accepts_tile_history_cache = parsed_meta.as_ref().and_then(|v| {
+                        if v.get("method").and_then(|m| m.as_str())? != "set_hybrid_gfx_mode" {
+                            return None;
+                        }
+                        v.get("params")
+                            .and_then(|p| p.get("accepts_tile_history_cache"))
+                            .and_then(|b| b.as_bool())
+                    });
                     let prev_sub = subscribed_target.clone();
                     let prev_h264 = client_accepts_h264;
                     let prev_hevc = client_accepts_hevc;
@@ -8275,6 +8366,14 @@ async fn serve_krp_ws_stream(
                                             existing.use_batch_v2 = v2;
                                             existing.scheduler.set_batch_v2_enabled(v2);
                                         }
+                                        if let Some(hc) = requested_accepts_tile_history_cache {
+                                            let use_hc = existing.use_batch_v2 && hc;
+                                            existing.use_history_cache = use_hc;
+                                            existing.scheduler.set_history_cache_enabled(use_hc);
+                                        } else if !existing.use_batch_v2 {
+                                            existing.use_history_cache = false;
+                                            existing.scheduler.set_history_cache_enabled(false);
+                                        }
                                     } else {
                                         tile_patch_slot.clear();
                                         let was_pure_tile_lite = hybrid_gfx_state
@@ -8283,14 +8382,21 @@ async fn serve_krp_ws_stream(
                                                 h.mode
                                                     == kuku_proto::HybridGfxPipelineMode::PureTileLite
                                             });
+                                        let prev_media_seq = hybrid_gfx_state
+                                            .as_ref()
+                                            .map(|h| h.next_media_seq)
+                                            .unwrap_or(last_sent_seq.saturating_add(1));
                                         let use_batch_v2 =
                                             requested_accepts_tile_batch_v2.unwrap_or(false);
+                                        let use_history_cache = use_batch_v2
+                                            && requested_accepts_tile_history_cache.unwrap_or(false);
                                         let mut scheduler =
                                             crate::gfx_hybrid::HybridGfxHostScheduler::new(
                                                 default_idle_ms,
                                                 kbps,
                                             );
                                         scheduler.set_batch_v2_enabled(use_batch_v2);
+                                        scheduler.set_history_cache_enabled(use_history_cache);
                                         hybrid_gfx_state = Some(SessionHybridGfxState {
                                             target_id: target_id.clone(),
                                             mode: *active_pipeline,
@@ -8310,6 +8416,11 @@ async fn serve_krp_ws_stream(
                                             last_cursor_bitmap_hash: None,
                                             scaled_rgba_scratch: Vec::new(),
                                             use_batch_v2,
+                                            use_history_cache,
+                                            next_media_seq: prev_media_seq.max(1),
+                                            video_burst_until: None,
+                                            next_drag_eval_at: None,
+                                            pending_move_assist_ext: None,
                                         });
                                         if was_pure_tile_lite
                                             && *active_pipeline
@@ -8880,16 +8991,20 @@ async fn serve_krp_ws_stream(
                             now_ms,
                         ) {
                             crate::gfx_hybrid::HybridHostStepOutcome::MicroTileBypass(batch) => {
+                                let bypass_seq = hg.alloc_media_seq(rseq);
+                                let mut b = batch;
+                                b.ref_frame_seq = bypass_seq;
                                 if let Ok(ext_bytes) =
                                     crate::gfx_hybrid::encode_tile_patch_batch_ext(
-                                        &batch,
+                                        &b,
                                         hg.use_batch_v2,
                                     )
                                 {
                                     send_ctrl!(ServerCtrlOutbound::Binary(ext_bytes));
                                 }
                                 hg.last_video_dims = (rw, rh);
-                                hg.last_video_seq = rseq;
+                                hg.last_video_seq = bypass_seq;
+                                hg.last_video_cap_seq = rseq;
                                 hg.last_video_sent_ms = now_ms;
                                 hg.pending_motion_mask = None;
                                 last_sent_seq = last_sent_seq.max(rseq);
@@ -9033,6 +9148,8 @@ async fn serve_krp_ws_stream(
                         let encoded = if let Some(ref mut hg) = hybrid_gfx_state
                             && hg.target_id == *tid
                         {
+                            let mut hdr = hdr;
+                            hdr.seq = hg.alloc_media_seq(s);
                             let now_ms = session_epoch.elapsed().as_millis() as u64;
                             let idle_ms = if backend
                                 .host_identity()
@@ -9065,10 +9182,16 @@ async fn serve_krp_ws_stream(
                                     );
                                 if is_full_reset {
                                     tile_patch_slot.clear();
+                                    hg.scheduler
+                                        .confirm_sent_idle_epoch(tile_patch_slot.last_sent_epoch());
+                                    hg.scheduler.abort_pending_idle_commits();
                                 }
                                 p_opt
                             } else {
                                 tile_patch_slot.clear();
+                                hg.scheduler
+                                    .confirm_sent_idle_epoch(tile_patch_slot.last_sent_epoch());
+                                hg.scheduler.abort_pending_idle_commits();
                                 hg.scheduler.note_motion_video_frame(
                                     hdr.width, hdr.height, hdr.seq, now_ms,
                                 )
@@ -9110,7 +9233,123 @@ async fn serve_krp_ws_stream(
                     }
                     }
 
-                    let use_shared_sw_enc = !native_h264_ring && !sent_preencoded_h264 && want_h264;
+                    // Phase 3: lossless pre-video bypass (2D rigid window drag / vertical scroll / typing micro-update)
+                    // on shared-encoder desktop hosts (e.g. Windows DXGI + MFT) so fixed-content drags stay far
+                    // below narrowband relay budgets while keeping the hardware MFT warm & paused (`pause_shared_enc`).
+                    let mut pause_shared_enc = false;
+                    let mut bypassed_this_tick = false;
+                    if !native_h264_ring
+                        && !sent_preencoded_h264
+                        && want_h264
+                        && !force_kf_pending
+                        && last_sent_seq > 0
+                        && !effective_yuv444
+                        && let Some(ref mut hg) = hybrid_gfx_state
+                        && hg.target_id == *tid
+                        && hg.mode == kuku_proto::HybridGfxPipelineMode::HybridGfxV1
+                        && hg.last_video_dims.0 > 0
+                        && hg.scheduler.has_ref_frame(hg.last_video_dims.0, hg.last_video_dims.1)
+                    {
+                        let is_narrowband = (qos_is_relay && target_bps <= 3_000_000) || qos.is_data_saver();
+                        let drag_min_interval = if is_narrowband {
+                            Duration::from_millis(42)
+                        } else {
+                            Duration::from_millis(16)
+                        };
+                        let max_bypass_bytes = if is_narrowband {
+                            ((target_bps / 8) / 10).clamp(16_000, 28_000) as usize
+                        } else {
+                            crate::gfx_hybrid::MAX_IDLE_BATCH_BYTES
+                        };
+                        let burst_active = hg.video_burst_until.is_some_and(|t| wall_now < t);
+                        let eval_due = hg.next_drag_eval_at.is_none_or(|t| wall_now >= t);
+                        if !burst_active
+                            && let Some((rw, rh, rseq, 0, rgba)) = backend.lazy_idle_rgba_frame(tid)
+                            && (rw, rh) == hg.last_video_dims
+                        {
+                            if rseq <= hg.last_classified_rgba_seq || !eval_due {
+                                pause_shared_enc = true;
+                            } else {
+                                hg.next_drag_eval_at = Some(wall_now + drag_min_interval);
+                                hg.scheduler
+                                    .confirm_sent_idle_epoch(tile_patch_slot.last_sent_epoch());
+                                let now_ms = session_epoch.elapsed().as_millis() as u64;
+                                let next_seq = hg.next_media_seq.max(last_sent_seq.saturating_add(1)).max(1);
+                                match hg.scheduler.try_pre_video_lossless_bypass(
+                                    0,
+                                    rw,
+                                    rh,
+                                    kuku_gfx::PixelFormat::Rgba8,
+                                    &rgba,
+                                    next_seq,
+                                    now_ms,
+                                    max_bypass_bytes,
+                                ) {
+                                    crate::gfx_hybrid::PreVideoBypassOutcome::Unchanged => {
+                                        hg.last_classified_rgba_seq = rseq;
+                                        pause_shared_enc = true;
+                                    }
+                                    crate::gfx_hybrid::PreVideoBypassOutcome::Bypassed {
+                                        ext_packet,
+                                        is_drag_or_scroll,
+                                    } => {
+                                        tile_patch_slot.clear();
+                                        hg.scheduler.confirm_sent_idle_epoch(
+                                            tile_patch_slot.last_sent_epoch(),
+                                        );
+                                        hg.scheduler.abort_pending_idle_commits();
+                                        let seq = hg.alloc_media_seq(next_seq);
+                                        let mut pkt = ext_packet;
+                                        if pkt.len() >= 14 {
+                                            pkt[10..14].copy_from_slice(&seq.to_le_bytes());
+                                        }
+                                        let pkt_len = pkt.len();
+                                        send_ctrl!(ServerCtrlOutbound::Binary(pkt));
+                                        let pace_ms = if is_narrowband && is_drag_or_scroll {
+                                            ((pkt_len as u64 * 8 * 1000)
+                                                / u64::from(target_bps.max(500_000)))
+                                            .clamp(42, 125)
+                                        } else if is_narrowband {
+                                            42
+                                        } else {
+                                            16
+                                        };
+                                        hg.next_drag_eval_at =
+                                            Some(wall_now + Duration::from_millis(pace_ms));
+                                        hg.last_video_seq = seq;
+                                        hg.last_video_cap_seq = rseq;
+                                        hg.last_video_sent_ms = now_ms;
+                                        hg.last_classified_rgba_seq = rseq;
+                                        hg.pending_motion_mask = None;
+                                        hg.pending_move_assist_ext = None;
+                                        cadence.on_frame_activity(true, wall_now);
+                                        pause_shared_enc = true;
+                                        bypassed_this_tick = true;
+                                    }
+                                    crate::gfx_hybrid::PreVideoBypassOutcome::HybridVideoWithMoveAssist {
+                                        prefix,
+                                        move_ext_packet,
+                                    } => {
+                                        hg.last_classified_rgba_seq = rseq;
+                                        hg.pending_motion_mask = Some((rseq, prefix));
+                                        hg.pending_move_assist_ext = Some((rseq, move_ext_packet));
+                                        hg.video_burst_until =
+                                            Some(wall_now + Duration::from_millis(220));
+                                    }
+                                    crate::gfx_hybrid::PreVideoBypassOutcome::NeedFullVideo => {
+                                        hg.last_classified_rgba_seq = rseq;
+                                        hg.video_burst_until =
+                                            Some(wall_now + Duration::from_millis(220));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let use_shared_sw_enc =
+                        !native_h264_ring && !sent_preencoded_h264 && !bypassed_this_tick && want_h264;
+                    let sync_shared_sw_enc =
+                        (!native_h264_ring && !sent_preencoded_h264 && want_h264) || pause_shared_enc;
                     let (qp_min, qp_max) = qos.h264_qp_bounds();
                     stream_hub.sync_subscriber(
                         &backend,
@@ -9130,7 +9369,8 @@ async fn serve_krp_ws_stream(
                             accepts_hevc: client_accepts_hevc,
                             accepts_yuv444: client_accepts_yuv444,
                             want_yuv444: effective_yuv444,
-                            want_shared_sw_enc: use_shared_sw_enc,
+                            want_shared_sw_enc: sync_shared_sw_enc,
+                            pause_shared_enc,
                         },
                         qos.has_pending_keyframe_request(),
                     );
@@ -9165,7 +9405,33 @@ async fn serve_krp_ws_stream(
                             let encoded = if let Some(ref mut hg) = hybrid_gfx_state
                                 && hg.target_id == *tid
                             {
+                                let mut hdr = hdr;
+                                hdr.seq = hg.alloc_media_seq(unit.seq);
                                 let now_ms = session_epoch.elapsed().as_millis() as u64;
+                                if !hdr.keyframe
+                                    && unit.cap_seq > 0
+                                    && unit.cap_seq < hg.last_video_cap_seq
+                                {
+                                    // Feed in-flight older P-frame to the client H.264 decoder DPB with an all-zero
+                                    // dirty mask so 0 stale pixels hit CanvasTex and 0 watermarks/tile states mutate.
+                                    let gcols = (hdr.width as usize).div_ceil(64);
+                                    let grows = (hdr.height as usize).div_ceil(64);
+                                    let zero_prefix = crate::gfx_hybrid::OwnedHybridVideoPrefix {
+                                        color_flags: 0,
+                                        grid_cols: gcols.min(u8::MAX as usize) as u8,
+                                        dirty_tile_bitmap: vec![0u8; gcols.div_ceil(8) * grows],
+                                    };
+                                    if hg.mode == kuku_proto::HybridGfxPipelineMode::HybridGfxV1
+                                        && let Ok(pkt) = hdr.encode_with_hybrid_prefix(
+                                            &zero_prefix.as_wire(),
+                                            &unit.annex_b,
+                                        )
+                                    {
+                                        pkt
+                                    } else {
+                                        hdr.encode_with_payload(&unit.annex_b)
+                                    }
+                                } else {
                                 let idle_ms = if backend
                                     .host_identity()
                                     .2
@@ -9196,6 +9462,24 @@ async fn serve_krp_ws_stream(
                                 if !is_same_cap_refinement {
                                     hg.last_video_sent_ms = now_ms;
                                 }
+                                if (hdr.keyframe || !hg.scheduler.has_ref_frame(hdr.width, hdr.height))
+                                    && hdr.rotation_deg == 0
+                                    && let Some((rw, rh, _rseq, 0, rgba)) =
+                                        backend.lazy_idle_rgba_frame(tid)
+                                    && (rw, rh) == (hdr.width, hdr.height)
+                                {
+                                    hg.scheduler.seed_ref_rgba_from_video(
+                                        hdr.width, hdr.height, &rgba, hdr.seq, now_ms,
+                                    );
+                                }
+                                if let Some((assist_cap_seq, mut assist_pkt)) =
+                                    hg.pending_move_assist_ext.take()
+                                    && assist_cap_seq == unit.cap_seq
+                                    && assist_pkt.len() >= 14
+                                {
+                                    assist_pkt[10..14].copy_from_slice(&hdr.seq.to_le_bytes());
+                                    send_ctrl!(ServerCtrlOutbound::Binary(assist_pkt));
+                                }
                                 let mut pending_micro_ext: Option<Vec<u8>> = None;
                                 let prefix_opt = if is_same_cap_refinement {
                                     hg.scheduler
@@ -9204,6 +9488,10 @@ async fn serve_krp_ws_stream(
                                         )
                                         .or_else(|| {
                                             tile_patch_slot.clear();
+                                            hg.scheduler.confirm_sent_idle_epoch(
+                                                tile_patch_slot.last_sent_epoch(),
+                                            );
+                                            hg.scheduler.abort_pending_idle_commits();
                                             hg.scheduler.note_motion_video_frame(
                                                 hdr.width, hdr.height, hdr.seq, now_ms,
                                             )
@@ -9248,6 +9536,10 @@ async fn serve_krp_ws_stream(
                                         })
                                         .or_else(|| {
                                             tile_patch_slot.clear();
+                                            hg.scheduler.confirm_sent_idle_epoch(
+                                                tile_patch_slot.last_sent_epoch(),
+                                            );
+                                            hg.scheduler.abort_pending_idle_commits();
                                             hg.scheduler.note_motion_video_frame(
                                                 hdr.width, hdr.height, hdr.seq, now_ms,
                                             )
@@ -9264,6 +9556,7 @@ async fn serve_krp_ws_stream(
                                     pkt
                                 } else {
                                     hdr.encode_with_payload(&unit.annex_b)
+                                }
                                 }
                             } else {
                                 hdr.encode_with_payload(&unit.annex_b)
@@ -9320,6 +9613,7 @@ async fn serve_krp_ws_stream(
                             accepts_yuv444: false,
                             want_yuv444: false,
                             want_shared_sw_enc: false,
+                            pause_shared_enc: false,
                         },
                         false,
                     );
@@ -9477,6 +9771,8 @@ async fn serve_krp_ws_stream(
                                 None
                             };
                             if let Some(patch_rgba) = patch_slice_opt {
+                                hg.scheduler
+                                    .confirm_sent_idle_epoch(tile_patch_slot.last_sent_epoch());
                                 match hg.scheduler.poll_idle_convergence_packed(
                                     0,
                                     tw,
@@ -9487,8 +9783,11 @@ async fn serve_krp_ws_stream(
                                     now_ms,
                                 ) {
                                     Ok(Some(ext_bytes)) => {
+                                        let commit_epoch =
+                                            hg.scheduler.last_staged_idle_epoch().unwrap_or(0);
                                         tile_patch_slot.store(
                                             hg.last_video_seq.max(last_sent_seq),
+                                            commit_epoch,
                                             ext_bytes,
                                         );
                                         if let Some((max_pass_us, max_tile_us, gcols, grows)) =
@@ -9785,6 +10084,7 @@ async fn serve_krp_ws_stream(
                                 accepts_yuv444: slot_accepts_yuv444,
                                 want_yuv444: slot_effective_yuv444,
                                 want_shared_sw_enc: use_shared_sw_enc,
+                                pause_shared_enc: false,
                             },
                             slot_st.force_keyframe,
                         );
@@ -9863,6 +10163,7 @@ async fn serve_krp_ws_stream(
                                 accepts_yuv444: false,
                                 want_yuv444: false,
                                 want_shared_sw_enc: false,
+                                pause_shared_enc: false,
                             },
                             false,
                         );
@@ -14413,6 +14714,7 @@ async fn handle_rpc_text(
             max_patch_kbps: _,
             allow_pure_tile_lite,
             accepts_tile_batch_v2: _,
+            accepts_tile_history_cache: _,
         } => {
             let slot = stream_slot.unwrap_or(0);
             let target_caps = backend
@@ -21078,6 +21380,7 @@ mod tests {
                     accepts_yuv444: false,
                     want_yuv444: false,
                     want_shared_sw_enc: true,
+                    pause_shared_enc: false,
                 },
             );
             st.subscriber_seqs.insert(sid.to_owned(), 0);
@@ -21162,6 +21465,7 @@ mod tests {
                         accepts_yuv444: false,
                         want_yuv444: false,
                         want_shared_sw_enc: true,
+                        pause_shared_enc: false,
                     },
                 );
                 st.subscriber_seqs.insert(sid.to_owned(), 0);
@@ -21734,6 +22038,7 @@ mod tests {
                 accepts_yuv444: false,
                 want_yuv444: false,
                 want_shared_sw_enc: false,
+                pause_shared_enc: false,
             },
             false,
         );
@@ -21756,6 +22061,7 @@ mod tests {
                 accepts_yuv444: false,
                 want_yuv444: false,
                 want_shared_sw_enc: false,
+                pause_shared_enc: false,
             },
             false,
         );
@@ -21787,6 +22093,7 @@ mod tests {
                 accepts_yuv444: false,
                 want_yuv444: false,
                 want_shared_sw_enc: false,
+                pause_shared_enc: false,
             },
             false,
         );
@@ -22038,6 +22345,7 @@ mod tests {
                     accepts_yuv444: false,
                     want_yuv444: false,
                     want_shared_sw_enc: true,
+                    pause_shared_enc: false,
                 },
             );
             st.subscriber_seqs.insert("sess-same".into(), 41);
@@ -22268,6 +22576,7 @@ mod tests {
                     accepts_yuv444: false,
                     want_yuv444: false,
                     want_shared_sw_enc: true,
+                    pause_shared_enc: false,
                 },
             );
             // Push 1 IDR (seq=1) + 23 contiguous P-frames (seq=2..=24) -> total 24 frames (`<= 24`)
@@ -22356,6 +22665,7 @@ mod tests {
                 accepts_yuv444: false,
                 want_yuv444: false,
                 want_shared_sw_enc: true,
+                pause_shared_enc: false,
             },
             false,
         );
@@ -22387,6 +22697,7 @@ mod tests {
                 accepts_yuv444: false,
                 want_yuv444: false,
                 want_shared_sw_enc: true,
+                pause_shared_enc: false,
             },
             false,
         );
@@ -22412,6 +22723,7 @@ mod tests {
                 accepts_yuv444: false,
                 want_yuv444: false,
                 want_shared_sw_enc: true,
+                pause_shared_enc: false,
             },
             false,
         );
@@ -25991,6 +26303,7 @@ mod tests {
                 accepts_yuv444: false,
                 want_yuv444: false,
                 want_shared_sw_enc: true,
+                pause_shared_enc: false,
             },
             true,
         );
@@ -26344,6 +26657,7 @@ mod tests {
                 accepts_yuv444: false,
                 want_yuv444: false,
                 want_shared_sw_enc: false,
+                pause_shared_enc: false,
             },
             false,
         );
@@ -27263,6 +27577,7 @@ mod tests {
             accepts_yuv444: false,
             want_yuv444: false,
             want_shared_sw_enc: true,
+            pause_shared_enc: false,
         };
 
         // Prevent `spawn_shared_encode_worker` from spawning a real background Tokio task in sync test.
