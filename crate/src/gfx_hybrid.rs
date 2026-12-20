@@ -75,6 +75,12 @@ pub const LIVE_H264_FLAG_HYBRID_MASK: u32 = 1 << 5;
 pub const MICRO_BYPASS_MAX_DIRTY_PCT: usize = 8;
 /// Soft cap on encoded bytes emitted inside a single idle-convergence `TilePatchBatch`.
 pub const MAX_IDLE_BATCH_BYTES: usize = 48 * 1024;
+/// Safety ceiling on uncompressed V1 staging bytes accumulated before V2 packing so a screen full
+/// of `HistoryCacheRef` hits stays bounded in RAM even when emitting hundreds of 4-byte refs.
+const MAX_IDLE_V1_STAGING_WIRE_BYTES: usize = 512 * 1024;
+/// Transient staging ceiling when `TilePatchBatch v2` is active so intra-batch `DedupRun` and
+/// cross-frame `HistoryCacheRef` hits collapse into a single compact wire packet before shrinking.
+const MAX_IDLE_V2_STAGING_WIRE_BYTES: usize = 16 * 1024 * 1024;
 /// Per-pass tile encode duration threshold above which overload strikes increment.
 pub const CPU_OVERLOAD_PASS_US: u128 = 5_000;
 /// Per-tile encode cost ceiling (`µs`) paired with `CPU_OVERLOAD_PASS_US` to detect genuine CPU starvation
@@ -251,6 +257,8 @@ pub struct HybridGfxHostScheduler {
     v2_body_scratch: Vec<u8>,
     v2_lz4_scratch: Vec<u8>,
     v2_commit_scratch: Vec<(u16, HostHistoryEntry)>,
+    v2_stage_seen_hashes: Vec<(u64, u64, u32)>,
+    v2_stage_slot_overrides: Vec<(u16, HostHistoryEntry)>,
     diag_full_motion_frames: u64,
     diag_exact_partial_frames: u64,
     diag_static_refine_frames: u64,
@@ -309,6 +317,8 @@ impl HybridGfxHostScheduler {
             v2_body_scratch: Vec::new(),
             v2_lz4_scratch: Vec::new(),
             v2_commit_scratch: Vec::new(),
+            v2_stage_seen_hashes: Vec::new(),
+            v2_stage_slot_overrides: Vec::new(),
             diag_full_motion_frames: 0,
             diag_exact_partial_frames: 0,
             diag_static_refine_frames: 0,
@@ -352,6 +362,8 @@ impl HybridGfxHostScheduler {
         self.host_history.fill(HostHistoryEntry::default());
         self.pending_idle_stage = None;
         self.staged_tiles_scratch.clear();
+        self.v2_stage_seen_hashes.clear();
+        self.v2_stage_slot_overrides.clear();
     }
 
     /// Returns the monotonic epoch tag for the currently staged idle batch in `PreemptibleTilePatchSlot`.
@@ -578,6 +590,8 @@ impl HybridGfxHostScheduler {
         self.candidate_scratch.clear();
         self.stashed_idle_tile = None;
         self.clear_history_cache();
+        self.v2_stage_seen_hashes.clear();
+        self.v2_stage_slot_overrides.clear();
         self.last_drag_delta = None;
         self.dirty_mask_scratch.clear();
         self.move_tile_extents_scratch.clear();
@@ -663,8 +677,40 @@ impl HybridGfxHostScheduler {
             now_ms,
             max_dirty_pct,
             false,
+            true,
         )
         .map(|(prefix, _)| prefix)
+    }
+
+    /// High-refresh (`87–144Hz`) async encoder variant: when `exact_frame_match` is `false`
+    /// (`rseq` is 1–2 capture frames ahead of `unit.cap_seq`), protects untouched `SharpClean`
+    /// tiles and marks changed tiles `LossyDirty` without mutating `ref_rgba` or emitting a
+    /// seq-mismatched micro-patch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_exact_video_mask_with_tolerance(
+        &mut self,
+        source_id: u16,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        frame_bytes: &[u8],
+        frame_seq: u32,
+        now_ms: u64,
+        max_dirty_pct: usize,
+        exact_frame_match: bool,
+    ) -> Option<(OwnedHybridVideoPrefix, Option<Vec<u8>>)> {
+        self.build_exact_video_mask_and_micro_patch_inner(
+            source_id,
+            width,
+            height,
+            format,
+            frame_bytes,
+            frame_seq,
+            now_ms,
+            max_dirty_pct,
+            exact_frame_match,
+            exact_frame_match,
+        )
     }
 
     /// Same exact `SharpClean` diff as [`Self::build_exact_video_mask_if_small`], plus **0ms
@@ -694,6 +740,7 @@ impl HybridGfxHostScheduler {
             now_ms,
             max_dirty_pct,
             true,
+            true,
         )
     }
 
@@ -709,6 +756,7 @@ impl HybridGfxHostScheduler {
         now_ms: u64,
         max_dirty_pct: usize,
         emit_micro_patch: bool,
+        exact_frame_match: bool,
     ) -> Option<(OwnedHybridVideoPrefix, Option<Vec<u8>>)> {
         let expected_len = (width as usize)
             .checked_mul(height as usize)
@@ -730,7 +778,7 @@ impl HybridGfxHostScheduler {
         let stride = (width as usize) * 4;
         let total_tiles = self.states.len();
         let max_new_dirty = (total_tiles.saturating_mul(max_dirty_pct.min(100)) / 100).max(1);
-        let max_total_dirty = (total_tiles.saturating_mul(45) / 100).max(max_new_dirty);
+        let max_total_dirty = (total_tiles.saturating_mul(65) / 100).max(max_new_dirty);
         self.dirty_indices_scratch.clear();
         let mut already_dirty_count = 0usize;
 
@@ -802,12 +850,14 @@ impl HybridGfxHostScheduler {
         let new_count = self.dirty_indices_scratch.len();
         for ci in 0..new_count {
             let (gx, gy) = self.dirty_indices_scratch[ci];
-            let (x0, y0, tw, th) = self.tile_rect(gx, gy);
-            let base_off = y0 * stride + x0 * 4;
-            for y in 0..th {
-                let row_off = base_off + y * stride;
-                self.ref_rgba[row_off..row_off + tw * 4]
-                    .copy_from_slice(&frame_bytes[row_off..row_off + tw * 4]);
+            if exact_frame_match {
+                let (x0, y0, tw, th) = self.tile_rect(gx, gy);
+                let base_off = y0 * stride + x0 * 4;
+                for y in 0..th {
+                    let row_off = base_off + y * stride;
+                    self.ref_rgba[row_off..row_off + tw * 4]
+                        .copy_from_slice(&frame_bytes[row_off..row_off + tw * 4]);
+                }
             }
             let idx = gy * self.grid_cols + gx;
             bitmap[gy * row_bytes_mask + (gx >> 3)] |= 1u8 << (gx & 7);
@@ -1081,6 +1131,178 @@ impl HybridGfxHostScheduler {
         )
     }
 
+    /// Encodes `1..=INSTANT_MICRO_SHARPEN_MAX_TILES` low-churn dirty tiles reported by a native
+    /// compositor mask (e.g. macOS `SCStreamFrameInfoDirtyRects`) into an immediate lossless
+    /// `OP_EXT_ENVELOPE` micro-patch anchored at `frame_seq`. Returns `None` without touching
+    /// buffers or tokens when more than `4` tiles changed (motion/scroll stays zero-readback).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_encode_native_dirty_micro_patch(
+        &mut self,
+        source_id: u16,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        frame_bytes: &[u8],
+        frame_seq: u32,
+        now_ms: u64,
+        native_grid_cols: u8,
+        native_dirty_mask: &[u8],
+    ) -> Option<Vec<u8>> {
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))?;
+        let row_bytes_mask = self.grid_cols.div_ceil(8);
+        let expected_mask_len = row_bytes_mask * self.grid_rows;
+        if width == 0
+            || height == 0
+            || width > u16::MAX as u32
+            || height > u16::MAX as u32
+            || self.width != width
+            || self.height != height
+            || usize::from(native_grid_cols) != self.grid_cols
+            || native_dirty_mask.len() != expected_mask_len
+            || frame_bytes.len() < expected_len
+        {
+            return None;
+        }
+        if self.churn_ema.len() != self.states.len() {
+            self.churn_ema.resize(self.states.len(), 0);
+        }
+        self.dirty_indices_scratch.clear();
+        for gy in 0..self.grid_rows {
+            let row_off = gy * row_bytes_mask;
+            for gx in 0..self.grid_cols {
+                let byte_idx = row_off + (gx >> 3);
+                if (native_dirty_mask[byte_idx] & (1u8 << (gx & 7))) == 0 {
+                    continue;
+                }
+                let idx = gy * self.grid_cols + gx;
+                if self.churn_ema[idx] >= HOT_TILE_CHURN_THRESHOLD {
+                    return None;
+                }
+                self.dirty_indices_scratch.push((gx, gy));
+                if self.dirty_indices_scratch.len() > INSTANT_MICRO_SHARPEN_MAX_TILES {
+                    return None;
+                }
+            }
+        }
+        let count = self.dirty_indices_scratch.len();
+        if count == 0 {
+            return None;
+        }
+        self.refill_tokens(now_ms);
+        if self.token_bytes < 4096.0 {
+            return None;
+        }
+
+        let stride = (width as usize) * 4;
+        let started = Instant::now();
+        let mut wire_buf = std::mem::take(&mut self.wire_buf);
+        let move_hdr_end = write_ext_batch_header(
+            &mut wire_buf,
+            source_id,
+            frame_seq,
+            width as u16,
+            height as u16,
+            &[],
+        );
+        let mut encoded_count = 0usize;
+        let mut encoded_bytes = 0usize;
+        let mut ok = true;
+        for ci in 0..count {
+            let (gx, gy) = self.dirty_indices_scratch[ci];
+            let (x0, y0, tw, th) = self.tile_rect(gx, gy);
+            let base_off = y0 * stride + x0 * 4;
+            let view = TileView {
+                data: &frame_bytes[base_off..],
+                width: tw,
+                height: th,
+                stride,
+                format,
+            };
+            match encode_tile_item_into(
+                &mut self.encoder,
+                &mut wire_buf,
+                gx as u8,
+                gy as u8,
+                &view,
+            ) {
+                Ok(item_cost) => {
+                    if encoded_bytes + item_cost > MAX_IDLE_BATCH_BYTES
+                        || (item_cost as f64) > self.token_bytes
+                    {
+                        ok = false;
+                        break;
+                    }
+                    encoded_bytes += item_cost;
+                    self.token_bytes = (self.token_bytes - item_cost as f64).max(0.0);
+                    encoded_count += 1;
+                }
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let mut out_pkt: Option<Vec<u8>> = None;
+        if ok
+            && encoded_count == count
+            && !self.record_tiles_elapsed(started.elapsed().as_micros(), encoded_count)
+        {
+            finalize_ext_batch_header(&mut wire_buf, move_hdr_end, encoded_count);
+            if self.ref_rgba.len() != expected_len {
+                self.ref_rgba.resize(expected_len, 0);
+            }
+            for ci in 0..count {
+                let (gx, gy) = self.dirty_indices_scratch[ci];
+                let (x0, y0, tw, th) = self.tile_rect(gx, gy);
+                let base_off = y0 * stride + x0 * 4;
+                for y in 0..th {
+                    let row_off = base_off + y * stride;
+                    self.ref_rgba[row_off..row_off + tw * 4]
+                        .copy_from_slice(&frame_bytes[row_off..row_off + tw * 4]);
+                }
+                self.states[gy * self.grid_cols + gx] = HostTileState::SharpClean;
+            }
+            let pkt = if self.batch_v2_enabled {
+                let use_hist = self.history_cache_enabled;
+                self.v2_commit_scratch.clear();
+                let (v2_pkt, used_v2) = pack_v1_ext_buf_as_v2(
+                    &wire_buf,
+                    move_hdr_end,
+                    encoded_count,
+                    use_hist,
+                    if use_hist {
+                        Some(self.host_history.as_slice())
+                    } else {
+                        None
+                    },
+                    &mut self.v2_commit_scratch,
+                    &mut self.v2_items_scratch,
+                    &mut self.v2_dedup_hashes,
+                    &mut self.v2_body_scratch,
+                    &mut self.v2_lz4_scratch,
+                );
+                if used_v2 && use_hist {
+                    for &(slot, entry) in &self.v2_commit_scratch {
+                        self.host_history[usize::from(slot)] = entry;
+                    }
+                }
+                v2_pkt
+            } else {
+                wire_buf.clone()
+            };
+            self.diag_micro_bypass_batches = self.diag_micro_bypass_batches.saturating_add(1);
+            self.diag_tiles_encoded = self.diag_tiles_encoded.saturating_add(encoded_count as u64);
+            self.diag_patch_bytes_emitted = self
+                .diag_patch_bytes_emitted
+                .saturating_add(pkt.len().saturating_sub(8) as u64);
+            out_pkt = Some(pkt);
+        }
+        self.wire_buf = wire_buf;
+        out_pkt
+    }
+
     /// Marks the entire grid `LossyDirty` for a motion H.264/HEVC frame **without any RGBA readback**,
     /// returning an `R8UI`-row-aligned [`OwnedHybridVideoPrefix`] for atomic frame attachment.
     pub fn note_motion_video_frame(
@@ -1174,7 +1396,7 @@ impl HybridGfxHostScheduler {
     #[inline]
     fn compute_max_token_burst(max_patch_kbps: u32) -> f64 {
         let rate_bytes_per_ms = f64::from(max_patch_kbps) / 8.0;
-        (rate_bytes_per_ms * 120.0).clamp(16_384.0, (MAX_IDLE_BATCH_BYTES * 2) as f64)
+        (rate_bytes_per_ms * 160.0).clamp(16_384.0, 262_144.0)
     }
 
     fn projected_token_bytes(&self, now_ms: u64) -> f64 {
@@ -1362,9 +1584,13 @@ impl HybridGfxHostScheduler {
         {
             let mut min_gx = self.grid_cols;
             let mut max_gx = 0usize;
-            for &(gx, _) in &dirty_indices {
+            let mut min_gy = self.grid_rows;
+            let mut max_gy = 0usize;
+            for &(gx, gy) in &dirty_indices {
                 min_gx = min_gx.min(gx);
                 max_gx = max_gx.max(gx);
+                min_gy = min_gy.min(gy);
+                max_gy = max_gy.max(gy);
             }
             let band_x0 = min_gx.saturating_mul(DEFAULT_TILE_DIM);
             let band_x1 = max_gx
@@ -1372,38 +1598,46 @@ impl HybridGfxHostScheduler {
                 .saturating_mul(DEFAULT_TILE_DIM)
                 .min(width as usize);
             let band_w = band_x1.saturating_sub(band_x0);
+            let band_y0 = min_gy.saturating_mul(DEFAULT_TILE_DIM);
+            let band_y1 = max_gy
+                .saturating_add(1)
+                .saturating_mul(DEFAULT_TILE_DIM)
+                .min(height as usize);
+            let band_h = band_y1.saturating_sub(band_y0);
+            let y_byte_off = band_y0 * stride;
             if band_w >= 128
+                && band_h >= 128
                 && let Some(scroll) = detect_vertical_scroll_in_band(
                     &TileView {
-                        data: &self.ref_rgba,
+                        data: &self.ref_rgba[y_byte_off..],
                         width: width as usize,
-                        height: height as usize,
+                        height: band_h,
                         stride,
                         format,
                     },
                     &TileView {
-                        data: &frame_bytes[..expected_len],
+                        data: &frame_bytes[y_byte_off..expected_len],
                         width: width as usize,
-                        height: height as usize,
+                        height: band_h,
                         stride,
                         format,
                     },
                     band_x0,
                     band_w,
-                    (height as usize / 2).min(512),
+                    (band_h / 2).min(512),
                     &mut self.scroll_scratch,
                 )
             {
                 let mv = MoveRectOp {
                     src_x: band_x0 as u16,
-                    src_y: scroll.src_y,
+                    src_y: (band_y0 as u16).saturating_add(scroll.src_y),
                     width: band_w as u16,
                     height: scroll.height,
                     dst_x: band_x0 as u16,
-                    dst_y: scroll.dst_y,
+                    dst_y: (band_y0 as u16).saturating_add(scroll.dst_y),
                 };
                 let mut uncovered_tiles = Vec::new();
-                let dst_start = scroll.dst_y as usize;
+                let dst_start = mv.dst_y as usize;
                 let dst_end = dst_start + scroll.height as usize;
                 for gy in 0..self.grid_rows {
                     for gx in min_gx..=max_gx {
@@ -1600,7 +1834,10 @@ impl HybridGfxHostScheduler {
                 if now_ms.saturating_sub(last_change_ms) < req_delay {
                     continue;
                 }
-                let in_focus_box = gx.abs_diff(focus_gx) <= 5 && gy.abs_diff(focus_gy) <= 3;
+                let focus_rx = (self.grid_cols / 5).clamp(5, 14);
+                let focus_ry = (self.grid_rows / 4).clamp(3, 10);
+                let in_focus_box =
+                    gx.abs_diff(focus_gx) <= focus_rx && gy.abs_diff(focus_gy) <= focus_ry;
                 let band = if gx == focus_gx && gy == focus_gy {
                     0u32
                 } else if in_focus_box {
@@ -1777,7 +2014,10 @@ impl HybridGfxHostScheduler {
                 if now_ms.saturating_sub(last_change_ms) < req_delay {
                     continue;
                 }
-                let in_focus_box = gx.abs_diff(focus_gx) <= 5 && gy.abs_diff(focus_gy) <= 3;
+                let focus_rx = (self.grid_cols / 5).clamp(5, 14);
+                let focus_ry = (self.grid_rows / 4).clamp(3, 10);
+                let in_focus_box =
+                    gx.abs_diff(focus_gx) <= focus_rx && gy.abs_diff(focus_gy) <= focus_ry;
                 let band = if gx == focus_gx && gy == focus_gy {
                     0u32
                 } else if in_focus_box {
@@ -1805,10 +2045,29 @@ impl HybridGfxHostScheduler {
             height as u16,
             &[],
         );
+        let effective_max_batch_bytes = if self.batch_v2_enabled {
+            MAX_IDLE_BATCH_BYTES * 2
+        } else {
+            MAX_IDLE_BATCH_BYTES
+        };
+        let effective_work_units = if self.batch_v2_enabled
+            && self.token_bytes >= (MAX_IDLE_BATCH_BYTES as f64)
+        {
+            MAX_IDLE_WORK_UNITS_PER_PASS * 2
+        } else {
+            MAX_IDLE_WORK_UNITS_PER_PASS
+        };
+        let max_staging_wire_bytes = if self.batch_v2_enabled {
+            MAX_IDLE_V2_STAGING_WIRE_BYTES
+        } else {
+            MAX_IDLE_V1_STAGING_WIRE_BYTES
+        };
         let mut patch_count = 0usize;
         let mut batch_bytes = 0usize;
         let mut work_units = 0usize;
         self.staged_tiles_scratch.clear();
+        self.v2_stage_seen_hashes.clear();
+        self.v2_stage_slot_overrides.clear();
 
         for ci in 0..self.candidate_scratch.len() {
             let (_, _, gy, gx) = self.candidate_scratch[ci];
@@ -1846,15 +2105,44 @@ impl HybridGfxHostScheduler {
                 ) {
                     Ok(cost) => cost,
                     Err(reason) => {
+                        wire_buf.clear();
+                        if wire_buf.capacity() > MAX_IDLE_V1_STAGING_WIRE_BYTES {
+                            wire_buf.shrink_to(256 * 1024);
+                        }
                         self.wire_buf = wire_buf;
                         return Err(reason);
                     }
                 }
             };
 
+            let (v2_entry_opt, in_batch_dedup, is_v2_ref_hit) = if self.batch_v2_enabled {
+                let tile_payload = &wire_buf[item_start + 4..];
+                let (hslot, hentry) = make_host_history_entry(tile_payload);
+                let in_batch_dedup = self
+                    .v2_stage_seen_hashes
+                    .contains(&(hentry.h1, hentry.h2, hentry.len));
+                let in_hist_cache = !in_batch_dedup
+                    && self.history_cache_enabled
+                    && self
+                        .v2_stage_slot_overrides
+                        .iter()
+                        .rev()
+                        .find(|&&(s, _)| s == hslot)
+                        .map(|&(_, e)| e)
+                        .or_else(|| self.host_history.get(usize::from(hslot)).copied())
+                        .is_some_and(|e| {
+                            e.valid && e.h1 == hentry.h1 && e.h2 == hentry.h2 && e.len == hentry.len
+                        });
+                (Some((hslot, hentry)), in_batch_dedup, in_batch_dedup || in_hist_cache)
+            } else {
+                (None, false, false)
+            };
+            let effective_cost = if is_v2_ref_hit { 4usize } else { item_cost };
             if patch_count > 0
-                && (batch_bytes + item_cost > MAX_IDLE_BATCH_BYTES
-                    || (item_cost as f64) > self.token_bytes)
+                && (batch_bytes + effective_cost > effective_max_batch_bytes
+                    || wire_buf.len() > max_staging_wire_bytes
+                    || (effective_cost as f64) > self.token_bytes
+                    || patch_count >= MAX_TILE_PATCH_ITEMS)
             {
                 self.stashed_idle_buf.clear();
                 self.stashed_idle_buf
@@ -1864,8 +2152,17 @@ impl HybridGfxHostScheduler {
                 self.stashed_idle_tile = Some((ref_frame_seq, gx, gy, saved));
                 break;
             }
-            batch_bytes += item_cost;
-            self.token_bytes = (self.token_bytes - item_cost as f64).max(0.0);
+            if let Some((hslot, hentry)) = v2_entry_opt {
+                if !in_batch_dedup && self.v2_stage_seen_hashes.len() < MAX_V2_DEDUP_SLOTS {
+                    self.v2_stage_seen_hashes
+                        .push((hentry.h1, hentry.h2, hentry.len));
+                }
+                if !is_v2_ref_hit && self.history_cache_enabled {
+                    self.v2_stage_slot_overrides.push((hslot, hentry));
+                }
+            }
+            batch_bytes += effective_cost;
+            self.token_bytes = (self.token_bytes - effective_cost as f64).max(0.0);
             for y in 0..th {
                 let row_off = base_off + y * stride;
                 self.ref_rgba[row_off..row_off + tw * 4]
@@ -1882,16 +2179,28 @@ impl HybridGfxHostScheduler {
             self.states[idx] = HostTileState::SharpClean;
             self.churn_ema[idx] >>= 1;
             patch_count += 1;
-            work_units += if item_cost <= 36 { 1 } else { 8 };
+            work_units += if item_cost <= 36 {
+                1
+            } else if is_v2_ref_hit {
+                2
+            } else {
+                8
+            };
             if self.token_bytes < 16.0
-                || batch_bytes >= MAX_IDLE_BATCH_BYTES
-                || work_units >= MAX_IDLE_WORK_UNITS_PER_PASS
+                || batch_bytes >= effective_max_batch_bytes
+                || wire_buf.len() >= max_staging_wire_bytes
+                || work_units >= effective_work_units
+                || patch_count >= MAX_TILE_PATCH_ITEMS
             {
                 break;
             }
         }
 
         if patch_count == 0 {
+            wire_buf.clear();
+            if wire_buf.capacity() > MAX_IDLE_V1_STAGING_WIRE_BYTES {
+                wire_buf.shrink_to(256 * 1024);
+            }
             self.wire_buf = wire_buf;
             return Ok(None);
         }
@@ -1924,6 +2233,20 @@ impl HybridGfxHostScheduler {
             wire_buf.clone()
         };
         let emitted_bytes = out.len().saturating_sub(8);
+        if self.batch_v2_enabled {
+            if batch_bytes > emitted_bytes {
+                let saved = (batch_bytes - emitted_bytes) as f64;
+                let max_burst = Self::compute_max_token_burst(self.max_patch_kbps);
+                self.token_bytes = (self.token_bytes + saved).min(max_burst);
+            } else if emitted_bytes > batch_bytes {
+                let extra = (emitted_bytes - batch_bytes) as f64;
+                self.token_bytes = (self.token_bytes - extra).max(0.0);
+            }
+        }
+        wire_buf.clear();
+        if wire_buf.capacity() > MAX_IDLE_V1_STAGING_WIRE_BYTES {
+            wire_buf.shrink_to(256 * 1024);
+        }
         self.wire_buf = wire_buf;
         if self.record_tiles_elapsed(started.elapsed().as_micros(), patch_count) {
             self.pending_idle_stage = None;
@@ -2449,6 +2772,8 @@ impl HybridGfxHostScheduler {
         );
         let mut patch_count = 0usize;
         let mut batch_bytes = 0usize;
+        self.v2_stage_seen_hashes.clear();
+        self.v2_stage_slot_overrides.clear();
 
         for ci in 0..self.dirty_indices_scratch.len() {
             let (gx, gy) = self.dirty_indices_scratch[ci];
@@ -2479,13 +2804,41 @@ impl HybridGfxHostScheduler {
             ) {
                 Ok(cost) => cost,
                 Err(reason) => {
+                    wire_buf.clear();
+                    if wire_buf.capacity() > MAX_IDLE_V1_STAGING_WIRE_BYTES {
+                        wire_buf.shrink_to(256 * 1024);
+                    }
                     self.wire_buf = wire_buf;
                     return Err(reason);
                 }
             };
+            let (v2_entry_opt, in_batch_dedup, is_v2_ref_hit) = if self.batch_v2_enabled {
+                let tile_payload = &wire_buf[item_start + 4..];
+                let (hslot, hentry) = make_host_history_entry(tile_payload);
+                let in_batch_dedup = self
+                    .v2_stage_seen_hashes
+                    .contains(&(hentry.h1, hentry.h2, hentry.len));
+                let in_hist_cache = !in_batch_dedup
+                    && self.history_cache_enabled
+                    && self
+                        .v2_stage_slot_overrides
+                        .iter()
+                        .rev()
+                        .find(|&&(s, _)| s == hslot)
+                        .map(|&(_, e)| e)
+                        .or_else(|| self.host_history.get(usize::from(hslot)).copied())
+                        .is_some_and(|e| {
+                            e.valid && e.h1 == hentry.h1 && e.h2 == hentry.h2 && e.len == hentry.len
+                        });
+                (Some((hslot, hentry)), in_batch_dedup, in_batch_dedup || in_hist_cache)
+            } else {
+                (None, false, false)
+            };
+            let effective_cost = if is_v2_ref_hit { 4usize } else { item_cost };
             if patch_count > 0
                 && move_rects.is_empty()
-                && batch_bytes + item_cost > MAX_PURE_LITE_BATCH_BYTES
+                && (batch_bytes + effective_cost > MAX_PURE_LITE_BATCH_BYTES
+                    || patch_count >= MAX_TILE_PATCH_ITEMS)
             {
                 wire_buf.truncate(item_start);
                 self.states[gy * self.grid_cols + gx] = HostTileState::LossyDirty {
@@ -2494,8 +2847,17 @@ impl HybridGfxHostScheduler {
                 };
                 continue;
             }
-            batch_bytes += item_cost;
-            self.token_bytes = (self.token_bytes - item_cost as f64).max(0.0);
+            if let Some((hslot, hentry)) = v2_entry_opt {
+                if !in_batch_dedup && self.v2_stage_seen_hashes.len() < MAX_V2_DEDUP_SLOTS {
+                    self.v2_stage_seen_hashes
+                        .push((hentry.h1, hentry.h2, hentry.len));
+                }
+                if !is_v2_ref_hit && self.history_cache_enabled {
+                    self.v2_stage_slot_overrides.push((hslot, hentry));
+                }
+            }
+            batch_bytes += effective_cost;
+            self.token_bytes = (self.token_bytes - effective_cost as f64).max(0.0);
             for y in 0..th {
                 let row_off = base_off + y * stride;
                 self.ref_rgba[row_off..row_off + tw * 4]
@@ -2537,6 +2899,20 @@ impl HybridGfxHostScheduler {
             wire_buf.clone()
         };
         let emitted_bytes = out.len().saturating_sub(8);
+        if self.batch_v2_enabled {
+            if batch_bytes > emitted_bytes {
+                let saved = (batch_bytes - emitted_bytes) as f64;
+                let max_burst = Self::compute_max_token_burst(self.max_patch_kbps);
+                self.token_bytes = (self.token_bytes + saved).min(max_burst);
+            } else if emitted_bytes > batch_bytes {
+                let extra = (emitted_bytes - batch_bytes) as f64;
+                self.token_bytes = (self.token_bytes - extra).max(0.0);
+            }
+        }
+        wire_buf.clear();
+        if wire_buf.capacity() > MAX_IDLE_V1_STAGING_WIRE_BYTES {
+            wire_buf.shrink_to(256 * 1024);
+        }
         self.wire_buf = wire_buf;
         if self.record_tiles_elapsed(started.elapsed().as_micros(), patch_count) {
             return Err(HybridGfxFallbackReason::CpuOverload);
@@ -2568,6 +2944,34 @@ impl HybridGfxHostScheduler {
         now_ms: u64,
         max_bypass_bytes: usize,
     ) -> PreVideoBypassOutcome {
+        self.try_pre_video_lossless_bypass_with_hint(
+            source_id,
+            width,
+            height,
+            format,
+            frame_bytes,
+            frame_seq,
+            now_ms,
+            max_bypass_bytes,
+            None,
+        )
+    }
+
+    /// Same as [`Self::try_pre_video_lossless_bypass`], optionally accepting a GPU/DWM compositor
+    /// `MoveRect` translation hint (`gpu_move_hint`, e.g. from Windows DXGI `GetFrameMoveRects`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_pre_video_lossless_bypass_with_hint(
+        &mut self,
+        source_id: u16,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        frame_bytes: &[u8],
+        frame_seq: u32,
+        now_ms: u64,
+        max_bypass_bytes: usize,
+        gpu_move_hint: Option<(i32, i32)>,
+    ) -> PreVideoBypassOutcome {
         let Some(expected_len) = (width as usize)
             .checked_mul(height as usize)
             .and_then(|px| px.checked_mul(4))
@@ -2594,6 +2998,8 @@ impl HybridGfxHostScheduler {
         self.dirty_mask_scratch.resize(mask_len, 0);
         let mut min_gx = self.grid_cols;
         let mut max_gx = 0usize;
+        let mut min_gy = self.grid_rows;
+        let mut max_gy = 0usize;
         for gy in 0..self.grid_rows {
             for gx in 0..self.grid_cols {
                 let (x0, y0, tw, th) = self.tile_rect(gx, gy);
@@ -2617,6 +3023,8 @@ impl HybridGfxHostScheduler {
                     self.dirty_mask_scratch[gy * row_bytes_mask + (gx >> 3)] |= 1u8 << (gx & 7);
                     min_gx = min_gx.min(gx);
                     max_gx = max_gx.max(gx);
+                    min_gy = min_gy.min(gy);
+                    max_gy = max_gy.max(gy);
                 }
             }
         }
@@ -2734,15 +3142,35 @@ impl HybridGfxHostScheduler {
         };
 
         let mut move_match: Option<(MoveRectOp, i32, i32)> = None;
-        if let Some(drag) = detect_2d_rect_move(
+        let primary_hint = gpu_move_hint.or(self.last_drag_delta);
+        let drag_opt = detect_2d_rect_move(
             &prev_view_full,
             &curr_view_full,
             &self.dirty_mask_scratch,
             self.grid_cols,
             self.grid_rows,
-            self.last_drag_delta,
+            primary_hint,
             &mut self.scroll_scratch,
-        ) {
+        )
+        .or_else(|| {
+            if gpu_move_hint.is_some()
+                && self.last_drag_delta.is_some()
+                && self.last_drag_delta != gpu_move_hint
+            {
+                detect_2d_rect_move(
+                    &prev_view_full,
+                    &curr_view_full,
+                    &self.dirty_mask_scratch,
+                    self.grid_cols,
+                    self.grid_rows,
+                    self.last_drag_delta,
+                    &mut self.scroll_scratch,
+                )
+            } else {
+                None
+            }
+        });
+        if let Some(drag) = drag_opt {
             move_match = Some((
                 MoveRectOp {
                     src_x: drag.src_x,
@@ -2762,24 +3190,44 @@ impl HybridGfxHostScheduler {
                 .saturating_mul(DEFAULT_TILE_DIM)
                 .min(width as usize);
             let band_w = band_x1.saturating_sub(band_x0);
+            let band_y0 = min_gy.saturating_mul(DEFAULT_TILE_DIM);
+            let band_y1 = max_gy
+                .saturating_add(1)
+                .saturating_mul(DEFAULT_TILE_DIM)
+                .min(height as usize);
+            let band_h = band_y1.saturating_sub(band_y0);
+            let y_byte_off = band_y0 * stride;
             if band_w >= 128
+                && band_h >= 128
                 && let Some(scroll) = detect_vertical_scroll_in_band(
-                    &prev_view_full,
-                    &curr_view_full,
+                    &TileView {
+                        data: &self.ref_rgba[y_byte_off..],
+                        width: width as usize,
+                        height: band_h,
+                        stride,
+                        format,
+                    },
+                    &TileView {
+                        data: &frame_bytes[y_byte_off..expected_len],
+                        width: width as usize,
+                        height: band_h,
+                        stride,
+                        format,
+                    },
                     band_x0,
                     band_w,
-                    (height as usize / 2).min(512),
+                    (band_h / 2).min(512),
                     &mut self.scroll_scratch,
                 )
             {
                 move_match = Some((
                     MoveRectOp {
                         src_x: band_x0 as u16,
-                        src_y: scroll.src_y,
+                        src_y: (band_y0 as u16).saturating_add(scroll.src_y),
                         width: band_w as u16,
                         height: scroll.height,
                         dst_x: band_x0 as u16,
-                        dst_y: scroll.dst_y,
+                        dst_y: (band_y0 as u16).saturating_add(scroll.dst_y),
                     },
                     0,
                     scroll.dy,
@@ -2797,11 +3245,22 @@ impl HybridGfxHostScheduler {
         let d_y0 = mv.dst_y as usize;
         let d_x1 = d_x0 + mv.width as usize;
         let d_y1 = d_y0 + mv.height as usize;
+        let dst_gx0 = d_x0 / DEFAULT_TILE_DIM;
+        let dst_gy0 = d_y0 / DEFAULT_TILE_DIM;
+        let dst_gx1 = (d_x1.saturating_sub(1) / DEFAULT_TILE_DIM).min(self.grid_cols - 1);
+        let dst_gy1 = (d_y1.saturating_sub(1) / DEFAULT_TILE_DIM).min(self.grid_rows - 1);
 
         let allow_crop = self.history_cache_enabled;
         self.move_tile_extents_scratch.clear();
         for gy in 0..self.grid_rows {
+            let in_dst_row = gy >= dst_gy0 && gy <= dst_gy1;
+            let mask_row = gy * row_bytes_mask;
             for gx in 0..self.grid_cols {
+                let is_dirty =
+                    (self.dirty_mask_scratch[mask_row + (gx >> 3)] & (1u8 << (gx & 7))) != 0;
+                if !(is_dirty || (in_dst_row && gx >= dst_gx0 && gx <= dst_gx1)) {
+                    continue;
+                }
                 let (x0, y0, tw, th) = self.tile_rect(gx, gy);
                 if let Some((ew, eh)) = tile_diff_extent_after_move_rect(
                     &self.ref_rgba,
@@ -2882,15 +3341,30 @@ impl HybridGfxHostScheduler {
                         self.host_history[usize::from(slot)] = entry;
                     }
                 }
-                self.ref_rgba.copy_from_slice(&frame_bytes[..expected_len]);
+                for gy in 0..self.grid_rows {
+                    let in_dst_row = gy >= dst_gy0 && gy <= dst_gy1;
+                    let mask_row = gy * row_bytes_mask;
+                    for gx in 0..self.grid_cols {
+                        let is_dirty = (self.dirty_mask_scratch[mask_row + (gx >> 3)]
+                            & (1u8 << (gx & 7)))
+                            != 0;
+                        if !(is_dirty || (in_dst_row && gx >= dst_gx0 && gx <= dst_gx1)) {
+                            continue;
+                        }
+                        let (x0, y0, tw, th) = self.tile_rect(gx, gy);
+                        let base_off = y0 * stride + x0 * 4;
+                        let copy_bytes = tw * 4;
+                        for y in 0..th {
+                            let row_off = base_off + y * stride;
+                            self.ref_rgba[row_off..row_off + copy_bytes]
+                                .copy_from_slice(&frame_bytes[row_off..row_off + copy_bytes]);
+                        }
+                    }
+                }
                 let was_all_sharp = !self.has_pending_dirty_tiles();
                 if !was_all_sharp {
-                    let gx0 = d_x0 / DEFAULT_TILE_DIM;
-                    let gy0 = d_y0 / DEFAULT_TILE_DIM;
-                    let gx1 = (d_x1.saturating_sub(1) / DEFAULT_TILE_DIM).min(self.grid_cols - 1);
-                    let gy1 = (d_y1.saturating_sub(1) / DEFAULT_TILE_DIM).min(self.grid_rows - 1);
-                    for gy in gy0..=gy1 {
-                        for gx in gx0..=gx1 {
+                    for gy in dst_gy0..=dst_gy1 {
+                        for gx in dst_gx0..=dst_gx1 {
                             self.states[gy * self.grid_cols + gx] = HostTileState::LossyDirty {
                                 last_change_ms: now_ms,
                                 video_seq: frame_seq,
@@ -4867,6 +5341,229 @@ mod tests {
         assert_eq!(total_patches, 40 * 23);
         assert_eq!(sched.sharp_coverage_pct(), 100.0);
         assert!(!sched.has_pending_dirty_tiles());
+    }
+
+    #[test]
+    fn history_cache_hits_converge_qhd_screen_in_single_compact_v2_batch() {
+        let w = 2560u32;
+        let h = 1440u32; // 40x23 = 920 tiles
+        let stride = (w * 4) as usize;
+
+        let splitmix64 = |mut z: u64| -> u64 {
+            z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        // Pick the first deterministic salt whose 32 full (64x64) + 32 edge (64x32) encoded
+        // non-linear tiles occupy 64 distinct slots in the 1024-slot direct-mapped history cache.
+        let mut tile_enc_probe = kuku_gfx::TileEncoder::new();
+        let mut tile_bytes_probe = Vec::new();
+        let mut tile_rgba_probe = vec![0u8; 64 * 64 * 4];
+        let fill_tile = |tile_id: u64, salt: u64, th: usize, dst: &mut [u8], dst_stride: usize| {
+            let seed = splitmix64(
+                tile_id
+                    .wrapping_mul(0x517C_C1B7_2722_0A95)
+                    .wrapping_add(salt)
+                    ^ 0xA5A5_5A5A,
+            );
+            for ry in 0..th {
+                for rx in 0..64usize {
+                    let off = ry * dst_stride + rx * 4;
+                    let hpx = splitmix64(seed ^ ((rx as u64) << 8) ^ (ry as u64));
+                    let r = (((seed & 0xFF) as usize + rx * 3 + ry) ^ ((hpx & 0x0F) as usize)) & 0xFF;
+                    let g = ((((seed >> 8) & 0xFF) as usize + rx + ry * 3) ^ (((hpx >> 8) & 0x0F) as usize)) & 0xFF;
+                    let b = ((((seed >> 16) & 0xFF) as usize + (rx ^ ry) * 2) ^ (((hpx >> 16) & 0x0F) as usize)) & 0xFF;
+                    dst[off] = r as u8;
+                    dst[off + 1] = g as u8;
+                    dst[off + 2] = b as u8;
+                    dst[off + 3] = 255;
+                }
+            }
+        };
+        let mut slot_salt = 0u64;
+        loop {
+            let mut used = [false; TILE_PATCH_HISTORY_CACHE_SLOTS];
+            let mut collide = false;
+            'probe: for tid in 0..32u64 {
+                for th in [64usize, 32usize] {
+                    fill_tile(tid, slot_salt, th, &mut tile_rgba_probe, 64 * 4);
+                    tile_bytes_probe.clear();
+                    let view = TileView {
+                        data: &tile_rgba_probe[..64 * th * 4],
+                        width: 64,
+                        height: th,
+                        stride: 64 * 4,
+                        format: PixelFormat::Rgba8,
+                    };
+                    tile_enc_probe.encode(&view, &mut tile_bytes_probe).unwrap();
+                    let slot = tile_payload_history_slot(&tile_bytes_probe) as usize;
+                    if used[slot] {
+                        collide = true;
+                        break 'probe;
+                    }
+                    used[slot] = true;
+                }
+            }
+            if !collide {
+                break;
+            }
+            slot_salt += 1;
+            assert!(slot_salt < 256, "failed to find collision-free QHD test salt");
+        }
+
+        let mut frame = vec![0u8; stride * (h as usize)];
+        for gy in 0..(h as usize).div_ceil(64) {
+            for gx in 0..(w as usize).div_ceil(64) {
+                let tile_id = ((gy * 7 + gx) % 32) as u64;
+                let th = 64usize.min(h as usize - gy * 64);
+                let off = (gy * 64) * stride + (gx * 64) * 4;
+                fill_tile(tile_id, slot_salt, th, &mut frame[off..], stride);
+            }
+        }
+
+        let mut sched = HybridGfxHostScheduler::new(100, 48_000);
+        sched.set_batch_v2_enabled(true);
+        sched.set_history_cache_enabled(true);
+        let mut client_cache = KukuTileHistoryCache::new();
+        let mut client_canvas = vec![0u8; stride * (h as usize)];
+        let mut tile_dec = kuku_gfx::TileDecoder::new();
+
+        assert!(sched.note_motion_video_frame(w, h, 1, 100).is_some());
+
+        // Warm both host_history and client_cache by converging all 920 tiles once.
+        let mut t = 300u64;
+        let mut warmup_iters = 0usize;
+        while sched.has_pending_dirty_tiles() && warmup_iters < 200 {
+            if let Some(pkt) = sched
+                .poll_idle_convergence_packed(0, w, h, PixelFormat::Rgba8, &frame, 1, t)
+                .unwrap()
+            {
+                let ep = sched.last_staged_idle_epoch().unwrap_or(0);
+                sched.reconcile_staged_idle_batch(ep);
+                let ext_id = u16::from_le_bytes([pkt[2], pkt[3]]);
+                let batch = decode_tile_patch_ext_payload_with_cache(
+                    ext_id,
+                    &pkt[8..],
+                    Some(&mut client_cache),
+                )
+                .expect("warmup decode ok");
+                for item in &batch.patches {
+                    let x0 = usize::from(item.grid_x) * 64;
+                    let y0 = usize::from(item.grid_y) * 64;
+                    let off = y0 * stride + x0 * 4;
+                    let mut dst = kuku_gfx::TileMut {
+                        data: &mut client_canvas[off..],
+                        stride,
+                        format: PixelFormat::Rgba8,
+                    };
+                    tile_dec.decode(&item.payload, &mut dst).expect("tile decode ok");
+                }
+            }
+            t += 35;
+            warmup_iters += 1;
+        }
+        assert_eq!(sched.sharp_coverage_pct(), 100.0);
+        assert_eq!(client_canvas, frame);
+
+        // Motion resets all 920 tiles to LossyDirty; re-converging identical tiles must hit
+        // 4-byte HistoryCacheRef entries and finish all 920 tiles in a single < 4 KiB V2 batch!
+        client_canvas.fill(0);
+        assert!(sched.note_motion_video_frame(w, h, 2, t).is_some());
+        t += 200;
+        let pkt = sched
+            .poll_idle_convergence_packed(0, w, h, PixelFormat::Rgba8, &frame, 2, t)
+            .unwrap()
+            .expect("expected single compact history-cache convergence batch");
+        let ep = sched.last_staged_idle_epoch().unwrap_or(0);
+        sched.reconcile_staged_idle_batch(ep);
+        assert_eq!(sched.sharp_coverage_pct(), 100.0);
+        assert!(
+            !sched.has_pending_dirty_tiles(),
+            "expected all 920 cached QHD tiles to converge in 1 batch"
+        );
+        assert!(
+            pkt.len() < 4_096,
+            "expected compact V2 history-cache wire size < 4 KiB, got {}",
+            pkt.len()
+        );
+        assert!(
+            sched.wire_buf.capacity() <= MAX_IDLE_V1_STAGING_WIRE_BYTES,
+            "expected staging wire_buf shrunk <= {}, got {}",
+            MAX_IDLE_V1_STAGING_WIRE_BYTES,
+            sched.wire_buf.capacity()
+        );
+        let ext_id = u16::from_le_bytes([pkt[2], pkt[3]]);
+        assert_eq!(ext_id, EXT_ID_GFX_TILE_PATCH_BATCH_V2);
+        let batch = decode_tile_patch_ext_payload_with_cache(
+            ext_id,
+            &pkt[8..],
+            Some(&mut client_cache),
+        )
+        .expect("single-batch history-cache decode ok");
+        assert_eq!(batch.patches.len(), 40 * 23);
+        for item in &batch.patches {
+            let x0 = usize::from(item.grid_x) * 64;
+            let y0 = usize::from(item.grid_y) * 64;
+            let off = y0 * stride + x0 * 4;
+            let mut dst = kuku_gfx::TileMut {
+                data: &mut client_canvas[off..],
+                stride,
+                format: PixelFormat::Rgba8,
+            };
+            tile_dec.decode(&item.payload, &mut dst).expect("tile decode ok");
+        }
+        assert_eq!(client_canvas, frame);
+
+        // Even under adversarial affine modular slot collisions (`0x1b3^512 == 1 mod 1024`),
+        // intra-batch DedupRun accounting must still converge all 920 QHD tiles in 1 batch.
+        {
+            let mut affine = vec![0u8; stride * (h as usize)];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let off = y * stride + x * 4;
+                    affine[off] = ((x * 7 + y * 3) & 0xFF) as u8;
+                    affine[off + 1] = (((x * 5) ^ (y * 11)) & 0xFF) as u8;
+                    affine[off + 2] = ((x + y * 13) & 0xFF) as u8;
+                    affine[off + 3] = 255;
+                }
+            }
+            let mut asched = HybridGfxHostScheduler::new(100, 48_000);
+            asched.set_batch_v2_enabled(true);
+            asched.set_history_cache_enabled(true);
+            assert!(asched.note_motion_video_frame(w, h, 1, 100).is_some());
+            let mut at = 300u64;
+            let mut awarm = 0usize;
+            while asched.has_pending_dirty_tiles() && awarm < 200 {
+                if asched
+                    .poll_idle_convergence_packed(0, w, h, PixelFormat::Rgba8, &affine, 1, at)
+                    .unwrap()
+                    .is_some()
+                {
+                    let aep = asched.last_staged_idle_epoch().unwrap_or(0);
+                    asched.reconcile_staged_idle_batch(aep);
+                }
+                at += 35;
+                awarm += 1;
+            }
+            assert_eq!(asched.sharp_coverage_pct(), 100.0);
+            assert!(asched.note_motion_video_frame(w, h, 2, at).is_some());
+            at += 200;
+            let _apkt = asched
+                .poll_idle_convergence_packed(0, w, h, PixelFormat::Rgba8, &affine, 2, at)
+                .unwrap()
+                .expect("expected single affine dedup convergence batch");
+            let aep = asched.last_staged_idle_epoch().unwrap_or(0);
+            asched.reconcile_staged_idle_batch(aep);
+            assert_eq!(asched.sharp_coverage_pct(), 100.0);
+            assert!(
+                asched.wire_buf.capacity() <= MAX_IDLE_V1_STAGING_WIRE_BYTES,
+                "expected affine staging wire_buf shrunk <= {}, got {}",
+                MAX_IDLE_V1_STAGING_WIRE_BYTES,
+                asched.wire_buf.capacity()
+            );
+        }
     }
 
     #[test]

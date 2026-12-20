@@ -2080,15 +2080,101 @@ struct WinDxgiDuplicator {
     staging_seeded: bool,
     last_acquire_hr: i32,
     last_topology_check_ms: u64,
+    last_gpu_move_delta: Option<(i16, i16)>,
+    staging_mirror_rgba: Vec<u8>,
     meta_scratch: Vec<u64>,
+}
+
+/// Updates ONLY the dirty sub-rectangle `dbox` of an unscaled SDR 8-bit `staging_mirror_rgba`
+/// mirror across slow PCIe USWC GPU staging memory, avoiding full-frame 15–33 MB readbacks on
+/// 2K/4K desktops whenever DXGI `CopySubresourceRegion` updated `<= 65%` of the frame.
+#[allow(unsafe_op_in_unsafe_fn, clippy::too_many_arguments)]
+unsafe fn update_d3d11_partial_box_mirror(
+    base: *const u8,
+    pitch: usize,
+    src_w: u32,
+    src_h: u32,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    max_h: u32,
+    hdr: WinHdrTonemapParams,
+    dbox: windows::Win32::Graphics::Direct3D11::D3D11_BOX,
+    mirror: &mut [u8],
+) -> Option<(u32, u32, Vec<u8>)> {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    };
+    if base.is_null() || hdr.is_hdr || src_w < 16 || src_h < 16 {
+        return None;
+    }
+    let is_bgra8 = format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    let is_rgba8 = format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    if !is_bgra8 && !is_rgba8 {
+        return None;
+    }
+    let (dst_w, dst_h) = kuku_remote::h264_vt::compute_scaled_even_dims(src_w, src_h, max_h);
+    if dst_w != src_w || dst_h != src_h {
+        return None;
+    }
+    let dst_row_bytes = (src_w as usize).checked_mul(4)?;
+    if pitch < dst_row_bytes {
+        return None;
+    }
+    let total_bytes = dst_row_bytes.checked_mul(src_h as usize)?;
+    if mirror.len() != total_bytes {
+        return None;
+    }
+
+    let y0 = dbox.top.min(src_h) as usize;
+    let y1 = dbox.bottom.min(src_h) as usize;
+    let x0 = (dbox.left.min(src_w) as usize) & !3;
+    let x1 = ((dbox.right.min(src_w) as usize) + 3) & !3;
+    let x1 = x1.min(src_w as usize);
+    if y1 <= y0 || x1 <= x0 {
+        return None;
+    }
+    let span_off = x0 * 4;
+    let span_bytes = (x1 - x0) * 4;
+
+    #[cfg(target_arch = "x86_64")]
+    let has_sse41 = std::arch::is_x86_feature_detected!("sse4.1");
+
+    for y in y0..y1 {
+        let src_ptr = unsafe { base.add(y * pitch + span_off) };
+        let dst_off = y * dst_row_bytes + span_off;
+        let dst_slice = &mut mirror[dst_off..dst_off + span_bytes];
+        if is_bgra8 {
+            #[cfg(target_arch = "x86_64")]
+            if has_sse41 {
+                unsafe { stream_bgra_to_rgba_row_sse41(src_ptr, dst_slice) };
+                continue;
+            }
+            let src_slice = unsafe { std::slice::from_raw_parts(src_ptr, span_bytes) };
+            super::bgra_to_rgba_u32(src_slice, dst_slice);
+        } else {
+            #[cfg(target_arch = "x86_64")]
+            if has_sse41 {
+                unsafe { stream_copy_uswc_row_sse41(src_ptr, dst_slice) };
+                continue;
+            }
+            let src_slice = unsafe { std::slice::from_raw_parts(src_ptr, span_bytes) };
+            dst_slice.copy_from_slice(src_slice);
+        }
+    }
+    let mut out = take_pooled_rgba_vec(total_bytes);
+    out.copy_from_slice(mirror);
+    Some((src_w, src_h, out))
 }
 
 // SAFETY: Exclusively owned by a single VBlank worker thread or UAC helper thread.
 unsafe impl Send for WinDxgiDuplicator {}
 
 /// Computes a conservative clamped bounding box covering all DXGI move (source + dest) and dirty
-/// rectangles for partial GPU->Staging `CopySubresourceRegion`. Returns `None` if metadata fails
-/// or the bounding box covers > 65% of the output texture (caller falls back to `CopyResource`).
+/// rectangles for partial GPU->Staging `CopySubresourceRegion`, plus the largest hardware DWM
+/// `DXGI_OUTDUPL_MOVE_RECT` translation delta `(dx, dy)` (when area >= 64x64) as a zero-search
+/// `MoveRect` hint for KuKu-GFX.
+/// Returns `(None, move_delta)` if the dirty box covers > 65% of the output texture so the caller
+/// falls back to `CopyResource` while still retaining the DWM GPU move delta hint.
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn try_compute_dxgi_dirty_box(
     duplication: &windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication,
@@ -2096,14 +2182,14 @@ unsafe fn try_compute_dxgi_dirty_box(
     meta_bytes: u32,
     w: u32,
     h: u32,
-) -> Option<windows::Win32::Graphics::Direct3D11::D3D11_BOX> {
+) -> (Option<windows::Win32::Graphics::Direct3D11::D3D11_BOX>, Option<(i16, i16)>) {
     use windows::Win32::Foundation::RECT as WIN_RECT;
     use windows::Win32::Graphics::Direct3D11::D3D11_BOX;
     use windows::Win32::Graphics::Dxgi::DXGI_OUTDUPL_MOVE_RECT;
 
     let need = meta_bytes as usize;
     if need == 0 || need > 32_768 || w == 0 || h == 0 {
-        return None;
+        return (None, None);
     }
     let cap_need = need + 64;
     let words_need = cap_need.div_ceil(8);
@@ -2117,6 +2203,8 @@ unsafe fn try_compute_dxgi_dirty_box(
     let mut min_y = i64::MAX;
     let mut max_x = i64::MIN;
     let mut max_y = i64::MIN;
+    let mut best_move_area: u64 = 0;
+    let mut best_move_delta: Option<(i16, i16)> = None;
     let mut expand = |l: i32, t: i32, r: i32, b: i32| {
         if r <= l || b <= t {
             return;
@@ -2141,7 +2229,7 @@ unsafe fn try_compute_dxgi_dirty_box(
             )
             .is_err()
         {
-            return None;
+            return (None, None);
         }
         let used = (move_req as usize).min(cap_bytes);
         let count = used / move_size;
@@ -2153,6 +2241,18 @@ unsafe fn try_compute_dxgi_dirty_box(
             let dr = mv.DestinationRect;
             let mw = dr.right.saturating_sub(dr.left);
             let mh = dr.bottom.saturating_sub(dr.top);
+            if mw >= 64 && mh >= 64 {
+                let area = (mw as u64).saturating_mul(mh as u64);
+                let dx = dr.left.saturating_sub(mv.SourcePoint.x);
+                let dy = dr.top.saturating_sub(mv.SourcePoint.y);
+                if (dx != 0 || dy != 0)
+                    && area > best_move_area
+                    && let (Ok(dx16), Ok(dy16)) = (i16::try_from(dx), i16::try_from(dy))
+                {
+                    best_move_area = area;
+                    best_move_delta = Some((dx16, dy16));
+                }
+            }
             expand(dr.left, dr.top, dr.right, dr.bottom);
             expand(
                 mv.SourcePoint.x,
@@ -2173,7 +2273,7 @@ unsafe fn try_compute_dxgi_dirty_box(
             .GetFrameDirtyRects(avail as u32, dirty_ptr, &mut dirty_req)
             .is_err()
         {
-            return None;
+            return (None, best_move_delta);
         }
         let used = (dirty_req as usize).min(avail);
         let count = used / dirty_size;
@@ -2182,37 +2282,41 @@ unsafe fn try_compute_dxgi_dirty_box(
             expand(r.left, r.top, r.right, r.bottom);
         }
     } else if move_req == 0 {
-        return None;
+        return (None, best_move_delta);
     }
 
     if min_x >= max_x || min_y >= max_y {
-        return None;
+        return (None, best_move_delta);
     }
     let left = min_x.clamp(0, w as i64) as u32;
     let top = min_y.clamp(0, h as i64) as u32;
     let right = max_x.clamp(0, w as i64) as u32;
     let bottom = max_y.clamp(0, h as i64) as u32;
     if right <= left || bottom <= top {
-        return None;
+        return (None, best_move_delta);
     }
     let box_area = (right - left) as u64 * (bottom - top) as u64;
     let full_area = w as u64 * h as u64;
     if box_area == 0 || box_area > full_area.saturating_mul(65) / 100 {
-        return None;
+        return (None, best_move_delta);
     }
-    Some(D3D11_BOX {
-        left,
-        top,
-        front: 0,
-        right,
-        bottom,
-        back: 1,
-    })
+    (
+        Some(D3D11_BOX {
+            left,
+            top,
+            front: 0,
+            right,
+            bottom,
+            back: 1,
+        }),
+        best_move_delta,
+    )
 }
 
 impl Drop for WinDxgiDuplicator {
     fn drop(&mut self) {
         self.staging = None;
+        self.staging_mirror_rgba.clear();
         unsafe {
             self.context.ClearState();
             self.context.Flush();
@@ -2490,6 +2594,8 @@ impl WinDxgiDuplicator {
                 staging_seeded: false,
                 last_acquire_hr: 0,
                 last_topology_check_ms: win_monotonic_ms(),
+                last_gpu_move_delta: None,
+                staging_mirror_rgba: Vec::new(),
                 meta_scratch: Vec::new(),
             })
         }
@@ -2624,6 +2730,7 @@ impl WinDxgiDuplicator {
             DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIResource,
         };
 
+        self.last_gpu_move_delta = None;
         if let Some(target) = self.ccd_target {
             let now_ms = win_monotonic_ms();
             if now_ms.saturating_sub(self.last_hdr_refresh_ms) >= 1500 {
@@ -2811,7 +2918,13 @@ impl WinDxgiDuplicator {
                     if let Some((mut out_w, mut out_h, mut rgba)) = re_frame {
                         drop(res_opt);
                         drop(release_frame_guard);
-                        if matches!(self.rotation, 2..=4) {
+                        if matches!(self.rotation, 2..=4)
+                        || out_w != self.staging_w
+                        || out_h != self.staging_h
+                    {
+                        self.last_gpu_move_delta = None;
+                    }
+                    if matches!(self.rotation, 2..=4) {
                             let (rw, rh, rotated) =
                                 rotate_rgba_for_dxgi_mode(&rgba, out_w, out_h, self.rotation);
                             return_pooled_rgba_vec(rgba);
@@ -2834,6 +2947,7 @@ impl WinDxgiDuplicator {
                 }
                 if cursor_baked_in_tex && frame_info.LastMouseUpdateTime != 0 {
                     self.staging_seeded = false;
+                    self.staging_mirror_rgba.clear();
                 }
                 drop(res_opt);
                 drop(release_frame_guard);
@@ -2844,7 +2958,12 @@ impl WinDxgiDuplicator {
                 return (DxgiCaptureOutcome::Unchanged, DxgiLossReason::None, 0);
             }
 
-            let staged_info = (|| -> Option<(u32, u32, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT)> {
+            let staged_info = (|| -> Option<(
+                u32,
+                u32,
+                windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+                Option<windows::Win32::Graphics::Direct3D11::D3D11_BOX>,
+            )> {
                 let res = res_opt.take()?;
                 let src_tex: ID3D11Texture2D = res.cast().ok()?;
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -2884,14 +3003,15 @@ impl WinDxgiDuplicator {
                     self.staging_h = h;
                     self.staging_fmt = desc.Format;
                     self.staging_seeded = false;
+                    self.staging_mirror_rgba.clear();
                     staging_recreated = true;
                 }
                 let staging = self.staging.as_ref()?;
-                let partial_box = if !staging_recreated
+                let (partial_box, gpu_move_delta) = if !staging_recreated
                     && self.staging_seeded
                     && frame_info.TotalMetadataBufferSize > 0
                     && frame_info.TotalMetadataBufferSize <= 32_768
-                    && frame_info.LastMouseUpdateTime == 0
+                    && (!cursor_baked_in_tex || frame_info.LastMouseUpdateTime == 0)
                     && !cursor_mode_toggled
                 {
                     try_compute_dxgi_dirty_box(
@@ -2902,8 +3022,9 @@ impl WinDxgiDuplicator {
                         h,
                     )
                 } else {
-                    None
+                    (None, None)
                 };
+                self.last_gpu_move_delta = gpu_move_delta;
                 if let Some(dbox) = partial_box {
                     self.context.CopySubresourceRegion(
                         staging,
@@ -2920,7 +3041,7 @@ impl WinDxgiDuplicator {
                     self.staging_seeded = true;
                 }
                 drop(src_tex);
-                Some((w, h, desc.Format))
+                Some((w, h, desc.Format, partial_box))
             })();
 
             // Release the DXGI Desktop Duplication frame IMMEDIATELY after GPU-to-staging
@@ -2928,7 +3049,11 @@ impl WinDxgiDuplicator {
             drop(res_opt);
             drop(release_frame_guard);
 
-            let readback_opt = staged_info.and_then(|(w, h, fmt)| {
+            let readback_opt = staged_info.and_then(|(w, h, fmt, partial_box)| {
+                use windows::Win32::Graphics::Dxgi::Common::{
+                    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+                    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                };
                 let staging = self.staging.as_ref()?;
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context
@@ -2943,7 +3068,22 @@ impl WinDxgiDuplicator {
                 let raw_max_h = WIN_TARGET_MAX_HEIGHT.load(Ordering::Relaxed);
                 let max_h =
                     compute_win_capture_max_h_for_rotation(w, h, self.rotation, raw_max_h);
-                read_d3d11_mapped_to_rgba(
+                if let Some(dbox) = partial_box
+                    && let Some((ow, oh, buf)) = update_d3d11_partial_box_mirror(
+                        mapped.pData as *const u8,
+                        row_pitch,
+                        w,
+                        h,
+                        fmt,
+                        max_h,
+                        self.hdr_params,
+                        dbox,
+                        &mut self.staging_mirror_rgba,
+                    )
+                {
+                    return Some((ow, oh, buf, fmt.0, row_pitch));
+                }
+                let res = read_d3d11_mapped_to_rgba(
                     mapped.pData as *const u8,
                     row_pitch,
                     w,
@@ -2951,14 +3091,41 @@ impl WinDxgiDuplicator {
                     fmt,
                     max_h,
                     self.hdr_params,
-                )
-                .map(|(ow, oh, buf)| (ow, oh, buf, fmt.0, row_pitch))
+                );
+                match res {
+                    Some((ow, oh, buf)) => {
+                        let is_sdr_8bit = !self.hdr_params.is_hdr
+                            && (fmt == DXGI_FORMAT_B8G8R8A8_UNORM
+                                || fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                                || fmt == DXGI_FORMAT_R8G8B8A8_UNORM
+                                || fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+                        if is_sdr_8bit && ow == w && oh == h {
+                            if self.staging_mirror_rgba.len() != buf.len() {
+                                self.staging_mirror_rgba.resize(buf.len(), 0);
+                            }
+                            self.staging_mirror_rgba.copy_from_slice(&buf);
+                        } else {
+                            self.staging_mirror_rgba.clear();
+                        }
+                        Some((ow, oh, buf, fmt.0, row_pitch))
+                    }
+                    None => {
+                        self.staging_mirror_rgba.clear();
+                        None
+                    }
+                }
             });
 
             match readback_opt {
                 Some((mut out_w, mut out_h, mut rgba, fmt_raw, row_pitch)) => {
                     self.last_row_pitch = row_pitch;
                     self.last_fmt_raw = fmt_raw;
+                    if matches!(self.rotation, 2..=4)
+                        || out_w != self.staging_w
+                        || out_h != self.staging_h
+                    {
+                        self.last_gpu_move_delta = None;
+                    }
                     if matches!(self.rotation, 2..=4) {
                         let (rw, rh, rotated) =
                             rotate_rgba_for_dxgi_mode(&rgba, out_w, out_h, self.rotation);
@@ -10446,6 +10613,7 @@ struct WinMonitorVblankSlot {
     latest: std::sync::Mutex<Option<WinCapturedFrame>>,
     ready_cv: std::sync::Condvar,
     latest_seq: AtomicU32,
+    last_gpu_move_hint: std::sync::atomic::AtomicU64,
     last_capture_tenths_ms: std::sync::atomic::AtomicU16,
     last_poll_ms: std::sync::atomic::AtomicU64,
     wake_pair: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
@@ -10522,6 +10690,7 @@ struct WinThreadLocalCaptureEngine {
     was_secure_desktop: bool,
     uac_frame_delivered: bool,
     post_desktop_switch_until: Option<std::time::Instant>,
+    last_gpu_move_delta: Option<(i16, i16)>,
 }
 
 impl WinThreadLocalCaptureEngine {
@@ -11011,6 +11180,7 @@ impl WinThreadLocalCaptureEngine {
         has_live_frame: bool,
     ) -> WinStepResult {
         let want_cursor = super::is_cursor_capture_enabled();
+        self.last_gpu_move_delta = None;
         let is_system_worker = IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed);
         let mut returned_from_secure = false;
         if !is_system_worker {
@@ -11130,6 +11300,11 @@ impl WinThreadLocalCaptureEngine {
         }
         match dxgi_out {
             DxgiCaptureOutcome::Frame(w, h, rgba) => {
+                self.last_gpu_move_delta = self
+                    .dxgi
+                    .duplicator
+                    .as_ref()
+                    .and_then(|d| d.last_gpu_move_delta);
                 return WinStepResult::Frame {
                     width: w,
                     height: h,
@@ -11425,6 +11600,7 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
         was_secure_desktop: false,
         uac_frame_delivered: false,
         post_desktop_switch_until: None,
+        last_gpu_move_delta: None,
     };
     let mut last_emit_us: u64 = 0;
 
@@ -11617,10 +11793,20 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
                     seq,
                     rgba: std::sync::Arc::new(rgba),
                 };
+                let packed_move_hint = eng
+                    .last_gpu_move_delta
+                    .map(|(dx, dy)| {
+                        ((seq as u64) << 32)
+                            | (((dx as u16) as u64) << 16)
+                            | ((dy as u16) as u64)
+                    })
+                    .unwrap_or(0);
                 // Depth-1 Overwrite: evict any unconsumed older frame, wake cold/async consumers!
                 let evicted = {
                     let mut g = slot.latest.lock().unwrap_or_else(|e| e.into_inner());
                     let old = g.replace(new_frame);
+                    slot.last_gpu_move_hint
+                        .store(packed_move_hint, Ordering::Relaxed);
                     slot.last_capture_tenths_ms
                         .store(capture_tenths_ms, Ordering::Relaxed);
                     slot.latest_seq.store(seq, Ordering::Release);
@@ -12069,6 +12255,7 @@ fn get_or_spawn_win_vblank_slot(
                     latest: std::sync::Mutex::new(None),
                     ready_cv: std::sync::Condvar::new(),
                     latest_seq: AtomicU32::new(0),
+                    last_gpu_move_hint: std::sync::atomic::AtomicU64::new(0),
                     last_capture_tenths_ms: std::sync::atomic::AtomicU16::new(0),
                     last_poll_ms: std::sync::atomic::AtomicU64::new(0),
                     wake_pair: std::sync::Arc::new((
@@ -12324,6 +12511,27 @@ pub fn latest_capture_seq_for(monitor: &DesktopMonitorInfo, fps: u32) -> u32 {
     lookup_win_vblank_slot(&monitor.id)
         .map(|s| s.latest_seq.load(Ordering::Acquire))
         .unwrap_or(0)
+}
+
+/// Returns the DWM GPU compositor `DXGI_OUTDUPL_MOVE_RECT` translation hint `(dx, dy)` associated
+/// with capture sequence `seq`, or `None` when unavailable / sequence no longer matches.
+pub fn latest_gpu_move_hint_for(monitor_id: &str, seq: u32) -> Option<(i32, i32)> {
+    if seq == 0 {
+        return None;
+    }
+    let packed = lookup_win_vblank_slot(monitor_id)?
+        .last_gpu_move_hint
+        .load(Ordering::Relaxed);
+    if packed == 0 || (packed >> 32) != u64::from(seq) {
+        return None;
+    }
+    let dx = ((packed >> 16) as u16) as i16 as i32;
+    let dy = (packed as u16) as i16 as i32;
+    if dx == 0 && dy == 0 {
+        None
+    } else {
+        Some((dx, dy))
+    }
 }
 
 #[allow(clippy::type_complexity)]

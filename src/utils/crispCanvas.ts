@@ -11,6 +11,48 @@ import {
 } from "./kukuTileDecoder.ts";
 
 /**
+ * Validates and parses an uncompressed v1 `TileMode::Solid` tile header without decoding pixels,
+ * so WebGL2 FBO `scissor + clear` and Direct-2D `fillRect` can fill contiguous solid runs directly
+ * on the GPU. Malformed or compressed `Solid` headers return `null` so the full decoder still
+ * catches them and trips the `decode_error` circuit breaker.
+ */
+function tryParseSolidTileFast(
+  payload: Uint8Array
+): { width: number; height: number; r: number; g: number; b: number; a: number } | null {
+  if (payload.byteLength < 4) return null;
+  const flags = payload[0];
+  if ((flags >>> 6) !== 0) return null;
+  if (((flags >>> 3) & 7) !== 0) return null;
+  if ((flags & 2) !== 0) return null;
+  const hasAlpha = (flags & 4) !== 0;
+  const channels = hasAlpha ? 4 : 3;
+  const is64 = (flags & 1) !== 0;
+  let width: number;
+  let height: number;
+  let hdrLen: number;
+  if (is64) {
+    width = 64;
+    height = 64;
+    hdrLen = 1;
+  } else {
+    if (payload.byteLength < 3) return null;
+    width = payload[1] + 1;
+    height = payload[2] + 1;
+    hdrLen = 3;
+    if (width < 1 || width > 128 || height < 1 || height > 128) return null;
+  }
+  if (payload.byteLength !== hdrLen + channels) return null;
+  return {
+    width,
+    height,
+    r: payload[hdrLen],
+    g: payload[hdrLen + 1],
+    b: payload[hdrLen + 2],
+    a: hasAlpha ? payload[hdrLen + 3] : 255,
+  };
+}
+
+/**
  * HiDPI Retina + WebGL Contrast-Adaptive Sharpening framebuffer presenter for KuKu Remote.
  *
  * Uploads incoming RGBA8888 / hardware WebCodecs guest frames directly to a GPU texture
@@ -1890,8 +1932,91 @@ void main() {
       if (validItems.length >= 2) {
         validItems.sort((a, b) => a.gridY - b.gridY || a.gridX - b.gridX);
       }
+      const canGpuScissorFill = Boolean(
+        this.hybridFbo &&
+          typeof gl2.scissor === "function" &&
+          typeof gl2.enable === "function" &&
+          typeof gl2.disable === "function" &&
+          typeof gl2.SCISSOR_TEST === "number"
+      );
+      const canUnpackRowLength = typeof gl2.UNPACK_ROW_LENGTH === "number";
+      let scissorFboActive = false;
+      const enterScissorFbo = (): void => {
+        if (scissorFboActive || !this.hybridFbo) return;
+        gl2.bindFramebuffer(gl2.FRAMEBUFFER, this.hybridFbo);
+        if (this.hybridFboBoundW !== bw || this.hybridFboBoundH !== bh) {
+          gl2.framebufferTexture2D(
+            gl2.FRAMEBUFFER,
+            gl2.COLOR_ATTACHMENT0,
+            gl2.TEXTURE_2D,
+            this.texture,
+            0
+          );
+          this.hybridFboBoundW = bw;
+          this.hybridFboBoundH = bh;
+        }
+        gl2.enable(gl2.SCISSOR_TEST);
+        scissorFboActive = true;
+      };
+      const exitScissorFbo = (): void => {
+        if (!scissorFboActive) return;
+        gl2.disable(gl2.SCISSOR_TEST);
+        gl2.bindFramebuffer(gl2.FRAMEBUFFER, null);
+        gl2.activeTexture(gl2.TEXTURE0);
+        gl2.bindTexture(gl2.TEXTURE_2D, this.texture);
+        scissorFboActive = false;
+      };
+
+      try {
       let vi = 0;
       while (vi < validItems.length) {
+        if (canGpuScissorFill) {
+          const solidFirst = tryParseSolidTileFast(validItems[vi].payload);
+          if (solidFirst) {
+            const rowY = validItems[vi].gridY;
+            const runX0 = validItems[vi].gridX * 64;
+            const y0 = rowY * 64;
+            const tw0 = Math.min(solidFirst.width, bw - runX0);
+            const th0 = Math.min(solidFirst.height, bh - y0);
+            if (tw0 > 0 && th0 > 0) {
+              let runEndX = runX0 + tw0;
+              let runCount = 1;
+              while (vi + 1 < validItems.length) {
+                const next = validItems[vi + 1];
+                if (next.gridY !== rowY || next.gridX * 64 !== runEndX) break;
+                const solidNext = tryParseSolidTileFast(next.payload);
+                if (!solidNext) break;
+                if (
+                  solidNext.r !== solidFirst.r ||
+                  solidNext.g !== solidFirst.g ||
+                  solidNext.b !== solidFirst.b ||
+                  solidNext.a !== solidFirst.a
+                ) {
+                  break;
+                }
+                const ntw = Math.min(solidNext.width, bw - runEndX);
+                const nth = Math.min(solidNext.height, bh - y0);
+                if (ntw <= 0 || nth !== th0) break;
+                runEndX += ntw;
+                runCount++;
+                vi++;
+              }
+              enterScissorFbo();
+              gl2.scissor(runX0, y0, runEndX - runX0, th0);
+              gl2.clearColor(
+                solidFirst.r / 255,
+                solidFirst.g / 255,
+                solidFirst.b / 255,
+                solidFirst.a / 255
+              );
+              gl2.clear(gl2.COLOR_BUFFER_BIT);
+              applied += runCount;
+              vi++;
+              continue;
+            }
+          }
+        }
+
         const start = vi;
         const rowY = validItems[start].gridY;
         while (
@@ -1901,11 +2026,13 @@ void main() {
           validItems[vi + 1].payload.byteLength > 0 &&
           (validItems[vi + 1].payload[0] & 1) !== 0 &&
           validItems[vi + 1].gridY === rowY &&
-          validItems[vi + 1].gridX === validItems[vi].gridX + 1
+          validItems[vi + 1].gridX === validItems[vi].gridX + 1 &&
+          !(canGpuScissorFill && tryParseSolidTileFast(validItems[vi + 1].payload) !== null)
         ) {
           vi++;
         }
         const runLen = vi - start + 1;
+        exitScissorFbo();
         if (runLen === 1) {
           const item = validItems[start];
           const decoded = this.ensureHybridDecoder().decode(item.payload);
@@ -1922,6 +2049,20 @@ void main() {
               decoded.rgbaU8 ??
               new Uint8Array(decoded.rgba.buffer, decoded.rgba.byteOffset, tw * th * 4);
             gl2.texSubImage2D(gl2.TEXTURE_2D, 0, x0, y0, tw, th, gl2.RGBA, gl2.UNSIGNED_BYTE, upload);
+          } else if (canUnpackRowLength) {
+            const upload =
+              decoded.rgbaU8 ??
+              new Uint8Array(
+                decoded.rgba.buffer,
+                decoded.rgba.byteOffset,
+                decoded.rgba.byteLength
+              );
+            gl2.pixelStorei(gl2.UNPACK_ROW_LENGTH, decoded.width);
+            try {
+              gl2.texSubImage2D(gl2.TEXTURE_2D, 0, x0, y0, tw, th, gl2.RGBA, gl2.UNSIGNED_BYTE, upload);
+            } finally {
+              gl2.pixelStorei(gl2.UNPACK_ROW_LENGTH, 0);
+            }
           } else {
             const needed = tw * th * 4;
             if (!this.hybridStripBuf || this.hybridStripBuf.byteLength < needed) {
@@ -2031,6 +2172,9 @@ void main() {
           }
         }
         vi++;
+      }
+      } finally {
+        exitScissorFbo();
       }
       if (applied > 0) {
         const decodeMs = Math.max(
@@ -2162,8 +2306,51 @@ void main() {
     if (valid2d.length >= 2) {
       valid2d.sort((a, b) => a.gridY - b.gridY || a.gridX - b.gridX);
     }
+    const can2dFillRect = typeof offCtx.fillRect === "function";
     let vi2d = 0;
     while (vi2d < valid2d.length) {
+      if (can2dFillRect) {
+        const solidFirst = tryParseSolidTileFast(valid2d[vi2d].payload);
+        if (solidFirst) {
+          const rowY = valid2d[vi2d].gridY;
+          const runX0 = valid2d[vi2d].gridX * 64;
+          const y0 = rowY * 64;
+          const tw0 = Math.min(solidFirst.width, bw - runX0);
+          const th0 = Math.min(solidFirst.height, bh - y0);
+          if (tw0 > 0 && th0 > 0) {
+            let runEndX = runX0 + tw0;
+            let runCount = 1;
+            while (vi2d + 1 < valid2d.length) {
+              const next = valid2d[vi2d + 1];
+              if (next.gridY !== rowY || next.gridX * 64 !== runEndX) break;
+              const solidNext = tryParseSolidTileFast(next.payload);
+              if (!solidNext) break;
+              if (
+                solidNext.r !== solidFirst.r ||
+                solidNext.g !== solidFirst.g ||
+                solidNext.b !== solidFirst.b ||
+                solidNext.a !== solidFirst.a
+              ) {
+                break;
+              }
+              const ntw = Math.min(solidNext.width, bw - runEndX);
+              const nth = Math.min(solidNext.height, bh - y0);
+              if (ntw <= 0 || nth !== th0) break;
+              runEndX += ntw;
+              runCount++;
+              vi2d++;
+            }
+            offCtx.fillStyle =
+              solidFirst.a === 255
+                ? `rgb(${solidFirst.r},${solidFirst.g},${solidFirst.b})`
+                : `rgba(${solidFirst.r},${solidFirst.g},${solidFirst.b},${solidFirst.a / 255})`;
+            offCtx.fillRect(runX0, y0, runEndX - runX0, th0);
+            applied += runCount;
+            vi2d++;
+            continue;
+          }
+        }
+      }
       const start = vi2d;
       const rowY = valid2d[start].gridY;
       while (
@@ -2173,7 +2360,8 @@ void main() {
         valid2d[vi2d + 1].payload.byteLength > 0 &&
         (valid2d[vi2d + 1].payload[0] & 1) !== 0 &&
         valid2d[vi2d + 1].gridY === rowY &&
-        valid2d[vi2d + 1].gridX === valid2d[vi2d].gridX + 1
+        valid2d[vi2d + 1].gridX === valid2d[vi2d].gridX + 1 &&
+        !(can2dFillRect && tryParseSolidTileFast(valid2d[vi2d + 1].payload) !== null)
       ) {
         vi2d++;
       }
@@ -2210,17 +2398,9 @@ void main() {
         const y0 = rowY * 64;
         const th = Math.min(64, bh - y0);
         const runW = Math.min(bw - runX0, runLen * 64);
-        if (
-          !this.hybrid2dStripImageData ||
-          this.hybrid2dStripImageData.width !== bw ||
-          this.hybrid2dStripImageData.height !== 64
-        ) {
-          this.hybrid2dStripImageData = offCtx.createImageData(bw, 64);
-        }
-        const stripData = this.hybrid2dStripImageData.data;
-        const stripStride = bw * 4;
         const decoder2d = this.ensureHybridDecoder();
         let stripFilled = false;
+        let tightWasmImg: ImageData | null = null;
         if (decoder2d.isWasmAccelerated()) {
           const stripItems: Array<{ localX: number; payload: Uint8Array }> = [];
           for (let k = start; k <= vi2d; k++) {
@@ -2231,20 +2411,57 @@ void main() {
           }
           const stripBytes = decoder2d.decodeStrip(runW, th, stripItems);
           if (stripBytes && stripBytes.byteLength >= runW * th * 4) {
-            if (runW === bw) {
-              stripData.set(stripBytes.subarray(0, runW * th * 4), 0);
+            if (typeof ImageData === "function" && stripBytes.buffer instanceof ArrayBuffer) {
+              tightWasmImg = new ImageData(
+                new Uint8ClampedArray(stripBytes.buffer, stripBytes.byteOffset, runW * th * 4),
+                runW,
+                th
+              );
             } else {
-              const rowBytes = runW * 4;
-              for (let r = 0; r < th; r++) {
-                const sOff = r * rowBytes;
-                stripData.set(stripBytes.subarray(sOff, sOff + rowBytes), r * stripStride);
+              if (
+                !this.hybrid2dStripImageData ||
+                this.hybrid2dStripImageData.width !== bw ||
+                this.hybrid2dStripImageData.height !== 64
+              ) {
+                this.hybrid2dStripImageData = offCtx.createImageData(bw, 64);
+              }
+              const stripData = this.hybrid2dStripImageData.data;
+              const stripStride = bw * 4;
+              if (runW === bw) {
+                stripData.set(stripBytes.subarray(0, runW * th * 4), 0);
+              } else {
+                const rowBytes = runW * 4;
+                for (let r = 0; r < th; r++) {
+                  const sOff = r * rowBytes;
+                  stripData.set(stripBytes.subarray(sOff, sOff + rowBytes), r * stripStride);
+                }
               }
             }
             applied += runLen;
             stripFilled = true;
           }
         }
+        if (tightWasmImg) {
+          const stageCtx = this.ensureHybrid2dTileStage(runW, th);
+          if (stageCtx && this.hybrid2dTileStageCanvas) {
+            stageCtx.putImageData(tightWasmImg, 0, 0);
+            offCtx.drawImage(this.hybrid2dTileStageCanvas, 0, 0, runW, th, runX0, y0, runW, th);
+          } else {
+            offCtx.putImageData(tightWasmImg, runX0, y0);
+          }
+          vi2d++;
+          continue;
+        }
         if (!stripFilled) {
+          if (
+            !this.hybrid2dStripImageData ||
+            this.hybrid2dStripImageData.width !== bw ||
+            this.hybrid2dStripImageData.height !== 64
+          ) {
+            this.hybrid2dStripImageData = offCtx.createImageData(bw, 64);
+          }
+          const stripData = this.hybrid2dStripImageData.data;
+          const stripStride = bw * 4;
           for (let k = start; k <= vi2d; k++) {
             const item = valid2d[k];
             const decoded = decoder2d.decode(item.payload);
@@ -2265,10 +2482,10 @@ void main() {
           }
         }
         const stageCtx = this.ensureHybrid2dTileStage(runW, th);
-        if (stageCtx && this.hybrid2dTileStageCanvas) {
+        if (stageCtx && this.hybrid2dTileStageCanvas && this.hybrid2dStripImageData) {
           stageCtx.putImageData(this.hybrid2dStripImageData, 0, 0, 0, 0, runW, th);
           offCtx.drawImage(this.hybrid2dTileStageCanvas, 0, 0, runW, th, runX0, y0, runW, th);
-        } else {
+        } else if (this.hybrid2dStripImageData) {
           offCtx.putImageData(this.hybrid2dStripImageData, runX0, y0, 0, 0, runW, th);
         }
       }

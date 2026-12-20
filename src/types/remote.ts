@@ -23,9 +23,23 @@ export interface ResolveStreamQualityOptions {
   yuv444?: boolean | null;
   viewerPhysicalShortPx?: number;
   viewerPhysicalLongPx?: number;
+  stageViewportShortPx?: number | null;
+  stageViewportLongPx?: number | null;
   targetWidthPx?: number;
   targetHeightPx?: number;
   minAutoShortPx?: number;
+}
+
+const AUTO_RES_TIERS = [720, 1080, 1260, 1440, 1800, 2160, 2880, 4320] as const;
+
+function quantizeAutoShortPx(demandPx: number, maxPx: number): number {
+  const clamped = Math.max(720, Math.min(maxPx, Math.round(demandPx)));
+  for (const tier of AUTO_RES_TIERS) {
+    if (tier >= clamped && tier <= maxPx) {
+      return tier;
+    }
+  }
+  return Math.max(720, Math.min(4320, maxPx));
 }
 
 export function resolveStreamQualityWire(
@@ -60,22 +74,54 @@ export function resolveStreamQualityWire(
       if (options?.dataSaver === true) {
         return { wirePreset: "auto", maxHeightPx: 1080 };
       }
-      if (
-        options?.forceNative1To1 &&
-        !(options?.isRelay && !options?.isSelfHostedRelay && options?.yuv444 !== true)
-      ) {
+      if (options?.forceNative1To1) {
         return { wirePreset: "original", maxHeightPx: null };
       }
-      if (
-        options?.isRelay &&
-        !options?.isSelfHostedRelay &&
+      const tw = options?.targetWidthPx ?? 0;
+      const th = options?.targetHeightPx ?? 0;
+      const hostShort = tw > 0 && th > 0 ? Math.min(tw, th) : 0;
+      const hostLong = tw > 0 && th > 0 ? Math.max(tw, th) : 0;
+      const rawVpShort =
+        options?.stageViewportShortPx && options.stageViewportShortPx > 0
+          ? options.stageViewportShortPx
+          : options?.viewerPhysicalShortPx ?? 0;
+      const rawVpLong =
+        options?.stageViewportLongPx && options.stageViewportLongPx > 0
+          ? options.stageViewportLongPx
+          : options?.viewerPhysicalLongPx ?? 0;
+      const vpShort = Number.isFinite(rawVpShort) && rawVpShort > 0 ? rawVpShort : 0;
+      const vpLong = Number.isFinite(rawVpLong) && rawVpLong > 0 ? rawVpLong : 0;
+      const minShort =
         typeof options?.minAutoShortPx === "number" &&
         Number.isFinite(options.minAutoShortPx) &&
-        options.minAutoShortPx > 1440
-      ) {
+        options.minAutoShortPx > 0
+          ? Math.round(options.minAutoShortPx)
+          : 0;
+
+      // Viewport × Host native 2D balancing:
+      // - 2K host (1440p) + 2K window (>= 86% of 1440p) -> 1440p crisp 1:1 immediately even over relay.
+      // - 4K host (2160p) + 2K window (1440p) -> 1440p (avoids wasting bitrate/encode on unseen pixels).
+      if (hostShort > 0 && vpShort > 0) {
+        const cappedHostShort = Math.min(4320, hostShort);
+        const scale =
+          vpLong > 0 && hostLong > 0
+            ? Math.min(1, vpShort / hostShort, vpLong / hostLong)
+            : Math.min(1, vpShort / hostShort);
+        const fittedShort = Math.round(hostShort * scale);
+        const demandShort = Math.max(fittedShort, minShort);
+        if (demandShort >= Math.round(cappedHostShort * 0.86)) {
+          return { wirePreset: "auto", maxHeightPx: cappedHostShort };
+        }
         return {
           wirePreset: "auto",
-          maxHeightPx: Math.min(4320, Math.round(options.minAutoShortPx)),
+          maxHeightPx: quantizeAutoShortPx(demandShort, cappedHostShort),
+        };
+      }
+      if (vpShort > 0 || minShort > 0) {
+        const fallbackDemand = Math.max(1080, vpShort, minShort);
+        return {
+          wirePreset: "auto",
+          maxHeightPx: quantizeAutoShortPx(fallbackDemand, 4320),
         };
       }
       return { wirePreset: "auto", maxHeightPx: null };

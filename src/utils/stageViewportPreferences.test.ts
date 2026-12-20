@@ -725,7 +725,7 @@ void describe("stageViewportPreferences per-host & global stage display persiste
     assert.equal(isMeteredRelayTransportKind("direct_p2p"), false);
     assert.equal(isMeteredRelayTransportKind(null), false);
 
-    // QoS v3 Auto resolution: Data Saver caps at 1080p; otherwise never clamps down to viewerShort
+    // QoS v3 Auto resolution: Data Saver caps at 1080p; Viewport × Host 2D balancing matches 4K host + 2K viewer to 1440p
     assert.deepEqual(resolveStreamQualityWire("auto", { dataSaver: true }), {
       wirePreset: "auto",
       maxHeightPx: 1080,
@@ -741,10 +741,10 @@ void describe("stageViewportPreferences per-host & global stage display persiste
       }),
       {
         wirePreset: "auto",
-        maxHeightPx: null,
+        maxHeightPx: 1440,
       }
     );
-    // forceNative1To1 promotes to "original" on LAN/P2P and Private Cloud, but not on metered Official Relay without 4:4:4
+    // forceNative1To1 promotes to "original" across LAN/P2P, Private Cloud, and Official Relay (legacy relay cap removed)
     assert.deepEqual(
       resolveStreamQualityWire("auto", {
         forceNative1To1: true,
@@ -764,7 +764,7 @@ void describe("stageViewportPreferences per-host & global stage display persiste
         yuv444: false,
       }),
       {
-        wirePreset: "auto",
+        wirePreset: "original",
         maxHeightPx: null,
       }
     );

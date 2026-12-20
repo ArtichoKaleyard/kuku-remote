@@ -1333,7 +1333,14 @@ export default function App() {
   const [stageStreamHint, setStageStreamHint] = useState<{
     forceNative1To1: boolean;
     minAutoShortPx: number;
-  }>({ forceNative1To1: false, minAutoShortPx: 0 });
+    viewportPhysicalShortPx: number;
+    viewportPhysicalLongPx: number;
+  }>({
+    forceNative1To1: false,
+    minAutoShortPx: 0,
+    viewportPhysicalShortPx: 0,
+    viewportPhysicalLongPx: 0,
+  });
   const [sessionTrafficBytes, setSessionTrafficBytes] = useState<number>(0);
   const [liveRttMs, setLiveRttMs] = useState<number>(0);
   const [udpFastActive, setUdpFastActive] = useState<boolean>(false);
@@ -5677,10 +5684,17 @@ export default function App() {
   }, []);
 
   const handleStageStreamHintChange = useCallback(
-    (next: { forceNative1To1: boolean; minAutoShortPx: number }) => {
+    (next: {
+      forceNative1To1: boolean;
+      minAutoShortPx: number;
+      viewportPhysicalShortPx: number;
+      viewportPhysicalLongPx: number;
+    }) => {
       setStageStreamHint((prev) =>
         prev.forceNative1To1 === next.forceNative1To1 &&
-        prev.minAutoShortPx === next.minAutoShortPx
+        prev.minAutoShortPx === next.minAutoShortPx &&
+        prev.viewportPhysicalShortPx === next.viewportPhysicalShortPx &&
+        prev.viewportPhysicalLongPx === next.viewportPhysicalLongPx
           ? prev
           : next
       );
@@ -5705,6 +5719,8 @@ export default function App() {
     dataSaver,
     viewerPhysicalShortPx: viewerPhysScreen.shortPx,
     viewerPhysicalLongPx: viewerPhysScreen.longPx,
+    stageViewportShortPx: stageStreamHint.viewportPhysicalShortPx,
+    stageViewportLongPx: stageStreamHint.viewportPhysicalLongPx,
     targetWidthPx: activeTargetNativeW,
     targetHeightPx: activeTargetNativeH,
     minAutoShortPx: stageStreamHint.minAutoShortPx,
@@ -5718,6 +5734,8 @@ export default function App() {
     dataSaver,
     viewerPhysicalShortPx: viewerPhysScreen.shortPx,
     viewerPhysicalLongPx: viewerPhysScreen.longPx,
+    stageViewportShortPx: stageStreamHint.viewportPhysicalShortPx,
+    stageViewportLongPx: stageStreamHint.viewportPhysicalLongPx,
     targetWidthPx: activeTargetNativeW,
     targetHeightPx: activeTargetNativeH,
     minAutoShortPx: stageStreamHint.minAutoShortPx,
@@ -10122,6 +10140,8 @@ export default function App() {
           isSelfHostedRelay: curTransport === "self_hosted_relay",
           dataSaver: savedDisplayPrefs.dataSaver,
           minAutoShortPx: 0,
+          stageViewportShortPx: 0,
+          stageViewportLongPx: 0,
           yuv444: savedDisplayPrefs.preferYuv444,
         };
         setQualityPreset(savedDisplayPrefs.qualityPreset);
@@ -10132,7 +10152,12 @@ export default function App() {
         setPreferredCodec(savedDisplayPrefs.preferredCodec);
         setLiveYuv444(false);
       }
-      setStageStreamHint({ forceNative1To1: false, minAutoShortPx: 0 });
+      setStageStreamHint({
+        forceNative1To1: false,
+        minAutoShortPx: 0,
+        viewportPhysicalShortPx: 0,
+        viewportPhysicalLongPx: 0,
+      });
       setHandToolActive(false);
       handToolActiveRef.current = false;
       setSpacePanHeld(false);
@@ -13911,6 +13936,8 @@ export default function App() {
       forceNative1To1Stream,
       viewerShort: viewerPhysScreen.shortPx,
       viewerLong: viewerPhysScreen.longPx,
+      stageVpShort: stageStreamHint.viewportPhysicalShortPx,
+      stageVpLong: stageStreamHint.viewportPhysicalLongPx,
       minAutoShortPx: stageStreamHint.minAutoShortPx,
     };
     const prevTrigger = prevAutoQualityTriggerRef.current;
@@ -13977,29 +14004,55 @@ export default function App() {
       dataSaver,
       viewerPhysicalShortPx: viewerPhysScreen.shortPx,
       viewerPhysicalLongPx: viewerPhysScreen.longPx,
+      stageViewportShortPx: stageStreamHint.viewportPhysicalShortPx,
+      stageViewportLongPx: stageStreamHint.viewportPhysicalLongPx,
       targetWidthPx: latestQualityWireOptionsRef.current.targetWidthPx,
       targetHeightPx: latestQualityWireOptionsRef.current.targetHeightPx,
       minAutoShortPx: stageStreamHint.minAutoShortPx,
       yuv444: currentYuv444,
     });
-    void setRemoteStreamQualityWithYuv444(
-      activeHostId,
-      activeTargetId,
-      wirePreset,
-      reqFps,
-      maxHeightPx,
-      customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null,
-      isDynamicFps,
-      currentYuv444,
-      dataSaver,
-      preferredCodecRef.current
-    )
-      .then(() => {
-        if (forceNative1To1Stream && !activeHostIsMeteredRelay && !dataSaver) {
-          void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
-        }
-      })
-      .catch(() => {});
+    const onlyViewportChanged =
+      prevTrigger != null &&
+      prevTrigger.streamShouldRun === nextTrigger.streamShouldRun &&
+      prevTrigger.activeHostId === nextTrigger.activeHostId &&
+      prevTrigger.activeTargetId === nextTrigger.activeTargetId &&
+      prevTrigger.activeHostConnected === nextTrigger.activeHostConnected &&
+      prevTrigger.activeHostTransport === nextTrigger.activeHostTransport &&
+      prevTrigger.activeHostIsRelay === nextTrigger.activeHostIsRelay &&
+      prevTrigger.qualityPreset === nextTrigger.qualityPreset &&
+      prevTrigger.customBitrateMbps === nextTrigger.customBitrateMbps &&
+      prevTrigger.targetStreamFps === nextTrigger.targetStreamFps &&
+      prevTrigger.userStreamFps === nextTrigger.userStreamFps &&
+      prevTrigger.dataSaver === nextTrigger.dataSaver &&
+      prevTrigger.forceNative1To1Stream === nextTrigger.forceNative1To1Stream &&
+      prevTrigger.viewerShort === nextTrigger.viewerShort &&
+      prevTrigger.viewerLong === nextTrigger.viewerLong &&
+      prevTrigger.minAutoShortPx === nextTrigger.minAutoShortPx;
+    const sendQuality = () => {
+      void setRemoteStreamQualityWithYuv444(
+        activeHostId,
+        activeTargetId,
+        wirePreset,
+        reqFps,
+        maxHeightPx,
+        customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null,
+        isDynamicFps,
+        currentYuv444,
+        dataSaver,
+        preferredCodecRef.current
+      )
+        .then(() => {
+          if (forceNative1To1Stream && !activeHostIsMeteredRelay && !dataSaver) {
+            void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
+          }
+        })
+        .catch(() => {});
+    };
+    if (onlyViewportChanged) {
+      const timer = window.setTimeout(sendQuality, 320);
+      return () => window.clearTimeout(timer);
+    }
+    sendQuality();
   }, [
     streamShouldRun,
     activeHostId,
@@ -14017,6 +14070,8 @@ export default function App() {
     forceNative1To1Stream,
     viewerPhysScreen.shortPx,
     viewerPhysScreen.longPx,
+    stageStreamHint.viewportPhysicalShortPx,
+    stageStreamHint.viewportPhysicalLongPx,
     stageStreamHint.minAutoShortPx,
   ]);
 

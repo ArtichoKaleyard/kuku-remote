@@ -2713,7 +2713,8 @@ pub use platform::{
     ensure_windows_firewall_rules_if_elevated, exclude_hwnd_from_capture,
     has_active_remote_session_flag, init_worker_dpi_and_timer, is_process_elevated,
     is_screen_off_virtual_takeover_active, last_capture_tenths_ms_for, latest_capture_seq_for,
-    latest_captured_rgba_arc, mark_system_desktop_worker_mode, query_active_input_desktop_name,
+    latest_captured_rgba_arc, latest_gpu_move_hint_for, mark_system_desktop_worker_mode,
+    query_active_input_desktop_name,
     recycle_rgba_arc, register_frame_notify, restore_auto_virtual_display_if_active,
 };
 

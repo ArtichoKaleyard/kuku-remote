@@ -7139,6 +7139,22 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         self.latest_rgba_frame(target_id)
     }
 
+    fn latest_gpu_move_hint(&self, target_id: &str, seq: u32) -> Option<(i32, i32)> {
+        #[cfg(target_os = "windows")]
+        {
+            if !self.is_desktop_host() || seq == 0 {
+                return None;
+            }
+            let mon = self.resolve_desktop_monitor(target_id)?;
+            desktop_host::latest_gpu_move_hint_for(&mon.id, seq)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (target_id, seq);
+            None
+        }
+    }
+
     fn latest_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
         if self.is_shield_paused() {
             return None;

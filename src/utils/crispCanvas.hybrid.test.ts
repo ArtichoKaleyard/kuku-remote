@@ -409,13 +409,18 @@ void describe("CrispFrameRenderer KuKu-GFX hybrid compositor", () => {
     const g = globalThis as unknown as { document?: unknown };
     const origDoc = g.document;
     const putCalls: Array<{ x: number; y: number; w: number; h: number }> = [];
+    const fillRectCalls: Array<{ x: number; y: number; w: number; h: number; fillStyle: string }> = [];
     const screenDraws: number[] = [];
 
     const makeMock2dCtx = (isScreen: boolean) => ({
       fillStyle: "",
       imageSmoothingEnabled: true,
       imageSmoothingQuality: "high",
-      fillRect: () => {},
+      fillRect(x: number, y: number, w: number, h: number) {
+        if (!isScreen) {
+          fillRectCalls.push({ x, y, w, h, fillStyle: String(this.fillStyle) });
+        }
+      },
       createImageData: (w: number, h: number) => ({
         width: w,
         height: h,
@@ -454,10 +459,36 @@ void describe("CrispFrameRenderer KuKu-GFX hybrid compositor", () => {
       const renderer = new CrispFrameRenderer(canvas, true);
       renderer.setHybridGfxEnabled(true);
 
-      const solidTile = new Uint8Array([0b00_000_0_0_1, 200, 100, 50]);
+      // 1) Coalesced non-solid BiLevel tiles -> 1 row-strip putImageData upload.
+      const bilevel = new Uint8Array(1 + 6 + 512);
+      bilevel[0] = 0b00_001_0_0_1; // BiLevel opaque 64x64 uncompressed
+      bilevel[1] = 20; bilevel[2] = 40; bilevel[3] = 60;
+      bilevel[4] = 200; bilevel[5] = 210; bilevel[6] = 220;
       const ok = renderer.applyHybridTilePatchBatch({
         sourceId: 0,
         refFrameSeq: 1,
+        canvasW: 128,
+        canvasH: 64,
+        moveRects: [],
+        patches: [
+          { gridX: 1, gridY: 0, payload: bilevel },
+          { gridX: 0, gridY: 0, payload: bilevel },
+        ],
+      });
+      assert.equal(ok, true, "Direct-2D PureTileLite Frame 0 must bootstrap cleanly");
+      assert.equal(putCalls.length, 1, "2 adjacent BiLevel tiles must coalesce into 1 putImageData call");
+      assert.equal(putCalls[0].w, 128);
+      assert.equal(putCalls[0].h, 64);
+      assert.equal(screenDraws.length, 1, "Direct-2D Frame 0 must lazily acquire ctx2d and present");
+      assert.equal(renderer.getHybridSharpCoveragePct(), 100);
+
+      // 2) Coalesced same-color Solid tiles -> 1 GPU fillRect call, 0 putImageData calls!
+      putCalls.length = 0;
+      fillRectCalls.length = 0;
+      const solidTile = new Uint8Array([0b00_000_0_0_1, 200, 100, 50]);
+      const okSolid = renderer.applyHybridTilePatchBatch({
+        sourceId: 0,
+        refFrameSeq: 2,
         canvasW: 128,
         canvasH: 64,
         moveRects: [],
@@ -466,12 +497,15 @@ void describe("CrispFrameRenderer KuKu-GFX hybrid compositor", () => {
           { gridX: 0, gridY: 0, payload: solidTile },
         ],
       });
-      assert.equal(ok, true, "Direct-2D PureTileLite Frame 0 must bootstrap cleanly");
-      assert.equal(putCalls.length, 1, "2 adjacent tiles must coalesce into 1 putImageData call");
-      assert.equal(putCalls[0].w, 128);
-      assert.equal(putCalls[0].h, 64);
-      assert.equal(screenDraws.length, 1, "Direct-2D Frame 0 must lazily acquire ctx2d and present");
-      assert.equal(renderer.getHybridSharpCoveragePct(), 100);
+      assert.equal(okSolid, true);
+      assert.equal(putCalls.length, 0, "Solid tiles on Direct-2D must bypass putImageData");
+      assert.equal(fillRectCalls.length, 1, "2 adjacent same-color Solid tiles must coalesce into 1 fillRect");
+      const tileFill = fillRectCalls[fillRectCalls.length - 1];
+      assert.equal(tileFill.x, 0);
+      assert.equal(tileFill.y, 0);
+      assert.equal(tileFill.w, 128);
+      assert.equal(tileFill.h, 64);
+      assert.equal(tileFill.fillStyle, "rgb(200,100,50)");
       renderer.dispose();
     } finally {
       g.document = origDoc;
@@ -762,5 +796,104 @@ void describe("CrispFrameRenderer KuKu-GFX hybrid compositor", () => {
       Object.defineProperty(g, "navigator", { value: origNav, configurable: true });
       g.ImageData = origImageData;
     }
+  });
+
+  void it("fills adjacent same-color Solid tiles via WebGL2 GPU FBO scissor+clear and uses UNPACK_ROW_LENGTH for cropped tiles", () => {
+    const rec = createMockWebGL2();
+    const scissorCalls: Array<{ x: number; y: number; w: number; h: number; r: number; g: number; b: number; a: number }> = [];
+    const pixelStoreCalls: Array<{ pname: number; param: number }> = [];
+    let scissorEnabled = false;
+    let curClear: [number, number, number, number] = [0, 0, 0, 1];
+    let curScissor = { x: 0, y: 0, w: 0, h: 0 };
+    const SCISSOR_TEST = 0x0c11;
+    const UNPACK_ROW_LENGTH = 0x0cf2;
+
+    const gpuGl = rec.gl as unknown as Record<string, unknown>;
+    gpuGl.SCISSOR_TEST = SCISSOR_TEST;
+    gpuGl.UNPACK_ROW_LENGTH = UNPACK_ROW_LENGTH;
+    gpuGl.enable = (cap: number) => {
+      if (cap === SCISSOR_TEST) scissorEnabled = true;
+    };
+    gpuGl.disable = (cap: number) => {
+      if (cap === SCISSOR_TEST) scissorEnabled = false;
+    };
+    gpuGl.scissor = (x: number, y: number, w: number, h: number) => {
+      curScissor = { x, y, w, h };
+    };
+    gpuGl.clearColor = (r: number, g: number, b: number, a: number) => {
+      curClear = [r, g, b, a];
+    };
+    gpuGl.clear = () => {
+      if (scissorEnabled) {
+        scissorCalls.push({
+          ...curScissor,
+          r: Math.round(curClear[0] * 255),
+          g: Math.round(curClear[1] * 255),
+          b: Math.round(curClear[2] * 255),
+          a: Math.round(curClear[3] * 255),
+        });
+      }
+    };
+    gpuGl.pixelStorei = (pname: number, param: number) => {
+      pixelStoreCalls.push({ pname, param });
+    };
+
+    const canvas = createMockCanvas(rec.gl);
+    const renderer = new CrispFrameRenderer(canvas, false);
+    renderer.setHybridGfxEnabled(true);
+
+    const solidA = new Uint8Array([0b00_000_0_0_1, 30, 30, 30]);
+    const solidB = new Uint8Array([0b00_000_0_0_1, 250, 250, 250]);
+    // 256x64 canvas => 3 adjacent solidA tiles + 1 solidB tile => 2 GPU scissor clears, 0 texSubImage2D!
+    const ok = renderer.applyHybridTilePatchBatch({
+      sourceId: 0,
+      refFrameSeq: 1,
+      canvasW: 256,
+      canvasH: 64,
+      moveRects: [],
+      patches: [
+        { gridX: 0, gridY: 0, payload: solidA },
+        { gridX: 1, gridY: 0, payload: solidA },
+        { gridX: 2, gridY: 0, payload: solidA },
+        { gridX: 3, gridY: 0, payload: solidB },
+      ],
+    });
+    assert.equal(ok, true);
+    assert.equal(rec.subImageUploads.length, 0, "Solid tiles must bypass texSubImage2D on GPU WebGL2");
+    assert.equal(scissorCalls.length, 2, "3 contiguous same-color tiles must coalesce into 1 scissor clear");
+    assert.equal(scissorCalls[0].x, 0);
+    assert.equal(scissorCalls[0].w, 192);
+    assert.equal(scissorCalls[0].r, 30);
+    assert.equal(scissorCalls[1].x, 192);
+    assert.equal(scissorCalls[1].w, 64);
+    assert.equal(scissorCalls[1].r, 250);
+    assert.equal(scissorEnabled, false, "SCISSOR_TEST must be disabled after batch");
+    assert.equal(rec.draws[rec.draws.length - 1].fbo, null, "presentHybridCanvas must draw to screen FBO");
+
+    // Right-edge clipped non-solid BiLevel tile (64x64 tile placed at x=192 on 230px canvas -> tw=38).
+    // Wait: use 230x64 canvas with a BiLevel 64x64 tile at gridX=3 (x0=192, tw=38 < 64).
+    const bilevel = new Uint8Array(1 + 6 + 512);
+    bilevel[0] = 0b00_001_0_0_1; // BiLevel opaque 64x64 uncompressed
+    bilevel[1] = 10; bilevel[2] = 20; bilevel[3] = 30;
+    bilevel[4] = 200; bilevel[5] = 210; bilevel[6] = 220;
+    pixelStoreCalls.length = 0;
+    rec.subImageUploads.length = 0;
+    const okClip = renderer.applyHybridTilePatchBatch({
+      sourceId: 0,
+      refFrameSeq: 2,
+      canvasW: 230,
+      canvasH: 64,
+      moveRects: [],
+      patches: [{ gridX: 3, gridY: 0, payload: bilevel }],
+    });
+    assert.equal(okClip, true);
+    assert.equal(rec.subImageUploads.length, 1);
+    assert.equal(rec.subImageUploads[0].w, 38);
+    assert.equal(rec.subImageUploads[0].h, 64);
+    const rowLenSet = pixelStoreCalls.filter((c) => c.pname === UNPACK_ROW_LENGTH).map((c) => c.param);
+    assert.equal(rowLenSet.length, 2, "UNPACK_ROW_LENGTH must be set and reset around cropped upload");
+    assert.equal(rowLenSet[0], 64);
+    assert.equal(rowLenSet[1], 0);
+    renderer.dispose();
   });
 });

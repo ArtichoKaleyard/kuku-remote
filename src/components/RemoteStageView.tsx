@@ -349,6 +349,8 @@ interface RemoteStageViewProps {
   onStageStreamHintChange?: (hint: {
     forceNative1To1: boolean;
     minAutoShortPx: number;
+    viewportPhysicalShortPx: number;
+    viewportPhysicalLongPx: number;
   }) => void;
   handToolActive?: boolean;
   spacePanHeld?: boolean;
@@ -4068,16 +4070,26 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     !isMobile && fitWindowResolution
       ? Math.round(Math.min(effDisplayW, effDisplayH) * realDpr)
       : pinnedSessionShortPx;
+  const effZoomMult = Math.max(1, Number.isFinite(liveVp.zoom) ? liveVp.zoom : 1);
+  const rawStagePhysW = Math.round(effDisplayW * realDpr * effZoomMult);
+  const rawStagePhysH = Math.round(effDisplayH * realDpr * effZoomMult);
+  const quantize32 = (v: number) => (v > 0 ? Math.round(v / 32) * 32 : 0);
+  const stageViewportPhysicalShortPx = quantize32(Math.min(rawStagePhysW, rawStagePhysH));
+  const stageViewportPhysicalLongPx = quantize32(Math.max(rawStagePhysW, rawStagePhysH));
 
   useEffect(() => {
     onStageStreamHintChange?.({
       forceNative1To1: stageForceNative1To1,
       minAutoShortPx: stageMinAutoShortPx,
+      viewportPhysicalShortPx: stageViewportPhysicalShortPx,
+      viewportPhysicalLongPx: stageViewportPhysicalLongPx,
     });
   }, [
     onStageStreamHintChange,
     stageForceNative1To1,
     stageMinAutoShortPx,
+    stageViewportPhysicalShortPx,
+    stageViewportPhysicalLongPx,
   ]);
 
   // Feed live stream dimensions into FitOscillationGuard so fast sub-2.5s external flips
