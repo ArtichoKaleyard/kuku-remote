@@ -34,7 +34,7 @@ if [[ -n "${HOME:-}" ]]; then
 fi
 
 CARGO_TARGET_DIR="$TARGET_DIR" \
-RUSTFLAGS="${RUSTFLAGS:-} ${REMAP_FLAGS[*]}" \
+RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+simd128 ${REMAP_FLAGS[*]}" \
 cargo build \
   --manifest-path "$WORKSPACE_ROOT/Cargo.toml" \
   -p kuku-web-wasm \

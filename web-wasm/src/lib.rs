@@ -905,6 +905,7 @@ pub fn inspect_apk_to_json(bytes: &[u8], file_name: &str, virtual_path: &str) ->
 struct TileDecoderSlot {
     dec: kuku_gfx::TileDecoder,
     rgba: Vec<u8>,
+    strip_rgba: Vec<u8>,
     last_w: u16,
     last_h: u16,
 }
@@ -914,6 +915,7 @@ impl TileDecoderSlot {
         Self {
             dec: kuku_gfx::TileDecoder::new(),
             rgba: vec![0u8; kuku_gfx::MAX_TILE_PIXELS * 4],
+            strip_rgba: Vec::new(),
             last_w: 0,
             last_h: 0,
         }
@@ -1317,6 +1319,118 @@ pub extern "C" fn krp_tile_last_dims(dec_id: u32) -> u32 {
     })
 }
 
+/// Batch-decodes a horizontal row strip of `tile_count` `kuku-gfx` v1 tiles in a single FFI call
+/// directly into the decoder's reusable contiguous `run_w * run_h * 4` RGBA8 strip buffer.
+///
+/// Record layout in `src_ptr[..src_len]`:
+/// `[local_x: u16 LE][payload_len: u16 LE][tile_bytes: payload_len B]` repeated `tile_count` times.
+/// Returns `run_w * run_h * 4` on success, or `0` on invalid handle/dimensions/corrupt payload.
+///
+/// # Safety
+/// `src_ptr` must reference `src_len` valid readable bytes in WASM linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn krp_tile_decode_strip_rgba(
+    dec_id: u32,
+    src_ptr: *const u8,
+    src_len: usize,
+    run_w: u32,
+    run_h: u32,
+    tile_count: u32,
+) -> usize {
+    if run_w == 0 || run_h == 0 || run_w > 8192 || run_h > 128 || tile_count == 0 {
+        return 0;
+    }
+    let Some(strip_len) = (run_w as usize)
+        .checked_mul(run_h as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return 0;
+    };
+    let strip_stride = (run_w as usize) * 4;
+    let input = unsafe { slice_from_raw(src_ptr, src_len) };
+
+    RT.with(|rt| {
+        let mut g = rt.borrow_mut();
+        let Some(slot) = g.tile_decoders.get_mut(&dec_id) else {
+            return 0;
+        };
+        if slot.strip_rgba.len() < strip_len {
+            slot.strip_rgba.resize(strip_len, 0);
+        }
+        let mut pos = 0usize;
+        for _ in 0..tile_count {
+            if pos + 4 > input.len() {
+                return 0;
+            }
+            let local_x = u16::from_le_bytes([input[pos], input[pos + 1]]) as usize;
+            let payload_len = u16::from_le_bytes([input[pos + 2], input[pos + 3]]) as usize;
+            pos += 4;
+            if payload_len == 0 || pos + payload_len > input.len() || local_x >= run_w as usize {
+                return 0;
+            }
+            let tile_bytes = &input[pos..pos + payload_len];
+            pos += payload_len;
+
+            let (tw_hdr, th_hdr) = if (tile_bytes[0] & 1) != 0 {
+                (64usize, 64usize)
+            } else if tile_bytes.len() >= 3 {
+                ((tile_bytes[1] as usize) + 1, (tile_bytes[2] as usize) + 1)
+            } else {
+                return 0;
+            };
+            if tw_hdr == 0 || th_hdr == 0 || tw_hdr > kuku_gfx::MAX_TILE_DIM || th_hdr > kuku_gfx::MAX_TILE_DIM {
+                return 0;
+            }
+
+            if local_x + tw_hdr <= run_w as usize && th_hdr <= run_h as usize {
+                let dst_off = local_x * 4;
+                let mut target = kuku_gfx::TileMut {
+                    data: &mut slot.strip_rgba[dst_off..strip_len],
+                    stride: strip_stride,
+                    format: kuku_gfx::PixelFormat::Rgba8,
+                };
+                if slot.dec.decode(tile_bytes, &mut target).is_err() {
+                    return 0;
+                }
+            } else {
+                // Edge tile wider/taller than clipped strip: decode into single-tile scratch and clip.
+                let mut target = kuku_gfx::TileMut {
+                    data: &mut slot.rgba,
+                    stride: tw_hdr * 4,
+                    format: kuku_gfx::PixelFormat::Rgba8,
+                };
+                let Ok(info) = slot.dec.decode(tile_bytes, &mut target) else {
+                    return 0;
+                };
+                let cw = info.width.min((run_w as usize) - local_x);
+                let ch = info.height.min(run_h as usize);
+                let row_copy = cw * 4;
+                for y in 0..ch {
+                    let s_off = y * info.width * 4;
+                    let d_off = y * strip_stride + local_x * 4;
+                    slot.strip_rgba[d_off..d_off + row_copy]
+                        .copy_from_slice(&slot.rgba[s_off..s_off + row_copy]);
+                }
+            }
+        }
+        slot.last_w = run_w as u16;
+        slot.last_h = run_h as u16;
+        strip_len
+    })
+}
+
+/// Returns a pointer to the decoder's reusable horizontal strip RGBA8 output buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn krp_tile_strip_output_ptr(dec_id: u32) -> *const u8 {
+    RT.with(|rt| {
+        rt.borrow()
+            .tile_decoders
+            .get(&dec_id)
+            .map(|slot| slot.strip_rgba.as_ptr())
+            .unwrap_or(std::ptr::null())
+    })
+}
+
 /// # Safety
 /// `tid32_ptr` must point to 32 bytes; `secret_ptr` must point to `secret_len` UTF-8 bytes.
 #[unsafe(no_mangle)]
@@ -1651,5 +1765,62 @@ mod tests {
         assert_eq!(unsafe { krp_tile_decode_rgba(dec_id, bad.as_ptr(), bad.len()) }, 0);
         assert_eq!(krp_tile_decoder_destroy(dec_id), 1);
         assert_eq!(krp_tile_decoder_destroy(dec_id), 0);
+    }
+
+    #[test]
+    fn wasm_c_abi_strip_decoder_coalesces_multi_tile_row_in_single_pass() {
+        let mut enc = kuku_gfx::TileEncoder::new();
+        let mut make_tile = |seed: u8, w: usize, h: usize| -> (Vec<u8>, Vec<u8>) {
+            let mut raw = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let off = (y * w + x) * 4;
+                    raw[off] = seed.wrapping_add(x as u8);
+                    raw[off + 1] = seed.wrapping_add((y * 3) as u8);
+                    raw[off + 2] = 0x99;
+                    raw[off + 3] = 0xFF;
+                }
+            }
+            let mut wire = Vec::new();
+            enc.encode(
+                &kuku_gfx::TileView {
+                    data: &raw,
+                    width: w,
+                    height: h,
+                    stride: w * 4,
+                    format: kuku_gfx::PixelFormat::Rgba8,
+                },
+                &mut wire,
+            )
+            .unwrap();
+            (raw, wire)
+        };
+
+        let (raw0, wire0) = make_tile(10, 64, 56);
+        let (raw1, wire1) = make_tile(80, 40, 56);
+        let mut packed = Vec::new();
+        packed.extend_from_slice(&0u16.to_le_bytes());
+        packed.extend_from_slice(&(wire0.len() as u16).to_le_bytes());
+        packed.extend_from_slice(&wire0);
+        packed.extend_from_slice(&64u16.to_le_bytes());
+        packed.extend_from_slice(&(wire1.len() as u16).to_le_bytes());
+        packed.extend_from_slice(&wire1);
+
+        let dec_id = krp_tile_decoder_create();
+        let strip_len = unsafe {
+            krp_tile_decode_strip_rgba(dec_id, packed.as_ptr(), packed.len(), 104, 56, 2)
+        };
+        assert_eq!(strip_len, 104 * 56 * 4);
+        let ptr = krp_tile_strip_output_ptr(dec_id);
+        let strip = unsafe { std::slice::from_raw_parts(ptr, strip_len) };
+        let stride = 104 * 4;
+        for y in 0..56 {
+            assert_eq!(&strip[y * stride..y * stride + 64 * 4], &raw0[y * 64 * 4..(y + 1) * 64 * 4]);
+            assert_eq!(
+                &strip[y * stride + 64 * 4..y * stride + 104 * 4],
+                &raw1[y * 40 * 4..(y + 1) * 40 * 4]
+            );
+        }
+        assert_eq!(krp_tile_decoder_destroy(dec_id), 1);
     }
 }

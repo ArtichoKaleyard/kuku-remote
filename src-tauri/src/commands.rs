@@ -1439,11 +1439,16 @@ async fn smart_connect_mesh_node_inner(
             ));
         }
     }
+    let mut existing_live_for_clone: Option<Arc<KrpRemoteClient>> = None;
     if force_reconnect.unwrap_or(false)
         && let Ok(mut map) = state.clients.lock()
-        && let Some(stale) = map.remove(&node.device_id)
+        && let Some(stale) = map.get(&node.device_id).cloned()
     {
-        stale.disconnect();
+        if stale.is_connected() {
+            existing_live_for_clone = Some(stale);
+        } else if let Some(removed) = map.remove(&node.device_id) {
+            removed.disconnect();
+        }
     }
     ensure_active_cloud_lease_synced(&state);
     let (url_opt, token_opt, self_uid_opt) = state
@@ -1479,11 +1484,18 @@ async fn smart_connect_mesh_node_inner(
         .filter(|s| !s.is_empty());
     let allow_overlay = !state.is_lan_only_mode() || state.is_lan_allow_overlay_mesh();
     let mut effective_node = node.clone();
+    let mut explicit_custom_addrs: Vec<String> = Vec::new();
     if let Ok(bms) = state.bookmarks.read()
         && let Some(bm) = bms.iter().find(|b| b.host_id == effective_node.device_id)
     {
+        if !bm.addr.trim().is_empty() {
+            explicit_custom_addrs.push(bm.addr.trim().to_owned());
+        }
         push_unique_direct_endpoint(&mut effective_node.lan_addrs, &bm.addr, false, allow_overlay);
         for ep in &bm.endpoints {
+            if !ep.addr.trim().is_empty() {
+                explicit_custom_addrs.push(ep.addr.trim().to_owned());
+            }
             push_unique_direct_endpoint(
                 &mut effective_node.lan_addrs,
                 &ep.addr,
@@ -1545,11 +1557,37 @@ async fn smart_connect_mesh_node_inner(
             .lan_addrs
             .retain(|a| !kuku_remote::is_overlay_peer_desc(a));
     }
-    let route_ov = route_mode_override
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("inherit"))
-        .map(kuku_remote::p2p_config::ConnectionRouteMode::parse);
+    if let Some(ref raw) = route_mode_override {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("inherit") {
+            state.set_device_route_override(&node.device_id, None);
+        } else {
+            let parsed = kuku_remote::p2p_config::ConnectionRouteMode::parse(trimmed);
+            state.set_device_route_override(&node.device_id, Some(parsed));
+            if !is_auto
+                && force_reconnect.unwrap_or(false)
+                && parsed == kuku_remote::p2p_config::ConnectionRouteMode::P2pFirst
+            {
+                clear_direct_p2p_media_blackholed(&node.device_id);
+            }
+        }
+    }
+    let mut route_ov = state.device_route_override(&node.device_id);
+    if route_ov.is_none()
+        && is_direct_p2p_media_blackholed(&effective_node.device_id)
+        && (is_signed_in || chosen_sh.is_some())
+        && !state.is_lan_only_mode()
+    {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "net.connect",
+            &format!(
+                "smart_connect bypassing DirectP2p during media-blackhole cooldown target={}",
+                effective_node.device_id
+            ),
+        );
+        route_ov = Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay);
+    }
     let relay_transport_ov = relay_transport_override
         .as_deref()
         .map(str::trim)
@@ -1557,22 +1595,25 @@ async fn smart_connect_mesh_node_inner(
         .map(kuku_remote::p2p_config::RelayTransportMode::parse);
     let connect_res = {
         #[cfg(feature = "cloud")]
-        let primary_res = kuku_remote::with_auto_reconnect_connect(
-            is_auto,
-            core_smart_connect_with_options(
-                cloud_client.as_ref(),
-                effective_token,
-                effective_uid.as_deref(),
-                &state.device_id,
-                &local_client_name,
-                current_os_label(),
-                &effective_node,
-                clean_pin.clone(),
-                chosen_sh.as_ref(),
-                preferred_official_node_id.as_deref(),
-                allow_official_relay_fallback.unwrap_or(false),
-                route_ov,
-                relay_transport_ov,
+        let primary_res = kuku_remote::with_explicit_custom_direct_addrs(
+            explicit_custom_addrs.clone(),
+            kuku_remote::with_auto_reconnect_connect(
+                is_auto,
+                core_smart_connect_with_options(
+                    cloud_client.as_ref(),
+                    effective_token,
+                    effective_uid.as_deref(),
+                    &state.device_id,
+                    &local_client_name,
+                    current_os_label(),
+                    &effective_node,
+                    clean_pin.clone(),
+                    chosen_sh.as_ref(),
+                    preferred_official_node_id.as_deref(),
+                    allow_official_relay_fallback.unwrap_or(false),
+                    route_ov,
+                    relay_transport_ov,
+                ),
             ),
         )
         .await;
@@ -1685,6 +1726,11 @@ async fn smart_connect_mesh_node_inner(
         kuku_remote::zeroize_string(p);
     }
     state.clear_silent_upgrade_backoff(&client.host_id);
+    if let Some(ref prev_cli) = existing_live_for_clone
+        && !Arc::ptr_eq(prev_cli, &client)
+    {
+        client.clone_stream_state_from(prev_cli).await;
+    }
     install_connected_client(&state, &app, &client);
     Ok(view)
 }
@@ -1712,19 +1758,22 @@ async fn reset_remote_network_stack_inner(
     let prev_hash = state
         .last_net_reset_nic_hash
         .swap(cur_hash, std::sync::atomic::Ordering::SeqCst);
-    if only_if_nic_changed.unwrap_or(false) && prev_hash != 0 && cur_hash == prev_hash {
-        // Ignore non-interface Chromium `navigator.connection` downlink/RTT updates so live
-        // streams are never evicted or forced into reconnect loops!
+    let only_if_changed = only_if_nic_changed.unwrap_or(false);
+    if only_if_changed && (prev_hash == 0 || cur_hash == prev_hash) {
+        // Ignore uninitialized baseline or non-interface Chromium `navigator.connection`
+        // downlink/RTT updates so live streams are never evicted or forced into reconnect loops!
         return Ok(false);
     }
     if let Ok(mut backoff) = state.silent_upgrade_backoff.lock() {
         backoff.clear();
     }
     if let Ok(mut map) = state.clients.lock() {
-        if let Some(hid) = evict_host_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            && let Some(prev) = map.remove(hid) {
-                prev.disconnect();
-            }
+        if !only_if_changed
+            && let Some(hid) = evict_host_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Some(prev) = map.remove(hid)
+        {
+            prev.disconnect();
+        }
         map.retain(|_, c| {
             if c.is_connected() {
                 let _ = c.rebind_udp_fast_path();
@@ -1790,7 +1839,7 @@ async fn scan_lan_hosts_inner(
             allow_overlay,
         )
         .await;
-    let visible_peers: Vec<kuku_remote::DiscoveredPeer> = peers
+    let mut visible_peers: Vec<kuku_remote::DiscoveredPeer> = peers
         .into_iter()
         .filter(|p| {
             !p.beacon.host_id.trim().eq_ignore_ascii_case(&state.device_id)
@@ -1805,6 +1854,20 @@ async fn scan_lan_hosts_inner(
             p
         })
         .collect();
+    // Also TCP-probe user-saved bookmark endpoints using OS default routing so hosts reachable
+    // over enterprise VPNs (ATrust / EasyConnect) without UDP 17583/17584 appear online (#65).
+    let seen_host_ids: std::collections::HashSet<String> = visible_peers
+        .iter()
+        .map(|p| p.beacon.host_id.clone())
+        .collect();
+    let tcp_peers =
+        kuku_remote_backend::ops::probe_saved_custom_endpoints_tcp(&state, &seen_host_ids, 800)
+            .await;
+    for p in tcp_peers {
+        if allow_overlay || !kuku_remote::is_overlay_peer_desc(&p.addr) {
+            visible_peers.push(p);
+        }
+    }
     if !visible_peers.is_empty() {
         kuku_remote_backend::ops::record_discovered_lan_peers(&state, &visible_peers);
         let mut updated_any = false;
@@ -3005,7 +3068,7 @@ pub async fn reconnect_host_via_relay(
 }
 
 const DIRECT_P2P_MEDIA_BLACKHOLE_COOLDOWN: std::time::Duration =
-    std::time::Duration::from_secs(60);
+    std::time::Duration::from_secs(180);
 
 fn blackholed_direct_hosts_map()
 -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
@@ -3655,14 +3718,16 @@ async fn try_silent_upgrade_connection_inner(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<Option<ConnectedHostView>, String> {
+    let clean_hid = host_id.trim();
     if force_safe_relay.unwrap_or(false)
+        || state.device_route_override(clean_hid)
+            == Some(kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay)
         || kuku_remote::p2p_config::active_connection_route_mode()
             == kuku_remote::p2p_config::ConnectionRouteMode::ForceRelay
         || kuku_remote::active_network_profile().force_relay_only
     {
         return Ok(None);
     }
-    let clean_hid = host_id.trim();
     if clean_hid.is_empty()
         || clean_hid == state.device_id
         || state.active_kicked_host_reason(clean_hid).is_some()
@@ -5172,6 +5237,21 @@ pub async fn get_window_fullscreen(window: tauri::WebviewWindow) -> Result<bool,
     {
         let _ = window;
         Ok(false)
+    }
+}
+
+#[tauri::command]
+pub async fn get_window_notch_geometry(
+    window: tauri::WebviewWindow,
+) -> Result<crate::WindowNotchGeometry, String> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(crate::macos_get_window_notch_geometry(&window))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        Ok(crate::WindowNotchGeometry::default())
     }
 }
 
@@ -8370,6 +8450,42 @@ pub fn activate_stage_window_tab(
     {
         let _ = cli.request_keyframe();
     }
+    Ok(payload)
+}
+
+#[tauri::command]
+pub fn add_stage_window_tab(
+    host_id: String,
+    target_id: String,
+    title: Option<String>,
+    window: tauri::WebviewWindow,
+    state: State<'_, RemoteAppState>,
+    app: AppHandle,
+) -> Result<StageWindowTabsPayload, String> {
+    let _ = &app;
+    let focus_seq = crate::next_window_focus_seq();
+    let (payload, active_title) = state.add_stage_tab_in_state(
+        window.label(),
+        &host_id,
+        &target_id,
+        title.as_deref(),
+        focus_seq,
+    )?;
+    let clean_tid = target_id.trim();
+    if !clean_tid.is_empty()
+        && let Ok(slots) = state.window_display_slots.lock()
+        && let Some(binding) = slots.get(&(window.label().to_owned(), host_id.clone()))
+        && let Ok(mut bt) = binding.bound_target.lock()
+    {
+        *bt = Some(clean_tid.to_owned());
+    }
+    #[cfg(not(mobile))]
+    if !active_title.is_empty() {
+        let _ = window.set_title(&active_title);
+    }
+    #[cfg(mobile)]
+    let _ = &active_title;
+    let _ = window.emit("stage-window-tabs-updated", &payload);
     Ok(payload)
 }
 
@@ -13363,6 +13479,7 @@ mod tests {
             active_window_streams: Mutex::new(HashMap::new()),
             window_display_slots: Mutex::new(HashMap::new()),
             created_virtual_displays: Mutex::new(HashMap::new()),
+            device_route_overrides: RwLock::new(HashMap::new()),
             last_net_reset_nic_hash: std::sync::atomic::AtomicU64::new(0),
             frame_ws_port: std::sync::atomic::AtomicU16::new(0),
             frame_ws_tickets: crate::frame_ws::FrameWsTicketStore::new(),
@@ -13823,10 +13940,10 @@ mod tests {
     }
 
     #[test]
-    fn direct_p2p_media_blackhole_cooldown_is_60s_and_clears_on_nic_change() {
+    fn direct_p2p_media_blackhole_cooldown_is_180s_and_clears_on_nic_change() {
         assert_eq!(
             DIRECT_P2P_MEDIA_BLACKHOLE_COOLDOWN,
-            std::time::Duration::from_secs(60)
+            std::time::Duration::from_secs(180)
         );
         let hid = "host-blackhole-unit-test";
         clear_direct_p2p_media_blackholed(hid);

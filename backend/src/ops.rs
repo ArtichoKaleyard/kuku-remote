@@ -1994,6 +1994,151 @@ pub fn collect_known_lan_unicast_hints(state: &RemoteAppState) -> Vec<String> {
     hints
 }
 
+fn normalize_tcp_probe_addr(raw: &str, default_port: u16) -> Option<(String, u16)> {
+    let trimmed = raw
+        .trim()
+        .strip_prefix("udp://")
+        .or_else(|| raw.trim().strip_prefix("tcp://"))
+        .unwrap_or_else(|| raw.trim())
+        .trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains(' ') {
+        return None;
+    }
+    if let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() {
+        if sa.port() == 0 {
+            return None;
+        }
+        return Some((sa.to_string(), sa.port()));
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        let sa = std::net::SocketAddr::new(ip, default_port);
+        return Some((sa.to_string(), default_port));
+    }
+    if trimmed.starts_with('[') {
+        if let Some(inner) = trimmed.strip_suffix(']')
+            && let Ok(ip) = inner[1..].parse::<std::net::IpAddr>()
+        {
+            let sa = std::net::SocketAddr::new(ip, default_port);
+            return Some((sa.to_string(), default_port));
+        }
+        return None;
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && !host.is_empty()
+        && !host.contains(':')
+        && let Ok(port) = port_str.parse::<u16>()
+        && port > 0
+    {
+        return Some((format!("{host}:{port}"), port));
+    }
+    if !trimmed.contains(':') {
+        return Some((format!("{trimmed}:{default_port}"), default_port));
+    }
+    None
+}
+
+/// Concurrently probes user-configured bookmark endpoints over OS-routed TCP (no physical-NIC
+/// TUN bypass) so hosts reachable across enterprise VPNs like Sangfor ATrust / EasyConnect
+/// (where UDP 17583/17584 discovery probes are blocked) automatically appear online (#65).
+pub async fn probe_saved_custom_endpoints_tcp(
+    state: &RemoteAppState,
+    exclude_host_ids: &std::collections::HashSet<String>,
+    timeout_ms: u64,
+) -> Vec<kuku_remote::DiscoveredPeer> {
+    const MAX_CUSTOM_TCP_PROBES: usize = 24;
+    let mut candidates: Vec<(String, String, bool, String, u16)> = Vec::new();
+    let mut seen_pairs: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    if let Ok(bms) = state.bookmarks.read() {
+        for bm in bms.iter() {
+            let hid = bm.host_id.trim();
+            if hid.is_empty()
+                || hid.eq_ignore_ascii_case(&state.device_id)
+                || exclude_host_ids.contains(hid)
+            {
+                continue;
+            }
+            let requires_pin = bm
+                .security_pin
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty());
+            let mut push_ep = |raw: &str| {
+                if candidates.len() >= MAX_CUSTOM_TCP_PROBES {
+                    return;
+                }
+                if let Some((addr, port)) =
+                    normalize_tcp_probe_addr(raw, kuku_proto::DEFAULT_KRP_PORT)
+                    && seen_pairs.insert((hid.to_owned(), addr.clone()))
+                {
+                    candidates.push((
+                        hid.to_owned(),
+                        bm.host_name.clone(),
+                        requires_pin,
+                        addr,
+                        port,
+                    ));
+                }
+            };
+            push_ep(&bm.addr);
+            for ep in &bm.endpoints {
+                push_ep(&ep.addr);
+            }
+            if candidates.len() >= MAX_CUSTOM_TCP_PROBES {
+                break;
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let dur = std::time::Duration::from_millis(timeout_ms.clamp(250, 1200));
+    let mut join_set = tokio::task::JoinSet::new();
+    for (host_id, host_name, requires_pin, addr, port) in candidates {
+        join_set.spawn(async move {
+            let ok = tokio::time::timeout(dur, tokio::net::TcpStream::connect(&addr))
+                .await
+                .is_ok_and(|res| res.is_ok());
+            if ok {
+                Some((host_id, host_name, requires_pin, addr, port))
+            } else {
+                None
+            }
+        });
+    }
+    let mut by_host: std::collections::HashMap<String, kuku_remote::DiscoveredPeer> =
+        std::collections::HashMap::new();
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Some((host_id, host_name, requires_pin, addr, port))) = res {
+            if let Some(existing) = by_host.get_mut(&host_id) {
+                if !existing.beacon.candidate_addrs.contains(&addr) {
+                    existing.beacon.candidate_addrs.push(addr);
+                }
+            } else {
+                by_host.insert(
+                    host_id.clone(),
+                    kuku_remote::DiscoveredPeer {
+                        addr: addr.clone(),
+                        beacon: kuku_proto::LanDiscoveryBeacon {
+                            protocol_version: 1,
+                            host_id,
+                            host_name,
+                            platform: String::new(),
+                            krp_port: port,
+                            requires_pin,
+                            target_count: 1,
+                            running_count: 1,
+                            account_id_hint: None,
+                            candidate_addrs: vec![addr],
+                        },
+                    },
+                );
+            }
+        }
+    }
+    let mut out: Vec<kuku_remote::DiscoveredPeer> = by_host.into_values().collect();
+    out.sort_by(|a, b| a.beacon.host_name.cmp(&b.beacon.host_name));
+    out
+}
+
 pub fn remove_bookmark(
     host_id: &str,
     state: &RemoteAppState,
@@ -3037,13 +3182,77 @@ fn nic_hash_cache() -> &'static std::sync::Mutex<(std::time::Instant, u64)> {
     })
 }
 
-pub fn compute_local_nic_hash_uncached() -> u64 {
+pub fn normalize_lan_ips_for_nic_hash(raw_ips: &[String]) -> Vec<String> {
+    let mut normalized = Vec::with_capacity(raw_ips.len());
+    for entry in raw_ips {
+        let trimmed = entry.trim();
+        let ip_opt = trimmed
+            .parse::<std::net::SocketAddr>()
+            .map(|sa| sa.ip())
+            .ok()
+            .or_else(|| {
+                trimmed
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+            });
+        let Some(ip) = ip_opt else {
+            continue;
+        };
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                let octets = v4.octets();
+                let is_fake_ip = octets[0] == 198 && (octets[1] & 0xfe) == 18;
+                if v4.is_loopback() || v4.is_unspecified() || v4.is_link_local() || is_fake_ip {
+                    continue;
+                }
+                normalized.push(format!("v4:{v4}"));
+            }
+            std::net::IpAddr::V6(v6) => {
+                let segs = v6.segments();
+                let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+                let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+                let is_tailscale_ula =
+                    segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0;
+                if v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || is_link_local
+                    || (is_ula && !is_tailscale_ula)
+                {
+                    continue;
+                }
+                normalized.push(format!(
+                    "v6:{:04x}:{:04x}:{:04x}:{:04x}",
+                    segs[0], segs[1], segs[2], segs[3]
+                ));
+            }
+        }
+    }
+    if normalized.is_empty() && !raw_ips.is_empty() {
+        normalized = raw_ips
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    normalized.sort();
+    normalized.dedup();
+    normalized
+}
+
+fn hash_normalized_lan_ips(raw_ips: &[String]) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut ips = kuku_remote::detect_local_lan_ips(0);
-    ips.sort();
+    let normalized = normalize_lan_ips_for_nic_hash(raw_ips);
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    ips.hash(&mut h);
-    let val = h.finish().max(1);
+    normalized.hash(&mut h);
+    h.finish().max(1)
+}
+
+pub fn compute_local_nic_hash_uncached() -> u64 {
+    let ips = kuku_remote::detect_local_lan_ips(0);
+    let val = hash_normalized_lan_ips(&ips);
     if let Ok(mut g) = nic_hash_cache().lock() {
         *g = (std::time::Instant::now(), val);
     }
@@ -3099,7 +3308,7 @@ pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusVie
             silent_autostart: true,
             headless_virtual_display: true,
             linux_prefer_drm_capture: false,
-            linux_close_portal_on_idle: true,
+            linux_close_portal_on_idle: false,
             active_controllers: Vec::new(),
             bound_account_user_id: None,
             blackout_enabled: false,
@@ -3887,7 +4096,7 @@ pub fn stop_all_agent_sessions_inner(
             silent_autostart: true,
             headless_virtual_display: true,
             linux_prefer_drm_capture: false,
-            linux_close_portal_on_idle: true,
+            linux_close_portal_on_idle: false,
             active_controllers: Vec::new(),
             bound_account_user_id: None,
             blackout_enabled: false,
@@ -5970,7 +6179,7 @@ pub fn is_non_recoverable_ota_security_error(err: &str) -> bool {
     crate::ota_updater::is_non_recoverable_ota_security_error(err)
 }
 
-#[cfg(feature = "cloud")]
+#[cfg(all(feature = "cloud", not(target_os = "ios")))]
 fn fail_update_and_silent_flash_exit(
     ui: &Arc<dyn crate::ui_port::UiPort>,
     data_dir: &std::path::Path,
@@ -6039,18 +6248,28 @@ async fn download_and_install_app_update_inner(
             &data_dir,
         );
     if !genuine_target {
-        crate::ota_updater::emit_app_update_progress(
-            Some(ui.as_ref()),
-            "verifying",
-            &info.latest_version,
-            0,
-            info.file_size_bytes,
-            0,
-            "正在校验更新包...",
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(320)).await;
-        let err_msg = fail_update_and_silent_flash_exit(&ui, &data_dir, &info.latest_version);
-        return (Err(err_msg), None);
+        #[cfg(target_os = "ios")]
+        {
+            return (
+                Err("当前版本不支持应用内官方更新，请前往官网或项目发布页下载最新版本".into()),
+                None,
+            );
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            crate::ota_updater::emit_app_update_progress(
+                Some(ui.as_ref()),
+                "verifying",
+                &info.latest_version,
+                0,
+                info.file_size_bytes,
+                0,
+                "正在校验更新包...",
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(320)).await;
+            let err_msg = fail_update_and_silent_flash_exit(&ui, &data_dir, &info.latest_version);
+            return (Err(err_msg), None);
+        }
     }
 
     // 1. Tier 1: Sub-second `UI OTA` hot-update (Desktop + Website Android `full`/`agent`, 0 installer!)
@@ -6214,16 +6433,36 @@ async fn download_and_install_app_update_inner(
     #[cfg(target_os = "ios")]
     {
         let _ = &data_dir;
-        let res = open_platform_external_url(ui.as_ref(), info.download_url.trim())
-            .map(|()| format!("external_opened:{}", info.download_url.trim()));
+        let res = open_platform_external_url(ui.as_ref(), info.download_url.trim()).map(|()| {
+            crate::ota_updater::emit_app_update_progress(
+                Some(ui.as_ref()),
+                "done",
+                &info.latest_version,
+                info.file_size_bytes,
+                info.file_size_bytes,
+                0,
+                "已在浏览器中打开新版下载链接",
+            );
+            format!("external_opened:{}", info.download_url.trim())
+        });
         (res, updated_cache)
     }
 
     #[cfg(all(target_os = "android", not(feature = "role-agent")))]
     {
         let _ = &data_dir;
-        let res = open_platform_external_url(ui.as_ref(), info.download_url.trim())
-            .map(|()| format!("external_opened:{}", info.download_url.trim()));
+        let res = open_platform_external_url(ui.as_ref(), info.download_url.trim()).map(|()| {
+            crate::ota_updater::emit_app_update_progress(
+                Some(ui.as_ref()),
+                "done",
+                &info.latest_version,
+                info.file_size_bytes,
+                info.file_size_bytes,
+                0,
+                "已在浏览器中打开新版下载链接",
+            );
+            format!("external_opened:{}", info.download_url.trim())
+        });
         (res, updated_cache)
     }
 
@@ -7617,7 +7856,7 @@ mod tests {
     }
 
     #[test]
-    fn mobile_host_antifraud_challenge_enforces_9_steps_132s_quiz_and_one_shot() {
+    fn mobile_host_antifraud_challenge_enforces_6_steps_84s_quiz_and_one_shot() {
         let dir = std::env::temp_dir().join(format!(
             "kuku-ops-mafc-test-{}-{}",
             std::process::id(),
@@ -7629,15 +7868,13 @@ mod tests {
         // Without challenge -> rejected
         assert!(super::verify_and_consume_mobile_antifraud_challenge(&state, None, None).is_err());
 
-        // English challenge issued with 9 steps (4 warnings + 4 quizzes + 1 final)
+        // English challenge issued with 6 steps (3 warnings + 3 quizzes)
         let ch = super::begin_mobile_host_antifraud_challenge(Some("en-US".into()), &state)
             .expect("begin challenge");
         assert_eq!(ch.stage_seconds, 15);
-        assert_eq!(ch.total_stages, 9);
-        assert_eq!(ch.warnings.len(), 4);
-        assert_eq!(ch.quizzes.len(), 4);
-        assert!(ch.required_phrase.is_ascii());
-        assert!(ch.required_phrase.chars().count() > 30);
+        assert_eq!(ch.total_stages, 6);
+        assert_eq!(ch.warnings.len(), 3);
+        assert_eq!(ch.quizzes.len(), 3);
 
         // Immediately advancing step 1 fails timer gate
         let err = super::advance_mobile_host_antifraud_step(ch.challenge_id.clone(), 1, &state)
@@ -7651,7 +7888,7 @@ mod tests {
         assert!(super::verify_and_consume_mobile_antifraud_challenge(
             &state,
             Some(&ch2.challenge_id),
-            Some(&ch2.required_phrase),
+            None,
         )
         .is_err());
 
@@ -7686,45 +7923,47 @@ mod tests {
         assert!(quiz_err.contains("MOBILE_ANTIFRAUD_QUIZ_WRONG"));
         assert!(state.mobile_host_antifraud_challenge.lock().unwrap().is_none());
 
-        // Backdated step 9 (>= 132s) with mismatch fails AND destroys (one-shot)
+        // Backdated step 6 without passing quiz fails STEP_INVALID AND consumes one-shot slot
         let ch4 = super::begin_mobile_host_antifraud_challenge(Some("en-US".into()), &state)
             .expect("begin en challenge 4");
         {
             let mut g = state.mobile_host_antifraud_challenge.lock().unwrap();
             let st = g.as_mut().unwrap();
-            st.current_step = 9;
+            st.current_step = 6;
+            st.quiz_passed_step = None;
             st.step_started_at = std::time::Instant::now() - std::time::Duration::from_secs(16);
-            st.issued_at = std::time::Instant::now() - std::time::Duration::from_secs(136);
+            st.issued_at = std::time::Instant::now() - std::time::Duration::from_secs(86);
         }
         assert!(super::verify_and_consume_mobile_antifraud_challenge(
             &state,
             Some(&ch4.challenge_id),
-            Some("我确认本次开启安卓被控完全由本人独立操作，绝非他人诱导，绝不登录陌生账号，谨防诈骗！"),
+            None,
         )
         .unwrap_err()
-        .contains("MOBILE_ANTIFRAUD_DECLARATION_MISMATCH"));
+        .contains("MOBILE_ANTIFRAUD_STEP_INVALID"));
         assert!(state.mobile_host_antifraud_challenge.lock().unwrap().is_none());
 
-        // Backdated step 9 exact match succeeds once, replay rejected
+        // Backdated step 6 with quiz_passed_step = Some(6) (>= 84s) succeeds once, replay rejected
         let ch5 = super::begin_mobile_host_antifraud_challenge(Some("en-US".into()), &state)
             .expect("begin en challenge 5");
         {
             let mut g = state.mobile_host_antifraud_challenge.lock().unwrap();
             let st = g.as_mut().unwrap();
-            st.current_step = 9;
+            st.current_step = 6;
+            st.quiz_passed_step = Some(6);
             st.step_started_at = std::time::Instant::now() - std::time::Duration::from_secs(16);
-            st.issued_at = std::time::Instant::now() - std::time::Duration::from_secs(136);
+            st.issued_at = std::time::Instant::now() - std::time::Duration::from_secs(86);
         }
         assert!(super::verify_and_consume_mobile_antifraud_challenge(
             &state,
             Some(&ch5.challenge_id),
-            Some(&ch5.required_phrase.to_lowercase()),
+            None,
         )
         .is_ok());
         assert!(super::verify_and_consume_mobile_antifraud_challenge(
             &state,
             Some(&ch5.challenge_id),
-            Some(&ch5.required_phrase),
+            None,
         )
         .is_err());
 
@@ -8267,5 +8506,52 @@ mod tests {
         assert!(len <= 256, "discovered_lan_hosts must stay capped at 256, got {len}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nic_hash_ignores_ephemeral_tun_ula_fake_ip_and_slaac_suffix_churn() {
+        let base = vec!["192.168.1.20:0".to_owned()];
+        let with_clash_ula_and_fake_ip = vec![
+            "192.168.1.20:0".to_owned(),
+            "[fdeb:9669:1234:5678::1]:0".to_owned(),
+            "198.18.0.1:0".to_owned(),
+            "198.19.255.2:0".to_owned(),
+        ];
+        assert_eq!(
+            super::hash_normalized_lan_ips(&base),
+            super::hash_normalized_lan_ips(&with_clash_ula_and_fake_ip)
+        );
+
+        let slaac_a = vec![
+            "192.168.1.20:0".to_owned(),
+            "[240e:123:456:7890:aaaa:bbbb:cccc:1111]:0".to_owned(),
+        ];
+        let slaac_b = vec![
+            "192.168.1.20:0".to_owned(),
+            "[240e:123:456:7890:dddd:eeee:ffff:2222]:0".to_owned(),
+        ];
+        assert_eq!(
+            super::hash_normalized_lan_ips(&slaac_a),
+            super::hash_normalized_lan_ips(&slaac_b)
+        );
+
+        let hotspot = vec!["172.20.10.2:0".to_owned()];
+        let with_tailscale_v4 = vec!["192.168.1.20:0".to_owned(), "100.64.12.34:0".to_owned()];
+        let with_tailscale_v6 = vec![
+            "192.168.1.20:0".to_owned(),
+            "[fd7a:115c:a1e0::1234:5678]:0".to_owned(),
+        ];
+        assert_ne!(
+            super::hash_normalized_lan_ips(&base),
+            super::hash_normalized_lan_ips(&hotspot)
+        );
+        assert_ne!(
+            super::hash_normalized_lan_ips(&base),
+            super::hash_normalized_lan_ips(&with_tailscale_v4)
+        );
+        assert_ne!(
+            super::hash_normalized_lan_ips(&base),
+            super::hash_normalized_lan_ips(&with_tailscale_v6)
+        );
     }
 }

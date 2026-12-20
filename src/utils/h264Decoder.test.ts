@@ -444,4 +444,133 @@ void describe("rewriteH264SpsForZeroLatency Annex E.1.1 color matrix", () => {
       g.EncodedVideoChunk = origEncodedChunk;
     }
   });
+
+  void it("measures marginal per-frame service time when Android AMediaCodec pipelines with decodeQueueSize=0", () => {
+    const g = globalThis as unknown as {
+      VideoDecoder?: unknown;
+      EncodedVideoChunk?: unknown;
+      VideoFrame?: unknown;
+      performance?: { now: () => number };
+    };
+    const origVideoDecoder = g.VideoDecoder;
+    const origEncodedChunk = g.EncodedVideoChunk;
+    const origVideoFrame = g.VideoFrame;
+    const origPerfNow = performance.now;
+
+    let fakeNowMs = 1000;
+    const recordedDecodeMs: number[] = [];
+    let outputCb: ((vf: { timestamp: number; displayWidth: number; displayHeight: number; codedWidth: number; codedHeight: number; close: () => void }) => void) | null = null;
+    const inFlightTs: number[] = [];
+
+    class MockEncodedVideoChunk {
+      public readonly type: string;
+      public readonly timestamp: number;
+      public readonly data: Uint8Array;
+      constructor(init: { type: string; timestamp: number; data: Uint8Array }) {
+        this.type = init.type;
+        this.timestamp = init.timestamp;
+        this.data = new Uint8Array(init.data);
+      }
+    }
+
+    class MockVideoDecoder {
+      public state: "unconfigured" | "configured" | "closed" = "unconfigured";
+      // Android AMediaCodec drains decodeQueueSize to 0 as soon as NDK input slots accept the chunk.
+      public decodeQueueSize = 0;
+      constructor(init: { output: typeof outputCb }) {
+        outputCb = init.output;
+      }
+      public configure(): void {
+        this.state = "configured";
+      }
+      public decode(chunk: MockEncodedVideoChunk): void {
+        inFlightTs.push(chunk.timestamp);
+      }
+      public close(): void {
+        this.state = "closed";
+      }
+    }
+
+    const emitFrame = (ts: number) => {
+      outputCb?.({
+        timestamp: ts,
+        displayWidth: 2880,
+        displayHeight: 1800,
+        codedWidth: 2880,
+        codedHeight: 1800,
+        close: () => {},
+      });
+    };
+
+    const makeH264Pkt = (seq: number, isKey: boolean, nals: Uint8Array[]): ArrayBuffer => {
+      let bodyLen = 0;
+      for (const n of nals) bodyLen += 4 + n.byteLength;
+      const buf = new ArrayBuffer(20 + bodyLen);
+      const dv = new DataView(buf);
+      const bytes = new Uint8Array(buf);
+      dv.setUint32(0, LIVE_H264_PACKET_MAGIC, true);
+      dv.setUint32(4, 2880, true);
+      dv.setUint32(8, 1800, true);
+      dv.setUint32(12, seq, true);
+      dv.setUint32(16, isKey ? 1 : 0, true);
+      let off = 20;
+      for (const n of nals) {
+        bytes.set([0, 0, 0, 1], off);
+        off += 4;
+        bytes.set(n, off);
+        off += n.byteLength;
+      }
+      return buf;
+    };
+
+    g.VideoDecoder = MockVideoDecoder;
+    g.EncodedVideoChunk = MockEncodedVideoChunk;
+    performance.now = () => fakeNowMs;
+
+    try {
+      const sps = buildTestSps({ profileIdc: 66, vuiPresent: 0 });
+      const pps = new Uint8Array([0x68, 0xce, 0x3c, 0x80]);
+      const idr = new Uint8Array([0x65, 0x88, 0x84, 0x21]);
+      const pSlice = new Uint8Array([0x41, 0x9a, 0x22, 0x11]);
+
+      const dec = new HardwareH264StreamDecoder(
+        "avc1.42e01e",
+        (_vf, _w, _h, _seq, decodeMs) => {
+          recordedDecodeMs.push(decodeMs);
+        },
+        () => {},
+        () => {}
+      );
+
+      // Simulate 3-frame hardware pipeline: fed every 16ms, each exits 55ms after feed (62.5 FPS throughput).
+      for (let i = 0; i < 6; i++) {
+        fakeNowMs = 1000 + i * 16;
+        dec.decodePacket(makeH264Pkt(i + 1, i === 0, i === 0 ? [sps, pps, idr] : [pSlice]));
+        if (i >= 3) {
+          fakeNowMs = 1000 + (i - 3) * 16 + 55;
+          emitFrame(inFlightTs.shift()!);
+        }
+      }
+      while (inFlightTs.length > 0) {
+        const idx = 6 - inFlightTs.length;
+        fakeNowMs = 1000 + idx * 16 + 55;
+        emitFrame(inFlightTs.shift()!);
+      }
+
+      assert.equal(recordedDecodeMs.length, 6);
+      assert.ok(recordedDecodeMs[0] <= 32, `cold Frame 0 decodeMs should be clamped <= 32, got ${recordedDecodeMs[0]}`);
+      for (let i = 1; i < recordedDecodeMs.length; i++) {
+        assert.ok(
+          recordedDecodeMs[i] < 20,
+          `pipelined Frame ${i} marginal decodeMs should be < 20ms (not 55ms pipeline depth), got ${recordedDecodeMs[i]}`
+        );
+      }
+      dec.dispose();
+    } finally {
+      performance.now = origPerfNow;
+      g.VideoDecoder = origVideoDecoder;
+      g.EncodedVideoChunk = origEncodedChunk;
+      g.VideoFrame = origVideoFrame;
+    }
+  });
 });

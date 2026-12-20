@@ -27,6 +27,8 @@ export function getMaxInFlightHwDecodes(): number {
 export const LIVE_H264_PACKET_MAGIC = 0x34363248; // "H264" LE
 export const LIVE_H264_FLAG_HYBRID_MASK = 1 << 5; // 32: atomic HybridVideoPrefix precedes bitstream
 
+import { mergeHybridVideoMasks } from "./kukuTileDecoder.ts";
+
 export interface HybridVideoMaskMeta {
   colorFlags: number;
   gridCols: number;
@@ -1691,10 +1693,11 @@ export class HardwareH264StreamDecoder {
           const fseq = meta?.seq || Math.max(1, Math.round(vf.timestamp / 16667));
           const nowOut = performance.now();
           const prevOut = this.lastOutputAt;
-          // Separate true single-frame hardware decode + IPC cost (`hwDecodeMs`, 0.1ms precision)
-          // from prior in-flight frame wait when `queueAtFeed > 0`!
+          // Separate true marginal per-frame hardware service time (`nowOut - prevOut`) from
+          // hardware pipeline latency whenever a chunk overlapped an in-flight frame (`prevOut > meta.fedAt`),
+          // including Android AMediaCodec where `decodeQueueSize` drains to 0 on NDK input-slot enqueue.
           const effectiveStart = meta
-            ? meta.queueAtFeed > 0 && prevOut > meta.fedAt
+            ? prevOut > meta.fedAt
               ? prevOut
               : meta.fedAt
             : nowOut - 2.0;
@@ -1704,11 +1707,11 @@ export class HardwareH264StreamDecoder {
           );
           if (
             meta &&
-            meta.queueAtFeed === 0 &&
-            meta.interFeedGapMs >= 150 &&
-            decodeMs > 80
+            prevOut <= meta.fedAt &&
+            (this.decodedFrameCount === 0 || meta.interFeedGapMs >= 150) &&
+            decodeMs > 32
           ) {
-            decodeMs = Math.min(decodeMs, 32);
+            decodeMs = 32;
           }
           const pktIsHevc = meta?.isHevc ?? isHevc;
           const pktCodecKind: ActiveVideoCodecKind = meta?.codecKind ?? codecKind;
@@ -2684,6 +2687,38 @@ export class HardwareH264StreamDecoder {
       this.pendingHybridMasksBySeq.delete(key);
     }
     return meta;
+  }
+
+  /**
+   * Consumes and unions all queued hybrid masks up to `seq` (inclusive, wrap-safe u32)
+   * so coalesced/dropped `VideoFrame`s never lose their dirty-tile updates (#63).
+   */
+  public consumeAccumulatedHybridMaskUpToSeq(seq: number): HybridVideoMaskMeta | null {
+    const target = seq >>> 0;
+    const matchedKeys: number[] = [];
+    for (const k of this.pendingHybridMasksBySeq.keys()) {
+      const delta = (target - k) >>> 0;
+      if (delta < 0x80000000) {
+        matchedKeys.push(k);
+      }
+    }
+    if (matchedKeys.length === 0) return null;
+    if (matchedKeys.length === 1) {
+      const k = matchedKeys[0];
+      const meta = this.pendingHybridMasksBySeq.get(k) ?? null;
+      this.pendingHybridMasksBySeq.delete(k);
+      return meta;
+    }
+    // Sort chronologically (oldest -> newest) in wrap-safe u32 order.
+    matchedKeys.sort((a, b) => ((b - target) >>> 0) - ((a - target) >>> 0));
+    const entries: HybridVideoMaskMeta[] = [];
+    for (const k of matchedKeys) {
+      const m = this.pendingHybridMasksBySeq.get(k);
+      this.pendingHybridMasksBySeq.delete(k);
+      if (m) entries.push(m);
+    }
+    if (entries.length === 0) return null;
+    return mergeHybridVideoMasks(entries);
   }
 
   public dispose() {

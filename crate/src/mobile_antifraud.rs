@@ -1,25 +1,22 @@
-//! Mobile controlled-side 9-step anti-fraud confirmation state machine.
+//! Mobile controlled-side 6-step anti-fraud confirmation state machine.
 //!
-//! Sequence (15s per step, total minimum >= 132s / >2 minutes):
+//! Sequence (15s per step, total minimum >= 84s):
 //! - Step 1: Warning 1 (impersonation / telecom scam alert)
 //! - Step 2: Quiz 1 (paired with Warning 1, click-to-submit, no Next button)
 //! - Step 3: Warning 2 (privacy / OTP / payment screen control warning)
 //! - Step 4: Quiz 2 (paired with Warning 2, click-to-submit, no Next button)
 //! - Step 5: Warning 3 (self-account-only rule, never sign into stranger accounts)
-//! - Step 6: Quiz 3 (paired with Warning 3, click-to-submit, no Next button)
-//! - Step 7: Warning 4 (independent uncoached environment & personal liability)
-//! - Step 8: Quiz 4 (paired with Warning 4, click-to-submit, no Next button)
-//! - Step 9: One-shot manual >30-char punctuated declaration
+//! - Step 6: Quiz 3 (paired with Warning 3, click-to-submit, completes after 15s countdown)
 
 use std::sync::{OnceLock, RwLock};
 
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 
-pub const MOBILE_ANTIFRAUD_TOTAL_STEPS: u8 = 9;
+pub const MOBILE_ANTIFRAUD_TOTAL_STEPS: u8 = 6;
 pub const MOBILE_ANTIFRAUD_STAGE_SECONDS: u32 = 15;
 pub const MOBILE_ANTIFRAUD_MIN_STEP_ELAPSED_SECS: u64 = 14;
-pub const MOBILE_ANTIFRAUD_MIN_TOTAL_ELAPSED_SECS: u64 = 132;
+pub const MOBILE_ANTIFRAUD_MIN_TOTAL_ELAPSED_SECS: u64 = 84;
 
 static OBSERVED_CLIENT_COUNTRY: OnceLock<RwLock<Option<String>>> = OnceLock::new();
 
@@ -100,7 +97,7 @@ pub fn is_china_country_code(country_code: Option<&str>) -> bool {
     matches!(norm.as_str(), "CN" | "HK" | "MO" | "TW")
 }
 
-/// Evaluates whether the 9-step mobile anti-fraud quiz applies:
+/// Evaluates whether the 6-step mobile anti-fraud quiz applies:
 /// Simplified/Traditional Chinese locale OR cloud-observed China IP (`CN`/`HK`/`MO`/`TW`).
 pub fn requires_mobile_antifraud_quiz(
     locale: Option<&str>,
@@ -288,23 +285,18 @@ fn build_warnings_and_quiz_templates(
             let warnings = vec![
                 MobileAntiFraudWarningView {
                     step: 1,
-                    title: "防诈骗警钟 1/4：冒充官方与公检法必是诈骗".to_owned(),
+                    title: "防诈骗警钟 1/3：冒充官方与公检法必是诈骗".to_owned(),
                     body: "任何自称公检法、电商/航空/物流客服退赔、关闭“百万保障”或免密扣费、贷款征信修复、或领导亲友，诱导您安装远控软件、开启屏幕共享或手机被控的行为，100% 属于电信网络诈骗！官方机构与正规客服绝不会索要手机屏幕控制权。".to_owned(),
                 },
                 MobileAntiFraudWarningView {
                     step: 3,
-                    title: "隐私与资金警示 2/4：验证码与支付画面完全暴露".to_owned(),
+                    title: "隐私与资金警示 2/3：验证码与支付画面完全暴露".to_owned(),
                     body: "开启手机被控后，远端不仅会实时看到您屏幕上的全部内容（包括短信验证码、微信/支付宝聊天、银行卡号与支付界面），还能直接代您点击、滑动、输入并操作手机内的任何应用，存在极高的资金被盗刷与隐私泄露风险。".to_owned(),
                 },
                 MobileAntiFraudWarningView {
                     step: 5,
-                    title: "账号归属铁律 3/4：严禁登录他人账号或扫码代登".to_owned(),
+                    title: "账号归属铁律 3/3：严禁登录他人账号或扫码代登".to_owned(),
                     body: "KuKu 官方手机端被控仅限登录您本人的 KuKu 账号自控名下设备，严禁跨账号协助！切勿在手机上登录陌生人提供的任何 KuKu 账号、扫描他人发来的登录二维码，或将您的账号密码/验证码告知他人——一旦登录对方账号，对方将立刻接管您的手机。".to_owned(),
-                },
-                MobileAntiFraudWarningView {
-                    step: 7,
-                    title: "独立环境与责任警示 4/4：严禁在语音指导下开启".to_owned(),
-                    body: "开启前请立即核对周围与通话状态：您必须完全处于本人独立操作状态，未接通任何陌生电话、语音连麦、会议通话或聊天指导。凡通过语音一步步教您点击确认的行为均属诈骗操控；若执意在他人诱导下开启被控，相关隐私与财产损失后果须自行承担。".to_owned(),
                 },
             ];
             let quizzes = vec![
@@ -341,17 +333,6 @@ fn build_warnings_and_quiz_templates(
                         "只要对方说只是帮我办业务或领补贴，借用对方账号登录几分钟没关系",
                     ],
                 },
-                QuizTemplate {
-                    step: 8,
-                    paired_warning_step: 7,
-                    question: "如果此刻正有人通过电话、微信语音或会议软件一步步教您点击本弹窗开启手机被控，您应当如何处理？",
-                    correct: "立即中止开启流程并挂断通话，绝不在任何人语音指导下开启手机被控",
-                    distractors: [
-                        "继续按对方语音提示完成所有确认，等业务办完再手动关闭被控",
-                        "把语音通话切到免提放在一旁，继续完成确认弹窗即可",
-                        "只要对方还没让我直接输入转账密码，听从指导开启被控就是安全的",
-                    ],
-                },
             ];
             (warnings, quizzes)
         }
@@ -359,23 +340,18 @@ fn build_warnings_and_quiz_templates(
             let warnings = vec![
                 MobileAntiFraudWarningView {
                     step: 1,
-                    title: "防詐騙警鐘 1/4：冒充官方與公檢法必是詐騙".to_owned(),
+                    title: "防詐騙警鐘 1/3：冒充官方與公檢法必是詐騙".to_owned(),
                     body: "任何自稱公檢法、電商/航空/物流客服退賠、取消「百萬保障」或免密扣款、貸款徵信修復、或主管親友，誘導您安裝遠控軟體、開啟螢幕分享或手機被控的行為，100% 屬於電信網路詐騙！官方機構與正規客服絕不會索要手機螢幕控制權。".to_owned(),
                 },
                 MobileAntiFraudWarningView {
                     step: 3,
-                    title: "隱私與資金警示 2/4：驗證碼與支付畫面完全暴露".to_owned(),
+                    title: "隱私與資金警示 2/3：驗證碼與支付畫面完全暴露".to_owned(),
                     body: "開啟手機被控後，遠端不僅會即時看到您螢幕上的全部內容（包括簡訊驗證碼、通訊軟體對話、銀行卡號與支付介面），還能直接代您點擊、滑動、輸入並操作手機內的任何應用程式，存在極高的資金遭盜刷與隱私外洩風險。".to_owned(),
                 },
                 MobileAntiFraudWarningView {
                     step: 5,
-                    title: "帳號歸屬鐵律 3/4：嚴禁登入他人帳號或掃碼代登".to_owned(),
+                    title: "帳號歸屬鐵律 3/3：嚴禁登入他人帳號或掃碼代登".to_owned(),
                     body: "KuKu 官方手機端被控僅限登入您本人的 KuKu 帳號自控名下裝置，嚴禁跨帳號協助！切勿在手機上登入陌生人提供的任何 KuKu 帳號、掃描他人傳來的登入 QR Code，或將您的帳號密碼/驗證碼告知他人——一旦登入對方帳號，對方將立刻接管您的手機。".to_owned(),
-                },
-                MobileAntiFraudWarningView {
-                    step: 7,
-                    title: "獨立環境與責任警示 4/4：嚴禁在語音指導下開啟".to_owned(),
-                    body: "開啟前請立即核對周遭與通話狀態：您必須完全處於本人獨立操作狀態，未接通任何陌生電話、語音通話、視訊會議或訊息指導。凡透過語音一步步教您點擊確認的行為均屬詐騙操控；若執意在他人誘導下開啟被控，相關隱私與財產損失後果須自行承擔。".to_owned(),
                 },
             ];
             let quizzes = vec![
@@ -412,17 +388,6 @@ fn build_warnings_and_quiz_templates(
                         "只要對方說只是幫我辦業務或領補助，借用對方帳號登入幾分鐘沒關係",
                     ],
                 },
-                QuizTemplate {
-                    step: 8,
-                    paired_warning_step: 7,
-                    question: "如果此刻正有人透過電話、語音通話或會議軟體一步步教您點擊本視窗開啟手機被控，您應當如何處理？",
-                    correct: "立即中止開啟流程並掛斷通話，絕不在任何人語音指導下開啟手機被控",
-                    distractors: [
-                        "繼續按對方語音提示完成所有確認，等業務辦完再手動關閉被控",
-                        "把語音通話切到擴音放在一旁，繼續完成確認視窗即可",
-                        "只要對方還沒讓我直接輸入轉帳密碼，聽從指導開啟被控就是安全的",
-                    ],
-                },
             ];
             (warnings, quizzes)
         }
@@ -430,23 +395,18 @@ fn build_warnings_and_quiz_templates(
             let warnings = vec![
                 MobileAntiFraudWarningView {
                     step: 1,
-                    title: "Scam Alert 1/4: Official & Police Impersonation".to_owned(),
+                    title: "Scam Alert 1/3: Official & Police Impersonation".to_owned(),
                     body: "Anyone claiming to be police, customer support refunds, insurance cancellation, loan/credit agents, or colleagues asking you to install remote tools, share your screen, or enable mobile remote control is 100% a telecom scam! Legitimate officials never ask for screen control.".to_owned(),
                 },
                 MobileAntiFraudWarningView {
                     step: 3,
-                    title: "Privacy & Financial Risk 2/4: Full Screen & Input Exposure".to_owned(),
+                    title: "Privacy & Financial Risk 2/3: Full Screen & Input Exposure".to_owned(),
                     body: "Once mobile hosting is active, the remote controller can view everything on your screen in real time—including SMS OTP codes, private chats, card numbers, and payment apps—and can tap, swipe, and operate any app on your behalf.".to_owned(),
                 },
                 MobileAntiFraudWarningView {
                     step: 5,
-                    title: "Account Ownership Rule 3/4: Never Sign Into Another Account".to_owned(),
+                    title: "Account Ownership Rule 3/3: Never Sign Into Another Account".to_owned(),
                     body: "Official KuKu mobile hosting only permits controlling your own device under your own KuKu account. Cross-account assistance is disabled! Never sign into any KuKu account provided by someone else, scan their login QR code, or share your password or OTP.".to_owned(),
-                },
-                MobileAntiFraudWarningView {
-                    step: 7,
-                    title: "Independent Action 4/4: No Voice Coaching & Liability".to_owned(),
-                    body: "Check your surroundings and active calls now: you must be acting completely alone with no phone call, voice chat, or online meeting coaching you step-by-step. Anyone guiding you through these prompts is running a scam, and you bear full responsibility if you proceed under coaching.".to_owned(),
                 },
             ];
             let quizzes = vec![
@@ -481,17 +441,6 @@ fn build_warnings_and_quiz_templates(
                         "Sign into a temporary KuKu account sent by 'tech support' for troubleshooting",
                         "Send my KuKu password to someone else and change it after they finish",
                         "Borrow a stranger's KuKu account for a few minutes to claim a subsidy",
-                    ],
-                },
-                QuizTemplate {
-                    step: 8,
-                    paired_warning_step: 7,
-                    question: "If someone is currently on a call, voice chat, or meeting guiding you through tapping these confirmation prompts, what must you do?",
-                    correct: "Abort immediately and hang up; never enable mobile hosting under anyone's voice guidance",
-                    distractors: [
-                        "Keep following their voice steps and turn off hosting once the task finishes",
-                        "Put the voice call on speaker and finish the confirmation dialog anyway",
-                        "Continue as long as they haven't asked me to type my bank transfer PIN yet",
                     ],
                 },
             ];
@@ -636,7 +585,7 @@ pub fn submit_quiz(
         );
     }
     if state.current_step != step
-        || !matches!(step, 2 | 4 | 6 | 8)
+        || !matches!(step, 2 | 4 | 6)
         || state.quiz_passed_step.is_some()
     {
         *slot = None;
@@ -660,6 +609,27 @@ pub fn submit_quiz(
     }
 
     let elapsed = state.step_started_at.elapsed();
+    if step == MOBILE_ANTIFRAUD_TOTAL_STEPS {
+        state.quiz_passed_step = Some(step);
+        if elapsed >= std::time::Duration::from_secs(MOBILE_ANTIFRAUD_MIN_STEP_ELAPSED_SECS) {
+            return Ok(MobileAntiFraudQuizSubmitView {
+                passed: true,
+                advanced: true,
+                next_step: step,
+                remaining_seconds: 0,
+            });
+        }
+        let remaining_seconds = MOBILE_ANTIFRAUD_STAGE_SECONDS
+            .saturating_sub(elapsed.as_secs() as u32)
+            .max(1);
+        return Ok(MobileAntiFraudQuizSubmitView {
+            passed: true,
+            advanced: false,
+            next_step: step,
+            remaining_seconds,
+        });
+    }
+
     if elapsed >= std::time::Duration::from_secs(MOBILE_ANTIFRAUD_MIN_STEP_ELAPSED_SECS) {
         state.current_step = step + 1;
         state.quiz_passed_step = None;
@@ -687,10 +657,10 @@ pub fn submit_quiz(
 pub fn verify_and_consume(
     slot: &mut Option<MobileHostAntiFraudChallengeState>,
     challenge_id: Option<&str>,
-    declaration: Option<&str>,
+    _declaration: Option<&str>,
 ) -> Result<(), String> {
     let stored = slot.take().ok_or_else(|| {
-        "MOBILE_ANTIFRAUD_CHALLENGE_REQUIRED: 请完整完成 9 步反诈警示、答题并输入确认声明后再开启手机端被控"
+        "MOBILE_ANTIFRAUD_CHALLENGE_REQUIRED: 请完整完成 6 步反诈警示与安全答题后再开启手机端被控"
             .to_owned()
     })?;
     let given_id = challenge_id.map(str::trim).unwrap_or("");
@@ -700,9 +670,11 @@ pub fn verify_and_consume(
                 .into(),
         );
     }
-    if stored.current_step != MOBILE_ANTIFRAUD_TOTAL_STEPS {
+    if stored.current_step != MOBILE_ANTIFRAUD_TOTAL_STEPS
+        || stored.quiz_passed_step != Some(MOBILE_ANTIFRAUD_TOTAL_STEPS)
+    {
         return Err(
-            "MOBILE_ANTIFRAUD_STEP_INVALID: 9 步反诈确认流程尚未全部完成，请从第 1 步重新开始"
+            "MOBILE_ANTIFRAUD_STEP_INVALID: 6 步反诈确认流程尚未全部完成，请从第 1 步重新开始"
                 .into(),
         );
     }
@@ -712,14 +684,7 @@ pub fn verify_and_consume(
             < std::time::Duration::from_secs(MOBILE_ANTIFRAUD_MIN_TOTAL_ELAPSED_SECS)
     {
         return Err(
-            "MOBILE_ANTIFRAUD_TIMER_INCOMPLETE: 9 步 15 秒反诈阅读倒计时尚未全部完成，请从第 1 步重新开始"
-                .into(),
-        );
-    }
-    let given_decl = declaration.map(str::trim).unwrap_or("");
-    if !mobile_antifraud_declaration_matches(given_decl, &stored.required_phrase) {
-        return Err(
-            "MOBILE_ANTIFRAUD_DECLARATION_MISMATCH: 第 9 步确认声明字词或标点符号与要求不一致（仅限一次输入机会），请从第 1 步重新开始"
+            "MOBILE_ANTIFRAUD_TIMER_INCOMPLETE: 6 步 15 秒反诈阅读与答题倒计时尚未全部完成，请从第 1 步重新开始"
                 .into(),
         );
     }
@@ -769,20 +734,20 @@ mod tests {
     }
 
     #[test]
-    fn challenge_creates_4_warnings_and_4_shuffled_quizzes_without_leaking_answers() {
+    fn challenge_creates_3_warnings_and_3_shuffled_quizzes_without_leaking_answers() {
         let (state, view) = create_challenge("android", Some("zh-CN"), true);
-        assert_eq!(view.total_stages, 9);
+        assert_eq!(view.total_stages, 6);
         assert_eq!(view.stage_seconds, 15);
-        assert_eq!(view.warnings.len(), 4);
-        assert_eq!(view.quizzes.len(), 4);
-        assert_eq!(state.quizzes.len(), 4);
+        assert_eq!(view.warnings.len(), 3);
+        assert_eq!(view.quizzes.len(), 3);
+        assert_eq!(state.quizzes.len(), 3);
         assert_eq!(
             view.warnings.iter().map(|w| w.step).collect::<Vec<_>>(),
-            vec![1, 3, 5, 7]
+            vec![1, 3, 5]
         );
         assert_eq!(
             view.quizzes.iter().map(|q| q.step).collect::<Vec<_>>(),
-            vec![2, 4, 6, 8]
+            vec![2, 4, 6]
         );
         for (q, sec) in view.quizzes.iter().zip(state.quizzes.iter()) {
             assert_eq!(q.options.len(), 4);
@@ -825,13 +790,12 @@ mod tests {
     }
 
     #[test]
-    fn early_right_quiz_answer_locks_until_timer_then_advances_and_step9_is_one_shot() {
+    fn early_right_quiz_answer_locks_until_timer_then_completes_on_step6() {
         let (state, view) = create_challenge("ios", Some("zh-CN"), true);
         let cid = view.challenge_id.clone();
-        let required_phrase = view.required_phrase.clone();
         let mut slot = Some(state);
 
-        for step in 1..=8u8 {
+        for step in 1..=5u8 {
             if step % 2 == 1 {
                 // Early advance fails without destroying
                 let early = advance_step(&mut slot, &cid, step).unwrap_err();
@@ -858,7 +822,6 @@ mod tests {
                 assert!(!res.advanced);
                 assert!(res.remaining_seconds >= 1);
 
-                // Second quiz submission on same step fails and destroys if attempted
                 assert!(advance_step(&mut slot, &cid, step)
                     .unwrap_err()
                     .contains("MOBILE_ANTIFRAUD_TIMER_INCOMPLETE"));
@@ -871,29 +834,34 @@ mod tests {
             }
         }
 
-        // Now at step 9, backdate step_started_at and issued_at (>132s)
-        slot.as_mut().unwrap().step_started_at = Instant::now() - Duration::from_secs(16);
-        slot.as_mut().unwrap().issued_at = Instant::now() - Duration::from_secs(136);
+        // Step 6 (final quiz): answer early -> locked waiting, current_step stays 6
+        let step6_correct = slot
+            .as_ref()
+            .unwrap()
+            .quizzes
+            .iter()
+            .find(|s| s.step == 6)
+            .unwrap()
+            .correct_option_id
+            .clone();
+        let res6 = submit_quiz(&mut slot, &cid, 6, &step6_correct).expect("step 6 right early");
+        assert!(res6.passed);
+        assert!(!res6.advanced);
+        assert_eq!(res6.next_step, 6);
+        assert_eq!(slot.as_ref().unwrap().current_step, 6);
+        assert_eq!(slot.as_ref().unwrap().quiz_passed_step, Some(6));
 
-        // One-shot failure (missing exclamation mark) destroys state immediately
-        let mut wrong_slot = slot.clone();
-        let err = verify_and_consume(
-            &mut wrong_slot,
-            Some(&cid),
-            Some(&required_phrase.replace('！', "")),
-        )
-        .unwrap_err();
-        assert!(err.contains("MOBILE_ANTIFRAUD_DECLARATION_MISMATCH"));
-        assert!(wrong_slot.is_none());
-        // Cannot retry with correct text
-        assert!(verify_and_consume(&mut wrong_slot, Some(&cid), Some(&required_phrase))
+        // Early verify_and_consume before 14s / 84s fails TIMER_INCOMPLETE
+        let mut early_slot = slot.clone();
+        assert!(verify_and_consume(&mut early_slot, Some(&cid), None)
             .unwrap_err()
-            .contains("MOBILE_ANTIFRAUD_CHALLENGE_REQUIRED"));
+            .contains("MOBILE_ANTIFRAUD_TIMER_INCOMPLETE"));
 
-        // Exact match succeeds once
-        assert!(verify_and_consume(&mut slot, Some(&cid), Some(&required_phrase)).is_ok());
-        // Replay rejected
-        assert!(verify_and_consume(&mut slot, Some(&cid), Some(&required_phrase)).is_err());
+        // Backdate step_started_at (>=15s) and issued_at (>=86s): succeeds once, replay rejected
+        slot.as_mut().unwrap().step_started_at = Instant::now() - Duration::from_secs(16);
+        slot.as_mut().unwrap().issued_at = Instant::now() - Duration::from_secs(86);
+        assert!(verify_and_consume(&mut slot, Some(&cid), None).is_ok());
+        assert!(verify_and_consume(&mut slot, Some(&cid), None).is_err());
     }
 
     #[test]
@@ -953,8 +921,8 @@ mod tests {
             assert!(!mobile_antifraud_declaration_matches(&half, &zh_tw));
         }
         let (_state, view) = create_challenge("android", Some("zh-Hant-HK"), true);
-        assert_eq!(view.warnings.len(), 4);
-        assert_eq!(view.quizzes.len(), 4);
+        assert_eq!(view.warnings.len(), 3);
+        assert_eq!(view.quizzes.len(), 3);
         assert!(view.warnings[0].title.contains("詐騙"));
         assert!(view.required_phrase.contains("確認"));
     }

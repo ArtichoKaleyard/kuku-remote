@@ -551,7 +551,18 @@ impl KuKuLiteApp {
             }
             LiteMsg::LinuxPrelogin(Err(err)) => self.state.toast(err, true),
             #[cfg(feature = "cloud")]
-            LiteMsg::UpdateCheck(Ok(chk)) => self.state.update_check = Some(chk),
+            LiteMsg::UpdateCheck(Ok(chk)) => {
+                if !chk.has_update
+                    && state::is_update_version_skipped(
+                        &chk.current_version,
+                        self.state.skipped_update_version.as_deref(),
+                    )
+                {
+                    state::clear_skipped_update_version(&self.state.backend.data_dir);
+                    self.state.skipped_update_version = None;
+                }
+                self.state.update_check = Some(chk);
+            }
             #[cfg(feature = "cloud")]
             LiteMsg::UpdateCheck(Err(err)) => self.state.toast(err, true),
             LiteMsg::UpdateProgress(ev) => self.state.update_progress = Some(ev),

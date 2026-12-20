@@ -4339,7 +4339,7 @@ impl KrpRemoteClient {
                                     cli_bh.udp_active.store(false, Ordering::Relaxed);
                                     cli_bh.set_all_stores_striped_tcp_mode(multi_lane_relay);
                                     cli_bh.clear_all_stores_reasm_inflight();
-                                    let _ = cli_bh.request_keyframe_with_loss_hint();
+                                    cli_bh.send_reliable_udp_demotion_signal();
                                     let host_ver =
                                         cli_bh.host_app_version.as_deref().unwrap_or("unknown");
                                     kuku_proto::record_diag(
@@ -4711,7 +4711,13 @@ impl KrpRemoteClient {
                         crate::udp_fast::UDP_PKT_VIDEO_FRAG
                         | crate::udp_fast::UDP_PKT_VIDEO_RTX
                         | crate::udp_fast::UDP_PKT_VIDEO_FEC_PARITY => {
-                            if is_udp_video_demoted_at(demoted_until, cur_mono_ms) {
+                            if is_udp_video_demoted_at(demoted_until, cur_mono_ms)
+                                && is_reliable_stream_video_active(
+                                    cur_mono_ms,
+                                    cli_udp.last_udp_video_rx_ms.load(Ordering::Relaxed),
+                                    cli_udp.last_tcp_video_rx_ms.load(Ordering::Relaxed),
+                                )
+                            {
                                 if reasm.has_inflight() {
                                     reasm.reset();
                                     cli_udp.frames.set_reasm_oldest_inflight_seq(0);
@@ -5284,9 +5290,12 @@ impl KrpRemoteClient {
                                     return;
                                 }
                                 if let Ok(ext_pkt) = kuku_proto::KrpBinaryExtPacket::decode(bin) {
-                                    let is_tile = ext_pkt.ext_id
+                                    let is_tile = (ext_pkt.ext_id
                                         == kuku_proto::EXT_ID_GFX_TILE_PATCH_BATCH_V1
-                                        && ext_pkt.payload.len() >= 14;
+                                        && ext_pkt.payload.len() >= 14)
+                                        || (ext_pkt.ext_id
+                                            == kuku_proto::EXT_ID_GFX_TILE_PATCH_BATCH_V2
+                                            && ext_pkt.payload.len() >= 20);
                                     let is_cursor = ext_pkt.ext_id
                                         == kuku_proto::EXT_ID_GFX_CURSOR_BITMAP_V1
                                         && ext_pkt.payload.len() >= 20;
@@ -6431,6 +6440,45 @@ impl KrpRemoteClient {
         self.request_keyframe_with_flags(VIDEO_ACK_FLAG_UDP_LOSS_HINT)
     }
 
+    fn send_reliable_udp_demotion_signal(self: &Arc<Self>) {
+        if !self.is_connected() {
+            return;
+        }
+        let tcp_rx_at_demote = self.tcp_video_frames_rx.load(Ordering::Relaxed);
+        let flags = VIDEO_ACK_FLAG_REQUEST_KEYFRAME
+            | VIDEO_ACK_FLAG_UDP_LOSS_HINT
+            | kuku_proto::VIDEO_ACK_FLAG_DEMOTE_UDP;
+        let send_once = move |cli: &Self| {
+            if !cli.is_connected() {
+                return;
+            }
+            let now_ms = cli.session_started_at.elapsed().as_millis().max(1) as u64;
+            cli.last_keyframe_req_ms.store(now_ms, Ordering::Relaxed);
+            let ack = VideoFrameAck {
+                acked_seq: cli.frames.last_delivered_h264_seq(),
+                flags,
+                render_delay_ms: 0,
+                ..Default::default()
+            };
+            let _ = cli.high_tx.send(OutboundItem::Binary(ack.encode().to_vec()));
+        };
+        send_once(self);
+        // Send up to 3 follow-up reliable demotion ACKs spaced 45ms apart so legacy hosts that
+        // do not yet recognize `VIDEO_ACK_FLAG_DEMOTE_UDP` still hit their strike threshold quickly.
+        let cli = Arc::clone(self);
+        tokio::spawn(async move {
+            for _ in 0..3u8 {
+                tokio::time::sleep(Duration::from_millis(45)).await;
+                if !cli.is_connected()
+                    || cli.tcp_video_frames_rx.load(Ordering::Relaxed) > tcp_rx_at_demote
+                {
+                    break;
+                }
+                send_once(&cli);
+            }
+        });
+    }
+
     fn request_keyframe_with_flags(&self, extra_flags: u8) -> Result<(), String> {
         if !self.is_connected() {
             return Err("remote peer disconnected".into());
@@ -7185,6 +7233,7 @@ impl KrpRemoteClient {
                     request_idr,
                     max_patch_kbps: max_patch_kbps.unwrap_or(12_000),
                     allow_pure_tile_lite,
+                    accepts_tile_batch_v2: true,
                 },
                 6,
             )

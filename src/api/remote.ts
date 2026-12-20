@@ -1400,6 +1400,31 @@ export const remoteApi = {
     return typeof document !== "undefined" ? Boolean(document.fullscreenElement) : false;
   },
 
+  async getWindowNotchGeometry(): Promise<{
+    top_inset_px: number;
+    notch_left_px: number;
+    notch_right_px: number;
+  }> {
+    const empty = { top_inset_px: 0, notch_left_px: 0, notch_right_px: 0 };
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      try {
+        const res = await invoke<{
+          top_inset_px?: number;
+          notch_left_px?: number;
+          notch_right_px?: number;
+        }>("get_window_notch_geometry");
+        return {
+          top_inset_px: Number.isFinite(res?.top_inset_px) ? Number(res.top_inset_px) : 0,
+          notch_left_px: Number.isFinite(res?.notch_left_px) ? Number(res.notch_left_px) : 0,
+          notch_right_px: Number.isFinite(res?.notch_right_px) ? Number(res.notch_right_px) : 0,
+        };
+      } catch {
+        return empty;
+      }
+    }
+    return empty;
+  },
+
   async setWindowFullscreen(fullscreen: boolean): Promise<boolean> {
     if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
       try {
@@ -3037,6 +3062,20 @@ export const remoteApi = {
     });
   },
 
+  async addStageWindowTab(
+    hostId: string,
+    targetId: string,
+    title?: string
+  ): Promise<StageWindowTabsPayload> {
+    if (!hasNativeRuntime()) {
+      return emptyWebStageWindowTabsPayload();
+    }
+    return invoke<StageWindowTabsPayload>("add_stage_window_tab", {
+      hostId,
+      targetId,
+      title: title ?? null,
+    });
+  },
   async updateStageWindowTabTarget(
     hostId: string,
     targetId: string,

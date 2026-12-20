@@ -1005,6 +1005,26 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
         self.latest_h264_frame(target_id, after_seq)
             .map(|(w, h, s, rot, k, b)| (VideoFrameCodec::H264AnnexB, w, h, s, rot, k, b))
     }
+    /// Optional codec-tagged pre-encoded hardware frame paired with a zero-readback OS dirty-tile
+    /// bitmap `(grid_cols, packed_row_aligned_mask)` when available (e.g. macOS `ScreenCaptureKit`).
+    #[allow(clippy::type_complexity)]
+    fn latest_video_frame_with_dirty_mask(
+        &self,
+        target_id: &str,
+        after_seq: u32,
+    ) -> Option<(
+        VideoFrameCodec,
+        u32,
+        u32,
+        u32,
+        u16,
+        bool,
+        Arc<Vec<u8>>,
+        Option<(u8, Vec<u8>)>,
+    )> {
+        self.latest_video_frame(target_id, after_seq)
+            .map(|(c, w, h, s, r, k, b)| (c, w, h, s, r, k, b, None))
+    }
     /// Optional real-time desktop cursor shape for `OP_CURSOR_SHAPE_SYNC` (`0x08`).
     fn latest_cursor_shape(&self, _target_id: &str) -> Option<CursorShapeSync> {
         None
@@ -3501,7 +3521,20 @@ fn process_inbound_video_ack(
         }
     }
     let mut triggered_demote = false;
-    if ack.requests_keyframe() && ack.has_udp_loss_hint() {
+    let explicit_client_demote = ack.requests_udp_demote();
+    if explicit_client_demote {
+        udp_loss_pli_window.1 = 0;
+        any_udp_frame_acked.store(false, std::sync::atomic::Ordering::Relaxed);
+        first_udp_sent_seq.store(0, std::sync::atomic::Ordering::Relaxed);
+        let next_strikes = saturating_inc_atomic_u8(udp_demote_strikes);
+        let cooldown = host_udp_demote_cooldown(next_strikes, 20);
+        let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo {
+            duration: Some(cooldown),
+        });
+        last_loss_pli_dedup.reset();
+        relay_udp_qos_health.reset();
+        triggered_demote = true;
+    } else if ack.requests_keyframe() && ack.has_udp_loss_hint() {
         relay_udp_qos_health.healthy_since = None;
         let is_dup = last_loss_pli_dedup.check_and_record(from_tcp, now_ack);
         if !is_dup {
@@ -3593,6 +3626,39 @@ enum ServerCtrlOutbound {
     Audio(Arc<Vec<u8>>),
     Pong(Vec<u8>),
     Close,
+}
+
+#[derive(Default)]
+struct PreemptibleTilePatchSlot {
+    pending: std::sync::Mutex<Option<(u32, Vec<u8>)>>,
+    notify: tokio::sync::Notify,
+}
+
+impl PreemptibleTilePatchSlot {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.pending.lock().map(|g| g.is_none()).unwrap_or(true)
+    }
+
+    #[inline]
+    fn store(&self, ref_seq: u32, payload: Vec<u8>) {
+        if let Ok(mut g) = self.pending.lock() {
+            *g = Some((ref_seq, payload));
+        }
+        self.notify.notify_one();
+    }
+
+    #[inline]
+    fn take(&self) -> Option<(u32, Vec<u8>)> {
+        self.pending.lock().ok().and_then(|mut g| g.take())
+    }
+
+    #[inline]
+    fn clear(&self) {
+        if let Ok(mut g) = self.pending.lock() {
+            *g = None;
+        }
+    }
 }
 
 struct ServerVideoOutbound {
@@ -6428,6 +6494,7 @@ async fn serve_krp_ws_stream(
         pending_motion_mask: Option<(u32, crate::gfx_hybrid::OwnedHybridVideoPrefix)>,
         last_cursor_bitmap_hash: Option<u64>,
         scaled_rgba_scratch: Vec<u8>,
+        use_batch_v2: bool,
     }
     let mut hybrid_gfx_state: Option<SessionHybridGfxState> = None;
     let link_profile = if is_self_hosted_relay {
@@ -6492,6 +6559,8 @@ async fn serve_krp_ws_stream(
     //   eliminating per-lane backlog while multiplying WAN/Relay BDP throughput 3–4×!
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ServerCtrlOutbound>();
     let (video_tx, mut video_rx) = mpsc::channel::<ServerVideoOutbound>(4);
+    let tile_patch_slot = Arc::new(PreemptibleTilePatchSlot::default());
+    let writer_tile_patch_slot = Arc::clone(&tile_patch_slot);
     let (primary_lane_tx, primary_lane_rx) = mpsc::channel::<(u32, Arc<Vec<u8>>)>(1);
     let (media_pool_tx, media_pool_rx) = mpsc::channel::<(u32, Arc<Vec<u8>>)>(8);
     let shared_media_rx: SharedEncodedMediaRx = Arc::new(SharedMediaPool {
@@ -6566,6 +6635,7 @@ async fn serve_krp_ws_stream(
                 DemoteUnackedUdp,
                 TcpKeepWarm,
                 IncomingVideo(ServerVideoOutbound),
+                PreemptibleTilePatch(Vec<u8>),
                 Exit,
             }
             let now_wall = Instant::now();
@@ -6586,9 +6656,7 @@ async fn serve_krp_ws_stream(
                 {
                     first_udp_sent_at
                         .map(|t0| tokio::time::Instant::from_std(t0 + Duration::from_millis(2000)))
-                } else if is_tcp_control
-                    && writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
-                {
+                } else if writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed) {
                     rolling_udp_unacked.and_then(|(t0, _, frames)| {
                         (frames >= 3).then(|| {
                             tokio::time::Instant::from_std(t0 + Duration::from_millis(2500))
@@ -6608,25 +6676,39 @@ async fn serve_krp_ws_stream(
                 && !udp_video_still_active;
             let keepwarm_dl =
                 tokio::time::Instant::from_std(last_tcp_write_at + Duration::from_millis(140));
-            let action = tokio::select! {
-                biased;
-                ctrl = ctrl_rx.recv() => match ctrl {
-                    Some(c) => WriterAction::Ctrl(c),
-                    None => WriterAction::Exit,
-                },
-                _ = tokio::time::sleep_until(video_ready_at), if pending_video.is_some() => {
-                    WriterAction::WritePendingVideo
-                },
-                _ = tokio::time::sleep_until(udp_unacked_dl), if has_udp_unacked_dl => {
-                    WriterAction::DemoteUnackedUdp
-                },
-                _ = tokio::time::sleep_until(keepwarm_dl), if keepwarm_active => {
-                    WriterAction::TcpKeepWarm
-                },
-                vid = video_rx.recv(), if pending_video.is_none() => match vid {
-                    Some(v) => WriterAction::IncomingVideo(v),
-                    None => WriterAction::Exit,
-                },
+            let action = if pending_video.is_none()
+                && ctrl_rx.is_empty()
+                && video_rx.is_empty()
+                && let Some((_, bin)) = writer_tile_patch_slot.take()
+            {
+                WriterAction::PreemptibleTilePatch(bin)
+            } else {
+                tokio::select! {
+                    biased;
+                    ctrl = ctrl_rx.recv() => match ctrl {
+                        Some(c) => WriterAction::Ctrl(c),
+                        None => WriterAction::Exit,
+                    },
+                    _ = tokio::time::sleep_until(video_ready_at), if pending_video.is_some() => {
+                        WriterAction::WritePendingVideo
+                    },
+                    _ = tokio::time::sleep_until(udp_unacked_dl), if has_udp_unacked_dl => {
+                        WriterAction::DemoteUnackedUdp
+                    },
+                    vid = video_rx.recv(), if pending_video.is_none() => match vid {
+                        Some(v) => WriterAction::IncomingVideo(v),
+                        None => WriterAction::Exit,
+                    },
+                    _ = writer_tile_patch_slot.notify.notified(), if pending_video.is_none() => {
+                        match writer_tile_patch_slot.take() {
+                            Some((_, bin)) => WriterAction::PreemptibleTilePatch(bin),
+                            None => continue,
+                        }
+                    },
+                    _ = tokio::time::sleep_until(keepwarm_dl), if keepwarm_active => {
+                        WriterAction::TcpKeepWarm
+                    },
+                }
             };
             match action {
                 WriterAction::Ctrl(ServerCtrlOutbound::EnableE2ee {
@@ -6730,7 +6812,8 @@ async fn serve_krp_ws_stream(
                     }
                     last_tcp_write_at = Instant::now();
                 }
-                WriterAction::Ctrl(ServerCtrlOutbound::Binary(bin)) => {
+                WriterAction::Ctrl(ServerCtrlOutbound::Binary(bin))
+                | WriterAction::PreemptibleTilePatch(bin) => {
                     let send_res = if let Some(ref mut cipher) = active_tx_cipher {
                         if !cipher.is_relay_locked()
                             && crate::e2ee::is_direct_bulk_media_binary(&bin)
@@ -6851,8 +6934,7 @@ async fn serve_krp_ws_stream(
                             &writer_autonomous_demote_kf,
                             "host UDP video unacked",
                         );
-                    } else if is_tcp_control
-                        && writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
+                    } else if writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
                         && rolling_udp_unacked.is_some_and(|(t0, armed_ack_ms, frames)| {
                             frames >= 3
                                 && cur_ack_ms_in == armed_ack_ms
@@ -6891,7 +6973,6 @@ async fn serve_krp_ws_stream(
                         && u16::from_le_bytes([v.payload[4], v.payload[5]]) == 0;
                     if sent_over_udp
                         && is_primary_slot
-                        && is_tcp_control
                         && writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
                     {
                         match rolling_udp_unacked {
@@ -7046,8 +7127,7 @@ async fn serve_krp_ws_stream(
                                 "host static-screen UDP video unacked timer",
                             );
                         }
-                    } else if is_tcp_control
-                        && udp_video_demotion.is_udp_allowed(now)
+                    } else if udp_video_demotion.is_udp_allowed(now)
                         && active_udp_handle.as_ref().is_some_and(|uh| uh.is_active())
                         && rolling_udp_unacked.is_some_and(|(t0, armed_ack_ms, frames)| {
                             frames >= 3
@@ -7092,8 +7172,7 @@ async fn serve_krp_ws_stream(
                                 &writer_autonomous_demote_kf,
                                 "host UDP video unacked",
                             );
-                        } else if is_tcp_control
-                            && writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
+                        } else if writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
                             && rolling_udp_unacked.is_some_and(|(t0, armed_ack_ms, frames)| {
                                 frames >= 3
                                     && cur_ack_ms_p == armed_ack_ms
@@ -7130,7 +7209,6 @@ async fn serve_krp_ws_stream(
                             && u16::from_le_bytes([shared_payload[4], shared_payload[5]]) == 0;
                         if sent_over_udp
                             && is_primary_slot
-                            && is_tcp_control
                             && writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
                         {
                             match rolling_udp_unacked {
@@ -7978,6 +8056,14 @@ async fn serve_krp_ws_stream(
                             .and_then(|n| n.as_u64())
                             .map(|n| n as u32)
                     });
+                    let requested_accepts_tile_batch_v2 = parsed_meta.as_ref().and_then(|v| {
+                        if v.get("method").and_then(|m| m.as_str())? != "set_hybrid_gfx_mode" {
+                            return None;
+                        }
+                        v.get("params")
+                            .and_then(|p| p.get("accepts_tile_batch_v2"))
+                            .and_then(|b| b.as_bool())
+                    });
                     let prev_sub = subscribed_target.clone();
                     let prev_h264 = client_accepts_h264;
                     let prev_hevc = client_accepts_hevc;
@@ -8143,6 +8229,7 @@ async fn serve_krp_ws_stream(
                         if let Some(ref mut hg) = hybrid_gfx_state
                             && subscribed_target.as_deref() != Some(hg.target_id.as_str())
                         {
+                            tile_patch_slot.clear();
                             hg.scheduler.on_privacy_blackout();
                             hybrid_gfx_state = None;
                         }
@@ -8184,21 +8271,32 @@ async fn serve_krp_ws_stream(
                                     {
                                         existing.max_patch_kbps = kbps;
                                         existing.scheduler.set_tuning(existing.idle_delay_ms, kbps);
+                                        if let Some(v2) = requested_accepts_tile_batch_v2 {
+                                            existing.use_batch_v2 = v2;
+                                            existing.scheduler.set_batch_v2_enabled(v2);
+                                        }
                                     } else {
+                                        tile_patch_slot.clear();
                                         let was_pure_tile_lite = hybrid_gfx_state
                                             .as_ref()
                                             .is_some_and(|h| {
                                                 h.mode
                                                     == kuku_proto::HybridGfxPipelineMode::PureTileLite
                                             });
+                                        let use_batch_v2 =
+                                            requested_accepts_tile_batch_v2.unwrap_or(false);
+                                        let mut scheduler =
+                                            crate::gfx_hybrid::HybridGfxHostScheduler::new(
+                                                default_idle_ms,
+                                                kbps,
+                                            );
+                                        scheduler.set_batch_v2_enabled(use_batch_v2);
                                         hybrid_gfx_state = Some(SessionHybridGfxState {
                                             target_id: target_id.clone(),
                                             mode: *active_pipeline,
                                             max_patch_kbps: kbps,
                                             idle_delay_ms: default_idle_ms,
-                                            scheduler: crate::gfx_hybrid::HybridGfxHostScheduler::new(
-                                                default_idle_ms, kbps,
-                                            ),
+                                            scheduler,
                                             last_video_dims: (0, 0),
                                             last_video_seq: 0,
                                             last_video_cap_seq: 0,
@@ -8211,6 +8309,7 @@ async fn serve_krp_ws_stream(
                                             pending_motion_mask: None,
                                             last_cursor_bitmap_hash: None,
                                             scaled_rgba_scratch: Vec::new(),
+                                            use_batch_v2,
                                         });
                                         if was_pure_tile_lite
                                             && *active_pipeline
@@ -8235,6 +8334,7 @@ async fn serve_krp_ws_stream(
                                 }
                                 kuku_proto::HybridGfxPipelineMode::ClassicVideo => {
                                     if let Some(mut prev) = hybrid_gfx_state.take() {
+                                        tile_patch_slot.clear();
                                         let was_pure = prev.mode
                                             == kuku_proto::HybridGfxPipelineMode::PureTileLite;
                                         prev.scheduler.on_privacy_blackout();
@@ -8257,6 +8357,7 @@ async fn serve_krp_ws_stream(
                     if let Some(btid) = blackout_activated_tid
                         && let Some(mut prev) = hybrid_gfx_state.take()
                     {
+                        tile_patch_slot.clear();
                         let st = prev.scheduler.peek_diag_stats();
                         kuku_proto::record_diag(
                             kuku_proto::DiagLevel::Warn,
@@ -8733,7 +8834,7 @@ async fn serve_krp_ws_stream(
                             hg.last_video_dims = (rw, rh);
                             hg.last_video_seq = rseq;
                             hg.last_video_sent_ms = now_ms;
-                            match hg.scheduler.step_pure_tile_lite(
+                            match hg.scheduler.step_pure_tile_lite_packed(
                                 0,
                                 rw,
                                 rh,
@@ -8742,10 +8843,8 @@ async fn serve_krp_ws_stream(
                                 rseq,
                                 now_ms,
                             ) {
-                                Ok(Some(batch)) => {
-                                    if let Ok(ext_bytes) = batch.encode_ext_packet() {
-                                        send_ctrl!(ServerCtrlOutbound::Binary(ext_bytes));
-                                    }
+                                Ok(Some(ext_bytes)) => {
+                                    send_ctrl!(ServerCtrlOutbound::Binary(ext_bytes));
                                     last_sent_seq = rseq;
                                     cadence.on_frame_activity(true, wall_now);
                                 }
@@ -8781,7 +8880,12 @@ async fn serve_krp_ws_stream(
                             now_ms,
                         ) {
                             crate::gfx_hybrid::HybridHostStepOutcome::MicroTileBypass(batch) => {
-                                if let Ok(ext_bytes) = batch.encode_ext_packet() {
+                                if let Ok(ext_bytes) =
+                                    crate::gfx_hybrid::encode_tile_patch_batch_ext(
+                                        &batch,
+                                        hg.use_batch_v2,
+                                    )
+                                {
                                     send_ctrl!(ServerCtrlOutbound::Binary(ext_bytes));
                                 }
                                 hg.last_video_dims = (rw, rh);
@@ -8821,6 +8925,7 @@ async fn serve_krp_ws_stream(
                         .as_ref()
                         .is_some_and(|h| h.mode == kuku_proto::HybridGfxPipelineMode::PureTileLite);
                     if let Some(mut hg) = hybrid_gfx_state.take() {
+                        tile_patch_slot.clear();
                         let st = hg.scheduler.peek_diag_stats();
                         kuku_proto::record_diag(
                             kuku_proto::DiagLevel::Warn,
@@ -8894,8 +8999,8 @@ async fn serve_krp_ws_stream(
                             break;
                         }
                         let t_ring = Instant::now();
-                        let Some((hw_codec, ew, eh, s, rot, is_key, annex_b)) =
-                            backend.latest_video_frame(tid, last_sent_seq)
+                        let Some((hw_codec, ew, eh, s, rot, is_key, annex_b, native_dirty_opt)) =
+                            backend.latest_video_frame_with_dirty_mask(tid, last_sent_seq)
                         else {
                             break;
                         };
@@ -8941,25 +9046,33 @@ async fn serve_krp_ws_stream(
                                 }
                             } else if qos.is_data_saver() || target_bps < 8_000_000 {
                                 260
-                            } else if target_bps >= 12_000_000 {
-                                85
                             } else {
-                                120
+                                150
                             };
                             hg.idle_delay_ms = idle_ms;
                             hg.scheduler.set_tuning(idle_ms, hg.max_patch_kbps);
                             hg.last_video_dims = (hdr.width, hdr.height);
                             hg.last_video_seq = hdr.seq;
                             hg.last_video_sent_ms = now_ms;
-                            let prefix_opt = hg
-                                .pending_motion_mask
-                                .take()
-                                .map(|(_, p)| p)
-                                .or_else(|| {
-                                    hg.scheduler.note_motion_video_frame(
-                                        hdr.width, hdr.height, hdr.seq, now_ms,
-                                    )
-                                });
+                            let prefix_opt = if let Some((_, p)) = hg.pending_motion_mask.take() {
+                                Some(p)
+                            } else if let Some((nd_cols, ref nd_mask)) = native_dirty_opt {
+                                let (p_opt, is_full_reset) = hg
+                                    .scheduler
+                                    .note_native_dirty_video_frame(
+                                        hdr.width, hdr.height, hdr.seq, now_ms, is_key, nd_cols,
+                                        nd_mask,
+                                    );
+                                if is_full_reset {
+                                    tile_patch_slot.clear();
+                                }
+                                p_opt
+                            } else {
+                                tile_patch_slot.clear();
+                                hg.scheduler.note_motion_video_frame(
+                                    hdr.width, hdr.height, hdr.seq, now_ms,
+                                )
+                            };
                             if hg.mode == kuku_proto::HybridGfxPipelineMode::HybridGfxV1
                                 && let Some(ref p) = prefix_opt
                                 && let Ok(pkt) =
@@ -9065,10 +9178,8 @@ async fn serve_krp_ws_stream(
                                     }
                                 } else if qos.is_data_saver() || target_bps < 8_000_000 {
                                     260
-                                } else if target_bps >= 12_000_000 {
-                                    85
                                 } else {
-                                    120
+                                    150
                                 };
                                 hg.idle_delay_ms = idle_ms;
                                 hg.scheduler.set_tuning(idle_ms, hg.max_patch_kbps);
@@ -9085,12 +9196,14 @@ async fn serve_krp_ws_stream(
                                 if !is_same_cap_refinement {
                                     hg.last_video_sent_ms = now_ms;
                                 }
+                                let mut pending_micro_ext: Option<Vec<u8>> = None;
                                 let prefix_opt = if is_same_cap_refinement {
                                     hg.scheduler
                                         .build_non_sharp_only_video_mask(
                                             hdr.width, hdr.height, hdr.seq,
                                         )
                                         .or_else(|| {
+                                            tile_patch_slot.clear();
                                             hg.scheduler.note_motion_video_frame(
                                                 hdr.width, hdr.height, hdr.seq, now_ms,
                                             )
@@ -9111,25 +9224,38 @@ async fn serve_krp_ws_stream(
                                                 && (rw, rh) == (hdr.width, hdr.height)
                                                 && rseq == unit.cap_seq
                                             {
-                                                hg.scheduler.build_exact_video_mask_if_small(
-                                                    hdr.width,
-                                                    hdr.height,
-                                                    kuku_gfx::PixelFormat::Rgba8,
-                                                    &rgba,
-                                                    hdr.seq,
-                                                    now_ms,
-                                                    12,
-                                                )
+                                                if let Some((prefix, micro_opt)) = hg
+                                                    .scheduler
+                                                    .build_exact_video_mask_and_micro_patch(
+                                                        0,
+                                                        hdr.width,
+                                                        hdr.height,
+                                                        kuku_gfx::PixelFormat::Rgba8,
+                                                        &rgba,
+                                                        hdr.seq,
+                                                        now_ms,
+                                                        15,
+                                                    )
+                                                {
+                                                    pending_micro_ext = micro_opt;
+                                                    Some(prefix)
+                                                } else {
+                                                    None
+                                                }
                                             } else {
                                                 None
                                             }
                                         })
                                         .or_else(|| {
+                                            tile_patch_slot.clear();
                                             hg.scheduler.note_motion_video_frame(
                                                 hdr.width, hdr.height, hdr.seq, now_ms,
                                             )
                                         })
                                 };
+                                if let Some(micro_ext) = pending_micro_ext {
+                                    send_ctrl!(ServerCtrlOutbound::Binary(micro_ext));
+                                }
                                 if hg.mode == kuku_proto::HybridGfxPipelineMode::HybridGfxV1
                                     && let Some(ref p) = prefix_opt
                                     && let Ok(pkt) =
@@ -9300,6 +9426,7 @@ async fn serve_krp_ws_stream(
                 prev_rgb565 = None;
                 stream_hub.remove_subscriber_key(&session_id);
                 if let Some(mut hg) = hybrid_gfx_state.take() {
+                    tile_patch_slot.clear();
                     hg.scheduler.on_privacy_blackout();
                 }
             }
@@ -9321,7 +9448,10 @@ async fn serve_krp_ws_stream(
                     } else {
                         Duration::from_millis(16)
                     };
-                    if now_ms.saturating_sub(hg.last_video_sent_ms) >= hg.idle_delay_ms
+                    if video_tx.capacity() > 0
+                        && encode_task.is_none()
+                        && tile_patch_slot.is_empty()
+                        && now_ms.saturating_sub(hg.last_video_sent_ms) >= hg.idle_delay_ms
                         && hg.last_idle_poll_at.elapsed() >= idle_poll_gap
                     {
                         hg.last_idle_poll_at = Instant::now();
@@ -9347,7 +9477,7 @@ async fn serve_krp_ws_stream(
                                 None
                             };
                             if let Some(patch_rgba) = patch_slice_opt {
-                                match hg.scheduler.poll_idle_convergence(
+                                match hg.scheduler.poll_idle_convergence_packed(
                                     0,
                                     tw,
                                     th,
@@ -9356,10 +9486,11 @@ async fn serve_krp_ws_stream(
                                     hg.last_video_seq.max(last_sent_seq),
                                     now_ms,
                                 ) {
-                                    Ok(Some(batch)) => {
-                                        if let Ok(ext_bytes) = batch.encode_ext_packet() {
-                                            send_ctrl!(ServerCtrlOutbound::Binary(ext_bytes));
-                                        }
+                                    Ok(Some(ext_bytes)) => {
+                                        tile_patch_slot.store(
+                                            hg.last_video_seq.max(last_sent_seq),
+                                            ext_bytes,
+                                        );
                                         if let Some((max_pass_us, max_tile_us, gcols, grows)) =
                                             hg.scheduler.take_first_full_converge_milestone()
                                         {
@@ -9464,6 +9595,7 @@ async fn serve_krp_ws_stream(
                         ),
                     );
                     hg.scheduler.on_privacy_blackout();
+                    tile_patch_slot.clear();
                     hybrid_gfx_state = None;
                     qos.force_keyframe = true;
                     if was_pure {
@@ -14280,6 +14412,7 @@ async fn handle_rpc_text(
             request_idr,
             max_patch_kbps: _,
             allow_pure_tile_lite,
+            accepts_tile_batch_v2: _,
         } => {
             let slot = stream_slot.unwrap_or(0);
             let target_caps = backend
@@ -21307,6 +21440,61 @@ mod tests {
             qos.take_force_keyframe(),
             "PLI with acked_seq >= last_pli_emitted_seq must promote within <= 400ms despite RTX debt"
         );
+    }
+
+    #[tokio::test]
+    async fn explicit_udp_demote_flag_demotes_immediately_on_first_ack() {
+        let now = Instant::now();
+        let first_udp_sent_seq = std::sync::atomic::AtomicU32::new(10);
+        let any_udp_frame_acked = std::sync::atomic::AtomicBool::new(true);
+        let last_udp_ack_ms = std::sync::atomic::AtomicU64::new(500);
+        let mut last_loss_pli_dedup = LossPliDedupState::default();
+        let mut udp_loss_pli_window = (now, 0u8);
+        let mut relay_udp_qos_health = RelayUdpQosHealth::default();
+        let udp_demote_strikes = std::sync::atomic::AtomicU8::new(0);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let mut qos = VideoQosController::new_for_link(false);
+        let mut extra_stream_slots = HashMap::new();
+        let backend: Arc<dyn RemoteHostBackend> = Arc::new(ZeroAuthHost);
+        let stream_hub = SharedStreamHub::for_backend(&backend);
+        let mut next_frame_at = tokio::time::Instant::now() + Duration::from_secs(1);
+
+        let ack = VideoFrameAck {
+            acked_seq: 12,
+            flags: kuku_proto::VIDEO_ACK_FLAG_REQUEST_KEYFRAME
+                | kuku_proto::VIDEO_ACK_FLAG_UDP_LOSS_HINT
+                | kuku_proto::VIDEO_ACK_FLAG_DEMOTE_UDP,
+            render_delay_ms: 0,
+            ..Default::default()
+        };
+        process_inbound_video_ack(
+            ack,
+            true,
+            false,
+            now,
+            now - Duration::from_secs(1),
+            &first_udp_sent_seq,
+            &any_udp_frame_acked,
+            &last_udp_ack_ms,
+            &mut last_loss_pli_dedup,
+            &mut udp_loss_pli_window,
+            &mut relay_udp_qos_health,
+            &udp_demote_strikes,
+            &ctrl_tx,
+            &mut qos,
+            &mut extra_stream_slots,
+            &backend,
+            None,
+            &stream_hub,
+            &mut next_frame_at,
+        );
+
+        let msg = ctrl_rx.try_recv().expect("expected immediate DemoteUdpVideo");
+        assert!(matches!(msg, ServerCtrlOutbound::DemoteUdpVideo { duration: Some(_) }));
+        assert!(!any_udp_frame_acked.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(first_udp_sent_seq.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(qos.take_force_keyframe());
+        assert!(qos.tcp_demoted);
     }
 
     #[test]

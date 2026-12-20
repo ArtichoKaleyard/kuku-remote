@@ -10,6 +10,13 @@
 export const LIVE_TILE_PATCH_MAGIC = 0x454c4954; // "TILE" LE
 export const EXT_ID_GFX_TILE_PATCH_BATCH_V1 = 0x0102;
 export const EXT_ID_GFX_CURSOR_BITMAP_V1 = 0x0103;
+export const EXT_ID_GFX_TILE_PATCH_BATCH_V2 = 0x0104;
+export const TILE_PATCH_BATCH_V2_FLAG_LZ4 = 0x01;
+const TILE_PATCH_V2_OP_DEDUP_RUN_TAG = 0x8000;
+const TILE_PATCH_V2_OP_ESCAPE_LEN = 0x7fff;
+const TILE_PATCH_V2_HEADER_LEN = 16;
+const MAX_TILE_PATCH_V2_BODY_BYTES = 4 * 1024 * 1024;
+let sharedV2Lz4Scratch = new Uint8Array(64 * 1024);
 
 export const DEFAULT_TILE_DIM = 64;
 export const MAX_TILE_DIM = 128;
@@ -65,6 +72,34 @@ export interface HybridVideoMaskMeta {
 }
 
 /**
+ * Unions chronologically ordered `HybridVideoMaskMeta` entries so coalesced/dropped
+ * `VideoFrame`s never lose dirty-tile regions or keyframe resets (#63).
+ */
+export function mergeHybridVideoMasks(entries: readonly HybridVideoMaskMeta[]): HybridVideoMaskMeta | null {
+  if (entries.length === 0) return null;
+  if (entries.length === 1) return entries[0];
+  const latest = entries[entries.length - 1];
+  const latestLen = latest.dirtyTileBitmap.byteLength;
+  for (const e of entries) {
+    if (e.isKeyframe || e.gridCols !== latest.gridCols || e.dirtyTileBitmap.byteLength !== latestLen) {
+      return { ...latest, isKeyframe: true };
+    }
+  }
+  const unionBitmap = new Uint8Array(latestLen);
+  for (const e of entries) {
+    const src = e.dirtyTileBitmap;
+    for (let i = 0; i < latestLen; i++) {
+      unionBitmap[i] |= src[i];
+    }
+  }
+  return {
+    ...latest,
+    isKeyframe: false,
+    dirtyTileBitmap: unionBitmap,
+  };
+}
+
+/**
  * Parses a localhost `frame_ws` or Web Worker KuKu-GFX packet framed as:
  * `[LIVE_TILE_PATCH_MAGIC: u32 LE][ext_id: u16 LE][flags: u16 LE][batch_payload...]`.
  */
@@ -73,8 +108,111 @@ export function parseLiveTilePatchPacket(buf: ArrayBuffer): ParsedTilePatchBatch
   const dv = new DataView(buf);
   if (dv.getUint32(0, true) !== LIVE_TILE_PATCH_MAGIC) return null;
   const extId = dv.getUint16(4, true);
-  if (extId !== EXT_ID_GFX_TILE_PATCH_BATCH_V1) return null;
-  return parseTilePatchBatchPayload(new Uint8Array(buf, 8));
+  if (extId === EXT_ID_GFX_TILE_PATCH_BATCH_V1) {
+    return parseTilePatchBatchPayload(new Uint8Array(buf, 8));
+  }
+  if (extId === EXT_ID_GFX_TILE_PATCH_BATCH_V2) {
+    return parseTilePatchBatchV2Payload(new Uint8Array(buf, 8));
+  }
+  return null;
+}
+
+/**
+ * Parses a raw `TilePatchBatch v2` payload (inside `OP_EXT_ENVELOPE` `0x0104`) with optional
+ * outer LZ4 raw block decompression and horizontal identical-tile run expansion.
+ *
+ * When LZ4-compressed, the decompressed body is copied once into an immutable batch-owned
+ * `Uint8Array` so queued `ParsedTilePatchBatch` objects never alias each other across frames.
+ */
+export function parseTilePatchBatchV2Payload(payload: Uint8Array): ParsedTilePatchBatch | null {
+  if (payload.byteLength < TILE_PATCH_V2_HEADER_LEN) return null;
+  const hdv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const sourceId = hdv.getUint16(0, true);
+  const refFrameSeq = hdv.getUint32(2, true);
+  const canvasW = hdv.getUint16(6, true);
+  const canvasH = hdv.getUint16(8, true);
+  const batchFlags = payload[10];
+  const uncompLen = hdv.getUint32(12, true);
+  if ((batchFlags & ~TILE_PATCH_BATCH_V2_FLAG_LZ4) !== 0) return null;
+  if (uncompLen < 4 || uncompLen > MAX_TILE_PATCH_V2_BODY_BYTES) return null;
+
+  let body: Uint8Array;
+  if ((batchFlags & TILE_PATCH_BATCH_V2_FLAG_LZ4) !== 0) {
+    if (sharedV2Lz4Scratch.byteLength < uncompLen) {
+      sharedV2Lz4Scratch = new Uint8Array(uncompLen);
+    }
+    const written = decompressLz4RawBlock(
+      payload.subarray(TILE_PATCH_V2_HEADER_LEN),
+      sharedV2Lz4Scratch,
+      uncompLen
+    );
+    if (written !== uncompLen) return null;
+    body = sharedV2Lz4Scratch.slice(0, uncompLen);
+  } else {
+    const raw = payload.subarray(TILE_PATCH_V2_HEADER_LEN);
+    if (raw.byteLength !== uncompLen) return null;
+    body = raw;
+  }
+
+  const dv = new DataView(body.buffer, body.byteOffset, body.byteLength);
+  let pos = 0;
+  const moveCount = dv.getUint16(pos, true);
+  pos += 2;
+  if (moveCount > 256 || pos + moveCount * 12 + 2 > body.byteLength) return null;
+
+  const moveRects: MoveRectOp[] = new Array(moveCount);
+  for (let i = 0; i < moveCount; i++) {
+    moveRects[i] = {
+      srcX: dv.getUint16(pos, true),
+      srcY: dv.getUint16(pos + 2, true),
+      width: dv.getUint16(pos + 4, true),
+      height: dv.getUint16(pos + 6, true),
+      dstX: dv.getUint16(pos + 8, true),
+      dstY: dv.getUint16(pos + 10, true),
+    };
+    pos += 12;
+  }
+
+  const opCount = dv.getUint16(pos, true);
+  pos += 2;
+  if (opCount > 4096) return null;
+
+  const literals: Uint8Array[] = [];
+  const patches: TilePatchItem[] = [];
+  for (let i = 0; i < opCount; i++) {
+    if (pos + 4 > body.byteLength) return null;
+    const gx = body[pos];
+    const gy = body[pos + 1];
+    const tag = dv.getUint16(pos + 2, true);
+    pos += 4;
+    if ((tag & TILE_PATCH_V2_OP_DEDUP_RUN_TAG) !== 0) {
+      const refSlot = tag & 0x03ff;
+      const runLen = ((tag >> 10) & 0x1f) + 1;
+      if (refSlot >= literals.length || gx + runLen > 256 || patches.length + runLen > 4096) {
+        return null;
+      }
+      const lit = literals[refSlot];
+      for (let step = 0; step < runLen; step++) {
+        patches.push({ gridX: gx + step, gridY: gy, payload: lit });
+      }
+    } else {
+      let itemLen = tag;
+      if (tag === TILE_PATCH_V2_OP_ESCAPE_LEN) {
+        if (pos + 2 > body.byteLength) return null;
+        itemLen = dv.getUint16(pos, true);
+        pos += 2;
+      }
+      if (pos + itemLen > body.byteLength || patches.length >= 4096) return null;
+      const slice = body.subarray(pos, pos + itemLen);
+      pos += itemLen;
+      if (literals.length < 1024) {
+        literals.push(slice);
+      }
+      patches.push({ gridX: gx, gridY: gy, payload: slice });
+    }
+  }
+  if (pos !== body.byteLength) return null;
+  return { sourceId, refFrameSeq, canvasW, canvasH, moveRects, patches };
 }
 
 /**
@@ -111,7 +249,7 @@ export function parseTilePatchBatchPayload(payload: Uint8Array): ParsedTilePatch
 
   const patchCount = dv.getUint16(pos, true);
   pos += 2;
-  if (patchCount > 1024) return null;
+  if (patchCount > 4096) return null;
 
   const patches: TilePatchItem[] = new Array(patchCount);
   for (let i = 0; i < patchCount; i++) {
@@ -195,6 +333,11 @@ function packRgba(r: number, g: number, b: number, a: number): number {
 
 export interface ExternalWasmTileDecoder {
   decode(src: Uint8Array): DecodedTileInfo | null;
+  decodeStrip?(
+    runW: number,
+    runH: number,
+    tiles: ReadonlyArray<{ localX: number; payload: Uint8Array }>
+  ): Uint8Array | null;
   dispose(): void;
 }
 
@@ -268,6 +411,20 @@ export class KukuTileDecoder {
 
   public isWasmAccelerated(): boolean {
     return this.wasmAccel !== null;
+  }
+
+  /**
+   * Decodes a horizontal run of contiguous tiles into a single packed `runW * runH * 4` RGBA8
+   * buffer using the attached WASM strip C-ABI export when available (returns `null` if unavailable
+   * or if the batch exceeds the reusable WASM input slab, letting the caller fall back per-tile).
+   */
+  public decodeStrip(
+    runW: number,
+    runH: number,
+    tiles: ReadonlyArray<{ localX: number; payload: Uint8Array }>
+  ): Uint8Array | null {
+    if (!this.wasmAccel?.decodeStrip || tiles.length === 0) return null;
+    return this.wasmAccel.decodeStrip(runW, runH, tiles);
   }
 
   public dispose(): void {
@@ -534,6 +691,7 @@ export class HybridTileWatermarkTracker {
   private gridRows = 0;
   private watermarks = new Uint32Array(0);
   private sharpMask = new Uint8Array(0);
+  private filteredMaskScratch = new Uint8Array(0);
   private sharpCount = 0;
 
   public reset(): void {
@@ -543,6 +701,7 @@ export class HybridTileWatermarkTracker {
     this.gridRows = 0;
     this.watermarks = new Uint32Array(0);
     this.sharpMask = new Uint8Array(0);
+    this.filteredMaskScratch = new Uint8Array(0);
     this.sharpCount = 0;
   }
 
@@ -556,6 +715,62 @@ export class HybridTileWatermarkTracker {
     this.watermarks = new Uint32Array(total);
     this.sharpMask = new Uint8Array(total);
     this.sharpCount = 0;
+  }
+
+  /**
+   * Equal-Sequence Commutativity Invariant (`docs/34` §4.1):
+   * Applies an incoming video frame's dirty bitmap to tile watermarks while returning a filtered
+   * mask with any already-sharpened tile whose watermark is `>= seq` cleared to `0`, preventing
+   * a companion lossy P-frame arriving after its lossless micro-patch from overwriting sharp pixels.
+   * Returns `null` on keyframes or when `dirtyBitmap` is absent (full blit).
+   */
+  public applyAndFilterVideoMask(
+    width: number,
+    height: number,
+    seq: number,
+    isKeyframe: boolean,
+    gridColsOpt?: number,
+    dirtyBitmap?: Uint8Array | null
+  ): Uint8Array | null {
+    this.ensureCanvas(width, height);
+    const uSeq = seq >>> 0;
+    if (isKeyframe || !dirtyBitmap) {
+      this.watermarks.fill(uSeq);
+      this.sharpMask.fill(0);
+      this.sharpCount = 0;
+      return null;
+    }
+    const cols = gridColsOpt && gridColsOpt > 0 ? gridColsOpt : this.gridCols;
+    const rowBytes = (cols + 7) >>> 3;
+    const needed = rowBytes * this.gridRows;
+    if (dirtyBitmap.byteLength < needed) {
+      this.onVideoFrame(width, height, seq, false, gridColsOpt, dirtyBitmap);
+      return dirtyBitmap;
+    }
+    if (this.filteredMaskScratch.byteLength < needed) {
+      this.filteredMaskScratch = new Uint8Array(needed);
+    }
+    const out = this.filteredMaskScratch.subarray(0, needed);
+    out.set(dirtyBitmap.subarray(0, needed));
+    const limCols = Math.min(this.gridCols, cols);
+    for (let gy = 0; gy < this.gridRows; gy++) {
+      for (let gx = 0; gx < limCols; gx++) {
+        const byteIdx = gy * rowBytes + (gx >>> 3);
+        const bit = 1 << (gx & 7);
+        if ((out[byteIdx] & bit) === 0) continue;
+        const idx = gy * this.gridCols + gx;
+        if (this.sharpMask[idx] !== 0 && ((this.watermarks[idx] - uSeq) | 0) >= 0) {
+          out[byteIdx] &= ~bit;
+          continue;
+        }
+        this.watermarks[idx] = uSeq;
+        if (this.sharpMask[idx] !== 0) {
+          this.sharpMask[idx] = 0;
+          this.sharpCount--;
+        }
+      }
+    }
+    return out;
   }
 
   public onVideoFrame(

@@ -372,14 +372,6 @@ impl SoftwareVideoDecoder {
         if frame.width > u16::MAX as u32 || frame.height > u16::MAX as u32 {
             return frame;
         }
-        self.note_hybrid_video_mask(
-            frame.width as u16,
-            frame.height as u16,
-            seq,
-            false,
-            Some(grid_cols_u8),
-            Some(bitmap),
-        );
         let w = frame.width as usize;
         let h = frame.height as usize;
         let stride = w * 4;
@@ -393,12 +385,16 @@ impl SoftwareVideoDecoder {
         let mask_cols = (grid_cols_u8 as usize).max(1);
         let row_bytes = mask_cols.div_ceil(8);
         let lim_cols = grid_cols.min(mask_cols);
+        let mut any_copied = false;
         for gy in 0..grid_rows {
             let y0 = gy * dim;
             let th = (h - y0).min(dim);
             for gx in 0..lim_cols {
                 let byte_idx = gy * row_bytes + (gx >> 3);
                 if byte_idx >= bitmap.len() || ((bitmap[byte_idx] >> (gx & 7)) & 1) == 0 {
+                    continue;
+                }
+                if !self.tile_watermarks.should_apply_video_tile(gx, gy, seq) {
                     continue;
                 }
                 let x0 = gx * dim;
@@ -409,7 +405,26 @@ impl SoftwareVideoDecoder {
                     self.tile_canvas_rgba[off..off + copy_len]
                         .copy_from_slice(&frame.rgba[off..off + copy_len]);
                 }
+                any_copied = true;
             }
+        }
+        self.note_hybrid_video_mask(
+            frame.width as u16,
+            frame.height as u16,
+            seq,
+            false,
+            Some(grid_cols_u8),
+            Some(bitmap),
+        );
+        if !any_copied {
+            let rgba = self.snapshot_canvas_arc();
+            return SharedVideoFrame {
+                width: frame.width,
+                height: frame.height,
+                codec_label: frame.codec_label,
+                last_frame_yuv444: frame.last_frame_yuv444,
+                rgba,
+            };
         }
         let rgba = self.snapshot_canvas_arc();
         SharedVideoFrame {

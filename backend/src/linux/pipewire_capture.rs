@@ -1323,6 +1323,18 @@ pub fn is_portal_silent_restore_failed() -> bool {
 }
 
 #[cfg(target_os = "linux")]
+pub fn reset_portal_silent_restore_backoff() {
+    PORTAL_SILENT_FAIL_UNTIL_MS.store(0, Ordering::Release);
+    // Do NOT clear `PORTAL_SILENT_RESTORE_FAILED` unless a saved restore token still exists,
+    // so hosts with no token continue reporting `screen_capture_granted = false`.
+    let data_dir = kuku_remote::portable::resolve_remote_data_dir();
+    let tok_key = super::portal_token_store::current_portal_token_key();
+    if super::portal_token_store::has_saved_restore_token(&data_dir, &tok_key) {
+        PORTAL_SILENT_RESTORE_FAILED.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn portal_now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -1376,11 +1388,29 @@ pub fn ensure_portal_session(interactive: bool) -> Result<(), String> {
                     portal_now_ms().saturating_add(PORTAL_SILENT_RETRY_BACKOFF_MS),
                     Ordering::Release,
                 );
-                PORTAL_SILENT_RESTORE_FAILED.store(true, Ordering::Release);
+                let data_dir = kuku_remote::portable::resolve_remote_data_dir();
+                let tok_key = super::portal_token_store::current_portal_token_key();
+                let token_still_saved = err != "portal_no_restore_token_for_silent_start"
+                    && super::portal_token_store::has_saved_restore_token(&data_dir, &tok_key);
+                // Only permanently mark permission failed once the restore token is actually
+                // gone/cleared; a single transient failure uses the 5s backoff instead of
+                // self-bricking `is_screen_capture_granted_fast()`.
+                if !token_still_saved {
+                    PORTAL_SILENT_RESTORE_FAILED.store(true, Ordering::Release);
+                }
                 if PORTAL_CLOSED_ON_IDLE_ONCE.load(Ordering::Acquire) {
                     PORTAL_IDLE_CLOSE_UNSAFE.store(true, Ordering::Release);
                 }
-                crate::desktop_host::platform::invalidate_linux_capture_caches();
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "video.capture",
+                    &format!(
+                        "wayland silent portal restore failed err={err} token_still_saved={token_still_saved}"
+                    ),
+                );
+                if !token_still_saved {
+                    crate::desktop_host::platform::invalidate_linux_capture_caches();
+                }
             }
             return Err(err);
         }

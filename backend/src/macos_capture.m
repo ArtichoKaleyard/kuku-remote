@@ -26,6 +26,7 @@
 extern int CGSCurrentCursorSeed(void) __attribute__((weak_import));
 
 #define KUKU_H264_RING_CAP 32
+#define KUKU_MAX_DIRTY_MASK_BYTES 1024
 #define KUKU_AUDIO_PCM_RING_CAP 32
 #define KUKU_AUDIO_FRAME_SAMPLES 480
 #define KUKU_AUDIO_PCM_LEN 960
@@ -38,6 +39,9 @@ typedef struct {
     uint32_t seq;
     uint8_t isKey;
     uint8_t isHevc;
+    uint8_t dirtyGridCols;
+    uint16_t dirtyMaskLen;
+    uint8_t dirtyMask[KUKU_MAX_DIRTY_MASK_BYTES];
 } KukuH264Slot;
 
 @class KukuMacCaptureOutput;
@@ -120,6 +124,10 @@ int kuku_macos_wake_display(void);
     uint8_t _idleSettleLeft;
     CGPoint _lastCursorPt;
     int _lastCursorSeed;
+    uint32_t _pendingDirtyW;
+    uint32_t _pendingDirtyH;
+    BOOL _pendingDirtyAll;
+    uint8_t _pendingDirtyMask[KUKU_MAX_DIRTY_MASK_BYTES];
     KukuH264Slot _h264Ring[KUKU_H264_RING_CAP];
     size_t _h264Head;
     size_t _h264Count;
@@ -890,6 +898,10 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
         _idleSettleLeft = 2;
         _lastCursorPt = CGPointMake(-99999.0, -99999.0);
         _lastCursorSeed = -1;
+        _pendingDirtyW = 0;
+        _pendingDirtyH = 0;
+        _pendingDirtyAll = YES;
+        memset(_pendingDirtyMask, 0, sizeof(_pendingDirtyMask));
         memset(_h264Ring, 0, sizeof(_h264Ring));
         _h264Head = 0;
         _h264Count = 0;
@@ -973,6 +985,24 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
     _h264Ring[idx].seq = _h264Seq;
     _h264Ring[idx].isKey = isKey;
     _h264Ring[idx].isHevc = isHevc;
+    uint32_t dGridCols = (w + 63u) / 64u;
+    uint32_t dGridRows = (h + 63u) / 64u;
+    uint32_t dRowBytes = (dGridCols + 7u) / 8u;
+    size_t dMaskLen = (size_t)dRowBytes * (size_t)dGridRows;
+    if (isKey != 0 || _pendingDirtyAll || _pendingDirtyW != w || _pendingDirtyH != h
+        || dGridCols == 0 || dGridCols > 255u || dGridRows == 0 || dGridRows > 255u
+        || dMaskLen > KUKU_MAX_DIRTY_MASK_BYTES) {
+        _h264Ring[idx].dirtyGridCols = 0;
+        _h264Ring[idx].dirtyMaskLen = 0;
+    } else {
+        _h264Ring[idx].dirtyGridCols = (uint8_t)dGridCols;
+        _h264Ring[idx].dirtyMaskLen = (uint16_t)dMaskLen;
+        memcpy(_h264Ring[idx].dirtyMask, _pendingDirtyMask, dMaskLen);
+    }
+    _pendingDirtyW = w;
+    _pendingDirtyH = h;
+    _pendingDirtyAll = NO;
+    memset(_pendingDirtyMask, 0, sizeof(_pendingDirtyMask));
     _h264Count += 1;
     os_unfair_lock_unlock(&_lock);
 }
@@ -1421,6 +1451,60 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
     pthread_mutex_destroy(&_vtFlushMutex);
 }
 
+static inline void kuku_mark_dirty_px_rect(
+    uint8_t *mask,
+    uint32_t w,
+    uint32_t h,
+    double rx,
+    double ry,
+    double rw,
+    double rh
+) {
+    if (!mask || w == 0 || h == 0 || rw <= 0.0 || rh <= 0.0) {
+        return;
+    }
+    double x0 = floor(rx - 4.0);
+    double y0 = floor(ry - 4.0);
+    double x1 = ceil(rx + rw + 4.0) - 1.0;
+    double y1 = ceil(ry + rh + 4.0) - 1.0;
+    if (x1 < 0.0 || y1 < 0.0 || x0 >= (double)w || y0 >= (double)h) {
+        return;
+    }
+    if (x0 < 0.0) x0 = 0.0;
+    if (y0 < 0.0) y0 = 0.0;
+    if (x1 >= (double)w) x1 = (double)(w - 1);
+    if (y1 >= (double)h) y1 = (double)(h - 1);
+    uint32_t gridCols = (w + 63u) / 64u;
+    uint32_t rowBytes = (gridCols + 7u) / 8u;
+    uint32_t gx0 = (uint32_t)x0 >> 6;
+    uint32_t gx1 = (uint32_t)x1 >> 6;
+    uint32_t gy0 = (uint32_t)y0 >> 6;
+    uint32_t gy1 = (uint32_t)y1 >> 6;
+    for (uint32_t gy = gy0; gy <= gy1; gy++) {
+        uint8_t *row = mask + (size_t)gy * (size_t)rowBytes;
+        for (uint32_t gx = gx0; gx <= gx1; gx++) {
+            row[gx >> 3] |= (uint8_t)(1u << (gx & 7u));
+        }
+    }
+}
+
+static inline BOOL kuku_extract_cgrect(id elem, CGRect *outRect) {
+    if (!elem || !outRect) {
+        return NO;
+    }
+    if ([elem isKindOfClass:[NSDictionary class]]) {
+        return CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)elem, outRect) ? YES : NO;
+    }
+    if ([elem isKindOfClass:[NSValue class]]) {
+        NSValue *val = (NSValue *)elem;
+        if (strcmp(val.objCType, @encode(CGRect)) == 0) {
+            [val getValue:outRect];
+            return YES;
+        }
+    }
+    return NO;
+}
+
 - (void)ingestScreenSampleBuffer:(CMSampleBufferRef)sampleBuffer fromStream:(SCStream *)stream {
     if (!sampleBuffer || !CMSampleBufferIsValid(sampleBuffer)) {
         return;
@@ -1430,6 +1514,8 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
     // When ScreenCaptureKit reports `SCFrameStatusIdle` or empty `SCStreamFrameInfoDirtyRects`,
     // emit at most 1 trailing settle P-frame and then drop to TRUE 0 KB/s network & 0% encoder load!
     BOOL hasDirtyPixels = YES;
+    NSArray *frameDirtyRects = nil;
+    double frameContentScale = 1.0;
     CFArrayRef sampleAttachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
     if (sampleAttachments && CFArrayGetCount(sampleAttachments) > 0) {
         NSDictionary *att = (__bridge NSDictionary *)CFArrayGetValueAtIndex(sampleAttachments, 0);
@@ -1439,8 +1525,18 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
                 hasDirtyPixels = NO;
             } else {
                 NSArray *dirtyRects = att[SCStreamFrameInfoDirtyRects];
-                if ([dirtyRects isKindOfClass:[NSArray class]] && dirtyRects.count == 0) {
-                    hasDirtyPixels = NO;
+                if ([dirtyRects isKindOfClass:[NSArray class]]) {
+                    frameDirtyRects = dirtyRects;
+                    if (dirtyRects.count == 0) {
+                        hasDirtyPixels = NO;
+                    }
+                }
+            }
+            NSNumber *csNum = att[SCStreamFrameInfoContentScale];
+            if ([csNum isKindOfClass:[NSNumber class]]) {
+                double cs = [csNum doubleValue];
+                if (cs > 0.05 && cs <= 8.0) {
+                    frameContentScale = cs;
                 }
             }
         }
@@ -1498,6 +1594,7 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
         return;
     }
     BOOL cursorMovedOrChanged = NO;
+    CGPoint prevCursorPt = _lastCursorPt;
     if (showCursorActive) {
         if (fabs(curCursorPt.x - _lastCursorPt.x) >= 0.5
             || fabs(curCursorPt.y - _lastCursorPt.y) >= 0.5
@@ -1508,8 +1605,64 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
             cursorMovedOrChanged = YES;
         }
     }
+    uint32_t dGridCols = ((uint32_t)w + 63u) / 64u;
+    uint32_t dGridRows = ((uint32_t)h + 63u) / 64u;
+    uint32_t dRowBytes = (dGridCols + 7u) / 8u;
+    size_t dMaskLen = (size_t)dRowBytes * (size_t)dGridRows;
+    if (dGridCols == 0 || dGridCols > 255u || dGridRows == 0 || dGridRows > 255u
+        || dMaskLen > KUKU_MAX_DIRTY_MASK_BYTES
+        || _pendingDirtyW != (uint32_t)w || _pendingDirtyH != (uint32_t)h) {
+        _pendingDirtyW = (uint32_t)w;
+        _pendingDirtyH = (uint32_t)h;
+        _pendingDirtyAll = YES;
+        memset(_pendingDirtyMask, 0, sizeof(_pendingDirtyMask));
+    } else if (!_pendingDirtyAll) {
+        if (frameDirtyRects == nil) {
+            _pendingDirtyAll = YES;
+        } else {
+            for (id elem in frameDirtyRects) {
+                CGRect r = CGRectZero;
+                if (!kuku_extract_cgrect(elem, &r)) {
+                    _pendingDirtyAll = YES;
+                    break;
+                }
+                if (!CGRectIsEmpty(r) && !CGRectIsNull(r)) {
+                    kuku_mark_dirty_px_rect(_pendingDirtyMask, (uint32_t)w, (uint32_t)h, r.origin.x, r.origin.y, r.size.width, r.size.height);
+                    if (fabs(frameContentScale - 1.0) > 0.01) {
+                        kuku_mark_dirty_px_rect(
+                            _pendingDirtyMask,
+                            (uint32_t)w,
+                            (uint32_t)h,
+                            r.origin.x * frameContentScale,
+                            r.origin.y * frameContentScale,
+                            r.size.width * frameContentScale,
+                            r.size.height * frameContentScale
+                        );
+                    }
+                }
+            }
+            if (!_pendingDirtyAll && showCursorActive && cursorMovedOrChanged) {
+                CGRect dispBounds = (_displayId != 0) ? CGDisplayBounds(_displayId) : CGDisplayBounds(CGMainDisplayID());
+                if (dispBounds.size.width > 0.0 && dispBounds.size.height > 0.0) {
+                    double sx = (double)w / dispBounds.size.width;
+                    double sy = (double)h / dispBounds.size.height;
+                    if (prevCursorPt.x > -90000.0 && prevCursorPt.y > -90000.0) {
+                        double px = (prevCursorPt.x - dispBounds.origin.x) * sx;
+                        double py = (prevCursorPt.y - dispBounds.origin.y) * sy;
+                        kuku_mark_dirty_px_rect(_pendingDirtyMask, (uint32_t)w, (uint32_t)h, px - 24.0, py - 24.0, 72.0, 72.0);
+                    }
+                    double cx = (curCursorPt.x - dispBounds.origin.x) * sx;
+                    double cy = (curCursorPt.y - dispBounds.origin.y) * sy;
+                    kuku_mark_dirty_px_rect(_pendingDirtyMask, (uint32_t)w, (uint32_t)h, cx - 24.0, cy - 24.0, 72.0, 72.0);
+                } else {
+                    _pendingDirtyAll = YES;
+                }
+            }
+        }
+    }
     CVPixelBufferRef prevPb = _lastPixelBuf;
     _lastPixelBuf = CVPixelBufferRetain(imageBuf);
+    _pendingDirtyAll = YES;
     BOOL wantH264 = _preferH264;
     BOOL wantHevc = _preferHevc;
     BOOL forceKey = _forceKeyframe || (_h264Count == 0 && wantH264);
@@ -1616,6 +1769,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     }
     CVPixelBufferRef prevPb = _lastPixelBuf;
     _lastPixelBuf = CVPixelBufferRetain(imageBuf);
+    _pendingDirtyAll = YES;
     BOOL wantH264 = _preferH264;
     BOOL wantHevc = _preferHevc;
     BOOL forceKey = _forceKeyframe || (_h264Count == 0 && wantH264);
@@ -4732,7 +4886,7 @@ int kuku_macos_capture_take_audio_pcm24k(
     }
 }
 
-int kuku_macos_capture_take_video_for_display(
+int kuku_macos_capture_take_video_with_dirty_for_display(
     uint32_t display_id,
     uint32_t after_seq,
     uint32_t *out_w,
@@ -4741,9 +4895,19 @@ int kuku_macos_capture_take_video_for_display(
     uint8_t *out_is_key,
     uint8_t *out_is_hevc,
     uint8_t **out_ptr,
-    size_t *out_len
+    size_t *out_len,
+    uint8_t *out_dirty_cols,
+    uint8_t *out_dirty_mask,
+    size_t dirty_mask_cap,
+    size_t *out_dirty_mask_len
 ) {
     @autoreleasepool {
+        if (out_dirty_cols) {
+            *out_dirty_cols = 0;
+        }
+        if (out_dirty_mask_len) {
+            *out_dirty_mask_len = 0;
+        }
         KukuMacCaptureOutput *cap = kuku_lookup_capture_for_display(display_id);
         if (!cap) {
             return 0;
@@ -4832,6 +4996,31 @@ int kuku_macos_capture_take_video_for_display(
             return 0;
         }
         memcpy(copy, chosen->data, chosen->len);
+        if (!chosen->isKey && out_dirty_cols && out_dirty_mask && out_dirty_mask_len
+            && chosen->dirtyMaskLen > 0 && chosen->dirtyGridCols > 0
+            && (size_t)chosen->dirtyMaskLen <= dirty_mask_cap) {
+            BOOL maskValid = YES;
+            size_t mLen = (size_t)chosen->dirtyMaskLen;
+            uint8_t cols = chosen->dirtyGridCols;
+            memset(out_dirty_mask, 0, mLen);
+            for (size_t i = 0; i < cap->_h264Count; i++) {
+                size_t idx = (cap->_h264Head + i) % KUKU_H264_RING_CAP;
+                KukuH264Slot *s = &cap->_h264Ring[idx];
+                if ((int32_t)(s->seq - after_seq) > 0 && (int32_t)(chosen->seq - s->seq) >= 0) {
+                    if (s->dirtyMaskLen == 0 || s->dirtyGridCols != cols || (size_t)s->dirtyMaskLen != mLen) {
+                        maskValid = NO;
+                        break;
+                    }
+                    for (size_t b = 0; b < mLen; b++) {
+                        out_dirty_mask[b] |= s->dirtyMask[b];
+                    }
+                }
+            }
+            if (maskValid) {
+                *out_dirty_cols = cols;
+                *out_dirty_mask_len = mLen;
+            }
+        }
         *out_w = chosen->width;
         *out_h = chosen->height;
         *out_seq = chosen->seq;
@@ -4844,6 +5033,23 @@ int kuku_macos_capture_take_video_for_display(
         os_unfair_lock_unlock(&cap->_lock);
         return 1;
     }
+}
+
+int kuku_macos_capture_take_video_for_display(
+    uint32_t display_id,
+    uint32_t after_seq,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    uint32_t *out_seq,
+    uint8_t *out_is_key,
+    uint8_t *out_is_hevc,
+    uint8_t **out_ptr,
+    size_t *out_len
+) {
+    return kuku_macos_capture_take_video_with_dirty_for_display(
+        display_id, after_seq, out_w, out_h, out_seq, out_is_key, out_is_hevc, out_ptr, out_len,
+        NULL, NULL, 0, NULL
+    );
 }
 
 int kuku_macos_capture_take_video(
@@ -5106,6 +5312,68 @@ int kuku_macos_capture_peek_lazy_rgba_for_display(
         *out_h264_seq = cap->_rgbaCacheH264Seq;
         *out_ptr = copy;
         *out_len = len;
+        os_unfair_lock_unlock(&cap->_lock);
+        return 1;
+    }
+}
+
+/// Zero-`malloc` one-shot lazy RGBA copy into a caller-owned reusable buffer for KuKu-GFX.
+/// Returns `1` on copy success, `2` if `dst_cap < *out_needed_len` (caller resizes & retries),
+/// or `0` if unchanged/unavailable. NEVER extends `_rgbaSubscriberUntilNs`.
+int kuku_macos_capture_copy_lazy_rgba_into_for_display(
+    uint32_t display_id,
+    uint32_t since_h264_seq,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    uint32_t *out_h264_seq,
+    uint8_t *dst_ptr,
+    size_t dst_cap,
+    size_t *out_needed_len
+) {
+    @autoreleasepool {
+        KukuMacCaptureOutput *cap = kuku_lookup_capture_for_display(display_id);
+        if (!cap) {
+            return 0;
+        }
+        uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        CVPixelBufferRef seedPb = NULL;
+        BOOL unchanged = NO;
+        os_unfair_lock_lock(&cap->_lock);
+        cap->_lastPollNs = nowNs;
+        uint32_t h264Seq = cap->_h264Seq;
+        BOOL cacheFresh = (cap->_rgbaBuf != NULL && cap->_width > 0 && cap->_height > 0 && cap->_rgbaCacheH264Seq == h264Seq);
+        if (cacheFresh && h264Seq != 0 && h264Seq == since_h264_seq) {
+            unchanged = YES;
+        } else if (!cacheFresh && cap->_lastPixelBuf != NULL) {
+            seedPb = CVPixelBufferRetain(cap->_lastPixelBuf);
+        }
+        os_unfair_lock_unlock(&cap->_lock);
+        if (unchanged) {
+            return 0;
+        }
+        if (seedPb) {
+            [cap copyPixelBufferToRgbaCache:seedPb];
+            CVPixelBufferRelease(seedPb);
+        }
+        os_unfair_lock_lock(&cap->_lock);
+        if (!cap->_rgbaBuf || cap->_width == 0 || cap->_height == 0) {
+            os_unfair_lock_unlock(&cap->_lock);
+            return 0;
+        }
+        if (cap->_rgbaCacheH264Seq != 0 && cap->_rgbaCacheH264Seq == since_h264_seq && cap->_h264Seq == since_h264_seq) {
+            os_unfair_lock_unlock(&cap->_lock);
+            return 0;
+        }
+        size_t len = (size_t)cap->_width * (size_t)cap->_height * 4;
+        *out_needed_len = len;
+        if (!dst_ptr || dst_cap < len) {
+            os_unfair_lock_unlock(&cap->_lock);
+            return 2;
+        }
+        memcpy(dst_ptr, cap->_rgbaBuf, len);
+        *out_w = cap->_width;
+        *out_h = cap->_height;
+        *out_h264_seq = cap->_rgbaCacheH264Seq;
         os_unfair_lock_unlock(&cap->_lock);
         return 1;
     }
@@ -9413,6 +9681,83 @@ void kuku_macos_clear_borderless_fullscreen(uintptr_t ns_window_ptr) {
     } else {
         dispatch_async(dispatch_get_main_queue(), work);
     }
+}
+
+int kuku_macos_get_window_notch_geometry(
+    uintptr_t ns_window_ptr,
+    double *out_top_inset_px,
+    double *out_notch_left_px,
+    double *out_notch_right_px
+) {
+    if (out_top_inset_px) *out_top_inset_px = 0.0;
+    if (out_notch_left_px) *out_notch_left_px = 0.0;
+    if (out_notch_right_px) *out_notch_right_px = 0.0;
+    if (ns_window_ptr == 0) return 0;
+
+    __block double topInsetOut = 0.0;
+    __block double notchLeftOut = 0.0;
+    __block double notchRightOut = 0.0;
+    __block int ok = 0;
+
+    dispatch_block_t work = ^{
+        @autoreleasepool {
+            @try {
+                if (@available(macOS 12.0, *)) {
+                    NSWindow *win = kuku_mac_find_live_window_on_main(ns_window_ptr);
+                    if (!win) {
+                        ok = 0;
+                        return;
+                    }
+                    NSScreen *scr = [win screen] ?: [NSScreen mainScreen];
+                    if (!scr) {
+                        ok = 1;
+                        return;
+                    }
+                    CGFloat topInset = scr.safeAreaInsets.top;
+                    if (topInset <= 0.5) {
+                        ok = 1;
+                        return;
+                    }
+                    NSRect winFrame = [win frame];
+                    NSRect scrFrame = [scr frame];
+                    CGFloat overlapTop = topInset - (NSMaxY(scrFrame) - NSMaxY(winFrame));
+                    if (overlapTop <= 0.5) {
+                        ok = 1;
+                        return;
+                    }
+                    NSRect auxL = scr.auxiliaryTopLeftArea;
+                    NSRect auxR = scr.auxiliaryTopRightArea;
+                    CGFloat notchMinX = (auxL.size.width > 0.5)
+                        ? NSMaxX(auxL)
+                        : (NSMinX(scrFrame) + scrFrame.size.width * 0.42);
+                    CGFloat notchMaxX = (auxR.size.width > 0.5)
+                        ? NSMinX(auxR)
+                        : (NSMinX(scrFrame) + scrFrame.size.width * 0.58);
+                    CGFloat localLeft = fmax(0.0, notchMinX - NSMinX(winFrame));
+                    CGFloat localRight = fmin(winFrame.size.width, notchMaxX - NSMinX(winFrame));
+                    if (localRight > localLeft + 1.0) {
+                        topInsetOut = (double)overlapTop;
+                        notchLeftOut = (double)localLeft;
+                        notchRightOut = (double)localRight;
+                    }
+                }
+                ok = 1;
+            } @catch (NSException *ex) {
+                (void)ex;
+                ok = 0;
+            }
+        }
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), work);
+    }
+
+    if (out_top_inset_px) *out_top_inset_px = topInsetOut;
+    if (out_notch_left_px) *out_notch_left_px = notchLeftOut;
+    if (out_notch_right_px) *out_notch_right_px = notchRightOut;
+    return ok;
 }
 
 void kuku_macos_sync_fullscreen_presentation(void) {

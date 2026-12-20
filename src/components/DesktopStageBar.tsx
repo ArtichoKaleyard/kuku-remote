@@ -147,6 +147,8 @@ export interface DesktopStageBarProps {
   isTargetRunning: boolean;
   switchableTargets: Array<{ host: ConnectedHostView; target: RemoteTargetSummary }>;
   onSelectTarget: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
+  onOpenDisplayInTab?: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
+  onOpenAllDisplaysInTabs?: (host: ConnectedHostView, targets: RemoteTargetSummary[]) => void;
   onRefreshHosts?: () => Promise<void> | void;
   onShowToast?: (msg: string) => void;
   onShowStageHudToast?: (msg: string, durationMs?: number) => void;
@@ -446,6 +448,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     isTargetRunning,
     switchableTargets,
     onSelectTarget,
+    onOpenDisplayInTab,
+    onOpenAllDisplaysInTabs,
     onCloseTab,
     onBackToDevices,
     streamStats,
@@ -1337,6 +1341,46 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     }
   }, [stagePrefs.stageTopBarMode]);
 
+  const [macNotchGeo, setMacNotchGeo] = useState<{
+    topInsetPx: number;
+    notchLeftPx: number;
+    notchRightPx: number;
+  }>({ topInsetPx: 0, notchLeftPx: 0, notchRightPx: 0 });
+
+  useEffect(() => {
+    const empty = { topInsetPx: 0, notchLeftPx: 0, notchRightPx: 0 };
+    if (!isFullscreen || !isLocalMacClient() || isWebControllerRuntime()) {
+      setMacNotchGeo(empty);
+      return;
+    }
+    let cancelled = false;
+    const syncNotch = () => {
+      void remoteApi
+        .getWindowNotchGeometry()
+        .then((geo) => {
+          if (cancelled) return;
+          setMacNotchGeo({
+            topInsetPx: geo.top_inset_px,
+            notchLeftPx: geo.notch_left_px,
+            notchRightPx: geo.notch_right_px,
+          });
+        })
+        .catch(() => {
+          if (!cancelled) setMacNotchGeo(empty);
+        });
+    };
+    syncNotch();
+    const settleTimer = window.setTimeout(syncNotch, 120);
+    window.addEventListener("resize", syncNotch);
+    window.addEventListener("focus", syncNotch);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(settleTimer);
+      window.removeEventListener("resize", syncNotch);
+      window.removeEventListener("focus", syncNotch);
+    };
+  }, [isFullscreen]);
+
   useEffect(() => {
     if (relativeMouseLocked) {
       clearHoverTimers();
@@ -1488,6 +1532,17 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     openMenu !== "none" ||
     Boolean(toolbarForceRevealed);
 
+  const notchAvoidBand =
+    isFullscreen &&
+    macNotchGeo.topInsetPx > 0 &&
+    macNotchGeo.notchRightPx > macNotchGeo.notchLeftPx
+      ? {
+          leftPx: macNotchGeo.notchLeftPx,
+          rightPx: macNotchGeo.notchRightPx,
+          marginPx: 12,
+        }
+      : null;
+
   const effectivePullTabRatio = dragPullRatio ?? stagePrefs.stageTopBarPullTabRatio;
   const pullTabLeftPx = clampDesktopPullTabLeftPx({
     ratio: effectivePullTabRatio,
@@ -1495,6 +1550,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     pillWidth: 64,
     macTrafficLightInset,
     hasRightAndroidDockRail: !isDesktopTarget,
+    notchAvoidBand,
   });
 
   const clampedFb = clampFloatingBallPosition({
@@ -1834,6 +1890,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
               pillWidth: 64,
               macTrafficLightInset,
               hasRightAndroidDockRail: !isDesktopTarget,
+              notchAvoidBand,
             });
             setDragPullRatio(clampNormalizedRatio((nextLeft + 32) / vw, 0.06, 0.94, 0.5));
           }}
@@ -1888,10 +1945,17 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
         ref={rootRef}
         className={`kr-pro-stage-bar-wrap${isFullscreen ? " is-fullscreen" : ""}${
           isEffectivelyPinned ? " is-pinned" : " is-floating-overlay"
-        }${overlayBarVisible ? " is-visible" : ""}`}
+        }${overlayBarVisible ? " is-visible" : ""}${
+          isFullscreen && macNotchGeo.topInsetPx > 0 ? " has-mac-notch" : ""
+        }`}
         style={
-          relativeMouseLocked
-            ? { pointerEvents: "none", cursor: "none" }
+          relativeMouseLocked || (isFullscreen && macNotchGeo.topInsetPx > 0)
+            ? {
+                ...(relativeMouseLocked ? { pointerEvents: "none", cursor: "none" } : {}),
+                ...(isFullscreen && macNotchGeo.topInsetPx > 0
+                  ? { paddingTop: Math.ceil(macNotchGeo.topInsetPx) }
+                  : {}),
+              }
             : undefined
         }
         onClickCapture={blurToolbarButtonOnMouseClick}
@@ -2010,8 +2074,12 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       matchedHost?.host_name?.trim() ||
                       entry.title.split(" · ")[0]?.trim() ||
                       entry.hostId;
+                    const hasSiblingSameHostTab =
+                      stageHostTabs.filter((tb) => tb.hostId === entry.hostId).length > 1;
                     const showDisplayBadge = Boolean(
-                      matchedHost && matchedHost.targets.length > 1 && matchedTarget
+                      matchedHost &&
+                        (matchedHost.targets.length > 1 || hasSiblingSameHostTab) &&
+                        matchedTarget
                     );
                     const displayBadge =
                       showDisplayBadge && matchedTarget
@@ -2043,7 +2111,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     );
                     return (
                       <div
-                        key={`${entry.hostId}:${idx}`}
+                        key={`${entry.hostId}::${entry.targetId || idx}`}
                         data-stage-tab-idx={idx}
                         role="tab"
                         aria-selected={isSelected}
@@ -2544,6 +2612,13 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       const active =
                         activeHost?.host_id === host.host_id && activeTarget?.id === target.id;
                       const isVirt = Boolean(target.capabilities.desktop?.is_virtual);
+                      const canAddTabRow =
+                        Boolean(onOpenDisplayInTab) &&
+                        singleWindowMode &&
+                        !isDedicatedSlotWindow &&
+                        activeHost?.host_id === host.host_id &&
+                        !isAllDisplaysTarget(target) &&
+                        !active;
                       const canPopoutRow =
                         canOpenMultiDisplayWindows &&
                         activeHost?.host_id === host.host_id &&
@@ -2578,6 +2653,23 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 : `${target.resolution[0]}×${target.resolution[1]}`}
                             </span>
                           </Button>
+                          {canAddTabRow && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              type="button"
+                              className="kr-btn"
+                              title={t("stage.openDisplayInNewTabTitle")}
+                              aria-label={t("stage.openDisplayInNewTabTitle")}
+                              style={{ height: 26, minHeight: 26, padding: "0 7px", fontSize: 11.5, flexShrink: 0 }}
+                              onClick={() => {
+                                onOpenDisplayInTab?.(host, target);
+                                setOpenMenu("none");
+                              }}
+                            >
+                              +
+                            </Button>
+                          )}
                           {canPopoutRow && (
                             <Button variant="outline" size="sm"
                               type="button"
@@ -2608,6 +2700,25 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </div>
                       );
                     })}
+                    {singleWindowMode &&
+                      !isDedicatedSlotWindow &&
+                      Boolean(onOpenAllDisplaysInTabs) &&
+                      activeHost &&
+                      individualHostMonitors.length > 1 && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          type="button"
+                          className="kr-btn"
+                          style={{ height: 29, minHeight: 29, fontSize: 11.5, width: "100%", marginTop: 3 }}
+                          onClick={() => {
+                            setOpenMenu("none");
+                            onOpenAllDisplaysInTabs?.(activeHost, individualHostMonitors);
+                          }}
+                        >
+                          <span>{t("stage.openAllDisplaysInTabsBtn")}</span>
+                        </Button>
+                      )}
                     {canOpenMultiDisplayWindows && (
                       <Button variant="default" size="sm"
                         type="button"

@@ -6,7 +6,7 @@ import { FORCE_OFFICIAL_UPDATE_EVENT, isForceOfficialUpdateError } from "../util
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getOtaRollbackStatus, remoteApi } from "../api/remote";
+import { getOtaRollbackStatus, isIosClient, remoteApi } from "../api/remote";
 import {
   beginAppUpdateRun,
   failAppUpdateRun,
@@ -14,6 +14,15 @@ import {
   hydrateAppUpdateProgressStore,
   useAppUpdateProgressStore,
 } from "../utils/appUpdateProgressStore";
+import {
+  clearSkippedUpdateVersion,
+  isUpdateVersionSkipped,
+  loadSkippedUpdateVersion,
+  normalizeUpdateVersionTag,
+  saveSkippedUpdateVersion,
+  shouldSuppressStartupUpdatePrompt,
+  SKIPPED_UPDATE_VERSION_EVENT,
+} from "../utils/skippedUpdateVersion";
 import type {
   AppUpdateCheckView,
   AppUpdateProgressEvent,
@@ -53,7 +62,16 @@ export function markAnnouncementIdsRead(ids: string[]) {
 }
 
 function normalizeVersionTag(v: string | undefined | null): string {
-  return (v ?? "").trim().replace(/^v/i, "");
+  return normalizeUpdateVersionTag(v);
+}
+
+function isIosExternalUpdateInfo(info: AppUpdateCheckView | null | undefined): boolean {
+  return Boolean(
+    info &&
+      info.update_mode !== "ui_hot" &&
+      info.update_mode !== "core_silent" &&
+      (info.platform_slot === "ios" || isIosClient())
+  );
 }
 
 function formatBytesSize(bytes: number): string {
@@ -655,11 +673,20 @@ export function StartupUpdateAndAnnouncementPopups({
       remoteApi.checkAppUpdate().catch(() => null),
       getOtaRollbackStatus().catch(() => null),
     ]).then(([info, rb]) => {
-      if (cancelled || !info || !info.has_update) return;
-      const cleanLatest = normalizeVersionTag(info.latest_version);
-      const suppressed = rb?.suppressedVersions?.some(
-        (v) => normalizeVersionTag(v) === cleanLatest
-      );
+      if (cancelled || !info) return;
+      const skippedVersion = loadSkippedUpdateVersion();
+      if (!info.has_update) {
+        if (isUpdateVersionSkipped(info.current_version, skippedVersion)) {
+          clearSkippedUpdateVersion();
+        }
+        return;
+      }
+      const suppressed = shouldSuppressStartupUpdatePrompt({
+        latestVersion: info.latest_version,
+        skippedVersion,
+        rollbackSuppressedVersions: rb?.suppressedVersions,
+        forcedOfficialUpdate: false,
+      });
       if (!suppressed) {
         setUpdatePrompt(info);
       }
@@ -731,6 +758,7 @@ export function StartupUpdateAndAnnouncementPopups({
   };
 
   if (showUpdateModal && updatePrompt) {
+    const isIosExternalUpdate = isIosExternalUpdateInfo(updatePrompt);
     return (
       <DecisionDialog
         title={t("proHome.updAvailableTitle", { version: updatePrompt.latest_version })}
@@ -738,13 +766,35 @@ export function StartupUpdateAndAnnouncementPopups({
               ? t("proHome.updUiHotDesc")
               : updatePrompt.update_mode === "core_silent"
                 ? t("proHome.updCoreSilentDesc")
-                : t("proHome.updAvailableDesc")}
+                : isIosExternalUpdate
+                  ? t("proHome.updIosAvailableDesc")
+                  : t("proHome.updAvailableDesc")}
         icon={Download}
         closeLabel={t("common.close")}
         onCancel={() => setDismissedUpdateVer(updatePrompt.latest_version)}
         busy={effectiveInstallingUpdate}
         actions={
           <>
+            {!forcedOfficialUpdate && (
+              <Button
+                type="button"
+                variant="ghost"
+                disabled={effectiveInstallingUpdate}
+                style={{ marginRight: "auto" }}
+                onClick={() => {
+                  saveSkippedUpdateVersion(updatePrompt.latest_version);
+                  setInstallingUpdate(false);
+                  setDismissedUpdateVer(updatePrompt.latest_version);
+                  onShowToast(
+                    t("proHome.updSkippedVersionToast", {
+                      version: updatePrompt.latest_version,
+                    })
+                  );
+                }}
+              >
+                {t("proHome.updSkipVersionBtn")}
+              </Button>
+            )}
             <Button
               type="button"
               variant="outline"
@@ -787,6 +837,11 @@ export function StartupUpdateAndAnnouncementPopups({
                       setDismissedUpdateVer(updatePrompt.latest_version);
                       return;
                     }
+                    if (res.startsWith("external_opened:") || res.startsWith("external:")) {
+                      onShowToast(t("proHome.updExternalOpenedToast"));
+                      setDismissedUpdateVer(updatePrompt.latest_version);
+                      return;
+                    }
                     onShowToast(
                       t("proHome.updLaunchedToast", {
                         info: res.replace(/^(?:external(?:_opened)?|installer_silent):/, ""),
@@ -806,12 +861,16 @@ export function StartupUpdateAndAnnouncementPopups({
               }}
             >
               {effectiveInstallingUpdate
-                ? t("proHome.updInstallingBtn")
+                ? isIosExternalUpdate
+                  ? t("proHome.updOpeningBrowserBtn")
+                  : t("proHome.updInstallingBtn")
                 : updatePrompt.update_mode === "ui_hot"
                   ? t("proHome.updUiHotBtn")
                   : updatePrompt.update_mode === "core_silent"
                     ? t("proHome.updCoreSilentBtn")
-                    : t("proHome.updInstallNowBtn")}
+                    : isIosExternalUpdate
+                      ? t("proHome.updIosDownloadBtn")
+                      : t("proHome.updInstallNowBtn")}
             </Button>
           </>
         }
@@ -915,6 +974,20 @@ export function AppUpdateCard({
   const resolvedChangelog = useResolvedTargetChangelog(updateInfo);
   const [rollbackStatus, setRollbackStatus] = useState<OtaRollbackStatusView | null>(null);
   const [rollbackDialogOpen, setRollbackDialogOpen] = useState(false);
+  const [skippedVersion, setSkippedVersion] = useState<string | null>(() =>
+    loadSkippedUpdateVersion()
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onSkipSync = () => setSkippedVersion(loadSkippedUpdateVersion());
+    window.addEventListener(SKIPPED_UPDATE_VERSION_EVENT, onSkipSync);
+    window.addEventListener("storage", onSkipSync);
+    return () => {
+      window.removeEventListener(SKIPPED_UPDATE_VERSION_EVENT, onSkipSync);
+      window.removeEventListener("storage", onSkipSync);
+    };
+  }, []);
 
   const sawActiveRunRef = useRef(false);
   if (installing) {
@@ -963,8 +1036,13 @@ export function AppUpdateCard({
       const info = await remoteApi.checkAppUpdate();
       setUpdateInfo(info);
       refreshRollbackStatus();
-      if (!info.has_update && !silent) {
-        onShowToast?.(t("proHome.updLatestToast", { version: info.current_version }));
+      if (!info.has_update) {
+        if (isUpdateVersionSkipped(info.current_version, loadSkippedUpdateVersion())) {
+          clearSkippedUpdateVersion();
+        }
+        if (!silent) {
+          onShowToast?.(t("proHome.updLatestToast", { version: info.current_version }));
+        }
       }
     } catch (e) {
       if (!silent) onShowToast?.(String(e));
@@ -984,6 +1062,10 @@ export function AppUpdateCard({
         (v) => normalizeVersionTag(v) === normalizeVersionTag(updateInfo.latest_version)
       )
   );
+  const isUserSkippedTarget = Boolean(
+    updateInfo?.has_update && isUpdateVersionSkipped(updateInfo.latest_version, skippedVersion)
+  );
+  const isIosExternalUpdate = isIosExternalUpdateInfo(updateInfo);
 
   return (
     <Card className="overflow-visible p-5 shadow-none" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -1025,12 +1107,33 @@ export function AppUpdateCard({
           >
             {checking ? t("proHome.updCheckingBtn") : t("proHome.updCheckBtn")}
           </Button>
+          {updateInfo?.has_update && !isUserSkippedTarget && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={checking || installing}
+              onClick={() => {
+                saveSkippedUpdateVersion(updateInfo.latest_version);
+                onShowToast?.(
+                  t("proHome.updSkippedVersionToast", {
+                    version: updateInfo.latest_version,
+                  })
+                );
+              }}
+            >
+              {t("proHome.updSkipVersionBtn")}
+            </Button>
+          )}
       {updateInfo?.has_update && (
             <Button
               type="button"
               size="sm"
               disabled={installing}
               onClick={() => {
+                if (isUserSkippedTarget) {
+                  clearSkippedUpdateVersion();
+                }
                 beginAppUpdateRun();
                 setTriggeringInstall(true);
                 void remoteApi
@@ -1056,6 +1159,10 @@ export function AppUpdateCard({
                       onShowToast?.(t("proHome.updCoreRestartToast", { version: ver }));
                       return;
                     }
+                    if (res.startsWith("external_opened:") || res.startsWith("external:")) {
+                      onShowToast?.(t("proHome.updExternalOpenedToast"));
+                      return;
+                    }
                     onShowToast?.(
                       t("proHome.updLaunchedToast", {
                         info: res.replace(/^(?:external(?:_opened)?|installer_silent):/, ""),
@@ -1074,12 +1181,16 @@ export function AppUpdateCard({
               }}
             >
               {installing
-                ? t("proHome.updInstallingBtn")
+                ? isIosExternalUpdate
+                  ? t("proHome.updOpeningBrowserBtn")
+                  : t("proHome.updInstallingBtn")
                 : updateInfo.update_mode === "ui_hot"
                   ? t("proHome.updUiHotBtn")
                   : updateInfo.update_mode === "core_silent"
                     ? t("proHome.updCoreSilentBtn")
-                    : t("proHome.updInstallNowBtn")}
+                    : isIosExternalUpdate
+                      ? t("proHome.updIosDownloadBtn")
+                      : t("proHome.updInstallNowBtn")}
             </Button>
           )}
         </div>
@@ -1102,6 +1213,24 @@ export function AppUpdateCard({
             t={t}
           />
         )}
+          {updateInfo?.has_update && !isUserSkippedTarget && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={checking || installing}
+              onClick={() => {
+                saveSkippedUpdateVersion(updateInfo.latest_version);
+                onShowToast?.(
+                  t("proHome.updSkippedVersionToast", {
+                    version: updateInfo.latest_version,
+                  })
+                );
+              }}
+            >
+              {t("proHome.updSkipVersionBtn")}
+            </Button>
+          )}
       {updateInfo?.has_update && (
         <>
           {isSuppressedTarget && (
@@ -1109,12 +1238,39 @@ export function AppUpdateCard({
               {t("otaRollback.suppressedHint", { version: updateInfo.latest_version })}
             </div>
           )}
+          {isUserSkippedTarget && (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                flexWrap: "wrap",
+                fontSize: 12,
+                color: "var(--text-muted)",
+              }}
+            >
+              <span>
+                {t("proHome.updSkippedVersionHint", { version: updateInfo.latest_version })}
+              </span>
+              <Button
+                type="button"
+                variant="link"
+                size="sm"
+                style={{ height: "auto", minHeight: 0, padding: 0, fontSize: 12 }}
+                onClick={() => clearSkippedUpdateVersion()}
+              >
+                {t("proHome.updRestoreReminderBtn")}
+              </Button>
+            </div>
+          )}
           <div style={{ fontSize: 12, color: "var(--online-text)" }}>
             {updateInfo.update_mode === "ui_hot"
               ? t("proHome.updUiHotDesc")
               : updateInfo.update_mode === "core_silent"
                 ? t("proHome.updCoreSilentDesc")
-                : t("proHome.updAvailableDesc")}
+                : isIosExternalUpdate
+                  ? t("proHome.updIosAvailableDesc")
+                  : t("proHome.updAvailableDesc")}
           </div>
           <UpdateReleaseNotesAndProgress
             updateInfo={updateInfo}

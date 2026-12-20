@@ -18,6 +18,7 @@ const assert: NodeAssertStrict = (
 ).default;
 import {
   CROSS_DEADZONE_PX,
+  CROSS_PAD_SIZE_PX,
   CROSS_PUCK_MAX_RADIUS_PX,
   CURSOR_TIP_OFFSET_X_PX,
   CURSOR_TIP_OFFSET_Y_PX,
@@ -28,6 +29,8 @@ import {
   SILENT_FAB_SIZE_PX,
   TOUCH_VMOUSE_ENABLED_KEY,
   TOUCH_VMOUSE_LAYOUT_KEY,
+  WHEEL_CROSS_DRAG_SLOP_PX,
+  WHEEL_CROSS_TICK_MS,
   clampExpandedMousePos,
   clampMousePanelPos,
   clampMouseToVideo,
@@ -36,6 +39,8 @@ import {
   computePalmQuickDragDelta,
   computeToggleMoveDelta,
   computeVirtualMouseEdgePan,
+  computeWheelCrossFrameStep,
+  computeWheelCrossPadOffset,
   computeWheelCrossVector,
   expandedMousePosToRatio,
   loadTouchVirtualMouseEnabled,
@@ -45,6 +50,7 @@ import {
   resetZoom1EdgePan,
   resolveCursorTipClientPoint,
   resolveCursorTipRemoteNorm,
+  resolveWheelCrossLocalPoint,
   saveTouchVirtualMouseEnabled,
   saveTouchVirtualMouseLayout,
   silentButtonPosToRatio,
@@ -642,6 +648,145 @@ describe("touchVirtualMouseEngine - 4-way scroll cross D-pad physics", () => {
     assert.equal(rotatedNeg90Up.activeDir, "up");
     assert.ok(rotatedNeg90Up.wheelDy > 0);
     assert.equal(rotatedNeg90Up.wheelDx, 0);
+
+    // Hysteresis preserves vertical axis when slight horizontal wobble crosses 45deg while |dy| > 8
+    const lockedUp = computeWheelCrossVector(20, -18, false, up);
+    assert.equal(lockedUp.activeDir, "up");
+    assert.equal(lockedUp.puckX, 0);
+    assert.equal(lockedUp.wheelDx, 0);
+    assert.ok(lockedUp.wheelDy > 0);
+
+    // Returning |dy| <= 8 allows switching to horizontal axis
+    const switchedRight = computeWheelCrossVector(20, -6, false, up);
+    assert.equal(switchedRight.activeDir, "right");
+    assert.equal(switchedRight.puckY, 0);
+    assert.ok(switchedRight.wheelDx < 0);
+  });
+
+  it("anchors cross pad offset on visible clamped panel and respects safe areas & right rail", () => {
+    assert.equal(WHEEL_CROSS_DRAG_SLOP_PX, 4);
+    assert.equal(WHEEL_CROSS_TICK_MS, 200);
+
+    const portraitBounds: VirtualMouseContainerBounds = {
+      wrapWidth: 390,
+      wrapHeight: 844,
+      safeLeft: 0,
+      safeTop: 47,
+      safeRight: 0,
+      safeBottom: 34,
+      rightRailWidth: 0,
+      bottomBarHeight: 54,
+    };
+    // Centered mouse in open area: pad centers directly over 104x120 panel
+    const centered = computeWheelCrossPadOffset(150, 300, portraitBounds);
+    assert.equal(centered.left, (MOUSE_BODY_WIDTH_PX - CROSS_PAD_SIZE_PX) / 2);
+    assert.equal(centered.top, (MOUSE_BODY_HEIGHT_PX - CROSS_PAD_SIZE_PX) / 2);
+
+    // Overhanging logical mousePos at bottom-right tip (1, 1): pad stays clamped on visible panel
+    const overhangMouseLeft = 390 + Math.abs(CURSOR_TIP_OFFSET_X_PX);
+    const overhangMouseTop = 844 + Math.abs(CURSOR_TIP_OFFSET_Y_PX);
+    const overhangOffset = computeWheelCrossPadOffset(
+      overhangMouseLeft,
+      overhangMouseTop,
+      portraitBounds
+    );
+    const absLeft = overhangMouseLeft + overhangOffset.left;
+    const absTop = overhangMouseTop + overhangOffset.top;
+    assert.equal(absLeft, 390 - CROSS_PAD_SIZE_PX - 4);
+    assert.equal(absTop, 844 - 34 - 54 - CROSS_PAD_SIZE_PX - 4);
+
+    // Landscape with safe insets & right rail
+    const landscapeBounds: VirtualMouseContainerBounds = {
+      wrapWidth: 844,
+      wrapHeight: 390,
+      safeLeft: 44,
+      safeTop: 0,
+      safeRight: 44,
+      safeBottom: 21,
+      rightRailWidth: 68,
+      bottomBarHeight: 0,
+    };
+    // Panel clamps to minLeft = 44 + 26 = 70, so idealLeft = 70 - 14 = 56 (>= minLeft 48);
+    // idealTop = 2 - 6 = -4 clamps up to minTop = 4.
+    const lsTopLeft = computeWheelCrossPadOffset(26, 2, landscapeBounds);
+    assert.equal(26 + lsTopLeft.left, 56);
+    assert.equal(2 + lsTopLeft.top, 4);
+
+    const lsRight = computeWheelCrossPadOffset(800, 120, landscapeBounds);
+    assert.equal(800 + lsRight.left, 844 - 44 - 68 - CROSS_PAD_SIZE_PX - 4);
+  });
+
+  it("accumulates refresh-rate-independent integer deltas identically at 60Hz and 120Hz", () => {
+    const idleVec = computeWheelCrossVector(2, 2, false);
+    assert.deepEqual(computeWheelCrossFrameStep(idleVec, 16.67, 0.5, -0.5), {
+      emitDx: 0,
+      emitDy: 0,
+      nextCarryX: 0,
+      nextCarryY: 0,
+    });
+    assert.deepEqual(computeWheelCrossFrameStep(computeWheelCrossVector(0, 36, false), Number.NaN, 0, 0), {
+      emitDx: 0,
+      emitDy: 0,
+      nextCarryX: 0,
+      nextCarryY: 0,
+    });
+
+    // Compare 1 second of steady gentle deflection (~12px down) across 60Hz, 120Hz, and dtMs clamping
+    const gentleDown = computeWheelCrossVector(0, 12, false);
+    let total60 = 0;
+    let carry60 = 0;
+    for (let i = 0; i < 60; i++) {
+      const s = computeWheelCrossFrameStep(gentleDown, 1000 / 60, 0, carry60);
+      assert.equal(s.emitDx, 0);
+      assert.equal(Math.trunc(s.emitDy), s.emitDy);
+      total60 += s.emitDy;
+      carry60 = s.nextCarryY;
+    }
+
+    let total120 = 0;
+    let carry120 = 0;
+    for (let i = 0; i < 120; i++) {
+      const s = computeWheelCrossFrameStep(gentleDown, 1000 / 120, 0, carry120);
+      assert.equal(s.emitDx, 0);
+      assert.equal(Math.trunc(s.emitDy), s.emitDy);
+      total120 += s.emitDy;
+      carry120 = s.nextCarryY;
+    }
+    assert.ok(Math.abs(total60 - total120) <= 1, `60Hz (${total60}) vs 120Hz (${total120}) should match`);
+    assert.ok(total60 < -150, `expected negative cumulative scroll for down, got ${total60}`);
+
+    // dtMs clamping to [4, 48]
+    const fullRight = computeWheelCrossVector(36, 0, false);
+    const clampedHigh = computeWheelCrossFrameStep(fullRight, 500, 0, 0);
+    const exact48 = computeWheelCrossFrameStep(fullRight, 48, 0, 0);
+    assert.deepEqual(clampedHigh, exact48);
+    const clampedLow = computeWheelCrossFrameStep(fullRight, 0.5, 0, 0);
+    const exact4 = computeWheelCrossFrameStep(fullRight, 4, 0, 0);
+    assert.deepEqual(clampedLow, exact4);
+  });
+
+  it("resolves cross-pad pointer offsets cleanly across 0, 90, -90, and 180 CSS rotations", () => {
+    const padRect = makeRect(100, 200, 132, 132); // center = (166, 266)
+    assert.deepEqual(resolveWheelCrossLocalPoint(166 + 20, 266 - 10, padRect, 0), {
+      localX: 20,
+      localY: -10,
+    });
+    assert.deepEqual(resolveWheelCrossLocalPoint(166 + 20, 266 - 10, padRect, 90), {
+      localX: -10,
+      localY: -20,
+    });
+    assert.deepEqual(resolveWheelCrossLocalPoint(166 + 20, 266 - 10, padRect, true), {
+      localX: -10,
+      localY: -20,
+    });
+    assert.deepEqual(resolveWheelCrossLocalPoint(166 + 20, 266 - 10, padRect, -90), {
+      localX: 10,
+      localY: 20,
+    });
+    assert.deepEqual(resolveWheelCrossLocalPoint(166 + 20, 266 - 10, padRect, 180), {
+      localX: -20,
+      localY: 10,
+    });
   });
 });
 

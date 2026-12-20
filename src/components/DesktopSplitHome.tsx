@@ -337,6 +337,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     onOpenTransferForTarget,
     onOpenTerminalForTarget,
     onConnectCloudNode,
+    onConnectAddr,
     onConnectAssistInput,
     onControlTarget,
     onRefreshHostTargets,
@@ -454,6 +455,22 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const bookmarksById = useMemo(
     () => new Map(dedupeBookmarks(bookmarks).map((b) => [b.host_id, b])),
     [bookmarks]
+  );
+
+  const resolveCustomDirectEndpoint = useCallback(
+    (deviceId: string): { addr: string; pin: string | null; requiresPin: boolean } | null => {
+      const bm = bookmarksById.get(deviceId);
+      if (!bm) return null;
+      const candidate =
+        (bm.endpoints ?? []).find((ep) => ep.addr.trim().length > 0)?.addr.trim() || bm.addr.trim();
+      if (!candidate) return null;
+      return {
+        addr: candidate,
+        pin: bm.security_pin ?? null,
+        requiresPin: Boolean(bm.security_pin?.trim()),
+      };
+    },
+    [bookmarksById]
   );
 
   const resolveRemovableDevice = useCallback(
@@ -948,7 +965,19 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       onEnterVmControl(item.host.host_id, chosenTarget, viewOnly);
       return;
     }
-    if (!item.online || item.hostDisabled || connecting) return;
+    if (!item.online) {
+      const customEp = !item.hostDisabled && !connecting ? resolveCustomDirectEndpoint(item.deviceId) : null;
+      if (customEp) {
+        onConnectAddr(
+          item.displayTitle || item.rawTitle,
+          customEp.addr,
+          customEp.requiresPin,
+          customEp.pin
+        );
+      }
+      return;
+    }
+    if (item.hostDisabled || connecting) return;
     if (item.node.node_kind === "linux_server") {
       onEnterCloudTarget(
         item.node,
@@ -1260,7 +1289,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
           <div className="mx-4 my-1"><Separator /></div>
           <div className="relative mx-4 mt-4 mb-2">
             <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
-            <Input type="search" className="h-8 bg-background pl-8 text-[13px]" value={searchQuery}
+            <Input type="text" role="searchbox" className="h-8 bg-background pl-8 text-[13px] md:text-[13px]" value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)} aria-label={t("proHome.sidebarSearch")}
               placeholder={t("proHome.sidebarSearch")} />
           </div>
@@ -1940,6 +1969,20 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       onPrimaryEnter={(item, viewOnly, preferredTarget) =>
                         handlePrimaryEnter(item, viewOnly, preferredTarget)
                       }
+                      customDirectAddr={
+                        selectedItem.kind === "cloud" && !selectedItem.online
+                          ? resolveCustomDirectEndpoint(selectedItem.deviceId)?.addr ?? null
+                          : null
+                      }
+                      onForceDirectConnect={(addr) => {
+                        const bm = bookmarksById.get(selectedItem.deviceId);
+                        onConnectAddr(
+                          selectedItem.displayTitle || selectedItem.rawTitle,
+                          addr,
+                          Boolean(bm?.security_pin?.trim()),
+                          bm?.security_pin ?? null
+                        );
+                      }}
                       onEnterDisplayTarget={(item, disp, viewOnly) => {
                         const vo = viewOnly ?? false;
                         if (item.kind === "connected") {
@@ -3035,6 +3078,25 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                                 {endpointScopeLabel(t, ep.scope)}
                               </Badge>
                             </div>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="h-6 shrink-0 px-2 text-[11px]"
+                              title={t("proHome.forceDirectConnectBtn")}
+                              onClick={() => {
+                                const bm = bookmarksById.get(endpointHostId);
+                                onConnectAddr(
+                                  mgrRemarkModal.rawTitle,
+                                  ep.addr,
+                                  Boolean(bm?.security_pin?.trim()),
+                                  bm?.security_pin ?? null
+                                );
+                                setMgrRemarkModal(null);
+                              }}
+                            >
+                              {t("desk.connectNow")}
+                            </Button>
                             <Button
                               type="button"
                               variant="ghost"

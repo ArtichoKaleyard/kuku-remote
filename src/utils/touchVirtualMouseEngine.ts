@@ -16,6 +16,8 @@ export const CROSS_PAD_SIZE_PX = 132;
 export const CROSS_PUCK_MAX_RADIUS_PX = 36;
 export const CROSS_DEADZONE_PX = 5;
 export const DIRECT_WHEEL_DRAG_SLOP_PX = 3;
+export const WHEEL_CROSS_DRAG_SLOP_PX = 4;
+export const WHEEL_CROSS_TICK_MS = 200;
 
 /** Computes incremental 2D wheel deltas directly while dragging the virtual mouse scroll wheel. */
 export function computeDirectWheelDragDelta(
@@ -717,4 +719,70 @@ export function computeWheelCrossVector(
   return horizontal
     ? { ...zero, puckX: value, wheelDx: units, activeDir: value < 0 ? "left" : "right" }
     : { ...zero, puckY: value, wheelDy: units, activeDir: value < 0 ? "up" : "down" };
+}
+
+/** Computes the cross-pad position relative to the logical mouse origin, anchored on the visible panel. */
+export function computeWheelCrossPadOffset(
+  mouseLeftPx: number,
+  mouseTopPx: number,
+  bounds: VirtualMouseContainerBounds
+): { left: number; top: number } {
+  const panel = clampMousePanelPos(mouseLeftPx, mouseTopPx, bounds);
+  const idealLeft = panel.leftPx + (MOUSE_BODY_WIDTH_PX - CROSS_PAD_SIZE_PX) / 2;
+  const idealTop = panel.topPx + (MOUSE_BODY_HEIGHT_PX - CROSS_PAD_SIZE_PX) / 2;
+
+  const minLeft = Math.max(4, Math.max(0, bounds.safeLeft || 0) + 4);
+  const maxLeft = Math.max(
+    minLeft,
+    bounds.wrapWidth - Math.max(0, bounds.safeRight || 0) - Math.max(0, bounds.rightRailWidth || 0) - CROSS_PAD_SIZE_PX - 4
+  );
+  const minTop = Math.max(4, Math.max(0, bounds.safeTop || 0) + 4);
+  const maxTop = Math.max(
+    minTop,
+    bounds.wrapHeight - Math.max(0, bounds.safeBottom || 0) - Math.max(0, bounds.bottomBarHeight || 0) - CROSS_PAD_SIZE_PX - 4
+  );
+
+  const clampedLeft = Math.min(maxLeft, Math.max(minLeft, idealLeft));
+  const clampedTop = Math.min(maxTop, Math.max(minTop, idealTop));
+  return {
+    left: normalizeZero(clampedLeft - mouseLeftPx),
+    top: normalizeZero(clampedTop - mouseTopPx),
+  };
+}
+
+/** Refresh-rate-independent integer wheel delta accumulator for cross-wheel scrolling. */
+export function computeWheelCrossFrameStep(
+  vec: WheelCrossVector,
+  dtMs: number,
+  carryX: number,
+  carryY: number
+): { emitDx: number; emitDy: number; nextCarryX: number; nextCarryY: number } {
+  if (!vec.activeDir || !Number.isFinite(dtMs)) {
+    return { emitDx: 0, emitDy: 0, nextCarryX: 0, nextCarryY: 0 };
+  }
+  const clampedDt = Math.min(48, Math.max(4, dtMs));
+  const scale = clampedDt / WHEEL_CROSS_TICK_MS;
+  const rawX = (Number.isFinite(carryX) ? carryX : 0) + vec.wheelDx * scale;
+  const rawY = (Number.isFinite(carryY) ? carryY : 0) + vec.wheelDy * scale;
+  const emitDx = normalizeZero(Math.trunc(rawX));
+  const emitDy = normalizeZero(Math.trunc(rawY));
+  return {
+    emitDx,
+    emitDy,
+    nextCarryX: normalizeZero(rawX - emitDx),
+    nextCarryY: normalizeZero(rawY - emitDy),
+  };
+}
+
+/** Resolves a client pointer coordinate into the rotated local frame centered on the cross pad. */
+export function resolveWheelCrossLocalPoint(
+  clientX: number,
+  clientY: number,
+  padRect: VirtualMouseRect,
+  cssRotated90: boolean | 0 | 90 | 180 | -90
+): { localX: number; localY: number } {
+  const centerX = padRect.left + padRect.width / 2;
+  const centerY = padRect.top + padRect.height / 2;
+  const { dx, dy } = computeToggleMoveDelta(clientX - centerX, clientY - centerY, cssRotated90);
+  return { localX: dx, localY: dy };
 }

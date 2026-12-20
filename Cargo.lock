@@ -3215,7 +3215,7 @@ dependencies = [
 [[package]]
 name = "kuku-gfx"
 version = "0.1.9"
-source = "git+https://github.com/kukuvm/kuku-gfx.git?branch=main#310571bb1dbe231beddf17537fca8dc39d94ce98"
+source = "git+https://github.com/kukuvm/kuku-gfx.git?branch=main#2260d5559ad60179d5e87d74e561a9d2c8ebcf19"
 dependencies = [
  "lz4_flex",
 ]
@@ -3223,7 +3223,7 @@ dependencies = [
 [[package]]
 name = "kuku-proto"
 version = "0.1.9"
-source = "git+https://github.com/kukuvm/kuku-proto.git?branch=main#f3a60f703327529c9688d1d9a1c88bf998942ce1"
+source = "git+https://github.com/kukuvm/kuku-proto.git?branch=main#dadf6678f23256febab2e4fa26a00b986c168d21"
 dependencies = [
  "chrono",
  "ed25519-dalek 2.2.0",

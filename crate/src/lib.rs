@@ -107,7 +107,7 @@ pub use cloud::{
     set_prefer_official_relay_only, smart_connect_local_peer, smart_connect_self_hosted_peer,
     smart_connect_self_hosted_peer_with_mode, spawn_private_node_standby_worker,
     spawn_private_node_standby_worker_with_telemetry, spawn_standby_self_hosted_relay,
-    trusted_cloud_authority_pubkey,
+    trusted_cloud_authority_pubkey, with_explicit_custom_direct_addrs,
 };
 #[cfg(feature = "cloud")]
 pub use cloud::{

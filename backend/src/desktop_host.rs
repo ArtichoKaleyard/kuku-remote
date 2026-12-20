@@ -1244,7 +1244,7 @@ pub fn set_linux_prefer_drm_capture(enabled: bool) {
 }
 
 static LINUX_CLOSE_PORTAL_ON_IDLE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(true);
+    std::sync::atomic::AtomicBool::new(false);
 
 pub fn is_linux_close_portal_on_idle() -> bool {
     LINUX_CLOSE_PORTAL_ON_IDLE.load(std::sync::atomic::Ordering::Acquire)
@@ -2446,8 +2446,9 @@ pub use platform::{
 #[cfg(target_os = "macos")]
 pub use self::platform::{
     activate_app_foreground, clear_local_event_suppression, has_any_active_capture_stream,
-    peek_lazy_idle_rgba, set_h264_quality_bounds, start_relative_mouse_monitor,
-    stop_relative_mouse_monitor, take_user_stopped_capture,
+    peek_lazy_idle_rgba, peek_lazy_idle_rgba_into, set_h264_quality_bounds,
+    start_relative_mouse_monitor, stop_relative_mouse_monitor, take_captured_video_with_dirty,
+    take_user_stopped_capture,
 };
 
 /// Triggers at most one macOS Screen Recording TCC registration/prompt per process without

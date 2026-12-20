@@ -2751,6 +2751,14 @@ canvas[data-crisp-webkit="1"] {
   flex-shrink: 0;
 }
 
+.kr-pro-stage-bar-wrap.has-mac-notch {
+  background: #13151d;
+}
+
+:root[data-theme="light"] .kr-pro-stage-bar-wrap.has-mac-notch {
+  background: #eef0f4;
+}
+
 .kr-pro-stage-bar-wrap.is-floating-overlay,
 .kr-pro-stage-bar-wrap.is-fullscreen:not(.is-pinned) {
   position: fixed;

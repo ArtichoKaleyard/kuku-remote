@@ -467,9 +467,16 @@ export function computeToggleLockHideTopBarPatch(
   };
 }
 
+export interface DesktopNotchAvoidBand {
+  leftPx: number;
+  rightPx: number;
+  marginPx?: number;
+}
+
 /**
  * Computes a clamped pixel `left` position for the ~64px top pull-tab capsule so it never overlaps
- * macOS overlay traffic lights (`x < 84px`) or the right-edge Android action dock rail (`54px`).
+ * macOS overlay traffic lights (`x < 84px`), the right-edge Android action dock rail (`54px`), or
+ * an active MacBook camera housing (`notchAvoidBand`) in borderless fullscreen.
  */
 export function clampDesktopPullTabLeftPx(params: {
   ratio: number;
@@ -477,6 +484,7 @@ export function clampDesktopPullTabLeftPx(params: {
   pillWidth?: number;
   macTrafficLightInset?: number;
   hasRightAndroidDockRail?: boolean;
+  notchAvoidBand?: DesktopNotchAvoidBand | null;
 }): number {
   const pillW = Math.max(40, params.pillWidth ?? 64);
   const vw = Math.max(240, params.viewportWidth || 1200);
@@ -485,7 +493,27 @@ export function clampDesktopPullTabLeftPx(params: {
   const maxLeft = Math.max(minLeft, vw - pillW - rightReserve);
   const safeRatio = clampNormalizedRatio(params.ratio, 0.06, 0.94, 0.5);
   const desiredLeft = Math.round(vw * safeRatio - pillW / 2);
-  return Math.min(maxLeft, Math.max(minLeft, desiredLeft));
+  const clamped = Math.min(maxLeft, Math.max(minLeft, desiredLeft));
+  const notch = params.notchAvoidBand;
+  if (!notch || !(notch.rightPx > notch.leftPx)) {
+    return clamped;
+  }
+  const margin = Math.max(0, Math.round(notch.marginPx ?? 12));
+  const exclLeft = Math.max(0, Math.floor(notch.leftPx) - margin);
+  const exclRight = Math.min(vw, Math.ceil(notch.rightPx) + margin);
+  if (clamped < exclRight && clamped + pillW > exclLeft) {
+    const rightCand = exclRight;
+    const leftCand = exclLeft - pillW;
+    const canRight = rightCand <= maxLeft;
+    const canLeft = leftCand >= minLeft;
+    const desiredCenter = desiredLeft + pillW / 2;
+    const notchCenter = (notch.leftPx + notch.rightPx) / 2;
+    if (desiredCenter < notchCenter) {
+      return canLeft ? leftCand : canRight ? rightCand : clamped;
+    }
+    return canRight ? rightCand : canLeft ? leftCand : clamped;
+  }
+  return clamped;
 }
 
 /**

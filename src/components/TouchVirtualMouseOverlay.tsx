@@ -20,29 +20,34 @@ import {
 } from "../api/remote";
 import type { ViewportTransform } from "../utils/kukuDesktopInput";
 import {
+  CROSS_PAD_SIZE_PX,
   CURSOR_TIP_OFFSET_X_PX,
   CURSOR_TIP_OFFSET_Y_PX,
-  DIRECT_WHEEL_DRAG_SLOP_PX,
   MOUSE_BODY_HEIGHT_PX,
   MOUSE_BODY_WIDTH_PX,
   SILENT_FAB_SIZE_PX,
+  WHEEL_CROSS_DRAG_SLOP_PX,
   clampExpandedMousePos,
   clampMousePanelPos,
   clampMouseToVideo,
   clampSilentButtonPos,
-  computeDirectWheelDragDelta,
   computePalmQuickDragDelta,
   computeToggleMoveDelta,
   computeVirtualMouseEdgePan,
+  computeWheelCrossFrameStep,
+  computeWheelCrossPadOffset,
+  computeWheelCrossVector,
   expandedMousePosToRatio,
   loadTouchVirtualMouseLayout,
   ratioToExpandedMousePos,
   ratioToSilentButtonPos,
   resolveCursorTipRemoteNorm,
+  resolveWheelCrossLocalPoint,
   saveTouchVirtualMouseLayout,
   silentButtonPosToRatio,
   type TouchVirtualMouseSavedLayout,
   type VirtualMouseContainerBounds,
+  type WheelCrossVector,
 } from "../utils/touchVirtualMouseEngine";
 
 export type TouchVirtualMouseMode = "silent" | "expanded" | "wheel_cross";
@@ -73,6 +78,18 @@ const TOUCH_LOCK_STYLE: CSSProperties = {
 // Ergonomic mouse body contour inside 104x120: top dome rx~45, bottom palm contour rx~31.
 const MOUSE_BODY_PATH =
   "M 46 1 H 58 C 82.8 1 103 21.2 103 46 V 88 C 103 105.1 89.1 119 72 119 H 32 C 14.9 119 1 105.1 1 88 V 46 C 1 21.2 21.2 1 46 1 Z";
+
+// 4-way scroll wheel cross pad contour inside 132x132.
+const CROSS_PAD_PATH =
+  "M 56 4 H 76 A 13 13 0 0 1 89 17 V 36 A 7 7 0 0 0 96 43 H 115 A 13 13 0 0 1 128 56 V 76 A 13 13 0 0 1 115 89 H 96 A 7 7 0 0 0 89 96 V 115 A 13 13 0 0 1 76 128 H 56 A 13 13 0 0 1 43 115 V 96 A 7 7 0 0 0 36 89 H 17 A 13 13 0 0 1 4 76 V 56 A 13 13 0 0 1 17 43 H 36 A 7 7 0 0 0 43 36 V 17 A 13 13 0 0 1 56 4 Z";
+
+const ZERO_WHEEL_CROSS_VECTOR: WheelCrossVector = {
+  puckX: 0,
+  puckY: 0,
+  wheelDx: 0,
+  wheelDy: 0,
+  activeDir: null,
+};
 
 function clearAndroidGestureExclusion(): void {
   setMobileGestureExclusionRect(null);
@@ -180,7 +197,12 @@ function SplitWingPointerGraphic({
   );
 }
 
-type WheelPhase = "idle" | "pill_pending" | "pill_vertical_slide";
+type WheelPhase =
+  | "idle"
+  | "pill_pending"
+  | "cross_hold_slide"
+  | "cross_latched_puck"
+  | "cross_latched_arm";
 
 export function TouchVirtualMouseOverlay({
   t,
@@ -195,7 +217,7 @@ export function TouchVirtualMouseOverlay({
   onApplyEdgeViewportPan,
   onPointerEvent,
   onWheelDelta2D,
-  backInterceptorRef: _backInterceptorRef,
+  backInterceptorRef,
 }: TouchVirtualMouseOverlayProps) {
   const clipPathId = `kr-vmouse-body-${useId().replace(/:/g, "")}`;
   const [mode, setMode] = useState<TouchVirtualMouseMode>("silent");
@@ -204,6 +226,11 @@ export function TouchVirtualMouseOverlay({
   const [palmActive, setPalmActive] = useState(false);
   const [pressedMask, setPressedMask] = useState(0);
   const [wheelPillActive, setWheelPillActive] = useState(false);
+  const [crossDirMask, setCrossDirMask] = useState(0);
+  const [crossOffset, setCrossOffset] = useState<{ left: number; top: number }>({
+    left: (MOUSE_BODY_WIDTH_PX - CROSS_PAD_SIZE_PX) / 2,
+    top: (MOUSE_BODY_HEIGHT_PX - CROSS_PAD_SIZE_PX) / 2,
+  });
 
   const modeRef = useRef<TouchVirtualMouseMode>("silent");
   modeRef.current = mode;
@@ -214,6 +241,13 @@ export function TouchVirtualMouseOverlay({
   const activeClusterDomRef = useRef<HTMLDivElement | null>(null);
   const panelDomRef = useRef<HTMLDivElement | null>(null);
   const wheelPillDomRef = useRef<HTMLDivElement | null>(null);
+  const crossPadDomRef = useRef<HTMLDivElement | null>(null);
+  const crossPuckDomRef = useRef<HTMLDivElement | null>(null);
+  const crossLatchedRef = useRef<boolean>(false);
+  const wheelCrossVecRef = useRef<WheelCrossVector>({ ...ZERO_WHEEL_CROSS_VECTOR });
+  const wheelCarryRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const wheelRafIdRef = useRef<number | null>(null);
+  const wheelLastFrameMsRef = useRef<number>(0);
 
   const silentPosRef = useRef<{ leftPx: number; topPx: number }>({ leftPx: 300, topPx: 260 });
   const mousePosRef = useRef<{ leftPx: number; topPx: number }>({ leftPx: 220, topPx: 240 });
@@ -305,6 +339,10 @@ export function TouchVirtualMouseOverlay({
     originClientY: number;
     lastClientX: number;
     lastClientY: number;
+    armBaseLocalX: number;
+    armBaseLocalY: number;
+    didSlide: boolean;
+    timerId: number | null;
   }>({
     active: false,
     pointerId: -1,
@@ -313,10 +351,16 @@ export function TouchVirtualMouseOverlay({
     originClientY: 0,
     lastClientX: 0,
     lastClientY: 0,
+    armBaseLocalX: 0,
+    armBaseLocalY: 0,
+    didSlide: false,
+    timerId: null,
   });
 
   const onPointerEventRef = useRef(onPointerEvent);
   onPointerEventRef.current = onPointerEvent;
+  const onWheelDelta2DRef = useRef(onWheelDelta2D);
+  onWheelDelta2DRef.current = onWheelDelta2D;
   const onApplyEdgeViewportPanRef = useRef(onApplyEdgeViewportPan);
   onApplyEdgeViewportPanRef.current = onApplyEdgeViewportPan;
 
@@ -413,7 +457,9 @@ export function TouchVirtualMouseOverlay({
       const activeEl =
         modeRef.current === "silent"
           ? silentDomRef.current
-          : panelDomRef.current ?? activeClusterDomRef.current;
+          : modeRef.current === "wheel_cross"
+            ? crossPadDomRef.current ?? activeClusterDomRef.current
+            : panelDomRef.current ?? activeClusterDomRef.current;
       updateAndroidGestureExclusionForElement(activeEl);
     },
     [visible]
@@ -484,8 +530,121 @@ export function TouchVirtualMouseOverlay({
     edgeStep.current = { x: 0, y: 0 };
   }, []);
 
+  const stopWheelCrossLoop = useCallback(() => {
+    if (wheelRafIdRef.current !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(wheelRafIdRef.current);
+      wheelRafIdRef.current = null;
+    }
+    wheelLastFrameMsRef.current = 0;
+    wheelCarryRef.current = { x: 0, y: 0 };
+    wheelCrossVecRef.current = { ...ZERO_WHEEL_CROSS_VECTOR };
+    if (crossPuckDomRef.current) {
+      crossPuckDomRef.current.style.transform = "translate3d(0px, 0px, 0)";
+    }
+    setCrossDirMask(0);
+  }, []);
+
+  const startWheelCrossLoop = useCallback(() => {
+    if (wheelRafIdRef.current !== null || typeof window === "undefined") return;
+    const tick = (nowMs: number) => {
+      const vec = wheelCrossVecRef.current;
+      if (modeRef.current !== "wheel_cross" || !vec.activeDir) {
+        wheelRafIdRef.current = null;
+        wheelLastFrameMsRef.current = 0;
+        wheelCarryRef.current = { x: 0, y: 0 };
+        return;
+      }
+      const prevMs = wheelLastFrameMsRef.current;
+      wheelLastFrameMsRef.current = nowMs;
+      const dtMs = prevMs > 0 ? nowMs - prevMs : 16.67;
+      const step = computeWheelCrossFrameStep(
+        vec,
+        dtMs,
+        wheelCarryRef.current.x,
+        wheelCarryRef.current.y
+      );
+      wheelCarryRef.current = { x: step.nextCarryX, y: step.nextCarryY };
+      if (step.emitDx !== 0 || step.emitDy !== 0) {
+        onWheelDelta2DRef.current(step.emitDx, step.emitDy);
+      }
+      wheelRafIdRef.current = window.requestAnimationFrame(tick);
+    };
+    wheelLastFrameMsRef.current = 0;
+    wheelRafIdRef.current = window.requestAnimationFrame(tick);
+  }, []);
+
+  const applyWheelCrossVector = useCallback(
+    (vec: WheelCrossVector) => {
+      const prevDir = wheelCrossVecRef.current.activeDir;
+      wheelCrossVecRef.current = vec;
+      if (crossPuckDomRef.current) {
+        crossPuckDomRef.current.style.transform = `translate3d(${vec.puckX}px, ${vec.puckY}px, 0)`;
+      }
+      const nextMask =
+        vec.activeDir === "up"
+          ? 1
+          : vec.activeDir === "down"
+            ? 2
+            : vec.activeDir === "left"
+              ? 4
+              : vec.activeDir === "right"
+                ? 8
+                : 0;
+      setCrossDirMask((prev) => (prev === nextMask ? prev : nextMask));
+      if (vec.activeDir) {
+        if (prevDir !== vec.activeDir) {
+          wheelCarryRef.current = { x: 0, y: 0 };
+        }
+        startWheelCrossLoop();
+      } else {
+        wheelCarryRef.current = { x: 0, y: 0 };
+      }
+    },
+    [startWheelCrossLoop]
+  );
+
+  const enterWheelCross = useCallback(
+    (didSlide: boolean, haptic: "light" | "medium") => {
+      const wg = wheelGestureRef.current;
+      wg.phase = "cross_hold_slide";
+      wg.didSlide = didSlide;
+      crossLatchedRef.current = false;
+      const bounds = readContainerBounds();
+      setCrossOffset(
+        computeWheelCrossPadOffset(mousePosRef.current.leftPx, mousePosRef.current.topPx, bounds)
+      );
+      setWheelPillActive(false);
+      // Set ref synchronously before setMode so rAF does not bail on frame 1 prior to commit.
+      modeRef.current = "wheel_cross";
+      setMode("wheel_cross");
+      triggerHapticSafe(haptic);
+    },
+    [readContainerBounds]
+  );
+
+  const exitWheelCrossToExpanded = useCallback(
+    (haptic: boolean) => {
+      const wg = wheelGestureRef.current;
+      if (wg.timerId !== null) {
+        window.clearTimeout(wg.timerId);
+        wg.timerId = null;
+      }
+      wg.active = false;
+      wg.phase = "idle";
+      wg.didSlide = false;
+      crossLatchedRef.current = false;
+      stopWheelCrossLoop();
+      setWheelPillActive(false);
+      modeRef.current = "expanded";
+      setMode("expanded");
+      if (haptic) triggerHapticSafe("light");
+    },
+    [stopWheelCrossLoop]
+  );
+
   const releaseAllActiveInteractions = useCallback(() => {
     stopEdge();
+    stopWheelCrossLoop();
 
     const silent = silentGestureRef.current;
     if (silent.timerId !== null) window.clearTimeout(silent.timerId);
@@ -501,8 +660,17 @@ export function TouchVirtualMouseOverlay({
     toggle.longReady = false;
 
     const wg = wheelGestureRef.current;
+    if (wg.timerId !== null) window.clearTimeout(wg.timerId);
+    wg.timerId = null;
     wg.active = false;
     wg.phase = "idle";
+    wg.didSlide = false;
+    crossLatchedRef.current = false;
+
+    if (modeRef.current === "wheel_cross") {
+      modeRef.current = "expanded";
+      setMode("expanded");
+    }
 
     collapseBtnGestureRef.current.active = false;
     bodyContacts.current.clear();
@@ -523,7 +691,7 @@ export function TouchVirtualMouseOverlay({
     setPalmActive(false);
     setPressedMask(0);
     setWheelPillActive(false);
-  }, [stopEdge, viewportLiveRef]);
+  }, [stopEdge, stopWheelCrossLoop, viewportLiveRef]);
 
   const applyMouseTranslation = useCallback(
     function translate(dx: number, dy: number) {
@@ -670,6 +838,15 @@ export function TouchVirtualMouseOverlay({
       applyMouseTranslation(0, 0);
     }
     const bounds = readContainerBounds();
+    if (mode === "wheel_cross") {
+      setCrossOffset(
+        computeWheelCrossPadOffset(mousePosRef.current.leftPx, mousePosRef.current.topPx, bounds)
+      );
+      if (crossPuckDomRef.current) {
+        const v = wheelCrossVecRef.current;
+        crossPuckDomRef.current.style.transform = `translate3d(${v.puckX}px, ${v.puckY}px, 0)`;
+      }
+    }
     syncDomTransforms(bounds);
     syncAndroidExclusionNow(true);
   }, [
@@ -702,6 +879,11 @@ export function TouchVirtualMouseOverlay({
         mousePosRef.current.topPx,
         bounds
       );
+      if (modeRef.current === "wheel_cross") {
+        setCrossOffset(
+          computeWheelCrossPadOffset(mousePosRef.current.leftPx, mousePosRef.current.topPx, bounds)
+        );
+      }
       syncDomTransforms(bounds);
       syncAndroidExclusionNow(true);
     };
@@ -790,6 +972,22 @@ export function TouchVirtualMouseOverlay({
       clearAndroidGestureExclusion();
     };
   }, [visible, releaseAllActiveInteractions]);
+
+  useEffect(() => {
+    if (!backInterceptorRef) return;
+    if (!visible || mode !== "wheel_cross") {
+      backInterceptorRef.current = null;
+      return;
+    }
+    backInterceptorRef.current = () => {
+      if (modeRef.current !== "wheel_cross") return false;
+      exitWheelCrossToExpanded(true);
+      return true;
+    };
+    return () => {
+      backInterceptorRef.current = null;
+    };
+  }, [backInterceptorRef, visible, mode, exitWheelCrossToExpanded]);
 
   if (!visible) {
     return null;
@@ -1096,17 +1294,30 @@ export function TouchVirtualMouseOverlay({
     }
   };
 
-  // Direct-drag scroll wheel handlers (vertical + horizontal drag scroll immediately; quick tap emits 1 notch)
+  // Scroll wheel pill & 4-way cross-wheel handlers:
+  // - Quick tap emits a single notch (+48 top half / -48 bottom half).
+  // - Dragging past slop OR holding 240ms enters the 4-way cross-wheel pad immediately.
   const handleWheelPillPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
     e.preventDefault();
     if (bodyContacts.current.size || wheelGestureRef.current.active) return;
-    capturePointerSafe(e.currentTarget, e.pointerId);
+    // Capture on the persistent active cluster so switching expanded -> wheel_cross never drops capture.
+    capturePointerSafe(activeClusterDomRef.current ?? e.currentTarget, e.pointerId);
     const tipNorm = projectCurrentTipNorm();
     onPointerEvent(heldButtonsMaskRef.current, tipNorm.nx, tipNorm.ny);
 
+    if (wheelGestureRef.current.timerId !== null) {
+      window.clearTimeout(wheelGestureRef.current.timerId);
+    }
     const startX = e.clientX;
     const startY = e.clientY;
+    const timerId = window.setTimeout(() => {
+      const wg = wheelGestureRef.current;
+      if (!wg.active || wg.phase !== "pill_pending") return;
+      wg.timerId = null;
+      enterWheelCross(false, "medium");
+    }, 240);
+
     wheelGestureRef.current = {
       active: true,
       pointerId: e.pointerId,
@@ -1115,11 +1326,71 @@ export function TouchVirtualMouseOverlay({
       originClientY: startY,
       lastClientX: startX,
       lastClientY: startY,
+      armBaseLocalX: 0,
+      armBaseLocalY: 0,
+      didSlide: false,
+      timerId,
     };
     setWheelPillActive(true);
   };
 
-  const handleWheelPillPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+  const handleWheelCrossPadPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    e.preventDefault();
+    if (modeRef.current !== "wheel_cross" || wheelGestureRef.current.active) return;
+    capturePointerSafe(activeClusterDomRef.current ?? e.currentTarget, e.pointerId);
+    const tipNorm = projectCurrentTipNorm();
+    onPointerEvent(heldButtonsMaskRef.current, tipNorm.nx, tipNorm.ny);
+
+    const padEl = crossPadDomRef.current;
+    const local = padEl
+      ? resolveWheelCrossLocalPoint(
+          e.clientX,
+          e.clientY,
+          padEl.getBoundingClientRect(),
+          cssRotated90
+        )
+      : { localX: 0, localY: 0 };
+
+    if (Math.hypot(local.localX, local.localY) <= 23) {
+      wheelGestureRef.current = {
+        active: true,
+        pointerId: e.pointerId,
+        phase: "cross_latched_puck",
+        originClientX: e.clientX,
+        originClientY: e.clientY,
+        lastClientX: e.clientX,
+        lastClientY: e.clientY,
+        armBaseLocalX: 0,
+        armBaseLocalY: 0,
+        didSlide: false,
+        timerId: null,
+      };
+      triggerHapticSafe("light");
+      return;
+    }
+
+    const isHorizontal = Math.abs(local.localX) > Math.abs(local.localY);
+    const armX = isHorizontal ? (local.localX < 0 ? -26 : 26) : 0;
+    const armY = isHorizontal ? 0 : local.localY < 0 ? -26 : 26;
+    wheelGestureRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      phase: "cross_latched_arm",
+      originClientX: e.clientX,
+      originClientY: e.clientY,
+      lastClientX: e.clientX,
+      lastClientY: e.clientY,
+      armBaseLocalX: armX,
+      armBaseLocalY: armY,
+      didSlide: true,
+      timerId: null,
+    };
+    triggerHapticSafe("light");
+    applyWheelCrossVector(computeWheelCrossVector(armX, armY, false));
+  };
+
+  const handleWheelClusterPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     const wg = wheelGestureRef.current;
     if (!wg.active || wg.pointerId !== e.pointerId) return;
     e.stopPropagation();
@@ -1130,37 +1401,60 @@ export function TouchVirtualMouseOverlay({
         e.clientY - wg.originClientY,
         cssRotated90
       );
-      if (Math.hypot(off.dx, off.dy) >= DIRECT_WHEEL_DRAG_SLOP_PX) {
-        wg.phase = "pill_vertical_slide";
-        const delta = computeDirectWheelDragDelta(
-          e.clientX - wg.originClientX,
-          e.clientY - wg.originClientY,
-          cssRotated90
-        );
+      if (Math.hypot(off.dx, off.dy) >= WHEEL_CROSS_DRAG_SLOP_PX) {
+        if (wg.timerId !== null) {
+          window.clearTimeout(wg.timerId);
+          wg.timerId = null;
+        }
+        enterWheelCross(true, "light");
         wg.lastClientX = e.clientX;
         wg.lastClientY = e.clientY;
-        if (delta.wheelDx !== 0 || delta.wheelDy !== 0) {
-          onWheelDelta2D(delta.wheelDx, delta.wheelDy);
-        }
+        const vec = computeWheelCrossVector(
+          e.clientX - wg.originClientX,
+          e.clientY - wg.originClientY,
+          cssRotated90,
+          wheelCrossVecRef.current
+        );
+        applyWheelCrossVector(vec);
       }
       return;
     }
 
-    if (wg.phase === "pill_vertical_slide") {
-      const delta = computeDirectWheelDragDelta(
-        e.clientX - wg.lastClientX,
-        e.clientY - wg.lastClientY,
-        cssRotated90
-      );
+    if (wg.phase === "cross_hold_slide" || wg.phase === "cross_latched_puck") {
       wg.lastClientX = e.clientX;
       wg.lastClientY = e.clientY;
-      if (delta.wheelDx !== 0 || delta.wheelDy !== 0) {
-        onWheelDelta2D(delta.wheelDx, delta.wheelDy);
+      const vec = computeWheelCrossVector(
+        e.clientX - wg.originClientX,
+        e.clientY - wg.originClientY,
+        cssRotated90,
+        wheelCrossVecRef.current
+      );
+      if (vec.activeDir !== null || Math.hypot(vec.puckX, vec.puckY) >= 6) {
+        wg.didSlide = true;
       }
+      applyWheelCrossVector(vec);
+      return;
+    }
+
+    if (wg.phase === "cross_latched_arm") {
+      wg.lastClientX = e.clientX;
+      wg.lastClientY = e.clientY;
+      const delta = computeToggleMoveDelta(
+        e.clientX - wg.originClientX,
+        e.clientY - wg.originClientY,
+        cssRotated90
+      );
+      const vec = computeWheelCrossVector(
+        wg.armBaseLocalX + delta.dx,
+        wg.armBaseLocalY + delta.dy,
+        false,
+        wheelCrossVecRef.current
+      );
+      applyWheelCrossVector(vec);
     }
   };
 
-  const handleWheelPillPointerEnd = (
+  const handleWheelClusterPointerEnd = (
     e: ReactPointerEvent<HTMLDivElement>,
     cancelled: boolean
   ) => {
@@ -1168,12 +1462,24 @@ export function TouchVirtualMouseOverlay({
     if (!wg.active || wg.pointerId !== e.pointerId) return;
     e.stopPropagation();
 
+    if (wg.timerId !== null) {
+      window.clearTimeout(wg.timerId);
+      wg.timerId = null;
+    }
     const phase = wg.phase;
+    const didSlide = wg.didSlide;
     wg.active = false;
     wg.phase = "idle";
+    wg.didSlide = false;
     setWheelPillActive(false);
 
     if (cancelled) {
+      stopWheelCrossLoop();
+      if (phase === "cross_hold_slide") {
+        crossLatchedRef.current = false;
+        modeRef.current = "expanded";
+        setMode("expanded");
+      }
       return;
     }
 
@@ -1181,24 +1487,53 @@ export function TouchVirtualMouseOverlay({
       let isTopHalf = true;
       const pillEl = wheelPillDomRef.current;
       if (pillEl) {
-        const r = pillEl.getBoundingClientRect();
-        const rotDeg =
-          cssRotated90 === -90 ? -90 : cssRotated90 === 90 || cssRotated90 === true ? 90 : 0;
-        if (rotDeg === 90) {
-          isTopHalf = r.right - e.clientX <= r.width / 2;
-        } else if (rotDeg === -90) {
-          isTopHalf = e.clientX - r.left <= r.width / 2;
-        } else {
-          isTopHalf = e.clientY - r.top <= r.height / 2;
-        }
+        const local = resolveWheelCrossLocalPoint(
+          e.clientX,
+          e.clientY,
+          pillEl.getBoundingClientRect(),
+          cssRotated90
+        );
+        isTopHalf = local.localY <= 0;
       }
       triggerHapticSafe("light");
-      onWheelDelta2D(0, isTopHalf ? 48 : -48);
+      onWheelDelta2DRef.current(0, isTopHalf ? 48 : -48);
+      return;
+    }
+
+    if (phase === "cross_hold_slide") {
+      stopWheelCrossLoop();
+      if (didSlide) {
+        crossLatchedRef.current = false;
+        modeRef.current = "expanded";
+        setMode("expanded");
+      } else {
+        crossLatchedRef.current = true;
+      }
+      return;
+    }
+
+    if (phase === "cross_latched_puck") {
+      stopWheelCrossLoop();
+      if (!didSlide) {
+        crossLatchedRef.current = false;
+        modeRef.current = "expanded";
+        setMode("expanded");
+        triggerHapticSafe("light");
+      }
+      return;
+    }
+
+    if (phase === "cross_latched_arm") {
+      stopWheelCrossLoop();
     }
   };
 
   const leftPressed = Boolean(pressedMask & 1);
   const rightPressed = Boolean(pressedMask & 2);
+  const crossUpActive = (crossDirMask & 1) !== 0;
+  const crossDownActive = (crossDirMask & 2) !== 0;
+  const crossLeftActive = (crossDirMask & 4) !== 0;
+  const crossRightActive = (crossDirMask & 8) !== 0;
 
   return (
     <div
@@ -1236,6 +1571,27 @@ export function TouchVirtualMouseOverlay({
             "var(--kr-stage-safe-left, max(var(--kuku-safe-left, 0px), var(--safe-left, 0px), env(safe-area-inset-left, 0px)))",
         }}
       />
+
+      {/* Full-overlay transparent dismiss backdrop while 4-way scroll cross is open */}
+      {mode === "wheel_cross" && (
+        <div
+          className="kr-kuku-floating-ctl"
+          aria-hidden="true"
+          onContextMenu={(e) => e.preventDefault()}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            e.preventDefault();
+            exitWheelCrossToExpanded(true);
+          }}
+          style={{
+            ...TOUCH_LOCK_STYLE,
+            position: "absolute",
+            inset: 0,
+            pointerEvents: "auto",
+            background: "transparent",
+          }}
+        />
+      )}
 
       {/* Collapsed floating mouse button */}
       {mode === "silent" && (
@@ -1281,12 +1637,16 @@ export function TouchVirtualMouseOverlay({
         </Button>
       )}
 
-      {/* Persistent Active Cluster for Ergonomic 104x120 Mouse */}
+      {/* Persistent Active Cluster for Ergonomic 104x120 Mouse & 4-Way Scroll Cross */}
       {mode !== "silent" && (
         <div
           ref={activeClusterDomRef}
           className="kr-kuku-floating-ctl"
           onContextMenu={(e) => e.preventDefault()}
+          onPointerMove={handleWheelClusterPointerMove}
+          onPointerUp={(e) => handleWheelClusterPointerEnd(e, false)}
+          onPointerCancel={(e) => handleWheelClusterPointerEnd(e, true)}
+          onLostPointerCapture={(e) => handleWheelClusterPointerEnd(e, true)}
           style={{
             ...TOUCH_LOCK_STYLE,
             position: "absolute",
@@ -1471,10 +1831,6 @@ export function TouchVirtualMouseOverlay({
                   role="button"
                   aria-label={t("kuku.vmouseWheelAria")}
                   onPointerDown={handleWheelPillPointerDown}
-                  onPointerMove={handleWheelPillPointerMove}
-                  onPointerUp={(e) => handleWheelPillPointerEnd(e, false)}
-                  onPointerCancel={(e) => handleWheelPillPointerEnd(e, true)}
-                  onLostPointerCapture={(e) => handleWheelPillPointerEnd(e, true)}
                   style={{
                     ...TOUCH_LOCK_STYLE,
                     position: "absolute",
@@ -1585,6 +1941,99 @@ export function TouchVirtualMouseOverlay({
                 </button>
               </div>
             </>
+          )}
+
+          {mode === "wheel_cross" && (
+            <div
+              ref={crossPadDomRef}
+              role="group"
+              aria-label={t("kuku.vmouseCrossPadAria")}
+              onPointerDown={handleWheelCrossPadPointerDown}
+              style={{
+                ...TOUCH_LOCK_STYLE,
+                position: "absolute",
+                left: crossOffset.left,
+                top: crossOffset.top,
+                width: CROSS_PAD_SIZE_PX,
+                height: CROSS_PAD_SIZE_PX,
+                pointerEvents: "auto",
+              }}
+            >
+              <svg
+                width={CROSS_PAD_SIZE_PX}
+                height={CROSS_PAD_SIZE_PX}
+                viewBox={`0 0 ${CROSS_PAD_SIZE_PX} ${CROSS_PAD_SIZE_PX}`}
+                fill="none"
+                aria-hidden="true"
+                style={{
+                  position: "absolute",
+                  left: 0,
+                  top: 0,
+                  pointerEvents: "none",
+                  filter: "drop-shadow(0 10px 24px rgba(0, 0, 0, 0.45))",
+                }}
+              >
+                <path
+                  d={CROSS_PAD_PATH}
+                  fill="rgba(38, 38, 42, 0.90)"
+                  stroke="rgba(23, 23, 23, 0.94)"
+                  strokeWidth="3.0"
+                />
+                <path
+                  d={CROSS_PAD_PATH}
+                  fill="none"
+                  stroke="rgba(255, 255, 255, 0.68)"
+                  strokeWidth="1.35"
+                />
+                <polygon
+                  points="66,14 73.5,25.5 58.5,25.5"
+                  fill={crossUpActive ? "rgba(255, 255, 255, 0.85)" : "none"}
+                  stroke={crossUpActive ? "#FFFFFF" : "rgba(255, 255, 255, 0.68)"}
+                  strokeWidth="1.75"
+                  strokeLinejoin="round"
+                />
+                <polygon
+                  points="66,118 58.5,106.5 73.5,106.5"
+                  fill={crossDownActive ? "rgba(255, 255, 255, 0.85)" : "none"}
+                  stroke={crossDownActive ? "#FFFFFF" : "rgba(255, 255, 255, 0.68)"}
+                  strokeWidth="1.75"
+                  strokeLinejoin="round"
+                />
+                <polygon
+                  points="14,66 25.5,58.5 25.5,73.5"
+                  fill={crossLeftActive ? "rgba(255, 255, 255, 0.85)" : "none"}
+                  stroke={crossLeftActive ? "#FFFFFF" : "rgba(255, 255, 255, 0.68)"}
+                  strokeWidth="1.75"
+                  strokeLinejoin="round"
+                />
+                <polygon
+                  points="118,66 106.5,73.5 106.5,58.5"
+                  fill={crossRightActive ? "rgba(255, 255, 255, 0.85)" : "none"}
+                  stroke={crossRightActive ? "#FFFFFF" : "rgba(255, 255, 255, 0.68)"}
+                  strokeWidth="1.75"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              <div
+                ref={crossPuckDomRef}
+                aria-hidden="true"
+                style={{
+                  position: "absolute",
+                  left: (CROSS_PAD_SIZE_PX - 34) / 2,
+                  top: (CROSS_PAD_SIZE_PX - 34) / 2,
+                  width: 34,
+                  height: 34,
+                  boxSizing: "border-box",
+                  borderRadius: 999,
+                  background: "rgb(245 245 245 / .96)",
+                  border: "2.5px solid #FFFFFF",
+                  boxShadow: "0 3px 10px rgba(0, 0, 0, 0.42)",
+                  pointerEvents: "none",
+                  willChange: "transform",
+                  transform: `translate3d(${wheelCrossVecRef.current.puckX}px, ${wheelCrossVecRef.current.puckY}px, 0)`,
+                }}
+              />
+            </div>
           )}
         </div>
       )}

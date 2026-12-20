@@ -18,9 +18,12 @@ const assert: NodeAssertStrict = (
 
 import {
   DEVICE_ROUTE_MODE_STORAGE_KEY,
+  DEVICE_ROUTE_OVERRIDE_CHANNEL,
+  DEVICE_ROUTE_OVERRIDE_EVENT,
   getDeviceRouteModeOverride,
   resolveDeviceRouteModeOverrideForConnect,
   setDeviceRouteModeOverride,
+  subscribeDeviceRouteModeOverrides,
 } from "./deviceRouteOverride.ts";
 
 function installMemoryLocalStorage() {
@@ -69,5 +72,89 @@ await describe("deviceRouteOverride", async () => {
 
     setDeviceRouteModeOverride("dev-b", "inherit");
     assert.equal(storage.getItem(DEVICE_ROUTE_MODE_STORAGE_KEY), null);
+  });
+
+  await it("subscribes to window events, storage events, and BroadcastChannel updates", () => {
+    installMemoryLocalStorage();
+    const winListeners = new Map<string, Set<EventListener>>();
+    const mockWindow = {
+      addEventListener(type: string, fn: EventListener) {
+        if (!winListeners.has(type)) winListeners.set(type, new Set());
+        winListeners.get(type)?.add(fn);
+      },
+      removeEventListener(type: string, fn: EventListener) {
+        winListeners.get(type)?.delete(fn);
+      },
+      dispatchEvent(ev: Event) {
+        for (const fn of winListeners.get(ev.type) ?? []) {
+          fn(ev);
+        }
+        return true;
+      },
+    };
+    const bcPeers = new Map<string, Set<(ev: Event) => void>>();
+    class MockBroadcastChannel {
+      name: string;
+      closed = false;
+      private handlers = new Set<(ev: Event) => void>();
+      constructor(name: string) {
+        this.name = name;
+        if (!bcPeers.has(name)) bcPeers.set(name, new Set());
+      }
+      addEventListener(_type: string, fn: (ev: Event) => void) {
+        this.handlers.add(fn);
+        bcPeers.get(this.name)?.add(fn);
+      }
+      removeEventListener(_type: string, fn: (ev: Event) => void) {
+        this.handlers.delete(fn);
+        bcPeers.get(this.name)?.delete(fn);
+      }
+      postMessage(data: unknown) {
+        if (this.closed) return;
+        const ev = { data } as unknown as Event;
+        for (const fn of bcPeers.get(this.name) ?? []) {
+          if (!this.handlers.has(fn)) fn(ev);
+        }
+      }
+      close() {
+        this.closed = true;
+        for (const fn of this.handlers) {
+          bcPeers.get(this.name)?.delete(fn);
+        }
+        this.handlers.clear();
+      }
+    }
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const prevBc = (globalThis as { BroadcastChannel?: unknown }).BroadcastChannel;
+    Object.defineProperty(globalThis, "window", { value: mockWindow, configurable: true, writable: true });
+    Object.defineProperty(globalThis, "BroadcastChannel", { value: MockBroadcastChannel, configurable: true, writable: true });
+    try {
+      let count = 0;
+      const unsub = subscribeDeviceRouteModeOverrides(() => {
+        count += 1;
+      });
+      mockWindow.dispatchEvent(new Event(DEVICE_ROUTE_OVERRIDE_EVENT));
+      assert.equal(count, 1);
+
+      mockWindow.dispatchEvent(Object.assign(new Event("storage"), { key: "other.key" }));
+      assert.equal(count, 1);
+      mockWindow.dispatchEvent(Object.assign(new Event("storage"), { key: DEVICE_ROUTE_MODE_STORAGE_KEY }));
+      assert.equal(count, 2);
+
+      const sender = new MockBroadcastChannel(DEVICE_ROUTE_OVERRIDE_CHANNEL);
+      sender.postMessage({ deviceId: "dev-x", mode: "force_relay" });
+      sender.close();
+      assert.equal(count, 3);
+
+      unsub();
+      mockWindow.dispatchEvent(new Event(DEVICE_ROUTE_OVERRIDE_EVENT));
+      const sender2 = new MockBroadcastChannel(DEVICE_ROUTE_OVERRIDE_CHANNEL);
+      sender2.postMessage({ deviceId: "dev-x", mode: "inherit" });
+      sender2.close();
+      assert.equal(count, 3);
+    } finally {
+      Object.defineProperty(globalThis, "window", { value: prevWindow, configurable: true, writable: true });
+      Object.defineProperty(globalThis, "BroadcastChannel", { value: prevBc, configurable: true, writable: true });
+    }
   });
 });

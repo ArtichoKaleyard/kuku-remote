@@ -189,7 +189,7 @@ unsafe extern "C" {
     fn kuku_macos_capture_request_h264_keyframe();
     fn kuku_macos_capture_request_h264_keyframe_for_display(display_id: u32);
     fn kuku_macos_capture_wake(wake_fps: u32);
-    fn kuku_macos_capture_take_video_for_display(
+    fn kuku_macos_capture_take_video_with_dirty_for_display(
         display_id: u32,
         after_seq: u32,
         out_w: *mut u32,
@@ -199,6 +199,10 @@ unsafe extern "C" {
         out_is_hevc: *mut u8,
         out_ptr: *mut *mut u8,
         out_len: *mut usize,
+        out_dirty_cols: *mut u8,
+        out_dirty_mask: *mut u8,
+        dirty_mask_cap: usize,
+        out_dirty_mask_len: *mut usize,
     ) -> i32;
     fn kuku_macos_capture_take_audio_pcm24k(
         after_seq: u32,
@@ -225,6 +229,16 @@ unsafe extern "C" {
         out_h264_seq: *mut u32,
         out_ptr: *mut *mut u8,
         out_len: *mut usize,
+    ) -> i32;
+    fn kuku_macos_capture_copy_lazy_rgba_into_for_display(
+        display_id: u32,
+        since_h264_seq: u32,
+        out_w: *mut u32,
+        out_h: *mut u32,
+        out_h264_seq: *mut u32,
+        dst_ptr: *mut u8,
+        dst_cap: usize,
+        out_needed_len: *mut usize,
     ) -> i32;
     fn kuku_macos_free_buffer(ptr: *mut u8);
     fn kuku_macos_query_cursor_state(
@@ -3110,11 +3124,15 @@ pub fn wake_capture(wake_fps: u32) {
     unsafe { kuku_macos_capture_wake(wake_fps) };
 }
 
-pub fn take_captured_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool, Vec<u8>)> {
+#[allow(clippy::type_complexity)]
+pub fn take_captured_video_with_dirty(
+    after_seq: u32,
+) -> Option<(bool, u32, u32, u32, bool, Vec<u8>, Option<(u8, Vec<u8>)>)> {
     ensure_capture_alive_if_permitted();
     let active_target = current_active_mac_target();
     if active_target == MAC_TARGET_ALL_DISPLAYS {
-        return take_mac_all_comp_video(after_seq);
+        return take_mac_all_comp_video(after_seq)
+            .map(|(hevc, w, h, seq, key, data)| (hevc, w, h, seq, key, data, None));
     }
     let did = active_target as u32;
     let mut w = 0u32;
@@ -3124,8 +3142,11 @@ pub fn take_captured_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool,
     let mut is_hevc = 0u8;
     let mut ptr_out: *mut u8 = ptr::null_mut();
     let mut len_out: usize = 0;
+    let mut dirty_cols = 0u8;
+    let mut dirty_buf = [0u8; 1024];
+    let mut dirty_len = 0usize;
     let ok = unsafe {
-        kuku_macos_capture_take_video_for_display(
+        kuku_macos_capture_take_video_with_dirty_for_display(
             did,
             after_seq,
             &mut w,
@@ -3135,6 +3156,10 @@ pub fn take_captured_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool,
             &mut is_hevc,
             &mut ptr_out,
             &mut len_out,
+            &mut dirty_cols,
+            dirty_buf.as_mut_ptr(),
+            dirty_buf.len(),
+            &mut dirty_len,
         )
     };
     if ok != 1 || ptr_out.is_null() || len_out == 0 {
@@ -3142,7 +3167,17 @@ pub fn take_captured_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool,
     }
     let data = unsafe { std::slice::from_raw_parts(ptr_out, len_out).to_vec() };
     unsafe { kuku_macos_free_buffer(ptr_out) };
-    Some((is_hevc != 0, w, h, seq, is_key != 0, data))
+    let dirty_opt = if dirty_cols > 0 && dirty_len > 0 && dirty_len <= dirty_buf.len() {
+        Some((dirty_cols, dirty_buf[..dirty_len].to_vec()))
+    } else {
+        None
+    };
+    Some((is_hevc != 0, w, h, seq, is_key != 0, data, dirty_opt))
+}
+
+pub fn take_captured_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool, Vec<u8>)> {
+    take_captured_video_with_dirty(after_seq)
+        .map(|(hevc, w, h, seq, key, data, _)| (hevc, w, h, seq, key, data))
 }
 
 #[derive(Default)]
@@ -3481,6 +3516,57 @@ pub fn peek_lazy_idle_rgba(since_h264_seq: u32) -> Option<(u32, u32, u32, Vec<u8
     let data = unsafe { std::slice::from_raw_parts(ptr_out, len_out).to_vec() };
     unsafe { kuku_macos_free_buffer(ptr_out) };
     Some((w, h, seq, data))
+}
+
+/// Zero-`malloc` one-shot lazy RGBA peek writing directly into `dst` (resized once if needed).
+/// NEVER extends `_rgbaSubscriberUntilNs`, so 60–144Hz motion stays 100% zero-copy VideoToolbox.
+pub fn peek_lazy_idle_rgba_into(
+    since_h264_seq: u32,
+    dst: &mut Vec<u8>,
+) -> Option<(u32, u32, u32)> {
+    ensure_capture_alive_if_permitted();
+    let active_target = current_active_mac_target();
+    if active_target == MAC_TARGET_ALL_DISPLAYS {
+        let (w, h, seq, data) = take_mac_all_comp_rgba(since_h264_seq)?;
+        *dst = data;
+        return Some((w, h, seq));
+    }
+    let did = active_target as u32;
+    let mut w = 0u32;
+    let mut h = 0u32;
+    let mut seq = 0u32;
+    let mut needed: usize = 0;
+    for _ in 0..2 {
+        let rc = unsafe {
+            kuku_macos_capture_copy_lazy_rgba_into_for_display(
+                did,
+                since_h264_seq,
+                &mut w,
+                &mut h,
+                &mut seq,
+                if dst.capacity() > 0 {
+                    dst.as_mut_ptr()
+                } else {
+                    ptr::null_mut()
+                },
+                dst.capacity(),
+                &mut needed,
+            )
+        };
+        if rc == 1 {
+            if needed == 0 || needed > dst.capacity() {
+                return None;
+            }
+            unsafe { dst.set_len(needed) };
+            return Some((w, h, seq));
+        } else if rc == 2 && needed > 0 {
+            dst.clear();
+            dst.reserve(needed);
+        } else {
+            return None;
+        }
+    }
+    None
 }
 
 fn now_monotonic_ms() -> u64 {

@@ -47,6 +47,15 @@ interface KukuWebWasmExports {
   krp_tile_decode_rgba?(decId: number, srcPtr: number, srcLen: number): number;
   krp_tile_output_ptr?(decId: number): number;
   krp_tile_last_dims?(decId: number): number;
+  krp_tile_decode_strip_rgba?(
+    decId: number,
+    srcPtr: number,
+    srcLen: number,
+    runW: number,
+    runH: number,
+    tileCount: number
+  ): number;
+  krp_tile_strip_output_ptr?(decId: number): number;
   krp_inspect_apk(
     apkPtr: number,
     apkLen: number,
@@ -317,10 +326,13 @@ export class KukuWebWasmKernel {
     }
     const decId = this.exp.krp_tile_decoder_create() >>> 0;
     if (decId === 0) return null;
-    const inCap = 86_016; // Fits worst-case 128x128x4 Raw tile (65,539 bytes) + headroom.
+    const inCap = 262_144; // Fits full 4K 60-tile horizontal strips and worst-case 128x128x4 Raw tiles.
     const inPtr = this.exp.wasm_alloc(inCap) >>> 0;
     let disposed = false;
     const exp = this.exp;
+    const hasStripApi =
+      typeof exp.krp_tile_decode_strip_rgba === "function" &&
+      typeof exp.krp_tile_strip_output_ptr === "function";
     let cachedBuf: ArrayBuffer | null = null;
     let cachedInView: Uint8Array | null = null;
     let cachedOutPtr = exp.krp_tile_output_ptr!(decId) >>> 0;
@@ -379,6 +391,47 @@ export class KukuWebWasmKernel {
           rgbaU8,
         };
       },
+      decodeStrip: hasStripApi
+        ? (
+            runW: number,
+            runH: number,
+            tiles: ReadonlyArray<{ localX: number; payload: Uint8Array }>
+          ) => {
+            if (disposed || runW <= 0 || runH <= 0 || tiles.length === 0) return null;
+            let totalBytes = 0;
+            for (let i = 0; i < tiles.length; i++) {
+              const pLen = tiles[i].payload.byteLength;
+              if (pLen <= 0 || pLen > 0xffff) return null;
+              totalBytes += 4 + pLen;
+            }
+            if (totalBytes > inCap) return null;
+            const buf = exp.memory.buffer;
+            ensureMemoryViews(buf);
+            if (!cachedInView) return null;
+            let pos = 0;
+            for (let i = 0; i < tiles.length; i++) {
+              const t = tiles[i];
+              const pLen = t.payload.byteLength;
+              cachedInView[pos] = t.localX & 0xff;
+              cachedInView[pos + 1] = (t.localX >>> 8) & 0xff;
+              cachedInView[pos + 2] = pLen & 0xff;
+              cachedInView[pos + 3] = (pLen >>> 8) & 0xff;
+              cachedInView.set(t.payload, pos + 4);
+              pos += 4 + pLen;
+            }
+            const outLen =
+              exp.krp_tile_decode_strip_rgba!(decId, inPtr, totalBytes, runW, runH, tiles.length) >>>
+              0;
+            if (outLen === 0) return null;
+            const postBuf = exp.memory.buffer;
+            if (postBuf !== cachedBuf) {
+              ensureMemoryViews(postBuf);
+            }
+            const stripPtr = exp.krp_tile_strip_output_ptr!(decId) >>> 0;
+            if (stripPtr === 0 || stripPtr + outLen > postBuf.byteLength) return null;
+            return new Uint8Array(postBuf, stripPtr, outLen);
+          }
+        : undefined,
       dispose: () => {
         if (disposed) return;
         disposed = true;

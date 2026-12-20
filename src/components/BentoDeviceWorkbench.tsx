@@ -526,6 +526,8 @@ export interface BentoDeviceHomeViewProps {
     target: RemoteTargetSummary,
     viewOnly?: boolean
   ) => void;
+  customDirectAddr?: string | null;
+  onForceDirectConnect?: (addr: string) => void;
   onToggleWallPin: () => void;
   onOpenTransfer: (item: ActiveWorkbenchDeviceItem) => void;
   onOpenTerminal: (item: ActiveWorkbenchDeviceItem) => void;
@@ -581,6 +583,8 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     onJumpToDeviceManager,
     onPrimaryEnter,
     onEnterDisplayTarget,
+    customDirectAddr = null,
+    onForceDirectConnect,
     onToggleWallPin,
     onOpenTransfer,
     onOpenTerminal,
@@ -1240,15 +1244,19 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     setPowerConfirmAction("shutdown");
   };
   const paused = selectedItem.kind === "cloud" && selectedItem.hostDisabled;
+  const canForceDirect = Boolean(
+    !selectedItem.online && !isVm && !paused && customDirectAddr && onForceDirectConnect
+  );
   const unavailable = !selectedItem.online || paused;
-  const disabled = (!selectedItem.online && !isVm) || paused || connecting;
+  const disabled = (!selectedItem.online && !isVm && !canForceDirect) || paused || connecting;
   const hasAddress = selectedItem.kind === "connected" ||
     Boolean(selectedItem.node.lan_addrs.length || selectedItem.node.wan_addrs?.length);
   const transport = selectedItem.kind === "connected"
     ? resolveHostTransportSummary(t,selectedItem.host,{compact:false,includeRtt:false}).label : null;
   const morePorts = portMappingActiveCountByDevice?.[selectedItem.deviceId] ?? 0;
   const favoriteLabel = selectedItem.favorite ? t("desk.unstar") : t("bento.setFavoriteBtn");
-  const title = isVm && !selectedItem.online ? t("proHome.bootVmBtn") : isHeadless
+  const title = isVm && !selectedItem.online ? t("proHome.bootVmBtn") : canForceDirect
+    ? t("proHome.forceDirectConnectBtn") : isHeadless
     ? t("terminal.enterTerminalBtn") : isHandheldMarker(marker) ? t("proHome.enterPhoneBtn")
     : isBrowserMarker(marker) || marker === "unknown" || marker === "harmony"
     ? t("desk.connectNow") : t("proHome.enterDesktopBtn");
@@ -1466,7 +1474,13 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           )}
         </div>
         <div className="ku-device-actions">
-          <Button className="h-11 w-full" size="lg" disabled={disabled} onClick={() => handleHeroEnter(false)}>
+          <Button className="h-11 w-full" size="lg" disabled={disabled} onClick={() => {
+            if (canForceDirect && customDirectAddr && onForceDirectConnect) {
+              onForceDirectConnect(customDirectAddr);
+            } else {
+              handleHeroEnter(false);
+            }
+          }}>
             {connecting ? <LoaderCircle className="animate-spin" /> : isHeadless ? <SquareTerminal /> : <DeviceGlyph marker={marker} size={16}/>}
             {connecting?t("desk.connecting"):title}
           </Button>

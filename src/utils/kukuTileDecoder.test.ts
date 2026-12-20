@@ -20,12 +20,15 @@ const assert: NodeAssertStrict = (
 import {
   EXT_ID_GFX_CURSOR_BITMAP_V1,
   EXT_ID_GFX_TILE_PATCH_BATCH_V1,
+  EXT_ID_GFX_TILE_PATCH_BATCH_V2,
   HybridTileWatermarkTracker,
   KukuCursorBitmapLruCache,
   KukuTileDecoder,
   LIVE_TILE_PATCH_MAGIC,
+  TILE_PATCH_BATCH_V2_FLAG_LZ4,
   decompressLz4RawBlock,
   encodeRgbaToPngDataUrl,
+  mergeHybridVideoMasks,
   parseLiveCursorBitmapPacket,
   parseLiveTilePatchPacket,
 } from "./kukuTileDecoder.ts";
@@ -366,5 +369,133 @@ void describe("kukuTileDecoder", () => {
       dec.dispose();
       KukuTileDecoder.registerWasmFactory(null);
     }
+  });
+
+  void it("preserves equal-sequence sharp tiles in applyAndFilterVideoMask", () => {
+    const wm = new HybridTileWatermarkTracker();
+    // Keyframe seq=10 on 256x128 (4x2 tiles)
+    assert.equal(wm.applyAndFilterVideoMask(256, 128, 10, true, 4, null), null);
+    assert.equal(wm.getSharpCoveragePct(), 0);
+
+    // Companion micro-patch for tile (0,0) at seq=11 arrives BEFORE VideoFrame(seq=11)
+    assert.equal(wm.shouldApplyTile(256, 128, 0, 0, 11), true);
+    assert.ok(wm.getSharpCoveragePct() > 0);
+
+    // Companion VideoFrame(seq=11) marks tiles (0,0) and (1,0) dirty -> (0,0) must be masked OFF!
+    const rawMask = new Uint8Array([0b0000_0011, 0b0000_0000]);
+    const filtered = wm.applyAndFilterVideoMask(256, 128, 11, false, 4, rawMask);
+    assert.ok(filtered !== null);
+    assert.equal(filtered[0], 0b0000_0010);
+    assert.equal(filtered[1], 0);
+    assert.equal(rawMask[0], 0b0000_0011, "caller mask must not be mutated");
+    assert.ok(wm.getSharpCoveragePct() > 0, "equal-seq video frame must preserve sharp tile");
+
+    // Strictly newer VideoFrame(seq=12) MUST overwrite tile (0,0)
+    const filteredNewer = wm.applyAndFilterVideoMask(256, 128, 12, false, 4, rawMask);
+    assert.ok(filteredNewer !== null);
+    assert.equal(filteredNewer[0], 0b0000_0011);
+    assert.equal(wm.getSharpCoveragePct(), 0);
+  });
+
+  void it("parses TilePatchBatch v2 (0x0104) with dedup runs, moveRects, LZ4, and non-aliasing", () => {
+    const buildV2Packet = (refSeq: number, rgb: [number, number, number], useLz4: boolean) => {
+      // body: move_count(1) + moveRect(12) + op_count(2) + literal solid(4+4) + dedup run(4, len=3)
+      const body = new Uint8Array(2 + 12 + 2 + 8 + 4);
+      const bdv = new DataView(body.buffer);
+      let bp = 0;
+      bdv.setUint16(bp, 1, true);
+      bp += 2;
+      bdv.setUint16(bp, 0, true);
+      bdv.setUint16(bp + 2, 64, true);
+      bdv.setUint16(bp + 4, 256, true);
+      bdv.setUint16(bp + 6, 128, true);
+      bdv.setUint16(bp + 8, 0, true);
+      bdv.setUint16(bp + 10, 0, true);
+      bp += 12;
+      bdv.setUint16(bp, 2, true);
+      bp += 2;
+      // Literal Solid 64x64 at (0, 0)
+      body[bp++] = 0;
+      body[bp++] = 0;
+      bdv.setUint16(bp, 4, true);
+      bp += 2;
+      body[bp++] = 0b00_000_0_0_1;
+      body[bp++] = rgb[0];
+      body[bp++] = rgb[1];
+      body[bp++] = rgb[2];
+      // Dedup run of length 3 starting at (1, 0) referencing slot 0
+      body[bp++] = 1;
+      body[bp++] = 0;
+      bdv.setUint16(bp, 0x8000 | ((3 - 1) << 10) | 0, true);
+
+      const wireBody = useLz4 ? buildLz4LiteralBlock(body) : body;
+      const pkt = new ArrayBuffer(8 + 16 + wireBody.byteLength);
+      const dv = new DataView(pkt);
+      dv.setUint32(0, LIVE_TILE_PATCH_MAGIC, true);
+      dv.setUint16(4, EXT_ID_GFX_TILE_PATCH_BATCH_V2, true);
+      dv.setUint16(6, 0, true);
+      dv.setUint16(8, 0, true); // sourceId
+      dv.setUint32(10, refSeq, true);
+      dv.setUint16(14, 256, true);
+      dv.setUint16(16, 128, true);
+      new Uint8Array(pkt)[18] = useLz4 ? TILE_PATCH_BATCH_V2_FLAG_LZ4 : 0;
+      new Uint8Array(pkt)[19] = 0;
+      dv.setUint32(20, body.byteLength, true);
+      new Uint8Array(pkt, 24).set(wireBody);
+      return pkt;
+    };
+
+    const pUncomp = parseLiveTilePatchPacket(buildV2Packet(10, [10, 20, 30], false));
+    assert.ok(pUncomp !== null);
+    assert.equal(pUncomp.refFrameSeq, 10);
+    assert.equal(pUncomp.moveRects.length, 1);
+    assert.equal(pUncomp.patches.length, 4);
+    assert.deepEqual(
+      pUncomp.patches.map((t) => [t.gridX, t.gridY]),
+      [
+        [0, 0],
+        [1, 0],
+        [2, 0],
+        [3, 0],
+      ]
+    );
+
+    // Parse TWO consecutive LZ4 v2 packets before inspecting payloads to verify zero scratch aliasing.
+    const pLz4A = parseLiveTilePatchPacket(buildV2Packet(11, [11, 22, 33], true));
+    const pLz4B = parseLiveTilePatchPacket(buildV2Packet(12, [99, 88, 77], true));
+    assert.ok(pLz4A !== null && pLz4B !== null);
+    assert.deepEqual(Array.from(pLz4A.patches[3].payload), [1, 11, 22, 33]);
+    assert.deepEqual(Array.from(pLz4B.patches[3].payload), [1, 99, 88, 77]);
+
+    // Malformed v2: bad ref_slot (0 with no literals) must return null without throwing.
+    const bad = new ArrayBuffer(8 + 16 + 8);
+    const bdv = new DataView(bad);
+    bdv.setUint32(0, LIVE_TILE_PATCH_MAGIC, true);
+    bdv.setUint16(4, EXT_ID_GFX_TILE_PATCH_BATCH_V2, true);
+    bdv.setUint32(20, 8, true);
+    bdv.setUint16(26, 1, true); // op_count = 1
+    bdv.setUint16(30, 0x8000, true); // ref_slot = 0 with 0 literals
+    assert.equal(parseLiveTilePatchPacket(bad), null);
+  });
+
+  void it("merges coalesced HybridVideoMaskMeta entries without losing dirty tiles or keyframes", () => {
+    const m1 = { colorFlags: 1, gridCols: 4, dirtyTileBitmap: new Uint8Array([0b0000_0101]), isKeyframe: false };
+    const m2 = { colorFlags: 1, gridCols: 4, dirtyTileBitmap: new Uint8Array([0b0000_1010]), isKeyframe: false };
+    const merged = mergeHybridVideoMasks([m1, m2]);
+    assert.ok(merged !== null);
+    assert.equal(merged.isKeyframe, false);
+    assert.deepEqual(Array.from(merged.dirtyTileBitmap), [0b0000_1111]);
+
+    // If an earlier dropped frame was a keyframe, preserve full keyframe reset!
+    const kf = { colorFlags: 1, gridCols: 4, dirtyTileBitmap: new Uint8Array([0]), isKeyframe: true };
+    const mergedKf = mergeHybridVideoMasks([kf, m2]);
+    assert.ok(mergedKf !== null);
+    assert.equal(mergedKf.isKeyframe, true);
+
+    // If grid dimensions changed, promote to keyframe reset!
+    const resized = { colorFlags: 1, gridCols: 8, dirtyTileBitmap: new Uint8Array([1, 0]), isKeyframe: false };
+    const mergedResize = mergeHybridVideoMasks([m1, resized]);
+    assert.ok(mergedResize !== null);
+    assert.equal(mergedResize.isKeyframe, true);
   });
 });

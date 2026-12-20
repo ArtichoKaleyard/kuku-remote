@@ -37,8 +37,8 @@ fn default_true() -> bool {
     true
 }
 
-fn default_linux_close_portal_on_idle_true() -> bool {
-    true
+fn default_linux_close_portal_on_idle_false() -> bool {
+    false
 }
 
 fn default_port_mapping_scope() -> String {
@@ -149,8 +149,10 @@ pub struct PersistedHostSecuritySettings {
     pub headless_virtual_display: bool,
     #[serde(default)]
     pub linux_prefer_drm_capture: bool,
-    #[serde(default = "default_linux_close_portal_on_idle_true")]
+    #[serde(default = "default_linux_close_portal_on_idle_false")]
     pub linux_close_portal_on_idle: bool,
+    #[serde(default)]
+    pub migrated_linux_portal_idle_keep_open: bool,
     #[serde(default = "default_true")]
     pub allow_remote_terminal: bool,
     #[serde(default)]
@@ -322,7 +324,8 @@ impl Default for PersistedHostSecuritySettings {
             silent_autostart: true,
             headless_virtual_display: true,
             linux_prefer_drm_capture: false,
-            linux_close_portal_on_idle: true,
+            linux_close_portal_on_idle: false,
+            migrated_linux_portal_idle_keep_open: true,
             allow_remote_terminal: true,
             allow_guest_power_control: false,
             filesystem_scope: default_host_filesystem_scope(),
@@ -735,6 +738,15 @@ fn load_persisted_host_security_and_pin(
         norm
     };
     let mut sec_pin_needs_migration = false;
+    if !saved_sec.migrated_linux_portal_idle_keep_open {
+        // v0.1.9.015-019 defaulted `linux_close_portal_on_idle = true`, which breaks silent
+        // Wayland reconnect on unsandboxed GNOME 46 `.deb` builds (#60). Migrate once back to
+        // `false` (pause PipeWire streams on idle = 0% CPU + instant reconnect); subsequent
+        // explicit user toggles to `true` persist because the flag is now `true`.
+        saved_sec.linux_close_portal_on_idle = false;
+        saved_sec.migrated_linux_portal_idle_keep_open = true;
+        sec_pin_needs_migration = true;
+    }
     let decrypted_pin = saved_sec
         .security_pin
         .as_deref()
@@ -755,11 +767,12 @@ fn load_persisted_host_security_and_pin(
                 None
             }
         });
-    if sec_pin_needs_migration
-        && let Some(ref plain_pin) = decrypted_pin
-        && let Ok(sealed) = crate::pin_vault::seal_pin(host_data_dir, plain_pin)
-    {
-        saved_sec.security_pin = Some(sealed);
+    if sec_pin_needs_migration {
+        if let Some(ref plain_pin) = decrypted_pin
+            && let Ok(sealed) = crate::pin_vault::seal_pin(host_data_dir, plain_pin)
+        {
+            saved_sec.security_pin = Some(sealed);
+        }
         let cfg_clone = saved_sec.clone();
         crate::pin_vault::with_migrate_lock(host_data_dir, || {
             if let Ok(json) = serde_json::to_string_pretty(&cfg_clone) {
@@ -1588,6 +1601,7 @@ impl LocalAgentHostBackend {
             headless_virtual_display: self.headless_virtual_display.load(Ordering::SeqCst),
             linux_prefer_drm_capture: self.linux_prefer_drm_capture.load(Ordering::SeqCst),
             linux_close_portal_on_idle: self.linux_close_portal_on_idle.load(Ordering::SeqCst),
+            migrated_linux_portal_idle_keep_open: true,
             allow_remote_terminal: self.allow_remote_terminal.load(Ordering::SeqCst),
             allow_guest_power_control: self.allow_guest_power_control.load(Ordering::SeqCst),
             filesystem_scope: self.current_filesystem_scope(),
@@ -5966,6 +5980,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     )
                 });
                 caps.media.supports_hybrid_gfx_v1 = self.allow_host_hybrid_gfx() && host_has_hw_video;
+                caps.media.supports_hybrid_gfx_batch_v2 = caps.media.supports_hybrid_gfx_v1;
                 caps.media.supports_pure_tile_lite = self.allow_host_hybrid_gfx();
                 if let Some(ref mut d) = caps.desktop {
                     d.supports_hide_host_cursor = supports_hide_cursor;
@@ -5979,6 +5994,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     caps.media.codecs.clear();
                     caps.media.supports_yuv444 = false;
                     caps.media.supports_hybrid_gfx_v1 = false;
+                    caps.media.supports_hybrid_gfx_batch_v2 = false;
                     caps.media.supports_pure_tile_lite = false;
                     caps.media.max_refresh_rate = 0;
                     caps.input = kuku_proto::InputCapabilities {
@@ -6032,6 +6048,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     });
                     caps.media.supports_hybrid_gfx_v1 =
                         self.allow_host_hybrid_gfx() && host_has_hw_video;
+                    caps.media.supports_hybrid_gfx_batch_v2 = caps.media.supports_hybrid_gfx_v1;
                     caps.media.supports_pure_tile_lite = self.allow_host_hybrid_gfx();
                     if let Some(ref mut d) = caps.desktop {
                         d.is_virtual = desktop_host::is_managed_virtual_monitor(&m);
@@ -6076,6 +6093,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     )
                 });
                 caps.media.supports_hybrid_gfx_v1 = self.allow_host_hybrid_gfx() && host_has_hw_video;
+                caps.media.supports_hybrid_gfx_batch_v2 = caps.media.supports_hybrid_gfx_v1;
                 caps.media.supports_pure_tile_lite = self.allow_host_hybrid_gfx();
                 if let Some(ref mut d) = caps.desktop {
                     d.is_virtual = false;
@@ -6128,6 +6146,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         if self.os_platform == "android" {
             // Android hosts support idle-only hybrid tile convergence (250ms delay); iOS stays ClassicVideo (`docs/34` §3.2).
             caps.media.supports_hybrid_gfx_v1 = self.allow_host_hybrid_gfx();
+            caps.media.supports_hybrid_gfx_batch_v2 = caps.media.supports_hybrid_gfx_v1;
             caps.media.supports_pure_tile_lite = false;
         }
         if self.os_platform == "android" && self.android_status_synced.load(Ordering::Relaxed) {
@@ -7072,27 +7091,41 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     return None;
                 }
                 self.ensure_desktop_display_capture_started(&mon, true);
-                let cached = self
+                let (since_seq, prev_meta, mut scratch_buf, fallback_arc) = self
                     .lazy_idle_rgba_cache
                     .lock()
                     .ok()
-                    .and_then(|g| g.clone());
-                let since_seq = cached
-                    .as_ref()
-                    .filter(|(tid, ..)| tid == target_id)
-                    .map(|(_, _, _, seq, _)| *seq)
-                    .unwrap_or(0);
-                if let Some((w, h, seq, rgba)) = desktop_host::peek_lazy_idle_rgba(since_seq) {
-                    let arc = Arc::new(rgba);
+                    .map(|mut g| match g.take() {
+                        Some((tid, w, h, seq, arc)) => {
+                            let s = if tid == target_id { seq } else { 0 };
+                            match Arc::try_unwrap(arc) {
+                                Ok(buf) => (s, Some((tid, w, h, seq)), buf, None),
+                                Err(shared) => {
+                                    *g = Some((tid.clone(), w, h, seq, Arc::clone(&shared)));
+                                    (s, Some((tid, w, h, seq)), Vec::new(), Some(shared))
+                                }
+                            }
+                        }
+                        None => (0, None, Vec::new(), None),
+                    })
+                    .unwrap_or((0, None, Vec::new(), None));
+                if let Some((w, h, seq)) =
+                    desktop_host::peek_lazy_idle_rgba_into(since_seq, &mut scratch_buf)
+                {
+                    let arc = Arc::new(scratch_buf);
                     if let Ok(mut g) = self.lazy_idle_rgba_cache.lock() {
                         *g = Some((target_id.to_owned(), w, h, seq, Arc::clone(&arc)));
                     }
                     return Some((w, h, seq, 0u16, arc));
                 }
-                if let Some((tid, w, h, seq, arc)) = cached
-                    && tid == target_id
-                {
-                    return Some((w, h, seq, 0u16, arc));
+                if let Some((tid, w, h, seq)) = prev_meta {
+                    let arc = fallback_arc.unwrap_or_else(|| Arc::new(scratch_buf));
+                    if let Ok(mut g) = self.lazy_idle_rgba_cache.lock() {
+                        *g = Some((tid.clone(), w, h, seq, Arc::clone(&arc)));
+                    }
+                    if tid == target_id {
+                        return Some((w, h, seq, 0u16, arc));
+                    }
                 }
                 return None;
             }
@@ -7222,6 +7255,53 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     ) -> Option<(u32, u32, u32, u16, bool, Arc<Vec<u8>>)> {
         self.latest_video_frame(target_id, after_seq)
             .map(|(_, w, h, seq, rot, is_key, bytes)| (w, h, seq, rot, is_key, bytes))
+    }
+
+    fn latest_video_frame_with_dirty_mask(
+        &self,
+        target_id: &str,
+        after_seq: u32,
+    ) -> Option<(
+        kuku_proto::VideoFrameCodec,
+        u32,
+        u32,
+        u32,
+        u16,
+        bool,
+        Arc<Vec<u8>>,
+        Option<(u8, Vec<u8>)>,
+    )> {
+        #[cfg(target_os = "macos")]
+        if self.is_desktop_host() {
+            if self.is_shield_paused() {
+                return None;
+            }
+            if desktop_host::take_user_stopped_capture() {
+                self.handle_macos_user_stopped_capture();
+                return None;
+            }
+            if unsafe { kuku_macos_preflight_screen_capture() == 0 } {
+                handle_macos_screen_capture_denied("latest_video_frame_with_dirty_mask");
+                return None;
+            }
+            let now = now_epoch_ms();
+            self.desktop_last_poll_ms.store(now, Ordering::Relaxed);
+            let mon = self.resolve_desktop_monitor(target_id)?;
+            self.ensure_desktop_display_capture_started(&mon, false);
+            if let Some((is_hevc, w, h, seq, is_key, annex_b, dirty_opt)) =
+                desktop_host::take_captured_video_with_dirty(after_seq)
+            {
+                let codec = if is_hevc {
+                    kuku_proto::VideoFrameCodec::HevcAnnexB
+                } else {
+                    kuku_proto::VideoFrameCodec::H264AnnexB
+                };
+                return Some((codec, w, h, seq, 0, is_key, Arc::new(annex_b), dirty_opt));
+            }
+            return None;
+        }
+        self.latest_video_frame(target_id, after_seq)
+            .map(|(c, w, h, s, r, k, b)| (c, w, h, s, r, k, b, None))
     }
 
     fn latest_video_frame(
@@ -13328,6 +13408,10 @@ mod tests {
             expected_official_mobile_app_id("windows", kuku_proto::AndroidApkFlavor::Full),
             None
         );
+        assert_eq!(
+            expected_official_mobile_app_id("ios", kuku_proto::AndroidApkFlavor::Controller),
+            None
+        );
 
         let base = std::env::temp_dir().join(format!(
             "kuku-pkg-check-{}",
@@ -13336,9 +13420,11 @@ mod tests {
         let off_dir = base.join("com.kukuvm.remote.full");
         let oss_dir = base.join("com.kukuvm.remote.oss");
         let alt_dir = base.join("org.example.myremote");
+        let resigned_ios_dir = base.join("com.kukuvm.remote.AB12CD34EF");
         let _ = std::fs::create_dir_all(&off_dir);
         let _ = std::fs::create_dir_all(&oss_dir);
         let _ = std::fs::create_dir_all(&alt_dir);
+        let _ = std::fs::create_dir_all(&resigned_ios_dir);
         assert!(is_exact_official_mobile_runtime_package(
             "android",
             kuku_proto::AndroidApkFlavor::Full,
@@ -13352,6 +13438,16 @@ mod tests {
         assert!(!is_exact_official_mobile_runtime_package(
             "android",
             kuku_proto::AndroidApkFlavor::Full,
+            &alt_dir
+        ));
+        assert!(is_exact_official_mobile_runtime_package(
+            "ios",
+            kuku_proto::AndroidApkFlavor::Controller,
+            &resigned_ios_dir
+        ));
+        assert!(is_exact_official_mobile_runtime_package(
+            "ios",
+            kuku_proto::AndroidApkFlavor::Controller,
             &alt_dir
         ));
         assert!(is_exact_official_mobile_runtime_package(
@@ -13622,7 +13718,7 @@ mod tests {
     }
 
     #[test]
-    fn linux_close_portal_on_idle_defaults_true_deserializes_legacy_json_and_reloads() {
+    fn linux_close_portal_on_idle_defaults_false_migrates_legacy_once_and_reloads() {
         let dir = std::env::temp_dir().join(format!(
             "kuku-close-portal-idle-test-{}",
             uuid::Uuid::new_v4().simple()
@@ -13632,13 +13728,22 @@ mod tests {
 
         let legacy: PersistedHostSecuritySettings =
             serde_json::from_str("{}").expect("legacy JSON without linux_close_portal_on_idle");
-        assert!(legacy.linux_close_portal_on_idle);
+        assert!(!legacy.linux_close_portal_on_idle);
+        assert!(!legacy.migrated_linux_portal_idle_keep_open);
 
         let legacy_status: AgentHostStatusView = serde_json::from_str(
             r#"{"supported":true,"listening":false,"shield_paused":true,"krp_port":0,"bound_account_user_id":null,"blackout_enabled":false,"emergency_revoked_count":0,"last_disconnect_reason":null,"input_events_received":0,"launched_packages":[]}"#,
         )
         .expect("legacy AgentHostStatusView JSON without linux_close_portal_on_idle");
-        assert!(legacy_status.linux_close_portal_on_idle);
+        assert!(!legacy_status.linux_close_portal_on_idle);
+
+        // Pre-seed a v0.1.9.015-019 config that persisted `linux_close_portal_on_idle: true`
+        // without the migration flag -> must migrate once back to `false`.
+        fs::write(
+            dir.join("host_security.json"),
+            r#"{"linux_close_portal_on_idle":true}"#,
+        )
+        .unwrap();
 
         let backend = LocalAgentHostBackend::new(
             "host-portal-idle-1".into(),
@@ -13647,21 +13752,27 @@ mod tests {
             staging,
             None,
         );
+        assert!(!backend.is_linux_close_portal_on_idle());
+        assert!(!backend.status_view().linux_close_portal_on_idle);
+
+        let migrated: PersistedHostSecuritySettings =
+            serde_json::from_str(&fs::read_to_string(dir.join("host_security.json")).unwrap())
+                .unwrap();
+        assert!(!migrated.linux_close_portal_on_idle);
+        assert!(migrated.migrated_linux_portal_idle_keep_open);
+
+        // Acquire write guard after `new()` (which takes a read guard in tests) to avoid
+        // same-thread RwLock deadlock while asserting the process-global atomic.
         let _portal_idle_write_guard = LINUX_PORTAL_IDLE_TEST_LOCK
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        assert!(backend.is_linux_close_portal_on_idle());
-        assert!(backend.status_view().linux_close_portal_on_idle);
-        assert!(crate::desktop_host::is_linux_close_portal_on_idle());
-
-        backend.set_linux_close_portal_on_idle(false);
-        assert!(!backend.is_linux_close_portal_on_idle());
-        assert!(!backend.status_view().linux_close_portal_on_idle);
+        backend.reload_security_and_trust_from_disk();
         assert!(!crate::desktop_host::is_linux_close_portal_on_idle());
 
-        // Rewrite host_security.json to true and verify reload_security_and_trust_from_disk restores it.
+        // After migration flag is set, an explicit user opt-in to `true` persists cleanly.
         let sec = PersistedHostSecuritySettings {
             linux_close_portal_on_idle: true,
+            migrated_linux_portal_idle_keep_open: true,
             ..PersistedHostSecuritySettings::default()
         };
         fs::write(

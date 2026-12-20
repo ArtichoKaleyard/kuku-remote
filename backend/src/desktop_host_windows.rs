@@ -2075,10 +2075,132 @@ struct WinDxgiDuplicator {
     emitted_initial: bool,
     last_acquire_hr: i32,
     last_topology_check_ms: u64,
+    meta_scratch: Vec<u8>,
 }
 
 // SAFETY: Exclusively owned by a single VBlank worker thread or UAC helper thread.
 unsafe impl Send for WinDxgiDuplicator {}
+
+/// Computes a conservative clamped bounding box covering all DXGI move (source + dest) and dirty
+/// rectangles for partial GPU->Staging `CopySubresourceRegion`. Returns `None` if metadata fails
+/// or the bounding box covers > 65% of the output texture (caller falls back to `CopyResource`).
+#[allow(unsafe_op_in_unsafe_fn)]
+unsafe fn try_compute_dxgi_dirty_box(
+    duplication: &windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication,
+    meta_scratch: &mut Vec<u8>,
+    meta_bytes: u32,
+    w: u32,
+    h: u32,
+) -> Option<windows::Win32::Graphics::Direct3D11::D3D11_BOX> {
+    use windows::Win32::Foundation::RECT as WIN_RECT;
+    use windows::Win32::Graphics::Direct3D11::D3D11_BOX;
+    use windows::Win32::Graphics::Dxgi::DXGI_OUTDUPL_MOVE_RECT;
+
+    let need = meta_bytes as usize;
+    if need == 0 || need > 32_768 || w == 0 || h == 0 {
+        return None;
+    }
+    let cap_need = need + 64;
+    if meta_scratch.len() < cap_need {
+        meta_scratch.resize(cap_need, 0);
+    }
+
+    let mut min_x = i64::MAX;
+    let mut min_y = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut max_y = i64::MIN;
+    let mut expand = |l: i32, t: i32, r: i32, b: i32| {
+        if r <= l || b <= t {
+            return;
+        }
+        min_x = min_x.min((l as i64).saturating_sub(4));
+        min_y = min_y.min((t as i64).saturating_sub(4));
+        max_x = max_x.max((r as i64).saturating_add(4));
+        max_y = max_y.max((b as i64).saturating_add(4));
+    };
+
+    let move_size = std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+    let dirty_size = std::mem::size_of::<WIN_RECT>();
+    let mut move_req: u32 = 0;
+    let mut offset_bytes: usize = 0;
+    if move_size > 0 && meta_scratch.len() >= move_size {
+        let cap_bytes = (meta_scratch.len() / move_size) * move_size;
+        if duplication
+            .GetFrameMoveRects(
+                cap_bytes as u32,
+                meta_scratch.as_mut_ptr() as *mut DXGI_OUTDUPL_MOVE_RECT,
+                &mut move_req,
+            )
+            .is_err()
+        {
+            return None;
+        }
+        let used = (move_req as usize).min(cap_bytes);
+        let count = used / move_size;
+        let moves = std::slice::from_raw_parts(
+            meta_scratch.as_ptr() as *const DXGI_OUTDUPL_MOVE_RECT,
+            count,
+        );
+        for mv in moves {
+            let dr = mv.DestinationRect;
+            let mw = dr.right.saturating_sub(dr.left);
+            let mh = dr.bottom.saturating_sub(dr.top);
+            expand(dr.left, dr.top, dr.right, dr.bottom);
+            expand(
+                mv.SourcePoint.x,
+                mv.SourcePoint.y,
+                mv.SourcePoint.x.saturating_add(mw),
+                mv.SourcePoint.y.saturating_add(mh),
+            );
+        }
+        offset_bytes = (used + std::mem::align_of::<WIN_RECT>() - 1)
+            & !(std::mem::align_of::<WIN_RECT>() - 1);
+    }
+
+    let mut dirty_req: u32 = 0;
+    if offset_bytes < meta_scratch.len() && meta_scratch.len() - offset_bytes >= dirty_size {
+        let avail = ((meta_scratch.len() - offset_bytes) / dirty_size) * dirty_size;
+        let dirty_ptr = meta_scratch.as_mut_ptr().add(offset_bytes) as *mut WIN_RECT;
+        if duplication
+            .GetFrameDirtyRects(avail as u32, dirty_ptr, &mut dirty_req)
+            .is_err()
+        {
+            return None;
+        }
+        let used = (dirty_req as usize).min(avail);
+        let count = used / dirty_size;
+        let rects = std::slice::from_raw_parts(dirty_ptr as *const WIN_RECT, count);
+        for r in rects {
+            expand(r.left, r.top, r.right, r.bottom);
+        }
+    } else if move_req == 0 {
+        return None;
+    }
+
+    if min_x >= max_x || min_y >= max_y {
+        return None;
+    }
+    let left = min_x.clamp(0, w as i64) as u32;
+    let top = min_y.clamp(0, h as i64) as u32;
+    let right = max_x.clamp(0, w as i64) as u32;
+    let bottom = max_y.clamp(0, h as i64) as u32;
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let box_area = (right - left) as u64 * (bottom - top) as u64;
+    let full_area = w as u64 * h as u64;
+    if box_area == 0 || box_area > full_area.saturating_mul(65) / 100 {
+        return None;
+    }
+    Some(D3D11_BOX {
+        left,
+        top,
+        front: 0,
+        right,
+        bottom,
+        back: 1,
+    })
+}
 
 impl Drop for WinDxgiDuplicator {
     fn drop(&mut self) {
@@ -2357,6 +2479,7 @@ impl WinDxgiDuplicator {
                 emitted_initial: false,
                 last_acquire_hr: 0,
                 last_topology_check_ms: win_monotonic_ms(),
+                meta_scratch: Vec::new(),
             })
         }
     }
@@ -2679,6 +2802,7 @@ impl WinDxgiDuplicator {
                 if w == 0 || h == 0 {
                     return None;
                 }
+                let mut staging_recreated = false;
                 if self.staging.is_none()
                     || self.staging_w != w
                     || self.staging_h != h
@@ -2707,9 +2831,40 @@ impl WinDxgiDuplicator {
                     self.staging_w = w;
                     self.staging_h = h;
                     self.staging_fmt = desc.Format;
+                    staging_recreated = true;
                 }
                 let staging = self.staging.as_ref()?;
-                self.context.CopyResource(staging, &src_tex);
+                let partial_box = if !staging_recreated
+                    && self.emitted_initial
+                    && frame_info.TotalMetadataBufferSize > 0
+                    && frame_info.TotalMetadataBufferSize <= 32_768
+                    && frame_info.LastMouseUpdateTime == 0
+                    && !cursor_mode_toggled
+                {
+                    try_compute_dxgi_dirty_box(
+                        &self.duplication,
+                        &mut self.meta_scratch,
+                        frame_info.TotalMetadataBufferSize,
+                        w,
+                        h,
+                    )
+                } else {
+                    None
+                };
+                if let Some(dbox) = partial_box {
+                    self.context.CopySubresourceRegion(
+                        staging,
+                        0,
+                        dbox.left,
+                        dbox.top,
+                        0,
+                        &src_tex,
+                        0,
+                        Some(&dbox as *const _),
+                    );
+                } else {
+                    self.context.CopyResource(staging, &src_tex);
+                }
                 drop(src_tex);
                 Some((w, h, desc.Format))
             })();

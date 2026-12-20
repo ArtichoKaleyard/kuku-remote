@@ -363,10 +363,8 @@ fn handle_kukuota_uri_request(
 #[cfg(not(mobile))]
 static NEXT_DESKTOP_WIN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-#[cfg(not(mobile))]
 static NEXT_WINDOW_FOCUS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-#[cfg(not(mobile))]
 pub(crate) fn next_window_focus_seq() -> u64 {
     NEXT_WINDOW_FOCUS_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
@@ -1174,11 +1172,57 @@ fn attach_window_uipi_file_drop(win: &tauri::WebviewWindow) {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+pub struct WindowNotchGeometry {
+    pub top_inset_px: f64,
+    pub notch_left_px: f64,
+    pub notch_right_px: f64,
+}
+
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn kuku_macos_set_borderless_fullscreen(ns_window_ptr: usize, enabled: i32) -> i32;
     fn kuku_macos_is_borderless_fullscreen(ns_window_ptr: usize) -> i32;
     fn kuku_macos_clear_borderless_fullscreen(ns_window_ptr: usize);
+    fn kuku_macos_get_window_notch_geometry(
+        ns_window_ptr: usize,
+        out_top_inset_px: *mut f64,
+        out_notch_left_px: *mut f64,
+        out_notch_right_px: *mut f64,
+    ) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_get_window_notch_geometry(win: &tauri::WebviewWindow) -> WindowNotchGeometry {
+    if cfg!(test) {
+        return WindowNotchGeometry::default();
+    }
+    let Ok(ns_win) = win.ns_window() else {
+        return WindowNotchGeometry::default();
+    };
+    let ptr = ns_win as usize;
+    if ptr == 0 {
+        return WindowNotchGeometry::default();
+    }
+    let mut top_inset_px = 0.0_f64;
+    let mut notch_left_px = 0.0_f64;
+    let mut notch_right_px = 0.0_f64;
+    let ok = unsafe {
+        kuku_macos_get_window_notch_geometry(
+            ptr,
+            &mut top_inset_px,
+            &mut notch_left_px,
+            &mut notch_right_px,
+        )
+    };
+    if ok == 0 {
+        return WindowNotchGeometry::default();
+    }
+    WindowNotchGeometry {
+        top_inset_px,
+        notch_left_px,
+        notch_right_px,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -3833,6 +3877,7 @@ pub fn run() {
             commands::set_native_trackpad_capture,
             commands::set_window_fullscreen,
             commands::get_window_fullscreen,
+            commands::get_window_notch_geometry,
             commands::set_remote_cursor_capture,
             commands::set_remote_host_cursor_hidden,
             commands::release_remote_modifiers,
@@ -3883,6 +3928,7 @@ pub fn run() {
             commands::get_stage_window_tabs,
             commands::list_open_stage_windows,
             commands::activate_stage_window_tab,
+            commands::add_stage_window_tab,
             commands::update_stage_window_tab_target,
             commands::reorder_stage_window_tab,
             commands::close_stage_window_tab,

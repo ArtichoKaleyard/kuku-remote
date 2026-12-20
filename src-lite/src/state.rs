@@ -449,6 +449,8 @@ pub struct LiteAppState {
     pub linux_prelogin: Option<LinuxPreloginStatus>,
     #[cfg(feature = "cloud")]
     pub update_check: Option<AppUpdateCheckView>,
+    #[cfg(feature = "cloud")]
+    pub skipped_update_version: Option<String>,
     pub update_progress: Option<AppUpdateProgressEvent>,
     pub diag_snapshot: Option<kuku_proto::DiagnosticLogSnapshot>,
 
@@ -612,6 +614,8 @@ impl LiteAppState {
         let trusted_controllers = ops::list_trusted_controllers(&backend);
         let bookmarks = ops::list_bookmarks(&backend);
         let piv_status = backend.piv.status();
+        #[cfg(feature = "cloud")]
+        let skipped_update_version = load_skipped_update_version(&backend.data_dir);
 
         Self {
             rt,
@@ -739,6 +743,8 @@ impl LiteAppState {
             linux_prelogin: None,
             #[cfg(feature = "cloud")]
             update_check: None,
+            #[cfg(feature = "cloud")]
+            skipped_update_version,
             update_progress: None,
             diag_snapshot: None,
             busy_flags: HashMap::new(),
@@ -1346,6 +1352,63 @@ pub fn format_active_relay_summary(
 }
 
 #[cfg(feature = "cloud")]
+pub const SKIPPED_UPDATE_VERSION_FILE: &str = "skipped_update_version.txt";
+
+#[cfg(feature = "cloud")]
+pub fn normalize_update_version_tag(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches(['v', 'V'])
+        .trim()
+        .to_owned()
+}
+
+#[cfg(feature = "cloud")]
+pub fn is_update_version_skipped(latest_version: &str, skipped_version: Option<&str>) -> bool {
+    let norm_latest = normalize_update_version_tag(latest_version);
+    if norm_latest.is_empty() {
+        return false;
+    }
+    skipped_version
+        .map(normalize_update_version_tag)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|s| s == norm_latest)
+}
+
+#[cfg(feature = "cloud")]
+pub fn load_skipped_update_version(data_dir: &Path) -> Option<String> {
+    let path = data_dir.join(SKIPPED_UPDATE_VERSION_FILE);
+    let raw = std::fs::read_to_string(path).ok()?;
+    let norm = normalize_update_version_tag(&raw);
+    (!norm.is_empty()).then_some(norm)
+}
+
+#[cfg(feature = "cloud")]
+pub fn save_skipped_update_version(data_dir: &Path, version: &str) -> Option<String> {
+    let norm = normalize_update_version_tag(version);
+    if norm.is_empty() {
+        return None;
+    }
+    let _ = std::fs::create_dir_all(data_dir);
+    let path = data_dir.join(SKIPPED_UPDATE_VERSION_FILE);
+    let tmp = data_dir.join(format!("{SKIPPED_UPDATE_VERSION_FILE}.tmp"));
+    if std::fs::write(&tmp, &norm).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::write(&path, &norm);
+        }
+    } else {
+        let _ = std::fs::write(&path, &norm);
+    }
+    Some(norm)
+}
+
+#[cfg(feature = "cloud")]
+pub fn clear_skipped_update_version(data_dir: &Path) {
+    let path = data_dir.join(SKIPPED_UPDATE_VERSION_FILE);
+    let _ = std::fs::remove_file(path);
+}
+
+#[cfg(feature = "cloud")]
 pub fn qr_status_label(lang: Lang, status: &str) -> String {
     match status.trim().to_ascii_lowercase().as_str() {
         "pending" => lang.pick("等待扫码", "Waiting for scan").to_owned(),
@@ -1533,7 +1596,10 @@ pub fn short_id(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "cloud")]
-    use super::qr_status_label;
+    use super::{
+        clear_skipped_update_version, is_update_version_skipped, load_skipped_update_version,
+        normalize_update_version_tag, qr_status_label, save_skipped_update_version,
+    };
     use super::{
         format_active_relay_summary, localize_lite_error, resolve_effective_self_hosted_relay_id,
         Lang,
@@ -1643,6 +1709,36 @@ mod tests {
         assert_eq!(qr_status_label(Lang::En, "expired"), "Expired");
         assert_eq!(qr_status_label(Lang::Zh, "cancelled"), "已取消");
         assert_eq!(qr_status_label(Lang::En, "canceled"), "Cancelled");
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn skipped_update_version_normalizes_persists_and_resumes() {
+        assert_eq!(normalize_update_version_tag("v0.1.9.020"), "0.1.9.020");
+        assert_eq!(normalize_update_version_tag("  V 0.1.9.020 "), "0.1.9.020");
+        assert_eq!(normalize_update_version_tag("   "), "");
+
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-lite-skip-upd-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(load_skipped_update_version(&dir), None);
+
+        let saved = save_skipped_update_version(&dir, "v0.1.9.020");
+        assert_eq!(saved.as_deref(), Some("0.1.9.020"));
+        assert_eq!(
+            load_skipped_update_version(&dir).as_deref(),
+            Some("0.1.9.020")
+        );
+        assert!(is_update_version_skipped("0.1.9.020", saved.as_deref()));
+        assert!(is_update_version_skipped("v0.1.9.020", saved.as_deref()));
+        assert!(!is_update_version_skipped("0.1.9.021", saved.as_deref()));
+        assert!(!is_update_version_skipped("", saved.as_deref()));
+
+        clear_skipped_update_version(&dir);
+        assert_eq!(load_skipped_update_version(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

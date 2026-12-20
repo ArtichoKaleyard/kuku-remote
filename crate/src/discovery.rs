@@ -1062,10 +1062,10 @@ pub async fn scan_lan_peers_with_hints_excluding_self_with_policy(
                             },
                         );
                     }
-                    // Once a non-loopback remote peer responds, collect stragglers for 220ms instead of blocking full timeout.
+                    // Once a non-loopback remote peer responds, collect stragglers for 450ms instead of dropping slower hosts.
                     if !tightened_after_hit && !src_ip.to_canonical().is_loopback() {
                         tightened_after_hit = true;
-                        deadline = deadline.min(Instant::now() + Duration::from_millis(220));
+                        deadline = deadline.min(Instant::now() + Duration::from_millis(450));
                     }
                 }
             }
@@ -1753,7 +1753,6 @@ fn classify_windows_adapter_names(is_hw_type: bool, desc_lower: &str, friendly_l
         "hysteria",
         "shadowsocks",
         "outline",
-        "trusttun",
         "netfilter",
         "uu ",
         "uubooster",
@@ -1785,6 +1784,7 @@ fn classify_windows_adapter_names(is_hw_type: bool, desc_lower: &str, friendly_l
             "npcap",
             "loopback",
             "sangfor",
+            "trusttun",
             "astrill",
             "openvpn",
             "anyconnect",
@@ -4609,6 +4609,14 @@ mod tests {
         );
         assert_eq!(
             classify_windows_adapter_names(true, "hyper-v virtual ethernet adapter", "vethernet (wsl)"),
+            (true, false)
+        );
+        assert_eq!(
+            classify_windows_adapter_names(false, "sangfor trusttun virtual adapter", "trusttun"),
+            (true, false)
+        );
+        assert_eq!(
+            classify_windows_adapter_names(false, "sangfor ssl vpn cs support system vnic", "sangfor"),
             (true, false)
         );
     }

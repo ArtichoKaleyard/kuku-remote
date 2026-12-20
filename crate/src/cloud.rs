@@ -236,6 +236,36 @@ pub fn trigger_signal_reconnect_on_network_change() {
 
 tokio::task_local! {
     static SCOPED_EXPECTED_HOST_ID: String;
+    static SCOPED_EXPLICIT_CUSTOM_DIRECT_ADDRS: Vec<String>;
+}
+
+/// Marks user-configured direct bookmark endpoints for the duration of a `smart_connect` call
+/// so enterprise VPN / routed-subnet RFC1918 addresses bypass `suppress_unrouted_rfc1918` and
+/// Fake-IP TUN rejection (#65).
+pub async fn with_explicit_custom_direct_addrs<F: std::future::Future>(
+    addrs: Vec<String>,
+    fut: F,
+) -> F::Output {
+    if addrs.is_empty() {
+        fut.await
+    } else {
+        let normalized: Vec<String> = addrs
+            .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if normalized.is_empty() {
+            fut.await
+        } else {
+            SCOPED_EXPLICIT_CUSTOM_DIRECT_ADDRS.scope(normalized, fut).await
+        }
+    }
+}
+
+fn current_explicit_custom_direct_addrs() -> Vec<String> {
+    SCOPED_EXPLICIT_CUSTOM_DIRECT_ADDRS
+        .try_with(Clone::clone)
+        .unwrap_or_default()
 }
 
 pub async fn with_expected_target_host_id<F: std::future::Future>(
@@ -9054,6 +9084,19 @@ fn partition_smart_connect_direct_candidates_with_tun_state(
     let mut wan_direct: Vec<String> = Vec::new();
     let mut has_same_subnet_v4 = false;
     let mut routed_campus_ips: Vec<std::net::Ipv4Addr> = Vec::new();
+    let explicit_custom_addrs = current_explicit_custom_direct_addrs();
+    let is_explicit_custom = |cand: &str, ip: std::net::IpAddr| -> bool {
+        if explicit_custom_addrs.is_empty() {
+            return false;
+        }
+        let lower = cand.trim().to_ascii_lowercase();
+        let stripped = lower.strip_prefix("udp://").unwrap_or(&lower);
+        let ip_s = ip.to_string();
+        explicit_custom_addrs.iter().any(|e| {
+            let es = e.strip_prefix("udp://").unwrap_or(e.as_str());
+            es == stripped || es == ip_s || es.starts_with(&format!("{ip_s}:"))
+        })
+    };
     for a in &initial_direct {
         let stripped = a.strip_prefix("udp://").unwrap_or(a.as_str());
         let is_udp_cand = a.starts_with("udp://");
@@ -9099,7 +9142,8 @@ fn partition_smart_connect_direct_candidates_with_tun_state(
                         // Also allow bounded L3-routed campus RFC1918 (`10.x` <-> `10.y` or
                         // `172.16-31.x` <-> `172.16-31.y`, capped at 2 distinct IPs) to race in
                         // parallel without stalling WAN/punch.
-                        let allow_rfc1918_dial = if same_sub || has_virtual_route {
+                        let explicit_v4 = is_explicit_custom(a, std::net::IpAddr::V4(v4));
+                        let allow_rfc1918_dial = if explicit_v4 || same_sub || has_virtual_route {
                             true
                         } else if routed_campus {
                             if routed_campus_ips.contains(&v4) {

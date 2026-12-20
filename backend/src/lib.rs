@@ -323,7 +323,7 @@ pub struct AgentHostStatusView {
     pub headless_virtual_display: bool,
     #[serde(default)]
     pub linux_prefer_drm_capture: bool,
-    #[serde(default = "default_linux_close_portal_on_idle_true")]
+    #[serde(default = "default_linux_close_portal_on_idle_false")]
     pub linux_close_portal_on_idle: bool,
     #[serde(default)]
     pub active_controllers: Vec<ActiveControllerSessionView>,
@@ -723,6 +723,8 @@ pub struct RemoteAppState {
     pub active_window_streams: Mutex<HashMap<String, String>>,
     pub window_display_slots: Mutex<HashMap<(String, String), WindowDisplaySlotBinding>>,
     pub created_virtual_displays: Mutex<HashMap<String, Vec<String>>>,
+    pub device_route_overrides:
+        RwLock<HashMap<String, kuku_remote::p2p_config::ConnectionRouteMode>>,
     pub last_net_reset_nic_hash: std::sync::atomic::AtomicU64,
     pub frame_ws_port: std::sync::atomic::AtomicU16,
     pub frame_ws_tickets: frame_ws::FrameWsTicketStore,
@@ -770,6 +772,41 @@ impl RemoteAppState {
         if let Ok(mut g) = self.ui_port.write() {
             *g = port;
         }
+    }
+
+    pub fn set_device_route_override(
+        &self,
+        host_id: &str,
+        mode: Option<kuku_remote::p2p_config::ConnectionRouteMode>,
+    ) {
+        let clean = host_id.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.device_route_overrides.write() {
+            match mode {
+                Some(m) => {
+                    g.insert(clean.to_owned(), m);
+                }
+                None => {
+                    g.remove(clean);
+                }
+            }
+        }
+    }
+
+    pub fn device_route_override(
+        &self,
+        host_id: &str,
+    ) -> Option<kuku_remote::p2p_config::ConnectionRouteMode> {
+        let clean = host_id.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        self.device_route_overrides
+            .read()
+            .ok()
+            .and_then(|g| g.get(clean).copied())
     }
 
     pub fn is_lan_only_mode(&self) -> bool {
@@ -1597,6 +1634,52 @@ impl RemoteAppState {
         Ok((payload, active_title, active_host_id))
     }
 
+    pub fn add_stage_tab_in_state(
+        &self,
+        window_label: &str,
+        host_id: &str,
+        target_id: &str,
+        title: Option<&str>,
+        focus_seq: u64,
+    ) -> Result<(StageWindowTabsPayload, String), String> {
+        let mut wins = self
+            .standalone_windows
+            .lock()
+            .map_err(|_| "standalone window lock poisoned".to_owned())?;
+        let entry = wins
+            .get_mut(window_label)
+            .ok_or_else(|| format!("stage window '{window_label}' not found"))?;
+        let clean_tid = target_id.trim();
+        let clean_title = title.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(existing_idx) = entry
+            .tabs
+            .iter()
+            .position(|t| t.host_id == host_id && t.target_id == clean_tid)
+        {
+            if let Some(next_t) = clean_title {
+                entry.tabs[existing_idx].title = next_t.to_owned();
+            }
+            entry.active_index = existing_idx;
+        } else {
+            entry.tabs.push(StageTabEntry {
+                host_id: host_id.to_owned(),
+                target_id: clean_tid.to_owned(),
+                title: clean_title.unwrap_or(host_id).to_owned(),
+            });
+            entry.active_index = entry.tabs.len() - 1;
+        }
+        entry.sync_active_fields();
+        if focus_seq > 0 {
+            entry.last_focused_seq = focus_seq;
+        }
+        let payload = entry.to_tabs_payload(window_label);
+        let active_title = entry
+            .active_tab()
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
+        Ok((payload, active_title))
+    }
+
     pub fn update_stage_tab_target_in_state(
         &self,
         window_label: &str,
@@ -1629,11 +1712,25 @@ impl RemoteAppState {
                 .ok_or_else(|| {
                     format!("tab for host '{host_id}' not found in '{window_label}'")
                 })?;
-            if !clean_tid.is_empty() {
-                entry.tabs[idx].target_id = clean_tid.to_owned();
-            }
-            if let Some(next_t) = clean_title {
-                entry.tabs[idx].title = next_t.to_owned();
+            // Avoid duplicate `(host_id, target_id)` tabs in the same window (#66).
+            if !clean_tid.is_empty()
+                && let Some(dup_idx) = entry
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .position(|(i, t)| i != idx && t.host_id == host_id && t.target_id == clean_tid)
+            {
+                entry.active_index = dup_idx;
+                if let Some(next_t) = clean_title {
+                    entry.tabs[dup_idx].title = next_t.to_owned();
+                }
+            } else {
+                if !clean_tid.is_empty() {
+                    entry.tabs[idx].target_id = clean_tid.to_owned();
+                }
+                if let Some(next_t) = clean_title {
+                    entry.tabs[idx].title = next_t.to_owned();
+                }
             }
         }
         entry.sync_active_fields();
@@ -2153,6 +2250,7 @@ impl RemoteAppState {
             active_window_streams: Mutex::new(HashMap::new()),
             window_display_slots: Mutex::new(HashMap::new()),
             created_virtual_displays: Mutex::new(HashMap::new()),
+            device_route_overrides: RwLock::new(HashMap::new()),
             last_net_reset_nic_hash: std::sync::atomic::AtomicU64::new(
                 crate::ops::compute_local_nic_hash_uncached(),
             ),
@@ -2401,8 +2499,8 @@ fn ui_pref_default_true() -> bool {
     true
 }
 
-fn default_linux_close_portal_on_idle_true() -> bool {
-    true
+fn default_linux_close_portal_on_idle_false() -> bool {
+    false
 }
 
 fn ui_pref_default_boss_shortcut() -> String {
@@ -3360,6 +3458,74 @@ mod tests {
         );
         assert!(saved_on.keep_connection_on_stage_exit);
         assert!(load_ui_preferences(&dir).keep_connection_on_stage_exit);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_stage_tab_supports_same_host_multi_display_and_deduplicates() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-backend-stage-tab-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let state = RemoteAppState::with_data_dir(dir.clone());
+        {
+            let mut wins = state.standalone_windows.lock().unwrap();
+            wins.insert(
+                "remote-1".to_owned(),
+                StandaloneWindowBinding {
+                    slot_key: "remote-1".to_owned(),
+                    host_id: "host-a".to_owned(),
+                    target_id: "display-0".to_owned(),
+                    tabs: vec![StageTabEntry {
+                        host_id: "host-a".to_owned(),
+                        target_id: "display-0".to_owned(),
+                        title: "Host A · Display 1".to_owned(),
+                    }],
+                    active_index: 0,
+                    building: false,
+                    dedicated_slot: false,
+                    last_focused_seq: 1,
+                },
+            );
+        }
+
+        // Add Display 2 of same host -> 2 tabs, active_index = 1
+        let (p1, _) = state
+            .add_stage_tab_in_state("remote-1", "host-a", "display-1", Some("Host A · Display 2"), 2)
+            .expect("add display-1");
+        assert_eq!(p1.tabs.len(), 2);
+        assert_eq!(p1.active_index, 1);
+        assert_eq!(p1.tabs[p1.active_index].target_id, "display-1");
+
+        // Re-adding existing (host-a, display-0) activates tab 0 without duplicating
+        let (p2, _) = state
+            .add_stage_tab_in_state("remote-1", "host-a", "display-0", None, 3)
+            .expect("focus existing display-0");
+        assert_eq!(p2.tabs.len(), 2);
+        assert_eq!(p2.active_index, 0);
+
+        // Switching active tab 0 to display-1 (already open in tab 1) activates tab 1 instead of duplicating
+        let (p3, _) = state
+            .update_stage_tab_target_in_state("remote-1", "host-a", "display-1", None)
+            .expect("switch to existing display-1");
+        assert_eq!(p3.tabs.len(), 2);
+        assert_eq!(p3.active_index, 1);
+
+        // Removing Display 2 keeps Display 1 open with remaining_has_same_host == true
+        let removed = state
+            .remove_stage_tab_in_state("remote-1", "host-a", Some("display-1"))
+            .expect("remove display-1")
+            .expect("removed outcome");
+        assert_eq!(removed.remaining_count, 1);
+        assert!(removed.remaining_has_same_host);
+        let (next_payload, next_title, next_host) =
+            removed.next_payload.expect("next payload");
+        assert_eq!(next_title, "Host A · Display 1");
+        assert_eq!(next_host, "host-a");
+        assert_eq!(next_payload.tabs.len(), 1);
+        assert_eq!(next_payload.tabs[0].target_id, "display-0");
 
         let _ = fs::remove_dir_all(&dir);
     }

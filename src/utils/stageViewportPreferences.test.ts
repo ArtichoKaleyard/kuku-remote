@@ -192,6 +192,76 @@ void describe("stageViewportPreferences top bar anti-misclick modes", () => {
     assert.equal(androidTargetRight, 1000 - 64 - 68);
   });
 
+  void it("avoids active MacBook notch band without shifting non-overlapping positions", () => {
+    // Without notch band: exact center stays untouched
+    assert.equal(
+      clampDesktopPullTabLeftPx({
+        ratio: 0.5,
+        viewportWidth: 1512,
+        pillWidth: 64,
+        macTrafficLightInset: 10,
+      }),
+      724
+    );
+
+    const mbp14Notch = { leftPx: 656, rightPx: 856, marginPx: 12 };
+    // Default centered ratio (0.5) snaps cleanly right of the notch housing
+    assert.equal(
+      clampDesktopPullTabLeftPx({
+        ratio: 0.5,
+        viewportWidth: 1512,
+        pillWidth: 64,
+        macTrafficLightInset: 10,
+        notchAvoidBand: mbp14Notch,
+      }),
+      868
+    );
+
+    // Desired center slightly left of notch center (0.48) snaps cleanly left of the notch
+    assert.equal(
+      clampDesktopPullTabLeftPx({
+        ratio: 0.48,
+        viewportWidth: 1512,
+        pillWidth: 64,
+        macTrafficLightInset: 10,
+        notchAvoidBand: mbp14Notch,
+      }),
+      580
+    );
+
+    // Positions already well outside the notch remain untouched
+    assert.equal(
+      clampDesktopPullTabLeftPx({
+        ratio: 0.2,
+        viewportWidth: 1512,
+        pillWidth: 64,
+        macTrafficLightInset: 10,
+        notchAvoidBand: mbp14Notch,
+      }),
+      Math.round(1512 * 0.2 - 32)
+    );
+    assert.equal(
+      clampDesktopPullTabLeftPx({
+        ratio: 0.85,
+        viewportWidth: 1512,
+        pillWidth: 64,
+        macTrafficLightInset: 10,
+        notchAvoidBand: mbp14Notch,
+      }),
+      Math.round(1512 * 0.85 - 32)
+    );
+
+    // Narrow viewport fallback stays within min/max bounds
+    const narrow = clampDesktopPullTabLeftPx({
+      ratio: 0.5,
+      viewportWidth: 260,
+      pillWidth: 64,
+      macTrafficLightInset: 10,
+      notchAvoidBand: { leftPx: 40, rightPx: 220, marginPx: 12 },
+    });
+    assert.ok(narrow >= 14 && narrow <= 260 - 64 - 14);
+  });
+
   void it("snaps floating ball away from Android right dock rail and detects left-edge inward expansion", () => {
     // Desktop target right snap -> 14px, snappedLeft = false
     const desktopRight = clampFloatingBallPosition({

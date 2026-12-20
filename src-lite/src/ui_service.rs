@@ -501,7 +501,15 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 .truncate();
 
                 #[cfg(feature = "cloud")]
-                ui.row().gap(8).children(|ui| {
+                let is_skipped_update = state.update_check.as_ref().is_some_and(|chk| {
+                    chk.has_update
+                        && crate::state::is_update_version_skipped(
+                            &chk.latest_version,
+                            state.skipped_update_version.as_deref(),
+                        )
+                });
+                #[cfg(feature = "cloud")]
+                ui.row().gap(8).flex_wrap().children(|ui| {
                     if ui
                         .button(lang.pick("检查更新", "Check Updates"))
                         .icon(IconName::Refresh)
@@ -514,30 +522,72 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             LiteMsg::UpdateCheck(ops::check_app_update(&b).await)
                         });
                     }
-                    if let Some(ref chk) = state.update_check
-                        && chk.has_update
-                        && ui
+                    let update_action = state
+                        .update_check
+                        .as_ref()
+                        .filter(|chk| chk.has_update)
+                        .map(|chk| (chk.latest_version.clone(), chk.download_url.clone()));
+                    if let Some((latest_ver, raw_url)) = update_action {
+                        if ui
                             .button(lang.pick("前往下载新版", "Download new version"))
                             .icon(IconName::Download)
                             .primary()
                             .small()
                             .clicked()
-                    {
-                        let raw_url = chk.download_url.trim();
-                        let target_url = if raw_url.is_empty() {
-                            "https://github.com/kukuvm/kuku-remote/releases/latest".to_owned()
-                        } else {
-                            raw_url.to_owned()
-                        };
-                        match ops::open_external_url(state.ui_port.as_ref(), target_url) {
-                            Ok(()) => state.toast(
-                                lang.pick(
-                                    "已在浏览器打开新版 Lite 下载页面，请下载后退出程序再覆盖安装",
-                                    "Opened the new Lite download in your browser — quit KuKu Lite before installing",
+                        {
+                            if is_skipped_update {
+                                crate::state::clear_skipped_update_version(&state.backend.data_dir);
+                                state.skipped_update_version = None;
+                            }
+                            let trimmed_url = raw_url.trim();
+                            let target_url = if trimmed_url.is_empty() {
+                                "https://github.com/kukuvm/kuku-remote/releases/latest".to_owned()
+                            } else {
+                                trimmed_url.to_owned()
+                            };
+                            match ops::open_external_url(state.ui_port.as_ref(), target_url) {
+                                Ok(()) => state.toast(
+                                    lang.pick(
+                                        "已在浏览器打开新版 Lite 下载页面，请下载后退出程序再覆盖安装",
+                                        "Opened the new Lite download in your browser — quit KuKu Lite before installing",
+                                    ),
+                                    false,
                                 ),
+                                Err(err) => state.toast(err, true),
+                            }
+                        }
+                        if is_skipped_update {
+                            if ui
+                                .button(lang.pick("恢复提醒", "Restore Reminder"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                crate::state::clear_skipped_update_version(&state.backend.data_dir);
+                                state.skipped_update_version = None;
+                            }
+                        } else if ui
+                            .button(lang.pick("该版本不再提醒", "Skip This Version"))
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            let saved = crate::state::save_skipped_update_version(
+                                &state.backend.data_dir,
+                                &latest_ver,
+                            );
+                            state.skipped_update_version = saved;
+                            state.toast(
+                                match lang {
+                                    crate::state::Lang::Zh => format!(
+                                        "已忽略 v{latest_ver} 的更新提醒，发布更高版本后将自动恢复提醒"
+                                    ),
+                                    crate::state::Lang::En => format!(
+                                        "Skipped reminder for v{latest_ver}. You'll be notified again on a newer release."
+                                    ),
+                                },
                                 false,
-                            ),
-                            Err(err) => state.toast(err, true),
+                            );
                         }
                     }
                 });
@@ -547,7 +597,18 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
 
                 #[cfg(feature = "cloud")]
                 if let Some(ref chk) = state.update_check {
-                    ui.text(if chk.has_update {
+                    ui.text(if chk.has_update && is_skipped_update {
+                        match lang {
+                            crate::state::Lang::Zh => format!(
+                                "已设置不再提醒 v{}，仍可点击上方按钮手动下载更新",
+                                chk.latest_version
+                            ),
+                            crate::state::Lang::En => format!(
+                                "Reminders for v{} are muted. You can still download it manually above.",
+                                chk.latest_version
+                            ),
+                        }
+                    } else if chk.has_update {
                         format!(
                             "{}: v{} — {}",
                             lang.pick("发现新版本", "Update available"),

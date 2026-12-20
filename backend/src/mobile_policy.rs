@@ -135,13 +135,22 @@ pub fn is_mobile_self_account_only_enforced(data_dir: &Path) -> bool {
     is_mobile_self_account_only_for_platform(crate::current_os_label(), data_dir)
 }
 
+/// Returns the exact official mobile package/bundle identifier enforced before in-place
+/// update execution.
+///
+/// iOS intentionally returns `None`: official KuKu Remote iOS builds are distributed as
+/// unsigned `.ipa` packages that users MUST self-sign with personal Apple IDs / sideload
+/// tools (AltStore, SideStore, Sideloadly, 爱思助手, Feather, ESign, etc.), which
+/// legitimately rewrite `CFBundleIdentifier` (e.g. `com.kukuvm.remote.<TEAM_ID>` or a
+/// custom reverse-DNS ID). Moreover, iOS never performs in-place Split OTA or binary
+/// replacement (it only opens Safari), while self-compiled community iOS builds remain
+/// gated by `is_community_build()`.
 #[cfg(any(feature = "cloud", test))]
 pub(crate) fn expected_official_mobile_app_id(
     os_platform: &str,
     apk_flavor: kuku_proto::AndroidApkFlavor,
 ) -> Option<&'static str> {
     match os_platform.trim().to_ascii_lowercase().as_str() {
-        "ios" => Some("com.kukuvm.remote"),
         "ohos" | "harmonyos" => Some("com.kukuvm.remote.hm"),
         "android" => Some(apk_flavor.application_id()),
         _ => None,

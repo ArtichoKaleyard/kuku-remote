@@ -48,6 +48,7 @@ const OP_VIDEO_ACK = 0x11;
 const OP_QOS_TELEMETRY = 0x12;
 const OP_EXT_ENVELOPE = 0x70;
 const EXT_ID_GFX_TILE_PATCH_BATCH_V1 = 0x0102;
+const EXT_ID_GFX_TILE_PATCH_BATCH_V2 = 0x0104;
 const EXT_ID_GFX_CURSOR_BITMAP_V1 = 0x0103;
 const LIVE_TILE_PATCH_MAGIC = 0x454c4954;
 const OP_AUDIO_FRAME = 0x13;
@@ -725,9 +726,9 @@ function handleDecryptedBinaryPacket(
     const payloadLen = dv.getUint32(4, true);
     if (payloadLen > 8 * 1024 * 1024) return;
     const isTilePatch =
-      extId === EXT_ID_GFX_TILE_PATCH_BATCH_V1 &&
-      plain.byteLength >= 8 + payloadLen &&
-      payloadLen >= 14;
+      ((extId === EXT_ID_GFX_TILE_PATCH_BATCH_V1 && payloadLen >= 14) ||
+        (extId === EXT_ID_GFX_TILE_PATCH_BATCH_V2 && payloadLen >= 20)) &&
+      plain.byteLength >= 8 + payloadLen;
     const isCursorBmp =
       extId === EXT_ID_GFX_CURSOR_BITMAP_V1 &&
       plain.byteLength >= 8 + payloadLen &&
@@ -2052,6 +2053,7 @@ async function dispatchWorkerRpc(
             request_idr: Boolean(params.requestIdr),
             max_patch_kbps: params.maxPatchKbps ?? 12000,
             allow_pure_tile_lite: Boolean(params.allowPureTileLite),
+            accepts_tile_batch_v2: true,
           },
         },
         (ev) => ev === "hybrid_gfx_mode_ack"

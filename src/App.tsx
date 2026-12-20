@@ -298,10 +298,9 @@ import {
   type AppLockConfig,
 } from "./components/MobileAppLockOverlay";
 import {
-  DEVICE_ROUTE_MODE_STORAGE_KEY,
-  DEVICE_ROUTE_OVERRIDE_EVENT,
   resolveDeviceRouteModeOverrideForConnect,
   setDeviceRouteModeOverride,
+  subscribeDeviceRouteModeOverrides,
   type DeviceRouteModeOverride,
 } from "./utils/deviceRouteOverride";
 import { useI18n } from "./i18n";
@@ -717,6 +716,13 @@ export default function App() {
     useState<ConnectionRouteMode>("p2p_first");
   const connectionRouteModeRef = useRef<ConnectionRouteMode>("p2p_first");
   connectionRouteModeRef.current = connectionRouteMode;
+  const isForceRelayEnforcedForHost = useCallback((hostId: string | null | undefined): boolean => {
+    const trimmed = hostId?.trim() ?? "";
+    const deviceOverride = trimmed ? resolveDeviceRouteModeOverrideForConnect(trimmed) : null;
+    if (deviceOverride === "force_relay") return true;
+    if (deviceOverride === "p2p_first") return false;
+    return connectionRouteModeRef.current === "force_relay";
+  }, []);
   const [deviceRouteOverrideRev, setDeviceRouteOverrideRev] = useState<number>(0);
   const latestNativeWheelPhaseRef = useRef<{ phaseFlags: number; ts: number }>({
     phaseFlags: 0,
@@ -3373,6 +3379,7 @@ export default function App() {
 
       const liveIds = new Set(list.map((h) => h.host_id));
       let queuedAny = false;
+      let droppedAnyConnected = false;
       for (const h of list) {
         pendingReconnectRef.current.delete(h.host_id);
         knownConnectedRef.current.set(h.host_id, {
@@ -3393,6 +3400,7 @@ export default function App() {
           continue;
         }
         knownConnectedRef.current.delete(hostId);
+        droppedAnyConnected = true;
         if (
           !stageContextActiveRef.current &&
           selectedHostIdRef.current === hostId &&
@@ -3421,7 +3429,7 @@ export default function App() {
       }
       setHostSessionScopes((prev) => pruneHostSessionScopes(prev, retainIds));
       setThumbnails((prev) => pruneHostThumbnails(prev, retainIds));
-      if (queuedAny && !isStandaloneSessionRef.current) {
+      if ((queuedAny || droppedAnyConnected) && !isStandaloneSessionRef.current) {
         void remoteApi
           .scanLanHosts(450)
           .then((d) => setDiscovered((prev) => (isSameJsonArray(prev, d) ? prev : d)))
@@ -3828,6 +3836,10 @@ export default function App() {
     if (windowView.kind !== "main") return;
     const onFocus = () => {
       void refreshHosts();
+      void remoteApi
+        .scanLanHosts(600)
+        .then((list) => setDiscovered((prev) => (isSameJsonArray(prev, list) ? prev : list)))
+        .catch(() => {});
       const focusSeq = cloudSyncSeqRef.current;
       void remoteApi
         .getPrivateCloudConfig()
@@ -4435,23 +4447,30 @@ export default function App() {
         }
         const discoveredMatch = discovered.find((d) => d.beacon.host_id === hostId);
         const meshMatch = cloudNodesLatestRef.current.find((n) => n.device_id === hostId);
+        const forceRelayForHost = isForceRelayEnforcedForHost(hostId);
+        const routeOverride = resolveDeviceRouteModeOverrideForConnect(hostId);
         entry.attempts += 1;
         entry.lastTryAt = now;
         autoConnectingIdsRef.current.add(hostId);
-        const reconnectPromise = discoveredMatch
-          ? remoteApi.connectRemoteHost(discoveredMatch.addr, entry.pin ?? null, false, true)
-          : meshMatch
-          ? remoteApi.smartConnectMeshNode(
-              meshMatch,
-              entry.pin ?? null,
-              selectedSelfHostedLatestRef.current || null,
-              selectedOfficialLatestRef.current || null,
-              false,
-              true
-            )
-          : !entry.addr.startsWith("ws://") && !entry.addr.startsWith("wss://")
-          ? remoteApi.connectRemoteHost(entry.addr, entry.pin ?? null, false, true)
-          : Promise.reject(new Error("relay_session_expired"));
+        const reconnectPromise =
+          !forceRelayForHost && discoveredMatch
+            ? remoteApi.connectRemoteHost(discoveredMatch.addr, entry.pin ?? null, false, true)
+            : meshMatch
+            ? remoteApi.smartConnectMeshNode(
+                meshMatch,
+                entry.pin ?? null,
+                selectedSelfHostedLatestRef.current || null,
+                selectedOfficialLatestRef.current || null,
+                false,
+                true,
+                false,
+                routeOverride
+              )
+            : !forceRelayForHost &&
+              !entry.addr.startsWith("ws://") &&
+              !entry.addr.startsWith("wss://")
+            ? remoteApi.connectRemoteHost(entry.addr, entry.pin ?? null, false, true)
+            : Promise.reject(new Error("relay_session_expired"));
         void reconnectPromise
           .then((reconnected) => {
             if (manualDisconnectIdsRef.current.has(hostId)) {
@@ -4822,21 +4841,36 @@ export default function App() {
     };
   }, [account?.signed_in, account?.cloud_url, applyCloudNodeSources, isStandaloneSession, privateCloud?.enabled, selfHostedNodes.length, windowView.kind]);
 
-  // Automatically scan LAN silently whenever Device List is open so users never need a manual LAN scan button.
+  // Automatically scan LAN silently so rebooted LAN hosts refresh without manual clicking (#67).
+  // Throttle unfocused-but-visible scans (15s) and non-device tabs (20s) instead of stopping.
   useEffect(() => {
-    if (isStandaloneSession || windowView.kind !== "main" || activeSection !== "devices") return;
+    if (isStandaloneSession || windowView.kind !== "main") return;
     let busy = false;
+    let lastScanAt = 0;
     const silentScan = (isPeriodic = false) => {
+      if (busy) return;
       if (
-        busy ||
-        (typeof document !== "undefined" &&
-          (document.hidden ||
-            document.visibilityState === "hidden" ||
-            (isPeriodic && !document.hasFocus())))
+        typeof document !== "undefined" &&
+        (document.hidden || document.visibilityState === "hidden")
       ) {
         return;
       }
+      const now = Date.now();
+      if (isPeriodic) {
+        const minInterval =
+          activeSection !== "devices"
+            ? 20_000
+            : typeof document !== "undefined" && !document.hasFocus()
+              ? 15_000
+              : 10_000;
+        if (now - lastScanAt < minInterval - 500) {
+          return;
+        }
+      } else if (now - lastScanAt < 2_000) {
+        return;
+      }
       busy = true;
+      lastScanAt = now;
       void remoteApi
         .scanLanHosts(850)
         .then((list) => {
@@ -4848,8 +4882,15 @@ export default function App() {
         });
     };
     silentScan(false);
-    const timer = window.setInterval(() => silentScan(true), 10_000);
-    return () => window.clearInterval(timer);
+    const timer = window.setInterval(() => silentScan(true), 5_000);
+    const onVisOrFocus = () => silentScan(false);
+    window.addEventListener("focus", onVisOrFocus);
+    document.addEventListener("visibilitychange", onVisOrFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", onVisOrFocus);
+      document.removeEventListener("visibilitychange", onVisOrFocus);
+    };
   }, [isStandaloneSession, windowView.kind, activeSection]);
 
   // Silently auto-connect online PIN-free KuKuVM hosts only (NEVER physical Desktop/Phone hosts,
@@ -5155,7 +5196,7 @@ export default function App() {
           return;
         }
         void remoteApi
-          .resetNetworkStack(curStageHostId, true)
+          .resetNetworkStack(null, true)
           .then(async (nicActuallyChanged) => {
             if (!nicActuallyChanged) {
               return;
@@ -5170,10 +5211,21 @@ export default function App() {
                   .then((nodes) => applyCloudNodeSources({ official: nodes }))
                   .catch(() => {});
               }
-            } else {
+            }
+            if (
+              stageContextActiveRef.current &&
+              curStageHostId &&
+              !isForceRelayEnforcedForHost(curStageHostId)
+            ) {
               triggerSilentDirectUpgradeRef.current?.(true);
             }
-            if (curStageHostId && !stageReconnectingBusyRef.current) {
+            const curStageConnected = Boolean(
+              curStageHostId &&
+                hostsLatestRef.current.some(
+                  (h) => h.host_id === curStageHostId && h.connected
+                )
+            );
+            if (curStageHostId && !curStageConnected && !stageReconnectingBusyRef.current) {
               setStageReconnectTrigger((n) => n + 1);
             }
           })
@@ -5326,7 +5378,10 @@ export default function App() {
           // Fast path for LAN / direct IP hosts (silent Core OTA restart or Windows login handoff):
           // Probe known `IP:port` first (<20ms on LAN) only on the initial 2 attempts so dead LAN IPs
           // never stall attempts 3..15 instead of falling back to fresh LAN scan + Cloud/Private peers.
+          const forceRelayForHost = isForceRelayEnforcedForHost(hostId);
+          const routeOverride = resolveDeviceRouteModeOverrideForConnect(hostId);
           if (
+            !forceRelayForHost &&
             attempt <= 2 &&
             targetHost.addr &&
             !targetHost.addr.startsWith("ws://") &&
@@ -5346,7 +5401,9 @@ export default function App() {
 
           if (!reconnectedView && !kickedOrPausedByHost) {
             const [lanPeers, freshOfficial] = await Promise.all([
-              remoteApi.scanLanHosts(350).catch(() => [] as DiscoveredPeer[]),
+              forceRelayForHost
+                ? Promise.resolve([] as DiscoveredPeer[])
+                : remoteApi.scanLanHosts(350).catch(() => [] as DiscoveredPeer[]),
               accountLatestRef.current?.signed_in && accountLatestRef.current?.cloud_url
                 ? remoteApi.listCloudMeshNodes().catch(() => null)
                 : Promise.resolve(null),
@@ -5358,7 +5415,9 @@ export default function App() {
             }
             const freshMeshNodes = freshOfficial ?? [];
 
-            const lanHit = lanPeers.find((p) => p.beacon.host_id === hostId);
+            const lanHit = forceRelayForHost
+              ? undefined
+              : lanPeers.find((p) => p.beacon.host_id === hostId);
             if (lanHit) {
               reconnectedView = await remoteApi
                 .connectRemoteHost(lanHit.addr, savedPin, false, true)
@@ -5383,7 +5442,9 @@ export default function App() {
                     selectedSelfHostedLatestRef.current || null,
                     selectedOfficialLatestRef.current || null,
                     true,
-                    true
+                    true,
+                    false,
+                    routeOverride
                   )
                   .catch(checkHostRejected);
                 if (cancelled || manualDisconnectIdsRef.current.has(hostId)) {
@@ -10389,15 +10450,19 @@ export default function App() {
         lastFrameAt = performance.now();
         notifyFrameAlive();
         const glRenderer = getRenderer();
+        const willDrainTiles = pendingTileBatches.length > 0 && Boolean(glRenderer);
         if (glRenderer) {
-          const maskMeta = h264Decoder ? h264Decoder.consumeHybridMaskForSeq(nextVf.seq) : null;
+          const maskMeta = h264Decoder
+            ? h264Decoder.consumeAccumulatedHybridMaskUpToSeq(nextVf.seq)
+            : null;
           glRenderer.presentAndRetainVideoFrame(
             nextVf.frame,
             true,
             nextVf.w,
             nextVf.h,
             nextVf.seq,
-            maskMeta
+            maskMeta,
+            !willDrainTiles
           );
           if (hybridGfxEnabledRef.current) {
             const pct = glRenderer.getHybridSharpCoveragePct();
@@ -10407,18 +10472,33 @@ export default function App() {
           nextVf.frame.close();
         }
         recordFrameDelivered(nextVf.w, nextVf.h);
-        if (pendingTileBatches.length > 0 && glRenderer) {
+        if (willDrainTiles && glRenderer) {
           let anyBatchApplied = false;
           let lastBatchApplied = false;
+          const drainDeadlineMs = performance.now() + 6;
           while (pendingTileBatches.length > 0) {
             const batch = pendingTileBatches.shift()!;
+            const seqDelta = (lastSeqRef.current - batch.refFrameSeq) >>> 0;
+            if (seqDelta > 0 && seqDelta < 0x80000000) {
+              continue;
+            }
             const isLast = pendingTileBatches.length === 0;
             const ok = glRenderer.applyHybridTilePatchBatch(batch, isLast);
             if (ok) anyBatchApplied = true;
             lastBatchApplied = isLast && ok;
+            if (!isLast && performance.now() >= drainDeadlineMs) {
+              break;
+            }
           }
           if (anyBatchApplied && !lastBatchApplied) {
             glRenderer.presentHybridCanvas();
+          } else if (!anyBatchApplied) {
+            glRenderer.presentHybridCanvas();
+          }
+          if (pendingTileBatches.length > 0 && !drawScheduled && !cancelled) {
+            drawScheduled = true;
+            drawScheduledAt = performance.now();
+            rafId = window.requestAnimationFrame(drawLatest);
           }
           if (hybridGfxEnabledRef.current) {
             const pct = glRenderer.getHybridSharpCoveragePct();
@@ -10436,8 +10516,13 @@ export default function App() {
         let appliedW = 0;
         let appliedH = 0;
         let lastBatchApplied = false;
+        const drainDeadlineMs = performance.now() + 6;
         while (pendingTileBatches.length > 0) {
           const batch = pendingTileBatches.shift()!;
+          const seqDelta = (lastSeqRef.current - batch.refFrameSeq) >>> 0;
+          if (seqDelta > 0 && seqDelta < 0x80000000) {
+            continue;
+          }
           const isLast = pendingTileBatches.length === 0;
           const ok = Boolean(glRenderer?.applyHybridTilePatchBatch(batch, isLast));
           if (ok) {
@@ -10452,9 +10537,17 @@ export default function App() {
             }
           }
           lastBatchApplied = isLast && ok;
+          if (!isLast && performance.now() >= drainDeadlineMs) {
+            break;
+          }
         }
         if (anyApplied && !lastBatchApplied && glRenderer) {
           glRenderer.presentHybridCanvas();
+        }
+        if (pendingTileBatches.length > 0 && !drawScheduled && !cancelled) {
+          drawScheduled = true;
+          drawScheduledAt = performance.now();
+          rafId = window.requestAnimationFrame(drawLatest);
         }
         if (anyApplied) {
           lastFrameAt = performance.now();
@@ -13197,29 +13290,9 @@ export default function App() {
   triggerZeroFrameRelayFailoverRef.current = triggerZeroFrameRelayFailover;
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    const onRouteOverrideChanged = () => {
+    return subscribeDeviceRouteModeOverrides(() => {
       setDeviceRouteOverrideRev((n) => n + 1);
-    };
-    const onStorage = (ev: StorageEvent) => {
-      if (ev.key === null || ev.key === DEVICE_ROUTE_MODE_STORAGE_KEY) {
-        setDeviceRouteOverrideRev((n) => n + 1);
-      }
-    };
-    window.addEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteOverrideChanged);
-    window.addEventListener("storage", onStorage);
-    return () => {
-      window.removeEventListener(DEVICE_ROUTE_OVERRIDE_EVENT, onRouteOverrideChanged);
-      window.removeEventListener("storage", onStorage);
-    };
-  }, []);
-
-  const isForceRelayEnforcedForHost = useCallback((hostId: string | null | undefined): boolean => {
-    const trimmed = hostId?.trim() ?? "";
-    const deviceOverride = trimmed ? resolveDeviceRouteModeOverrideForConnect(trimmed) : null;
-    if (deviceOverride === "force_relay") return true;
-    if (deviceOverride === "p2p_first") return false;
-    return connectionRouteModeRef.current === "force_relay";
+    });
   }, []);
 
   const activeHostForceRelay = useMemo(() => {
@@ -13521,6 +13594,7 @@ export default function App() {
   // and resets immediately when `local_nic_hash` changes.
   useEffect(() => {
     if (
+      !stageContextActive ||
       !(windowDocVisible || inSystemPip) ||
       !activeHostId ||
       !activeHostConnected ||
@@ -13564,6 +13638,7 @@ export default function App() {
       if (timer) window.clearTimeout(timer);
     };
   }, [
+    stageContextActive,
     windowDocVisible,
     inSystemPip,
     activeHostId,
@@ -17428,6 +17503,43 @@ export default function App() {
         void handleMergeWindowIntoCurrent(label);
       }}
       onMergeAllWindowsIntoCurrent={handleMergeAllWindowsIntoCurrent}
+      onOpenDisplayInTab={(host, target) => {
+        void remoteApi
+          .addStageWindowTab(host.host_id, target.id, `${host.host_name} · ${target.name}`)
+          .then((next) => applyStageWindowPayloadRef.current?.(next))
+          .catch(() => {});
+      }}
+      onOpenAllDisplaysInTabs={(host, targets) => {
+        void (async () => {
+          const initialTarget = selectedTargetIdRef.current;
+          const keepTargetId =
+            initialTarget && targets.some((tg) => tg.id === initialTarget)
+              ? initialTarget
+              : targets[0]?.id;
+          let latest: StageWindowTabsPayload | null = null;
+          for (const tg of targets) {
+            try {
+              latest = await remoteApi.addStageWindowTab(
+                host.host_id,
+                tg.id,
+                `${host.host_name} · ${tg.name}`
+              );
+            } catch {
+              // ignore individual tab error
+            }
+          }
+          if (keepTargetId) {
+            try {
+              latest = await remoteApi.activateStageWindowTab(host.host_id, keepTargetId);
+            } catch {
+              // keep latest payload
+            }
+          }
+          if (latest) {
+            applyStageWindowPayloadRef.current?.(latest);
+          }
+        })();
+      }}
       activeHost={activeHost}
       activeTarget={activeTarget}
       streamStats={streamStats}

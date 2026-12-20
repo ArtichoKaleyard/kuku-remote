@@ -2791,11 +2791,12 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             <Search className="pointer-events-none absolute left-3 size-4 text-muted-foreground" aria-hidden="true" />
             <Input
               ref={searchInputRef}
-              type="search"
+              type="text"
+              role="searchbox"
               value={searchQuery}
               aria-label={t("desk.settingsSearchAria")}
               placeholder={t("desk.settingsSearchPlaceholder")}
-              className="h-9 pl-9 pr-8 text-sm"
+              className={`h-9 pl-9 text-sm ${searchQuery ? "pr-8" : "pr-3"}`}
               onFocus={() => setSearchOpen(true)}
               onChange={(e) => {
                 setSearchQuery(e.target.value);
@@ -3220,7 +3221,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               </Button>
             ))}
           </div>
-          <div className="ml-auto flex items-center gap-1.5">
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
             <div ref={searchBoxRef} className="relative flex items-center">
               <Search
                 className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground"
@@ -3228,11 +3229,12 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               />
               <Input
                 ref={searchInputRef}
-                type="search"
+                type="text"
+                role="searchbox"
                 value={searchQuery}
                 aria-label={t("desk.settingsSearchAria")}
                 placeholder={t("desk.settingsSearchPlaceholder")}
-                className="h-8 w-44 pl-8 pr-7 text-xs transition-[width] duration-150 focus:w-60 sm:w-52 sm:focus:w-64"
+                className={`h-8 w-52 pl-8 text-xs md:text-xs transition-[width] duration-150 focus:w-64 sm:w-64 sm:focus:w-72 ${searchQuery ? "pr-7" : "pr-3"}`}
                 onFocus={() => setSearchOpen(true)}
                 onChange={(e) => {
                   setSearchQuery(e.target.value);
@@ -6474,7 +6476,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   </div>
                                 </div>
                                 <Switch
-                                  checked={agentHostStatus?.linux_close_portal_on_idle ?? true}
+                                  checked={agentHostStatus?.linux_close_portal_on_idle ?? false}
                                   disabled={linuxClosePortalBusy}
                                   onCheckedChange={(checked) => {
                                     setLinuxClosePortalBusy(true);

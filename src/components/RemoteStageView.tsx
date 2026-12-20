@@ -160,6 +160,8 @@ interface RemoteStageViewProps {
   onCancelStageTabDrag?: () => void;
   onMergeWindowIntoCurrent?: (windowLabel: string) => void;
   onMergeAllWindowsIntoCurrent?: () => void;
+  onOpenDisplayInTab?: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
+  onOpenAllDisplaysInTabs?: (host: ConnectedHostView, targets: RemoteTargetSummary[]) => void;
   activeHost: ConnectedHostView | null;
   activeTarget: RemoteTargetSummary | null;
   streamStats: { fps: number; w: number; h: number };
@@ -839,6 +841,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onCancelStageTabDrag,
     onMergeWindowIntoCurrent,
     onMergeAllWindowsIntoCurrent,
+    onOpenDisplayInTab,
+    onOpenAllDisplaysInTabs,
     activeHost,
     activeTarget,
     streamStats,
@@ -4299,6 +4303,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onCancelStageTabDrag={onCancelStageTabDrag}
           onMergeWindowIntoCurrent={onMergeWindowIntoCurrent}
           onMergeAllWindowsIntoCurrent={onMergeAllWindowsIntoCurrent}
+          onOpenDisplayInTab={onOpenDisplayInTab}
+          onOpenAllDisplaysInTabs={onOpenAllDisplaysInTabs}
           isFullscreen={isFullscreen}
           onToggleFullscreen={toggleFullscreen}
           isOneToOneFullscreen={isOneToOneFullscreen}

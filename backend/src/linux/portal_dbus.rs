@@ -532,6 +532,7 @@ async fn negotiate_combined_session_once(
     cursor_mode: u32,
     remote_desktop_version: u32,
     restore_token: Option<&str>,
+    interactive: bool,
 ) -> Result<(PortalNegotiatedSession, Option<String>), String> {
     let rd_proxy = build_uncached_portal_proxy(conn, PORTAL_OBJECT_PATH, IFACE_REMOTE_DESKTOP)
         .await
@@ -632,7 +633,13 @@ async fn negotiate_combined_session_once(
 
         let h4 = next_token("kuku_st");
         let start_timeout = if restore_token.is_some() {
-            Duration::from_secs(12)
+            if interactive {
+                Duration::from_secs(12)
+            } else {
+                // Silent restore completes in <500ms on compositors that honor the token;
+                // cancel any unexpected unattended modal at 4s before controller watchdog failover.
+                Duration::from_secs(4)
+            }
         } else {
             Duration::from_secs(60)
         };
@@ -719,6 +726,7 @@ async fn negotiate_screencast_only_once(
     conn: &zbus::Connection,
     cursor_mode: u32,
     restore_token: Option<&str>,
+    interactive: bool,
 ) -> Result<(PortalNegotiatedSession, Option<String>), String> {
     let sc_proxy = build_uncached_portal_proxy(conn, PORTAL_OBJECT_PATH, IFACE_SCREENCAST)
         .await
@@ -794,7 +802,11 @@ async fn negotiate_screencast_only_once(
 
         let h3 = next_token("kuku_sc_st");
         let start_timeout = if restore_token.is_some() {
-            Duration::from_secs(12)
+            if interactive {
+                Duration::from_secs(12)
+            } else {
+                Duration::from_secs(4)
+            }
         } else {
             Duration::from_secs(60)
         };
@@ -902,6 +914,7 @@ pub fn open_portal_session_blocking(
                 cursor_mode,
                 probe.remote_desktop_version,
                 saved_tok.as_deref(),
+                interactive,
             )
             .await
             {
@@ -940,6 +953,7 @@ pub fn open_portal_session_blocking(
                                 cursor_mode,
                                 probe.remote_desktop_version,
                                 None,
+                                true,
                             )
                             .await?;
                             CONSECUTIVE_SILENT_RESTORE_FAILS.store(0, Ordering::Release);
@@ -972,7 +986,7 @@ pub fn open_portal_session_blocking(
         }
 
         // ScreenCast-only fallback (e.g. Hyprland / Sway or saved ScreenCast-only token)
-        match negotiate_screencast_only_once(&conn, cursor_mode, saved_tok.as_deref()).await {
+        match negotiate_screencast_only_once(&conn, cursor_mode, saved_tok.as_deref(), interactive).await {
             Ok((sess, new_tok)) => {
                 CONSECUTIVE_SILENT_RESTORE_FAILS.store(0, Ordering::Release);
                 if let Some(nt) = new_tok {
@@ -1000,7 +1014,7 @@ pub fn open_portal_session_blocking(
                     if interactive {
                         let _ = portal_token_store::clear_restore_token(&data_dir, &tok_key);
                         let (sess, new_tok) =
-                            negotiate_screencast_only_once(&conn, cursor_mode, None).await?;
+                            negotiate_screencast_only_once(&conn, cursor_mode, None, true).await?;
                         CONSECUTIVE_SILENT_RESTORE_FAILS.store(0, Ordering::Release);
                         if let Some(nt) = new_tok {
                             let _ = portal_token_store::save_restore_token(

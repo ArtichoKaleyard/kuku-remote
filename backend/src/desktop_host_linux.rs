@@ -3104,11 +3104,11 @@ fn capture_ctrl() -> &'static (Mutex<CaptureControlState>, Condvar) {
 }
 
 #[cfg(target_os = "linux")]
+static LINUX_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
 pub fn is_capture_active() -> bool {
-    LINUX_CAPTURE_CTRL
-        .get()
-        .and_then(|(lock, _)| lock.try_lock().ok().map(|g| g.active))
-        .unwrap_or(false)
+    LINUX_CAPTURE_ACTIVE.load(Ordering::Acquire)
 }
 
 #[cfg(target_os = "linux")]
@@ -3644,6 +3644,7 @@ fn linux_capture_worker_loop() {
                     let should_close_portal = super::is_linux_close_portal_on_idle()
                         && (idle_expired || !g.defer_portal_close);
                     g.active = false;
+                    LINUX_CAPTURE_ACTIVE.store(false, Ordering::Release);
                     drop(g);
                     // Tear down X11 MIT-SHM segment & connection immediately on idle/stop (0% CPU).
                     // Close the Wayland Portal Session when idle (only when a rotated restore_token
@@ -4148,9 +4149,13 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
             if !g.active || mon_changed {
                 g.force_seed_frame = true;
             }
+            if !g.active {
+                crate::linux::pipewire_capture::reset_portal_silent_restore_backoff();
+            }
             g.monitor = Some(monitor.clone());
             g.defer_portal_close = false;
             g.active = true;
+            LINUX_CAPTURE_ACTIVE.store(true, Ordering::Release);
             if !g.worker_started {
                 g.worker_started = true;
                 spawn_worker = true;
@@ -4178,9 +4183,11 @@ fn stop_capture_inner(defer_portal_close: bool) {
     let (lock, cvar) = capture_ctrl();
     let evicted = if let Ok(mut g) = lock.lock() {
         g.active = false;
+        LINUX_CAPTURE_ACTIVE.store(false, Ordering::Release);
         g.defer_portal_close = defer_portal_close;
         g.latest_slot.take()
     } else {
+        LINUX_CAPTURE_ACTIVE.store(false, Ordering::Release);
         None
     };
     if let Some(old) = evicted {

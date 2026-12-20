@@ -1246,9 +1246,13 @@ fn spawn_video_pump(
                     DecodeJob::TilePatch(pkt) => {
                         if pkt.len() >= 22 {
                             let ext_id = u16::from_le_bytes([pkt[4], pkt[5]]);
-                            if ext_id == kuku_proto::EXT_ID_GFX_TILE_PATCH_BATCH_V1
+                            if (ext_id == kuku_proto::EXT_ID_GFX_TILE_PATCH_BATCH_V1
+                                || ext_id == kuku_proto::EXT_ID_GFX_TILE_PATCH_BATCH_V2)
                                 && let Ok(batch) =
-                                    kuku_proto::TilePatchBatch::decode_payload(&pkt[8..])
+                                    kuku_remote::gfx_hybrid::decode_tile_patch_ext_payload(
+                                        ext_id,
+                                        &pkt[8..],
+                                    )
                                 && let Ok(Some(converged)) = decoder.apply_tile_patch_batch(&batch)
                             {
                                 dec_buf.set_hybrid_telemetry(
