@@ -2372,6 +2372,7 @@ mod macos_vt {
         static kCMTimeInvalid: CMTime;
         static kCMSampleAttachmentKey_NotSync: CFStringRef;
         static kCMFormatDescriptionColorPrimaries_ITU_R_709_2: CFStringRef;
+        static kCMFormatDescriptionTransferFunction_sRGB: CFStringRef;
         static kCMFormatDescriptionTransferFunction_ITU_R_709_2: CFStringRef;
         static kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2: CFStringRef;
 
@@ -2929,11 +2930,18 @@ mod macos_vt {
                     kVTCompressionPropertyKey_ColorPrimaries,
                     kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
                 );
-                let _ = VTSessionSetProperty(
+                if VTSessionSetProperty(
                     self.session as VTSessionRef,
                     kVTCompressionPropertyKey_TransferFunction,
-                    kCMFormatDescriptionTransferFunction_ITU_R_709_2,
-                );
+                    kCMFormatDescriptionTransferFunction_sRGB,
+                ) != 0
+                {
+                    let _ = VTSessionSetProperty(
+                        self.session as VTSessionRef,
+                        kVTCompressionPropertyKey_TransferFunction,
+                        kCMFormatDescriptionTransferFunction_ITU_R_709_2,
+                    );
+                }
                 let _ = VTSessionSetProperty(
                     self.session as VTSessionRef,
                     kVTCompressionPropertyKey_YCbCrMatrix,
@@ -3675,7 +3683,8 @@ mod win_mf {
         MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
         MFT_REGISTER_TYPE_INFO, MFT_TRANSFORM_CLSID_Attribute, MFVideoArea, MFVideoFormat_H264,
         MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
-        MFVideoTransFunc_709, MFVideoTransferMatrix_BT709, MF_E_TRANSFORM_NEED_MORE_INPUT,
+        MFVideoTransFunc_709, MFVideoTransFunc_sRGB, MFVideoTransferMatrix_BT709,
+        MF_E_TRANSFORM_NEED_MORE_INPUT,
         MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
         MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
         MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE,
@@ -4016,7 +4025,9 @@ mod win_mf {
             unsafe {
                 let _ = mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
                 let _ = mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
-                let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
+                // Advertise IEC 61966-2-1 sRGB transfer for desktop captures so dark grays match
+                // lossless sRGB `kuku-tile` patches; `strip_optional_layout_attrs` falls back to 709.
+                let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_sRGB.0 as u32);
                 let _ = mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
                 let _ = mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1u64);
             }
@@ -4046,6 +4057,8 @@ mod win_mf {
                 let _ = mt.DeleteItem(&MF_MT_GEOMETRIC_APERTURE);
                 let _ = mt.DeleteItem(&MF_MT_MINIMUM_DISPLAY_APERTURE);
                 let _ = mt.DeleteItem(&MF_MT_DEFAULT_STRIDE);
+                // Legacy GPU MFT drivers may reject MFVideoTransFunc_sRGB; downgrade to 709 on retry.
+                let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32);
             }
         }
 

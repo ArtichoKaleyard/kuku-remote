@@ -407,7 +407,7 @@ pub(crate) mod imp {
             opt_set_int(rt, raw_ctx, "bf", 0, false);
             opt_set_str(rt, raw_ctx, "flags", "+low_delay", false);
             opt_set_int(rt, raw_ctx, "color_primaries", 1, false); // BT.709
-            opt_set_int(rt, raw_ctx, "color_trc", 1, false); // BT.709
+            opt_set_int(rt, raw_ctx, "color_trc", 13, false); // AVCOL_TRC_IEC61966_2_1 (sRGB)
             opt_set_int(rt, raw_ctx, "colorspace", 1, false); // BT.709
             opt_set_int(rt, raw_ctx, "color_range", 1, false); // Video Range (TV)
 

@@ -277,6 +277,11 @@ static SCStreamConfiguration *kuku_build_scstream_config(
         ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
         : kCVPixelFormatType_32BGRA;
     cfg.colorSpaceName = kCGColorSpaceSRGB;
+    if (useNv12) {
+        // SCStream.h requires explicit colorMatrix on 420v/420f so CoreGraphics does not default
+        // to ITU_R_601_4 while VideoToolbox & KuKu-GFX clients decode as BT.709.
+        cfg.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
+    }
     cfg.showsCursor = showCursor;
     if (kuku_macos_at_least(14) && [cfg respondsToSelector:@selector(setCaptureResolution:)]) {
 #pragma clang diagnostic push
@@ -600,11 +605,12 @@ static void kuku_nv12_to_rgba(
                 g = (c10 - 192 * d - 479 * e + 512) >> 10;
                 b = (c10 + 1900 * d + 512) >> 10;
             } else {
+                // Exact Q16 BT.709 Studio-Range inverse matching `h264_vt.rs` & `h264Decoder.ts`.
                 int32_t c = yVal > 16 ? (yVal - 16) : 0;
-                int32_t cMul = 1192 * c;
-                r = (cMul + 1836 * e + 512) >> 10;
-                g = (cMul - 218 * d - 546 * e + 512) >> 10;
-                b = (cMul + 2163 * d + 512) >> 10;
+                int32_t yTerm = 76309 * c + 32768;
+                r = (yTerm + 117489 * e) >> 16;
+                g = (yTerm - 13975 * d - 34925 * e) >> 16;
+                b = (yTerm + 138438 * d) >> 16;
             }
             dst32[x] = (uint32_t)kuku_clamp_u8(r)
                 | ((uint32_t)kuku_clamp_u8(g) << 8)
@@ -1210,7 +1216,11 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
     VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowOpenGOP, kCFBooleanFalse);
     VTSessionSetProperty(session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanFalse);
     VTSessionSetProperty(session, kVTCompressionPropertyKey_ColorPrimaries, kCMFormatDescriptionColorPrimaries_ITU_R_709_2);
-    VTSessionSetProperty(session, kVTCompressionPropertyKey_TransferFunction, kCMFormatDescriptionTransferFunction_ITU_R_709_2);
+    // Tag IEC 61966-2-1 sRGB transfer so WebKit/Chromium do not apply BT.709/BT.1886 dark-toe
+    // gamma crush on dark UIs relative to lossless sRGB `kuku-tile` patches.
+    if (VTSessionSetProperty(session, kVTCompressionPropertyKey_TransferFunction, kCMFormatDescriptionTransferFunction_sRGB) != noErr) {
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_TransferFunction, kCMFormatDescriptionTransferFunction_ITU_R_709_2);
+    }
     VTSessionSetProperty(session, kVTCompressionPropertyKey_YCbCrMatrix, kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2);
     int32_t zeroFrameDelay = 0;
     CFNumberRef delayNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &zeroFrameDelay);

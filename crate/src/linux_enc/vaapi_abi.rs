@@ -743,7 +743,7 @@ pub(crate) fn build_h264_sps_nal(
     bw.write_bit(false); // video_full_range_flag = 0 (Video Range)
     bw.write_bit(true); // colour_description_present_flag
     bw.write_bits(1, 8); // colour_primaries = BT.709
-    bw.write_bits(1, 8); // transfer_characteristics = BT.709
+    bw.write_bits(13, 8); // transfer_characteristics = IEC 61966-2-1 (sRGB)
     bw.write_bits(1, 8); // matrix_coefficients = BT.709
     bw.write_bit(false); // chroma_loc_info_present_flag
     bw.write_bit(true); // timing_info_present_flag
@@ -1069,7 +1069,7 @@ mod tests {
         assert!(!br.read_bit()); // video_full_range_flag
         assert!(br.read_bit()); // colour_description_present_flag
         assert_eq!(br.read_bits(8), 1); // colour_primaries
-        assert_eq!(br.read_bits(8), 1); // transfer_characteristics
+        assert_eq!(br.read_bits(8), 13); // transfer_characteristics = sRGB (IEC 61966-2-1)
         assert_eq!(br.read_bits(8), 1); // matrix_coefficients
         assert!(!br.read_bit()); // chroma_loc_info_present_flag
         assert!(br.read_bit()); // timing_info_present_flag

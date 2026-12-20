@@ -22,6 +22,7 @@ import {
   LIVE_H264_FLAG_HYBRID_MASK,
   LIVE_H264_PACKET_MAGIC,
   rewriteH264SpsForZeroLatency,
+  rewriteHevcSpsForHybridColor,
 } from "./h264Decoder.ts";
 
 class BitWriter {
@@ -110,6 +111,11 @@ function buildTestSps(opts: {
   vuiPresent: 0 | 1;
   videoSignalPresent?: 0 | 1;
   colourDescPresent?: 0 | 1;
+  fullRange?: 0 | 1;
+  primaries?: number;
+  transfer?: number;
+  matrix?: number;
+  maxNumReorderFrames?: number;
 }): Uint8Array {
   const w = new BitWriter();
   w.writeBits(opts.profileIdc, 8);
@@ -141,17 +147,252 @@ function buildTestSps(opts: {
     w.writeBit(vst);
     if (vst === 1) {
       w.writeBits(5, 3); // video_format = unspecified
-      w.writeBit(0); // video_full_range_flag = limited
-      w.writeBit(opts.colourDescPresent ?? 0);
+      w.writeBit(opts.fullRange ?? 0); // video_full_range_flag
+      const cdp = opts.colourDescPresent ?? 0;
+      w.writeBit(cdp);
+      if (cdp === 1) {
+        w.writeBits(opts.primaries ?? 1, 8);
+        w.writeBits(opts.transfer ?? 1, 8);
+        w.writeBits(opts.matrix ?? 1, 8);
+      }
     }
     w.writeBit(0); // chroma_loc_info_present_flag
     w.writeBit(0); // timing_info_present_flag
     w.writeBit(0); // nal_hrd_parameters_present_flag
     w.writeBit(0); // vcl_hrd_parameters_present_flag
     w.writeBit(0); // pic_struct_present_flag
-    w.writeBit(0); // bitstream_restriction_flag
+    if (opts.maxNumReorderFrames !== undefined) {
+      w.writeBit(1); // bitstream_restriction_flag
+      w.writeBit(1); // motion_vectors_over_pic_boundaries_flag
+      w.writeUe(0);
+      w.writeUe(0);
+      w.writeUe(13);
+      w.writeUe(11);
+      w.writeUe(opts.maxNumReorderFrames);
+      w.writeUe(2);
+    } else {
+      w.writeBit(0); // bitstream_restriction_flag
+    }
   }
   return addEpbAndHeader(0x67, w.toRbsp());
+}
+
+function buildTestHevcSps(opts: {
+  vuiPresent: 0 | 1;
+  videoSignalPresent?: 0 | 1;
+  colourDescPresent?: 0 | 1;
+  fullRange?: 0 | 1;
+  primaries?: number;
+  transfer?: number;
+  matrix?: number;
+  includeShortTermRps?: boolean;
+}): Uint8Array {
+  const w = new BitWriter();
+  w.writeBits(0, 4); // sps_video_parameter_set_id
+  w.writeBits(0, 3); // sps_max_sub_layers_minus1
+  w.writeBit(1); // sps_temporal_id_nesting_flag
+  // profile_tier_level(1, 0): 96 bits (1B profile + 4B compat + 6B constraint + 1B level)
+  w.writeBits(1, 8); // general_profile_idc = Main
+  w.writeBits(0x60, 8); // compat[0]
+  w.writeBits(0, 8); // compat[1]
+  w.writeBits(0, 16); // compat[2..3]
+  w.writeBits(0xb0, 8); // constraint[0]
+  w.writeBits(0, 16); // constraint[1..2]
+  w.writeBits(0, 16); // constraint[3..4]
+  w.writeBits(0, 8); // constraint[5]
+  w.writeBits(120, 8); // general_level_idc = 120 (L4.0)
+  w.writeUe(0); // sps_seq_parameter_set_id
+  w.writeUe(1); // chroma_format_idc = 4:2:0
+  w.writeUe(1920); // pic_width_in_luma_samples
+  w.writeUe(1088); // pic_height_in_luma_samples
+  w.writeBit(0); // conformance_window_flag
+  w.writeUe(0); // bit_depth_luma_minus8
+  w.writeUe(0); // bit_depth_chroma_minus8
+  w.writeUe(4); // log2_max_pic_order_cnt_lsb_minus4
+  w.writeBit(1); // sps_sub_layer_ordering_info_present_flag
+  w.writeUe(1); // max_dec_pic_buffering_minus1
+  w.writeUe(0); // max_num_reorder_pics
+  w.writeUe(0); // max_latency_increase_plus1
+  w.writeUe(0); // log2_min_luma_coding_block_size_minus3
+  w.writeUe(3); // log2_diff_max_min_luma_coding_block_size
+  w.writeUe(0); // log2_min_luma_transform_block_size_minus2
+  w.writeUe(3); // log2_diff_max_min_luma_transform_block_size
+  w.writeUe(0); // max_transform_hierarchy_depth_inter
+  w.writeUe(0); // max_transform_hierarchy_depth_intra
+  w.writeBit(0); // scaling_list_enabled_flag
+  w.writeBit(1); // amp_enabled_flag
+  w.writeBit(1); // sample_adaptive_offset_enabled_flag
+  w.writeBit(0); // pcm_enabled_flag
+  if (opts.includeShortTermRps) {
+    w.writeUe(2); // num_short_term_ref_pic_sets
+    // idx=0: 1 negative ref
+    w.writeUe(1); // num_negative_pics
+    w.writeUe(0); // num_positive_pics
+    w.writeUe(0); // delta_poc_s0_minus1
+    w.writeBit(1); // used_by_curr_pic_s0_flag
+    // idx=1: inter_ref_pic_set_prediction_flag = 1
+    w.writeBit(1);
+    w.writeBit(0); // delta_rps_sign
+    w.writeUe(0); // abs_delta_rps_minus1
+    w.writeBit(1); // used_by_curr_pic_flag[0]
+    w.writeBit(0); // used_by_curr_pic_flag[1]
+    w.writeBit(1); // use_delta_flag[1]
+  } else {
+    w.writeUe(0); // num_short_term_ref_pic_sets
+  }
+  w.writeBit(0); // long_term_ref_pics_present_flag
+  w.writeBit(1); // sps_temporal_mvp_enabled_flag
+  w.writeBit(1); // strong_intra_smoothing_enabled_flag
+  w.writeBit(opts.vuiPresent);
+  if (opts.vuiPresent === 1) {
+    w.writeBit(0); // aspect_ratio_info_present_flag
+    w.writeBit(0); // overscan_info_present_flag
+    const vst = opts.videoSignalPresent ?? 0;
+    w.writeBit(vst);
+    if (vst === 1) {
+      w.writeBits(5, 3);
+      w.writeBit(opts.fullRange ?? 0);
+      const cdp = opts.colourDescPresent ?? 0;
+      w.writeBit(cdp);
+      if (cdp === 1) {
+        w.writeBits(opts.primaries ?? 1, 8);
+        w.writeBits(opts.transfer ?? 1, 8);
+        w.writeBits(opts.matrix ?? 1, 8);
+      }
+    }
+    w.writeBit(0); // chroma_loc_info_present_flag
+    w.writeBit(0); // neutral_chroma_indication_flag
+    w.writeBit(0); // field_seq_flag
+    w.writeBit(0); // frame_field_info_present_flag
+    w.writeBit(0); // default_display_window_flag
+    w.writeBit(0); // vui_timing_info_present_flag
+    w.writeBit(0); // bitstream_restriction_flag
+  }
+  const rbsp = w.toRbsp();
+  // Prefix 2-byte HEVC SPS NAL header (type 33 -> (33 << 1) = 0x42, layer=0, tid=1 -> 0x01)
+  const out: number[] = [0x42, 0x01];
+  let zeros = 0;
+  for (let i = 0; i < rbsp.byteLength; i++) {
+    const b = rbsp[i];
+    if (zeros >= 2 && b <= 0x03) {
+      out.push(0x03);
+      zeros = 0;
+    }
+    out.push(b);
+    zeros = b === 0 ? zeros + 1 : 0;
+  }
+  return new Uint8Array(out);
+}
+
+function parseHevcVuiColor(sps: Uint8Array): ParsedVuiColor {
+  const rbsp = new Uint8Array(sps.byteLength - 2);
+  let rbspLen = 0;
+  let zeros = 0;
+  for (let i = 2; i < sps.byteLength; i++) {
+    const b = sps[i];
+    if (zeros >= 2 && b === 0x03) {
+      zeros = 0;
+      continue;
+    }
+    rbsp[rbspLen++] = b;
+    zeros = b === 0 ? zeros + 1 : 0;
+  }
+  const r = new BitReader(rbsp.subarray(0, rbspLen));
+  r.readBits(4);
+  const maxSub = r.readBits(3);
+  r.readBit();
+  for (let i = 0; i < 6; i++) r.readBits(16); // profile_tier_level(1, 0)
+  for (let i = 0; i < maxSub; i++) { r.readBit(); r.readBit(); }
+  if (maxSub > 0) for (let i = maxSub; i < 8; i++) r.readBits(2);
+  r.readUe(); // sps_id
+  const chroma = r.readUe();
+  if (chroma === 3) r.readBit();
+  r.readUe();
+  r.readUe();
+  if (r.readBit() === 1) { r.readUe(); r.readUe(); r.readUe(); r.readUe(); }
+  r.readUe();
+  r.readUe();
+  const log2Poc = r.readUe();
+  const ord = r.readBit();
+  for (let i = ord === 1 ? 0 : maxSub; i <= maxSub; i++) { r.readUe(); r.readUe(); r.readUe(); }
+  for (let i = 0; i < 6; i++) r.readUe();
+  if (r.readBit() === 1 && r.readBit() === 1) throw new Error("unexpected scaling list");
+  r.readBit();
+  r.readBit();
+  if (r.readBit() === 1) { r.readBits(4); r.readBits(4); r.readUe(); r.readUe(); r.readBit(); }
+  const numSt = r.readUe();
+  const counts: number[] = [];
+  for (let idx = 0; idx < numSt; idx++) {
+    const inter = idx !== 0 ? r.readBit() : 0;
+    if (inter === 1) {
+      r.readBit();
+      r.readUe();
+      let next = 0;
+      for (let j = 0; j <= counts[idx - 1]; j++) {
+        const used = r.readBit();
+        const useDelta = used === 1 ? 1 : r.readBit();
+        if (useDelta === 1) next++;
+      }
+      counts.push(next);
+    } else {
+      const neg = r.readUe();
+      const pos = r.readUe();
+      counts.push(neg + pos);
+      for (let j = 0; j < neg + pos; j++) { r.readUe(); r.readBit(); }
+    }
+  }
+  if (r.readBit() === 1) {
+    const nLt = r.readUe();
+    for (let i = 0; i < nLt; i++) { r.readBits(log2Poc + 4); r.readBit(); }
+  }
+  r.readBit();
+  r.readBit();
+  const vuiPresent = r.readBit();
+  if (!vuiPresent) {
+    return {
+      vuiPresent: 0,
+      videoSignalPresent: 0,
+      videoFullRange: 0,
+      colourDescPresent: 0,
+      colourPrimaries: 0,
+      transferCharacteristics: 0,
+      matrixCoefficients: 0,
+      bitstreamRestriction: 0,
+      maxNumReorderFrames: -1,
+    };
+  }
+  if (r.readBit() === 1) {
+    const ar = r.readBits(8);
+    if (ar === 255) { r.readBits(16); r.readBits(16); }
+  }
+  if (r.readBit() === 1) r.readBit();
+  const videoSignalPresent = r.readBit();
+  let videoFullRange = 0;
+  let colourDescPresent = 0;
+  let colourPrimaries = 0;
+  let transferCharacteristics = 0;
+  let matrixCoefficients = 0;
+  if (videoSignalPresent === 1) {
+    r.readBits(3);
+    videoFullRange = r.readBit();
+    colourDescPresent = r.readBit();
+    if (colourDescPresent === 1) {
+      colourPrimaries = r.readBits(8);
+      transferCharacteristics = r.readBits(8);
+      matrixCoefficients = r.readBits(8);
+    }
+  }
+  return {
+    vuiPresent,
+    videoSignalPresent,
+    videoFullRange,
+    colourDescPresent,
+    colourPrimaries,
+    transferCharacteristics,
+    matrixCoefficients,
+    bitstreamRestriction: 0,
+    maxNumReorderFrames: -1,
+  };
 }
 
 interface ParsedVuiColor {
@@ -256,7 +497,7 @@ function parseVuiColor(sps: Uint8Array): ParsedVuiColor {
 }
 
 void describe("rewriteH264SpsForZeroLatency Annex E.1.1 color matrix", () => {
-  void it("injects BT.709 Limited and zero-reorder on Baseline SPS with vuiPresent=0", () => {
+  void it("injects BT.709 Limited with sRGB transfer (13) and zero-reorder on Baseline SPS with vuiPresent=0", () => {
     const sps = buildTestSps({ profileIdc: 66, vuiPresent: 0 });
     const rewritten = rewriteH264SpsForZeroLatency(sps, true, 0);
     const parsed = parseVuiColor(rewritten);
@@ -265,7 +506,7 @@ void describe("rewriteH264SpsForZeroLatency Annex E.1.1 color matrix", () => {
     assert.equal(parsed.videoFullRange, 0);
     assert.equal(parsed.colourDescPresent, 1);
     assert.equal(parsed.colourPrimaries, 1);
-    assert.equal(parsed.transferCharacteristics, 1);
+    assert.equal(parsed.transferCharacteristics, 13);
     assert.equal(parsed.matrixCoefficients, 1);
     assert.equal(parsed.bitstreamRestriction, 1);
     assert.equal(parsed.maxNumReorderFrames, 0);
@@ -274,10 +515,33 @@ void describe("rewriteH264SpsForZeroLatency Annex E.1.1 color matrix", () => {
     const twice = rewriteH264SpsForZeroLatency(rewritten, true, 0);
     const parsedTwice = parseVuiColor(twice);
     assert.equal(parsedTwice.colourPrimaries, 1);
+    assert.equal(parsedTwice.transferCharacteristics, 13);
     assert.equal(parsedTwice.maxNumReorderFrames, 0);
   });
 
-  void it("injects BT.709 Full on High Profile SPS with vuiPresent=1 and no video_signal_type", () => {
+  void it("overrides existing hardware encoder BT.709 transfer (1) to sRGB (13) even when maxNumReorderFrames=0", () => {
+    const sps = buildTestSps({
+      profileIdc: 100,
+      vuiPresent: 1,
+      videoSignalPresent: 1,
+      colourDescPresent: 1,
+      fullRange: 0,
+      primaries: 1,
+      transfer: 1,
+      matrix: 1,
+      maxNumReorderFrames: 0,
+    });
+    const rewritten = rewriteH264SpsForZeroLatency(sps, false, 0);
+    const parsed = parseVuiColor(rewritten);
+    assert.equal(parsed.colourDescPresent, 1);
+    assert.equal(parsed.colourPrimaries, 1);
+    assert.equal(parsed.transferCharacteristics, 13);
+    assert.equal(parsed.matrixCoefficients, 1);
+    assert.equal(parsed.videoFullRange, 0);
+    assert.equal(parsed.maxNumReorderFrames, 0);
+  });
+
+  void it("injects BT.709 Full with sRGB transfer (13) on High Profile SPS with vuiPresent=1 and no video_signal_type", () => {
     const sps = buildTestSps({ profileIdc: 100, vuiPresent: 1, videoSignalPresent: 0 });
     const rewritten = rewriteH264SpsForZeroLatency(sps, true, 1);
     const parsed = parseVuiColor(rewritten);
@@ -285,12 +549,12 @@ void describe("rewriteH264SpsForZeroLatency Annex E.1.1 color matrix", () => {
     assert.equal(parsed.videoFullRange, 1);
     assert.equal(parsed.colourDescPresent, 1);
     assert.equal(parsed.colourPrimaries, 1);
-    assert.equal(parsed.transferCharacteristics, 1);
+    assert.equal(parsed.transferCharacteristics, 13);
     assert.equal(parsed.matrixCoefficients, 1);
     assert.equal(parsed.maxNumReorderFrames, 0);
   });
 
-  void it("injects BT.601 Limited on High Profile SPS with video_signal_type=1 and no colour_description", () => {
+  void it("injects BT.601 Limited with sRGB transfer (13) on High Profile SPS with video_signal_type=1 and no colour_description", () => {
     const sps = buildTestSps({
       profileIdc: 100,
       vuiPresent: 1,
@@ -303,9 +567,163 @@ void describe("rewriteH264SpsForZeroLatency Annex E.1.1 color matrix", () => {
     assert.equal(parsed.videoFullRange, 0);
     assert.equal(parsed.colourDescPresent, 1);
     assert.equal(parsed.colourPrimaries, 6);
-    assert.equal(parsed.transferCharacteristics, 6);
+    assert.equal(parsed.transferCharacteristics, 13);
     assert.equal(parsed.matrixCoefficients, 6);
     assert.equal(parsed.maxNumReorderFrames, 0);
+  });
+
+  void it("rewrites HEVC SPS VUI to sRGB transfer (13) only in HybridGfxV1 mode", () => {
+    const rawNoVui = buildTestHevcSps({ vuiPresent: 0, includeShortTermRps: true });
+    assert.equal(rewriteHevcSpsForHybridColor(rawNoVui, undefined), rawNoVui);
+
+    const injected = rewriteHevcSpsForHybridColor(rawNoVui, 0);
+    const pInjected = parseHevcVuiColor(injected);
+    assert.equal(pInjected.vuiPresent, 1);
+    assert.equal(pInjected.videoSignalPresent, 1);
+    assert.equal(pInjected.videoFullRange, 0);
+    assert.equal(pInjected.colourDescPresent, 1);
+    assert.equal(pInjected.colourPrimaries, 1);
+    assert.equal(pInjected.transferCharacteristics, 13);
+    assert.equal(pInjected.matrixCoefficients, 1);
+
+    const rawBt709 = buildTestHevcSps({
+      vuiPresent: 1,
+      videoSignalPresent: 1,
+      colourDescPresent: 1,
+      fullRange: 0,
+      primaries: 1,
+      transfer: 1,
+      matrix: 1,
+      includeShortTermRps: true,
+    });
+    const overridden = rewriteHevcSpsForHybridColor(rawBt709, 0);
+    const pOver = parseHevcVuiColor(overridden);
+    assert.equal(pOver.colourPrimaries, 1);
+    assert.equal(pOver.transferCharacteristics, 13);
+    assert.equal(pOver.matrixCoefficients, 1);
+    assert.equal(pOver.videoFullRange, 0);
+  });
+
+  void it("feeds HEVC keyframe + P-frame with HybridVideoPrefix without mid-GOP reconfigure", () => {
+    const g = globalThis as unknown as {
+      VideoDecoder?: unknown;
+      EncodedVideoChunk?: unknown;
+    };
+    const origVideoDecoder = g.VideoDecoder;
+    const origEncodedChunk = g.EncodedVideoChunk;
+    const configureDescs: Uint8Array[] = [];
+    const fedChunks: Array<{ type: string }> = [];
+
+    class MockEncodedVideoChunk {
+      public readonly type: string;
+      public readonly timestamp: number;
+      public readonly data: Uint8Array;
+      constructor(init: { type: string; timestamp: number; data: Uint8Array }) {
+        this.type = init.type;
+        this.timestamp = init.timestamp;
+        this.data = new Uint8Array(init.data);
+      }
+    }
+    class MockVideoDecoder {
+      public state: "unconfigured" | "configured" | "closed" = "unconfigured";
+      public decodeQueueSize = 0;
+      public configure(cfg: { description?: Uint8Array }): void {
+        this.state = "configured";
+        if (cfg.description) configureDescs.push(new Uint8Array(cfg.description));
+      }
+      public decode(chunk: MockEncodedVideoChunk): void {
+        fedChunks.push({ type: chunk.type });
+      }
+      public close(): void {
+        this.state = "closed";
+      }
+    }
+    g.VideoDecoder = MockVideoDecoder;
+    g.EncodedVideoChunk = MockEncodedVideoChunk;
+
+    const extractHevcSpsFromHvcC = (hvcC: Uint8Array): Uint8Array => {
+      const numArrays = hvcC[22];
+      let p = 23;
+      for (let i = 0; i < numArrays; i++) {
+        const type = hvcC[p] & 0x3f;
+        const numNalus = (hvcC[p + 1] << 8) | hvcC[p + 2];
+        p += 3;
+        for (let j = 0; j < numNalus; j++) {
+          const nLen = (hvcC[p] << 8) | hvcC[p + 1];
+          p += 2;
+          if (type === 33) return hvcC.subarray(p, p + nLen);
+          p += nLen;
+        }
+      }
+      throw new Error("SPS not found in hvcC");
+    };
+    const makeHevcPkt = (
+      seq: number,
+      isKey: boolean,
+      hybridColorFlags: number | null,
+      nals: Uint8Array[]
+    ): ArrayBuffer => {
+      const prefix = hybridColorFlags === null ? [] : [1, 0, hybridColorFlags & 0xff, 1, 0x01];
+      let bodyLen = prefix.length;
+      for (const n of nals) bodyLen += 4 + n.byteLength;
+      const buf = new ArrayBuffer(20 + bodyLen);
+      const dv = new DataView(buf);
+      const bytes = new Uint8Array(buf);
+      dv.setUint32(0, LIVE_H264_PACKET_MAGIC, true);
+      dv.setUint32(4, 128, true);
+      dv.setUint32(8, 64, true);
+      dv.setUint32(12, seq, true);
+      dv.setUint32(
+        16,
+        (isKey ? 1 : 0) | 2 | (hybridColorFlags === null ? 0 : LIVE_H264_FLAG_HYBRID_MASK),
+        true
+      );
+      let off = 20;
+      if (prefix.length > 0) {
+        bytes.set(prefix, off);
+        off += prefix.length;
+      }
+      for (const n of nals) {
+        bytes.set([0, 0, 0, 1], off);
+        off += 4;
+        bytes.set(n, off);
+        off += n.byteLength;
+      }
+      return buf;
+    };
+
+    try {
+      const vps = new Uint8Array([0x40, 0x01, 0x0c, 0x01, 0xff]);
+      const sps = buildTestHevcSps({
+        vuiPresent: 1,
+        videoSignalPresent: 1,
+        colourDescPresent: 1,
+        fullRange: 0,
+        primaries: 1,
+        transfer: 1,
+        matrix: 1,
+      });
+      const pps = new Uint8Array([0x44, 0x01, 0xc1, 0x72]);
+      const idr = new Uint8Array([0x26, 0x01, 0xaf, 0x01]);
+      const trail = new Uint8Array([0x02, 0x01, 0x55, 0x01]);
+
+      const dec = new HardwareH264StreamDecoder("avc1.42e01e", () => {}, () => {}, () => {}, "prefer-hardware", "hvc1.1.6.L120.B0");
+      assert.equal(dec.decodePacket(makeHevcPkt(1, true, 0, [vps, sps, pps, idr])), true);
+      assert.equal(configureDescs.length, 1);
+      const spsColor = parseHevcVuiColor(extractHevcSpsFromHvcC(configureDescs[0]));
+      assert.equal(spsColor.transferCharacteristics, 13);
+      assert.equal(spsColor.colourPrimaries, 1);
+      assert.equal(spsColor.matrixCoefficients, 1);
+
+      // Mid-GOP P-frame with classic (null) prefix must NOT trigger reconfigure
+      assert.equal(dec.decodePacket(makeHevcPkt(2, false, null, [trail])), true);
+      assert.equal(configureDescs.length, 1);
+      assert.equal(fedChunks.length, 2);
+      dec.dispose();
+    } finally {
+      g.VideoDecoder = origVideoDecoder;
+      g.EncodedVideoChunk = origEncodedChunk;
+    }
   });
 
   void it("leaves colour description absent in ClassicVideo mode (colorFlags=undefined)", () => {
@@ -414,6 +832,7 @@ void describe("rewriteH264SpsForZeroLatency Annex E.1.1 color matrix", () => {
       const kfColor = parseVuiColor(extractSpsFromAvcC(configureDescs[0]));
       assert.equal(kfColor.colourDescPresent, 1);
       assert.equal(kfColor.colourPrimaries, 1);
+      assert.equal(kfColor.transferCharacteristics, 13);
       const kfMask = dec.consumeHybridMaskForSeq(1);
       assert.ok(kfMask, "reconfigure must preserve the current keyframe's hybrid mask");
       assert.equal(kfMask.colorFlags, 0);

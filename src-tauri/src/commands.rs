@@ -5216,7 +5216,9 @@ pub async fn set_window_fullscreen(
             .map_err(|e| e.to_string())?;
         #[cfg(target_os = "windows")]
         {
-            if !crate::pointer_lock::is_pointer_locked() {
+            if crate::pointer_lock::is_pointer_locked() {
+                let _ = crate::pointer_lock::set_pointer_lock(&window, true, 0.5, 0.5);
+            } else {
                 let _ = window.set_cursor_visible(true);
                 let _ = window.set_focus();
             }

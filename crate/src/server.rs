@@ -3594,6 +3594,13 @@ fn process_inbound_video_ack(
             backend.request_h264_keyframe(tid);
             stream_hub.request_keyframe(tid);
         }
+    } else if req_kf && qos.force_keyframe {
+        *next_frame_at = tokio::time::Instant::now();
+        if let Some(tid) = subscribed_target {
+            backend.request_h264_keyframe(tid);
+            stream_hub.request_keyframe(tid);
+            backend.wake_capture(tid, 60);
+        }
     }
     if req_kf || triggered_demote {
         for st in extra_stream_slots.values_mut() {
@@ -8508,6 +8515,15 @@ async fn serve_krp_ws_stream(
                                                 target_id,
                                                 60,
                                             );
+                                            qos.force_keyframe = true;
+                                            backend.request_h264_keyframe(target_id);
+                                            backend.wake_capture(target_id, 60);
+                                        } else if *active_pipeline
+                                            == kuku_proto::HybridGfxPipelineMode::HybridGfxV1
+                                        {
+                                            // Seed sRGB VUI keyframe immediately even when toggling on a static desktop.
+                                            qos.force_keyframe = true;
+                                            stream_hub.request_keyframe(target_id);
                                             backend.request_h264_keyframe(target_id);
                                             backend.wake_capture(target_id, 60);
                                         }

@@ -184,6 +184,63 @@ fn ensure_openh264_decoder(slot: &mut Option<Decoder>) -> Result<&mut Decoder, S
     Ok(slot.as_mut().expect("openh264 decoder initialized"))
 }
 
+/// Converts I420 planar frames (`Y`, `U`, `V`) into `RGBA8` using the exact Q16 BT.709
+/// Studio-Range matrix matching `h264_vt::rgba_to_nv12`, `reconstruct_yuv444_from_dual_nv12`,
+/// and `h264Decoder.ts` (avoiding OpenH264's hardcoded BT.601 `write_rgba8`).
+#[cfg(any(feature = "h264-decode", test))]
+#[allow(clippy::too_many_arguments)]
+fn write_i420_bt709_studio_planes_to_rgba8(
+    width: usize,
+    height: usize,
+    y_plane: &[u8],
+    y_stride: usize,
+    u_plane: &[u8],
+    u_stride: usize,
+    v_plane: &[u8],
+    v_stride: usize,
+    out_rgba: &mut [u8],
+) {
+    let row_rgba = width * 4;
+    for py in 0..height {
+        let y_row = &y_plane[py * y_stride..py * y_stride + width];
+        let uv_y = py >> 1;
+        let u_row = &u_plane[uv_y * u_stride..];
+        let v_row = &v_plane[uv_y * v_stride..];
+        let dst_row = &mut out_rgba[py * row_rgba..(py + 1) * row_rgba];
+        for (px, dst_px) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let uv_x = px >> 1;
+            let c = i32::from(y_row[px]) - 16;
+            let d = i32::from(u_row[uv_x]) - 128;
+            let e = i32::from(v_row[uv_x]) - 128;
+            let y_term = 76_309 * c + 32_768;
+            let r = (y_term + 117_489 * e) >> 16;
+            let g = (y_term - 13_975 * d - 34_925 * e) >> 16;
+            let b = (y_term + 138_438 * d) >> 16;
+            dst_px[0] = r.clamp(0, 255) as u8;
+            dst_px[1] = g.clamp(0, 255) as u8;
+            dst_px[2] = b.clamp(0, 255) as u8;
+            dst_px[3] = 255;
+        }
+    }
+}
+
+#[cfg(feature = "h264-decode")]
+fn write_i420_bt709_studio_rgba8(yuv: &impl YUVSource, out_rgba: &mut [u8]) {
+    let (w, h) = yuv.dimensions();
+    let (ys, us, vs) = yuv.strides();
+    write_i420_bt709_studio_planes_to_rgba8(
+        w,
+        h,
+        yuv.y(),
+        ys,
+        yuv.u(),
+        us,
+        yuv.v(),
+        vs,
+        out_rgba,
+    );
+}
+
 /// Stateful software decoder supporting H.264 Annex-B (`openh264`), dual-stream YUV 4:4:4 H.264,
 /// raw/zlib RGBA frames, and experimental KuKu-GFX v1 `kuku-gfx` patch batches (`docs/34` §6.3).
 pub struct SoftwareVideoDecoder {
@@ -697,7 +754,7 @@ impl SoftwareVideoDecoder {
                             }
                         }
                         if !reconstructed_444 {
-                            yuv.write_rgba8(&mut raw_rgba);
+                            write_i420_bt709_studio_rgba8(&yuv, &mut raw_rgba);
                         }
 
                         let (out_w, out_h, rgba) = if rotation_deg.is_multiple_of(360) {
@@ -1433,6 +1490,41 @@ mod tests {
         assert_eq!(f2.rgba.as_ptr(), ptr1, "2-slot Arc pool must reuse dropped buffer");
         for y in 0..(h as usize - 16) {
             assert_eq!(f2.rgba[y * stride], y as u8, "up-scroll row {y}");
+        }
+    }
+
+    #[test]
+    fn dark_ui_colors_roundtrip_bt709_studio_within_1_lsb_of_lossless_tile() {
+        let samples: [[u8; 3]; 4] = [
+            [16, 16, 16],
+            [24, 24, 24],
+            [32, 32, 32],
+            [15, 23, 43],
+        ];
+        for [r, g, b] in samples {
+            let ri = i32::from(r);
+            let gi = i32::from(g);
+            let bi = i32::from(b);
+            // Match h264_vt::rgba_to_nv12 BT.709 Studio-Range integer coefficients
+            let y = (((47 * ri + 157 * gi + 16 * bi + 128) >> 8) + 16).clamp(16, 235) as u8;
+            let u = (((-26 * ri - 87 * gi + 112 * bi + 128) >> 8) + 128).clamp(16, 240) as u8;
+            let v = (((112 * ri - 102 * gi - 10 * bi + 128) >> 8) + 128).clamp(16, 240) as u8;
+
+            let y_plane = [y; 4];
+            let u_plane = [u; 1];
+            let v_plane = [v; 1];
+            let mut out = [0u8; 16];
+            write_i420_bt709_studio_planes_to_rgba8(
+                2, 2, &y_plane, 2, &u_plane, 1, &v_plane, 1, &mut out,
+            );
+            assert!(
+                out[0].abs_diff(r) <= 1 && out[1].abs_diff(g) <= 1 && out[2].abs_diff(b) <= 1,
+                "BT.709 dark color ({r},{g},{b}) decoded to ({},{},{})",
+                out[0],
+                out[1],
+                out[2]
+            );
+            assert_eq!(out[3], 255);
         }
     }
 }

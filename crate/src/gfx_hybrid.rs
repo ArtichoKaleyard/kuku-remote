@@ -210,6 +210,9 @@ pub struct HybridGfxHostDiagStats {
 pub const HOT_TILE_CHURN_THRESHOLD: u8 = 120;
 /// Maximum newly-dirty low-churn tiles eligible for `0ms` active-typing companion micro-sharpening.
 pub const INSTANT_MICRO_SHARPEN_MAX_TILES: usize = 8;
+/// Updates spaced closer than this window (`> 5 Hz`) accumulate hot-tile churn heat; low-frequency
+/// events such as a `~500ms` blinking text cursor decay heat instead of staying pinned as LossyDirty.
+const HIGH_FREQ_CHURN_WINDOW_MS: u64 = 200;
 
 pub struct HybridGfxHostScheduler {
     idle_delay_ms: u64,
@@ -1033,8 +1036,16 @@ impl HybridGfxHostScheduler {
                 let newly_dirty = (native_dirty_mask[byte_idx] & bit) != 0;
                 if newly_dirty {
                     bitmap[byte_idx] |= bit;
-                    if matches!(self.states[idx], HostTileState::LossyDirty { .. }) {
-                        self.churn_ema[idx] = self.churn_ema[idx].saturating_add(40);
+                    if let HostTileState::LossyDirty {
+                        last_change_ms: prev_ms,
+                        ..
+                    } = self.states[idx]
+                    {
+                        if now_ms.saturating_sub(prev_ms) < HIGH_FREQ_CHURN_WINDOW_MS {
+                            self.churn_ema[idx] = self.churn_ema[idx].saturating_add(40);
+                        } else {
+                            self.churn_ema[idx] >>= 1;
+                        }
                     }
                     self.states[idx] = HostTileState::LossyDirty {
                         last_change_ms: now_ms,
@@ -1093,8 +1104,16 @@ impl HybridGfxHostScheduler {
             self.churn_ema.resize(self.states.len(), 0);
         }
         for (idx, state) in self.states.iter_mut().enumerate() {
-            if matches!(state, HostTileState::LossyDirty { .. }) {
-                self.churn_ema[idx] = self.churn_ema[idx].saturating_add(40);
+            if let HostTileState::LossyDirty {
+                last_change_ms: prev_ms,
+                ..
+            } = *state
+            {
+                if now_ms.saturating_sub(prev_ms) < HIGH_FREQ_CHURN_WINDOW_MS {
+                    self.churn_ema[idx] = self.churn_ema[idx].saturating_add(40);
+                } else {
+                    self.churn_ema[idx] >>= 1;
+                }
             }
             *state = HostTileState::LossyDirty {
                 last_change_ms: now_ms,
@@ -1477,8 +1496,16 @@ impl HybridGfxHostScheduler {
         for &(gx, gy) in &dirty_indices {
             bitmap[gy * row_bytes_mask + (gx >> 3)] |= 1u8 << (gx & 7);
             let idx = gy * self.grid_cols + gx;
-            if matches!(self.states[idx], HostTileState::LossyDirty { .. }) {
-                self.churn_ema[idx] = self.churn_ema[idx].saturating_add(40);
+            if let HostTileState::LossyDirty {
+                last_change_ms: prev_ms,
+                ..
+            } = self.states[idx]
+            {
+                if now_ms.saturating_sub(prev_ms) < HIGH_FREQ_CHURN_WINDOW_MS {
+                    self.churn_ema[idx] = self.churn_ema[idx].saturating_add(40);
+                } else {
+                    self.churn_ema[idx] >>= 1;
+                }
             }
             self.states[idx] = HostTileState::LossyDirty {
                 last_change_ms: now_ms,
@@ -4969,6 +4996,46 @@ mod tests {
         assert_eq!(decoded.canvas_w, w as u16);
         assert_eq!(decoded.canvas_h, h as u16);
         assert_eq!(decoded.encode_ext_packet().unwrap(), ext);
+    }
+
+    #[test]
+    fn blinking_caret_2hz_never_triggers_hot_tile_pinning() {
+        let w = 256u32;
+        let h = 128u32; // 4x2 = 8 tiles
+        let mut frame = vec![24u8; (w * h * 4) as usize];
+        for px in frame.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        let mut sched = HybridGfxHostScheduler::new(150, 80_000);
+        let row_bytes = (w as usize).div_ceil(64).div_ceil(8);
+        let mut one_tile_mask = vec![0u8; row_bytes * (h as usize).div_ceil(64)];
+        one_tile_mask[0] = 0b0000_0001; // Only tile (0,0) blinks
+
+        // Initial keyframe seeds the grid.
+        assert!(sched.note_motion_video_frame(w, h, 1, 0).is_some());
+        // Simulate 10 consecutive 500ms (2 Hz) caret blinks on tile (0,0).
+        for step in 1u32..=10 {
+            let t = u64::from(step) * 500;
+            let (prefix, is_full) =
+                sched.note_native_dirty_video_frame(w, h, 1 + step, t, false, 4, &one_tile_mask);
+            assert!(prefix.is_some());
+            assert!(!is_full);
+            assert!(
+                sched.churn_ema[0] < HOT_TILE_CHURN_THRESHOLD,
+                "2 Hz caret blink must not heat tile (0,0) past HOT_TILE_CHURN_THRESHOLD at step {step}: churn={}",
+                sched.churn_ema[0]
+            );
+        }
+        // At +160ms after last blink (well below 450..900ms hot cooldown), tile (0,0) MUST converge!
+        let ext = sched
+            .poll_idle_convergence_packed(0, w, h, PixelFormat::Rgba8, &frame, 11, 5_000 + 160)
+            .unwrap()
+            .expect("2 Hz caret tile must converge within base idle_delay_ms");
+        let decoded = TilePatchBatch::decode_payload(&ext[8..]).expect("decode caret batch");
+        assert!(
+            decoded.patches.iter().any(|p| p.grid_x == 0 && p.grid_y == 0),
+            "caret tile (0,0) must be included in idle convergence batch"
+        );
     }
 
     #[test]

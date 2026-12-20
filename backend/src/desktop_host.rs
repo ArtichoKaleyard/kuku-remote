@@ -767,7 +767,9 @@ impl WinSmartRelativeCursorDetector {
         if !self.active {
             let hidden_elapsed = sample.now_ms.saturating_sub(self.hidden_since_ms);
             if (sample.is_tight_clip && hidden_elapsed >= 150)
-                || ((sample.is_sub_monitor_clip || self.hidden_motion_seen) && hidden_elapsed >= 180)
+                || ((sample.is_sub_monitor_clip
+                    || (self.hidden_motion_seen && !sample.has_hcursor))
+                    && hidden_elapsed >= 180)
             {
                 self.active = true;
             }
@@ -4313,6 +4315,34 @@ mod tests {
             is_tight_clip: false,
             is_sub_monitor_clip: false,
             last_remote_move_ms: 3300,
+        }));
+    }
+
+    #[test]
+    fn win_smart_relative_detector_ignores_unclipped_typing_or_mode_switch_hide_with_hcursor() {
+        let mut det = WinSmartRelativeCursorDetector::default();
+        for t in [1000u64, 1150, 1300, 1800, 2500] {
+            assert!(!det.update(WinSmartRelativeCursorSample {
+                now_ms: t,
+                mouse_present: true,
+                cursor_suppressed: false,
+                cursor_showing: false,
+                has_hcursor: true,
+                is_tight_clip: false,
+                is_sub_monitor_clip: false,
+                last_remote_move_ms: t,
+            }));
+        }
+        // Tight or sub-monitor clip still engages even if `has_hcursor == true`.
+        assert!(det.update(WinSmartRelativeCursorSample {
+            now_ms: 2600,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: true,
+            last_remote_move_ms: 2600,
         }));
     }
 

@@ -295,11 +295,14 @@ import {
 } from "./utils/stageViewportPreferences";
 import {
   clampPhysicalScale,
+  compensateNativeRecenterWarpDelta,
+  isVisualMutatingDesktopPointerInput,
   projectClientToStageNorm,
   stepCustomPhysicalScale,
   stepLockedEdgeAutoPan,
   zoomStageAtAnchor,
   type EdgePushGlowState,
+  type PendingNativeRecenterWarp,
   type StageRotationDeg,
   type StageViewportMetrics,
   type StageViewportState,
@@ -1118,11 +1121,7 @@ export default function App() {
   const cachedWrapRectRef = useRef<DOMRect | null>(null);
   const lastStageRectSampleMsRef = useRef<number>(0);
   const hadDomPointerLockRef = useRef<boolean>(false);
-  const pendingNativeWarpRef = useRef<{
-    at: number;
-    targetX: number;
-    targetY: number;
-  } | null>(null);
+  const pendingNativeWarpRef = useRef<PendingNativeRecenterWarp | null>(null);
   const unlockedOverflowHoverRef = useRef<{
     active: boolean;
     localViewX: number;
@@ -1401,6 +1400,7 @@ export default function App() {
   desktopCursorModeRef.current = desktopCursorMode;
   const hostRelativeHintRef = useRef<boolean>(false);
   const smartAutoLockPausedRef = useRef<boolean>(false);
+  const smartPendingGestureLockRef = useRef<boolean>(false);
   const [desktopRelativeSpeed, setDesktopRelativeSpeed] = useState<number>(() => {
     if (typeof window === "undefined") return 1.0;
     try {
@@ -1522,6 +1522,8 @@ export default function App() {
   const isIosMobile = isIosClient();
   const [relativeMouseLocked, setRelativeMouseLocked] = useState(false);
   const [remoteCursorCss, setRemoteCursorCss] = useState("default");
+  const remoteCursorCssRef = useRef<string>("default");
+  remoteCursorCssRef.current = remoteCursorCss;
   const autoClipboard = stageShortcutPrefs.smartClipboardEnabled;
   const lastPushedClipSeqByHostRef = useRef<Map<string, number>>(new Map());
   const lastLocalNicHashRef = useRef<number>(0);
@@ -7768,6 +7770,7 @@ export default function App() {
       nativeRelativeDeltaActiveRef.current = false;
       hadDomPointerLockRef.current = false;
       pendingNativeWarpRef.current = null;
+      smartPendingGestureLockRef.current = false;
       setRelativeMouseLocked(false);
       relRemainderRef.current = { x: 0, y: 0 };
       edgeCompRemainderRef.current = { x: 0, y: 0 };
@@ -7877,6 +7880,7 @@ export default function App() {
     if (!activeHostConnected) {
       hostRelativeHintRef.current = false;
       smartAutoLockPausedRef.current = false;
+      smartPendingGestureLockRef.current = false;
     }
     if (viewOnlyMode || !activeHostConnected || !stageContextActive) {
       if (relativeMouseLockedRef.current || nativePointerLockActiveRef.current) {
@@ -7891,6 +7895,7 @@ export default function App() {
     return () => {
       hostRelativeHintRef.current = false;
       smartAutoLockPausedRef.current = false;
+      smartPendingGestureLockRef.current = false;
       exitRelativeMouseLock(prevHostId, prevTargetId);
       if (prevHostId && prevTargetId) {
         void remoteApi.releaseRemoteModifiers(prevHostId, prevTargetId).catch(() => {});
@@ -11205,6 +11210,7 @@ export default function App() {
             hostRelativeHintRef.current = nextRelativeHint;
             if (!nextRelativeHint) {
               smartAutoLockPausedRef.current = false;
+              smartPendingGestureLockRef.current = false;
             }
             const curTarget = activeTargetObjRef.current;
             const isDesktopTargetNow = Boolean(
@@ -11223,9 +11229,25 @@ export default function App() {
               !smartAutoLockPausedRef.current
             ) {
               if (nextRelativeHint) {
-                void enterRelativeMouseLockRef.current();
-                showToast(tFuncRef.current("stage.smartCursorAutoLockedToast"));
+                const hasUserActivation =
+                  isLocalMacClient() ||
+                  (typeof navigator !== "undefined" &&
+                    Boolean(
+                      (
+                        navigator as Navigator & {
+                          userActivation?: { isActive?: boolean };
+                        }
+                      ).userActivation?.isActive
+                    ));
+                if (hasUserActivation) {
+                  smartPendingGestureLockRef.current = false;
+                  void enterRelativeMouseLockRef.current();
+                  showToast(tFuncRef.current("stage.smartCursorAutoLockedToast"));
+                } else {
+                  smartPendingGestureLockRef.current = true;
+                }
               } else {
+                smartPendingGestureLockRef.current = false;
                 exitRelativeMouseLockRef.current();
               }
             }
@@ -11645,6 +11667,12 @@ export default function App() {
                 subscribedHostInWindowRef.current = activeHostId;
                 activeStreamTargetIdInSessionRef.current = curTid;
                 lastSeqRef.current = 0;
+                wsLaggingSinceMs = 0;
+                lastWsBinaryAtMs = 0;
+                if (wsLaggingCheckTimer !== null) {
+                  window.clearTimeout(wsLaggingCheckTimer);
+                  wsLaggingCheckTimer = null;
+                }
                 h264Decoder?.resetForResubscribe();
                 void remoteApi
                   .subscribeRemoteStream(
@@ -12055,7 +12083,19 @@ export default function App() {
         return;
       }
       const nowMs = performance.now();
-      if (!viewOnlyModeRef.current) {
+      if (
+        !viewOnlyModeRef.current &&
+        isVisualMutatingDesktopPointerInput({
+          activeIsDesktop,
+          phase,
+          pointerType: e.pointerType,
+          buttons: e.buttons,
+          heldButtons: heldMouseButtonsRef.current,
+          relativeMouseLocked: relativeMouseLocked || relativeMouseLockedRef.current,
+          remoteCursorEmbedded:
+            !hostCursorHiddenRef.current && remoteCursorCssRef.current === "none",
+        })
+      ) {
         lastStageUserInputAtRef.current = nowMs;
       }
       const refreshRectsNow =
@@ -12362,12 +12402,17 @@ export default function App() {
           if (
             !isMobileClient() &&
             desktopCursorModeRef.current === "smart" &&
-            smartAutoLockPausedRef.current &&
+            (smartPendingGestureLockRef.current || smartAutoLockPausedRef.current) &&
             hostRelativeHintRef.current &&
             !relativeMouseLockedRef.current
           ) {
+            const wasPendingGesture = smartPendingGestureLockRef.current;
+            smartPendingGestureLockRef.current = false;
             smartAutoLockPausedRef.current = false;
             void enterRelativeMouseLock();
+            if (wasPendingGesture) {
+              showToast(tFuncRef.current("stage.smartCursorAutoLockedToast"));
+            }
           }
         }
 
@@ -12447,20 +12492,19 @@ export default function App() {
             !isMacHostOs &&
             phase === "move"
           ) {
-            const warp = pendingNativeWarpRef.current;
-            if (warp && nowMs - warp.at < 90) {
-              if (
-                Math.abs(e.clientX - warp.targetX) <= 28 &&
-                Math.abs(e.clientY - warp.targetY) <= 28 &&
-                Math.hypot(rawMoveX, rawMoveY) > 32
-              ) {
-                pendingNativeWarpRef.current = null;
-                rawMoveX = 0;
-                rawMoveY = 0;
-              }
-            } else if (warp) {
+            const warpComp = compensateNativeRecenterWarpDelta({
+              rawMoveX,
+              rawMoveY,
+              clientX: e.clientX,
+              clientY: e.clientY,
+              nowMs,
+              warp: pendingNativeWarpRef.current,
+            });
+            if (warpComp.consumedWarp || warpComp.expiredWarp) {
               pendingNativeWarpRef.current = null;
             }
+            rawMoveX = warpComp.moveX;
+            rawMoveY = warpComp.moveY;
             const winW = Math.max(200, window.innerWidth || wrapRect.width || 800);
             const winH = Math.max(200, window.innerHeight || wrapRect.height || 600);
             if (
@@ -12472,6 +12516,8 @@ export default function App() {
             ) {
               pendingNativeWarpRef.current = {
                 at: nowMs,
+                fromX: e.clientX,
+                fromY: e.clientY,
                 targetX: winW * 0.5,
                 targetY: winH * 0.5,
               };
@@ -15795,6 +15841,7 @@ export default function App() {
       setVirtualCursor(virtualCursorRef.current);
       hostRelativeHintRef.current = false;
       smartAutoLockPausedRef.current = false;
+      smartPendingGestureLockRef.current = false;
       exitRelativeMouseLock(prevHostId, prevTargetId);
       if (prevHostId && prevTargetId) {
         void remoteApi.releaseRemoteModifiers(prevHostId, prevTargetId).catch(() => {});

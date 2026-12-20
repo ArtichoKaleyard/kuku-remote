@@ -730,6 +730,10 @@ class SpsBitReader {
     if (zeros === 0) return 0;
     return ((1 << zeros) - 1 + this.readBits(zeros)) >>> 0;
   }
+
+  remainingBits(): number {
+    return this.maxBits - this.bitPos;
+  }
 }
 
 class SpsBitWriter {
@@ -908,13 +912,17 @@ export function rewriteH264SpsForZeroLatency(
     const colorFullRange = hasColorOverride ? colorFlags & 1 : 0;
     const colorMatrixCode = hasColorOverride ? (colorFlags >> 1) & 3 : 0;
     // ITU-T H.264 Annex E Tables E-3/E-4/E-5:
-    // 0 -> BT.709 (1,1,1), 1 -> BT.601 (6,6,6), 2 -> BT.2020 (9,14,9)
+    // Use IEC 61966-2-1 sRGB transfer (`13`) for all SDR desktop capture streams so
+    // WebKit / Chromium do not apply BT.709/BT.1886 dark-toe gamma crush relative to lossless kuku-tile sRGB patches.
+    // 0 -> BT.709 primaries/matrix + sRGB transfer (1,13,1)
+    // 1 -> BT.601 primaries/matrix + sRGB transfer (6,13,6)
+    // 2 -> BT.2020 primaries/matrix + sRGB transfer (9,13,9)
     const [colorPrimaries, colorTransfer, colorMatrix] =
       colorMatrixCode === 1
-        ? [6, 6, 6]
+        ? [6, 13, 6]
         : colorMatrixCode === 2
-        ? [9, 14, 9]
-        : [1, 1, 1];
+        ? [9, 13, 9]
+        : [1, 13, 1];
     if (vuiPresent === 0) {
       if (hasColorOverride) {
         w.writeBit(0); // aspect_ratio_info_present_flag
@@ -946,22 +954,45 @@ export function rewriteH264SpsForZeroLatency(
       const videoSignalPresent = r.readBit();
       if (videoSignalPresent === 1) {
         w.writeBit(1);
-        copyBits(3); // video_format
-        copyBit(); // video_full_range_flag
-        const colourDescPresent = r.readBit();
-        if (colourDescPresent === 1) {
-          w.writeBit(1);
-          copyBits(8);
-          copyBits(8);
-          copyBits(8);
-        } else if (hasColorOverride) {
+        if (hasColorOverride) {
+          const origVideoFormat = r.readBits(3);
+          const origFullRange = r.readBit();
+          const colourDescPresent = r.readBit();
+          let origPrim = 0;
+          let origTrc = 0;
+          let origMat = 0;
+          if (colourDescPresent === 1) {
+            origPrim = r.readBits(8);
+            origTrc = r.readBits(8);
+            origMat = r.readBits(8);
+          }
+          w.writeBits(origVideoFormat, 3);
+          w.writeBit(colorFullRange);
           w.writeBit(1); // colour_description_present_flag = 1
           w.writeBits(colorPrimaries, 8);
           w.writeBits(colorTransfer, 8);
           w.writeBits(colorMatrix, 8);
-          injectedColorVui = true;
+          if (
+            origFullRange !== colorFullRange ||
+            colourDescPresent !== 1 ||
+            origPrim !== colorPrimaries ||
+            origTrc !== colorTransfer ||
+            origMat !== colorMatrix
+          ) {
+            injectedColorVui = true;
+          }
         } else {
-          w.writeBit(0);
+          copyBits(3); // video_format
+          copyBit(); // video_full_range_flag
+          const colourDescPresent = r.readBit();
+          if (colourDescPresent === 1) {
+            w.writeBit(1);
+            copyBits(8);
+            copyBits(8);
+            copyBits(8);
+          } else {
+            w.writeBit(0);
+          }
         }
       } else if (hasColorOverride) {
         w.writeBit(1); // video_signal_type_present_flag = 1
@@ -1220,11 +1251,303 @@ function parseAnnexBToHevc(annexB: Uint8Array): ParsedHevcAnnexBFrame {
   return { vps, sps, pps, hvccPayload: out, hasIdr };
 }
 
+/**
+ * Rewrites an HEVC (H.265) SPS NAL unit's VUI color metadata for KuKu-GFX hybrid compositing
+ * (ITU-T H.265 §7.3.2.2.1 & Annex E.2.1) so SDR desktop streams advertise `IEC 61966-2-1` sRGB
+ * transfer (`transfer_characteristics = 13`) matching lossless `kuku-tile` patches.
+ * Returns `sps` untouched when `colorFlags === undefined` (`ClassicVideo`).
+ */
+export function rewriteHevcSpsForHybridColor(
+  sps: Uint8Array,
+  colorFlags?: number
+): Uint8Array {
+  if (colorFlags === undefined) return sps;
+  if (sps.byteLength < 6 || ((sps[0] >> 1) & 0x3f) !== 33) return sps;
+  try {
+    // Strip 00 00 03 emulation prevention bytes after 2-byte HEVC NAL header
+    const rbsp = new Uint8Array(sps.byteLength - 2);
+    let rbspLen = 0;
+    let zeroRun = 0;
+    for (let i = 2; i < sps.byteLength; i++) {
+      const b = sps[i];
+      if (zeroRun >= 2 && b === 0x03) {
+        zeroRun = 0;
+        continue;
+      }
+      rbsp[rbspLen++] = b;
+      zeroRun = b === 0 ? zeroRun + 1 : 0;
+    }
+    while (rbspLen > 0 && rbsp[rbspLen - 1] === 0) {
+      rbspLen--;
+    }
+    if (rbspLen < 4) return sps;
+    const lastByte = rbsp[rbspLen - 1];
+    let stopBitFromLsb = 0;
+    while (stopBitFromLsb < 8 && ((lastByte >>> stopBitFromLsb) & 1) === 0) {
+      stopBitFromLsb++;
+    }
+    const maxBits = rbspLen * 8 - (stopBitFromLsb + 1);
+    if (maxBits < 32) return sps;
+
+    const r = new SpsBitReader(rbsp, maxBits);
+    const w = new SpsBitWriter();
+    const copyBit = (): number => {
+      const b = r.readBit();
+      w.writeBit(b);
+      return b;
+    };
+    const copyBits = (n: number): number => {
+      const v = r.readBits(n);
+      w.writeBits(v, n);
+      return v;
+    };
+    const copyExpGolomb = (): number => {
+      const v = r.readUe();
+      w.writeUe(v);
+      return v;
+    };
+
+    copyBits(4); // sps_video_parameter_set_id
+    const maxSubLayersMinus1 = copyBits(3);
+    if (maxSubLayersMinus1 > 6) return sps;
+    copyBit(); // sps_temporal_id_nesting_flag
+
+    // profile_tier_level(1, maxSubLayersMinus1)
+    copyBits(16);
+    copyBits(16); // general_profile_space/tier/idc + compat part
+    copyBits(16);
+    copyBits(16); // general_profile_compatibility_flag + constraint part
+    copyBits(16);
+    copyBits(16); // constraint tail + general_level_idc (total 96 bits)
+    const subLayerProfilePresent: number[] = [];
+    const subLayerLevelPresent: number[] = [];
+    for (let i = 0; i < maxSubLayersMinus1; i++) {
+      subLayerProfilePresent.push(copyBit());
+      subLayerLevelPresent.push(copyBit());
+    }
+    if (maxSubLayersMinus1 > 0) {
+      for (let i = maxSubLayersMinus1; i < 8; i++) {
+        copyBits(2); // reserved_zero_2bits
+      }
+    }
+    for (let i = 0; i < maxSubLayersMinus1; i++) {
+      if (subLayerProfilePresent[i] === 1) {
+        copyBits(16);
+        copyBits(16);
+        copyBits(16);
+        copyBits(16);
+        copyBits(16);
+        copyBits(8); // 88 bits
+      }
+      if (subLayerLevelPresent[i] === 1) {
+        copyBits(8);
+      }
+    }
+
+    copyExpGolomb(); // sps_seq_parameter_set_id
+    const chromaFormatIdc = copyExpGolomb();
+    if (chromaFormatIdc === 3) {
+      copyBit(); // separate_colour_plane_flag
+    }
+    copyExpGolomb(); // pic_width_in_luma_samples
+    copyExpGolomb(); // pic_height_in_luma_samples
+    if (copyBit() === 1) {
+      // conformance_window_flag
+      copyExpGolomb();
+      copyExpGolomb();
+      copyExpGolomb();
+      copyExpGolomb();
+    }
+    copyExpGolomb(); // bit_depth_luma_minus8
+    copyExpGolomb(); // bit_depth_chroma_minus8
+    const log2MaxPocLsbMinus4 = copyExpGolomb();
+    if (log2MaxPocLsbMinus4 > 12) return sps;
+
+    const subLayerOrderingPresent = copyBit();
+    for (
+      let i = subLayerOrderingPresent === 1 ? 0 : maxSubLayersMinus1;
+      i <= maxSubLayersMinus1;
+      i++
+    ) {
+      copyExpGolomb(); // sps_max_dec_pic_buffering_minus1
+      copyExpGolomb(); // sps_max_num_reorder_pics
+      copyExpGolomb(); // sps_max_latency_increase_plus1
+    }
+
+    copyExpGolomb(); // log2_min_luma_coding_block_size_minus3
+    copyExpGolomb(); // log2_diff_max_min_luma_coding_block_size
+    copyExpGolomb(); // log2_min_luma_transform_block_size_minus2
+    copyExpGolomb(); // log2_diff_max_min_luma_transform_block_size
+    copyExpGolomb(); // max_transform_hierarchy_depth_inter
+    copyExpGolomb(); // max_transform_hierarchy_depth_intra
+
+    if (copyBit() === 1) {
+      // scaling_list_enabled_flag
+      if (copyBit() === 1) {
+        // sps_scaling_list_data_present_flag
+        for (let sizeId = 0; sizeId < 4; sizeId++) {
+          const step = sizeId === 3 ? 3 : 1;
+          for (let matrixId = 0; matrixId < 6; matrixId += step) {
+            if (copyBit() === 0) {
+              copyExpGolomb(); // scaling_list_pred_matrix_id_delta
+            } else {
+              const coefNum = Math.min(64, 1 << (4 + (sizeId << 1)));
+              if (sizeId > 1) {
+                copyExpGolomb(); // scaling_list_dc_coef_minus8 (se)
+              }
+              for (let k = 0; k < coefNum; k++) {
+                copyExpGolomb(); // scaling_list_delta_coef (se)
+              }
+            }
+          }
+        }
+      }
+    }
+
+    copyBit(); // amp_enabled_flag
+    copyBit(); // sample_adaptive_offset_enabled_flag
+    if (copyBit() === 1) {
+      // pcm_enabled_flag
+      copyBits(4); // pcm_sample_bit_depth_luma_minus1
+      copyBits(4); // pcm_sample_bit_depth_chroma_minus1
+      copyExpGolomb(); // log2_min_pcm_luma_coding_block_size_minus3
+      copyExpGolomb(); // log2_diff_max_min_pcm_luma_coding_block_size
+      copyBit(); // pcm_loop_filter_disabled_flag
+    }
+
+    const numStRps = copyExpGolomb();
+    if (numStRps > 64) return sps;
+    const numDeltaPocs = new Int32Array(65);
+    for (let idx = 0; idx < numStRps; idx++) {
+      const interPred = idx !== 0 ? copyBit() : 0;
+      if (interPred === 1) {
+        // idx < numStRps so delta_idx_minus1 is absent (ITU-T H.265 §7.3.7), refIdx = idx - 1
+        const refIdx = idx - 1;
+        copyBit(); // delta_rps_sign
+        copyExpGolomb(); // abs_delta_rps_minus1
+        let nextCount = 0;
+        const refCount = numDeltaPocs[refIdx];
+        for (let j = 0; j <= refCount; j++) {
+          const used = copyBit();
+          const useDelta = used === 1 ? 1 : copyBit();
+          if (useDelta === 1) nextCount++;
+        }
+        if (nextCount > 32) return sps;
+        numDeltaPocs[idx] = nextCount;
+      } else {
+        const neg = copyExpGolomb();
+        const pos = copyExpGolomb();
+        if (neg + pos > 32) return sps;
+        numDeltaPocs[idx] = neg + pos;
+        for (let j = 0; j < neg; j++) {
+          copyExpGolomb(); // delta_poc_s0_minus1
+          copyBit(); // used_by_curr_pic_s0_flag
+        }
+        for (let j = 0; j < pos; j++) {
+          copyExpGolomb(); // delta_poc_s1_minus1
+          copyBit(); // used_by_curr_pic_s1_flag
+        }
+      }
+    }
+
+    if (copyBit() === 1) {
+      // long_term_ref_pics_present_flag
+      const numLt = copyExpGolomb();
+      if (numLt > 32) return sps;
+      for (let i = 0; i < numLt; i++) {
+        copyBits(log2MaxPocLsbMinus4 + 4);
+        copyBit();
+      }
+    }
+
+    copyBit(); // sps_temporal_mvp_enabled_flag
+    copyBit(); // strong_intra_smoothing_enabled_flag
+
+    const colorFullRange = colorFlags & 1;
+    const colorMatrixCode = (colorFlags >> 1) & 3;
+    const [colorPrimaries, colorTransfer, colorMatrix] =
+      colorMatrixCode === 1
+        ? [6, 13, 6]
+        : colorMatrixCode === 2
+        ? [9, 13, 9]
+        : [1, 13, 1];
+
+    const vuiPresent = r.readBit();
+    w.writeBit(1); // Force vui_parameters_present_flag = 1
+    if (vuiPresent === 0) {
+      w.writeBit(0); // aspect_ratio_info_present_flag
+      w.writeBit(0); // overscan_info_present_flag
+      w.writeBit(1); // video_signal_type_present_flag
+      w.writeBits(5, 3); // video_format = unspecified
+      w.writeBit(colorFullRange);
+      w.writeBit(1); // colour_description_present_flag
+      w.writeBits(colorPrimaries, 8);
+      w.writeBits(colorTransfer, 8);
+      w.writeBits(colorMatrix, 8);
+      // chroma_loc=0, neutral_chroma=0, field_seq=0, frame_field_info=0,
+      // default_display_window=0, vui_timing_info=0, bitstream_restriction=0
+      w.writeBits(0, 7);
+    } else {
+      if (copyBit() === 1) {
+        const arIdc = copyBits(8);
+        if (arIdc === 255) {
+          copyBits(16);
+          copyBits(16);
+        }
+      }
+      if (copyBit() === 1) {
+        copyBit(); // overscan_appropriate_flag
+      }
+      const vsPresent = r.readBit();
+      let vFmt = 5;
+      if (vsPresent === 1) {
+        vFmt = r.readBits(3);
+        r.readBit(); // orig video_full_range_flag
+        if (r.readBit() === 1) {
+          // orig colour_description_present_flag
+          r.readBits(8);
+          r.readBits(8);
+          r.readBits(8);
+        }
+      }
+      w.writeBit(1); // video_signal_type_present_flag = 1
+      w.writeBits(vFmt, 3);
+      w.writeBit(colorFullRange);
+      w.writeBit(1); // colour_description_present_flag = 1
+      w.writeBits(colorPrimaries, 8);
+      w.writeBits(colorTransfer, 8);
+      w.writeBits(colorMatrix, 8);
+    }
+
+    while (r.remainingBits() > 0) {
+      copyBit();
+    }
+
+    const newRbsp = w.finishRbsp();
+    const escaped: number[] = [sps[0], sps[1]];
+    let outZeros = 0;
+    for (let i = 0; i < newRbsp.byteLength; i++) {
+      const b = newRbsp[i];
+      if (outZeros >= 2 && b <= 0x03) {
+        escaped.push(0x03);
+        outZeros = 0;
+      }
+      escaped.push(b);
+      outZeros = b === 0 ? outZeros + 1 : 0;
+    }
+    return new Uint8Array(escaped);
+  } catch {
+    return sps;
+  }
+}
+
 function buildHvcCDecoderConfig(
   vps: Uint8Array,
-  sps: Uint8Array,
-  pps: Uint8Array
+  rawSps: Uint8Array,
+  pps: Uint8Array,
+  colorFlags?: number
 ): { hvcC: Uint8Array; codec: string } {
+  const sps = rewriteHevcSpsForHybridColor(rawSps, colorFlags);
   const rbsp = stripRbspHeaderBytes(sps, 24);
   const maxSubLayersMinus1 = rbsp.length > 0 ? (rbsp[0] >> 1) & 0x07 : 0;
   const temporalIdNested = rbsp.length > 0 ? rbsp[0] & 0x01 : 1;
@@ -1376,6 +1699,7 @@ export class HardwareH264StreamDecoder {
   private pendingHybridMasksBySeq = new Map<number, HybridVideoMaskMeta>();
   private lastHybridColorFlags: number | undefined = undefined;
   private lastAppliedColorFlags: number | undefined = undefined;
+  private lastAppliedHevcColorFlags: number | undefined = undefined;
   private liveYuv444Active = false;
   private mainCopyRing: Uint8Array[] = [];
   private mainCopyRingIdx = 0;
@@ -1540,7 +1864,9 @@ export class HardwareH264StreamDecoder {
     this.pendingHybridMasksBySeq.clear();
     this.lastHybridColorFlags = undefined;
     this.lastAppliedColorFlags = undefined;
+    this.lastAppliedHevcColorFlags = undefined;
     this.cachedAvcC = null;
+    this.cachedHvcC = null;
     this.lastStructuralSps = null;
     this.clearPendingDualPairings();
     this.lastReportedCodecKind = null;
@@ -2290,13 +2616,24 @@ export class HardwareH264StreamDecoder {
       targetDesc = null;
     } else if (pktIsHevc) {
       const parsed = parseAnnexBToHevc(rawAnnexB);
+      const frameIsHevcKey = headerKey || parsed.hasIdr;
       let paramsChanged = false;
+      const hevcColorFlagsChanged = this.lastHybridColorFlags !== this.lastAppliedHevcColorFlags;
       if (parsed.vps && parsed.vps.byteLength >= 4 && !arraysEqual(this.lastHevcVps, parsed.vps)) {
         this.lastHevcVps = new Uint8Array(parsed.vps);
         paramsChanged = true;
       }
       if (parsed.sps && parsed.sps.byteLength >= 4 && !arraysEqual(this.lastHevcSps, parsed.sps)) {
         this.lastHevcSps = new Uint8Array(parsed.sps);
+        this.lastAppliedHevcColorFlags = this.lastHybridColorFlags;
+        paramsChanged = true;
+      } else if (
+        hevcColorFlagsChanged &&
+        frameIsHevcKey &&
+        this.lastHevcSps &&
+        this.lastHevcSps.byteLength >= 4
+      ) {
+        this.lastAppliedHevcColorFlags = this.lastHybridColorFlags;
         paramsChanged = true;
       }
       if (parsed.pps && parsed.pps.byteLength >= 2 && !arraysEqual(this.lastHevcPps, parsed.pps)) {
@@ -2314,7 +2651,12 @@ export class HardwareH264StreamDecoder {
         return true;
       }
       if (paramsChanged || !this.cachedHvcC) {
-        const built = buildHvcCDecoderConfig(this.lastHevcVps, this.lastHevcSps, this.lastHevcPps);
+        const built = buildHvcCDecoderConfig(
+          this.lastHevcVps,
+          this.lastHevcSps,
+          this.lastHevcPps,
+          this.lastAppliedHevcColorFlags
+        );
         this.cachedHvcC = built.hvcC;
         this.cachedHevcCodec = built.codec;
       }

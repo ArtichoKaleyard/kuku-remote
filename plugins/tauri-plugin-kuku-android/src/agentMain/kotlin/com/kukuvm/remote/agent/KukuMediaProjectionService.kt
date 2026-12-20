@@ -689,6 +689,10 @@ class KukuMediaProjectionService : Service() {
         fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
         fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, maxFps)
         fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+        runCatching { fmt.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED) }
+        runCatching {
+            fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+        }
         if (includeZeroLatencyKey) {
             runCatching { fmt.setInteger(MediaFormat.KEY_LATENCY, 0) }
         }

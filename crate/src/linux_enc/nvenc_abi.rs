@@ -392,7 +392,7 @@ impl NvEncCodecConfigRaw {
         self.words[22] = 0; // videoFullRangeFlag = 0 (Video Range) @ 88
         self.words[23] = 1; // colourDescriptionPresentFlag @ 92
         self.words[24] = 1; // colourPrimaries = BT.709 @ 96
-        self.words[25] = 1; // transferCharacteristics = BT.709 @ 100
+        self.words[25] = 13; // transferCharacteristics = IEC 61966-2-1 (sRGB) @ 100
         self.words[26] = 1; // colourMatrix = BT.709 @ 104
     }
 
@@ -417,7 +417,7 @@ impl NvEncCodecConfigRaw {
         self.words[20] = 0; // videoFullRangeFlag = 0 (Video Range) @ 80
         self.words[21] = 1; // colourDescriptionPresentFlag @ 84
         self.words[22] = 1; // colourPrimaries = BT.709 @ 88
-        self.words[23] = 1; // transferCharacteristics = BT.709 @ 92
+        self.words[23] = 13; // transferCharacteristics = IEC 61966-2-1 (sRGB) @ 92
         self.words[24] = 1; // colourMatrix = BT.709 @ 96
     }
 }
@@ -1067,7 +1067,7 @@ mod tests {
         assert_eq!(h264.words[2], 240);
         assert_eq!(h264.words[15], 1);
         assert_eq!(h264.words[48], 1);
-        assert_eq!(&h264.words[20..=26], &[1, 5, 0, 1, 1, 1, 1]);
+        assert_eq!(&h264.words[20..=26], &[1, 5, 0, 1, 1, 13, 1]);
 
         let mut hevc = NvEncCodecConfigRaw::default();
         hevc.words[4] = 0x0000_0640; // pre-set disableSPSPPS + chromaFormatIDC=3
@@ -1077,7 +1077,7 @@ mod tests {
         assert_eq!(hevc.words[4] & 0x0000_0600, 0x0000_0200);
         assert_eq!(hevc.words[5], 300);
         assert_eq!(hevc.words[8], 1);
-        assert_eq!(&hevc.words[18..=24], &[1, 5, 0, 1, 1, 1, 1]);
+        assert_eq!(&hevc.words[18..=24], &[1, 5, 0, 1, 1, 13, 1]);
 
         assert!(is_session_limit_error(NV_ENC_ERR_OUT_OF_MEMORY));
         assert!(is_session_limit_error(NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY));

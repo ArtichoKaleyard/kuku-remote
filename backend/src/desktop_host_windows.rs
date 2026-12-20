@@ -836,6 +836,8 @@ static WIN_CURSOR_PATCH_CACHE: std::sync::OnceLock<std::sync::Mutex<WinGdiCaptur
     std::sync::OnceLock::new();
 static LAST_CAPTURE_EMBEDDED_CURSOR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static WIN_LAST_MODE_SWITCH_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 static WIN_TARGET_MAX_HEIGHT: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
@@ -2071,6 +2073,8 @@ struct WinDxgiDuplicator {
     hw_pointer_visible: bool,
     saw_hw_pointer: bool,
     sw_cursor_observed: bool,
+    sw_cursor_hidden_streak: u8,
+    last_desktop_present_ms: u64,
     last_want_cursor: bool,
     emitted_initial: bool,
     staging_seeded: bool,
@@ -2479,6 +2483,8 @@ impl WinDxgiDuplicator {
                 hw_pointer_visible: init_hw_pointer,
                 saw_hw_pointer: false,
                 sw_cursor_observed: false,
+                sw_cursor_hidden_streak: 0,
+                last_desktop_present_ms: win_monotonic_ms(),
                 last_want_cursor: init_want_cursor,
                 emitted_initial: false,
                 staging_seeded: false,
@@ -2646,6 +2652,18 @@ impl WinDxgiDuplicator {
                 Ok(()) => {}
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                     let now_topo_ms = win_monotonic_ms();
+                    if should_clear_false_dxgi_sw_cursor_on_idle_move(
+                        self.sw_cursor_observed,
+                        is_windows_software_cursor_likely(),
+                        now_topo_ms,
+                        WIN_LAST_REMOTE_MOUSE_MOVE_MS.load(Ordering::Relaxed),
+                        self.last_desktop_present_ms,
+                    ) {
+                        self.sw_cursor_observed = false;
+                        self.sw_cursor_hidden_streak = 0;
+                        self.hw_pointer_visible = true;
+                        LAST_CAPTURE_EMBEDDED_CURSOR.store(false, Ordering::Release);
+                    }
                     if now_topo_ms.saturating_sub(self.last_topology_check_ms) >= 1_500 {
                         self.last_topology_check_ms = now_topo_ms;
                         if self.has_topology_or_bounds_changed(false) {
@@ -2704,15 +2722,42 @@ impl WinDxgiDuplicator {
             let t_readback = std::time::Instant::now();
             let release_frame_guard = DxgiFrameReleaseGuard(&self.duplication);
 
+            let now_frame_ms = win_monotonic_ms();
+            let no_desktop_present =
+                frame_info.LastPresentTime == 0 && frame_info.AccumulatedFrames == 0;
+            if !no_desktop_present {
+                self.last_desktop_present_ms = now_frame_ms;
+            }
+            let sw_likely = is_windows_software_cursor_likely();
+            let last_switch_ms = WIN_LAST_MODE_SWITCH_MS.load(Ordering::Acquire);
+            let in_mode_switch_grace =
+                last_switch_ms > 0 && now_frame_ms.saturating_sub(last_switch_ms) < 1_500;
             let (cursor_showing, _cur_x, _cur_y) = query_win32_cursor_on_monitor(monitor);
-            let (hw_vis, cursor_baked_in_tex) = update_dxgi_cursor_visibility(
+            let (mut hw_vis, mut cursor_baked_in_tex) = update_dxgi_cursor_visibility(
                 &mut self.saw_hw_pointer,
                 &mut self.sw_cursor_observed,
+                &mut self.sw_cursor_hidden_streak,
                 frame_info.LastMouseUpdateTime,
                 frame_info.PointerPosition.Visible.as_bool(),
                 cursor_showing,
-                is_windows_software_cursor_likely(),
+                sw_likely,
+                !no_desktop_present,
+                in_mode_switch_grace,
             );
+            if no_desktop_present
+                && should_clear_false_dxgi_sw_cursor_on_idle_move(
+                    self.sw_cursor_observed,
+                    sw_likely,
+                    now_frame_ms,
+                    WIN_LAST_REMOTE_MOUSE_MOVE_MS.load(Ordering::Relaxed),
+                    self.last_desktop_present_ms,
+                )
+            {
+                self.sw_cursor_observed = false;
+                self.sw_cursor_hidden_streak = 0;
+                hw_vis = true;
+                cursor_baked_in_tex = false;
+            }
             self.hw_pointer_visible = hw_vis;
             LAST_CAPTURE_EMBEDDED_CURSOR
                 .store(!want_cursor && cursor_baked_in_tex, Ordering::Release);
@@ -2722,8 +2767,6 @@ impl WinDxgiDuplicator {
 
             // Exact no-desktop-present check: skip GPU CopyResource when neither LastPresentTime
             // nor AccumulatedFrames indicates a desktop composition update.
-            let no_desktop_present =
-                frame_info.LastPresentTime == 0 && frame_info.AccumulatedFrames == 0;
             if no_desktop_present {
                 let need_cursor_recomposite = !cursor_baked_in_tex
                     && ((want_cursor && cursor_showing && frame_info.LastMouseUpdateTime != 0)
@@ -6250,6 +6293,12 @@ pub fn inspect_ui_tree(
 
 fn reset_win_capture_caches() {
     LAST_CAPTURE_EMBEDDED_CURSOR.store(false, Ordering::Release);
+    WIN_LAST_MODE_SWITCH_MS.store(win_monotonic_ms().max(1), Ordering::Release);
+    if let Some(det) = WIN_SMART_RELATIVE_DETECTOR.get()
+        && let Ok(mut g) = det.lock()
+    {
+        *g = super::WinSmartRelativeCursorDetector::default();
+    }
     if let Some(mc) = WIN_MONITOR_CACHE.get()
         && let Ok(mut g) = mc.lock()
     {
@@ -7175,21 +7224,58 @@ static WIN_USER_DATA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::O
 
 const ACTIVE_DISPLAY_OVERRIDE_MARKER: &str = "active_display_override.json";
 
+fn should_clear_false_dxgi_sw_cursor_on_idle_move(
+    sw_cursor_observed: bool,
+    sw_cursor_likely: bool,
+    now_ms: u64,
+    last_remote_move_ms: u64,
+    last_desktop_present_ms: u64,
+) -> bool {
+    sw_cursor_observed
+        && !sw_cursor_likely
+        && last_remote_move_ms > 0
+        && now_ms.saturating_sub(last_remote_move_ms) <= 1_500
+        && last_remote_move_ms >= last_desktop_present_ms.saturating_add(120)
+        && now_ms.saturating_sub(last_desktop_present_ms) >= 220
+}
+
+#[allow(clippy::too_many_arguments)]
 fn update_dxgi_cursor_visibility(
     saw_hw_pointer: &mut bool,
     sw_cursor_observed: &mut bool,
+    sw_cursor_hidden_streak: &mut u8,
     last_mouse_update_time: i64,
     pointer_visible: bool,
     cursor_showing: bool,
     sw_cursor_likely: bool,
+    desktop_present: bool,
+    in_mode_switch_grace: bool,
 ) -> (bool, bool) {
-    if last_mouse_update_time != 0 {
+    if in_mode_switch_grace && !sw_cursor_likely {
+        *sw_cursor_observed = false;
+        *sw_cursor_hidden_streak = 0;
+        if last_mouse_update_time != 0 && pointer_visible {
+            *saw_hw_pointer = true;
+        }
+    } else if last_mouse_update_time != 0 {
         if pointer_visible {
             *saw_hw_pointer = true;
             *sw_cursor_observed = false;
+            *sw_cursor_hidden_streak = 0;
         } else if cursor_showing {
-            *saw_hw_pointer = false;
-            *sw_cursor_observed = true;
+            if sw_cursor_likely {
+                *saw_hw_pointer = false;
+                *sw_cursor_observed = true;
+                *sw_cursor_hidden_streak = 2;
+            } else if desktop_present {
+                *sw_cursor_hidden_streak = sw_cursor_hidden_streak.saturating_add(1);
+                if *sw_cursor_hidden_streak >= 2 {
+                    *saw_hw_pointer = false;
+                    *sw_cursor_observed = true;
+                }
+            }
+        } else {
+            *sw_cursor_hidden_streak = 0;
         }
     }
     // Note: `SendInput` and cross-adapter `IddCx` VDDs (`<HardwareCursor>true</HardwareCursor>`)
@@ -15334,6 +15420,16 @@ unsafe fn infer_cursor_shape_from_point_uncached_win32(pt: POINT) -> Option<Curs
 }
 
 fn detect_win_smart_relative_cursor(ci: &CURSORINFO) -> bool {
+    let now_ms = win_monotonic_ms();
+    let last_switch_ms = WIN_LAST_MODE_SWITCH_MS.load(Ordering::Acquire);
+    if last_switch_ms > 0 && now_ms.saturating_sub(last_switch_ms) < 1_500 {
+        if let Some(det) = WIN_SMART_RELATIVE_DETECTOR.get()
+            && let Ok(mut guard) = det.lock()
+        {
+            *guard = super::WinSmartRelativeCursorDetector::default();
+        }
+        return false;
+    }
     unsafe {
         let mouse_present = GetSystemMetrics(SM_MOUSEPRESENT) != 0;
         let cursor_suppressed = (ci.flags & 0x0000_0002) != 0;
@@ -19236,22 +19332,124 @@ mod win_unit_tests {
     fn dxgi_cursor_visibility_tracks_dynamic_sw_cursor_transitions() {
         let mut saw_hw = false;
         let mut sw_obs = false;
+        let mut sw_streak = 0u8;
 
         // 1. HW pointer seen -> visible HW cursor, not baked into texture.
-        let (hw, baked) = update_dxgi_cursor_visibility(&mut saw_hw, &mut sw_obs, 100, true, true, false);
-        assert!(saw_hw && !sw_obs && hw && !baked);
+        let (hw, baked) = update_dxgi_cursor_visibility(
+            &mut saw_hw,
+            &mut sw_obs,
+            &mut sw_streak,
+            100,
+            true,
+            true,
+            false,
+            true,
+            false,
+        );
+        assert!(saw_hw && !sw_obs && sw_streak == 0 && hw && !baked);
 
-        // 2. Dynamic transition to SW cursor (LastMouseUpdateTime != 0, PointerPosition.Visible == false, cursor showing).
-        let (hw, baked) = update_dxgi_cursor_visibility(&mut saw_hw, &mut sw_obs, 200, false, true, false);
+        // 2. Single transitional `!pointer_visible` pulse during or after mode switch does NOT latch SW cursor.
+        let (hw, baked) = update_dxgi_cursor_visibility(
+            &mut saw_hw,
+            &mut sw_obs,
+            &mut sw_streak,
+            150,
+            false,
+            true,
+            false,
+            true,
+            true,
+        );
+        assert!(saw_hw && !sw_obs && sw_streak == 0 && hw && !baked);
+        let (hw, baked) = update_dxgi_cursor_visibility(
+            &mut saw_hw,
+            &mut sw_obs,
+            &mut sw_streak,
+            180,
+            false,
+            true,
+            false,
+            true,
+            false,
+        );
+        assert!(saw_hw && !sw_obs && sw_streak == 1 && hw && !baked);
+
+        // 3. Second corroborated desktop-present frame with `!pointer_visible` latches SW cursor.
+        let (hw, baked) = update_dxgi_cursor_visibility(
+            &mut saw_hw,
+            &mut sw_obs,
+            &mut sw_streak,
+            200,
+            false,
+            true,
+            false,
+            true,
+            false,
+        );
+        assert!(!saw_hw && sw_obs && sw_streak == 2 && !hw && baked);
+
+        // 4. Subsequent frame with LastMouseUpdateTime == 0 stays software-baked until HW pointer returns.
+        let (hw, baked) = update_dxgi_cursor_visibility(
+            &mut saw_hw,
+            &mut sw_obs,
+            &mut sw_streak,
+            0,
+            false,
+            true,
+            false,
+            false,
+            false,
+        );
         assert!(!saw_hw && sw_obs && !hw && baked);
 
-        // 3. Subsequent frame with LastMouseUpdateTime == 0 stays software-baked until HW pointer returns.
-        let (hw, baked) = update_dxgi_cursor_visibility(&mut saw_hw, &mut sw_obs, 0, false, true, false);
-        assert!(!saw_hw && sw_obs && !hw && baked);
+        // 5. Transition back to HW pointer restores HW pointer state.
+        let (hw, baked) = update_dxgi_cursor_visibility(
+            &mut saw_hw,
+            &mut sw_obs,
+            &mut sw_streak,
+            300,
+            true,
+            true,
+            false,
+            true,
+            false,
+        );
+        assert!(saw_hw && !sw_obs && sw_streak == 0 && hw && !baked);
+    }
 
-        // 4. Transition back to HW pointer restores HW pointer state.
-        let (hw, baked) = update_dxgi_cursor_visibility(&mut saw_hw, &mut sw_obs, 300, true, true, false);
-        assert!(saw_hw && !sw_obs && hw && !baked);
+    #[test]
+    fn dxgi_cursor_visibility_clears_false_sw_latch_on_idle_remote_move_and_mode_grace() {
+        let mut saw_hw = false;
+        let mut sw_obs = true;
+        let mut sw_streak = 2u8;
+
+        // Mode-switch grace immediately clears false SW cursor latch when `sw_cursor_likely == false`.
+        let (hw, baked) = update_dxgi_cursor_visibility(
+            &mut saw_hw,
+            &mut sw_obs,
+            &mut sw_streak,
+            0,
+            false,
+            true,
+            false,
+            false,
+            true,
+        );
+        assert!(!sw_obs && sw_streak == 0 && hw && !baked);
+
+        // Idle remote mouse move with zero DWM desktop presents for >=220ms clears false SW latch.
+        assert!(should_clear_false_dxgi_sw_cursor_on_idle_move(
+            true, false, 1500, 1200, 1000
+        ));
+        assert!(!should_clear_false_dxgi_sw_cursor_on_idle_move(
+            true, true, 1500, 1200, 1000
+        ));
+        assert!(!should_clear_false_dxgi_sw_cursor_on_idle_move(
+            true, false, 1180, 1150, 1000
+        ));
+        assert!(!should_clear_false_dxgi_sw_cursor_on_idle_move(
+            true, false, 3000, 1200, 1000
+        ));
     }
 
     #[test]
