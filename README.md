@@ -321,6 +321,18 @@ Thanks to **[LINUX DO](https://linux.do/)** and to everyone who contributes code
 
 ---
 
+## Star History
+
+<a href="https://www.star-history.com/?repos=kukuvm%2Fkuku-remote&type=date&legend=bottom-right">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=kukuvm/kuku-remote&type=date&theme=dark&legend=bottom-right" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=kukuvm/kuku-remote&type=date&legend=bottom-right" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=kukuvm/kuku-remote&type=date&legend=bottom-right" />
+ </picture>
+</a>
+
+---
+
 ## License
 
 Licensed exclusively under **[`AGPL-3.0-only`](./LICENSE)** (commercial OEM licensing available; see [`NOTICE`](./NOTICE), [`TRADEMARKS.md`](./TRADEMARKS.md) and [`CLA.md`](./CLA.md)).

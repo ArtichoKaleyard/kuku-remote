@@ -322,6 +322,18 @@ cargo build --release -p kuku-remote-agent
 
 ---
 
+## Star History
+
+<a href="https://www.star-history.com/?repos=kukuvm%2Fkuku-remote&type=date&legend=bottom-right">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=kukuvm/kuku-remote&type=date&theme=dark&legend=bottom-right" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=kukuvm/kuku-remote&type=date&legend=bottom-right" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=kukuvm/kuku-remote&type=date&legend=bottom-right" />
+ </picture>
+</a>
+
+---
+
 ## 开源许可与品牌声明
 
 本仓库遵循单一 **[`AGPL-3.0-only`](./LICENSE)** 协议（个人与企业内部使用免费；任何修改、网页部署或换皮分发版本必须按 AGPLv3 完整开源对应源码，闭源 OEM 商业合作请联系官方；参见 [`NOTICE`](./NOTICE)、[`TRADEMARKS.md`](./TRADEMARKS.md) 与 [`CLA.md`](./CLA.md)）。
