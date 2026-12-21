@@ -315,7 +315,11 @@ mod imp {
         pt: Point,
     }
 
-    #[link(name = "user32")]
+    // Do NOT add `#[link(name = "user32")]` or `#[link(name = "kernel32")]` here:
+    // root-crate `#[link]` attrs are placed BEFORE `build.rs`'s `yy_thunks_win7.lib`
+    // on MSVC `link.exe`, causing LNK2005 multiply-defined symbols on Win7 builds.
+    // Dependencies (`kuku-remote-backend`, `winit`, `windows-sys`) already link both
+    // `user32.lib` and `kernel32.lib` AFTER `yy_thunks_win7.lib`.
     unsafe extern "system" {
         fn SetWindowsHookExW(
             id_hook: i32,
@@ -337,7 +341,6 @@ mod imp {
         fn DispatchMessageW(lp_msg: *const Msg) -> isize;
     }
 
-    #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcessId() -> u32;
         fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
