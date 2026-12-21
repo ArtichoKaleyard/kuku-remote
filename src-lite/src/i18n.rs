@@ -124,7 +124,8 @@ pub fn detect_os_locale() -> Lang {
 
     #[cfg(target_os = "windows")]
     {
-        #[link(name = "kernel32")]
+        // Do NOT add `#[link(name = "kernel32")]`: root-crate `#[link]` attrs precede
+        // `build.rs`'s `yy_thunks_win7.lib` on MSVC `link.exe`, causing LNK2005 on Win7.
         unsafe extern "system" {
             fn GetUserDefaultLocaleName(lp_locale_name: *mut u16, cch_locale_name: i32) -> i32;
         }
