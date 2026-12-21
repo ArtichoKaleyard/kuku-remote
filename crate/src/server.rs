@@ -637,6 +637,53 @@ pub struct SessionSafetyNotice {
     pub require_ack: bool,
 }
 
+/// Bundled diagnostic logs archive returned by [`RemoteHostBackend::export_diagnostic_logs_bundle`] (`#82`).
+#[derive(Debug, Clone)]
+pub struct RemoteDiagLogsBundle {
+    pub file_name: String,
+    pub zip_bytes: Vec<u8>,
+    pub entries_count: u32,
+    pub host_version: String,
+    pub host_os: String,
+    pub host_arch: String,
+    pub total_lines: u32,
+    pub warn_error_count: u32,
+}
+
+/// Minimum interval between consecutive diagnostic log exports on the same KRP session (`#82`).
+pub const REMOTE_DIAG_EXPORT_MIN_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Crash reports may only be included when explicitly requested by a same-account controller (`#82`).
+pub fn effective_include_crash_reports(requested: bool, same_account: bool) -> bool {
+    requested && same_account
+}
+
+/// Returns `true` when `last_export_at` is within [`REMOTE_DIAG_EXPORT_MIN_INTERVAL`] of `now`.
+pub fn is_diag_export_rate_limited(last_export_at: Option<Instant>, now: Instant) -> bool {
+    last_export_at
+        .is_some_and(|prev| now.saturating_duration_since(prev) < REMOTE_DIAG_EXPORT_MIN_INTERVAL)
+}
+
+/// Host-wide cooldown map keyed by controller identity so reconnecting or failing exports cannot
+/// bypass the 5s `ExportDiagnosticLogs` rate limit (`#82`).
+fn check_and_record_host_diag_export(key: &str, now: Instant) -> bool {
+    use std::sync::OnceLock;
+    static LAST_EXPORTS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let map = LAST_EXPORTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = map.lock() else {
+        return false;
+    };
+    if guard.len() > 64 {
+        guard.retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(60));
+    }
+    let prev = guard.get(key).copied();
+    if is_diag_export_rate_limited(prev, now) {
+        return true;
+    }
+    guard.insert(key.to_owned(), now);
+    false
+}
+
 /// Pluggable backend implemented by `KuKuVM` (wrapping `VmManager` + `AdbClient`) or by an
 /// Android/Desktop Agent without introducing platform-specific dependencies into `kuku-remote`.
 pub trait RemoteHostBackend: Send + Sync + 'static {
@@ -1087,6 +1134,10 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn requires_totp_even_with_piv(&self) -> bool {
         false
     }
+    /// When `true`, same-account controllers must still verify TOTP on every new connection (no reconnect ticket bypass).
+    fn requires_totp_for_same_account(&self) -> bool {
+        false
+    }
     /// Verifies a channel-bound TOTP or single-use recovery code proof (`docs/32` §4).
     fn verify_host_totp_channel_bound(
         &self,
@@ -1412,6 +1463,13 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     }
     /// Lifecycle hook fired unconditionally when the controller's KRP session disconnects.
     fn on_controller_disconnected(&self, _session_id: &str) {}
+    /// Bundles redacted host diagnostic logs (and optional crash reports) into a `.zip` archive (`#82`).
+    fn export_diagnostic_logs_bundle(
+        &self,
+        _include_crash_reports: bool,
+    ) -> Result<RemoteDiagLogsBundle, String> {
+        Err("remote_diag_export_unsupported".to_owned())
+    }
     /// Configures whether an abrupt disconnect of `session_id` should lock the host OS screen.
     fn set_session_lock_on_disconnect(&self, _session_id: &str, _enabled: bool) {}
     /// Optional persistent `Ed25519` host identity keypair (`docs/11` §4.1).
@@ -3774,6 +3832,43 @@ fn alloc_session_video_wire_seq(last_wire_seq: &mut u32, frame_seq: u32) -> u32 
     };
     *last_wire_seq = next;
     next
+}
+
+/// Applies `SetHybridGfxMode(enabled = true)` negotiation onto an existing scheduler and
+/// unconditionally clears `host_history` so a reconnected/remounted client never receives a
+/// `HistoryCacheRef` against an empty client cache.
+fn reconfigure_hybrid_gfx_negotiation(
+    scheduler: &mut crate::gfx_hybrid::HybridGfxHostScheduler,
+    use_batch_v2: &mut bool,
+    use_history_cache: &mut bool,
+    requested_batch_v2: Option<bool>,
+    requested_history_cache: Option<bool>,
+) {
+    if let Some(v2) = requested_batch_v2 {
+        *use_batch_v2 = v2;
+        scheduler.set_batch_v2_enabled(v2);
+    }
+    if let Some(hc) = requested_history_cache {
+        let use_hc = *use_batch_v2 && hc;
+        *use_history_cache = use_hc;
+        scheduler.set_history_cache_enabled(use_hc);
+    } else if !*use_batch_v2 {
+        *use_history_cache = false;
+        scheduler.set_history_cache_enabled(false);
+    }
+    scheduler.clear_history_cache();
+}
+
+/// Clears `host_history` when a video frame carrying a companion `native_micro_ext` v2 batch is
+/// dropped before enqueue so host and client history caches cannot diverge.
+#[inline]
+fn clear_history_cache_if_micro_ext_dropped(
+    scheduler: &mut crate::gfx_hybrid::HybridGfxHostScheduler,
+    has_native_micro_ext: bool,
+) {
+    if has_native_micro_ext {
+        scheduler.clear_history_cache();
+    }
 }
 
 #[derive(Clone)]
@@ -6815,6 +6910,7 @@ async fn serve_krp_ws_stream(
     let mut subscribed_target: Option<String> = None;
     let mut mic_uplink_enabled = false;
     let mut mic_uplink_target: Option<String> = None;
+    let mut last_diag_export_at: Option<Instant> = None;
     let mut mic_uplink_tb_tokens: f64 = 25.0;
     let mut mic_uplink_tb_last = Instant::now();
     let mut next_term_num: u16 = 1;
@@ -8530,6 +8626,14 @@ async fn serve_krp_ws_stream(
                             .and_then(|p| p.get("accepts_tile_history_cache"))
                             .and_then(|b| b.as_bool())
                     });
+                    let requested_request_idr = parsed_meta.as_ref().and_then(|v| {
+                        if v.get("method").and_then(|m| m.as_str())? != "set_hybrid_gfx_mode" {
+                            return None;
+                        }
+                        v.get("params")
+                            .and_then(|p| p.get("request_idr"))
+                            .and_then(|b| b.as_bool())
+                    });
                     let prev_sub = subscribed_target.clone();
                     let prev_h264 = client_accepts_h264;
                     let prev_hevc = client_accepts_hevc;
@@ -8598,6 +8702,7 @@ async fn serve_krp_ws_stream(
                         &mut pending_auth,
                         &mut mic_uplink_enabled,
                         &mut mic_uplink_target,
+                        &mut last_diag_export_at,
                     )
                     .await;
                     if let Some(rtt_ms) = measured_handshake_rtt_ms
@@ -8711,12 +8816,29 @@ async fn serve_krp_ws_stream(
                         } else {
                             stream_hub.remove_subscriber_key(&session_id);
                         }
-                        if let Some(ref mut hg) = hybrid_gfx_state
-                            && subscribed_target.as_deref() != Some(hg.target_id.as_str())
-                        {
-                            tile_patch_slot.clear();
-                            hg.scheduler.on_privacy_blackout();
-                            hybrid_gfx_state = None;
+                        if let Some(ref mut hg) = hybrid_gfx_state {
+                            if subscribed_target.as_deref() != Some(hg.target_id.as_str()) {
+                                tile_patch_slot.clear();
+                                hg.scheduler.on_privacy_blackout();
+                                hybrid_gfx_state = None;
+                            } else {
+                                // Same-target resubscribe (e.g. stage window open/re-attach or codec switch):
+                                // reset host tile states and history cache so the freshly mounted client
+                                // never receives HistoryCacheRef against an empty cache or stays stuck at 0%.
+                                tile_patch_slot.clear();
+                                hg.scheduler.reset_for_activation(0, 0);
+                                hg.last_video_dims = (0, 0);
+                                hg.last_video_seq = 0;
+                                hg.last_video_cap_seq = 0;
+                                hg.last_classified_rgba_seq = 0;
+                                hg.bypass_synced_rgba_seq = 0;
+                                hg.had_bypass_since_last_video = false;
+                                hg.pending_motion_mask = None;
+                                hg.video_burst_until = None;
+                                hg.need_video_streak = 0;
+                                hg.next_drag_eval_at = None;
+                                hg.last_cursor_bitmap_hash = None;
+                            }
                         }
                     }
                     let mut blackout_activated_tid: Option<String> = None;
@@ -8758,17 +8880,35 @@ async fn serve_krp_ws_stream(
                                         existing.scheduler.set_tuning(existing.idle_delay_ms, kbps);
                                         let taken = tile_patch_slot.preempt_and_taken_epoch();
                                         existing.scheduler.reconcile_staged_idle_batch(taken);
-                                        if let Some(v2) = requested_accepts_tile_batch_v2 {
-                                            existing.use_batch_v2 = v2;
-                                            existing.scheduler.set_batch_v2_enabled(v2);
-                                        }
-                                        if let Some(hc) = requested_accepts_tile_history_cache {
-                                            let use_hc = existing.use_batch_v2 && hc;
-                                            existing.use_history_cache = use_hc;
-                                            existing.scheduler.set_history_cache_enabled(use_hc);
-                                        } else if !existing.use_batch_v2 {
-                                            existing.use_history_cache = false;
-                                            existing.scheduler.set_history_cache_enabled(false);
+                                        reconfigure_hybrid_gfx_negotiation(
+                                            &mut existing.scheduler,
+                                            &mut existing.use_batch_v2,
+                                            &mut existing.use_history_cache,
+                                            requested_accepts_tile_batch_v2,
+                                            requested_accepts_tile_history_cache,
+                                        );
+                                        if requested_request_idr.unwrap_or(false) {
+                                            tile_patch_slot.clear();
+                                            existing.scheduler.reset_for_activation(0, 0);
+                                            existing.last_video_dims = (0, 0);
+                                            existing.last_video_seq = 0;
+                                            existing.last_video_cap_seq = 0;
+                                            existing.last_classified_rgba_seq = 0;
+                                            existing.bypass_synced_rgba_seq = 0;
+                                            existing.had_bypass_since_last_video = false;
+                                            existing.pending_motion_mask = None;
+                                            existing.video_burst_until = None;
+                                            existing.need_video_streak = 0;
+                                            existing.next_drag_eval_at = None;
+                                            existing.last_cursor_bitmap_hash = None;
+                                            if *active_pipeline
+                                                == kuku_proto::HybridGfxPipelineMode::HybridGfxV1
+                                            {
+                                                qos.force_keyframe = true;
+                                                stream_hub.request_keyframe(target_id);
+                                                backend.request_h264_keyframe(target_id);
+                                                backend.wake_capture(target_id, 60);
+                                            }
                                         }
                                     } else {
                                         tile_patch_slot.clear();
@@ -9706,6 +9846,14 @@ async fn serve_krp_ws_stream(
                                 send_ctrl!(ServerCtrlOutbound::Binary(micro_pkt));
                             }
                         } else {
+                            if let Some(ref mut hg) = hybrid_gfx_state
+                                && hg.target_id == *tid
+                            {
+                                clear_history_cache_if_micro_ext_dropped(
+                                    &mut hg.scheduler,
+                                    native_micro_ext.is_some(),
+                                );
+                            }
                             break;
                         }
                     }
@@ -9729,13 +9877,18 @@ async fn serve_krp_ws_stream(
                         && hg.scheduler.has_ref_frame(hg.last_video_dims.0, hg.last_video_dims.1)
                     {
                         let is_narrowband = (qos_is_relay && target_bps <= 3_000_000) || qos.is_data_saver();
+                        let fast_drag_ms = (1_000 / u64::from(moving_fps.clamp(30, 144))).clamp(7, 16);
                         let drag_min_interval = if is_narrowband {
                             Duration::from_millis(42)
                         } else {
-                            Duration::from_millis(16)
+                            Duration::from_millis(fast_drag_ms)
                         };
                         let max_bypass_bytes = if is_narrowband {
                             ((target_bps / 8) / 10).clamp(16_000, 28_000) as usize
+                        } else if is_lan_direct && !qos_is_relay && !qos.is_data_saver() {
+                            crate::gfx_hybrid::MAX_IDLE_BATCH_BYTES * 3
+                        } else if !qos_is_relay && !qos.is_data_saver() && target_bps >= 12_000_000 {
+                            crate::gfx_hybrid::MAX_IDLE_BATCH_BYTES * 2
                         } else {
                             crate::gfx_hybrid::MAX_IDLE_BATCH_BYTES
                         };
@@ -9750,6 +9903,7 @@ async fn serve_krp_ws_stream(
                         {
                             if rseq <= hg.last_classified_rgba_seq || !eval_due {
                                 pause_shared_enc = hg.bypass_synced_rgba_seq > 0;
+                                bypassed_this_tick = pause_shared_enc;
                             } else {
                                 hg.next_drag_eval_at = Some(wall_now + drag_min_interval);
                                 let taken = tile_patch_slot.preempt_and_taken_epoch();
@@ -9795,7 +9949,7 @@ async fn serve_krp_ws_stream(
                                         } else if is_narrowband {
                                             42
                                         } else {
-                                            16
+                                            fast_drag_ms
                                         };
                                         hg.next_drag_eval_at =
                                             Some(wall_now + Duration::from_millis(pace_ms));
@@ -9818,6 +9972,10 @@ async fn serve_krp_ws_stream(
                                         if hg.need_video_streak >= 2 {
                                             hg.video_burst_until =
                                                 Some(wall_now + Duration::from_millis(85));
+                                            if hg.had_bypass_since_last_video {
+                                                qos.force_keyframe = true;
+                                                stream_hub.request_keyframe(tid);
+                                            }
                                         }
                                     }
                                 }
@@ -10022,7 +10180,7 @@ async fn serve_krp_ws_stream(
                                                         rgba,
                                                         hdr.seq,
                                                         now_ms,
-                                                        55,
+                                                        if rseq == unit.cap_seq { 90 } else { 55 },
                                                         rseq == unit.cap_seq,
                                                     )
                                                 {
@@ -11368,6 +11526,7 @@ struct PendingHandshakeAuth {
     host_totp_mode: kuku_proto::HostTotpMode,
     totp_only_challenge: bool,
     pre_trusted_enrolled: bool,
+    forbid_reconnect_ticket: bool,
     disarmed: bool,
 }
 
@@ -11881,7 +12040,8 @@ fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
         | KrpRpcRequest::SetDisplayResolution { .. }
         | KrpRpcRequest::CreateVirtualDisplay { .. }
         | KrpRpcRequest::RemoveVirtualDisplay { .. }
-        | KrpRpcRequest::TriggerRemoteSelfUpdate { .. } => Some("desktop_control"),
+        | KrpRpcRequest::TriggerRemoteSelfUpdate { .. }
+        | KrpRpcRequest::ExportDiagnosticLogs { .. } => Some("desktop_control"),
         KrpRpcRequest::UploadPackageInit { .. }
         | KrpRpcRequest::UploadPackageChunk { .. }
         | KrpRpcRequest::UploadPackageCommit { .. }
@@ -12088,6 +12248,7 @@ async fn handle_rpc_text(
     pending_auth: &mut Option<PendingHandshakeAuth>,
     mic_uplink_enabled: &mut bool,
     mic_uplink_target: &mut Option<String>,
+    last_diag_export_at: &mut Option<Instant>,
 ) -> (Vec<KrpRpcMessage>, bool) {
     let req: KrpRpcRequest = match serde_json::from_str(txt) {
         Ok(r) => r,
@@ -12286,6 +12447,7 @@ async fn handle_rpc_text(
         let host_totp_mode = backend.host_totp_mode();
         let require_totp_for_trusted = backend.requires_totp_for_trusted();
         let require_totp_even_with_piv = backend.requires_totp_even_with_piv();
+        let require_totp_for_same_account = backend.requires_totp_for_same_account();
 
         // Cryptographically verify `DeviceMeshLease` against Official Cloud's Ed25519 Authority key
         // across ALL transports (Official, LAN, AND Self-Hosted):
@@ -12414,6 +12576,10 @@ async fn handle_rpc_text(
             && require_totp_even_with_piv
             && host_totp_mode.is_enabled()
             && !verified_by_handoff;
+        let same_account_needs_totp = same_bound_account
+            && require_totp_for_same_account
+            && host_totp_mode.is_enabled()
+            && !verified_by_handoff;
         let needs_verify = if same_bound_account || verified_by_handoff {
             false
         } else {
@@ -12421,6 +12587,7 @@ async fn handle_rpc_text(
         };
         if !needs_verify
             && !piv_needs_totp
+            && !same_account_needs_totp
             && trust_this_device.unwrap_or(true)
             && let Some(ref cpk) = verified_ctrl_pubkey
         {
@@ -12428,7 +12595,10 @@ async fn handle_rpc_text(
                 .enroll_trusted_controller(effective_client_id, cpk, client_name, client_platform)
                 .is_some();
         }
-        let mut totp_stepup_required = piv_needs_totp;
+        let mut totp_stepup_required = piv_needs_totp || same_account_needs_totp;
+        if same_account_needs_totp {
+            reconn_scope = ReconnectTicketScope::None;
+        }
         if needs_verify {
             // Step A: Fast zero-prompt path for ALREADY paired local-whitelist devices (`Ed25519`
             // private key proof) or valid `controller_pubkey`-bound reconnect tickets.
@@ -12935,6 +13105,7 @@ async fn handle_rpc_text(
                         host_totp_mode,
                         totp_only_challenge: false,
                         pre_trusted_enrolled: false,
+                        forbid_reconnect_ticket: false,
                         disarmed: false,
                     });
                     if *interactive_auth {
@@ -12972,8 +13143,12 @@ async fn handle_rpc_text(
                 }
                 if backend.verify_host_totp_channel_bound(tid, tp, false) {
                     auth_failures.clear_bucket(peer_ip, verified_ctrl_pubkey.as_deref());
+                    if same_account_needs_totp {
+                        reconn_scope = ReconnectTicketScope::None;
+                    }
                     if is_piv_verified
                         && !needs_verify
+                        && !same_account_needs_totp
                         && trust_this_device.unwrap_or(true)
                         && let Some(ref cpk) = verified_ctrl_pubkey
                     {
@@ -13042,6 +13217,7 @@ async fn handle_rpc_text(
                     host_totp_mode: kuku_proto::HostTotpMode::TotpOnly,
                     totp_only_challenge: true,
                     pre_trusted_enrolled: trusted_enrolled,
+                    forbid_reconnect_ticket: same_account_needs_totp,
                     disarmed: false,
                 });
                 return (
@@ -13305,7 +13481,9 @@ async fn handle_rpc_text(
             pa.cancel_now();
             auth_failures.clear_bucket(peer_ip, pa.verified_ctrl_pubkey.as_deref());
             let allow_reconnect = trust_this_device.unwrap_or(pa.trust_this_device);
-            let want_trust = if is_host_totp && !is_permanent {
+            let want_trust = if pa.forbid_reconnect_ticket {
+                false
+            } else if is_host_totp && !is_permanent {
                 *trust_this_device == Some(true)
             } else {
                 is_permanent && allow_reconnect
@@ -13324,7 +13502,9 @@ async fn handle_rpc_text(
                     )
                     .is_some();
             }
-            let reconn_scope = if !allow_reconnect && !preserve_enrolled {
+            let reconn_scope = if pa.forbid_reconnect_ticket
+                || (!allow_reconnect && !preserve_enrolled)
+            {
                 ReconnectTicketScope::None
             } else if is_permanent {
                 ReconnectTicketScope::Standard
@@ -16917,6 +17097,105 @@ async fn handle_rpc_text(
                     code: "internal".into(),
                     message: e.to_string(),
                 }],
+            }
+        }
+        KrpRpcRequest::ExportDiagnosticLogs {
+            include_crash_reports,
+        } => {
+            let now = Instant::now();
+            let rate_key = authenticated_ctrl_pubkey
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| authenticated_account_user_id.as_deref().filter(|s| !s.is_empty()))
+                .unwrap_or("__session__");
+            if is_diag_export_rate_limited(*last_diag_export_at, now)
+                || check_and_record_host_diag_export(rate_key, now)
+            {
+                vec![KrpRpcMessage::Error {
+                    code: "diag_export_rate_limited".into(),
+                    message: "diagnostic log export is rate-limited; please wait a few seconds"
+                        .into(),
+                }]
+            } else {
+                *last_diag_export_at = Some(now);
+                let same_account = match (
+                    authenticated_account_user_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                    backend.bound_account_user_id(),
+                ) {
+                    (Some(c_uid), Some(h_uid)) => !h_uid.starts_with("private:") && c_uid == h_uid,
+                    _ => false,
+                };
+                let effective_include_crash =
+                    effective_include_crash_reports(include_crash_reports, same_account);
+                let b = Arc::clone(backend);
+                match tokio::task::spawn_blocking(move || {
+                    b.export_diagnostic_logs_bundle(effective_include_crash)
+                })
+                .await
+                {
+                    Ok(Ok(bundle)) => {
+                        if bundle.zip_bytes.len() > kuku_proto::MAX_REMOTE_DIAG_ZIP_BYTES {
+                            vec![KrpRpcMessage::Error {
+                                code: "diag_export_too_large".into(),
+                                message: format!(
+                                    "diagnostic log archive exceeds {} bytes",
+                                    kuku_proto::MAX_REMOTE_DIAG_ZIP_BYTES
+                                ),
+                            }]
+                        } else if !bundle.zip_bytes.starts_with(b"PK\x03\x04") {
+                            vec![KrpRpcMessage::Error {
+                                code: "diag_export_invalid_zip".into(),
+                                message: "diagnostic log archive is not a valid zip file".into(),
+                            }]
+                        } else {
+                            let file_name =
+                                kuku_proto::sanitize_remote_diag_zip_file_name(&bundle.file_name);
+                            let size_bytes = bundle.zip_bytes.len() as u64;
+                            backend.on_controller_activity(
+                                session_id,
+                                "diag_export",
+                                Some(&file_name),
+                            );
+                            backend.on_security_event(
+                                "remote_diag_logs_exported",
+                                session_id,
+                                Some(&format!(
+                                    "file={file_name} bytes={size_bytes} same_account={same_account} crash_reports={effective_include_crash}"
+                                )),
+                            );
+                            let zip_base64 = base64_encode(&bundle.zip_bytes);
+                            vec![KrpRpcMessage::DiagnosticLogsBundle {
+                                file_name,
+                                zip_base64,
+                                size_bytes,
+                                entries_count: bundle.entries_count,
+                                host_version: bundle.host_version,
+                                host_os: bundle.host_os,
+                                host_arch: bundle.host_arch,
+                                total_lines: bundle.total_lines,
+                                warn_error_count: bundle.warn_error_count,
+                            }]
+                        }
+                    }
+                    Ok(Err(message)) => {
+                        let code = if message == "remote_diag_export_unsupported" {
+                            "remote_diag_export_unsupported"
+                        } else {
+                            "diag_export_failed"
+                        };
+                        vec![KrpRpcMessage::Error {
+                            code: code.into(),
+                            message,
+                        }]
+                    }
+                    Err(e) => vec![KrpRpcMessage::Error {
+                        code: "internal".into(),
+                        message: e.to_string(),
+                    }],
+                }
             }
         }
         KrpRpcRequest::KrpExtension {
@@ -30481,6 +30760,7 @@ mod tests {
             &mut pending,
             &mut mic_en,
             &mut mic_tgt,
+            &mut None,
         )
         .await;
         (msgs, close, pending, authenticated)
@@ -30637,6 +30917,395 @@ mod tests {
         let _ = fs::remove_dir_all(&staging);
     }
 
+    #[tokio::test]
+    async fn same_account_totp_policy_matrix_and_no_reconnect_ticket() {
+        use ed25519_dalek::SigningKey;
+        use kuku_proto::{CLOUD_LEASE_TTL_MS, DeviceMeshLease, hex_encode};
+
+        struct SameAccTotpMock {
+            staging: PathBuf,
+            mode: kuku_proto::HostTotpMode,
+            require_for_same_account: bool,
+            authority_pub_hex: String,
+            vault: Arc<crate::host_totp::HostTotpVault>,
+        }
+        impl RemoteHostBackend for SameAccTotpMock {
+            fn host_identity(&self) -> (String, String, String) {
+                ("sa-totp-host".into(), "SameAccHost".into(), "macos".into())
+            }
+            fn trusted_cloud_authority_pubkey(&self) -> Option<String> {
+                Some(self.authority_pub_hex.clone())
+            }
+            fn bound_account_user_id(&self) -> Option<String> {
+                Some("user-same-totp".into())
+            }
+            fn requires_pin(&self) -> bool {
+                false
+            }
+            fn verify_pin(&self, _pin: Option<&str>) -> bool {
+                false
+            }
+            fn host_totp_mode(&self) -> kuku_proto::HostTotpMode {
+                self.mode
+            }
+            fn requires_totp_for_same_account(&self) -> bool {
+                self.require_for_same_account
+            }
+            fn verify_host_totp_channel_bound(
+                &self,
+                tid: &[u8; 32],
+                proof: &str,
+                allow_legacy_pin_proof: bool,
+            ) -> bool {
+                self.vault.verify_channel_bound_proof(
+                    tid,
+                    proof,
+                    allow_legacy_pin_proof,
+                    crate::host_totp::now_unix_secs(),
+                )
+            }
+            fn verify_and_consume_handoff_token(
+                &self,
+                token: &str,
+                _ctrl_pubkey_hex: Option<&str>,
+                _client_id: &str,
+            ) -> bool {
+                token == "valid-handoff"
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<kuku_proto::RemoteTargetSummary> {
+                Vec::new()
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Err("unsupported".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<kuku_proto::RemoteAppEntry>, String> {
+                Ok(Vec::new())
+            }
+            fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Err("unsupported".into())
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        async fn run_rpc_step(
+            backend: &Arc<dyn RemoteHostBackend>,
+            tid: &[u8; 32],
+            guard: &Arc<AuthBruteForceGuard>,
+            pending: &mut Option<PendingHandshakeAuth>,
+            authenticated: &mut bool,
+            req: &KrpRpcRequest,
+        ) -> (Vec<KrpRpcMessage>, bool) {
+            let mut auth_pk = None;
+            let mut auth_cid = None;
+            let mut auth_uid = None;
+            let mut auth_name = String::new();
+            let mut auth_plat = String::new();
+            let mut failed = 0u8;
+            let mut handoff = false;
+            let mut subscribed_target = None;
+            let mut accept_h264 = false;
+            let mut accept_hevc = false;
+            let mut accept_yuv444 = false;
+            let mut target_yuv444 = false;
+            let mut stream_fps = 30u32;
+            let mut frame_interval = Duration::from_millis(33);
+            let mut last_seq = 0u32;
+            let mut last_cursor = None;
+            let mut cadence = AdaptiveFrameCadence::new(Instant::now());
+            let mut next_frame_at = tokio::time::Instant::now();
+            let mut last_input_at = Instant::now();
+            let mut qos = VideoQosController::new();
+            let mut auto_clip = false;
+            let last_clip = Arc::new(Mutex::new(ClipboardSyncState::default()));
+            let mut uploads = HashMap::new();
+            let mut downloads = HashMap::new();
+            let (async_rpc_tx, _) = mpsc::unbounded_channel();
+            let (async_display_tx, _) = mpsc::unbounded_channel();
+            let display_res_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let display_res_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let mut next_term_num = 1u16;
+            let (pty_ev_tx, _) = mpsc::unbounded_channel();
+            let loopback_tunnels = Arc::new(Mutex::new(HashMap::new()));
+            let tcp_tunnels = HostSessionTcpTunnels::new();
+            let (ctrl_tx, _) = mpsc::unbounded_channel();
+            let mut term_verified = false;
+            let mut term_attempts = 0u8;
+            let mut active_input_target = None;
+            let mut explicit_input_target = None;
+            let mut extra_stream_slots = HashMap::new();
+            let stream_hub = SharedStreamHub::for_backend(backend);
+            let mut mic_en = false;
+            let mut mic_tgt = None;
+            let txt = serde_json::to_string(req).unwrap();
+            handle_rpc_text(
+                &txt,
+                true,
+                None,
+                "sid-sa-totp",
+                backend,
+                true,
+                false,
+                false,
+                Some(tid),
+                Some("127.0.0.1".parse().unwrap()),
+                guard,
+                None,
+                authenticated,
+                &mut auth_pk,
+                &mut auth_cid,
+                &mut auth_uid,
+                &mut handoff,
+                &mut auth_name,
+                &mut auth_plat,
+                &mut failed,
+                &mut subscribed_target,
+                &mut accept_h264,
+                &mut accept_hevc,
+                &mut accept_yuv444,
+                &mut target_yuv444,
+                &mut stream_fps,
+                &mut frame_interval,
+                &mut last_seq,
+                &mut last_cursor,
+                &mut cadence,
+                &mut next_frame_at,
+                &mut last_input_at,
+                &mut qos,
+                &mut auto_clip,
+                &last_clip,
+                &mut uploads,
+                &mut downloads,
+                &async_rpc_tx,
+                &async_display_tx,
+                &display_res_lock,
+                &display_res_seq,
+                &mut next_term_num,
+                &pty_ev_tx,
+                &loopback_tunnels,
+                &tcp_tunnels,
+                &ctrl_tx,
+                &mut term_verified,
+                &mut term_attempts,
+                &mut active_input_target,
+                &mut explicit_input_target,
+                &mut extra_stream_slots,
+                &stream_hub,
+                pending,
+                &mut mic_en,
+                &mut mic_tgt,
+                &mut None,
+            )
+            .await
+        }
+
+        let staging = std::env::temp_dir().join(format!(
+            "kuku-sa-totp-matrix-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&staging);
+        let auth_secret = [19u8; 32];
+        let auth_secret_hex = hex_encode(&auth_secret);
+        let auth_pub_hex =
+            hex_encode(&SigningKey::from_bytes(&auth_secret).verifying_key().to_bytes());
+        let now_ms = crate::cloud::now_epoch_ms();
+        let ctrl_kp = crate::e2ee::ControllerIdentityKeypair::generate_ephemeral();
+        let ctrl_pk = ctrl_kp.pubkey_hex();
+        let tid = [0x88u8; 32];
+        let ctrl_sig = ctrl_kp.sign_transcript(&tid, "ctrl-dev-sa");
+        let mut lease = DeviceMeshLease {
+            lease_id: "lease-sa-1".into(),
+            user_id: "user-same-totp".into(),
+            email: "me@kukuvm.com".into(),
+            device_id: "ctrl-dev-sa".into(),
+            node_kind: kuku_proto::RemoteNodeKind::MacOsDesktop,
+            apk_flavor: None,
+            display_name: "MyMac".into(),
+            os_platform: "macos".into(),
+            public_key_hex: ctrl_pk.clone(),
+            policy: EntitlementPolicy::pioneer_free(),
+            issued_at_ms: now_ms.saturating_sub(1_000),
+            expires_at_ms: now_ms + CLOUD_LEASE_TTL_MS,
+            signature_hex: String::new(),
+        };
+        lease.sign_with_secret_hex(&auth_secret_hex).unwrap();
+
+        let now = crate::host_totp::now_unix_secs();
+        let base_step = now / 30;
+        let vault = Arc::new(crate::host_totp::HostTotpVault::in_memory("sa-totp-host"));
+        let setup = vault.begin_setup("SameAccHost").unwrap();
+        let secret = crate::host_totp::base32_decode_nopad(&setup.secret_base32).unwrap();
+        let _rc = vault
+            .confirm_setup(&crate::host_totp::compute_totp_for_step(&secret, base_step - 1), now - 30)
+            .unwrap();
+
+        let make_hello = |interactive: bool, flags: u32, handoff: Option<String>| KrpRpcRequest::Hello {
+            client_id: "ctrl-dev-sa".into(),
+            client_name: "MyMac".into(),
+            client_platform: "macos".into(),
+            security_pin: None,
+            account_token: None,
+            account_user_id: Some("user-same-totp".into()),
+            pin_channel_binding_hex: None,
+            reconnect_ticket: None,
+            controller_pubkey_hex: Some(ctrl_pk.clone()),
+            controller_transcript_sig_hex: Some(ctrl_sig.clone()),
+            trust_this_device: Some(true),
+            account_lease: Some(Box::new(lease.clone())),
+            interactive_auth: interactive,
+            hello_flags: flags,
+            handoff_token: handoff,
+            preferred_direct_cipher: None,
+            expected_host_id: None,
+            totp_channel_binding_hex: None,
+        };
+        let guard = AuthBruteForceGuard::for_host_id(&format!(
+            "sa-totp-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+
+        // 1. Default off: same-account bypasses TOTP even when HostTotpMode is enabled.
+        let b_default: Arc<dyn RemoteHostBackend> = Arc::new(SameAccTotpMock {
+            staging: staging.clone(),
+            mode: kuku_proto::HostTotpMode::PasswordAndTotp,
+            require_for_same_account: false,
+            authority_pub_hex: auth_pub_hex.clone(),
+            vault: Arc::clone(&vault),
+        });
+        let (mut p, mut authed) = (None, false);
+        let (msgs, _close) =
+            run_rpc_step(&b_default, &tid, &guard, &mut p, &mut authed, &make_hello(true, 0, None)).await;
+        assert!(authed, "same-account must bypass TOTP when toggle is off");
+        assert!(matches!(msgs.first(), Some(KrpRpcMessage::Welcome { .. })));
+
+        // 2. HostTotpMode::Off ignores require_totp_for_same_account = true.
+        let b_off: Arc<dyn RemoteHostBackend> = Arc::new(SameAccTotpMock {
+            staging: staging.clone(),
+            mode: kuku_proto::HostTotpMode::Off,
+            require_for_same_account: true,
+            authority_pub_hex: auth_pub_hex.clone(),
+            vault: Arc::clone(&vault),
+        });
+        let (mut p, mut authed) = (None, false);
+        let (_msgs, _close) =
+            run_rpc_step(&b_off, &tid, &guard, &mut p, &mut authed, &make_hello(true, 0, None)).await;
+        assert!(authed, "HostTotpMode::Off must ignore require_totp_for_same_account");
+
+        // 3. Enabled + PasswordAndTotp: interactive enters AuthPending(TotpOnly), non-interactive rejects,
+        //    SubmitAuth succeeds with reconnect_ticket == None, and next Hello prompts again.
+        let b_strict: Arc<dyn RemoteHostBackend> = Arc::new(SameAccTotpMock {
+            staging: staging.clone(),
+            mode: kuku_proto::HostTotpMode::PasswordAndTotp,
+            require_for_same_account: true,
+            authority_pub_hex: auth_pub_hex.clone(),
+            vault: Arc::clone(&vault),
+        });
+        let (mut p_non, mut authed_non) = (None, false);
+        let (msgs_non, _) =
+            run_rpc_step(&b_strict, &tid, &guard, &mut p_non, &mut authed_non, &make_hello(false, 0, None)).await;
+        assert!(!authed_non);
+        assert!(matches!(
+            msgs_non.first(),
+            Some(KrpRpcMessage::Error { code, message })
+                if code == "host_totp_required" && message.starts_with("HOST_TOTP_REQUIRED:")
+        ));
+
+        let (mut p_int, mut authed_int) = (None, false);
+        let (msgs_int, _) =
+            run_rpc_step(&b_strict, &tid, &guard, &mut p_int, &mut authed_int, &make_hello(true, 0, None)).await;
+        assert!(!authed_int);
+        assert!(p_int.is_some());
+        assert!(matches!(
+            msgs_int.first(),
+            Some(KrpRpcMessage::AuthPending {
+                host_totp_mode: kuku_proto::HostTotpMode::TotpOnly,
+                ..
+            })
+        ));
+        let code_t = crate::host_totp::compute_totp_for_step(&secret, base_step);
+        let totp_proof = crate::e2ee::compute_host_totp_channel_binding(&tid, &code_t);
+        let (msgs_ok, _) = run_rpc_step(
+            &b_strict,
+            &tid,
+            &guard,
+            &mut p_int,
+            &mut authed_int,
+            &KrpRpcRequest::SubmitAuth {
+                pin_channel_binding_hex: String::new(),
+                trust_this_device: Some(true),
+                totp_channel_binding_hex: Some(totp_proof),
+            },
+        )
+        .await;
+        assert!(authed_int);
+        match msgs_ok.first() {
+            Some(KrpRpcMessage::Welcome {
+                reconnect_ticket,
+                trusted_device_enrolled,
+                ..
+            }) => {
+                assert!(
+                    reconnect_ticket.is_none(),
+                    "same-account 2FA must never issue a reconnect ticket"
+                );
+                assert!(
+                    !*trusted_device_enrolled,
+                    "same-account 2FA must never enroll a trusted controller"
+                );
+            }
+            other => panic!("expected Welcome, got {other:?}"),
+        }
+
+        // Next new connection still prompts for TOTP.
+        let (mut p_next, mut authed_next) = (None, false);
+        let (msgs_next, _) =
+            run_rpc_step(&b_strict, &tid, &guard, &mut p_next, &mut authed_next, &make_hello(true, 0, None)).await;
+        assert!(!authed_next);
+        assert!(matches!(
+            msgs_next.first(),
+            Some(KrpRpcMessage::AuthPending { .. })
+        ));
+
+        // 4. Mid-session seamless handoff still skips TOTP prompt.
+        let (mut p_ho, mut authed_ho) = (None, false);
+        let (_msgs_ho, _) = run_rpc_step(
+            &b_strict,
+            &tid,
+            &guard,
+            &mut p_ho,
+            &mut authed_ho,
+            &make_hello(true, kuku_proto::KRP_HELLO_FLAG_HANDOFF_RESUME, Some("valid-handoff".into())),
+        )
+        .await;
+        assert!(authed_ho, "verified handoff must bypass same-account TOTP prompt");
+
+        let _ = fs::remove_dir_all(&staging);
+    }
+
     #[test]
     fn high_rtt_pseudo_lan_reclassifies_and_zero_srtt_gates_fast_path() {
         let now = Instant::now();
@@ -30673,5 +31342,128 @@ mod tests {
         assert!(vpn_qos.target_bps <= 60_000_000.0);
         assert!(!vpn_qos.can_send(now, false));
         assert!(!vpn_qos.can_send(now, true));
+    }
+
+    #[test]
+    fn set_hybrid_gfx_reenable_and_dropped_micro_ext_clear_history_cache() {
+        use crate::gfx_hybrid::{
+            HybridGfxHostScheduler, KukuTileHistoryCache, decode_tile_patch_ext_payload_with_cache,
+        };
+        use kuku_gfx::PixelFormat;
+
+        let (w, h) = (64u32, 64u32);
+        let stride = (w as usize) * 4;
+        let make_frame = |salt: u8| -> Vec<u8> {
+            let mut buf = vec![0u8; stride * (h as usize)];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let off = y * stride + x * 4;
+                    buf[off] = (x as u8).wrapping_mul(3).wrapping_add(salt);
+                    buf[off + 1] = (y as u8).wrapping_mul(5).wrapping_add(salt);
+                    buf[off + 2] = ((x ^ y) as u8).wrapping_mul(7).wrapping_add(salt);
+                    buf[off + 3] = 255;
+                }
+            }
+            buf
+        };
+        let frame_a = make_frame(11);
+        let frame_b = make_frame(73);
+
+        let mut sched = HybridGfxHostScheduler::new(50, 48_000);
+        let (mut use_v2, mut use_hc) = (true, true);
+        sched.set_batch_v2_enabled(use_v2);
+        sched.set_history_cache_enabled(use_hc);
+
+        // Helper: commit a single idle batch and return its packet bytes.
+        let encode_and_commit = |s: &mut HybridGfxHostScheduler, frame: &[u8], seq: u32, t: u64| {
+            let _ = s.note_motion_video_frame(w, h, seq, t);
+            let pkt = s
+                .poll_idle_convergence_packed(0, w, h, PixelFormat::Rgba8, frame, seq, t + 200)
+                .expect("idle encode ok")
+                .expect("expected tile patch packet");
+            let ep = s.last_staged_idle_epoch().unwrap_or(0);
+            s.reconcile_staged_idle_batch(ep);
+            pkt
+        };
+
+        // Warm host history with frame A and frame B.
+        let _ = encode_and_commit(&mut sched, &frame_a, 1, 100);
+        let _ = encode_and_commit(&mut sched, &frame_b, 2, 600);
+
+        // Re-encoding frame A while history is warm emits a compact HistoryCacheRef that fails
+        // against an empty client cache (proving the hazard exists before clearing).
+        let pkt_cached = encode_and_commit(&mut sched, &frame_a, 3, 1_100);
+        let ext_cached = u16::from_le_bytes([pkt_cached[2], pkt_cached[3]]);
+        let mut empty_cache_before = KukuTileHistoryCache::new();
+        assert!(
+            decode_tile_patch_ext_payload_with_cache(
+                ext_cached,
+                &pkt_cached[8..],
+                Some(&mut empty_cache_before),
+            )
+            .is_err(),
+            "warm host history should emit a HistoryCacheRef requiring client cache hit"
+        );
+
+        // Re-enable SetHybridGfxMode with IDENTICAL (true, true) flags: must unconditionally clear.
+        reconfigure_hybrid_gfx_negotiation(
+            &mut sched,
+            &mut use_v2,
+            &mut use_hc,
+            Some(true),
+            Some(true),
+        );
+        assert!(use_v2 && use_hc);
+        let pkt_after_reenable = encode_and_commit(&mut sched, &frame_a, 4, 1_600);
+        let ext_after_reenable =
+            u16::from_le_bytes([pkt_after_reenable[2], pkt_after_reenable[3]]);
+        let mut fresh_client_cache = KukuTileHistoryCache::new();
+        decode_tile_patch_ext_payload_with_cache(
+            ext_after_reenable,
+            &pkt_after_reenable[8..],
+            Some(&mut fresh_client_cache),
+        )
+        .expect("re-enabled SetHybridGfxMode must clear host history so empty client cache decodes");
+
+        // Warm history again, then simulate a dropped video frame carrying native_micro_ext.
+        let _ = encode_and_commit(&mut sched, &frame_b, 5, 2_100);
+        clear_history_cache_if_micro_ext_dropped(&mut sched, false);
+        clear_history_cache_if_micro_ext_dropped(&mut sched, true);
+        let pkt_after_drop = encode_and_commit(&mut sched, &frame_a, 6, 2_600);
+        let ext_after_drop = u16::from_le_bytes([pkt_after_drop[2], pkt_after_drop[3]]);
+        let mut fresh_cache_after_drop = KukuTileHistoryCache::new();
+        decode_tile_patch_ext_payload_with_cache(
+            ext_after_drop,
+            &pkt_after_drop[8..],
+            Some(&mut fresh_cache_after_drop),
+        )
+        .expect("dropped native_micro_ext must clear host history so empty client cache decodes");
+    }
+
+    #[test]
+    fn remote_diag_export_helpers_gate_crash_reports_rate_limit_and_scope() {
+        assert!(effective_include_crash_reports(true, true));
+        assert!(!effective_include_crash_reports(true, false));
+        assert!(!effective_include_crash_reports(false, true));
+        assert!(!effective_include_crash_reports(false, false));
+
+        let t0 = Instant::now();
+        assert!(!is_diag_export_rate_limited(None, t0));
+        assert!(is_diag_export_rate_limited(Some(t0), t0));
+        assert!(is_diag_export_rate_limited(
+            Some(t0),
+            t0 + Duration::from_secs(4)
+        ));
+        assert!(!is_diag_export_rate_limited(
+            Some(t0),
+            t0 + REMOTE_DIAG_EXPORT_MIN_INTERVAL
+        ));
+
+        assert_eq!(
+            required_scope_for_rpc(&KrpRpcRequest::ExportDiagnosticLogs {
+                include_crash_reports: true
+            }),
+            Some("desktop_control")
+        );
     }
 }

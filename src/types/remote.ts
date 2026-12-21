@@ -1275,6 +1275,7 @@ export interface AgentHostStatusView {
   host_totp_recovery_codes_remaining?: number;
   require_totp_for_trusted?: boolean;
   require_totp_even_with_piv?: boolean;
+  require_totp_for_same_account?: boolean;
   allow_host_hybrid_gfx?: boolean;
   allow_port_mapping?: boolean;
   port_mapping_scope?: string;
@@ -1450,6 +1451,10 @@ export interface ExportedDiagnosticZip {
   file_name: string;
   size_bytes: number;
   entries_count: number;
+  host_id?: string;
+  host_version?: string;
+  host_os?: string;
+  host_arch?: string;
 }
 
 export interface CloudFeedbackSubmitRequest {
@@ -1614,6 +1619,7 @@ export interface HostTotpStatusView {
   recovery_codes_remaining: number;
   require_totp_for_trusted: boolean;
   require_totp_even_with_piv: boolean;
+  require_totp_for_same_account?: boolean;
 }
 
 export interface HostTotpSetupView {
@@ -2031,4 +2037,15 @@ export interface WallThumbnailCaptureResult {
   unchanged: boolean;
   data_url?: string | null;
   dhash_hex?: string | null;
+}
+
+export interface KeepAwakeStatus {
+  supported: boolean;
+  enabled: boolean;
+  active: boolean;
+  prevent_lid_sleep: boolean;
+  lid_sleep_supported: boolean;
+  platform: string;
+  method: string;
+  detail: string;
 }

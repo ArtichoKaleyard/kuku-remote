@@ -26,6 +26,82 @@ use crate::state::{LiteMsg, LiteUiPort};
 use crate::video_decoder::{RemoteVideoBuffer, SoftwareVideoDecoder};
 
 static LAST_INPUT_ERR_DIAG_MS: AtomicU64 = AtomicU64::new(0);
+static PENDING_HOST_LOGS_EXPORT_RESULT: std::sync::Mutex<
+    Option<Result<kuku_remote_backend::ops::ExportedDiagnosticZip, String>>,
+> = std::sync::Mutex::new(None);
+
+/// Starts an asynchronous remote-host diagnostic log `.zip` export on Lite's Tokio runtime.
+/// Returns `false` if another export is already in flight.
+pub fn spawn_export_remote_host_logs(
+    state: &mut crate::state::LiteAppState,
+    host_id: String,
+) -> bool {
+    if state.is_busy("export_host_logs") {
+        return false;
+    }
+    state.set_busy("export_host_logs", true);
+    let backend = Arc::clone(&state.backend);
+    let ui_port = Arc::clone(&state.ui_port);
+    state.rt.spawn(async move {
+        struct ExportGuard {
+            ui_port: Arc<LiteUiPort>,
+            finished: bool,
+        }
+        impl Drop for ExportGuard {
+            fn drop(&mut self) {
+                if !self.finished {
+                    if let Ok(mut slot) = PENDING_HOST_LOGS_EXPORT_RESULT.lock() {
+                        *slot = Some(Err(
+                            "Remote host log export task terminated unexpectedly".to_owned(),
+                        ));
+                    }
+                    self.ui_port.wake();
+                }
+            }
+        }
+        let mut guard = ExportGuard {
+            ui_port: Arc::clone(&ui_port),
+            finished: false,
+        };
+        let res = kuku_remote_backend::ops::export_remote_host_diagnostic_logs_zip(
+            &backend,
+            &host_id,
+            true,
+        )
+        .await;
+        if let Ok(mut slot) = PENDING_HOST_LOGS_EXPORT_RESULT.lock() {
+            *slot = Some(res);
+        }
+        guard.finished = true;
+        ui_port.wake();
+    });
+    true
+}
+
+/// Drains any completed remote-host log export result, clears the busy flag, and emits a toast.
+pub fn drain_host_logs_export_result(state: &mut crate::state::LiteAppState) {
+    let res = PENDING_HOST_LOGS_EXPORT_RESULT
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    let Some(res) = res else {
+        return;
+    };
+    state.set_busy("export_host_logs", false);
+    match res {
+        Ok(exported) => state.toast(
+            format!(
+                "{}: {}",
+                state
+                    .lang
+                    .pick("被控端日志包已导出", "Host logs exported"),
+                exported.zip_path
+            ),
+            false,
+        ),
+        Err(err) => state.toast(err, true),
+    }
+}
 
 pub fn session_supports_mic_uplink(session: &ActiveRemoteSession) -> bool {
     session
@@ -195,6 +271,8 @@ pub struct ActiveRemoteSession {
     pub quality_preset: StreamQualityPreset,
     pub max_fps: u32,
     pub scale_mode: ScaleMode,
+    pub manual_rotation_deg: u16,
+    pub last_frame_landscape: Option<bool>,
     pub yuv444_enabled: bool,
     pub live_yuv444: bool,
     pub data_saver: bool,
@@ -224,6 +302,8 @@ pub struct ActiveRemoteSession {
     pub last_click_local_pos: Option<(f32, f32)>,
     pub last_input_ack_gen: u64,
     pub last_input_reject_note: Option<String>,
+    pub rotated_frame_cache:
+        Option<(u64, u16, std::sync::Weak<Vec<u8>>, crate::video_decoder::SharedVideoFrame)>,
 }
 
 pub fn default_use_local_ime_for_host_platform(platform: &str) -> bool {
@@ -253,6 +333,21 @@ impl ActiveRemoteSession {
                 TransportPathKind::SelfHostedRelay => "Self-Hosted Relay",
             }
         }
+    }
+
+    pub fn cycle_manual_rotation(&mut self) {
+        self.manual_rotation_deg = cycle_rotation_deg(self.manual_rotation_deg);
+    }
+
+    /// Tracks incoming stream orientation and resets manual rotation whenever the
+    /// host flips between landscape and portrait so automatic rotation never double-rotates.
+    pub fn sync_frame_orientation(&mut self, frame_w: u32, frame_h: u32) -> bool {
+        update_frame_orientation_state(
+            &mut self.last_frame_landscape,
+            &mut self.manual_rotation_deg,
+            frame_w,
+            frame_h,
+        )
     }
 
     pub fn shutdown(&self) {
@@ -1159,6 +1254,8 @@ async fn setup_session_after_connect(
         quality_preset,
         max_fps,
         scale_mode,
+        manual_rotation_deg: 0,
+        last_frame_landscape: None,
         yuv444_enabled,
         live_yuv444: false,
         data_saver,
@@ -1188,6 +1285,7 @@ async fn setup_session_after_connect(
         last_click_local_pos: None,
         last_input_ack_gen: 0,
         last_input_reject_note: None,
+        rotated_frame_cache: None,
     };
 
     spawn_video_pump(&session, stop_rx, ui_port, tx);
@@ -1727,6 +1825,76 @@ fn spawn_video_pump(
     });
 }
 
+/// Normalizes a manual rotation angle to one of `0 | 90 | 180 | 270`.
+pub fn normalize_rotation_deg(deg: u16) -> u16 {
+    match deg % 360 {
+        90 => 90,
+        180 => 180,
+        270 => 270,
+        _ => 0,
+    }
+}
+
+/// Cycles manual clockwise rotation in `0 -> 90 -> 180 -> 270 -> 0` steps.
+pub fn cycle_rotation_deg(deg: u16) -> u16 {
+    match normalize_rotation_deg(deg) {
+        0 => 90,
+        90 => 180,
+        180 => 270,
+        _ => 0,
+    }
+}
+
+/// Combines video buffer revision and manual rotation into a single cache/repaint key.
+pub fn video_paint_revision(video_rev: u64, manual_rotation_deg: u16) -> u64 {
+    let slot = u64::from((normalize_rotation_deg(manual_rotation_deg) / 90) & 3);
+    video_rev.wrapping_mul(4).wrapping_add(slot)
+}
+
+/// Updates tracked stream orientation and resets `manual_rotation_deg` to `0`
+/// when incoming frames flip between landscape and portrait.
+/// Returns `true` if a non-zero manual rotation was reset.
+pub fn update_frame_orientation_state(
+    last_frame_landscape: &mut Option<bool>,
+    manual_rotation_deg: &mut u16,
+    frame_w: u32,
+    frame_h: u32,
+) -> bool {
+    if frame_w == 0 || frame_h == 0 || frame_w == frame_h {
+        return false;
+    }
+    let is_landscape = frame_w > frame_h;
+    let flipped = last_frame_landscape.is_some_and(|prev| prev != is_landscape);
+    *last_frame_landscape = Some(is_landscape);
+    if flipped && normalize_rotation_deg(*manual_rotation_deg) != 0 {
+        *manual_rotation_deg = 0;
+        return true;
+    }
+    false
+}
+
+/// Inverse-maps normalized displayed coordinates `(u, v)` back to source frame coordinates
+/// under clockwise manual display rotation (`0 | 90 | 180 | 270`).
+pub fn inverse_rotate_norm_coords(u: f32, v: f32, manual_rotation_deg: u16) -> (f32, f32) {
+    match normalize_rotation_deg(manual_rotation_deg) {
+        90 => (v, 1.0 - u),
+        180 => (1.0 - u, 1.0 - v),
+        270 => (1.0 - v, u),
+        _ => (u, v),
+    }
+}
+
+/// Inverse-rotates wheel scroll deltas `(dx, dy)` back to source frame coordinates
+/// under clockwise manual display rotation (`0 | 90 | 180 | 270`).
+pub fn inverse_rotate_wheel_delta(dx: f32, dy: f32, manual_rotation_deg: u16) -> (f32, f32) {
+    match normalize_rotation_deg(manual_rotation_deg) {
+        90 => (dy, -dx),
+        180 => (-dx, -dy),
+        270 => (-dy, dx),
+        _ => (dx, dy),
+    }
+}
+
 /// Computes the exact letterboxed destination rectangle inside `viewport` used by BOTH
 /// `App::paint` blitting and pointer coordinate mapping so cursor alignment stays pixel-accurate.
 pub fn compute_video_dst_rect(
@@ -1734,12 +1902,19 @@ pub fn compute_video_dst_rect(
     frame_w: u32,
     frame_h: u32,
     scale_mode: ScaleMode,
+    manual_rotation_deg: u16,
 ) -> Rect {
     if viewport.w <= 1.0 || viewport.h <= 1.0 || frame_w == 0 || frame_h == 0 {
         return viewport;
     }
-    let fw = frame_w as f32;
-    let fh = frame_h as f32;
+    let rot = normalize_rotation_deg(manual_rotation_deg);
+    let (eff_w, eff_h) = if rot == 90 || rot == 270 {
+        (frame_h, frame_w)
+    } else {
+        (frame_w, frame_h)
+    };
+    let fw = eff_w as f32;
+    let fh = eff_h as f32;
     let (draw_w, draw_h) = match scale_mode {
         ScaleMode::OneToOne if fw <= viewport.w && fh <= viewport.h => (fw, fh),
         ScaleMode::Fit | ScaleMode::OneToOne => {
@@ -1771,6 +1946,7 @@ pub fn compute_remote_pointer_actions(
     middle_pressed: bool,
     middle_released: bool,
     middle_down: bool,
+    manual_rotation_deg: u16,
     prev_buttons: &mut u8,
     prev_norm: &mut Option<(i32, i32)>,
 ) -> Vec<PointerAction> {
@@ -1782,8 +1958,9 @@ pub fn compute_remote_pointer_actions(
     {
         let u = ((px - dst.x) / dst.w).clamp(0.0, 1.0);
         let v = ((py - dst.y) / dst.h).clamp(0.0, 1.0);
-        let nx = (u * 65_535.0).round() as i32;
-        let ny = (v * 65_535.0).round() as i32;
+        let (src_u, src_v) = inverse_rotate_norm_coords(u, v, manual_rotation_deg);
+        let nx = (src_u.clamp(0.0, 1.0) * 65_535.0).round() as i32;
+        let ny = (src_v.clamp(0.0, 1.0) * 65_535.0).round() as i32;
 
         let mut buttons = 0u8;
         if down {
@@ -1900,8 +2077,17 @@ pub fn handle_remote_input(
     }
 
     let latest = session.video_buf.latest();
+    if let Some(ref f) = latest {
+        session.sync_frame_orientation(f.width, f.height);
+    }
     let dst = match latest {
-        Some(ref f) => compute_video_dst_rect(viewport, f.width, f.height, session.scale_mode),
+        Some(ref f) => compute_video_dst_rect(
+            viewport,
+            f.width,
+            f.height,
+            session.scale_mode,
+            session.manual_rotation_deg,
+        ),
         None => viewport,
     };
 
@@ -1958,6 +2144,7 @@ pub fn handle_remote_input(
         input.middle_pressed,
         input.middle_released,
         input.middle_down,
+        session.manual_rotation_deg,
         prev_buttons,
         prev_norm,
     );
@@ -1989,9 +2176,11 @@ pub fn handle_remote_input(
     if pointer_active
         && let Some((line_units, dx, dy)) =
             compute_remote_wheel_scroll(input.scroll_x, input.scroll, input.scroll_notches)
-        && let Err(err) = session.client.send_wheel_scroll(line_units, dx, dy)
     {
-        record_input_send_error_throttled("send_wheel_scroll", &err);
+        let (dx, dy) = inverse_rotate_wheel_delta(dx, dy, session.manual_rotation_deg);
+        if let Err(err) = session.client.send_wheel_scroll(line_units, dx, dy) {
+            record_input_send_error_throttled("send_wheel_scroll", &err);
+        }
     }
 
     if !area.focused() {
@@ -2615,6 +2804,7 @@ mod tests {
             false,
             false,
             false,
+            0,
             &mut prev_buttons,
             &mut prev_norm,
         );
@@ -2647,6 +2837,7 @@ mod tests {
             true,
             true,
             false,
+            0,
             &mut prev_buttons,
             &mut prev_norm,
         );
@@ -2678,6 +2869,7 @@ mod tests {
             false,
             false,
             false,
+            0,
             &mut prev_buttons,
             &mut prev_norm,
         );
@@ -2716,6 +2908,7 @@ mod tests {
             false,
             false,
             false,
+            0,
             &mut prev_buttons,
             &mut prev_norm,
         );
@@ -2735,6 +2928,7 @@ mod tests {
             false,
             false,
             false,
+            0,
             &mut prev_buttons,
             &mut prev_norm,
         );
@@ -2760,6 +2954,7 @@ mod tests {
             false,
             false,
             false,
+            0,
             &mut prev_buttons,
             &mut prev_norm,
         );
@@ -2830,6 +3025,137 @@ mod tests {
     }
 
     #[test]
+    fn manual_rotation_cycles_and_auto_resets_on_orientation_flip() {
+        let mut deg = 0u16;
+        deg = cycle_rotation_deg(deg);
+        assert_eq!(deg, 90);
+        deg = cycle_rotation_deg(deg);
+        assert_eq!(deg, 180);
+        deg = cycle_rotation_deg(deg);
+        assert_eq!(deg, 270);
+        deg = cycle_rotation_deg(deg);
+        assert_eq!(deg, 0);
+
+        let mut last_landscape = None;
+        let mut manual_deg = 90u16;
+        // First portrait frame establishes orientation without resetting.
+        assert!(!update_frame_orientation_state(
+            &mut last_landscape,
+            &mut manual_deg,
+            1080,
+            1920,
+        ));
+        assert_eq!(last_landscape, Some(false));
+        assert_eq!(manual_deg, 90);
+
+        // Same orientation keeps manual rotation.
+        assert!(!update_frame_orientation_state(
+            &mut last_landscape,
+            &mut manual_deg,
+            720,
+            1280,
+        ));
+        assert_eq!(manual_deg, 90);
+
+        // Square frame does not flip orientation.
+        assert!(!update_frame_orientation_state(
+            &mut last_landscape,
+            &mut manual_deg,
+            1000,
+            1000,
+        ));
+        assert_eq!(last_landscape, Some(false));
+        assert_eq!(manual_deg, 90);
+
+        // Flip to landscape auto-resets manual rotation to 0.
+        assert!(update_frame_orientation_state(
+            &mut last_landscape,
+            &mut manual_deg,
+            1920,
+            1080,
+        ));
+        assert_eq!(last_landscape, Some(true));
+        assert_eq!(manual_deg, 0);
+
+        // Flip back to portrait with 180° set also auto-resets.
+        manual_deg = 180;
+        assert!(update_frame_orientation_state(
+            &mut last_landscape,
+            &mut manual_deg,
+            1080,
+            1920,
+        ));
+        assert_eq!(last_landscape, Some(false));
+        assert_eq!(manual_deg, 0);
+    }
+
+    #[test]
+    fn compute_video_dst_rect_swaps_aspect_for_90_and_270() {
+        let viewport = Rect::new(0.0, 0.0, 1000.0, 1000.0);
+        // Source frame is portrait 500x1000.
+        let r0 = compute_video_dst_rect(viewport, 500, 1000, ScaleMode::Fit, 0);
+        let r90 = compute_video_dst_rect(viewport, 500, 1000, ScaleMode::Fit, 90);
+        let r180 = compute_video_dst_rect(viewport, 500, 1000, ScaleMode::Fit, 180);
+        let r270 = compute_video_dst_rect(viewport, 500, 1000, ScaleMode::Fit, 270);
+
+        assert!((r0.w - 500.0).abs() < 0.1 && (r0.h - 1000.0).abs() < 0.1);
+        assert!((r90.w - 1000.0).abs() < 0.1 && (r90.h - 500.0).abs() < 0.1);
+        assert!((r180.w - 500.0).abs() < 0.1 && (r180.h - 1000.0).abs() < 0.1);
+        assert!((r270.w - 1000.0).abs() < 0.1 && (r270.h - 500.0).abs() < 0.1);
+
+        // OneToOne inside a larger viewport also swaps draw dimensions for 90°/270°.
+        let big_vp = Rect::new(0.0, 0.0, 1600.0, 1200.0);
+        let one0 = compute_video_dst_rect(big_vp, 400, 800, ScaleMode::OneToOne, 0);
+        let one90 = compute_video_dst_rect(big_vp, 400, 800, ScaleMode::OneToOne, 90);
+        assert!((one0.w - 400.0).abs() < 0.1 && (one0.h - 800.0).abs() < 0.1);
+        assert!((one90.w - 800.0).abs() < 0.1 && (one90.h - 400.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn compute_remote_pointer_actions_and_wheel_inverse_map_rotation() {
+        let dst = Rect::new(0.0, 0.0, 1000.0, 1000.0);
+        let px = 200.0; // u = 0.2
+        let py = 700.0; // v = 0.7
+
+        let expected = [
+            (0u16, 0.2f32, 0.7f32),
+            (90, 0.7, 0.8),
+            (180, 0.8, 0.3),
+            (270, 0.3, 0.2),
+        ];
+        for (deg, eu, ev) in expected {
+            let mut prev_buttons = 0u8;
+            let mut prev_norm = None;
+            let acts = compute_remote_pointer_actions(
+                true,
+                Some((px, py)),
+                dst,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                deg,
+                &mut prev_buttons,
+                &mut prev_norm,
+            );
+            assert_eq!(acts.len(), 1, "deg={deg}");
+            let exp_nx = (eu * 65_535.0).round() as i32;
+            let exp_ny = (ev * 65_535.0).round() as i32;
+            assert!((acts[0].nx - exp_nx).abs() <= 1, "deg={deg} nx={}", acts[0].nx);
+            assert!((acts[0].ny - exp_ny).abs() <= 1, "deg={deg} ny={}", acts[0].ny);
+        }
+
+        // Wheel deltas follow the same inverse rotation Jacobian.
+        assert_eq!(inverse_rotate_wheel_delta(10.0, -25.0, 0), (10.0, -25.0));
+        assert_eq!(inverse_rotate_wheel_delta(10.0, -25.0, 90), (-25.0, -10.0));
+        assert_eq!(inverse_rotate_wheel_delta(10.0, -25.0, 180), (-10.0, 25.0));
+        assert_eq!(inverse_rotate_wheel_delta(10.0, -25.0, 270), (25.0, 10.0));
+    }
+
+    #[test]
     fn cpui_offscreen_button_and_custom_area_receive_clicks() {
         struct Harness {
             button_clicks: u32,
@@ -2871,6 +3197,7 @@ mod tests {
                         input.middle_pressed,
                         input.middle_released,
                         input.middle_down,
+                        0,
                         &mut self.prev_buttons,
                         &mut self.prev_norm,
                     );

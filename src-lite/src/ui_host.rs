@@ -1002,6 +1002,18 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         let mut totp_policy_changed = false;
                         if ui
                             .switch(
+                                &mut state.host_totp_require_same_account_toggle,
+                                lang.pick(
+                                    "同账号设备每次连接也需校验验证器",
+                                    "Require TOTP on every same-account connection",
+                                ),
+                            )
+                            .changed()
+                        {
+                            totp_policy_changed = true;
+                        }
+                        if ui
+                            .switch(
                                 &mut state.host_totp_require_trusted_toggle,
                                 lang.pick(
                                     "已信任设备每次连接也需校验验证器",
@@ -1027,10 +1039,11 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         if totp_policy_changed {
                             let req_tr = Some(state.host_totp_require_trusted_toggle);
                             let req_pv = Some(state.host_totp_require_piv_toggle);
+                            let req_sa = Some(state.host_totp_require_same_account_toggle);
                             let b = Arc::clone(&backend);
                             state.spawn_backend(async move {
                                 LiteMsg::HostTotpPolicy(ops::set_host_totp_policy(
-                                    None, req_tr, req_pv, &b,
+                                    None, req_tr, req_pv, req_sa, &b,
                                 ))
                             });
                         }
@@ -1054,6 +1067,7 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                     state.spawn_backend(async move {
                                         LiteMsg::HostTotpPolicy(ops::set_host_totp_policy(
                                             Some(mode),
+                                            None,
                                             None,
                                             None,
                                             &b,

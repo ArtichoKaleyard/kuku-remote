@@ -8027,6 +8027,84 @@ impl KrpRemoteClient {
         }
     }
 
+    /// Requests the controlled host to export its redacted diagnostic logs (+ optional crash reports)
+    /// as a bounded `.zip` archive (`#82`).
+    pub async fn export_remote_diagnostic_logs(
+        &self,
+        include_crash_reports: bool,
+    ) -> Result<crate::server::RemoteDiagLogsBundle, String> {
+        let reply = match self
+            .call_rpc(
+                KrpRpcRequest::ExportDiagnosticLogs {
+                    include_crash_reports,
+                },
+                20,
+            )
+            .await
+        {
+            Ok(msg) => msg,
+            Err(err) => {
+                let lower = err.to_ascii_lowercase();
+                if lower.contains("bad_request") && lower.contains("unknown variant") {
+                    return Err(
+                        "remote_diag_export_unsupported: remote host version does not support remote diagnostic log export"
+                            .to_owned(),
+                    );
+                }
+                return Err(err);
+            }
+        };
+
+        match reply {
+            KrpRpcMessage::DiagnosticLogsBundle {
+                file_name,
+                zip_base64,
+                size_bytes: _,
+                entries_count,
+                host_version,
+                host_os,
+                host_arch,
+                total_lines,
+                warn_error_count,
+            } => {
+                if zip_base64.len() > kuku_proto::MAX_REMOTE_DIAG_ZIP_BASE64_LEN {
+                    return Err(format!(
+                        "diag_export_too_large: base64 payload exceeds {} chars",
+                        kuku_proto::MAX_REMOTE_DIAG_ZIP_BASE64_LEN
+                    ));
+                }
+                let zip_bytes = base64_decode(&zip_base64).ok_or_else(|| {
+                    "diag_export_invalid_base64: failed to decode diagnostic zip payload".to_owned()
+                })?;
+                if zip_bytes.len() > kuku_proto::MAX_REMOTE_DIAG_ZIP_BYTES {
+                    return Err(format!(
+                        "diag_export_too_large: decoded archive exceeds {} bytes",
+                        kuku_proto::MAX_REMOTE_DIAG_ZIP_BYTES
+                    ));
+                }
+                if !zip_bytes.starts_with(b"PK\x03\x04") {
+                    return Err(
+                        "diag_export_invalid_zip: decoded archive does not start with PK\\x03\\x04"
+                            .to_owned(),
+                    );
+                }
+                let safe_name = kuku_proto::sanitize_remote_diag_zip_file_name(&file_name);
+                Ok(crate::server::RemoteDiagLogsBundle {
+                    file_name: safe_name,
+                    zip_bytes,
+                    entries_count,
+                    host_version,
+                    host_os,
+                    host_arch,
+                    total_lines,
+                    warn_error_count,
+                })
+            }
+            KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!("unexpected ExportDiagnosticLogs reply: {other:?}")),
+        }
+    }
+
     pub async fn set_lock_on_disconnect(&self, enabled: bool) -> Result<(), String> {
         match self
             .call_rpc(KrpRpcRequest::SetLockOnDisconnect { enabled }, 5)

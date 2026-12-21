@@ -3743,6 +3743,7 @@ pub fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusVie
             host_totp_recovery_codes_remaining: 0,
             require_totp_for_trusted: false,
             require_totp_even_with_piv: false,
+            require_totp_for_same_account: false,
             allow_host_hybrid_gfx: kuku_remote::gfx_hybrid::host_allows_hybrid_gfx(),
         }
     }
@@ -3834,6 +3835,7 @@ pub fn set_host_totp_policy(
     mode: Option<kuku_proto::HostTotpMode>,
     require_totp_for_trusted: Option<bool>,
     require_totp_even_with_piv: Option<bool>,
+    require_totp_for_same_account: Option<bool>,
     state: &RemoteAppState,
 ) -> Result<crate::HostTotpStatusView, String> {
     #[cfg(feature = "role-agent")]
@@ -3842,11 +3844,18 @@ pub fn set_host_totp_policy(
             mode,
             require_totp_for_trusted,
             require_totp_even_with_piv,
+            require_totp_for_same_account,
         )
     }
     #[cfg(not(feature = "role-agent"))]
     {
-        let _ = (mode, require_totp_for_trusted, require_totp_even_with_piv, state);
+        let _ = (
+            mode,
+            require_totp_for_trusted,
+            require_totp_even_with_piv,
+            require_totp_for_same_account,
+            state,
+        );
         Err("当前安装包为纯主控端，不支持配置本机被控验证器".into())
     }
 }
@@ -4564,6 +4573,7 @@ pub fn stop_all_agent_sessions_inner(
             host_totp_recovery_codes_remaining: 0,
             require_totp_for_trusted: false,
             require_totp_even_with_piv: false,
+            require_totp_for_same_account: false,
             allow_host_hybrid_gfx: kuku_remote::gfx_hybrid::host_allows_hybrid_gfx(),
         }
     }
@@ -5099,6 +5109,28 @@ pub async fn get_macos_prelogin_status() -> Result<crate::autostart::MacosPrelog
     tokio::task::spawn_blocking(crate::autostart::get_macos_prelogin_status)
         .await
         .map_err(|e| e.to_string())
+}
+
+pub async fn get_keep_awake_status(
+    state: &RemoteAppState,
+) -> Result<crate::keep_awake::KeepAwakeStatus, String> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || crate::keep_awake::get_status(&data_dir))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+pub async fn set_keep_awake_preferences(
+    state: &RemoteAppState,
+    enabled: Option<bool>,
+    prevent_lid_sleep: Option<bool>,
+) -> Result<crate::keep_awake::KeepAwakeStatus, String> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::keep_awake::set_preferences(&data_dir, enabled, prevent_lid_sleep)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 pub async fn install_macos_prelogin_service(
@@ -7182,6 +7214,315 @@ pub struct ExportedDiagnosticZip {
     pub file_name: String,
     pub size_bytes: u64,
     pub entries_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_os: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_arch: Option<String>,
+}
+
+/// In-memory redacted diagnostic `.zip` bundle shared by local & remote host exports (`#74`, `#82`).
+#[cfg_attr(not(feature = "role-agent"), allow(dead_code))]
+pub(crate) struct BuiltDiagZip {
+    pub file_name: String,
+    pub zip_bytes: Vec<u8>,
+    pub entries_count: u32,
+    pub total_lines: u32,
+    pub warn_error_count: u32,
+    pub host_version: String,
+    pub host_os: String,
+    pub host_arch: String,
+}
+
+const DIAG_DISK_TAIL_MAX_BYTES: usize = 128 * 1024;
+const FORBIDDEN_DIAG_FILE_NAMES: &[&str] = &[
+    "host_security.json",
+    "trusted_controllers.json",
+    "host_totp.enc",
+    "security_audit.log",
+];
+
+fn read_diag_disk_tail_scrubbed(data_dir: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let path = data_dir.join("diagnostics").join("kuku-diag.log");
+    let mut file = std::fs::File::open(&path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let read_start = len.saturating_sub(max_bytes as u64);
+    if read_start > 0 {
+        file.seek(SeekFrom::Start(read_start)).ok()?;
+    }
+    let to_read = usize::try_from(len.saturating_sub(read_start)).unwrap_or(max_bytes);
+    let mut buf = Vec::with_capacity(to_read);
+    file.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
+    let lossy = String::from_utf8_lossy(&buf);
+    let aligned = if read_start > 0 {
+        lossy.find('\n').map_or(lossy.as_ref(), |i| &lossy[i + 1..])
+    } else {
+        lossy.as_ref()
+    };
+    let scrubbed = kuku_proto::scrub_diagnostic_upload_text(aligned);
+    if scrubbed.trim().is_empty() {
+        None
+    } else {
+        Some(scrubbed)
+    }
+}
+
+fn trim_utf8_tail_to_half(bytes: &mut Vec<u8>) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let half = bytes.len() / 2;
+    if half == 0 {
+        bytes.clear();
+        return true;
+    }
+    let mut drop_prefix = bytes.len() - half;
+    while drop_prefix < bytes.len() && (bytes[drop_prefix] & 0b1100_0000) == 0b1000_0000 {
+        drop_prefix += 1;
+    }
+    if let Some(rel_nl) = bytes[drop_prefix..].iter().position(|&b| b == b'\n')
+        && drop_prefix + rel_nl + 1 < bytes.len()
+    {
+        drop_prefix += rel_nl + 1;
+    }
+    bytes.drain(..drop_prefix);
+    true
+}
+
+fn is_forbidden_diag_file_name(name: &str) -> bool {
+    FORBIDDEN_DIAG_FILE_NAMES
+        .iter()
+        .any(|&f| name.eq_ignore_ascii_case(f))
+}
+
+fn build_zip_from_owned_entries(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
+    let entry_refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+    build_deflate_zip_bytes(&entry_refs)
+}
+
+/// Builds a redacted `.zip` bundle from in-memory diagnostic logs, an optional scrubbed on-disk
+/// `kuku-diag.log` tail (~128 KiB), environment metadata, and (optionally) up to 3 latest crash
+/// reports. Guarantees output size `<= kuku_proto::MAX_REMOTE_DIAG_ZIP_BYTES` (`#74`, `#82`).
+pub(crate) fn build_diagnostic_logs_zip_bytes(
+    data_dir: &Path,
+    extra_env_json: Option<&str>,
+    include_crash_reports: bool,
+) -> Result<BuiltDiagZip, String> {
+    let diag_snap = kuku_proto::get_diagnostic_log_snapshot(2500, false, true);
+    let warn_snap = kuku_proto::get_diagnostic_log_snapshot(1000, true, true);
+    let diag_text = kuku_proto::scrub_diagnostic_upload_text(&diag_snap.log_text);
+    let warn_text = kuku_proto::scrub_diagnostic_upload_text(&warn_snap.log_text);
+
+    let now_ms = kuku_remote::now_epoch_ms();
+    let host_version = kuku_proto::native_build_version();
+    let host_os = std::env::consts::OS.to_owned();
+    let host_arch = std::env::consts::ARCH.to_owned();
+    let extra_env_val = extra_env_json
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(kuku_proto::scrub_diagnostic_upload_text)
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let env_json = serde_json::to_vec_pretty(&serde_json::json!({
+        "product": "kuku-remote",
+        "version": host_version,
+        "os": host_os,
+        "arch": host_arch,
+        "exported_at_ms": now_ms,
+        "total_lines": diag_snap.total_lines,
+        "warn_error_count": diag_snap.warn_error_count,
+        "client_env": extra_env_val,
+    }))
+    .map_err(|e| format!("serialize environment.json failed: {e}"))?;
+
+    let mut owned_entries: Vec<(String, Vec<u8>)> = vec![
+        ("diagnostic.log".to_owned(), diag_text.into_bytes()),
+        ("warnings-errors.log".to_owned(), warn_text.into_bytes()),
+        ("environment.json".to_owned(), env_json),
+    ];
+
+    if let Some(disk_tail) = read_diag_disk_tail_scrubbed(data_dir, DIAG_DISK_TAIL_MAX_BYTES) {
+        owned_entries.push(("diagnostic-disk-tail.log".to_owned(), disk_tail.into_bytes()));
+    }
+
+    if include_crash_reports {
+        let crash_dir = data_dir.join("crash_reports");
+        if crash_dir.is_dir()
+            && let Ok(rd) = std::fs::read_dir(&crash_dir)
+        {
+            let mut files: Vec<(std::time::SystemTime, String, std::path::PathBuf)> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    if !e.file_type().is_ok_and(|ft| ft.is_file()) {
+                        return None;
+                    }
+                    let name = p.file_name()?.to_str()?.to_owned();
+                    if name.ends_with(".tmp") || is_forbidden_diag_file_name(&name) {
+                        return None;
+                    }
+                    let mtime = e
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    Some((mtime, name, p))
+                })
+                .collect();
+            files.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (_, name, path) in files.into_iter().take(3) {
+                use std::io::Read;
+                if let Ok(file) = std::fs::File::open(&path) {
+                    let mut buf = Vec::with_capacity(16 * 1024);
+                    if file.take(256 * 1024).read_to_end(&mut buf).is_ok() {
+                        let raw = String::from_utf8_lossy(&buf);
+                        let scrubbed = kuku_proto::scrub_diagnostic_upload_text(&raw);
+                        let capped: String = scrubbed.chars().take(64_000).collect();
+                        owned_entries.push((format!("crash-reports/{name}"), capped.into_bytes()));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut zip_bytes = build_zip_from_owned_entries(&owned_entries)?;
+
+    // Enforce the 2 MiB KRP wire cap: drop crash reports first, then trim disk tail cleanly.
+    if zip_bytes.len() > kuku_proto::MAX_REMOTE_DIAG_ZIP_BYTES {
+        owned_entries.retain(|(n, _)| !n.starts_with("crash-reports/"));
+        zip_bytes = build_zip_from_owned_entries(&owned_entries)?;
+    }
+    if zip_bytes.len() > kuku_proto::MAX_REMOTE_DIAG_ZIP_BYTES {
+        while zip_bytes.len() > kuku_proto::MAX_REMOTE_DIAG_ZIP_BYTES {
+            let Some(pos) = owned_entries
+                .iter()
+                .position(|(n, _)| n == "diagnostic-disk-tail.log")
+            else {
+                break;
+            };
+            if owned_entries[pos].1.len() <= 256 {
+                owned_entries.remove(pos);
+            } else {
+                trim_utf8_tail_to_half(&mut owned_entries[pos].1);
+            }
+            zip_bytes = build_zip_from_owned_entries(&owned_entries)?;
+        }
+    }
+    if zip_bytes.len() > kuku_proto::MAX_REMOTE_DIAG_ZIP_BYTES {
+        for entry_name in ["diagnostic.log", "warnings-errors.log"] {
+            while zip_bytes.len() > kuku_proto::MAX_REMOTE_DIAG_ZIP_BYTES {
+                let Some(pos) = owned_entries.iter().position(|(n, _)| n == entry_name) else {
+                    break;
+                };
+                if owned_entries[pos].1.is_empty() {
+                    break;
+                }
+                trim_utf8_tail_to_half(&mut owned_entries[pos].1);
+                zip_bytes = build_zip_from_owned_entries(&owned_entries)?;
+            }
+        }
+    }
+    if zip_bytes.len() > kuku_proto::MAX_REMOTE_DIAG_ZIP_BYTES {
+        return Err(format!(
+            "diag_export_too_large: archive exceeds {} bytes after trimming",
+            kuku_proto::MAX_REMOTE_DIAG_ZIP_BYTES
+        ));
+    }
+
+    let file_name = kuku_proto::sanitize_remote_diag_zip_file_name(&format!(
+        "kuku-remote-logs-v{host_version}-{now_ms}.zip"
+    ));
+
+    Ok(BuiltDiagZip {
+        file_name,
+        zip_bytes,
+        entries_count: u32::try_from(owned_entries.len()).unwrap_or(u32::MAX),
+        total_lines: u32::try_from(diag_snap.total_lines).unwrap_or(u32::MAX),
+        warn_error_count: u32::try_from(diag_snap.warn_error_count).unwrap_or(u32::MAX),
+        host_version,
+        host_os,
+        host_arch,
+    })
+}
+
+fn resolve_unique_diag_zip_path(
+    out_dir: &Path,
+    safe_file_name: &str,
+) -> (std::path::PathBuf, String) {
+    let candidate = out_dir.join(safe_file_name);
+    if !candidate.exists() {
+        return (candidate, safe_file_name.to_owned());
+    }
+    let stem = safe_file_name.strip_suffix(".zip").unwrap_or(safe_file_name);
+    for idx in 1..=999u32 {
+        let name = format!("{stem}-{idx}.zip");
+        let path = out_dir.join(&name);
+        if !path.exists() {
+            return (path, name);
+        }
+    }
+    let fallback = format!("{stem}-{}.zip", kuku_remote::now_epoch_ms());
+    (out_dir.join(&fallback), fallback)
+}
+
+fn write_diag_zip_atomically(
+    data_dir: &Path,
+    desired_file_name: &str,
+    zip_bytes: &[u8],
+) -> Result<(std::path::PathBuf, String), String> {
+    use std::io::Write;
+
+    let out_dir = resolve_diagnostic_export_dir(data_dir);
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("create export dir failed ({}): {e}", out_dir.display()))?;
+    let safe_name = kuku_proto::sanitize_remote_diag_zip_file_name(desired_file_name);
+    let (final_path, actual_name) = resolve_unique_diag_zip_path(&out_dir, &safe_name);
+    let tmp_path = out_dir.join(format!(
+        "{actual_name}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let mut file = open_opts
+        .open(&tmp_path)
+        .map_err(|e| format!("open diagnostic zip tmp failed: {e}"))?;
+    if let Err(e) = file.write_all(zip_bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("write diagnostic zip failed: {e}"));
+    }
+    drop(file);
+
+    if let Err(_first_err) = std::fs::rename(&tmp_path, &final_path) {
+        #[cfg(target_os = "windows")]
+        let retry_res = {
+            let _ = std::fs::remove_file(&final_path);
+            std::fs::rename(&tmp_path, &final_path)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let retry_res: std::io::Result<()> = Err(_first_err);
+        if let Err(e) = retry_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("finalize diagnostic zip failed: {e}"));
+        }
+    }
+    Ok((final_path, actual_name))
 }
 
 /// Builds a standard PKZIP (Deflate, method 8, CRC-32) archive in memory with zero external zip crates.
@@ -7306,101 +7647,52 @@ pub fn export_diagnostic_logs_zip(
     state: &RemoteAppState,
     extra_env_json: Option<&str>,
 ) -> Result<ExportedDiagnosticZip, String> {
-    let diag_snap = kuku_proto::get_diagnostic_log_snapshot(2500, false, true);
-    let warn_snap = kuku_proto::get_diagnostic_log_snapshot(1000, true, true);
-    let diag_text = kuku_proto::scrub_diagnostic_upload_text(&diag_snap.log_text);
-    let warn_text = kuku_proto::scrub_diagnostic_upload_text(&warn_snap.log_text);
-
-    let now_ms = kuku_remote::now_epoch_ms();
-    let version = kuku_proto::native_build_version();
-    let extra_env_val = extra_env_json
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(kuku_proto::scrub_diagnostic_upload_text)
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-    let env_json = serde_json::to_vec_pretty(&serde_json::json!({
-        "product": "kuku-remote",
-        "version": version,
-        "os": std::env::consts::OS,
-        "arch": std::env::consts::ARCH,
-        "exported_at_ms": now_ms,
-        "total_lines": diag_snap.total_lines,
-        "warn_error_count": diag_snap.warn_error_count,
-        "client_env": extra_env_val,
-    }))
-    .map_err(|e| format!("serialize environment.json failed: {e}"))?;
-
-    let mut owned_entries: Vec<(String, Vec<u8>)> = vec![
-        ("diagnostic.log".to_owned(), diag_text.into_bytes()),
-        ("warnings-errors.log".to_owned(), warn_text.into_bytes()),
-        ("environment.json".to_owned(), env_json),
-    ];
-
-    let crash_dir = state.data_dir.join("crash_reports");
-    if crash_dir.is_dir()
-        && let Ok(rd) = std::fs::read_dir(&crash_dir)
-    {
-        let mut files: Vec<(std::time::SystemTime, String, std::path::PathBuf)> = rd
-            .flatten()
-            .filter_map(|e| {
-                let p = e.path();
-                if !p.is_file() {
-                    return None;
-                }
-                let name = p.file_name()?.to_str()?.to_owned();
-                if name.ends_with(".tmp") {
-                    return None;
-                }
-                let mtime = e
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(std::time::UNIX_EPOCH);
-                Some((mtime, name, p))
-            })
-            .collect();
-        files.sort_by_key(|a| std::cmp::Reverse(a.0));
-        for (_, name, path) in files.into_iter().take(3) {
-            if let Ok(raw) = std::fs::read_to_string(&path) {
-                let scrubbed = kuku_proto::scrub_diagnostic_upload_text(&raw);
-                let capped: String = scrubbed.chars().take(64_000).collect();
-                owned_entries.push((format!("crash-reports/{name}"), capped.into_bytes()));
-            }
-        }
-    }
-
-    let entry_refs: Vec<(&str, &[u8])> = owned_entries
-        .iter()
-        .map(|(n, b)| (n.as_str(), b.as_slice()))
-        .collect();
-    let zip_bytes = build_deflate_zip_bytes(&entry_refs)?;
-
-    let out_dir = resolve_diagnostic_export_dir(&state.data_dir);
-    std::fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("create export dir failed ({}): {e}", out_dir.display()))?;
-    let file_name = format!("kuku-remote-logs-v{version}-{now_ms}.zip");
-    let final_path = out_dir.join(&file_name);
-    let tmp_path = out_dir.join(format!("{file_name}.tmp"));
-    std::fs::write(&tmp_path, &zip_bytes)
-        .map_err(|e| format!("write diagnostic zip failed: {e}"))?;
-    if let Err(_first_err) = std::fs::rename(&tmp_path, &final_path) {
-        #[cfg(target_os = "windows")]
-        let retry_res = {
-            let _ = std::fs::remove_file(&final_path);
-            std::fs::rename(&tmp_path, &final_path)
-        };
-        #[cfg(not(target_os = "windows"))]
-        let retry_res: std::io::Result<()> = Err(_first_err);
-        if let Err(e) = retry_res {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("finalize diagnostic zip failed: {e}"));
-        }
-    }
+    let built = build_diagnostic_logs_zip_bytes(&state.data_dir, extra_env_json, true)?;
+    let (final_path, file_name) =
+        write_diag_zip_atomically(&state.data_dir, &built.file_name, &built.zip_bytes)?;
 
     Ok(ExportedDiagnosticZip {
         zip_path: final_path.to_string_lossy().into_owned(),
         file_name,
-        size_bytes: zip_bytes.len() as u64,
-        entries_count: entry_refs.len(),
+        size_bytes: built.zip_bytes.len() as u64,
+        entries_count: built.entries_count as usize,
+        host_id: None,
+        host_version: None,
+        host_os: None,
+        host_arch: None,
+    })
+}
+
+/// Requests the controlled remote host to bundle its redacted diagnostic logs (and optional
+/// crash reports) and saves the `.zip` archive into the controller's export directory (`#82`).
+pub async fn export_remote_host_diagnostic_logs_zip(
+    state: &RemoteAppState,
+    host_id: &str,
+    include_crash_reports: bool,
+) -> Result<ExportedDiagnosticZip, String> {
+    let client = crate::get_client(state, host_id)?;
+    let bundle = client
+        .export_remote_diagnostic_logs(include_crash_reports)
+        .await?;
+    let safe_name = kuku_proto::sanitize_remote_diag_zip_file_name(&bundle.file_name);
+    let data_dir = state.data_dir.clone();
+    let zip_bytes = bundle.zip_bytes;
+    let size_bytes = zip_bytes.len() as u64;
+    let (final_path, actual_name) = tokio::task::spawn_blocking(move || {
+        write_diag_zip_atomically(&data_dir, &safe_name, &zip_bytes)
+    })
+    .await
+    .map_err(|e| format!("diagnostic zip write task panicked: {e}"))??;
+
+    Ok(ExportedDiagnosticZip {
+        zip_path: final_path.to_string_lossy().into_owned(),
+        file_name: actual_name,
+        size_bytes,
+        entries_count: bundle.entries_count as usize,
+        host_id: Some(host_id.to_owned()),
+        host_version: Some(bundle.host_version),
+        host_os: Some(bundle.host_os),
+        host_arch: Some(bundle.host_arch),
     })
 }
 
@@ -9271,6 +9563,125 @@ mod tests {
         );
         let entry_count = u16::from_le_bytes(zip[zip.len() - 12..zip.len() - 10].try_into().unwrap());
         assert_eq!(entry_count, 2);
+    }
+
+    #[test]
+    fn build_diagnostic_logs_zip_bytes_scrubs_secrets_respects_crash_flag_and_caps_size() {
+        use std::io::Read;
+
+        fn decode_zip_entries(zip: &[u8]) -> Vec<(String, String)> {
+            let mut cursor = 0usize;
+            let mut out = Vec::new();
+            while cursor + 4 <= zip.len() && &zip[cursor..cursor + 4] == b"PK\x03\x04" {
+                let comp_len = u32::from_le_bytes(zip[cursor + 18..cursor + 22].try_into().unwrap()) as usize;
+                let name_len = u16::from_le_bytes(zip[cursor + 26..cursor + 28].try_into().unwrap()) as usize;
+                let extra_len = u16::from_le_bytes(zip[cursor + 28..cursor + 30].try_into().unwrap()) as usize;
+                let name_start = cursor + 30;
+                let data_start = name_start + name_len + extra_len;
+                let name = std::str::from_utf8(&zip[name_start..name_start + name_len])
+                    .unwrap()
+                    .to_owned();
+                let mut dec = flate2::read::DeflateDecoder::new(&zip[data_start..data_start + comp_len]);
+                let mut raw = Vec::new();
+                dec.read_to_end(&mut raw).expect("deflate decode");
+                out.push((name, String::from_utf8_lossy(&raw).into_owned()));
+                cursor = data_start + comp_len;
+            }
+            out
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-diag-zip-test-{}-{}",
+            std::process::id(),
+            kuku_remote::now_epoch_ms()
+        ));
+        let diag_dir = dir.join("diagnostics");
+        let crash_dir = dir.join("crash_reports");
+        std::fs::create_dir_all(&diag_dir).unwrap();
+        std::fs::create_dir_all(&crash_dir).unwrap();
+
+        std::fs::write(
+            diag_dir.join("kuku-diag.log"),
+            "2026-12-21 [INFO] [net.relay] auth=Bearer super_secret_token email=alice@example.com pin=654321 ip=203.0.113.42:17690\n",
+        )
+        .unwrap();
+        std::fs::write(
+            crash_dir.join("crash-20261221.log"),
+            "panic token=crash_secret_xyz lan=192.168.10.22:17582\n",
+        )
+        .unwrap();
+        // Forbidden security files must never be bundled even if placed under crash_reports/.
+        for forbidden in [
+            "host_security.json",
+            "trusted_controllers.json",
+            "host_totp.enc",
+            "security_audit.log",
+        ] {
+            std::fs::write(crash_dir.join(forbidden), "SENSITIVE_NEVER_EXPORT").unwrap();
+        }
+
+        let extra_env = r#"{"note":"auth=Bearer env_secret_abc","email":"bob@example.com"}"#;
+
+        let without_crash =
+            super::build_diagnostic_logs_zip_bytes(&dir, Some(extra_env), false).unwrap();
+        assert!(without_crash.zip_bytes.starts_with(b"PK\x03\x04"));
+        assert!(without_crash.zip_bytes.len() <= kuku_proto::MAX_REMOTE_DIAG_ZIP_BYTES);
+        let entries_no_crash = decode_zip_entries(&without_crash.zip_bytes);
+        assert_eq!(entries_no_crash.len(), without_crash.entries_count as usize);
+        assert!(
+            !entries_no_crash
+                .iter()
+                .any(|(n, _)| n.starts_with("crash-reports/"))
+        );
+        let disk_tail = entries_no_crash
+            .iter()
+            .find(|(n, _)| n == "diagnostic-disk-tail.log")
+            .map(|(_, v)| v.as_str())
+            .expect("disk tail must be included when non-empty");
+        assert!(!disk_tail.contains("super_secret_token"));
+        assert!(!disk_tail.contains("alice@example.com"));
+        assert!(!disk_tail.contains("654321"));
+        assert!(!disk_tail.contains("113.42"));
+        assert!(disk_tail.contains("Bearer <REDACTED>"));
+        assert!(disk_tail.contains("203.0.*.*:17690"));
+        let env_entry = entries_no_crash
+            .iter()
+            .find(|(n, _)| n == "environment.json")
+            .map(|(_, v)| v.as_str())
+            .expect("environment.json must be present");
+        assert!(!env_entry.contains("env_secret_abc"));
+        assert!(!env_entry.contains("bob@example.com"));
+
+        let with_crash =
+            super::build_diagnostic_logs_zip_bytes(&dir, None, true).unwrap();
+        assert!(with_crash.zip_bytes.starts_with(b"PK\x03\x04"));
+        assert!(with_crash.zip_bytes.len() <= kuku_proto::MAX_REMOTE_DIAG_ZIP_BYTES);
+        let entries_with_crash = decode_zip_entries(&with_crash.zip_bytes);
+        let crash_entry = entries_with_crash
+            .iter()
+            .find(|(n, _)| n == "crash-reports/crash-20261221.log")
+            .map(|(_, v)| v.as_str())
+            .expect("crash report must be included when requested");
+        assert!(!crash_entry.contains("crash_secret_xyz"));
+        assert!(!crash_entry.contains("10.22"));
+        assert!(crash_entry.contains("token=<REDACTED>"));
+        for (name, body) in &entries_with_crash {
+            assert!(!body.contains("SENSITIVE_NEVER_EXPORT"), "leaked via {name}");
+            for forbidden in super::FORBIDDEN_DIAG_FILE_NAMES {
+                assert!(!name.contains(forbidden), "forbidden entry {name}");
+            }
+        }
+
+        // Collision resolution produces a distinct file name in the same directory.
+        let export_dir = dir.join("collision_test");
+        std::fs::create_dir_all(&export_dir).unwrap();
+        let (p1, n1) = super::resolve_unique_diag_zip_path(&export_dir, "host-diag.zip");
+        assert_eq!(n1, "host-diag.zip");
+        std::fs::write(&p1, b"PK\x03\x04").unwrap();
+        let (_, n2) = super::resolve_unique_diag_zip_path(&export_dir, "host-diag.zip");
+        assert_eq!(n2, "host-diag-1.zip");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(all(feature = "cloud", feature = "role-agent", not(mobile)))]

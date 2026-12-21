@@ -230,6 +230,9 @@ pub struct PersistedHostSecuritySettings {
     /// When `true`, PIV-authenticated controllers must still verify TOTP when host TOTP is enabled.
     #[serde(default)]
     pub require_totp_even_with_piv: bool,
+    /// When `true`, same-account controllers must still verify TOTP on every new connection.
+    #[serde(default)]
+    pub require_totp_for_same_account: bool,
     /// Host policy toggle controlling whether controllers may enable experimental KuKu-GFX v1 (`docs/34` §2.1).
     #[serde(default = "default_true")]
     pub allow_host_hybrid_gfx: bool,
@@ -362,6 +365,7 @@ impl Default for PersistedHostSecuritySettings {
             host_totp_mode: kuku_proto::HostTotpMode::Off,
             require_totp_for_trusted: false,
             require_totp_even_with_piv: false,
+            require_totp_for_same_account: false,
             allow_host_hybrid_gfx: true,
         }
     }
@@ -635,6 +639,7 @@ pub struct LocalAgentHostBackend {
     host_totp_mode: RwLock<kuku_proto::HostTotpMode>,
     require_totp_for_trusted: AtomicBool,
     require_totp_even_with_piv: AtomicBool,
+    require_totp_for_same_account: AtomicBool,
     wol_config: RwLock<HostWolConfigState>,
     targets_policy_epoch: AtomicU64,
     host_identity_key: Option<HostIdentityKeypair>,
@@ -712,6 +717,8 @@ pub struct LocalAgentHostBackend {
     active_touch_slots: Mutex<std::collections::HashMap<u32, i32>>,
     #[cfg(target_os = "android")]
     last_pointer_norm: Mutex<(f32, f32)>,
+    #[cfg(target_os = "android")]
+    last_mouse_right_down: AtomicBool,
     cached_desktop_caps: Mutex<(u64, bool, bool)>,
 }
 
@@ -1067,6 +1074,7 @@ impl LocalAgentHostBackend {
             host_totp_mode: RwLock::new(initial_totp_mode),
             require_totp_for_trusted: AtomicBool::new(saved_sec.require_totp_for_trusted),
             require_totp_even_with_piv: AtomicBool::new(saved_sec.require_totp_even_with_piv),
+            require_totp_for_same_account: AtomicBool::new(saved_sec.require_totp_for_same_account),
             mcp_allow_terminal_exec: AtomicBool::new(saved_sec.mcp_allow_terminal_exec),
             mcp_allow_file_read: AtomicBool::new(saved_sec.mcp_allow_file_read),
             mcp_allow_file_write: AtomicBool::new(saved_sec.mcp_allow_file_write),
@@ -1164,6 +1172,8 @@ impl LocalAgentHostBackend {
             active_touch_slots: Mutex::new(std::collections::HashMap::new()),
             #[cfg(target_os = "android")]
             last_pointer_norm: Mutex::new((0.5, 0.5)),
+            #[cfg(target_os = "android")]
+            last_mouse_right_down: AtomicBool::new(false),
             cached_desktop_caps: Mutex::new((0, false, false)),
         }
     }
@@ -1707,6 +1717,9 @@ impl LocalAgentHostBackend {
             host_totp_mode: self.current_host_totp_mode(),
             require_totp_for_trusted: self.require_totp_for_trusted.load(Ordering::SeqCst),
             require_totp_even_with_piv: self.require_totp_even_with_piv.load(Ordering::SeqCst),
+            require_totp_for_same_account: self
+                .require_totp_for_same_account
+                .load(Ordering::SeqCst),
             mobile_antifraud_acked_user_id: self
                 .mobile_antifraud_acked_user_id
                 .read()
@@ -1925,6 +1938,8 @@ impl LocalAgentHostBackend {
                 .store(saved_sec.require_totp_for_trusted, Ordering::SeqCst);
             self.require_totp_even_with_piv
                 .store(saved_sec.require_totp_even_with_piv, Ordering::SeqCst);
+            self.require_totp_for_same_account
+                .store(saved_sec.require_totp_for_same_account, Ordering::SeqCst);
             if let Ok(mut g) = self.wol_config.write() {
                 *g = HostWolConfigState::from_persisted(&saved_sec);
             }
@@ -2617,13 +2632,14 @@ impl LocalAgentHostBackend {
         mon: &DesktopMonitorInfo,
         require_non_zero_seq: bool,
     ) {
+        let (eff_w, eff_h) = mon.effective_pixel_resolution();
         let need_start = self
             .desktop_active_display
             .read()
             .ok()
             .is_none_or(|g| {
                 g.as_ref().is_none_or(|(id, nid, w, h)| {
-                    id != &mon.id || *nid != mon.native_id || *w != mon.width || *h != mon.height
+                    id != &mon.id || *nid != mon.native_id || *w != eff_w || *h != eff_h
                 })
             })
             || (require_non_zero_seq
@@ -2633,7 +2649,7 @@ impl LocalAgentHostBackend {
             && desktop_host::ensure_capture_started(mon, mon.refresh_rate.clamp(30, 144))
             && let Ok(mut g) = self.desktop_active_display.write()
         {
-            *g = Some((mon.id.clone(), mon.native_id, mon.width, mon.height));
+            *g = Some((mon.id.clone(), mon.native_id, eff_w, eff_h));
         }
     }
 
@@ -3096,6 +3112,7 @@ impl LocalAgentHostBackend {
 
     #[cfg(target_os = "android")]
     fn release_all_held_android_inputs(&self) {
+        self.last_mouse_right_down.store(false, Ordering::SeqCst);
         let slots: Vec<u32> = self
             .active_touch_slots
             .lock()
@@ -3760,6 +3777,9 @@ impl LocalAgentHostBackend {
             recovery_codes_remaining: snap.recovery_codes_remaining,
             require_totp_for_trusted: self.require_totp_for_trusted.load(Ordering::SeqCst),
             require_totp_even_with_piv: self.require_totp_even_with_piv.load(Ordering::SeqCst),
+            require_totp_for_same_account: self
+                .require_totp_for_same_account
+                .load(Ordering::SeqCst),
         }
     }
 
@@ -3864,6 +3884,7 @@ impl LocalAgentHostBackend {
         mode: Option<kuku_proto::HostTotpMode>,
         require_totp_for_trusted: Option<bool>,
         require_totp_even_with_piv: Option<bool>,
+        require_totp_for_same_account: Option<bool>,
     ) -> Result<crate::HostTotpStatusView, String> {
         let mut tightened = false;
         if let Some(next_mode) = mode {
@@ -3906,6 +3927,14 @@ impl LocalAgentHostBackend {
                 tightened = true;
             }
         }
+        if let Some(req_same_acc) = require_totp_for_same_account {
+            let prev = self
+                .require_totp_for_same_account
+                .swap(req_same_acc, Ordering::SeqCst);
+            if req_same_acc && !prev {
+                tightened = true;
+            }
+        }
         self.persist_security_settings();
         if tightened {
             kuku_remote::rotate_host_reconnect_secret_epoch();
@@ -3914,10 +3943,11 @@ impl LocalAgentHostBackend {
             "host_totp_policy_updated",
             "local-settings",
             Some(&format!(
-                "mode={} trusted={} piv={}",
+                "mode={} trusted={} piv={} same_account={}",
                 self.current_host_totp_mode().as_str(),
                 self.require_totp_for_trusted.load(Ordering::SeqCst),
-                self.require_totp_even_with_piv.load(Ordering::SeqCst)
+                self.require_totp_even_with_piv.load(Ordering::SeqCst),
+                self.require_totp_for_same_account.load(Ordering::SeqCst)
             )),
         );
         self.notify_guard_ui_changed();
@@ -4360,6 +4390,7 @@ impl LocalAgentHostBackend {
             host_totp_recovery_codes_remaining: totp_status.recovery_codes_remaining,
             require_totp_for_trusted: totp_status.require_totp_for_trusted,
             require_totp_even_with_piv: totp_status.require_totp_even_with_piv,
+            require_totp_for_same_account: totp_status.require_totp_for_same_account,
             allow_host_hybrid_gfx: self.allow_host_hybrid_gfx(),
         }
     }
@@ -4627,6 +4658,35 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn host_identity_keypair(&self) -> Option<&HostIdentityKeypair> {
         self.host_identity_key.as_ref()
+    }
+
+    fn export_diagnostic_logs_bundle(
+        &self,
+        include_crash_reports: bool,
+    ) -> Result<kuku_remote::server::RemoteDiagLogsBundle, String> {
+        let built = crate::ops::build_diagnostic_logs_zip_bytes(
+            &self.host_data_dir,
+            None,
+            include_crash_reports,
+        )?;
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "diag.export",
+            &format!(
+                "exported remote host diag zip bytes={} crash_reports={include_crash_reports}",
+                built.zip_bytes.len()
+            ),
+        );
+        Ok(kuku_remote::server::RemoteDiagLogsBundle {
+            file_name: built.file_name,
+            zip_bytes: built.zip_bytes,
+            entries_count: built.entries_count,
+            host_version: built.host_version,
+            host_os: built.host_os,
+            host_arch: built.host_arch,
+            total_lines: built.total_lines,
+            warn_error_count: built.warn_error_count,
+        })
     }
 
     fn pty_manager(&self) -> Option<&PtySessionManager> {
@@ -5088,6 +5148,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn requires_totp_even_with_piv(&self) -> bool {
         self.require_totp_even_with_piv.load(Ordering::SeqCst)
+    }
+
+    fn requires_totp_for_same_account(&self) -> bool {
+        self.require_totp_for_same_account.load(Ordering::SeqCst)
     }
 
     fn verify_host_totp_channel_bound(
@@ -6203,11 +6267,12 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     caps.terminal = term_caps.clone();
                     caps.mcp = mcp_caps.clone();
                     caps.port_mapping = pm_caps.clone();
+                    let resolution = m.effective_pixel_resolution();
                     RemoteTargetSummary {
                         id: m.id,
                         name: m.name,
                         status: status.clone(),
-                        resolution: (m.width, m.height),
+                        resolution,
                         refresh_rate: m.refresh_rate,
                         android_api: None,
                         capabilities: caps,
@@ -6249,11 +6314,12 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 caps.terminal = term_caps;
                 caps.mcp = mcp_caps;
                 caps.port_mapping = pm_caps;
+                let all_resolution = all_mon.effective_pixel_resolution();
                 summaries.push(RemoteTargetSummary {
                     id: all_mon.id,
                     name: "全部显示器 (All Displays)".to_owned(),
                     status,
-                    resolution: (all_mon.width, all_mon.height),
+                    resolution: all_resolution,
                     refresh_rate: all_mon.refresh_rate,
                     android_api: None,
                     capabilities: caps,
@@ -8361,6 +8427,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             };
 
             let send_nav = |act: &str, code: i32| {
+                if let Ok(mut m) = self.active_touch_slots.lock() {
+                    m.clear();
+                }
                 if matches!(android_jni_bridge::try_perform_nav_jni(code), Some(true)) {
                     return;
                 }
@@ -8480,8 +8549,14 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         .lock()
                         .ok()
                         .is_some_and(|m| m.contains_key(&0));
-                    if (*buttons & 0x02) != 0 {
-                        send_nav("back", 0);
+                    let right_down = (*buttons & 0x02) != 0;
+                    let prev_right_down = self
+                        .last_mouse_right_down
+                        .swap(right_down, Ordering::SeqCst);
+                    if right_down {
+                        if !prev_right_down {
+                            send_nav("back", 0);
+                        }
                     } else if (*buttons & 0x01) != 0 {
                         let phase = if prev_down { "move" } else { "down" };
                         if let Ok(mut m) = self.active_touch_slots.lock() {
@@ -8648,6 +8723,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     }
                 }
                 KrpInputPacket::ReleaseAll => {
+                    self.last_mouse_right_down.store(false, Ordering::SeqCst);
                     let active_slots: Vec<u32> = self
                         .active_touch_slots
                         .lock()
@@ -14070,13 +14146,21 @@ mod tests {
         assert_eq!(st.host_totp_mode, kuku_proto::HostTotpMode::PasswordAndTotp);
         assert_eq!(st.host_totp_recovery_codes_remaining, 6);
         assert!(!st.require_totp_for_trusted);
+        assert!(!st.require_totp_for_same_account);
 
-        // Policy update toggles require_totp_for_trusted.
+        // Policy update toggles require_totp_for_trusted, require_totp_even_with_piv, require_totp_for_same_account.
         let p = backend
-            .set_host_totp_policy(None, Some(true), Some(true))
+            .set_host_totp_policy(None, Some(true), Some(true), Some(true))
             .unwrap();
         assert!(p.require_totp_for_trusted);
         assert!(p.require_totp_even_with_piv);
+        assert!(p.require_totp_for_same_account);
+        assert!(backend.requires_totp_for_same_account());
+
+        // Reload preserves require_totp_for_same_account.
+        backend.reload_security_and_trust_from_disk();
+        assert!(backend.host_totp_status().require_totp_for_same_account);
+        assert!(backend.requires_totp_for_same_account());
 
         // Disable requires static password + valid TOTP/recovery code.
         assert!(

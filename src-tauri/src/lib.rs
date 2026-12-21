@@ -3521,6 +3521,10 @@ pub fn run() {
             // Bind KRP 17582 and `/v1/signal` BEFORE initializing MCP HTTP, tray, or heavy WebView2
             // windows so `--handoff` restarts reach session readiness in <250ms.
             if let Some(st) = app.try_state::<RemoteAppState>() {
+                #[cfg(not(mobile))]
+                if !cli_loginwindow_agent {
+                    kuku_remote_backend::keep_awake::restore_from_disk(&st.data_dir);
+                }
                 if cli_loginwindow_agent {
                     commands::force_start_loginwindow_hosting(&st);
                 } else if kuku_remote::portable::portable_allow_host_mode() {
@@ -3757,6 +3761,7 @@ pub fn run() {
             commands::record_diagnostic_event,
             commands::clear_diagnostic_logs,
             commands::export_diagnostic_logs_zip,
+            commands::export_remote_host_diagnostic_logs_zip,
             commands::get_ui_preferences,
             commands::sync_ui_preferences,
             commands::get_boss_key_status,
@@ -3986,6 +3991,8 @@ pub fn run() {
             commands::request_desktop_permission,
             commands::open_macos_files_privacy_settings,
             commands::get_macos_prelogin_status,
+            commands::get_keep_awake_status,
+            commands::set_keep_awake_preferences,
             commands::install_macos_prelogin_service,
             commands::uninstall_macos_prelogin_service,
             commands::trigger_macos_filevault_authrestart,

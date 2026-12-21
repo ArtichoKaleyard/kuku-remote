@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -39,6 +40,7 @@ import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Display
 import android.view.Surface
+import android.view.WindowManager
 import androidx.core.content.ContextCompat
 import com.kukuvm.remote.LanMulticastLockManager
 import java.nio.ByteBuffer
@@ -100,6 +102,15 @@ class KukuMediaProjectionService : Service() {
     private var currentDpi: Int = 320
 
     @Volatile
+    private var lastRequestedWidth: Int = 720
+
+    @Volatile
+    private var lastRequestedHeight: Int = 1280
+
+    @Volatile
+    private var lastRequestedDpi: Int = 320
+
+    @Volatile
     private var cachedSpsPps: ByteArray? = null
 
     private val runningEncoder = AtomicBoolean(false)
@@ -112,6 +123,9 @@ class KukuMediaProjectionService : Service() {
 
     @Volatile
     private var captureStartedAtMs: Long = 0L
+
+    @Volatile
+    private var lastObservedRotation: Int = -1
 
     private val postWakeRecoverRunnable = Runnable {
         if (!capturing.get() || !runningEncoder.get()) return@Runnable
@@ -130,20 +144,36 @@ class KukuMediaProjectionService : Service() {
         return disp == null || disp.state == Display.STATE_ON
     }
 
-    private val rotationReconfigRunnable = Runnable {
-        if (!capturing.get() || !isDisplayInteractiveAndOn()) return@Runnable
+    private fun reconfigureIfBoundsChanged() {
+        if (!capturing.get() || !isDisplayInteractiveAndOn()) return
         val (newW, newH, newDpi) = computeEvenCaptureBounds()
-        if (newW != currentWidth || newH != currentHeight || newDpi != currentDpi) {
+        if (newW != lastRequestedWidth || newH != lastRequestedHeight || newDpi != lastRequestedDpi) {
             lastShapeReconfigMs = SystemClock.uptimeMillis()
             reconfigureSurfaceImmediate(newW, newH, newDpi, shouldUseH264ForSession())
         }
+    }
+
+    private fun scheduleRotationChecks(handler: Handler? = captureHandler) {
+        handler ?: return
+        handler.removeCallbacks(rotationReconfigRunnable)
+        handler.removeCallbacks(settledRotationReconfigRunnable)
+        handler.postDelayed(rotationReconfigRunnable, 80L)
+        handler.postDelayed(settledRotationReconfigRunnable, 320L)
+    }
+
+    private val rotationReconfigRunnable = Runnable {
+        reconfigureIfBoundsChanged()
+    }
+
+    private val settledRotationReconfigRunnable = Runnable {
+        reconfigureIfBoundsChanged()
     }
 
     private val deferredShapeReconfigRunnable = Runnable {
         if (!capturing.get() || !isDisplayInteractiveAndOn()) return@Runnable
         val (newW, newH, newDpi) = computeEvenCaptureBounds()
         val wantH264 = shouldUseH264ForSession()
-        if (newW != currentWidth || newH != currentHeight || newDpi != currentDpi || h264Active.get() != wantH264) {
+        if (newW != lastRequestedWidth || newH != lastRequestedHeight || newDpi != lastRequestedDpi || h264Active.get() != wantH264) {
             lastShapeReconfigMs = SystemClock.uptimeMillis()
             reconfigureSurfaceImmediate(newW, newH, newDpi, wantH264)
         }
@@ -218,6 +248,22 @@ class KukuMediaProjectionService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (!capturing.get() || !isDisplayInteractiveAndOn()) return
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val disp = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+        if (disp != null) {
+            val rot = runCatching { disp.rotation }.getOrNull()
+            if (rot != null && rot != lastObservedRotation) {
+                Log.d(TAG, "onConfigurationChanged rotation $lastObservedRotation -> $rot")
+                lastObservedRotation = rot
+                capturedContentState = null
+            }
+        }
+        scheduleRotationChecks()
+    }
+
     override fun onDestroy() {
         stopCaptureInternal()
         super.onDestroy()
@@ -256,8 +302,13 @@ class KukuMediaProjectionService : Service() {
         val thread = HandlerThread("kuku-media-projection", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
         val handler = Handler(thread.looper)
 
-        currentWidth = width and -2
-        currentHeight = height and -2
+        val reqW = width and -2
+        val reqH = height and -2
+        lastRequestedWidth = reqW
+        lastRequestedHeight = reqH
+        lastRequestedDpi = dpi
+        currentWidth = reqW
+        currentHeight = reqH
         currentDpi = dpi
         projection = mediaProjection
         captureThread = thread
@@ -274,6 +325,17 @@ class KukuMediaProjectionService : Service() {
                     postReauthRequiredNotification()
                 }
                 stopSelf()
+            }
+
+            override fun onCapturedContentResize(width: Int, height: Int) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+                if (projection !== mediaProjection || !capturing.get()) return
+                if (width > 0 && height > 0) {
+                    val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+                    val rot = runCatching { dm?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation }.getOrNull() ?: -1
+                    capturedContentState = CapturedContentState(width, height, rot)
+                    scheduleRotationChecks(handler)
+                }
             }
         }
         mediaProjectionCallback = callback
@@ -322,6 +384,7 @@ class KukuMediaProjectionService : Service() {
                 when (intent?.action) {
                     Intent.ACTION_SCREEN_OFF -> {
                         captureHandler?.removeCallbacks(rotationReconfigRunnable)
+                        captureHandler?.removeCallbacks(settledRotationReconfigRunnable)
                         captureHandler?.removeCallbacks(deferredShapeReconfigRunnable)
                         captureHandler?.removeCallbacks(postWakeRecoverRunnable)
                         stopAudioPlaybackCaptureOnly()
@@ -498,14 +561,20 @@ class KukuMediaProjectionService : Service() {
 
     private fun registerDisplayRotationWatcher(handler: Handler) {
         val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager ?: return
+        lastObservedRotation = runCatching { dm.getDisplay(Display.DEFAULT_DISPLAY)?.rotation }.getOrNull() ?: -1
         val listener = object : DisplayManager.DisplayListener {
             override fun onDisplayAdded(displayId: Int) {}
             override fun onDisplayRemoved(displayId: Int) {}
             override fun onDisplayChanged(displayId: Int) {
                 if (displayId != Display.DEFAULT_DISPLAY || !capturing.get()) return
                 if (!isDisplayInteractiveAndOn()) return
-                handler.removeCallbacks(rotationReconfigRunnable)
-                handler.postDelayed(rotationReconfigRunnable, 60L)
+                val rot = runCatching { dm.getDisplay(Display.DEFAULT_DISPLAY)?.rotation }.getOrNull()
+                if (rot != null && rot != lastObservedRotation) {
+                    Log.d(TAG, "Display rotation changed $lastObservedRotation -> $rot")
+                    lastObservedRotation = rot
+                    capturedContentState = null
+                }
+                scheduleRotationChecks(handler)
             }
         }
         dm.registerDisplayListener(listener, handler)
@@ -518,16 +587,37 @@ class KukuMediaProjectionService : Service() {
 
     private fun setupActiveCaptureSurface(width: Int, height: Int, useH264: Boolean): Surface? {
         if (useH264) {
-            val h264Surface = startHardwareVideoEncoder(width, height, preferHevc.get())
-            if (h264Surface != null) {
+            val hw = runCatching { startHardwareVideoEncoder(width, height, preferHevc.get()) }.getOrNull()
+            if (hw != null) {
+                currentWidth = width
+                currentHeight = height
                 h264Active.set(true)
                 KukuNativeBridge.setH264Active(true)
-                return h264Surface
+                return hw
             }
+            val alignW = (width and -16).coerceAtLeast(368)
+            val alignH = (height and -16).coerceAtLeast(368)
+            if (alignW != width || alignH != height) {
+                Log.w(TAG, "HW encoder failed for ${width}x${height}; retrying 16px-aligned ${alignW}x${alignH}")
+                val hwAligned = runCatching { startHardwareVideoEncoder(alignW, alignH, preferHevc.get()) }.getOrNull()
+                if (hwAligned != null) {
+                    currentWidth = alignW
+                    currentHeight = alignH
+                    h264Active.set(true)
+                    KukuNativeBridge.setH264Active(true)
+                    return hwAligned
+                }
+            }
+            currentWidth = alignW
+            currentHeight = alignH
+            Log.w(TAG, "Falling back to RGBA ImageReader capture for ${currentWidth}x${currentHeight}")
+            h264Active.set(false)
+            KukuNativeBridge.setH264Active(false)
+            return runCatching { startImageReaderCapture(currentWidth, currentHeight) }.getOrNull()
         }
         h264Active.set(false)
         KukuNativeBridge.setH264Active(false)
-        return startImageReaderCapture(width, height)
+        return runCatching { startImageReaderCapture(width, height) }.getOrNull()
     }
 
     private fun reconfigureSurfaceForSize(width: Int, height: Int, useH264: Boolean) {
@@ -546,15 +636,46 @@ class KukuMediaProjectionService : Service() {
         // so SurfaceFlinger never queues buffers into an abandoned BufferQueue during rotation.
         runCatching { vd.surface = null }
         stopEncoderAndReaderOnly()
-        currentWidth = (width.coerceAtLeast(360)) and -2
-        currentHeight = (height.coerceAtLeast(360)) and -2
-        currentDpi = dpi.coerceIn(120, 640)
-        val newSurface = setupActiveCaptureSurface(currentWidth, currentHeight, useH264)
-            ?: return
-        runCatching {
-            vd.resize(currentWidth, currentHeight, currentDpi)
-            vd.surface = newSurface
+        val reqW = (width.coerceAtLeast(360)) and -2
+        val reqH = (height.coerceAtLeast(360)) and -2
+        val reqDpi = dpi.coerceIn(120, 640)
+        currentWidth = reqW
+        currentHeight = reqH
+        currentDpi = reqDpi
+        var newSurface: Surface? = setupActiveCaptureSurface(currentWidth, currentHeight, useH264)
+        if (newSurface == null) {
+            val alignW = (currentWidth and -16).coerceAtLeast(368)
+            val alignH = (currentHeight and -16).coerceAtLeast(368)
+            if (alignW != currentWidth || alignH != currentHeight) {
+                currentWidth = alignW
+                currentHeight = alignH
+            }
+            Log.w(TAG, "Falling back to RGBA ImageReader capture for ${currentWidth}x${currentHeight}")
+            h264Active.set(false)
+            KukuNativeBridge.setH264Active(false)
+            newSurface = runCatching { startImageReaderCapture(currentWidth, currentHeight) }.getOrNull()
         }
+        val finalSurface = newSurface ?: run {
+            lastRequestedWidth = 0
+            lastRequestedHeight = 0
+            lastRequestedDpi = 0
+            return
+        }
+        val attachResult = runCatching {
+            vd.resize(currentWidth, currentHeight, currentDpi)
+            vd.surface = finalSurface
+        }
+        if (attachResult.isFailure) {
+            Log.w(TAG, "VirtualDisplay resize/attach failed", attachResult.exceptionOrNull())
+            stopEncoderAndReaderOnly()
+            lastRequestedWidth = 0
+            lastRequestedHeight = 0
+            lastRequestedDpi = 0
+            return
+        }
+        lastRequestedWidth = reqW
+        lastRequestedHeight = reqH
+        lastRequestedDpi = reqDpi
         captureHandler?.postDelayed({ requestSyncFrameInternal() }, 60L)
     }
 
@@ -1112,6 +1233,8 @@ class KukuMediaProjectionService : Service() {
     private fun stopCaptureInternal() {
         capturing.set(false)
         captureStartedAtMs = 0L
+        lastObservedRotation = -1
+        capturedContentState = null
         LanMulticastLockManager.releaseForService(applicationContext, SERVICE_MULTICAST_KEY)
         pushNativeAgentStatus(false)
         screenStateReceiver?.let { rec ->
@@ -1119,6 +1242,7 @@ class KukuMediaProjectionService : Service() {
         }
         screenStateReceiver = null
         captureHandler?.removeCallbacks(rotationReconfigRunnable)
+        captureHandler?.removeCallbacks(settledRotationReconfigRunnable)
         captureHandler?.removeCallbacks(deferredShapeReconfigRunnable)
         captureHandler?.removeCallbacks(postWakeRecoverRunnable)
         displayListener?.let { listener ->
@@ -1282,7 +1406,7 @@ class KukuMediaProjectionService : Service() {
             if (hevcChanged || startupUpgradeImmediate || sinceLast >= 3000L) {
                 handler?.removeCallbacks(deferredShapeReconfigRunnable)
                 val (newW, newH, newDpi) = computeEvenCaptureBounds()
-                if (newW != currentWidth || newH != currentHeight || hevcChanged) {
+                if (newW != lastRequestedWidth || newH != lastRequestedHeight || hevcChanged) {
                     lastShapeReconfigMs = now
                     handler?.post {
                         reconfigureSurfaceImmediate(newW, newH, newDpi, shouldUseH264ForSession())
@@ -1540,6 +1664,11 @@ class KukuMediaProjectionService : Service() {
         @Volatile
         private var latestHeight: Int = 0
 
+        private data class CapturedContentState(val width: Int, val height: Int, val rotation: Int)
+
+        @Volatile
+        private var capturedContentState: CapturedContentState? = null
+
         fun isCapturing(): Boolean = capturing.get()
 
         fun isH264Active(): Boolean = h264Active.get()
@@ -1579,25 +1708,71 @@ class KukuMediaProjectionService : Service() {
             var rawW = 0
             var rawH = 0
             var rawDpi = 0
+            val capSnapshot = capturedContentState
+            val capWOverride = capSnapshot?.width ?: 0
+            val capHOverride = capSnapshot?.height ?: 0
+            val capRotOverride = capSnapshot?.rotation ?: -1
             val dmService = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
             val disp = dmService?.getDisplay(Display.DEFAULT_DISPLAY)
             if (disp != null) {
                 val realMetrics = DisplayMetrics()
                 @Suppress("DEPRECATION")
                 runCatching { disp.getRealMetrics(realMetrics) }
-                if (realMetrics.widthPixels > 0 && realMetrics.heightPixels > 0) {
-                    rawW = realMetrics.widthPixels
-                    rawH = realMetrics.heightPixels
+                if (realMetrics.densityDpi > 0) {
                     rawDpi = realMetrics.densityDpi
+                }
+                val rot = runCatching { disp.rotation }.getOrDefault(Surface.ROTATION_0)
+                val useCapOverride = capWOverride > 0 && capHOverride > 0 &&
+                    (capRotOverride == -1 || capRotOverride == rot)
+                if (useCapOverride) {
+                    rawW = capWOverride
+                    rawH = capHOverride
                 } else {
+                    val swapped = rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270
                     val mode = runCatching { disp.mode }.getOrNull()
-                    if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
-                        val rot = runCatching { disp.rotation }.getOrDefault(Surface.ROTATION_0)
-                        val swapped = rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270
-                        rawW = if (swapped) mode.physicalHeight else mode.physicalWidth
-                        rawH = if (swapped) mode.physicalWidth else mode.physicalHeight
+                    val expW = if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
+                        if (swapped) mode.physicalHeight else mode.physicalWidth
+                    } else 0
+                    val expH = if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
+                        if (swapped) mode.physicalWidth else mode.physicalHeight
+                    } else 0
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        val displayCtx = runCatching { context.createDisplayContext(disp) }.getOrNull() ?: context
+                        val wm = (displayCtx.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+                            ?: (context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)
+                        val bounds = wm?.let { runCatching { it.maximumWindowMetrics.bounds }.getOrNull() }
+                        if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                            rawW = bounds.width()
+                            rawH = bounds.height()
+                        }
+                    }
+                    if (rawW <= 0 || rawH <= 0) {
+                        if (realMetrics.widthPixels > 0 && realMetrics.heightPixels > 0) {
+                            rawW = realMetrics.widthPixels
+                            rawH = realMetrics.heightPixels
+                        }
+                    }
+                    if (expW > 0 && expH > 0) {
+                        if (rawW <= 0 || rawH <= 0) {
+                            rawW = expW
+                            rawH = expH
+                        } else {
+                            val expLandscape = expW > expH
+                            val expPortrait = expH > expW
+                            val rawLandscape = rawW > rawH
+                            val rawPortrait = rawH > rawW
+                            if ((expLandscape && rawPortrait) || (expPortrait && rawLandscape)) {
+                                val tmp = rawW
+                                rawW = rawH
+                                rawH = tmp
+                            }
+                        }
                     }
                 }
+            } else if (capWOverride > 0 && capHOverride > 0) {
+                rawW = capWOverride
+                rawH = capHOverride
             }
             val fallbackDm = context.resources.displayMetrics
             if (rawW <= 0 || rawH <= 0) {

@@ -171,20 +171,54 @@ class KukuAccessibilityService : AccessibilityService() {
         val dmService = getSystemService(DISPLAY_SERVICE) as? DisplayManager
         val disp = dmService?.getDisplay(Display.DEFAULT_DISPLAY)
         if (disp != null) {
-            val realMetrics = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            runCatching { disp.getRealMetrics(realMetrics) }
-            if (realMetrics.widthPixels > 0 && realMetrics.heightPixels > 0) {
-                return realMetrics.widthPixels.coerceAtLeast(360) to
-                    realMetrics.heightPixels.coerceAtLeast(360)
-            }
+            val rot = runCatching { disp.rotation }.getOrDefault(Surface.ROTATION_0)
+            val swapped = rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270
             val mode = runCatching { disp.mode }.getOrNull()
-            if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
-                val rot = runCatching { disp.rotation }.getOrDefault(Surface.ROTATION_0)
-                val swapped = rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270
-                val w = if (swapped) mode.physicalHeight else mode.physicalWidth
-                val h = if (swapped) mode.physicalWidth else mode.physicalHeight
-                return w.coerceAtLeast(360) to h.coerceAtLeast(360)
+            val expW = if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
+                if (swapped) mode.physicalHeight else mode.physicalWidth
+            } else 0
+            val expH = if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
+                if (swapped) mode.physicalWidth else mode.physicalHeight
+            } else 0
+
+            var rawW = 0
+            var rawH = 0
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val displayCtx = runCatching { createDisplayContext(disp) }.getOrNull() ?: this
+                val displayWm = displayCtx.getSystemService(WINDOW_SERVICE) as? WindowManager
+                val bounds = displayWm?.let { runCatching { it.maximumWindowMetrics.bounds }.getOrNull() }
+                if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                    rawW = bounds.width()
+                    rawH = bounds.height()
+                }
+            }
+            if (rawW <= 0 || rawH <= 0) {
+                val realMetrics = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                runCatching { disp.getRealMetrics(realMetrics) }
+                if (realMetrics.widthPixels > 0 && realMetrics.heightPixels > 0) {
+                    rawW = realMetrics.widthPixels
+                    rawH = realMetrics.heightPixels
+                }
+            }
+            if (expW > 0 && expH > 0) {
+                if (rawW <= 0 || rawH <= 0) {
+                    rawW = expW
+                    rawH = expH
+                } else {
+                    val expLandscape = expW > expH
+                    val expPortrait = expH > expW
+                    val rawLandscape = rawW > rawH
+                    val rawPortrait = rawH > rawW
+                    if ((expLandscape && rawPortrait) || (expPortrait && rawLandscape)) {
+                        val tmp = rawW
+                        rawW = rawH
+                        rawH = tmp
+                    }
+                }
+            }
+            if (rawW > 0 && rawH > 0) {
+                return rawW.coerceAtLeast(360) to rawH.coerceAtLeast(360)
             }
         }
         val wm = getSystemService(WINDOW_SERVICE) as? WindowManager

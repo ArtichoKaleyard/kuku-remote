@@ -6501,4 +6501,123 @@ mod tests {
             .expect("refresh_ref_rgba_only must prevent permanent >55% diff loop");
         assert_eq!(sched.peek_diag_stats().exact_partial_frames, 1);
     }
+
+    #[test]
+    fn resubscribe_and_request_idr_clear_host_history_preventing_client_cache_desync() {
+        let (w, h) = (256u32, 128u32);
+        let stride = (w as usize) * 4;
+        let make_frame = |salt: u64| -> Vec<u8> {
+            let mut buf = vec![0u8; stride * (h as usize)];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let mut z = ((x as u64) << 16)
+                        ^ (y as u64)
+                        ^ salt.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    let idx = ((z ^ (z >> 31)) & 0x07) as u8;
+                    let o = y * stride + x * 4;
+                    buf[o] = idx.wrapping_mul(31).wrapping_add(17);
+                    buf[o + 1] = (idx ^ 0x05).wrapping_mul(29).wrapping_add(43);
+                    buf[o + 2] = idx.wrapping_mul(19).wrapping_add(89);
+                    buf[o + 3] = 255;
+                }
+            }
+            buf
+        };
+        let frame_a = make_frame(11);
+        let mut frame_b = vec![200u8; stride * (h as usize)];
+        for px in frame_b.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+
+        let mut sched = HybridGfxHostScheduler::new(0, 48_000);
+        sched.set_batch_v2_enabled(true);
+        sched.set_history_cache_enabled(true);
+
+        let encode_and_commit_all =
+            |s: &mut HybridGfxHostScheduler, frame: &[u8], seq: u32, t: u64| -> Vec<Vec<u8>> {
+                let _ = s.note_motion_video_frame(w, h, seq, t);
+                let mut pkts = Vec::new();
+                for step in 0..8u64 {
+                    if let Some(pkt) = s
+                        .poll_idle_convergence_packed(
+                            0,
+                            w,
+                            h,
+                            PixelFormat::Rgba8,
+                            frame,
+                            seq,
+                            t + 1_000 + step * 100,
+                        )
+                        .expect("idle encode ok")
+                    {
+                        let ep = s.last_staged_idle_epoch().unwrap_or(0);
+                        s.reconcile_staged_idle_batch(ep);
+                        pkts.push(pkt);
+                    } else {
+                        break;
+                    }
+                }
+                assert!(!pkts.is_empty(), "expected at least one tile patch packet");
+                pkts
+            };
+
+        // Warm host history and converge to 100% SharpClean.
+        let _ = encode_and_commit_all(&mut sched, &frame_a, 1, 1_000);
+        let _ = encode_and_commit_all(&mut sched, &frame_b, 2, 3_000);
+        assert!(
+            sched
+                .states
+                .iter()
+                .all(|st| matches!(st, HostTileState::SharpClean)),
+            "all tiles should converge to SharpClean before resubscribe"
+        );
+
+        // Confirm warm host history emits HistoryCacheRef that fails against an empty client cache.
+        let pkts_warm = encode_and_commit_all(&mut sched, &frame_a, 3, 5_000);
+        let mut stale_empty_cache = KukuTileHistoryCache::new();
+        let warm_decode_failed = pkts_warm.iter().any(|pkt| {
+            let ext_warm = u16::from_le_bytes([pkt[2], pkt[3]]);
+            decode_tile_patch_ext_payload_with_cache(
+                ext_warm,
+                &pkt[8..],
+                Some(&mut stale_empty_cache),
+            )
+            .is_err()
+        });
+        assert!(
+            warm_decode_failed,
+            "warm host history must emit a HistoryCacheRef requiring client cache hit"
+        );
+
+        // Simulate same-target resubscribe / request_idr=true: reset_for_activation(0, 0)
+        // must both drop SharpClean states AND clear host_history while preserving flags.
+        sched.reset_for_activation(0, 0);
+        assert!(sched.states.is_empty());
+        assert!(sched.history_cache_enabled);
+
+        // Re-encode frame_a for a brand-new client with an empty KukuTileHistoryCache.
+        let pkts_fresh = encode_and_commit_all(&mut sched, &frame_a, 4, 7_000);
+        let mut empty_client_cache = KukuTileHistoryCache::new();
+        let mut total_decoded_tiles = 0usize;
+        for pkt in &pkts_fresh {
+            let ext_id = u16::from_le_bytes([pkt[2], pkt[3]]);
+            let batch = decode_tile_patch_ext_payload_with_cache(
+                ext_id,
+                &pkt[8..],
+                Some(&mut empty_client_cache),
+            )
+            .expect("fresh empty client cache must decode 100% after reset_for_activation(0, 0)");
+            total_decoded_tiles += batch.patches.len();
+        }
+        assert_eq!(total_decoded_tiles, (w as usize / 64) * (h as usize / 64));
+        assert!(
+            sched
+                .states
+                .iter()
+                .all(|st| matches!(st, HostTileState::SharpClean)),
+            "all tiles must re-converge to 100% SharpClean for the new client"
+        );
+    }
 }

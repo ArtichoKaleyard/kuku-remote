@@ -82,6 +82,62 @@ struct KuKuLiteApp {
     scaled_video_cache: video_decoder::ScaledVideoCache,
 }
 
+/// Clockwise RGBA8 rotation helper used by `App::paint` for manual display rotation.
+/// (`video_decoder::rotate_rgba` is private and outside this wave's file ownership.)
+fn rotate_rgba_for_display(w: u32, h: u32, src: &[u8], deg: u16) -> (u32, u32, Vec<u8>) {
+    let wu = w as usize;
+    let hu = h as usize;
+    let norm = remote_session::normalize_rotation_deg(deg);
+    let Some(byte_len) = wu.checked_mul(hu).and_then(|n| n.checked_mul(4)) else {
+        return (w, h, src.to_vec());
+    };
+    if src.len() < byte_len || norm == 0 {
+        return (w, h, src.to_vec());
+    }
+    match norm {
+        90 => {
+            let mut out = vec![0u8; byte_len];
+            for y in 0..hu {
+                for x in 0..wu {
+                    let s = (y * wu + x) * 4;
+                    let dx = hu - 1 - y;
+                    let dy = x;
+                    let d = (dy * hu + dx) * 4;
+                    out[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                }
+            }
+            (h, w, out)
+        }
+        180 => {
+            let mut out = vec![0u8; byte_len];
+            for y in 0..hu {
+                for x in 0..wu {
+                    let s = (y * wu + x) * 4;
+                    let dx = wu - 1 - x;
+                    let dy = hu - 1 - y;
+                    let d = (dy * wu + dx) * 4;
+                    out[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                }
+            }
+            (w, h, out)
+        }
+        270 => {
+            let mut out = vec![0u8; byte_len];
+            for y in 0..hu {
+                for x in 0..wu {
+                    let s = (y * wu + x) * 4;
+                    let dx = y;
+                    let dy = wu - 1 - x;
+                    let d = (dy * hu + dx) * 4;
+                    out[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                }
+            }
+            (h, w, out)
+        }
+        _ => (w, h, src.to_vec()),
+    }
+}
+
 const MAX_BOOT_HOST_RESTORE_ATTEMPTS: u8 = 8;
 
 fn is_user_or_signout_pause_reason(reason: Option<&str>) -> bool {
@@ -1995,6 +2051,7 @@ impl App for KuKuLiteApp {
             top: top_inset,
             ..cpui::Edges::default()
         });
+        remote_session::drain_host_logs_export_result(&mut self.state);
         if !self.state.pending_toasts.is_empty() {
             let toasts = std::mem::take(&mut self.state.pending_toasts);
             for t in toasts {
@@ -2125,19 +2182,74 @@ impl App for KuKuLiteApp {
             return;
         };
         if let Some(f) = session.video_buf.latest() {
+            let rot = if let Some(prev) = session.last_frame_landscape
+                && f.width != 0
+                && f.height != 0
+                && f.width != f.height
+                && prev != (f.width > f.height)
+            {
+                0
+            } else {
+                remote_session::normalize_rotation_deg(session.manual_rotation_deg)
+            };
             let dst = remote_session::compute_video_dst_rect(
                 rect,
                 f.width,
                 f.height,
                 session.scale_mode,
+                rot,
             );
             let scale = frame.scale().max(0.5);
             let dst_w_px = (dst.w * scale).round().max(1.0) as u32;
             let dst_h_px = (dst.h * scale).round().max(1.0) as u32;
             let rev = session.video_buf.revision();
-            let pixels = self
-                .scaled_video_cache
-                .get_or_scale(rev, &f, dst_w_px, dst_h_px);
+            let cache_rev = remote_session::video_paint_revision(rev, rot);
+            let frame_weak = Arc::downgrade(&f.rgba);
+            let src_frame = if rot == 0 {
+                if let Some(ref mut sess) = self.state.active_remote {
+                    sess.rotated_frame_cache = None;
+                }
+                &f
+            } else {
+                let needs_rotate = !matches!(
+                    self.state
+                        .active_remote
+                        .as_ref()
+                        .and_then(|s| s.rotated_frame_cache.as_ref()),
+                    Some((cached_rev, cached_rot, cached_weak, _))
+                        if *cached_rev == rev
+                            && *cached_rot == rot
+                            && std::sync::Weak::ptr_eq(cached_weak, &frame_weak)
+                );
+                if needs_rotate {
+                    let (rw, rh, rotated_rgba) =
+                        rotate_rgba_for_display(f.width, f.height, &f.rgba, rot);
+                    if let Some(ref mut sess) = self.state.active_remote {
+                        sess.rotated_frame_cache = Some((
+                            rev,
+                            rot,
+                            frame_weak,
+                            video_decoder::SharedVideoFrame {
+                                width: rw,
+                                height: rh,
+                                codec_label: f.codec_label,
+                                last_frame_yuv444: f.last_frame_yuv444,
+                                rgba: Arc::new(rotated_rgba),
+                            },
+                        ));
+                    }
+                }
+                &self
+                    .state
+                    .active_remote
+                    .as_ref()
+                    .and_then(|s| s.rotated_frame_cache.as_ref())
+                    .expect("rotated frame cache populated")
+                    .3
+            };
+            let pixels =
+                self.scaled_video_cache
+                    .get_or_scale(cache_rev, src_frame, dst_w_px, dst_h_px);
             frame.pixels_scaled(dst, dst_w_px, dst_h_px, pixels, rect);
         }
     }

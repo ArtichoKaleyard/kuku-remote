@@ -293,6 +293,21 @@ pub fn host_enable(locale: AppLocale) -> &'static str {
     }
 }
 
+pub fn lock_client(locale: AppLocale) -> &'static str {
+    match locale {
+        AppLocale::En => "Lock Client",
+        AppLocale::ZhCn => "锁定客户端",
+        AppLocale::ZhTw => "鎖定用戶端",
+        AppLocale::Ja => "クライアントをロック",
+        AppLocale::Es => "Bloquear cliente",
+        AppLocale::De => "Client sperren",
+        AppLocale::PtBr => "Bloquear cliente",
+        AppLocale::Ru => "Заблокировать клиент",
+        AppLocale::Ko => "클라이언트 잠금",
+        AppLocale::Fr => "Verrouiller le client",
+    }
+}
+
 pub fn settings(locale: AppLocale) -> &'static str {
     match locale {
         AppLocale::En => "Security & Startup Settings...",
@@ -383,6 +398,21 @@ pub fn close_to_tray(locale: AppLocale) -> &'static str {
         AppLocale::Ru => "Сворачивать в трей при закрытии",
         AppLocale::Ko => "창 닫을 때 트레이로 최소화",
         AppLocale::Fr => "Réduire dans la barre à la fermeture",
+    }
+}
+
+pub fn keep_awake(locale: AppLocale) -> &'static str {
+    match locale {
+        AppLocale::En => "Keep Awake in Background",
+        AppLocale::ZhCn => "后台防休眠",
+        AppLocale::ZhTw => "背景防止休眠",
+        AppLocale::Ja => "バックグラウンドでスリープ防止",
+        AppLocale::Es => "Mantener despierto en segundo plano",
+        AppLocale::De => "Im Hintergrund wach halten",
+        AppLocale::PtBr => "Manter ativo em segundo plano",
+        AppLocale::Ru => "Не засыпать в фоне",
+        AppLocale::Ko => "백그라운드 절전 방지",
+        AppLocale::Fr => "Rester éveillé en arrière-plan",
     }
 }
 
@@ -547,6 +577,8 @@ mod tests {
         for loc in AppLocale::ALL {
             assert!(!open_main(loc).is_empty());
             assert!(!autostart(loc).is_empty());
+            assert!(!keep_awake(loc).is_empty());
+            assert!(!lock_client(loc).is_empty());
             assert!(!host_guard_title(loc).is_empty());
             assert!(!crash_window_title(loc).is_empty());
             assert!(!status_active(loc, 2, "Mac").is_empty());

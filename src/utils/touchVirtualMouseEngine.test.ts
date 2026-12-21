@@ -66,6 +66,8 @@ import {
   autoPanForCursor,
   clampViewport,
   clientToRemoteNorm,
+  computePointerAccelerationGain,
+  computeTrackpadDelta,
   isViewportPannable,
   loadDesktopTouchMode,
   normalizeDesktopWheel,
@@ -1664,5 +1666,80 @@ describe("touchVirtualMouseEngine - center DPI cycle button", () => {
     assert.equal(formatVirtualMouseDpiLabel(2.0), "2");
     assert.equal(formatVirtualMouseDpiLabel(0.7), "0.7");
     assert.equal(formatVirtualMouseDpiLabel(Number.NaN), "1");
+  });
+});
+
+describe("kukuDesktopInput - pointer acceleration curve", () => {
+  it("returns neutral gain for zero/non-finite inputs and smoothly shapes slow/normal/fast speeds", () => {
+    assert.equal(computePointerAccelerationGain(0, 0, 16), 1);
+    assert.equal(computePointerAccelerationGain(Number.NaN, 4, 16), 1);
+    assert.equal(computePointerAccelerationGain(4, Number.POSITIVE_INFINITY, 16), 1);
+
+    // Slow precision movement (speed < 0.12 px/ms) attenuates below 1.0
+    const slowGain = computePointerAccelerationGain(0.8, 0, 16); // speed = 0.05
+    assert.ok(slowGain >= 0.65 && slowGain < 1, `expected slow gain < 1, got ${slowGain}`);
+
+    // Moderate movement (0.12 < speed <= 0.35 px/ms) stays exact 1.0
+    assert.equal(computePointerAccelerationGain(4, 0, 16), 1); // speed = 0.25
+
+    // Fast flick (speed > 0.35 px/ms) boosts above 1.5 and caps at <= 3.2
+    const fastGain = computePointerAccelerationGain(20, 0, 16); // speed = 1.25
+    assert.ok(fastGain > 1.5 && fastGain <= 3.2, `expected fast gain in (1.5, 3.2], got ${fastGain}`);
+
+    const extremeGain = computePointerAccelerationGain(500, 500, 16);
+    assert.equal(extremeGain, 3.2);
+
+    // Coalesced bursts with dt = 0 or sub-6ms are clamped safely to effectiveDt = 6ms (default 16ms when dt = 0)
+    assert.equal(
+      computePointerAccelerationGain(12, 0, 0),
+      computePointerAccelerationGain(12, 0, 16)
+    );
+    assert.equal(
+      computePointerAccelerationGain(12, 0, 0.5),
+      computePointerAccelerationGain(12, 0, 6)
+    );
+  });
+
+  it("keeps computeTrackpadDelta strictly linear when OFF and accelerates when ON", () => {
+    const base = computeTrackpadDelta(20, 0, 1000, 500, 1, 1);
+    const offExplicit = computeTrackpadDelta(20, 0, 1000, 500, 1, 1, { enabled: false, dtMs: 16 });
+    assert.deepEqual(offExplicit, base);
+    assertApprox(base.dnx, 20 / 1000);
+
+    const onFast = computeTrackpadDelta(20, 0, 1000, 500, 1, 1, { enabled: true, dtMs: 16 });
+    assert.ok(onFast.dnx > base.dnx * 1.5, `expected accelerated dnx > 1.5x base, got ${onFast.dnx}`);
+
+    const onSlow = computeTrackpadDelta(0.8, 0, 1000, 500, 1, 1, { enabled: true, dtMs: 16 });
+    const baseSlow = computeTrackpadDelta(0.8, 0, 1000, 500, 1, 1);
+    assert.ok(onSlow.dnx < baseSlow.dnx, `expected precision attenuation on slow move`);
+
+    // Explicit velocityPxPerMs overrides raw dtMs (coalesced bursts & high-Hz digitizers)
+    const coalescedBurstGain = computePointerAccelerationGain(6, 0, 0, 1.5);
+    assert.ok(
+      coalescedBurstGain > 2.0,
+      `expected coalesced 4x6px velocity (1.5 px/ms) gain > 2.0x, got ${coalescedBurstGain}`
+    );
+    const highHzGain = computePointerAccelerationGain(2.5, 0, 2.5, 1.0);
+    assert.ok(
+      highHzGain >= 1.75 && highHzGain <= 1.85,
+      `expected high-Hz (1.0 px/ms) gain ~1.8x, got ${highHzGain}`
+    );
+    const slowOverrideGain = computePointerAccelerationGain(20, 0, 16, 0.05);
+    assert.ok(
+      slowOverrideGain >= 0.65 && slowOverrideGain < 1.0,
+      `expected slow velocityPxPerMs override < 1.0x, got ${slowOverrideGain}`
+    );
+    const offWithVelocity = computeTrackpadDelta(6, 0, 1000, 500, 1, 1, {
+      enabled: false,
+      dtMs: 0,
+      velocityPxPerMs: 1.5,
+    });
+    assert.deepEqual(offWithVelocity, computeTrackpadDelta(6, 0, 1000, 500, 1, 1));
+    const onWithVelocity = computeTrackpadDelta(6, 0, 1000, 500, 1, 1, {
+      enabled: true,
+      dtMs: 0,
+      velocityPxPerMs: 1.5,
+    });
+    assert.ok(onWithVelocity.dnx > offWithVelocity.dnx * 2.0);
   });
 });

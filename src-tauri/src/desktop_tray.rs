@@ -301,6 +301,7 @@ pub fn request_app_quit(app: &AppHandle) {
     ALLOW_APP_EXIT.store(true, Ordering::SeqCst);
     #[cfg(not(mobile))]
     if let Some(st) = app.try_state::<crate::RemoteAppState>() {
+        kuku_remote_backend::keep_awake::shutdown(&st.data_dir);
         if !kuku_remote::portable::is_read_only_portable() {
             kuku_proto::mark_clean_process_exit(&st.data_dir);
         }
@@ -446,6 +447,7 @@ fn build_tray_menu(
     );
 
     let autostart_on = crate::autostart::is_autostart_enabled();
+    let keep_awake_on = kuku_remote_backend::keep_awake::is_keep_awake_forced();
 
     let (status_label, tooltip) = if active_count > 0 {
         (
@@ -512,12 +514,19 @@ fn build_tray_menu(
     };
     let toggle_host_item =
         MenuItemBuilder::with_id("tray_toggle_host", toggle_host_label).build(app)?;
+    let lock_client_item =
+        MenuItemBuilder::with_id("tray_lock_client", crate::tray_i18n::lock_client(locale))
+            .build(app)?;
     let settings_item =
         MenuItemBuilder::with_id("tray_settings", crate::tray_i18n::settings(locale)).build(app)?;
 
     let autostart_item =
         CheckMenuItemBuilder::with_id("tray_autostart", crate::tray_i18n::autostart(locale))
             .checked(autostart_on)
+            .build(app)?;
+    let keep_awake_item =
+        CheckMenuItemBuilder::with_id("tray_keep_awake", crate::tray_i18n::keep_awake(locale))
+            .checked(keep_awake_on)
             .build(app)?;
     let boss_label = if crate::boss_key::is_boss_hidden() {
         crate::tray_i18n::boss_restore(locale)
@@ -558,9 +567,11 @@ fn build_tray_menu(
         .item(&disconnect_item)
         .item(&mic_cut_item)
         .item(&toggle_host_item)
+        .item(&lock_client_item)
         .item(&settings_item)
         .separator()
         .item(&autostart_item)
+        .item(&keep_awake_item)
         .item(&close_tray_item);
     #[cfg(target_os = "macos")]
     let menu_builder = menu_builder.item(&hide_dock_item);
@@ -643,6 +654,12 @@ pub fn setup_desktop_tray(app: &AppHandle) {
                 "tray_boss_toggle" => {
                     let _ = crate::boss_key::toggle_boss_mode(app_handle);
                 }
+                "tray_lock_client" => {
+                    if crate::boss_key::is_boss_hidden() {
+                        crate::boss_key::exit_boss_mode(app_handle);
+                    }
+                    show_main_window(app_handle, Some("lock-client"));
+                }
                 "tray_settings" => {
                     if crate::boss_key::is_boss_hidden() {
                         crate::boss_key::exit_boss_mode(app_handle);
@@ -694,6 +711,26 @@ pub fn setup_desktop_tray(app: &AppHandle) {
                     invalidate_tray_menu_cache();
                     refresh_desktop_tray_and_guard(app_handle);
                     let _ = app_handle.emit("agent-host-guard-updated", ());
+                }
+                "tray_keep_awake" => {
+                    if let Some(st) = app_handle.try_state::<crate::RemoteAppState>() {
+                        let data_dir = st.data_dir.clone();
+                        let next = !kuku_remote_backend::keep_awake::is_keep_awake_forced();
+                        let app_clone = app_handle.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let status = kuku_remote_backend::keep_awake::set_preferences(
+                                &data_dir,
+                                Some(next),
+                                None,
+                            )
+                            .unwrap_or_else(|_| {
+                                kuku_remote_backend::keep_awake::get_status(&data_dir)
+                            });
+                            let _ = app_clone.emit("keep-awake-updated", &status);
+                            invalidate_tray_menu_cache();
+                            refresh_desktop_tray_and_guard(&app_clone);
+                        });
+                    }
                 }
                 "tray_close_to_tray" => {
                     if let Some(_st) = app_handle.try_state::<crate::RemoteAppState>() {
@@ -878,6 +915,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                 ));
 
             let autostart_on = crate::autostart::is_autostart_enabled();
+            let keep_awake_on = kuku_remote_backend::keep_awake::is_keep_awake_forced();
             let boss_hidden = crate::boss_key::is_boss_hidden();
             let ui_prefs = app_clone
                 .try_state::<crate::RemoteAppState>()
@@ -900,6 +938,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                 first_peer.hash(&mut h);
                 close_to_tray.hash(&mut h);
                 autostart_on.hash(&mut h);
+                keep_awake_on.hash(&mut h);
                 boss_hidden.hash(&mut h);
                 mic_uplink_active.hash(&mut h);
                 mic_uplink_controller_name.hash(&mut h);

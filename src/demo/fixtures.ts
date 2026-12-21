@@ -590,6 +590,7 @@ export function demoAgentStatus(): AgentHostStatusView {
     dynamic_token_expires_at_ms: Date.now() + 25 * MIN,
     manual_approval_enabled: false,
     require_verify_for_same_account: false,
+    require_totp_for_same_account: false,
     self_hosted_security_enforced: true,
     pending_approval: null,
     pending_approvals: [],

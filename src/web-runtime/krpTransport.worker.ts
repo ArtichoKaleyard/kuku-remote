@@ -2190,6 +2190,22 @@ async function dispatchWorkerRpc(
       return typeof d.detail === "string" ? d.detail : "ok";
     }
 
+    case "export_remote_host_diagnostic_logs_zip": {
+      const sess = requireSession(String(params.hostId ?? ""));
+      const includeCrashReports = params.includeCrashReports !== false;
+      const d = await callSessionRpc(
+        wasm,
+        sess,
+        {
+          method: "export_diagnostic_logs",
+          params: { include_crash_reports: includeCrashReports },
+        },
+        (ev) => ev === "diagnostic_logs_bundle",
+        20_000
+      );
+      return d;
+    }
+
     case "set_auto_clipboard": {
       const sess = activeSessions.get(String(params.hostId ?? ""));
       if (sess && !sess.closed) {

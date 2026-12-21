@@ -1,10 +1,17 @@
-import { X } from "lucide-react";
+import { Plus, X } from "lucide-react";
 import { panelNavigation } from "./stagePanelKeys";
 import { Button } from "@/components/ui/button";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { capturePointerSafe, triggerHapticSafe } from "../api/remote";
 import {
+  formatRemoteComboForDisplay,
+  type CustomRemoteComboItem,
+} from "../utils/customRemoteCombos";
+import {
+  loadStageShortcutPreferences,
   saveStageShortcutPreferences,
+  STAGE_PREFS_STORAGE_KEY,
+  STAGE_PREFS_SYNC_EVENT,
   type MobileImeShortcutBarMode,
   type MobileImeShortcutBarStyle,
   type MobilePcKeyboardLayout,
@@ -30,6 +37,9 @@ interface MobileKeyboardDockProps {
   onSetModifiers: (mask: number) => void;
   onTapHidKey: (usage: number, modifiersOverride?: number) => void;
   onHoldHidKey?: (usage: number, pressed: boolean, modifiers: number) => void;
+  onSendKeyCombo?: (combo: string) => void;
+  customCombos?: CustomRemoteComboItem[];
+  onOpenCustomComboManager?: () => void;
   onDirectText: (text: string) => void;
   onObstaclePxChange?: (obstaclePx: number) => void;
   onClose: () => void;
@@ -408,6 +418,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     onSetModifiers,
     onTapHidKey,
     onHoldHidKey,
+    onSendKeyCombo,
+    customCombos: customRemoteCombosProp,
+    onOpenCustomComboManager,
     onDirectText,
     onObstaclePxChange,
     onClose,
@@ -425,6 +438,27 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
   const [measuredVvInsetPx, setMeasuredVvInsetPx] = useState(0);
   const [isWideTabletDeck, setIsWideTabletDeck] = useState(false);
   const [isCompactLandscapeDeck, setIsCompactLandscapeDeck] = useState(false);
+  const [storedRemoteCombos, setStoredRemoteCombos] = useState<CustomRemoteComboItem[]>(
+    () => loadStageShortcutPreferences().customRemoteCombos
+  );
+
+  useEffect(() => {
+    const syncPrefs = () => {
+      const prefs = loadStageShortcutPreferences();
+      setStoredRemoteCombos(prefs.customRemoteCombos);
+    };
+    const onStorage = (ev: StorageEvent) => {
+      if (!ev.key || ev.key === STAGE_PREFS_STORAGE_KEY) syncPrefs();
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener(STAGE_PREFS_SYNC_EVENT, syncPrefs);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(STAGE_PREFS_SYNC_EVENT, syncPrefs);
+    };
+  }, []);
+
+  const effectiveCustomRemoteCombos = customRemoteCombosProp ?? storedRemoteCombos;
 
   const effectiveLandscape = Boolean(isLandscape || isCompactLandscapeDeck);
   const showInlineImeShortcuts =
@@ -449,6 +483,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
   const activeRepeatPointerIdRef = useRef<number | null>(null);
   const repeatOriginRectRef = useRef<DOMRect | null>(null);
   const pendingKeyGesturesRef = useRef<Map<number, PendingKeyGesture>>(new Map());
+  const crcTapStartRef = useRef<{ id: number; x: number; y: number } | null>(null);
   const modPointerMetaRef = useRef<
     Map<number, { bit: number; startX: number; startY: number; swiped: boolean }>
   >(new Map());
@@ -704,6 +739,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     imeFnExpanded,
     fullPcFnExpanded,
     isWideTabletDeck,
+    effectiveCustomRemoteCombos.length,
     cssRotated90,
     onObstaclePxChange,
   ]);
@@ -1966,6 +2002,81 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                 </Button>
               ))}
             </div>
+
+            {(effectiveCustomRemoteCombos.length > 0 || onOpenCustomComboManager) && (
+              <div className="kr-crc-dock-row">
+                {effectiveCustomRemoteCombos.map((item) => {
+                  const chordText = formatRemoteComboForDisplay(item.combo, isMacTarget);
+                  const primaryText = item.label || chordText;
+                  return (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      key={item.id}
+                      type="button"
+                      title={chordText}
+                      className="kr-crc-dock-chip"
+                      style={{
+                        ...scBtnStyle,
+                        flexShrink: 0,
+                        paddingInline: 8,
+                        width: "auto",
+                      }}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        crcTapStartRef.current = {
+                          id: e.pointerId,
+                          x: e.clientX,
+                          y: e.clientY,
+                        };
+                      }}
+                      onPointerCancel={(e) => {
+                        if (crcTapStartRef.current?.id === e.pointerId) {
+                          crcTapStartRef.current = null;
+                        }
+                      }}
+                      onPointerUp={(e) => {
+                        e.stopPropagation();
+                        const start = crcTapStartRef.current;
+                        crcTapStartRef.current = null;
+                        if (!start || start.id !== e.pointerId) return;
+                        if (Math.hypot(e.clientX - start.x, e.clientY - start.y) < 8) {
+                          stopKeyRepeat();
+                          triggerHapticSafe("light");
+                          onSendKeyCombo?.(item.combo);
+                        }
+                      }}
+                    >
+                      {primaryText}
+                    </Button>
+                  );
+                })}
+                {onOpenCustomComboManager && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    type="button"
+                    className="kr-crc-dock-add-btn"
+                    style={{
+                      ...scBtnStyle,
+                      flexShrink: 0,
+                      paddingInline: 8,
+                      gap: 3,
+                      width: "auto",
+                    }}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={() => {
+                      stopKeyRepeat();
+                      triggerHapticSafe("light");
+                      onOpenCustomComboManager();
+                    }}
+                  >
+                    <Plus />
+                    <span>{t("kuku.crcAddShort")}</span>
+                  </Button>
+                )}
+              </div>
+            )}
           </div>
         );
       })()}

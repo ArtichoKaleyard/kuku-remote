@@ -1,7 +1,7 @@
 import { useId, type ReactNode } from "react";
 import {
   ArrowRight, ChevronDown, ChevronRight, ChevronsUpDown, CircleHelp,
-  CircleUserRound, Files, House, Info, LayoutGrid, LogOut, Monitor, MonitorCog,
+  CircleUserRound, Files, House, Info, LayoutGrid, Lock, LogOut, Monitor, MonitorCog,
   MonitorUp, Moon, Pencil, Plus, RefreshCw, Settings2, ShieldCheck, Sun,
   Wrench, LoaderCircle,
 } from "lucide-react";
@@ -145,6 +145,11 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, onJumpToReceive
           </p>}
           <DropdownMenuSeparator />
           {onOpenAvatarPicker && <DropdownMenuItem onSelect={onOpenAvatarPicker}><Pencil />{t("avatar.editEntryBtn")}</DropdownMenuItem>}
+          {model.appLockEnabled && model.onLockNow ? (
+            <DropdownMenuItem onSelect={model.onLockNow}><Lock />{t("kuku.appLockNowBtn")}</DropdownMenuItem>
+          ) : model.onOpenAppLockSetup ? (
+            <DropdownMenuItem onSelect={model.onOpenAppLockSetup}><Lock />{t("kuku.appLockSetupBtn")}</DropdownMenuItem>
+          ) : null}
           <DropdownMenuItem onSelect={onOpenFeedback}><CircleHelp />{t("proHome.footerHelp")}</DropdownMenuItem>
           {cloudEnabled && account?.signed_in && onSignOut && <>
             <DropdownMenuSeparator />
@@ -177,6 +182,14 @@ export function WorkspaceHeader({ model, pane, showAdd, showRefresh }: {
     {showAdd && <Button type="button" variant="outline" size="sm" className="mr-1.5" onClick={onOpenAddModal}><Plus />{t("mobile.addDeviceBtn")}</Button>}
     {showRefresh && <IconAction title={t("proHome.toolbarRefresh")} onClick={onRefreshSync} disabled={scanning}><RefreshCw className={cn(scanning && "animate-spin")} /></IconAction>}
     {(showAdd || showRefresh) && <Separator orientation="vertical" className="mx-2.5 data-vertical:self-center data-[orientation=vertical]:h-4" />}
+    {model.appLockEnabled && model.onLockNow && (
+      <IconAction
+        title={t("kuku.appLockTopbarTooltip")}
+        onClick={model.onLockNow}
+      >
+        <Lock />
+      </IconAction>
+    )}
     <IconAction
       title={theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
       onClick={onToggleTheme}

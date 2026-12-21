@@ -35,12 +35,28 @@ pub struct DesktopMonitorInfo {
     pub name: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub pixel_width: u32,
+    #[serde(default)]
+    pub pixel_height: u32,
     pub origin_x: i32,
     pub origin_y: i32,
     pub refresh_rate: u32,
     pub is_primary: bool,
     pub is_virtual: bool,
     pub native_id: u64,
+}
+
+impl DesktopMonitorInfo {
+    /// Returns physical framebuffer pixel dimensions when available (`> 0`),
+    /// falling back to logical `(width, height)` on 1x or non-HiDPI platforms.
+    pub fn effective_pixel_resolution(&self) -> (u32, u32) {
+        if self.pixel_width > 0 && self.pixel_height > 0 {
+            (self.pixel_width, self.pixel_height)
+        } else {
+            (self.width, self.height)
+        }
+    }
 }
 
 /// Computes the global virtual-desktop bounding box across all connected physical/virtual displays
@@ -85,6 +101,8 @@ pub fn compute_virtual_desktop_bounds(
         name: "All Displays".to_owned(),
         width: total_w,
         height: total_h,
+        pixel_width: 0,
+        pixel_height: 0,
         origin_x,
         origin_y,
         refresh_rate: if max_hz > 0 { max_hz } else { 60 },
@@ -693,6 +711,7 @@ pub fn hash_monitor_topology(monitors: &[DesktopMonitorInfo]) -> u64 {
     for m in monitors {
         mix(m.native_id);
         mix((u64::from(m.width) << 32) | u64::from(m.height));
+        mix((u64::from(m.pixel_width) << 32) | u64::from(m.pixel_height));
         mix(((m.origin_x as i64 as u64) << 32) ^ (m.origin_y as i64 as u32 as u64));
         mix(
             u64::from(m.refresh_rate)
@@ -3645,6 +3664,8 @@ mod tests {
             name: "Display 2".into(),
             width: 2560,
             height: 1440,
+            pixel_width: 0,
+            pixel_height: 0,
             origin_x: 1920,
             origin_y: -200,
             refresh_rate: 120,
@@ -3732,6 +3753,8 @@ mod tests {
             name: "Display 1".into(),
             width: 1920,
             height: 1080,
+            pixel_width: 0,
+            pixel_height: 0,
             origin_x: 0,
             origin_y: 0,
             refresh_rate: 60,
@@ -3895,6 +3918,8 @@ mod tests {
             name: "Display 1 (Primary)".into(),
             width: 1920,
             height: 1080,
+            pixel_width: 0,
+            pixel_height: 0,
             origin_x: 0,
             origin_y: 0,
             refresh_rate: 60,
@@ -3911,6 +3936,8 @@ mod tests {
             name: "All Displays".into(),
             width: 1920,
             height: 1080,
+            pixel_width: 0,
+            pixel_height: 0,
             origin_x: 0,
             origin_y: 0,
             refresh_rate: 60,
@@ -3929,6 +3956,8 @@ mod tests {
                 name: "Display 1 (Primary)".into(),
                 width: 1920,
                 height: 1080,
+                pixel_width: 0,
+                pixel_height: 0,
                 origin_x: 0,
                 origin_y: 0,
                 refresh_rate: 60,
@@ -3941,6 +3970,8 @@ mod tests {
                 name: "Display 2".into(),
                 width: 2560,
                 height: 1440,
+                pixel_width: 0,
+                pixel_height: 0,
                 origin_x: -2560,
                 origin_y: -360,
                 refresh_rate: 144,
@@ -3994,6 +4025,8 @@ mod tests {
             name: "Left".into(),
             width: 1920,
             height: 1080,
+            pixel_width: 0,
+            pixel_height: 0,
             origin_x: -1920,
             origin_y: 0,
             refresh_rate: 60,
@@ -4006,6 +4039,8 @@ mod tests {
             name: "Right".into(),
             width: 1920,
             height: 1080,
+            pixel_width: 0,
+            pixel_height: 0,
             origin_x: 0,
             origin_y: 0,
             refresh_rate: 60,

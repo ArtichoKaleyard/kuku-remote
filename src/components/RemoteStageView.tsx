@@ -87,7 +87,7 @@ import { DesktopStageBar } from "./DesktopStageBar";
 import { PanelErrorBoundary } from "./ErrorBoundary";
 import { StageMinimap } from "./StageMinimap";
 import { MobileKeyboardDock } from "./MobileKeyboardDock";
-import { MobileControlCenter } from "./MobileControlCenter";
+import { MobileControlCenter, type ControlCenterPage } from "./MobileControlCenter";
 import { LandscapeEdgeTriggers, MobileGestureGuide } from "./MobileGestureGuide";
 import { TouchVirtualMouseOverlay } from "./TouchVirtualMouseOverlay";
 import { DisplayResolutionScopeModal } from "./DisplayResolutionScopeModal";
@@ -1286,6 +1286,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     keyboardObstaclePx,
   ]);
   const [mobileActionsOpen, setMobileActionsOpen] = useState(false);
+  const [mobileControlCenterInitialPage, setMobileControlCenterInitialPage] =
+    useState<ControlCenterPage>("main");
   const [floatingMouseVisible, setFloatingMouseVisible] = useState(true);
   const [touchVirtualMouseEnabled, setTouchVirtualMouseEnabled] = useState<boolean>(() =>
     loadTouchVirtualMouseEnabled()
@@ -1638,6 +1640,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       const active = Boolean((ev as CustomEvent<{ active?: boolean }>).detail?.active);
       if (active) {
         setMobileActionsOpen(false);
+        setMobileControlCenterInitialPage("main");
         setMobileKeyboardOpen(false);
         setSignalPopupOpen(false);
         setLagPopupOpen(false);
@@ -1682,6 +1685,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           return true;
         }
         setMobileActionsOpen(false);
+        setMobileControlCenterInitialPage("main");
         return true;
       }
       if (touchVmouseBackRef.current?.()) {
@@ -2819,15 +2823,6 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       ) {
         return;
       }
-      lastFitReqRef.current = { key: activeDesktopSessionKey, w: reqW, h: reqH };
-      fitOscillationGuardRef.current.recordApplied(
-        fitGuardKey,
-        reqW,
-        reqH,
-        Date.now(),
-        fitHiDpiPref === true
-      );
-
       const fitPermanent = Boolean(
         activeDesktopSessionKey && fitWindowPermanentMap[activeDesktopSessionKey]
       );
@@ -2844,6 +2839,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
             activeHiDpiOverride === undefined
           ? savedScaleForFit.scalePercent > 100
           : fitHiDpiPref;
+      lastFitReqRef.current = { key: activeDesktopSessionKey, w: reqW, h: reqH };
+      fitOscillationGuardRef.current.recordApplied(
+        fitGuardKey,
+        reqW,
+        reqH,
+        Date.now(),
+        fitEffHiDpi === true
+      );
       onDisplayResolutionAppliedRef.current?.();
       void remoteApi
         .setRemoteDisplayResolution(
@@ -2865,7 +2868,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           if (cancelled) return;
           if (
             isMacTarget &&
-            fitHiDpiPref === true &&
+            fitEffHiDpi === true &&
             activeTargetSupportsHiDpi === undefined &&
             (fresh?.supports_hi_dpi === false ||
               (typeof detail === "string" &&
@@ -2892,10 +2895,17 @@ export function RemoteStageView(props: RemoteStageViewProps) {
             const exactLogicalMatch =
               Math.abs(appliedW - reqW) <= 64 && Math.abs(appliedH - reqH) <= 64;
             const exactHiDpi2xMatch =
-              fitHiDpiPref === true &&
+              fitEffHiDpi === true &&
               Math.abs(appliedW - reqW * 2) <= 64 &&
               Math.abs(appliedH - reqH * 2) <= 64;
-            if (!exactLogicalMatch && !exactHiDpi2xMatch) {
+            if (exactLogicalMatch && fresh?.current_hi_dpi === true) {
+              fitOscillationGuardRef.current.acknowledgeSnappedResolution(
+                activeDesktopTargetKey,
+                appliedW,
+                appliedH,
+                true
+              );
+            } else if (!exactLogicalMatch && !exactHiDpi2xMatch) {
               if (!activeTarget.capabilities.desktop?.is_virtual) {
                 fitOscillationGuardRef.current.acknowledgeSnappedResolution(
                   activeDesktopTargetKey,
@@ -4736,7 +4746,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   onCanvasPointer("up", e);
                 }}
                 onLostPointerCapture={(e) => {
-                  if (isDesktopTarget && e.pointerType === "touch" && e.target === e.currentTarget) {
+                  if (
+                    (!isDesktopTarget || e.pointerType === "touch") &&
+                    e.target === e.currentTarget
+                  ) {
                     onCanvasPointer("up", e);
                   }
                 }}
@@ -7398,21 +7411,41 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     </Button>
                   )}
 
-                  {activeTarget.capabilities.android?.supports_vm_lifecycle && (
-                    <Button variant="ghost" size="sm"
-                      type="button"
-                      className="kr-android-rail-btn"
-                      disabled={!isTargetRunning || viewOnlyMode}
-                      title={t("stage.railRotate")}
-                      onClick={() => onSendNav("rotate")}
-                    >
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M21 12a9 9 0 1 1-3-6.7" />
-                        <polyline points="21 3 21 9 15 9" />
-                      </svg>
-                      <span>{t("stage.railRotate")}</span>
-                    </Button>
-                  )}
+                  {(() => {
+                    const supportsVmLifecycle = Boolean(
+                      activeTarget.capabilities.android?.supports_vm_lifecycle
+                    );
+                    const displayDeg = cssRotDeg === -90 ? 270 : cssRotDeg;
+                    const isRotated = !supportsVmLifecycle && cssRotDeg !== 0;
+                    const rotateTitle = isRotated
+                      ? t("stage.proRotateScreenAngle", { deg: displayDeg })
+                      : t("stage.railRotate");
+                    return (
+                      <Button variant="ghost" size="sm"
+                        type="button"
+                        className={`kr-android-rail-btn${isRotated ? " active" : ""}`}
+                        disabled={supportsVmLifecycle ? !isTargetRunning || viewOnlyMode : false}
+                        aria-pressed={isRotated}
+                        title={rotateTitle}
+                        onClick={() => {
+                          if (supportsVmLifecycle) {
+                            onSendNav("rotate");
+                          } else {
+                            onToggleRotateScreen?.();
+                          }
+                        }}
+                      >
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M21 12a9 9 0 1 1-3-6.7" />
+                          <polyline points="21 3 21 9 15 9" />
+                        </svg>
+                        <span>{t("stage.railRotate")}</span>
+                        {isRotated && (
+                          <span className="kr-android-rail-angle-badge">{displayDeg}°</span>
+                        )}
+                      </Button>
+                    );
+                  })()}
 
                   <div className="kr-android-rail-divider" />
 
@@ -7558,6 +7591,17 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         }
                       }}
                       onDirectText={(txt) => onDirectText?.(txt)}
+                      onSendKeyCombo={onSendKeyCombo}
+                      customCombos={isDesktopTarget ? stagePrefs.customRemoteCombos : undefined}
+                      onOpenCustomComboManager={
+                        isDesktopTarget
+                          ? () => {
+                              setMobileKeyboardOpen(false);
+                              setMobileControlCenterInitialPage("shortcuts");
+                              setMobileActionsOpen(true);
+                            }
+                          : undefined
+                      }
                       onObstaclePxChange={setKeyboardObstaclePx}
                       onClose={() => {
                         setMobileKeyboardOpen(false);
@@ -7672,6 +7716,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           className={`kr-kuku-bar-btn ${mobileKeyboardOpen ? "active" : ""}`}
                           onClick={() => {
                             setMobileActionsOpen(false);
+                            setMobileControlCenterInitialPage("main");
                             setMobileKeyboardOpen((v) => !v);
                           }}
                         >
@@ -7694,6 +7739,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           className={`kr-kuku-bar-btn ${mobileActionsOpen ? "active" : ""}`}
                           onClick={() => {
                             setMobileKeyboardOpen(false);
+                            setMobileControlCenterInitialPage("main");
                             setMobileActionsOpen(true);
                           }}
                         >
@@ -7744,7 +7790,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   <MobileControlCenter
                     t={t}
                     open={mobileActionsOpen}
-                    onClose={() => setMobileActionsOpen(false)}
+                    initialPage={mobileControlCenterInitialPage}
+                    onClose={() => {
+                      setMobileActionsOpen(false);
+                      setMobileControlCenterInitialPage("main");
+                    }}
                     backHandlerRef={mobileControlCenterBackRef}
                     activeHost={activeHost}
                     activeTarget={activeTarget}

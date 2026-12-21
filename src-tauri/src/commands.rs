@@ -9528,12 +9528,14 @@ pub fn set_host_totp_policy(
     mode: Option<kuku_proto::HostTotpMode>,
     require_totp_for_trusted: Option<bool>,
     require_totp_even_with_piv: Option<bool>,
+    require_totp_for_same_account: Option<bool>,
     state: State<'_, RemoteAppState>,
 ) -> Result<kuku_remote_backend::HostTotpStatusView, String> {
     kuku_remote_backend::ops::set_host_totp_policy(
         mode,
         require_totp_for_trusted,
         require_totp_even_with_piv,
+        require_totp_for_same_account,
         &state,
     )
 }
@@ -9586,6 +9588,36 @@ pub async fn get_desktop_permissions() -> Result<crate::desktop_host::DesktopPer
 #[tauri::command]
 pub async fn get_macos_prelogin_status() -> Result<crate::autostart::MacosPreloginStatus, String> {
     Box::pin(kuku_remote_backend::ops::get_macos_prelogin_status()).await
+}
+
+#[tauri::command]
+pub async fn get_keep_awake_status(
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::KeepAwakeStatus, String> {
+    Box::pin(kuku_remote_backend::ops::get_keep_awake_status(&state)).await
+}
+
+#[tauri::command]
+pub async fn set_keep_awake_preferences(
+    enabled: Option<bool>,
+    prevent_lid_sleep: Option<bool>,
+    state: State<'_, RemoteAppState>,
+    app: AppHandle,
+) -> Result<kuku_remote_backend::KeepAwakeStatus, String> {
+    let status = Box::pin(kuku_remote_backend::ops::set_keep_awake_preferences(
+        &state,
+        enabled,
+        prevent_lid_sleep,
+    ))
+    .await?;
+    #[cfg(not(mobile))]
+    {
+        crate::desktop_tray::refresh_desktop_tray_and_guard(&app);
+        let _ = app.emit("keep-awake-updated", &status);
+    }
+    #[cfg(mobile)]
+    let _ = &app;
+    Ok(status)
 }
 
 #[tauri::command]
@@ -12181,6 +12213,22 @@ pub fn export_diagnostic_logs_zip(
 }
 
 #[tauri::command]
+pub async fn export_remote_host_diagnostic_logs_zip(
+    host_id: String,
+    include_crash_reports: Option<bool>,
+    state: tauri::State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::ops::ExportedDiagnosticZip, String> {
+    Box::pin(
+        kuku_remote_backend::ops::export_remote_host_diagnostic_logs_zip(
+            &state,
+            &host_id,
+            include_crash_reports.unwrap_or(true),
+        ),
+    )
+    .await
+}
+
+#[tauri::command]
 pub fn get_ui_preferences(state: State<'_, RemoteAppState>) -> crate::UiPreferencesView {
     kuku_remote_backend::ops::get_ui_preferences(&state)
 }
@@ -13368,6 +13416,10 @@ mod ipc_stack_budget_tests {
             (
                 "update_saved_host_endpoints",
                 ret_sz_5::<_, _, _, _, St, _>(update_saved_host_endpoints),
+            ),
+            (
+                "export_remote_host_diagnostic_logs_zip",
+                ret_sz_3::<_, _, St, _>(export_remote_host_diagnostic_logs_zip),
             ),
         ];
 

@@ -38,6 +38,17 @@ import {
   type SettingsOutlineMenuSection,
 } from "./settingsOutline.ts";
 
+const ALL_MENUS: SettingsOutlineMenuSection[] = [
+  "general",
+  "display",
+  "shortcuts",
+  "private_net",
+  "security",
+  "permissions",
+  "account",
+  "about",
+];
+
 const desktopNativeFlags: SettingsOutlineFlags = {
   isNativeMobilePlatform: false,
   isWebRuntime: false,
@@ -52,33 +63,100 @@ const desktopNativeFlags: SettingsOutlineFlags = {
 };
 
 void describe("buildDesktopSettingsOutline", () => {
-  void it("includes desktop general sections and omits web local state on native desktop", () => {
-    const items = buildDesktopSettingsOutline("general", desktopNativeFlags);
-    assert.deepEqual(
-      items.map((i) => i.id),
-      [
-        "sec-general-appearance",
-        "sec-general-session",
-        "sec-general-network-profile",
-      ]
-    );
-  });
-
-  void it("includes web state in general and puts shortcut cards in shortcuts tab", () => {
+  void it("includes desktop general host lifecycle sections and omits web local state on native desktop", () => {
     const items = buildDesktopSettingsOutline("general", {
       ...desktopNativeFlags,
-      isWebRuntime: true,
+      keepAwakeActive: true,
     });
     assert.deepEqual(
       items.map((i) => i.id),
       [
         "sec-general-appearance",
-        "sec-general-session",
+        "sec-host-startup",
+        "sec-host-keepawake",
+        "sec-host-prelogin",
+      ]
+    );
+    assert.equal(items[2]?.badgeTone, "online");
+
+    const noPreloginNoKeepAwake = buildDesktopSettingsOutline("general", {
+      ...desktopNativeFlags,
+      keepAwakeSupported: false,
+      hasPreloginService: false,
+    });
+    assert.deepEqual(
+      noPreloginNoKeepAwake.map((i) => i.id),
+      ["sec-general-appearance", "sec-host-startup"]
+    );
+  });
+
+  void it("includes web state in general and omits desktop host lifecycle sections on web and mobile", () => {
+    const webItems = buildDesktopSettingsOutline("general", {
+      ...desktopNativeFlags,
+      isWebRuntime: true,
+    });
+    assert.deepEqual(
+      webItems.map((i) => i.id),
+      ["sec-general-appearance", "sec-general-web-state"]
+    );
+
+    const mobileItems = buildDesktopSettingsOutline("general", {
+      ...desktopNativeFlags,
+      isNativeMobilePlatform: true,
+      keepAwakeSupported: true,
+    });
+    assert.deepEqual(
+      mobileItems.map((i) => i.id),
+      ["sec-general-appearance"]
+    );
+  });
+
+  void it("returns display tab sections with conditional virtual display and badges", () => {
+    const desktopDisplay = buildDesktopSettingsOutline("display", {
+      ...desktopNativeFlags,
+      virtualDisplayActive: true,
+      dataSaverEnabled: true,
+    });
+    assert.deepEqual(
+      desktopDisplay.map((i) => i.id),
+      [
+        "sec-display-virtual",
+        "sec-display-stage",
+        "sec-display-clipboard-audio",
+        "sec-display-codec",
+        "sec-general-labs",
+        "sec-general-data-saver",
         "sec-general-network-profile",
-        "sec-general-web-state",
+      ]
+    );
+    assert.equal(desktopDisplay[0]?.badgeTone, "online");
+    assert.equal(desktopDisplay[5]?.badgeTone, "online");
+
+    const webDisplay = buildDesktopSettingsOutline("display", {
+      ...desktopNativeFlags,
+      isWebRuntime: true,
+    });
+    assert.equal(webDisplay.some((i) => i.id === "sec-display-virtual"), false);
+    assert.deepEqual(
+      webDisplay.map((i) => i.id),
+      [
+        "sec-display-stage",
+        "sec-display-clipboard-audio",
+        "sec-display-codec",
+        "sec-general-labs",
+        "sec-general-data-saver",
+        "sec-general-network-profile",
       ]
     );
 
+    const noVddDisplay = buildDesktopSettingsOutline("display", {
+      ...desktopNativeFlags,
+      hasVirtualDisplay: false,
+    });
+    assert.equal(noVddDisplay.some((i) => i.id === "sec-display-virtual"), false);
+  });
+
+  void it("puts shortcut cards in shortcuts tab and hides them on native mobile", () => {
     const desktopShortcuts = buildDesktopSettingsOutline("shortcuts", desktopNativeFlags);
     assert.deepEqual(
       desktopShortcuts.map((i) => i.id),
@@ -93,6 +171,12 @@ void describe("buildDesktopSettingsOutline", () => {
       webShortcuts.map((i) => i.id),
       ["sec-shortcuts-custom", "sec-general-shortcuts"]
     );
+
+    const mobileShortcuts = buildDesktopSettingsOutline("shortcuts", {
+      ...desktopNativeFlags,
+      isNativeMobilePlatform: true,
+    });
+    assert.deepEqual(mobileShortcuts, []);
   });
 
   void it("links private_net disclosures and sets online badge when private cloud is enabled", () => {
@@ -116,7 +200,7 @@ void describe("buildDesktopSettingsOutline", () => {
     assert.equal(webItems.some((i) => i.id === "sec-net-p2p"), false);
   });
 
-  void it("filters conditional security cards when agent host or MCP gateway are unavailable", () => {
+  void it("always shows app lock and filters conditional security cards with proper indentation and badges", () => {
     const webMinimal = buildDesktopSettingsOutline("security", {
       ...desktopNativeFlags,
       isWebRuntime: true,
@@ -126,8 +210,19 @@ void describe("buildDesktopSettingsOutline", () => {
     });
     assert.deepEqual(
       webMinimal.map((i) => i.id),
-      ["sec-sec-privacy", "sec-sec-encryption"]
+      ["sec-sec-app-lock", "sec-sec-privacy", "sec-sec-encryption"]
     );
+
+    const webWithAgent = buildDesktopSettingsOutline("security", {
+      ...desktopNativeFlags,
+      isWebRuntime: true,
+      agentSupported: true,
+      hasTerminalAndMcp: false,
+      hasMcpGateway: false,
+    });
+    assert.equal(webWithAgent.some((i) => i.id === "sec-sec-host-totp"), false);
+    assert.equal(webWithAgent.some((i) => i.id === "sec-sec-agent-only"), true);
+    assert.equal(webWithAgent.some((i) => i.id === "sec-sec-trusted-audit"), true);
 
     const nativeControllerOnly = buildDesktopSettingsOutline("security", {
       ...desktopNativeFlags,
@@ -138,30 +233,50 @@ void describe("buildDesktopSettingsOutline", () => {
     });
     assert.deepEqual(
       nativeControllerOnly.map((i) => i.id),
-      ["sec-sec-privacy", "sec-sec-encryption", "sec-sec-remote-power"]
+      [
+        "sec-sec-app-lock",
+        "sec-sec-privacy",
+        "sec-sec-encryption",
+        "sec-sec-remote-power",
+      ]
     );
 
     const full = buildDesktopSettingsOutline("security", {
       ...desktopNativeFlags,
+      appLockEnabled: true,
+      hostTotpEnabled: true,
+      agentOnlyEnabled: true,
       remotePowerActive: true,
       mcpGatewayRunning: true,
     });
     assert.deepEqual(
       full.map((i) => i.id),
       [
+        "sec-sec-app-lock",
         "sec-sec-host-shield",
+        "sec-sec-guard-lan",
         "sec-sec-privacy",
-        "sec-sec-encryption",
         "sec-sec-auth-policy",
+        "sec-sec-host-totp",
+        "sec-sec-agent-only",
+        "sec-sec-trusted-audit",
+        "sec-sec-encryption",
         "sec-sec-terminal-mcp",
-        "sec-sec-persistence",
         "sec-sec-remote-power",
         "sec-sec-mcp-gateway",
       ]
     );
-    assert.equal(full[0]?.badgeTone, "online");
-    assert.equal(full[6]?.badgeTone, "online");
-    assert.equal(full[7]?.badgeTone, "online");
+    const byId = new Map(full.map((item) => [item.id, item]));
+    assert.equal(byId.get("sec-sec-app-lock")?.badgeTone, "online");
+    assert.equal(byId.get("sec-sec-host-shield")?.badgeTone, "online");
+    assert.equal(byId.get("sec-sec-guard-lan")?.indent, true);
+    assert.equal(byId.get("sec-sec-host-totp")?.indent, true);
+    assert.equal(byId.get("sec-sec-host-totp")?.badgeTone, "online");
+    assert.equal(byId.get("sec-sec-agent-only")?.indent, true);
+    assert.equal(byId.get("sec-sec-agent-only")?.badgeTone, "online");
+    assert.equal(byId.get("sec-sec-trusted-audit")?.indent, true);
+    assert.equal(byId.get("sec-sec-remote-power")?.badgeTone, "online");
+    assert.equal(byId.get("sec-sec-mcp-gateway")?.badgeTone, "online");
   });
 
   void it("returns permissions sections with conditional file scope card", () => {
@@ -181,12 +296,27 @@ void describe("buildDesktopSettingsOutline", () => {
     );
   });
 
-  void it("returns about and conditional account sections", () => {
+  void it("returns about and conditional account sections with indented sub-items", () => {
     const about = buildDesktopSettingsOutline("about", desktopNativeFlags);
     assert.deepEqual(
       about.map((i) => i.id),
       ["sec-about-update", "sec-about-app", "sec-about-changelog"]
     );
+
+    const signedInAccount = buildDesktopSettingsOutline("account", desktopNativeFlags);
+    assert.deepEqual(
+      signedInAccount.map((i) => i.id),
+      [
+        "sec-account-profile",
+        "sec-account-totp",
+        "sec-account-cloud-sync",
+        "sec-account-oauth",
+        "sec-account-devices",
+      ]
+    );
+    assert.equal(signedInAccount[1]?.indent, true);
+    assert.equal(signedInAccount[2]?.indent, true);
+    assert.equal(signedInAccount[3]?.indent, true);
 
     const signedOutWeb = buildDesktopSettingsOutline("account", {
       ...desktopNativeFlags,
@@ -199,19 +329,10 @@ void describe("buildDesktopSettingsOutline", () => {
     );
   });
 
-  void it("assigns a non-empty icon identifier to every outline item across all tabs", () => {
-    const menus: SettingsOutlineMenuSection[] = [
-      "general",
-      "shortcuts",
-      "private_net",
-      "security",
-      "permissions",
-      "about",
-      "account",
-    ];
-    for (const menu of menus) {
+  void it("assigns a non-empty icon identifier to every outline item across all 8 tabs", () => {
+    for (const menu of ALL_MENUS) {
       const items = buildDesktopSettingsOutline(menu, desktopNativeFlags);
-      assert.ok(items.length > 0);
+      assert.ok(items.length > 0, `expected items for tab ${menu}`);
       for (const item of items) {
         assert.ok(typeof item.icon === "string" && item.icon.length > 0);
       }
@@ -282,22 +403,67 @@ void describe("searchSettingsCatalog", () => {
   const zhFlat = flattenLocale(zhCN);
   const mockT = (key: string) => zhFlat[key] ?? key;
 
+  void it("keeps search catalog 100% synchronized with every outline item across all 8 tabs", () => {
+    const scenarios: SettingsOutlineFlags[] = [
+      desktopNativeFlags,
+      { ...desktopNativeFlags, isWebRuntime: true },
+      { ...desktopNativeFlags, isNativeMobilePlatform: true },
+      { ...desktopNativeFlags, agentSupported: false, signedIn: false },
+    ];
+    for (const flags of scenarios) {
+      const catalog = buildVisibleSettingsSearchCatalog(flags);
+      const catalogByKey = new Map(catalog.map((e) => [`${e.menu}:${e.id}`, e]));
+      for (const menu of ALL_MENUS) {
+        const outline = buildDesktopSettingsOutline(menu, flags);
+        for (const item of outline) {
+          const entry = catalogByKey.get(`${menu}:${item.id}`);
+          assert.ok(entry, `missing search catalog entry for ${menu}:${item.id}`);
+          assert.equal(entry.labelKey, item.labelKey);
+          assert.equal(entry.icon, item.icon);
+          assert.equal(entry.disclosureId, item.disclosureId);
+        }
+      }
+    }
+  });
+
   void it("returns empty array for blank query", () => {
     assert.deepEqual(searchSettingsCatalog("   ", desktopNativeFlags, mockT), []);
   });
 
-  void it("finds sec-sec-persistence in security tab for Chinese and English autostart keywords", () => {
-    const zhHits = searchSettingsCatalog("\u5f00\u673a\u81ea\u542f\u52a8", desktopNativeFlags, mockT);
-    assert.ok(zhHits.length > 0);
-    assert.equal(zhHits[0]?.id, "sec-sec-persistence");
-    assert.equal(zhHits[0]?.menu, "security");
-
-    const enHits = searchSettingsCatalog("autostart", desktopNativeFlags, mockT);
-    assert.ok(enHits.some((r) => r.id === "sec-sec-persistence" && r.menu === "security"));
-    assert.equal(enHits[0]?.id, "sec-sec-persistence");
+  void it("matches all required bilingual queries to their target sections", () => {
+    const cases: Array<{ query: string; id: string; menu: SettingsOutlineMenuSection }> = [
+      { query: "\u865a\u62df\u663e\u793a\u5c4f", id: "sec-display-virtual", menu: "display" },
+      { query: "virtual display", id: "sec-display-virtual", menu: "display" },
+      { query: "\u4fdd\u6d3b", id: "sec-host-keepawake", menu: "general" },
+      { query: "\u5408\u76d6", id: "sec-host-keepawake", menu: "general" },
+      { query: "keep awake", id: "sec-host-keepawake", menu: "general" },
+      { query: "\u9632\u4f11\u7720", id: "sec-host-keepawake", menu: "general" },
+      { query: "\u9501\u5b9a\u5ba2\u6237\u7aef", id: "sec-sec-app-lock", menu: "security" },
+      { query: "app lock", id: "sec-sec-app-lock", menu: "security" },
+      { query: "2FA", id: "sec-sec-host-totp", menu: "security" },
+      { query: "\u540c\u8d26\u53f7", id: "sec-sec-host-totp", menu: "security" },
+      { query: "AV1", id: "sec-display-codec", menu: "display" },
+      { query: "\u6df7\u5408", id: "sec-general-labs", menu: "display" },
+      { query: "\u5f00\u673a\u81ea\u542f", id: "sec-host-startup", menu: "general" },
+      { query: "\u9884\u767b\u5f55", id: "sec-host-prelogin", menu: "general" },
+      { query: "\u53ea\u53d7\u63a7", id: "sec-sec-agent-only", menu: "security" },
+      { query: "\u4fe1\u4efb\u8bbe\u5907", id: "sec-sec-trusted-audit", menu: "security" },
+      { query: "\u5ba1\u8ba1\u65e5\u5fd7", id: "sec-sec-trusted-audit", menu: "security" },
+      { query: "\u526a\u8d34\u677f", id: "sec-display-clipboard-audio", menu: "display" },
+      { query: "\u9ea6\u514b\u98ce", id: "sec-display-clipboard-audio", menu: "display" },
+    ];
+    for (const tc of cases) {
+      const hits = searchSettingsCatalog(tc.query, desktopNativeFlags, mockT);
+      assert.ok(
+        hits.some((r) => r.id === tc.id && r.menu === tc.menu),
+        `expected query "${tc.query}" to match ${tc.menu}:${tc.id}, got ${JSON.stringify(
+          hits.map((h) => `${h.menu}:${h.id}`)
+        )}`
+      );
+    }
   });
 
-  void it("finds proxy with disclosureId and update/data-saver sections", () => {
+  void it("finds proxy with disclosureId and update/data-saver/fullscreen sections", () => {
     const proxyHits = searchSettingsCatalog("\u4ee3\u7406", desktopNativeFlags, mockT);
     assert.ok(proxyHits.length > 0);
     assert.equal(proxyHits[0]?.id, "sec-net-proxy");
@@ -310,7 +476,7 @@ void describe("searchSettingsCatalog", () => {
 
     const dataSaverHits = searchSettingsCatalog("\u7701\u6d41", desktopNativeFlags, mockT);
     assert.equal(dataSaverHits[0]?.id, "sec-general-data-saver");
-    assert.equal(dataSaverHits[0]?.menu, "general");
+    assert.equal(dataSaverHits[0]?.menu, "display");
 
     const fullscreenHits = searchSettingsCatalog("fullscreen", desktopNativeFlags, mockT);
     assert.equal(fullscreenHits[0]?.id, "sec-shortcuts-custom");
@@ -328,10 +494,14 @@ void describe("searchSettingsCatalog", () => {
       agentSupported: false,
       cloudEnabled: false,
     });
-    assert.equal(webNoAgentCatalog.some((e) => e.id === "sec-sec-persistence"), false);
+    assert.equal(webNoAgentCatalog.some((e) => e.id === "sec-host-startup"), false);
+    assert.equal(webNoAgentCatalog.some((e) => e.id === "sec-host-keepawake"), false);
+    assert.equal(webNoAgentCatalog.some((e) => e.id === "sec-host-prelogin"), false);
+    assert.equal(webNoAgentCatalog.some((e) => e.id === "sec-display-virtual"), false);
     assert.equal(webNoAgentCatalog.some((e) => e.id === "sec-general-bosskey"), false);
     assert.equal(webNoAgentCatalog.some((e) => e.id === "sec-about-update"), false);
     assert.equal(webNoAgentCatalog.some((e) => e.id === "sec-account-profile"), false);
     assert.equal(webNoAgentCatalog.some((e) => e.id === "sec-general-web-state"), true);
+    assert.equal(webNoAgentCatalog.some((e) => e.id === "sec-sec-app-lock"), true);
   });
 });

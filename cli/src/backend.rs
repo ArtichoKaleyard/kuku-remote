@@ -1178,3 +1178,100 @@ pub async fn run_dynamic_mcp_stdio_loop(data_dir: PathBuf) -> ! {
 
     std::process::exit(0);
 }
+
+/// Runs `kuku remote diag-export [--host <host>] [--out <path>] [--no-crash-reports] [--json]`.
+pub async fn run_diag_export_command(
+    host_id: Option<String>,
+    out: Option<String>,
+    no_crash_reports: bool,
+    as_json: bool,
+) -> i32 {
+    let data_dir = kuku_remote::resolve_remote_data_dir();
+    let state = super::state::CliState::load(&data_dir);
+    let eff_host = host_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or(state.default_host_id);
+
+    let disp = CliMcpDispatcher::connect_auto(data_dir).await;
+    let mut args = json!({
+        "include_crash_reports": !no_crash_reports,
+    });
+    if let Some(ref hid) = eff_host {
+        args["host_id"] = json!(hid);
+    }
+    if let Some(ref out_path) = out {
+        args["output_path"] = json!(out_path);
+    }
+
+    let res = match disp.call_tool("kuku_export_diag_logs", args.clone()).await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let res = if res.get("isError").and_then(|v| v.as_bool()) == Some(true)
+        && res
+            .pointer("/structuredContent/error/code")
+            .and_then(|v| v.as_str())
+            == Some("MODE_VIEW_ONLY")
+    {
+        let mut mode_args = json!({ "mode": "background" });
+        if let Some(ref hid) = eff_host {
+            mode_args["host_id"] = json!(hid);
+        }
+        let _ = disp.call_tool("kuku_set_mode", mode_args).await;
+        match disp.call_tool("kuku_export_diag_logs", args).await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        }
+    } else {
+        res
+    };
+
+    if res.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+        let code = res
+            .pointer("/structuredContent/error/code")
+            .and_then(|v| v.as_str())
+            .unwrap_or("EXECUTION_FAILED");
+        let msg = res
+            .pointer("/structuredContent/error/message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("failed to export remote diagnostic logs");
+        eprintln!("error [{code}]: {msg}");
+        return 1;
+    }
+
+    let sc = res.get("structuredContent").cloned().unwrap_or(Value::Null);
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&sc).unwrap_or_default()
+        );
+    } else {
+        println!(
+            "Exported diagnostic logs -> {} ({} bytes, {} entries, {} lines, {} warn/error, host {} {}/{})",
+            sc.get("zip_path").and_then(|v| v.as_str()).unwrap_or(""),
+            sc.get("size_bytes").and_then(|v| v.as_u64()).unwrap_or(0),
+            sc.get("entries_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            sc.get("total_lines").and_then(|v| v.as_u64()).unwrap_or(0),
+            sc.get("warn_error_count")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            sc.get("host_version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown"),
+            sc.get("host_os").and_then(|v| v.as_str()).unwrap_or("unknown"),
+            sc.get("host_arch")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown"),
+        );
+    }
+    0
+}

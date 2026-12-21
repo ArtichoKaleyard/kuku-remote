@@ -4,9 +4,9 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
 import {
-  ArrowLeft, ArrowRightLeft, BookOpen, ChevronRight, Command, Eye, Folder,
-  Keyboard, LayoutGrid, LogOut, Maximize, Mic, Monitor, PictureInPicture2,
-  Power, RotateCw, ShieldAlert, ShieldCheck, Signal, Unplug, Volume2, VolumeX, X,
+  ArrowDown, ArrowLeft, ArrowRightLeft, ArrowUp, BookOpen, ChevronRight, Command, Download, Eye, Folder,
+  Keyboard, LayoutGrid, LogOut, Maximize, Mic, Monitor, Pencil, PictureInPicture2,
+  Plus, Power, RotateCw, ShieldAlert, ShieldCheck, Signal, Trash2, Unplug, Volume2, VolumeX, X,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { capturePointerSafe, isWebControllerRuntime, remoteApi } from "../api/remote";
@@ -86,6 +86,15 @@ import {
   type WinToMacModifierMap,
 } from "../utils/stageViewportPreferences";
 import { isLocalMacClient } from "../utils/hidKeyMap";
+import {
+  MAX_CUSTOM_REMOTE_COMBOS,
+  deleteCustomRemoteCombo,
+  formatRemoteComboForDisplay,
+  reorderCustomRemoteCombos,
+  upsertCustomRemoteCombo,
+  type CustomRemoteComboItem,
+} from "../utils/customRemoteCombos";
+import { CustomRemoteComboEditor } from "./CustomRemoteComboEditor";
 
 export type ControlCenterPage =
   | "main"
@@ -100,6 +109,7 @@ export type ControlCenterPage =
 interface MobileControlCenterProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   open: boolean;
+  initialPage?: ControlCenterPage;
   onClose: () => void;
   activeHost: ConnectedHostView;
   activeTarget: RemoteTargetSummary;
@@ -546,11 +556,31 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     remoteHostUpdateStatus = null,
     onUpdateRemoteHostUpdateStatus,
     backHandlerRef,
+    initialPage = "main",
   } = props;
 
-  const [page, setPage] = useState<ControlCenterPage>("main");
+  const [page, setPage] = useState<ControlCenterPage>(initialPage);
+  const [crcManageMode, setCrcManageMode] = useState(false);
+  const [crcEditorOpen, setCrcEditorOpen] = useState(false);
+  const [crcEditingItem, setCrcEditingItem] = useState<CustomRemoteComboItem | null>(null);
   const [checkingHostOta, setCheckingHostOta] = useState(false);
   const [triggeringHostOta, setTriggeringHostOta] = useState(false);
+  const [exportingHostLogs, setExportingHostLogs] = useState(false);
+  const handleExportHostLogs = () => {
+    if (exportingHostLogs || !activeHost?.connected || !activeHost?.host_id) return;
+    setExportingHostLogs(true);
+    void remoteApi
+      .exportRemoteHostDiagnosticLogsZip(activeHost.host_id, true)
+      .then((res) => {
+        onShowToast?.(
+          t("stage.exportHostDiagLogsSavedToast", {
+            path: res.zip_path || res.file_name,
+          })
+        );
+      })
+      .catch((err) => onShowToast?.(localizeRemoteError(err, t)))
+      .finally(() => setExportingHostLogs(false));
+  };
   const [qualityTab, setQualityTab] = useState<"preset" | "custom">(
     customBitrateMbps != null ? "custom" : "preset"
   );
@@ -716,11 +746,29 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     panel.current.focus({ preventScroll: true });
   }, [open, page]);
 
+  const prevOpenRef = useRef(false);
   useEffect(() => {
-    if (!open) {
+    if (open && !prevOpenRef.current) {
+      setPage(initialPage);
+      setCrcEditorOpen(false);
+      setCrcEditingItem(null);
+      setCrcManageMode(false);
+    } else if (!open && prevOpenRef.current) {
       setPage("main");
+      setCrcEditorOpen(false);
+      setCrcEditingItem(null);
+      setCrcManageMode(false);
     }
-  }, [open]);
+    prevOpenRef.current = open;
+  }, [open, initialPage]);
+
+  useEffect(() => {
+    if (page !== "shortcuts") {
+      setCrcEditorOpen(false);
+      setCrcEditingItem(null);
+      setCrcManageMode(false);
+    }
+  }, [page]);
 
   useEffect(() => {
     if (!backHandlerRef) return;
@@ -729,7 +777,15 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
       return;
     }
     backHandlerRef.current = () => {
+      if (page === "shortcuts" && crcEditorOpen) {
+        setCrcEditorOpen(false);
+        setCrcEditingItem(null);
+        return true;
+      }
       if (page !== "main") {
+        if (page === "shortcuts") {
+          setCrcManageMode(false);
+        }
         setPage(page === "network" ? "more" : "main");
         return true;
       }
@@ -738,7 +794,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     return () => {
       backHandlerRef.current = null;
     };
-  }, [backHandlerRef, open, page]);
+  }, [backHandlerRef, open, page, crcEditorOpen]);
 
   if (!open) return null;
 
@@ -949,7 +1005,17 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     <div className="kr-kuku-subhead">
       {page !== "main" && (
         <Button variant="ghost" size="sm" type="button" className="kr-kuku-back-btn" aria-label={t("kuku.navBack")}
-          onClick={() => setPage(backTo)}>
+          onClick={() => {
+            if (page === "shortcuts" && crcEditorOpen) {
+              setCrcEditorOpen(false);
+              setCrcEditingItem(null);
+              return;
+            }
+            if (page === "shortcuts") {
+              setCrcManageMode(false);
+            }
+            setPage(backTo);
+          }}>
           <ArrowLeft />
         </Button>
       )}
@@ -1236,10 +1302,25 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     />
                   </div>
                 ) : (
-                  <div className="kr-kuku-row-item" style={{ padding: "4px 4px 2px" }}>
-                    <span style={{ fontSize: 13.5, fontWeight: 500 }}>{t("kuku.showMouseBtns")}</span>
-                    <ToggleSwitch label={t("kuku.showMouseBtns")} checked={floatingMouseVisible} onChange={onToggleFloatingMouse} />
-                  </div>
+                  <>
+                    <div className="kr-kuku-row-item" style={{ padding: "4px 4px 2px" }}>
+                      <span style={{ fontSize: 13.5, fontWeight: 500 }}>{t("kuku.showMouseBtns")}</span>
+                      <ToggleSwitch label={t("kuku.showMouseBtns")} checked={floatingMouseVisible} onChange={onToggleFloatingMouse} />
+                    </div>
+                    <div className="kr-kuku-row-item" style={{ padding: "4px 4px 2px" }}>
+                      <span style={{ fontSize: 13.5, fontWeight: 500 }}>{t("kuku.ptrAccelTitle")}</span>
+                      <ToggleSwitch
+                        label={t("kuku.ptrAccelTitle")}
+                        checked={stagePrefs.mobilePointerAcceleration === true}
+                        onChange={() => {
+                          const next = saveStageShortcutPreferences({
+                            mobilePointerAcceleration: !stagePrefs.mobilePointerAcceleration,
+                          });
+                          setStagePrefs(next);
+                        }}
+                      />
+                    </div>
+                  </>
                 )}
 
                 {(() => {
@@ -1366,6 +1447,26 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                         : ""}
                     </span>
                     <ChevronRight />
+                  </span>
+                </Button>
+              )}
+
+              {activeHost?.connected && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  type="button"
+                  className="kr-kuku-nav-row"
+                  disabled={exportingHostLogs}
+                  onClick={handleExportHostLogs}
+                >
+                  <span className="kr-kuku-nav-left">
+                    <Download />
+                    <span>
+                      {exportingHostLogs
+                        ? t("stage.exportHostDiagLogsBusy")
+                        : t("stage.exportHostDiagLogsBtn")}
+                    </span>
                   </span>
                 </Button>
               )}
@@ -3162,6 +3263,25 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     />
                   </div>
 
+                  <div className="kr-kuku-row-item">
+                    <div>
+                      <div style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.ptrAccelTitle")}</div>
+                      <div style={{ fontSize: 11.5, color: "var(--muted-foreground)" }}>
+                        {t("kuku.ptrAccelDesc")}
+                      </div>
+                    </div>
+                    <ToggleSwitch
+                      label={t("kuku.ptrAccelTitle")}
+                      checked={stagePrefs.mobilePointerAcceleration === true}
+                      onChange={() => {
+                        const next = saveStageShortcutPreferences({
+                          mobilePointerAcceleration: !stagePrefs.mobilePointerAcceleration,
+                        });
+                        setStagePrefs(next);
+                      }}
+                    />
+                  </div>
+
                   {activeTarget.capabilities.desktop?.supports_hide_host_cursor !== false &&
                     onToggleHostCursorHidden && (
                       <div className="kr-kuku-row-item">
@@ -3887,6 +4007,21 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     {otaActive ? t("stage.hostOtaUpdatingBtn") : t("stage.hostOtaUpdateNowBtn")}
                   </Button>
                 )}
+                {activeHost?.connected && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    type="button"
+                    className="kr-btn"
+                    style={{ flex: "1 1 160px", minHeight: 40 }}
+                    disabled={exportingHostLogs}
+                    onClick={handleExportHostLogs}
+                  >
+                    {exportingHostLogs
+                      ? t("stage.exportHostDiagLogsBusy")
+                      : t("stage.exportHostDiagLogsBtn")}
+                  </Button>
+                )}
               </div>
             </>
           );
@@ -3896,43 +4031,231 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
           <>
             {renderBackHeader(t("kuku.menuShortcuts"))}
             {isDesktopTarget ? (
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                {[
-                  { label: isMacTarget ? t("kuku.scMissionMac") : t("kuku.scTaskViewWin"), combo: "mission_control" },
-                  ...(isMacTarget
-                    ? [
-                        { label: t("stage.macSpaceLeft"), combo: "space_left" },
-                        { label: t("stage.macSpaceRight"), combo: "space_right" },
-                        { label: t("stage.macAppExpose"), combo: "app_expose" },
-                        { label: t("stage.macLaunchpad"), combo: "launchpad" },
-                      ]
-                    : []),
-                  { label: t("kuku.scShowDesktop"), combo: "show_desktop" },
-                  { label: isMacTarget ? t("kuku.scSwitchMac") : t("kuku.scSwitchWin"), combo: isMacTarget ? "cmd+tab" : "alt_tab" },
-                  { label: isMacTarget ? t("kuku.scSpotlight") : t("kuku.scTaskMgr"), combo: isMacTarget ? "cmd_space" : "task_manager" },
-                  { label: isMacTarget ? t("kuku.scForceQuitMac") : t("kuku.scTaskMgr"), combo: "force_quit" },
-                  { label: t("kuku.scScreenshot"), combo: "screenshot" },
-                  { label: t("kuku.scLock"), combo: "lock_screen" },
-                  { label: t("kuku.scCloseWin"), combo: "close_window" },
-                  { label: t("kuku.scCopy"), combo: "copy" },
-                  { label: t("kuku.scPaste"), combo: "paste" },
-                  { label: t("kuku.scSelectAll"), combo: "select_all" },
-                  { label: t("kuku.scUndo"), combo: "undo" },
-                ].map((item) => (
-                  <Button variant="outline" size="sm"
-                    key={item.combo}
-                    type="button"
-                    className="kr-btn"
-                    style={{ justifyContent: "flex-start", height: 40 }}
-                    onClick={() => {
-                      onSendKeyCombo?.(item.combo);
-                      onClose();
-                    }}
-                  >
-                    {item.label}
-                  </Button>
-                ))}
-              </div>
+              <>
+                <div className="kr-crc-section">
+                  <div className="kr-crc-section-head">
+                    <span className="kr-crc-section-title">
+                      {t("kuku.customCombosSectionTitle")}
+                    </span>
+                    {!crcEditorOpen && (
+                      <div className="kr-crc-section-actions">
+                        {stagePrefs.customRemoteCombos.length > 0 && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            type="button"
+                            className="kr-crc-manage-btn"
+                            onClick={() => setCrcManageMode((prev) => !prev)}
+                          >
+                            {crcManageMode ? t("kuku.crcDoneBtn") : t("kuku.crcManageBtn")}
+                          </Button>
+                        )}
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          type="button"
+                          className="kr-crc-add-btn"
+                          disabled={stagePrefs.customRemoteCombos.length >= MAX_CUSTOM_REMOTE_COMBOS}
+                          onClick={() => {
+                            setCrcEditingItem(null);
+                            setCrcManageMode(false);
+                            setCrcEditorOpen(true);
+                          }}
+                        >
+                          <Plus />
+                          <span>{t("kuku.crcAddBtn")}</span>
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+
+                  {crcEditorOpen ? (
+                    <CustomRemoteComboEditor
+                      t={t}
+                      isMacTarget={isMacTarget}
+                      initialItem={crcEditingItem}
+                      maxReached={stagePrefs.customRemoteCombos.length >= MAX_CUSTOM_REMOTE_COMBOS}
+                      onSave={(payload) => {
+                        const next = upsertCustomRemoteCombo(stagePrefs.customRemoteCombos, payload);
+                        const saved = saveStageShortcutPreferences({ customRemoteCombos: next });
+                        setStagePrefs(saved);
+                        setCrcEditorOpen(false);
+                        setCrcEditingItem(null);
+                      }}
+                      onDelete={(id) => {
+                        const next = deleteCustomRemoteCombo(stagePrefs.customRemoteCombos, id);
+                        const saved = saveStageShortcutPreferences({ customRemoteCombos: next });
+                        setStagePrefs(saved);
+                        setCrcEditorOpen(false);
+                        setCrcEditingItem(null);
+                      }}
+                      onCancel={() => {
+                        setCrcEditorOpen(false);
+                        setCrcEditingItem(null);
+                      }}
+                    />
+                  ) : stagePrefs.customRemoteCombos.length === 0 ? (
+                    <div className="kr-crc-empty">{t("kuku.crcEmptyHint")}</div>
+                  ) : crcManageMode ? (
+                    <div className="kr-crc-manage-list">
+                      {stagePrefs.customRemoteCombos.map((item, idx) => {
+                        const chordText = formatRemoteComboForDisplay(item.combo, isMacTarget);
+                        const primaryText = item.label || chordText;
+                        return (
+                          <div key={item.id} className="kr-crc-manage-row">
+                            <div className="kr-crc-manage-info">
+                              <span className="kr-crc-manage-label">{primaryText}</span>
+                              {item.label && item.label !== chordText && (
+                                <span className="kr-crc-manage-chord">{chordText}</span>
+                              )}
+                            </div>
+                            <div className="kr-crc-manage-btns">
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
+                                type="button"
+                                className="kr-crc-icon-btn"
+                                disabled={idx === 0}
+                                aria-label={t("kuku.crcMoveUpAria")}
+                                onClick={() => {
+                                  const next = reorderCustomRemoteCombos(
+                                    stagePrefs.customRemoteCombos,
+                                    idx,
+                                    idx - 1
+                                  );
+                                  const saved = saveStageShortcutPreferences({
+                                    customRemoteCombos: next,
+                                  });
+                                  setStagePrefs(saved);
+                                }}
+                              >
+                                <ArrowUp />
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
+                                type="button"
+                                className="kr-crc-icon-btn"
+                                disabled={idx === stagePrefs.customRemoteCombos.length - 1}
+                                aria-label={t("kuku.crcMoveDownAria")}
+                                onClick={() => {
+                                  const next = reorderCustomRemoteCombos(
+                                    stagePrefs.customRemoteCombos,
+                                    idx,
+                                    idx + 1
+                                  );
+                                  const saved = saveStageShortcutPreferences({
+                                    customRemoteCombos: next,
+                                  });
+                                  setStagePrefs(saved);
+                                }}
+                              >
+                                <ArrowDown />
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
+                                type="button"
+                                className="kr-crc-icon-btn"
+                                aria-label={t("kuku.crcEditAria")}
+                                onClick={() => {
+                                  setCrcEditingItem(item);
+                                  setCrcEditorOpen(true);
+                                }}
+                              >
+                                <Pencil />
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon-xs"
+                                type="button"
+                                className="kr-crc-icon-btn kr-crc-icon-btn-danger"
+                                aria-label={t("kuku.customCombosDeleteAria")}
+                                onClick={() => {
+                                  const next = deleteCustomRemoteCombo(
+                                    stagePrefs.customRemoteCombos,
+                                    item.id
+                                  );
+                                  const saved = saveStageShortcutPreferences({
+                                    customRemoteCombos: next,
+                                  });
+                                  setStagePrefs(saved);
+                                }}
+                              >
+                                <Trash2 />
+                              </Button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="kr-crc-grid">
+                      {stagePrefs.customRemoteCombos.map((item) => {
+                        const chordText = formatRemoteComboForDisplay(item.combo, isMacTarget);
+                        const primaryText = item.label || chordText;
+                        return (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            key={item.id}
+                            type="button"
+                            className="kr-btn kr-crc-shortcut-btn"
+                            title={chordText}
+                            onClick={() => {
+                              onSendKeyCombo?.(item.combo);
+                              onClose();
+                            }}
+                          >
+                            <span className="kr-crc-shortcut-label">{primaryText}</span>
+                            {item.label && item.label !== chordText && (
+                              <span className="kr-crc-shortcut-chord">{chordText}</span>
+                            )}
+                          </Button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                  {[
+                    { label: isMacTarget ? t("kuku.scMissionMac") : t("kuku.scTaskViewWin"), combo: "mission_control" },
+                    ...(isMacTarget
+                      ? [
+                          { label: t("stage.macSpaceLeft"), combo: "space_left" },
+                          { label: t("stage.macSpaceRight"), combo: "space_right" },
+                          { label: t("stage.macAppExpose"), combo: "app_expose" },
+                          { label: t("stage.macLaunchpad"), combo: "launchpad" },
+                        ]
+                      : []),
+                    { label: t("kuku.scShowDesktop"), combo: "show_desktop" },
+                    { label: isMacTarget ? t("kuku.scSwitchMac") : t("kuku.scSwitchWin"), combo: isMacTarget ? "cmd+tab" : "alt_tab" },
+                    { label: isMacTarget ? t("kuku.scSpotlight") : t("kuku.scTaskMgr"), combo: isMacTarget ? "cmd_space" : "task_manager" },
+                    { label: isMacTarget ? t("kuku.scForceQuitMac") : t("kuku.scCtrlAltDel"), combo: isMacTarget ? "force_quit" : "ctrl_alt_del" },
+                    { label: t("kuku.scScreenshot"), combo: "screenshot" },
+                    { label: t("kuku.scLock"), combo: "lock_screen" },
+                    { label: t("kuku.scCloseWin"), combo: "close_window" },
+                    { label: t("kuku.scCopy"), combo: "copy" },
+                    { label: t("kuku.scPaste"), combo: "paste" },
+                    { label: t("kuku.scSelectAll"), combo: "select_all" },
+                    { label: t("kuku.scUndo"), combo: "undo" },
+                  ].map((item) => (
+                    <Button variant="outline" size="sm"
+                      key={item.combo}
+                      type="button"
+                      className="kr-btn"
+                      style={{ justifyContent: "flex-start", height: 40 }}
+                      onClick={() => {
+                        onSendKeyCombo?.(item.combo);
+                        onClose();
+                      }}
+                    >
+                      {item.label}
+                    </Button>
+                  ))}
+                </div>
+              </>
             ) : (
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                 {[

@@ -541,11 +541,53 @@ export function clientToRemoteNorm(
   };
 }
 
+/**
+ * Computes a smooth RDP-inspired pointer acceleration gain for mobile trackpad/mouse
+ * mode. Uses `velocityPxPerMs` directly when supplied by the gesture rolling window;
+ * otherwise clamps `dtMs` into `[6, 80]` ms (defaulting to `16` ms when omitted or invalid)
+ * so Android `getCoalescedEvents()` bursts (`dt === 0` or `< 1ms`) never spike.
+ */
+export function computePointerAccelerationGain(
+  dx: number,
+  dy: number,
+  dtMs?: number,
+  velocityPxPerMs?: number
+): number {
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return 1;
+  const dist = Math.hypot(dx, dy);
+  if (dist === 0) return 1;
+  let speed: number;
+  if (velocityPxPerMs !== undefined && Number.isFinite(velocityPxPerMs) && velocityPxPerMs >= 0) {
+    speed = velocityPxPerMs;
+  } else {
+    const rawDt = dtMs !== undefined && Number.isFinite(dtMs) && dtMs > 0 ? dtMs : 16;
+    const effectiveDt = Math.min(80, Math.max(6, rawDt));
+    speed = dist / effectiveDt;
+  }
+  if (speed <= 0.12) {
+    return 0.65 + 0.35 * (speed / 0.12);
+  }
+  if (speed <= 0.35) {
+    return 1.0;
+  }
+  return Math.min(3.2, 1.0 + 1.15 * Math.pow(speed - 0.35, 0.85));
+}
+
 /** Input and the unzoomed video rectangle use the same local CSS coordinate system. */
 export function computeTrackpadDelta(
-  dx: number, dy: number, width: number, height: number, zoom: number, sensitivity = 1
+  dx: number,
+  dy: number,
+  width: number,
+  height: number,
+  zoom: number,
+  sensitivity = 1,
+  acceleration?: { enabled: boolean; dtMs?: number; velocityPxPerMs?: number }
 ): { dnx: number; dny: number } {
-  const scale = (Number.isFinite(sensitivity) ? sensitivity : 1) / Math.max(1, zoom);
+  const baseScale = (Number.isFinite(sensitivity) ? sensitivity : 1) / Math.max(1, zoom);
+  const scale = acceleration?.enabled
+    ? baseScale *
+      computePointerAccelerationGain(dx, dy, acceleration.dtMs, acceleration.velocityPxPerMs)
+    : baseScale;
   return { dnx: dx * scale / Math.max(1, width), dny: dy * scale / Math.max(1, height) };
 }
 

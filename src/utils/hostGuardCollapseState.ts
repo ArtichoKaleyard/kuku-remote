@@ -185,6 +185,8 @@ export function formatControllerActivityText(
       return "MCP";
     case "tcp_tunnel_open":
       return t("portMapping.entryBtn");
+    case "diag_export":
+      return t("stage.guardActDiagExport");
     case "idle_connected":
       return t("kuku.guardActIdleConnected");
     default:

@@ -36,6 +36,24 @@ describe("errorLocalizer HiDPI & display topology codes", () => {
     );
   });
 
+  it("maps host SCOPE_DENIED desktop_control errors to stage.errHostDiagExportDenied", () => {
+    assert.equal(
+      localizeRemoteError(
+        "SCOPE_DENIED: controller lacks [desktop_control] scope",
+        mockT
+      ),
+      "stage.errHostDiagExportDenied"
+    );
+    assert.equal(
+      localizeRemoteError("scope_denied: desktop_control required", mockT),
+      "stage.errHostDiagExportDenied"
+    );
+    assert.equal(
+      localizeRemoteError("PERM_DIAG_EXPORT_DENIED", mockT),
+      "stage.errHostDiagExportDenied"
+    );
+  });
+
   it("maps HIDPI_UNSUPPORTED and HIDPI_MODE_UNSUPPORTED to stage.errHiDpiUnsupported", () => {
     assert.equal(
       localizeRemoteError(
@@ -415,5 +433,28 @@ describe("errorLocalizer self-hosted community pool conflict errors", () => {
       "dial tcp 203.0.113.10:17690: i/o timeout"
     );
     assert.equal(localizeSelfHostedFallbackDetail("   ", mockT), "");
+  });
+});
+
+describe("errorLocalizer MCP authorization errors", () => {
+  it("maps PERM_MCP_DISABLED and MCP_SCOPE_DENIED to errors.mcpDisabled", () => {
+    assert.equal(
+      localizeRemoteError("PERM_MCP_DISABLED", mockT),
+      "errors.mcpDisabled"
+    );
+    assert.equal(
+      localizeRemoteError(
+        "MCP_SCOPE_DENIED: AI MCP control is disabled in Security Center on the controlled host",
+        mockT
+      ),
+      "errors.mcpDisabled"
+    );
+    assert.equal(
+      localizeRemoteError(
+        "MCP_SCOPE_DENIED: scope 'file_write' is not granted on the controlled host",
+        mockT
+      ),
+      "errors.mcpDisabled"
+    );
   });
 });

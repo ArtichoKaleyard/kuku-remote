@@ -62,6 +62,9 @@ const {
 const { normalizeMobileLongPressAction, loadStageShortcutPreferences } = await import(
   "./stageViewportPreferences.ts"
 );
+const { computePointerAccelerationGain, computeTrackpadDelta } = await import(
+  "./kukuDesktopInput.ts"
+);
 
 function makeHarness(
   mode: "touch" | "trackpad",
@@ -69,6 +72,7 @@ function makeHarness(
 ) {
   let cursor = { x: 0.5, y: 0.5 };
   const events: Array<{ x: number; y: number; buttons: number; dragging: boolean }> = [];
+  const offsetCalls: Array<{ dx: number; dy: number; dt?: number; velocityPxPerMs?: number }> = [];
   const wheels: Array<{ dx: number; dy: number; phase?: string }> = [];
   const feedbacks: Array<string | null> = [];
   const surface = {
@@ -80,7 +84,8 @@ function makeHarness(
     held: () => 0,
     cursor: () => cursor,
     project: (p: { x: number; y: number }) => ({ x: p.x / 1000, y: p.y / 1000 }),
-    offset: (dx: number, dy: number) => {
+    offset: (dx: number, dy: number, dt?: number, velocityPxPerMs?: number) => {
+      offsetCalls.push({ dx, dy, dt, velocityPxPerMs });
       cursor = { x: cursor.x + dx / 1000, y: cursor.y + dy / 1000 };
       return cursor;
     },
@@ -101,7 +106,7 @@ function makeHarness(
     },
     beforeRightClick: () => {},
   };
-  return { surface, events, wheels, feedbacks };
+  return { surface, events, offsetCalls, wheels, feedbacks };
 }
 
 describe("mobileMouseGestures long-press configurability & handoff", () => {
@@ -272,5 +277,129 @@ describe("mobileMouseGestures long-press configurability & handoff", () => {
     // 180 deg: visual upper half has larger clientY (-clientY is smaller)
     assert.equal(resolveFloatingWheelStripTapDy(120, 300, rect, 180), 48);
     assert.equal(resolveFloatingWheelStripTapDy(120, 220, rect, 180), -48);
+  });
+
+  it("forwards dt and velocityPxPerMs to surface.offset for single move, coalesced dt=0, and hold-drag pairs", () => {
+    nowMock = 0;
+    timers.clear();
+    const gestures = new MobileMouseGestures();
+    const { surface, offsetCalls } = makeHarness("trackpad", "drag");
+
+    // Regular single-finger move forwards elapsed dt & rolling velocity
+    gestures.handle("down", { id: 1, x: 200, y: 200, time: 10 }, surface);
+    gestures.handle("move", { id: 1, x: 230, y: 200, time: 26 }, surface);
+    const first = offsetCalls[offsetCalls.length - 1];
+    assert.equal(first?.dx, 30);
+    assert.equal(first?.dy, 0);
+    assert.equal(first?.dt, 16);
+    assert.equal(first?.velocityPxPerMs, 30 / 16);
+
+    // Coalesced burst event with identical timestamp forwards dt=0 & accumulated rolling velocity
+    gestures.handle("move", { id: 1, x: 242, y: 200, time: 26 }, surface);
+    const second = offsetCalls[offsetCalls.length - 1];
+    assert.equal(second?.dx, 12);
+    assert.equal(second?.dy, 0);
+    assert.equal(second?.dt, 0);
+    assert.equal(second?.velocityPxPerMs, 42 / 16);
+    gestures.handle("up", { id: 1, x: 242, y: 200, time: 40 }, surface);
+
+    // Hold-drag with a second finger present forwards real dt instead of hardcoded 0
+    gestures.handle("down", { id: 2, x: 300, y: 300, time: 100 }, surface);
+    advanceTimersTo(410);
+    gestures.handle("down", { id: 3, x: 360, y: 300, time: 420 }, surface);
+    gestures.handle("move", { id: 2, x: 340, y: 310, time: 444 }, surface);
+    const holdFirst = offsetCalls[offsetCalls.length - 1];
+    assert.equal(holdFirst?.dx, 40);
+    assert.equal(holdFirst?.dy, 10);
+    assert.equal(holdFirst?.dt, 344);
+    assert.ok((holdFirst?.velocityPxPerMs ?? 0) > 0);
+    gestures.handle("move", { id: 2, x: 360, y: 310, time: 460 }, surface);
+    const holdSecond = offsetCalls[offsetCalls.length - 1];
+    assert.equal(holdSecond?.dx, 20);
+    assert.equal(holdSecond?.dy, 0);
+    assert.equal(holdSecond?.dt, 16);
+    assert.ok((holdSecond?.velocityPxPerMs ?? 0) > 0);
+  });
+
+  it("computes accurate rolling 24ms velocity for coalesced bursts, high-Hz digitizers, and slow drags (#81)", () => {
+    // 1. Coalesced 4x6px (time = 100, 116, 116, 116, 116) yields fast-swipe acceleration (> 2.0x), NOT 1.05x
+    {
+      const gestures = new MobileMouseGestures();
+      const { surface, offsetCalls } = makeHarness("trackpad", "right_click");
+      gestures.handle("down", { id: 1, x: 200, y: 200, time: 100 }, surface);
+      gestures.handle("move", { id: 1, x: 206, y: 200, time: 116 }, surface);
+      gestures.handle("move", { id: 1, x: 212, y: 200, time: 116 }, surface);
+      gestures.handle("move", { id: 1, x: 218, y: 200, time: 116 }, surface);
+      gestures.handle("move", { id: 1, x: 224, y: 200, time: 116 }, surface);
+      const last = offsetCalls[offsetCalls.length - 1];
+      assert.ok(last && last.velocityPxPerMs !== undefined);
+      const gain = computePointerAccelerationGain(last.dx, last.dy, last.dt, last.velocityPxPerMs);
+      assert.ok(gain > 2.0, `expected coalesced 4x6px gain > 2.0x, got ${gain}`);
+      gestures.handle("up", { id: 1, x: 224, y: 200, time: 132 }, surface);
+    }
+
+    // 2. Coalesced 6x1.5px (dt = 16, 0, 0, 0, 0, 0) NEVER falsely decelerates below 1.0x
+    {
+      const gestures = new MobileMouseGestures();
+      const { surface, offsetCalls } = makeHarness("trackpad", "right_click");
+      gestures.handle("down", { id: 1, x: 200, y: 200, time: 100 }, surface);
+      for (let i = 1; i <= 6; i += 1) {
+        gestures.handle("move", { id: 1, x: 200 + i * 1.5, y: 200, time: 116 }, surface);
+      }
+      assert.ok(offsetCalls.length > 0);
+      for (const call of offsetCalls) {
+        const gain = computePointerAccelerationGain(call.dx, call.dy, call.dt, call.velocityPxPerMs);
+        assert.ok(gain >= 1.0, `expected coalesced 6x1.5px gain >= 1.0x, got ${gain}`);
+      }
+      gestures.handle("up", { id: 1, x: 209, y: 200, time: 132 }, surface);
+    }
+
+    // 3. High-Hz 400Hz (2.5px / 2.5ms = 1.0 px/ms) yields full ~1.8x boost
+    {
+      const gestures = new MobileMouseGestures();
+      const { surface, offsetCalls } = makeHarness("trackpad", "right_click");
+      gestures.handle("down", { id: 1, x: 200, y: 200, time: 100 }, surface);
+      for (let i = 1; i <= 10; i += 1) {
+        gestures.handle("move", { id: 1, x: 200 + i * 2.5, y: 200, time: 100 + i * 2.5 }, surface);
+      }
+      const last = offsetCalls[offsetCalls.length - 1];
+      assert.ok(last && last.velocityPxPerMs !== undefined);
+      const gain = computePointerAccelerationGain(last.dx, last.dy, last.dt, last.velocityPxPerMs);
+      assert.ok(gain >= 1.75 && gain <= 2.1, `expected high-Hz gain ~1.8x, got ${gain}`);
+      gestures.handle("up", { id: 1, x: 225, y: 200, time: 130 }, surface);
+    }
+
+    // 4. Slow micro-drag (0.5px / 16ms) still gives fine < 1.0x precision
+    {
+      const gestures = new MobileMouseGestures();
+      const { surface, offsetCalls } = makeHarness("trackpad", "right_click");
+      gestures.handle("down", { id: 1, x: 200, y: 200, time: 100 }, surface);
+      gestures.handle("move", { id: 1, x: 206, y: 200, time: 116 }, surface);
+      gestures.handle("move", { id: 1, x: 206.5, y: 200, time: 132 }, surface);
+      gestures.handle("move", { id: 1, x: 207.0, y: 200, time: 148 }, surface);
+      const last = offsetCalls[offsetCalls.length - 1];
+      assert.ok(last && last.velocityPxPerMs !== undefined);
+      const gain = computePointerAccelerationGain(last.dx, last.dy, last.dt, last.velocityPxPerMs);
+      assert.ok(gain >= 0.65 && gain < 1.0, `expected slow micro-drag gain < 1.0x, got ${gain}`);
+      gestures.handle("up", { id: 1, x: 207.0, y: 200, time: 164 }, surface);
+    }
+
+    // 5. Gap > 80ms resets rolling window and acceleration OFF stays 100% linear
+    {
+      const gestures = new MobileMouseGestures();
+      const { surface, offsetCalls } = makeHarness("trackpad", "right_click");
+      gestures.handle("down", { id: 1, x: 200, y: 200, time: 100 }, surface);
+      gestures.handle("move", { id: 1, x: 250, y: 200, time: 116 }, surface);
+      gestures.handle("move", { id: 1, x: 251, y: 200, time: 220 }, surface);
+      const afterGap = offsetCalls[offsetCalls.length - 1];
+      assert.equal(afterGap?.velocityPxPerMs, 1 / 16);
+
+      const linear = computeTrackpadDelta(6, 0, 1000, 500, 1, 1, {
+        enabled: false,
+        dtMs: 0,
+        velocityPxPerMs: 1.5,
+      });
+      assert.deepEqual(linear, computeTrackpadDelta(6, 0, 1000, 500, 1, 1));
+    }
   });
 });

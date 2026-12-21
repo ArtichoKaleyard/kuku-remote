@@ -10,7 +10,8 @@
 /// short edge (`0` = keep native even dimensions within the `4096`-px H.264 hardware encoder/decoder
 /// single-axis silicon limit):
 /// - `short_cap <= 1088`: bounds long edge to `(short_cap * 16 / 9).min(1920)` so 1080p streams stay
-///   strictly within H.264 Level 4.2 (`<= 8,192` macroblocks) across all WebCodecs decoders.
+///   strictly within H.264 Level 4.2 (`<= 8,192` macroblocks) across all WebCodecs decoders, while
+///   preserving 16:10 WUXGA (`1920x1200`) `1:1` unscaled whenever `short_cap >= 1080`.
 /// - `short_cap > 1088` (Level 5.0/5.1/5.2 `2K` / `4K`): bounds long edge to `(short_cap * 22 / 9).min(4096)`
 ///   so `3440x1440` (21:9 2K ultrawide) and `3200x1440` (20:9 2K phone) stay `1:1` unscaled at `1440`,
 ///   and preserves 16:10 2.5K (`2560x1600` WQXGA) `1:1` unscaled whenever `short_cap >= 1440`.
@@ -45,6 +46,7 @@ pub fn compute_scaled_even_dims(src_w: u32, src_h: u32, max_short_edge_px: u32) 
     let short_edge = w.min(h);
     let long_edge = w.max(h);
     if (short_edge <= short_cap && long_edge <= long_cap)
+        || (short_cap >= 1080 && short_edge <= 1200 && long_edge <= 1920)
         || (short_cap >= 1440 && short_edge <= 1600 && long_edge <= 2560)
     {
         return ((w & !1).max(16), (h & !1).max(16));
@@ -3896,6 +3898,9 @@ mod win_mf {
         awaiting_forced_kf_output: bool,
         forced_kf_latched: bool,
         applied_qp_bounds: (u32, u32),
+        applied_max_bps: u32,
+        applied_vbv_bytes: u32,
+        applied_quality_pct: u32,
         explicit_qp_bounds: Option<(u32, u32)>,
         width: u32,
         height: u32,
@@ -4089,8 +4094,10 @@ mod win_mf {
             is_hw_mft: bool,
             explicit_qp: Option<(u32, u32)>,
             prev_qp: &mut (u32, u32),
+            prev_rate_props: (&mut u32, &mut u32, &mut u32),
         ) {
             unsafe {
+                let (prev_max_bps, prev_vbv_bytes, prev_quality_pct) = prev_rate_props;
                 let (w_px, h_px) = dims;
                 let v_bps = make_variant_u32(bps_clamped);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_bps);
@@ -4108,8 +4115,11 @@ mod win_mf {
                 } else {
                     ((u64::from(bps_clamped) * 5) / 4).clamp(250_000, 75_000_000) as u32
                 };
-                let v_max = make_variant_u32(max_bps);
-                let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
+                if *prev_max_bps != max_bps {
+                    let v_max = make_variant_u32(max_bps);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
+                    *prev_max_bps = max_bps;
+                }
                 // CRITICAL: H.264 `CODECAPI_AVEncCommonBufferSize` is in BYTES (not bits!).
                 // High-res hardware MFTs need >= `min_idr_bytes` HRD/CPB headroom so bottom slices
                 // of 2K/3K+ IDRs never starve into macroblock mosaic, while capping <= 6.0 MB keeps
@@ -4131,8 +4141,11 @@ mod win_mf {
                 } else {
                     (bps_clamped / 16).clamp(128 * 1024, 2_500_000)
                 };
-                let v_vbv = make_variant_u32(vbv_bytes);
-                let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &v_vbv);
+                if *prev_vbv_bytes != vbv_bytes {
+                    let v_vbv = make_variant_u32(vbv_bytes);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &v_vbv);
+                    *prev_vbv_bytes = vbv_bytes;
+                }
 
                 let (auto_qmin, auto_qmax, mut quality_pct) =
                     super::calc_h264_q_values(w_px, h_px, bps_clamped);
@@ -4145,8 +4158,11 @@ mod win_mf {
                 }
                 let qp_max =
                     super::effective_win_hw_qp_max(raw_qmax, auto_qmax, is_hw_mft, qp_min);
-                let v_qual = make_variant_u32(quality_pct);
-                let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
+                if *prev_quality_pct != quality_pct {
+                    let v_qual = make_variant_u32(quality_pct);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
+                    *prev_quality_pct = quality_pct;
+                }
                 if *prev_qp != (qp_min, qp_max) {
                     let v_qmin = make_variant_u32(qp_min);
                     let v_qmax = make_variant_u32(qp_max);
@@ -4167,6 +4183,7 @@ mod win_mf {
             target_codec: kuku_proto::VideoFrameCodec,
             explicit_qp: Option<(u32, u32)>,
             qp_state: &mut (u32, u32),
+            rate_state: &mut (u32, u32, u32),
         ) {
             unsafe {
                 let (w_px, h_px) = dims;
@@ -4260,6 +4277,7 @@ mod win_mf {
                 }
 
                 *qp_state = (0, 0);
+                *rate_state = (0, 0, 0);
                 Self::apply_rate_and_qp_props(
                     api,
                     (w_px, h_px),
@@ -4267,6 +4285,7 @@ mod win_mf {
                     is_hw_mft,
                     explicit_qp,
                     qp_state,
+                    (&mut rate_state.0, &mut rate_state.1, &mut rate_state.2),
                 );
             }
         }
@@ -4366,6 +4385,7 @@ mod win_mf {
                 chosen_prof: u32,
                 accepted_fps: u32,
                 qp_state: (u32, u32),
+                rate_state: (u32, u32, u32),
             }
 
             struct SelectedMftInstance {
@@ -4441,6 +4461,7 @@ mod win_mf {
                     }
                     let codec_api: Option<ICodecAPI> = mft.cast().ok();
                     let mut qp_state = (0u32, 0u32);
+                    let mut rate_state = (0u32, 0u32, 0u32);
                     if let Some(ref api) = codec_api {
                         Self::apply_low_latency_props(
                             api,
@@ -4451,6 +4472,7 @@ mod win_mf {
                             target_codec,
                             explicit_qp_bounds,
                             &mut qp_state,
+                            &mut rate_state,
                         );
                     }
 
@@ -4668,6 +4690,7 @@ mod win_mf {
                             target_codec,
                             explicit_qp_bounds,
                             &mut qp_state,
+                            &mut rate_state,
                         );
                     }
 
@@ -4702,6 +4725,7 @@ mod win_mf {
                         chosen_prof,
                         accepted_fps,
                         qp_state,
+                        rate_state,
                     })
                 };
 
@@ -4999,6 +5023,7 @@ mod win_mf {
                             chosen_prof,
                             accepted_fps,
                             qp_state: applied_qp_bounds,
+                            rate_state: (applied_max_bps, applied_vbv_bytes, applied_quality_pct),
                         },
                 } = if let Some(ok_inst) = selected {
                     ok_inst
@@ -5332,6 +5357,9 @@ mod win_mf {
                     awaiting_forced_kf_output: true,
                     forced_kf_latched: false,
                     applied_qp_bounds,
+                    applied_max_bps,
+                    applied_vbv_bytes,
+                    applied_quality_pct,
                     explicit_qp_bounds,
                     width: even_w,
                     height: even_h,
@@ -5859,7 +5887,12 @@ mod win_mf {
                 self.fps,
                 bitrate_bps,
             );
-            if clamped.abs_diff(self.bitrate_bps) < 40_000 {
+            let min_delta = if self.is_hevc() {
+                (self.bitrate_bps / 12).clamp(120_000, 600_000)
+            } else {
+                (self.bitrate_bps / 16).clamp(80_000, 500_000)
+            };
+            if clamped.abs_diff(self.bitrate_bps) < min_delta {
                 return;
             }
             self.bitrate_bps = clamped;
@@ -5873,6 +5906,11 @@ mod win_mf {
                         !self.is_sw_cpu_mft,
                         self.explicit_qp_bounds,
                         &mut self.applied_qp_bounds,
+                        (
+                            &mut self.applied_max_bps,
+                            &mut self.applied_vbv_bytes,
+                            &mut self.applied_quality_pct,
+                        ),
                     );
                 }
             }
@@ -6548,6 +6586,9 @@ mod win_mf {
                         let v_true = make_variant_bool(true);
                         let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &v_true);
                         let _ = api.SetValue(&CODECAPI_AVEncCommonRealTime, &v_true);
+                        self.applied_max_bps = 0;
+                        self.applied_vbv_bytes = 0;
+                        self.applied_quality_pct = 0;
                         Self::apply_rate_and_qp_props(
                             api,
                             (self.width, self.height),
@@ -6555,6 +6596,11 @@ mod win_mf {
                             !self.is_sw_cpu_mft,
                             self.explicit_qp_bounds,
                             &mut self.applied_qp_bounds,
+                            (
+                                &mut self.applied_max_bps,
+                                &mut self.applied_vbv_bytes,
+                                &mut self.applied_quality_pct,
+                            ),
                         );
                     }
                 }
@@ -7589,6 +7635,9 @@ mod cross_platform_h264_tests {
         assert!(l42_w.div_ceil(16) * l42_h.div_ceil(16) <= 8_192);
         // Standard 16:9 2K (`2560x1440`) capped at 1080p -> `1920x1080`
         assert_eq!(compute_scaled_even_dims(2560, 1440, 1080), (1920, 1080));
+        // 16:10 WUXGA (`1920x1200`) stays 1:1 unscaled at 1080p tier (never 0.9x -> `1728x1080`)
+        assert_eq!(compute_scaled_even_dims(1920, 1200, 1080), (1920, 1200));
+        assert_eq!(compute_scaled_even_dims(1200, 1920, 1080), (1200, 1920));
         // Portrait mobile (`1080x2400`) capped at 1080p -> `864x1920`
         assert_eq!(compute_scaled_even_dims(1080, 2400, 1080), (864, 1920));
         // Level 5.0/5.1/5.2 2K/2.5K/4K preservation (`short_cap > 1088`):

@@ -762,6 +762,31 @@ pub fn on_headless_virtual_display_pref_changed(enabled: bool) {
     }
 }
 
+/// Resolves native Retina backing pixel dimensions mirroring `macos_capture.m`.
+/// Normalizes orientation for rotated 90°/270° displays before validating `>= logical`
+/// and `<= 16_384`; otherwise falls back to `(logical_w, logical_h)`.
+pub(crate) fn resolve_macos_monitor_pixel_dims(
+    logical_w: u32,
+    logical_h: u32,
+    live_mode: Option<MacDisplayModeSpec>,
+) -> (u32, u32) {
+    if let Some(sp) = live_mode {
+        let mut px_w = sp.pixel_width;
+        let mut px_h = sp.pixel_height;
+        let should_swap = (logical_w != logical_h
+            && px_w != px_h
+            && (logical_w < logical_h) != (px_w < px_h))
+            || (logical_w != logical_h && sp.width == logical_h && sp.height == logical_w);
+        if should_swap {
+            std::mem::swap(&mut px_w, &mut px_h);
+        }
+        if px_w >= logical_w && px_h >= logical_h && px_w <= 16_384 && px_h <= 16_384 {
+            return (px_w, px_h);
+        }
+    }
+    (logical_w, logical_h)
+}
+
 pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
     let mut ids = [0u32; 16];
     let mut count = 0u32;
@@ -817,6 +842,8 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
             name: "macOS Display 1".into(),
             width: 1440,
             height: 900,
+            pixel_width: 0,
+            pixel_height: 0,
             origin_x: 0,
             origin_y: 0,
             refresh_rate: 60,
@@ -837,10 +864,15 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
     let mut out = Vec::with_capacity(filtered_ids.len());
     for (idx, did) in filtered_ids.into_iter().enumerate() {
         let bounds = unsafe { CGDisplayBounds(did) };
-        let hz = read_live_macos_display_mode(did)
+        let live_mode = read_live_macos_display_mode(did);
+        let hz = live_mode
             .map(|sp| (sp.refresh_rate_milli as f64 / 1000.0).round() as u32)
             .filter(|&r| r >= 30)
             .map_or(60, |r| r.clamp(30, 144));
+        let logical_w = (bounds.size.width.round().max(320.0)) as u32;
+        let logical_h = (bounds.size.height.round().max(240.0)) as u32;
+        let (pixel_width, pixel_height) =
+            resolve_macos_monitor_pixel_dims(logical_w, logical_h, live_mode);
         let is_primary = if main_id != 0 {
             did == main_id
         } else {
@@ -856,8 +888,10 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
             } else {
                 format!("Display {}", idx + 1)
             },
-            width: (bounds.size.width.round().max(320.0)) as u32,
-            height: (bounds.size.height.round().max(240.0)) as u32,
+            width: logical_w,
+            height: logical_h,
+            pixel_width,
+            pixel_height,
             origin_x: bounds.origin.x.round() as i32,
             origin_y: bounds.origin.y.round() as i32,
             refresh_rate: hz,
@@ -1081,7 +1115,7 @@ const K_CG_CONFIGURE_FOR_SESSION: u32 = 1;
 const K_CG_CONFIGURE_PERMANENTLY: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct MacDisplayModeSpec {
+pub(crate) struct MacDisplayModeSpec {
     width: u32,
     height: u32,
     pixel_width: u32,
@@ -2570,6 +2604,7 @@ extern "C" fn macos_power_will_poweroff_cb() {
 }
 
 pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
+    crate::keep_awake::record_host_power_args(listening, active_controllers);
     if cfg!(test) {
         return;
     }
@@ -2586,9 +2621,10 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
         }
         return;
     }
+    let effective_listening = listening || crate::keep_awake::is_keep_awake_forced();
     let active_i32 = active_controllers.min(i32::MAX as usize) as i32;
     unsafe {
-        kuku_macos_sync_power_assertion(i32::from(listening), active_i32);
+        kuku_macos_sync_power_assertion(i32::from(effective_listening), active_i32);
     }
 }
 
@@ -6665,6 +6701,8 @@ mod macos_host_tests {
             name: "Display 1".into(),
             width: 1920,
             height: 1200,
+            pixel_width: 0,
+            pixel_height: 0,
             origin_x: 0,
             origin_y: 0,
             refresh_rate: 120,
@@ -6794,6 +6832,8 @@ mod macos_host_tests {
             name: "Display 2 (Left-Top)".into(),
             width: 2560,
             height: 1440,
+            pixel_width: 0,
+            pixel_height: 0,
             origin_x: -2560,
             origin_y: -1440,
             refresh_rate: 120,
@@ -7181,6 +7221,8 @@ mod macos_host_tests {
             name: "Main".into(),
             width: 1920,
             height: 1080,
+            pixel_width: 0,
+            pixel_height: 0,
             origin_x: 0,
             origin_y: 0,
             refresh_rate: 60,
@@ -7572,5 +7614,110 @@ mod macos_host_tests {
         for h in handles {
             h.join().expect("clipboard worker thread panicked");
         }
+    }
+
+    #[test]
+    fn resolve_macos_monitor_pixel_dims_handles_hidpi_1x_fallback_and_clamp() {
+        let mode = |w: u32, h: u32, pw: u32, ph: u32| {
+            Some(MacDisplayModeSpec {
+                width: w,
+                height: h,
+                pixel_width: pw,
+                pixel_height: ph,
+                refresh_rate_milli: 60_000,
+                io_flags: 0,
+            })
+        };
+
+        // 4K Retina (1920x1080 logical -> 3840x2160 pixel)
+        assert_eq!(
+            resolve_macos_monitor_pixel_dims(1920, 1080, mode(1920, 1080, 3840, 2160)),
+            (3840, 2160)
+        );
+        // MBP 14" (1512x982 logical -> 3024x1964 pixel)
+        assert_eq!(
+            resolve_macos_monitor_pixel_dims(1512, 982, mode(1512, 982, 3024, 1964)),
+            (3024, 1964)
+        );
+        // 1x non-HiDPI (1920x1080 -> 1920x1080)
+        assert_eq!(
+            resolve_macos_monitor_pixel_dims(1920, 1080, mode(1920, 1080, 1920, 1080)),
+            (1920, 1080)
+        );
+        // None fallback -> logical dims
+        assert_eq!(resolve_macos_monitor_pixel_dims(1920, 1080, None), (1920, 1080));
+        // Smaller than logical fallback -> logical dims
+        assert_eq!(
+            resolve_macos_monitor_pixel_dims(1920, 1080, mode(1920, 1080, 1280, 720)),
+            (1920, 1080)
+        );
+        // Out-of-range clamp (> 16_384) -> logical dims
+        assert_eq!(
+            resolve_macos_monitor_pixel_dims(1920, 1080, mode(1920, 1080, 16_385, 2160)),
+            (1920, 1080)
+        );
+        assert_eq!(
+            resolve_macos_monitor_pixel_dims(1920, 1080, mode(1920, 1080, 3840, 16_385)),
+            (1920, 1080)
+        );
+        // 90°-rotated 4K Retina (logical=1080x1920, mode=1920x1080, px=3840x2160 -> 2160x3840)
+        assert_eq!(
+            resolve_macos_monitor_pixel_dims(1080, 1920, mode(1920, 1080, 3840, 2160)),
+            (2160, 3840)
+        );
+        // 90°-rotated ultrawide (logical=1080x2560, mode=2560x1080, px=5120x2160 -> 2160x5120)
+        assert_eq!(
+            resolve_macos_monitor_pixel_dims(1080, 2560, mode(2560, 1080, 5120, 2160)),
+            (2160, 5120)
+        );
+    }
+
+    #[test]
+    fn hash_monitor_topology_detects_hidpi_change_while_virtual_bounds_stay_logical() {
+        let m1_1x = DesktopMonitorInfo {
+            id: "display-0".into(),
+            name: "Display 1 (Primary)".into(),
+            width: 1920,
+            height: 1080,
+            pixel_width: 1920,
+            pixel_height: 1080,
+            origin_x: 0,
+            origin_y: 0,
+            refresh_rate: 60,
+            is_primary: true,
+            is_virtual: false,
+            native_id: 1,
+        };
+        let m1_2x = DesktopMonitorInfo {
+            pixel_width: 3840,
+            pixel_height: 2160,
+            ..m1_1x.clone()
+        };
+        let m2 = DesktopMonitorInfo {
+            id: "display-1".into(),
+            name: "Display 2".into(),
+            width: 1440,
+            height: 900,
+            pixel_width: 2880,
+            pixel_height: 1800,
+            origin_x: 1920,
+            origin_y: 0,
+            refresh_rate: 60,
+            is_primary: false,
+            is_virtual: false,
+            native_id: 2,
+        };
+
+        assert_ne!(
+            super::hash_monitor_topology(std::slice::from_ref(&m1_1x)),
+            super::hash_monitor_topology(std::slice::from_ref(&m1_2x))
+        );
+        assert_eq!(m1_1x.effective_pixel_resolution(), (1920, 1080));
+        assert_eq!(m1_2x.effective_pixel_resolution(), (3840, 2160));
+
+        let bounds = super::compute_virtual_desktop_bounds(&[m1_2x, m2])
+            .expect("2 monitors produce virtual bounds");
+        assert_eq!((bounds.width, bounds.height), (3360, 1080));
+        assert_eq!((bounds.pixel_width, bounds.pixel_height), (0, 0));
     }
 }

@@ -1643,6 +1643,7 @@ struct HudBarActions {
     yuv444_changed: bool,
     data_saver_changed: bool,
     scale_mode_changed: bool,
+    rotation_changed: bool,
     hybrid_gfx_changed: bool,
     refresh_display_modes: bool,
     apply_display: Option<ApplyDisplayRequest>,
@@ -2565,6 +2566,28 @@ fn render_hud_bar(
                                 };
                                 out.scale_mode_changed = true;
                             }
+
+                            let rot_deg = session.manual_rotation_deg;
+                            let rot_label = match rot_deg {
+                                90 => "90°".to_owned(),
+                                180 => "180°".to_owned(),
+                                270 => "270°".to_owned(),
+                                _ => lang.pick("旋转", "Rotate").to_owned(),
+                            };
+                            let rot_tip = lang.pick(
+                                "手动旋转远程画面 (0°/90°/180°/270°)，主机自动横竖屏切换时会自动归零",
+                                "Manually rotate remote screen (0°/90°/180°/270°); auto-resets on host orientation flip",
+                            );
+                            let rot_btn = ui.button(&rot_label).small().tooltip(rot_tip);
+                            let rot_resp = if rot_deg != 0 {
+                                rot_btn.primary()
+                            } else {
+                                rot_btn.outline()
+                            };
+                            if rot_resp.clicked() {
+                                session.cycle_manual_rotation();
+                                out.rotation_changed = true;
+                            }
                         });
                     });
                 })
@@ -2701,6 +2724,31 @@ fn render_hud_bar(
                             );
                         }
 
+                        let exporting_host_logs = state.is_busy("export_host_logs");
+                        let export_host_logs_label = if exporting_host_logs {
+                            lang.pick("正在导出被控端日志...", "Exporting host logs...")
+                        } else {
+                            lang.pick("导出被控端日志 (.zip)", "Export Host Logs (.zip)")
+                        };
+                        if ui
+                            .button(export_host_logs_label)
+                            .icon(IconName::Download)
+                            .outline()
+                            .small()
+                            .w_fill()
+                            .loading(exporting_host_logs)
+                            .disabled(exporting_host_logs)
+                            .tooltip(lang.pick(
+                                "导出当前已连接被控端的脱敏诊断日志 (.zip，含崩溃记录，零画面也可导出)",
+                                "Export sanitized diagnostic logs (.zip, incl. crash reports) from the connected host (works even with 0 video frames)",
+                            ))
+                            .clicked()
+                            && !exporting_host_logs
+                        {
+                            let host_id = session.host_id.clone();
+                            remote_session::spawn_export_remote_host_logs(state, host_id);
+                        }
+
                         // Lite does not yet implement native microphone capture; document it here
                         // instead of occupying top-bar width with a disabled button.
                         let _mic_host_supported =
@@ -2809,6 +2857,11 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
     };
 
     let latest_frame = session.video_buf.latest();
+    if let Some(ref f) = latest_frame
+        && session.sync_frame_orientation(f.width, f.height)
+    {
+        state.prev_mouse_norm = None;
+    }
     session.live_yuv444 = latest_frame.as_ref().is_some_and(|f| f.last_frame_yuv444);
     let video_rev = session.video_buf.revision();
     let fps_measured = session.video_buf.fps();
@@ -2822,6 +2875,7 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         yuv444_changed: false,
         data_saver_changed: false,
         scale_mode_changed: false,
+        rotation_changed: false,
         hybrid_gfx_changed: false,
         refresh_display_modes: false,
         apply_display: None,
@@ -2865,9 +2919,11 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
             }
 
             // Interactive framebuffer custom area painted directly by App::paint()
+            let paint_rev =
+                remote_session::video_paint_revision(video_rev, session.manual_rotation_deg);
             let mut area_builder = ui
                 .custom_area(REMOTE_SCREEN_TAG, Sizing::FILL, Sizing::FILL)
-                .revision(video_rev)
+                .revision(paint_rev)
                 .opaque()
                 .focusable();
             if session.use_local_ime {
@@ -2948,6 +3004,11 @@ fn render_active_viewer(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         });
 
     state.remote_hud_popover_open = hud_out.display_popover_open;
+
+    if hud_out.rotation_changed {
+        state.prev_mouse_norm = None;
+        ui.request_repaint();
+    }
 
     if hud_out.toggle_fullscreen {
         state.remote_fullscreen = !state.remote_fullscreen;

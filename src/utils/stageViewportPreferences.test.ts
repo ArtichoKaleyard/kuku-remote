@@ -969,4 +969,70 @@ void describe("stageViewportPreferences per-host & global stage display persiste
     assert.equal(reloaded.customShortcuts.cycleMonitor, "");
     assert.equal(reloaded.customShortcuts.toggleMouseLock, "Alt+Shift+L");
   });
+
+  void it("defaults mobilePointerAcceleration to false, round-trips booleans, and rejects corrupt values", () => {
+    const store = installMockWindow();
+    assert.equal(DEFAULT_STAGE_SHORTCUT_PREFS.mobilePointerAcceleration, false);
+    assert.equal(loadStageShortcutPreferences().mobilePointerAcceleration, false);
+
+    const enabled = saveStageShortcutPreferences({ mobilePointerAcceleration: true });
+    assert.equal(enabled.mobilePointerAcceleration, true);
+    assert.equal(loadStageShortcutPreferences().mobilePointerAcceleration, true);
+
+    const disabled = saveStageShortcutPreferences({ mobilePointerAcceleration: false });
+    assert.equal(disabled.mobilePointerAcceleration, false);
+    assert.equal(loadStageShortcutPreferences().mobilePointerAcceleration, false);
+
+    for (const bad of ["true", 1, null, {}]) {
+      store.set(STAGE_PREFS_STORAGE_KEY, JSON.stringify({ mobilePointerAcceleration: bad }));
+      assert.equal(loadStageShortcutPreferences().mobilePointerAcceleration, false);
+    }
+  });
+
+  void it("defaults customRemoteCombos to empty, round-trips valid entries, and sanitizes corrupt data", () => {
+    const store = installMockWindow();
+    assert.deepEqual(DEFAULT_STAGE_SHORTCUT_PREFS.customRemoteCombos, []);
+    assert.deepEqual(loadStageShortcutPreferences().customRemoteCombos, []);
+
+    const saved = saveStageShortcutPreferences({
+      customRemoteCombos: [
+        { id: "r1", label: "SAS", combo: "Ctrl+Alt+Delete" },
+        { id: "r2", label: "", combo: "ctrl+shift" },
+        { id: "r3", label: "Task", combo: "ctrl+shift+esc" },
+      ],
+    });
+    assert.deepEqual(saved.customRemoteCombos, [
+      { id: "r1", label: "SAS", combo: "ctrl_alt_del" },
+      { id: "r2", label: "", combo: "ctrl+shift" },
+      { id: "r3", label: "Task", combo: "ctrl+shift+escape" },
+    ]);
+    assert.deepEqual(
+      loadStageShortcutPreferences().customRemoteCombos,
+      saved.customRemoteCombos
+    );
+
+    // Unrelated save preserves customRemoteCombos
+    saveStageShortcutPreferences({ mobilePointerAcceleration: true });
+    assert.deepEqual(
+      loadStageShortcutPreferences().customRemoteCombos,
+      saved.customRemoteCombos
+    );
+
+    // Corrupt entries are sanitized cleanly
+    store.set(
+      STAGE_PREFS_STORAGE_KEY,
+      JSON.stringify({
+        customRemoteCombos: [
+          null,
+          { id: "", label: "NoId", combo: "f5" },
+          { id: "bad", label: "Bad", combo: "not_a_key_xyz" },
+          { id: "ok", label: "  Refresh  ", combo: "F5" },
+          { id: "ok", label: "Dup", combo: "F11" },
+        ],
+      })
+    );
+    assert.deepEqual(loadStageShortcutPreferences().customRemoteCombos, [
+      { id: "ok", label: "Refresh", combo: "f5" },
+    ]);
+  });
 });

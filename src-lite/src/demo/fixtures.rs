@@ -147,6 +147,7 @@ pub fn demo_host_status(now_ms: u64) -> AgentHostStatusView {
         host_totp_recovery_codes_remaining: 0,
         require_totp_for_trusted: false,
         require_totp_even_with_piv: false,
+        require_totp_for_same_account: false,
     }
 }
 

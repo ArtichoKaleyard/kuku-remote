@@ -1,10 +1,11 @@
 export type SettingsOutlineMenuSection =
-  | "account"
+  | "general"
+  | "display"
+  | "shortcuts"
   | "private_net"
   | "security"
   | "permissions"
-  | "shortcuts"
-  | "general"
+  | "account"
   | "about";
 
 export type SettingsOutlineIcon =
@@ -37,6 +38,7 @@ export interface SettingsOutlineItem {
   icon: SettingsOutlineIcon;
   disclosureId?: string;
   badgeTone?: "online" | "active" | "warning";
+  indent?: boolean;
 }
 
 export interface SettingsOutlineFlags {
@@ -52,6 +54,15 @@ export interface SettingsOutlineFlags {
   signedIn: boolean;
   cloudEnabled?: boolean;
   isMobileUi?: boolean;
+  hasVirtualDisplay?: boolean;
+  virtualDisplayActive?: boolean;
+  hasPreloginService?: boolean;
+  keepAwakeSupported?: boolean;
+  keepAwakeActive?: boolean;
+  appLockEnabled?: boolean;
+  hostTotpEnabled?: boolean;
+  agentOnlyEnabled?: boolean;
+  dataSaverEnabled?: boolean;
 }
 
 export interface SettingsSearchCatalogEntry {
@@ -100,17 +111,38 @@ export function buildDesktopSettingsOutline(
           labelKey: "desk.secGeneralAppearance",
           icon: "palette",
         },
-        {
-          id: "sec-general-session",
-          labelKey: "desk.secGeneralSession",
-          icon: "sliders",
-        },
       ];
-      items.push({
-        id: "sec-general-network-profile",
-        labelKey: "desk.secGeneralNetProfile",
-        icon: "activity",
-      });
+      if (!flags.isWebRuntime && !flags.isNativeMobilePlatform && flags.agentSupported) {
+        items.push({
+          id: "sec-host-startup",
+          labelKey: "desk.secHostStartup",
+          icon: "server",
+        });
+      }
+      if (
+        !flags.isWebRuntime &&
+        !flags.isNativeMobilePlatform &&
+        Boolean(flags.keepAwakeSupported ?? (!flags.isWebRuntime && !flags.isNativeMobilePlatform))
+      ) {
+        items.push({
+          id: "sec-host-keepawake",
+          labelKey: "desk.secHostKeepAwake",
+          icon: "power",
+          badgeTone: flags.keepAwakeActive ? "online" : undefined,
+        });
+      }
+      if (
+        !flags.isWebRuntime &&
+        !flags.isNativeMobilePlatform &&
+        flags.agentSupported &&
+        (flags.hasPreloginService ?? true)
+      ) {
+        items.push({
+          id: "sec-host-prelogin",
+          labelKey: "desk.secHostPrelogin",
+          icon: "shield",
+        });
+      }
       if (flags.isWebRuntime) {
         items.push({
           id: "sec-general-web-state",
@@ -118,6 +150,57 @@ export function buildDesktopSettingsOutline(
           icon: "database",
         });
       }
+      return items;
+    }
+
+    case "display": {
+      const items: SettingsOutlineItem[] = [];
+      if (
+        !flags.isWebRuntime &&
+        !flags.isNativeMobilePlatform &&
+        flags.agentSupported &&
+        (flags.hasVirtualDisplay ?? true)
+      ) {
+        items.push({
+          id: "sec-display-virtual",
+          labelKey: "desk.secDisplayVirtual",
+          icon: "monitor",
+          badgeTone: flags.virtualDisplayActive ? "online" : undefined,
+        });
+      }
+      items.push(
+        {
+          id: "sec-display-stage",
+          labelKey: "desk.secDisplayStage",
+          icon: "sliders",
+        },
+        {
+          id: "sec-display-clipboard-audio",
+          labelKey: "desk.secDisplayClipboardAudio",
+          icon: "folder",
+        },
+        {
+          id: "sec-display-codec",
+          labelKey: "desk.secDisplayCodec",
+          icon: "cpu",
+        },
+        {
+          id: "sec-general-labs",
+          labelKey: "desk.secDisplayLabs",
+          icon: "activity",
+        },
+        {
+          id: "sec-general-data-saver",
+          labelKey: "kuku.globalDataSaverTitle",
+          icon: "activity",
+          badgeTone: flags.dataSaverEnabled ? "online" : undefined,
+        },
+        {
+          id: "sec-general-network-profile",
+          labelKey: "desk.secGeneralNetProfile",
+          icon: "sliders",
+        }
+      );
       return items;
     }
 
@@ -186,44 +269,76 @@ export function buildDesktopSettingsOutline(
     }
 
     case "security": {
-      const items: SettingsOutlineItem[] = [];
-      if (flags.agentSupported) {
-        items.push({
-          id: "sec-sec-host-shield",
-          labelKey: "desk.secHostShield",
-          icon: "shield",
-          badgeTone: flags.hostListening ? "online" : undefined,
-        });
-      }
-      items.push(
+      const items: SettingsOutlineItem[] = [
         {
-          id: "sec-sec-privacy",
-          labelKey: "desk.secPrivacyDefaults",
-          icon: "eye-off",
-        },
-        {
-          id: "sec-sec-encryption",
-          labelKey: "desk.secDirectEncryption",
+          id: "sec-sec-app-lock",
+          labelKey: "kuku.appLockCardTitle",
           icon: "lock",
-        }
-      );
+          badgeTone: flags.appLockEnabled ? "online" : undefined,
+        },
+      ];
+      if (flags.agentSupported) {
+        items.push(
+          {
+            id: "sec-sec-host-shield",
+            labelKey: "desk.secHostShield",
+            icon: "shield",
+            badgeTone: flags.hostListening ? "online" : undefined,
+          },
+          {
+            id: "sec-sec-guard-lan",
+            labelKey: "desk.secSecGuardLan",
+            icon: "network",
+            indent: true,
+          }
+        );
+      }
+      items.push({
+        id: "sec-sec-privacy",
+        labelKey: "desk.secPrivacyDefaults",
+        icon: "eye-off",
+      });
       if (flags.agentSupported) {
         items.push({
           id: "sec-sec-auth-policy",
           labelKey: "desk.secAuthPolicy",
           icon: "key",
         });
-        if (flags.hasTerminalAndMcp) {
+        if (!flags.isWebRuntime) {
           items.push({
-            id: "sec-sec-terminal-mcp",
-            labelKey: "desk.secTerminalAndPorts",
-            icon: "terminal",
+            id: "sec-sec-host-totp",
+            labelKey: "desk.secSecHostTotp",
+            icon: "shield",
+            indent: true,
+            badgeTone: flags.hostTotpEnabled ? "online" : undefined,
           });
         }
+        items.push(
+          {
+            id: "sec-sec-agent-only",
+            labelKey: "desk.secSecAgentOnly",
+            icon: "lock",
+            indent: true,
+            badgeTone: flags.agentOnlyEnabled ? "online" : undefined,
+          },
+          {
+            id: "sec-sec-trusted-audit",
+            labelKey: "desk.secSecTrustedAudit",
+            icon: "history",
+            indent: true,
+          }
+        );
+      }
+      items.push({
+        id: "sec-sec-encryption",
+        labelKey: "desk.secDirectEncryption",
+        icon: "lock",
+      });
+      if (flags.agentSupported && flags.hasTerminalAndMcp) {
         items.push({
-          id: "sec-sec-persistence",
-          labelKey: "desk.secHostPersistence",
-          icon: "server",
+          id: "sec-sec-terminal-mcp",
+          labelKey: "desk.secTerminalAndPorts",
+          icon: "terminal",
         });
       }
       if (!flags.isWebRuntime) {
@@ -268,23 +383,36 @@ export function buildDesktopSettingsOutline(
       return items;
     }
 
-    case "about":
-      return [
-        { id: "sec-about-update", labelKey: "desk.secAboutUpdate", icon: "refresh" },
-        { id: "sec-about-app", labelKey: "desk.secAboutApp", icon: "info" },
-        { id: "sec-about-changelog", labelKey: "desk.secAboutChangelog", icon: "history" },
-      ];
-
     case "account": {
       const items: SettingsOutlineItem[] = [
         { id: "sec-account-profile", labelKey: "desk.secAccountProfile", icon: "user" },
       ];
       if (flags.signedIn) {
-        items.push({
-          id: "sec-account-devices",
-          labelKey: "desk.secAccountDevices",
-          icon: "monitor",
-        });
+        items.push(
+          {
+            id: "sec-account-totp",
+            labelKey: "desk.secAccountTotp",
+            icon: "key",
+            indent: true,
+          },
+          {
+            id: "sec-account-cloud-sync",
+            labelKey: "desk.secAccountCloudSync",
+            icon: "cloud",
+            indent: true,
+          },
+          {
+            id: "sec-account-oauth",
+            labelKey: "desk.secAccountOAuth",
+            icon: "lock",
+            indent: true,
+          },
+          {
+            id: "sec-account-devices",
+            labelKey: "desk.secAccountDevices",
+            icon: "monitor",
+          }
+        );
       }
       if (flags.isWebRuntime) {
         items.push({
@@ -295,6 +423,13 @@ export function buildDesktopSettingsOutline(
       }
       return items;
     }
+
+    case "about":
+      return [
+        { id: "sec-about-update", labelKey: "desk.secAboutUpdate", icon: "refresh" },
+        { id: "sec-about-app", labelKey: "desk.secAboutApp", icon: "info" },
+        { id: "sec-about-changelog", labelKey: "desk.secAboutChangelog", icon: "history" },
+      ];
   }
 }
 
@@ -327,6 +462,7 @@ export function resolveActiveOutlineSection(
 
 const MENU_LABEL_KEYS: Record<SettingsOutlineMenuSection, string> = {
   general: "desk.gen",
+  display: "desk.displayInfo",
   shortcuts: "desk.shortcuts",
   private_net: "desk.net",
   security: "desk.sec",
@@ -344,6 +480,7 @@ export function buildVisibleSettingsSearchCatalog(
 ): SettingsSearchCatalogEntry[] {
   const cloudEnabled = flags.cloudEnabled !== false;
   const entries: SettingsSearchCatalogEntry[] = [
+    // general
     {
       id: "sec-general-appearance",
       menu: "general",
@@ -353,17 +490,136 @@ export function buildVisibleSettingsSearchCatalog(
       keywords:
         "appearance theme dark light palette accent color language locale layout device name",
     },
-    {
-      id: "sec-general-session",
-      menu: "general",
-      labelKey: "desk.secGeneralSession",
-      keywordsKey: "desk.searchKwGeneralSession",
-      icon: "sliders",
-      keywords:
-        "session background keep connection clipboard smart clipboard audio sound mic microphone pip top bar toolbar floating ball long press keyboard orientation",
-    },
   ];
 
+  if (!flags.isWebRuntime && !flags.isNativeMobilePlatform && flags.agentSupported) {
+    entries.push({
+      id: "sec-host-startup",
+      menu: "general",
+      labelKey: "desk.secHostStartup",
+      keywordsKey: "desk.searchKwHostStartup",
+      icon: "server",
+      keywords:
+"startup autostart launch at login tray dock silent remember host",
+    });
+  }
+
+  if (
+    !flags.isWebRuntime &&
+    !flags.isNativeMobilePlatform &&
+    Boolean(flags.keepAwakeSupported ?? (!flags.isWebRuntime && !flags.isNativeMobilePlatform))
+  ) {
+    entries.push({
+      id: "sec-host-keepawake",
+      menu: "general",
+      labelKey: "desk.secHostKeepAwake",
+      keywordsKey: "desk.searchKwHostKeepAwake",
+      icon: "power",
+      keywords:
+"keep awake prevent sleep lid closed clamshell macbook caffeinate pmset codex background online",
+    });
+  }
+
+  if (
+    !flags.isWebRuntime &&
+    !flags.isNativeMobilePlatform &&
+    flags.agentSupported &&
+    (flags.hasPreloginService ?? true)
+  ) {
+    entries.push({
+      id: "sec-host-prelogin",
+      menu: "general",
+      labelKey: "desk.secHostPrelogin",
+      keywordsKey: "desk.searchKwHostPrelogin",
+      icon: "shield",
+      keywords:
+"prelogin login screen lockscreen filevault systemd launchdaemon windows service",
+    });
+  }
+
+  if (flags.isWebRuntime) {
+    entries.push({
+      id: "sec-general-web-state",
+      menu: "general",
+      labelKey: "desk.secWebLocalState",
+      keywordsKey: "desk.searchKwGeneralWebState",
+      icon: "database",
+      keywords: "web local state cache storage wipe reset",
+    });
+  }
+
+  // display
+  if (
+    !flags.isWebRuntime &&
+    !flags.isNativeMobilePlatform &&
+    flags.agentSupported &&
+    (flags.hasVirtualDisplay ?? true)
+  ) {
+    entries.push({
+      id: "sec-display-virtual",
+      menu: "display",
+      labelKey: "desk.secDisplayVirtual",
+      keywordsKey: "desk.searchKwDisplayVirtual",
+      icon: "monitor",
+      keywords:
+"virtual display vdd headless dummy monitor resolution 1080p 2k 4k hidpi",
+    });
+  }
+
+  entries.push(
+    {
+      id: "sec-display-stage",
+      menu: "display",
+      labelKey: "desk.secDisplayStage",
+      keywordsKey: "desk.searchKwDisplayStage",
+      icon: "sliders",
+      keywords:
+"stage window keep connection fit window topbar floating ball orientation pip",
+    },
+    {
+      id: "sec-display-clipboard-audio",
+      menu: "display",
+      labelKey: "desk.secDisplayClipboardAudio",
+      keywordsKey: "desk.searchKwDisplayClipboardAudio",
+      icon: "folder",
+      keywords:
+"clipboard smart clipboard file clipboard audio sound microphone mic",
+    },
+    {
+      id: "sec-display-codec",
+      menu: "display",
+      labelKey: "desk.secDisplayCodec",
+      keywordsKey: "desk.searchKwDisplayCodec",
+      icon: "cpu",
+ keywords:"codec h264 hevc h265 av1 vp9 video",
+    },
+    {
+      id: "sec-general-labs",
+      menu: "display",
+      labelKey: "desk.secDisplayLabs",
+      keywordsKey: "desk.searchKwDisplayLabs",
+      icon: "activity",
+ keywords:"hybrid gfx lossless kuku-gfx labs experimental",
+    },
+    {
+      id: "sec-general-data-saver",
+      menu: "display",
+      labelKey: "kuku.globalDataSaverTitle",
+      keywordsKey: "desk.searchKwGeneralDataSaver",
+      icon: "activity",
+ keywords:"data saver bandwidth idle zero fps",
+    },
+    {
+      id: "sec-general-network-profile",
+      menu: "display",
+      labelKey: "desk.secGeneralNetProfile",
+      keywordsKey: "desk.searchKwGeneralNetProfile",
+      icon: "sliders",
+      keywords: "dynamic network profile bitrate ceiling cap lan wan relay quality",
+    }
+  );
+
+  // shortcuts
   if (!flags.isNativeMobilePlatform) {
     entries.push(
       {
@@ -373,7 +629,7 @@ export function buildVisibleSettingsSearchCatalog(
         keywordsKey: "desk.searchKwShortcutsCustom",
         icon: "keyboard",
         keywords:
-          "custom shortcut hotkey fullscreen toggle topbar monitor mouse lock exit stage keybinding",
+"custom shortcut hotkey fullscreen toggle topbar monitor mouse lock exit stage keybinding",
       },
       {
         id: "sec-general-shortcuts",
@@ -398,36 +654,7 @@ export function buildVisibleSettingsSearchCatalog(
     });
   }
 
-  entries.push(
-    {
-      id: "sec-general-data-saver",
-      menu: "general",
-      labelKey: "kuku.globalDataSaverTitle",
-      keywordsKey: "desk.searchKwGeneralDataSaver",
-      icon: "activity",
-      keywords: "data saver bandwidth idle zero fps",
-    },
-    {
-      id: "sec-general-network-profile",
-      menu: "general",
-      labelKey: "desk.secGeneralNetProfile",
-      keywordsKey: "desk.searchKwGeneralNetProfile",
-      icon: "activity",
-      keywords: "dynamic network profile bitrate ceiling cap lan wan relay quality",
-    }
-  );
-
-  if (flags.isWebRuntime) {
-    entries.push({
-      id: "sec-general-web-state",
-      menu: "general",
-      labelKey: "desk.secWebLocalState",
-      keywordsKey: "desk.searchKwGeneralWebState",
-      icon: "database",
-      keywords: "web local state cache storage wipe reset",
-    });
-  }
-
+  // private_net
   entries.push(
     {
       id: "sec-net-relay",
@@ -446,7 +673,7 @@ export function buildVisibleSettingsSearchCatalog(
       keywordsKey: "desk.searchKwNetProxy",
       disclosureId: "sec-net-proxy",
       icon: "network",
-      keywords: "proxy system proxy custom proxy socks bypass",
+ keywords:"proxy system proxy custom proxy socks bypass",
     },
     {
       id: "sec-net-encryption",
@@ -479,35 +706,16 @@ export function buildVisibleSettingsSearchCatalog(
     });
   }
 
-  if (flags.isMobileUi) {
-    entries.push({
-      id: "sec-sec-app-lock",
-      menu: "security",
-      labelKey: "kuku.appLockCardTitle",
-      keywordsKey: "desk.searchKwSecAppLock",
-      icon: "lock",
-      keywords: "app lock gesture biometric",
-    });
-  }
-
-  entries.push(
-    {
-      id: "sec-sec-privacy",
-      menu: "security",
-      labelKey: "desk.secPrivacyDefaults",
-      keywordsKey: "desk.searchKwSecPrivacy",
-      icon: "eye-off",
-      keywords: "privacy blackout screen lock on exit",
-    },
-    {
-      id: "sec-sec-encryption",
-      menu: "security",
-      labelKey: "desk.secDirectEncryption",
-      keywordsKey: "desk.searchKwSecEncryption",
-      icon: "lock",
-      keywords: "direct encryption cipher security",
-    }
-  );
+  // security
+  entries.push({
+    id: "sec-sec-app-lock",
+    menu: "security",
+    labelKey: "kuku.appLockCardTitle",
+    keywordsKey: "desk.searchKwSecAppLock",
+    icon: "lock",
+    keywords:
+"app lock client lock pin password gesture biometric uu lock",
+  });
 
   if (flags.agentSupported) {
     entries.push(
@@ -517,35 +725,87 @@ export function buildVisibleSettingsSearchCatalog(
         labelKey: "desk.secHostShield",
         keywordsKey: "desk.searchKwSecHostShield",
         icon: "shield",
-        keywords: "host shield listening capture accessibility agent only mode",
+        keywords: "host shield listening capture accessibility",
       },
       {
-        id: "sec-sec-auth-policy",
+        id: "sec-sec-guard-lan",
         menu: "security",
-        labelKey: "desk.secAuthPolicy",
-        keywordsKey: "desk.searchKwSecAuthPolicy",
-        icon: "key",
+        labelKey: "desk.secSecGuardLan",
+        keywordsKey: "desk.searchKwSecGuardLan",
+        icon: "network",
         keywords:
-          "auth password pin dynamic code token trusted device audit zero trust",
+"lan only overlay mesh guard banner",
       }
     );
-    if (flags.hasTerminalAndMcp) {
+  }
+
+  entries.push({
+    id: "sec-sec-privacy",
+    menu: "security",
+    labelKey: "desk.secPrivacyDefaults",
+    keywordsKey: "desk.searchKwSecPrivacy",
+    icon: "eye-off",
+    keywords: "privacy blackout screen lock on exit",
+  });
+
+  if (flags.agentSupported) {
+    entries.push({
+      id: "sec-sec-auth-policy",
+      menu: "security",
+      labelKey: "desk.secAuthPolicy",
+      keywordsKey: "desk.searchKwSecAuthPolicy",
+      icon: "key",
+      keywords: "auth password pin dynamic code token zero trust",
+    });
+    if (!flags.isWebRuntime) {
       entries.push({
-        id: "sec-sec-terminal-mcp",
+        id: "sec-sec-host-totp",
         menu: "security",
-        labelKey: "desk.secTerminalAndPorts",
-        keywordsKey: "desk.searchKwSecTerminalMcp",
-        icon: "terminal",
-        keywords: "terminal ports tunnel forwarding power",
+        labelKey: "desk.secSecHostTotp",
+        keywordsKey: "desk.searchKwSecHostTotp",
+        icon: "shield",
+        keywords:
+"2fa totp authenticator same account trusted piv recovery code",
       });
     }
+    entries.push(
+      {
+        id: "sec-sec-agent-only",
+        menu: "security",
+        labelKey: "desk.secSecAgentOnly",
+        keywordsKey: "desk.searchKwSecAgentOnly",
+        icon: "lock",
+ keywords:"agent only outbound lock",
+      },
+      {
+        id: "sec-sec-trusted-audit",
+        menu: "security",
+        labelKey: "desk.secSecTrustedAudit",
+        keywordsKey: "desk.searchKwSecTrustedAudit",
+        icon: "history",
+        keywords:
+"trusted controller whitelist audit log security events",
+      }
+    );
+  }
+
+  entries.push({
+    id: "sec-sec-encryption",
+    menu: "security",
+    labelKey: "desk.secDirectEncryption",
+    keywordsKey: "desk.searchKwSecEncryption",
+    icon: "lock",
+    keywords: "direct encryption cipher security",
+  });
+
+  if (flags.agentSupported && flags.hasTerminalAndMcp) {
     entries.push({
-      id: "sec-sec-persistence",
+      id: "sec-sec-terminal-mcp",
       menu: "security",
-      labelKey: "desk.secHostPersistence",
-      keywordsKey: "desk.searchKwSecPersistence",
-      icon: "server",
-      keywords: "autostart launch at login startup tray background silent service",
+      labelKey: "desk.secTerminalAndPorts",
+      keywordsKey: "desk.searchKwSecTerminalMcp",
+      icon: "terminal",
+      keywords: "terminal ports tunnel forwarding power",
     });
   }
 
@@ -571,6 +831,7 @@ export function buildVisibleSettingsSearchCatalog(
     });
   }
 
+  // permissions
   entries.push(
     {
       id: "sec-perm-system",
@@ -601,6 +862,66 @@ export function buildVisibleSettingsSearchCatalog(
     });
   }
 
+  // account
+  if (cloudEnabled) {
+    entries.push({
+      id: "sec-account-profile",
+      menu: "account",
+      labelKey: "desk.secAccountProfile",
+      keywordsKey: "desk.searchKwAccountProfile",
+      icon: "user",
+      keywords: "account profile avatar email login sign out",
+    });
+    if (flags.signedIn) {
+      entries.push(
+        {
+          id: "sec-account-totp",
+          menu: "account",
+          labelKey: "desk.secAccountTotp",
+          keywordsKey: "desk.searchKwAccountTotp",
+          icon: "key",
+          keywords:
+"account 2fa totp authenticator recovery 2fa",
+        },
+        {
+          id: "sec-account-cloud-sync",
+          menu: "account",
+          labelKey: "desk.secAccountCloudSync",
+          keywordsKey: "desk.searchKwAccountCloudSync",
+          icon: "cloud",
+ keywords:"cloud sync e2ee preferences roaming",
+        },
+        {
+          id: "sec-account-oauth",
+          menu: "account",
+          labelKey: "desk.secAccountOAuth",
+          keywordsKey: "desk.searchKwAccountOAuth",
+          icon: "lock",
+ keywords:"oauth password bind github google third party",
+        },
+        {
+          id: "sec-account-devices",
+          menu: "account",
+          labelKey: "desk.secAccountDevices",
+          keywordsKey: "desk.searchKwAccountDevices",
+          icon: "monitor",
+          keywords: "devices sessions sign out",
+        }
+      );
+    }
+    if (flags.isWebRuntime) {
+      entries.push({
+        id: "sec-account-web-state",
+        menu: "account",
+        labelKey: "desk.secWebLocalState",
+        keywordsKey: "desk.searchKwAccountWebState",
+        icon: "database",
+        keywords: "web local state cache",
+      });
+    }
+  }
+
+  // about
   if (cloudEnabled) {
     entries.push({
       id: "sec-about-update",
@@ -608,7 +929,7 @@ export function buildVisibleSettingsSearchCatalog(
       labelKey: "desk.secAboutUpdate",
       keywordsKey: "desk.searchKwAboutUpdate",
       icon: "refresh",
-      keywords: "rollback update upgrade version",
+ keywords:"rollback update upgrade version",
     });
   }
 
@@ -630,37 +951,6 @@ export function buildVisibleSettingsSearchCatalog(
       icon: "history",
       keywords: "changelog release notes history",
     });
-  }
-
-  if (cloudEnabled) {
-    entries.push({
-      id: "sec-account-profile",
-      menu: "account",
-      labelKey: "desk.secAccountProfile",
-      keywordsKey: "desk.searchKwAccountProfile",
-      icon: "user",
-      keywords: "account profile avatar email login sign out password oauth",
-    });
-    if (flags.signedIn) {
-      entries.push({
-        id: "sec-account-devices",
-        menu: "account",
-        labelKey: "desk.secAccountDevices",
-        keywordsKey: "desk.searchKwAccountDevices",
-        icon: "monitor",
-        keywords: "devices sessions sign out",
-      });
-    }
-    if (flags.isWebRuntime) {
-      entries.push({
-        id: "sec-account-web-state",
-        menu: "account",
-        labelKey: "desk.secWebLocalState",
-        keywordsKey: "desk.searchKwAccountWebState",
-        icon: "database",
-        keywords: "web local state cache",
-      });
-    }
   }
 
   return entries;

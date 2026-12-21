@@ -3080,6 +3080,156 @@ impl McpAdapterEngine {
                     IdemDeliveryState::Acked,
                 ))
             }
+            "kuku_export_diag_logs" => {
+                let (client, _target) = self.resolve_client_and_target(args).await?;
+                let _ = self.require_background_or_operate_mode(&client.host_id)?;
+                let include_crash_reports = args
+                    .get("include_crash_reports")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let out_path_opt = match args.get("output_path") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => {
+                        let raw = v.as_str().map(str::trim).unwrap_or("");
+                        if raw.is_empty() {
+                            return Err(McpStructuredError::new(
+                                "INVALID_ARGUMENT",
+                                "output_path must be a non-empty string",
+                                false,
+                                false,
+                            ));
+                        }
+                        Some(raw)
+                    }
+                };
+                // Pre-validate output_path before issuing the remote RPC so bad paths fail fast.
+                let validated_out = if let Some(raw_out) = out_path_opt {
+                    let lp = self.validate_local_mcp_transfer_path(raw_out, true)?;
+                    let treat_as_dir =
+                        lp.is_dir() || raw_out.ends_with('/') || raw_out.ends_with('\\');
+                    Some((lp, treat_as_dir))
+                } else {
+                    None
+                };
+                let bundle = client
+                    .export_remote_diagnostic_logs(include_crash_reports)
+                    .await
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
+                #[cfg_attr(not(unix), allow(unused_variables))]
+                let used_default_tmp_dir = validated_out.is_none();
+                let dest_path = match validated_out {
+                    Some((lp, true)) => lp.join(&bundle.file_name),
+                    Some((lp, false)) => lp,
+                    None => std::env::temp_dir()
+                        .join("kuku-diag-exports")
+                        .join(&bundle.file_name),
+                };
+                let write_dest = dest_path.clone();
+                let zip_bytes = bundle.zip_bytes;
+                let zip_size_bytes = zip_bytes.len() as u64;
+                tokio::task::spawn_blocking(move || -> Result<(), McpStructuredError> {
+                    if let Some(parent) = write_dest.parent() {
+                        #[cfg(unix)]
+                        if used_default_tmp_dir
+                            && let Ok(meta) = std::fs::symlink_metadata(parent)
+                            && meta.file_type().is_symlink()
+                        {
+                            return Err(McpStructuredError::new(
+                                "IO_ERROR",
+                                format!(
+                                    "refusing to write diagnostic zip into symlinked directory {}",
+                                    parent.display()
+                                ),
+                                false,
+                                false,
+                            ));
+                        }
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            McpStructuredError::new(
+                                "IO_ERROR",
+                                format!("failed to create directory {}: {e}", parent.display()),
+                                false,
+                                false,
+                            )
+                        })?;
+                        #[cfg(unix)]
+                        if used_default_tmp_dir {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = std::fs::set_permissions(
+                                parent,
+                                std::fs::Permissions::from_mode(0o700),
+                            );
+                        }
+                    }
+                    let tmp_name = format!(
+                        ".{}.tmp.{}.{}",
+                        write_dest
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("diag.zip"),
+                        std::process::id(),
+                        uuid::Uuid::new_v4().simple()
+                    );
+                    let tmp_path = write_dest.with_file_name(tmp_name);
+                    let write_res = (|| -> std::io::Result<()> {
+                        use std::io::Write;
+                        #[cfg(unix)]
+                        let mut f = {
+                            use std::os::unix::fs::OpenOptionsExt;
+                            std::fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .mode(0o600)
+                                .open(&tmp_path)?
+                        };
+                        #[cfg(not(unix))]
+                        let mut f = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&tmp_path)?;
+                        f.write_all(&zip_bytes)?;
+                        f.sync_all()?;
+                        drop(f);
+                        std::fs::rename(&tmp_path, &write_dest)?;
+                        Ok(())
+                    })();
+                    if let Err(e) = write_res {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err(McpStructuredError::new(
+                            "IO_ERROR",
+                            format!("failed to write diagnostic zip {}: {e}", write_dest.display()),
+                            false,
+                            false,
+                        ));
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|e| {
+                    McpStructuredError::new(
+                        "IO_ERROR",
+                        format!("diagnostic zip write task failed: {e}"),
+                        false,
+                        false,
+                    )
+                })??;
+                Ok((
+                    json!({
+                        "ok": true,
+                        "host_id": client.host_id,
+                        "zip_path": dest_path.to_string_lossy(),
+                        "file_name": bundle.file_name,
+                        "size_bytes": zip_size_bytes,
+                        "entries_count": bundle.entries_count,
+                        "total_lines": bundle.total_lines,
+                        "warn_error_count": bundle.warn_error_count,
+                        "host_version": bundle.host_version,
+                        "host_os": bundle.host_os,
+                        "host_arch": bundle.host_arch,
+                    }),
+                    IdemDeliveryState::Acked,
+                ))
+            }
             "kuku_tunnel_open" => {
                 let (client, target) = self.resolve_client_and_target(args).await?;
                 let _ = self.require_background_or_operate_mode(&client.host_id)?;
@@ -4200,8 +4350,8 @@ impl McpAdapterEngine {
                     .await
                     .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
 
-                let safe_mon_w = mon_w.max(target.resolution.0).max(1);
-                let safe_mon_h = mon_h.max(target.resolution.1).max(1);
+                let (safe_mon_w, safe_mon_h) =
+                    resolve_ui_tree_coord_dims(mon_w, mon_h, target.resolution);
                 let triad = self.triad_for(&client.host_id);
                 let seq = self.next_snap_seq.fetch_add(1, Ordering::Relaxed);
                 let token = format!(
@@ -4408,8 +4558,8 @@ impl McpAdapterEngine {
                         .inspect_ui_tree(&target.id, 8, 192, false, true)
                         .await
                         .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
-                    let safe_mon_w = mon_w.max(target.resolution.0).max(1);
-                    let safe_mon_h = mon_h.max(target.resolution.1).max(1);
+                    let (safe_mon_w, safe_mon_h) =
+                        resolve_ui_tree_coord_dims(mon_w, mon_h, target.resolution);
                     let matched = raw_nodes.iter().find(|n| {
                         let t_ok = sel_text.as_ref().is_none_or(|q| {
                             n.title.to_ascii_lowercase().contains(q)
@@ -4581,8 +4731,8 @@ impl McpAdapterEngine {
                     .inspect_ui_tree(&target.id, 8, 192, false, true)
                     .await
                     .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
-                let safe_mon_w = mon_w.max(target.resolution.0).max(1);
-                let safe_mon_h = mon_h.max(target.resolution.1).max(1);
+                let (safe_mon_w, safe_mon_h) =
+                    resolve_ui_tree_coord_dims(mon_w, mon_h, target.resolution);
                 let found = raw_nodes
                     .into_iter()
                     .find(|n| {
@@ -6784,6 +6934,7 @@ const ALL_CANONICAL_MCP_TOOLS: &[&str] = &[
     "kuku_fs_write_text",
     "kuku_fs_upload",
     "kuku_fs_download",
+    "kuku_export_diag_logs",
     "kuku_tunnel_open",
     "kuku_tunnel_list",
     "kuku_tunnel_close",
@@ -6927,6 +7078,7 @@ fn is_sensitive_or_mutating_mcp_tool(name: &str) -> bool {
                 | "kuku_fs_list"
                 | "kuku_fs_stat"
                 | "kuku_fs_read_text"
+                | "kuku_export_diag_logs"
                 | "kuku_term_list"
                 | "kuku_term_read"
         )
@@ -7297,6 +7449,19 @@ pub fn build_mcp_tool_definitions() -> Vec<Value> {
             &[],
         ),
         tool_def(
+            "kuku_export_diag_logs",
+            "Exports redacted diagnostic logs (and optional crash reports for same-account sessions) from the connected remote host as a local .zip archive (requires 'background' or 'operate' mode).",
+            true,
+            false,
+            false,
+            json!({
+                "host_id": { "type": "string", "description": "Optional target host ID (defaults to active connected host)" },
+                "include_crash_reports": { "type": "boolean", "default": true, "description": "Include recent host crash reports when authorized (same-account sessions only)" },
+                "output_path": { "type": "string", "description": "Optional local destination file or directory path; defaults to temp dir kuku-diag-exports/<file_name>" }
+            }),
+            &[],
+        ),
+        tool_def(
             "kuku_tunnel_open",
             "Opens a local loopback TCP port forward or SOCKS5 dynamic proxy (mode='socks5') over the E2EE KRP channel (allowed in 'background' and 'operate'; local_port=0 picks an ephemeral port; remote_host/remote_port are required for mode='tcp' and omitted for mode='socks5').",
             false,
@@ -7649,6 +7814,24 @@ pub fn build_mcp_tool_definitions() -> Vec<Value> {
     ]
 }
 
+/// Resolves the coordinate-space dimensions `(w, h)` for UI tree / Accessibility node bounds.
+/// Prefers the host-reported `inspect_ui_tree` logical dimensions (`mon_w`/`mon_h > 0`) so macOS
+/// Quartz logical coordinates (`1920x1080`) are never stretched 2x by physical HiDPI
+/// `target.resolution` (`3840x2160`).
+fn resolve_ui_tree_coord_dims(mon_w: u32, mon_h: u32, target_res: (u32, u32)) -> (u32, u32) {
+    let w = if mon_w > 0 {
+        mon_w
+    } else {
+        target_res.0.max(1)
+    };
+    let h = if mon_h > 0 {
+        mon_h
+    } else {
+        target_res.1.max(1)
+    };
+    (w, h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7694,9 +7877,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn schema_security_gate_enforces_41_annotated_tools_universal_optional_idem_key_and_512k_limit() {
+    async fn schema_security_gate_enforces_42_annotated_tools_universal_optional_idem_key_and_512k_limit() {
         let tools = build_mcp_tool_definitions();
-        assert_eq!(tools.len(), 41, "must expose all 41 kuku_* tools");
+        assert_eq!(tools.len(), 42, "must expose all 42 kuku_* tools");
 
         let forbidden_prop_names = ["pin", "security_pin", "password", "secret", "access_token"];
         for t in &tools {
@@ -8374,7 +8557,7 @@ mod tests {
             .handle_jsonrpc_value(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
             .await
             .unwrap();
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 41);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 42);
 
         // 2. list_devices & capabilities enrich mode, mode_lease_remaining_ms, session_state, known_paths
         let devs = call(3, "kuku_list_devices", json!({})).await;
@@ -9307,5 +9490,19 @@ mod tests {
         assert!(engine.ui_list_control_states().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_ui_tree_coord_dims_preserves_logical_ax_bounds_under_hidpi() {
+        assert_eq!(
+            resolve_ui_tree_coord_dims(1920, 1080, (3840, 2160)),
+            (1920, 1080)
+        );
+        assert_eq!(
+            resolve_ui_tree_coord_dims(0, 0, (3840, 2160)),
+            (3840, 2160)
+        );
+        assert_eq!(resolve_ui_tree_coord_dims(0, 1080, (3840, 2160)), (3840, 1080));
+        assert_eq!(resolve_ui_tree_coord_dims(0, 0, (0, 0)), (1, 1));
     }
 }

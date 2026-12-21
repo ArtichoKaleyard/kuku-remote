@@ -27,9 +27,11 @@ import type {
   DynamicNetworkProfile,
   EntitlementPolicy,
   ExecCommandOutcome,
+  ExportedDiagnosticZip,
   HostTotpStatusView,
   HotUiBootDescriptor,
   InputDomainEvent,
+  KeepAwakeStatus,
   KeymapProfile,
   LinuxPreloginStatus,
   MacosPreloginStatus,
@@ -4140,6 +4142,13 @@ export async function webInvoke<T>(
       return undefined as unknown as T;
     }
 
+    case "export_remote_host_diagnostic_logs_zip": {
+      return (await exportRemoteHostDiagnosticLogsZip(
+        String(args.hostId ?? ""),
+        args.includeCrashReports !== false
+      )) as unknown as T;
+    }
+
     case "get_pending_crash_report":
     case "record_frontend_fatal_error":
     case "take_pending_launch_uri":
@@ -4193,6 +4202,7 @@ export async function webInvoke<T>(
         recovery_codes_remaining: 0,
         require_totp_for_trusted: false,
         require_totp_even_with_piv: false,
+        require_totp_for_same_account: false,
       } satisfies HostTotpStatusView as unknown as T;
 
     case "setup_host_totp":
@@ -4238,6 +4248,19 @@ export async function webInvoke<T>(
         filevault_active: false,
         authrestart_supported: false,
       } satisfies MacosPreloginStatus as unknown as T;
+
+    case "get_keep_awake_status":
+    case "set_keep_awake_preferences":
+      return {
+        supported: false,
+        enabled: false,
+        active: false,
+        prevent_lid_sleep: false,
+        lid_sleep_supported: false,
+        platform: "web",
+        method: "idle",
+        detail: "web controller runtime",
+      } satisfies KeepAwakeStatus as unknown as T;
 
     case "get_windows_prelogin_status":
       return {
@@ -4688,6 +4711,99 @@ export async function webInvoke<T>(
       pushWebDiag("WARN", `Unhandled webInvoke command: ${cmd}`);
       throw new Error(`Unsupported command in Web Controller mode (${cmd})`);
   }
+}
+
+const MAX_REMOTE_DIAG_ZIP_BYTES = 2 * 1024 * 1024;
+const MAX_REMOTE_DIAG_ZIP_BASE64_LEN = 2_796_204;
+
+function sanitizeRemoteDiagZipFileName(raw: unknown): string {
+  const s = typeof raw === "string" ? raw : "";
+  const base = s.split(/[\\/]/).pop() ?? "";
+  let cleaned = base.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^[._-]+/, "");
+  if (!cleaned) {
+    cleaned = "kuku-host-diag.zip";
+  }
+  if (!cleaned.toLowerCase().endsWith(".zip")) {
+    cleaned = `${cleaned}.zip`;
+  }
+  if (cleaned.length > 120) {
+    cleaned = `${cleaned.slice(0, 116)}.zip`;
+  }
+  return cleaned;
+}
+
+export async function exportRemoteHostDiagnosticLogsZip(
+  hostId: string,
+  includeCrashReports = true
+): Promise<ExportedDiagnosticZip> {
+  const bundle = (await callWorker("export_remote_host_diagnostic_logs_zip", {
+    hostId,
+    includeCrashReports,
+  })) as Record<string, unknown>;
+
+  const zipBase64 = typeof bundle?.zip_base64 === "string" ? bundle.zip_base64.trim() : "";
+  if (!zipBase64) {
+    throw new Error("diag_export_invalid_base64: missing diagnostic zip payload");
+  }
+  if (zipBase64.length > MAX_REMOTE_DIAG_ZIP_BASE64_LEN) {
+    throw new Error(
+      `diag_export_too_large: base64 payload exceeds ${MAX_REMOTE_DIAG_ZIP_BASE64_LEN} chars`
+    );
+  }
+
+  let bytes: Uint8Array;
+  try {
+    bytes = base64ToBytes(zipBase64);
+  } catch {
+    throw new Error("diag_export_invalid_base64: failed to decode diagnostic zip payload");
+  }
+
+  if (bytes.byteLength > MAX_REMOTE_DIAG_ZIP_BYTES) {
+    throw new Error(
+      `diag_export_too_large: decoded archive exceeds ${MAX_REMOTE_DIAG_ZIP_BYTES} bytes`
+    );
+  }
+  if (
+    bytes.byteLength < 4 ||
+    bytes[0] !== 0x50 ||
+    bytes[1] !== 0x4b ||
+    bytes[2] !== 0x03 ||
+    bytes[3] !== 0x04
+  ) {
+    throw new Error("diag_export_invalid_zip: decoded archive does not start with PK\\x03\\x04");
+  }
+
+  const fileName = sanitizeRemoteDiagZipFileName(bundle.file_name);
+
+  if (typeof document !== "undefined") {
+    const cleanAb = bytes.buffer.slice(
+      bytes.byteOffset,
+      bytes.byteOffset + bytes.byteLength
+    ) as ArrayBuffer;
+    const blob = new Blob([cleanAb], { type: "application/zip" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fileName;
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      URL.revokeObjectURL(url);
+      a.remove();
+    }, 1000);
+  }
+
+  return {
+    zip_path: fileName,
+    file_name: fileName,
+    size_bytes: bytes.byteLength,
+    entries_count: typeof bundle.entries_count === "number" ? bundle.entries_count : 0,
+    host_id: hostId,
+    host_version: typeof bundle.host_version === "string" ? bundle.host_version : undefined,
+    host_os: typeof bundle.host_os === "string" ? bundle.host_os : undefined,
+    host_arch: typeof bundle.host_arch === "string" ? bundle.host_arch : undefined,
+  };
 }
 
 export type { HotUiBootDescriptor };

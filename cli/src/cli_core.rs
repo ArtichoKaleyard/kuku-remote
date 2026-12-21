@@ -10,8 +10,89 @@ pub mod runner;
 #[path = "state.rs"]
 pub mod state;
 
+/// Parsed arguments for `kuku remote diag-export` (`#82`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagExportArgs {
+    pub host_id: Option<String>,
+    pub out: Option<String>,
+    pub no_crash_reports: bool,
+    pub json: bool,
+    pub help: bool,
+}
+
+/// Parses arguments after `kuku remote diag-export`.
+pub fn parse_diag_export_args(args: &[String]) -> Result<DiagExportArgs, String> {
+    let mut parsed = DiagExportArgs {
+        host_id: None,
+        out: None,
+        no_crash_reports: false,
+        json: false,
+        help: false,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                parsed.help = true;
+                return Ok(parsed);
+            }
+            "--host" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --host".to_owned())?;
+                parsed.host_id = Some(val.clone());
+            }
+            "--out" | "-o" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "missing value for --out".to_owned())?;
+                parsed.out = Some(val.clone());
+            }
+            "--no-crash-reports" => parsed.no_crash_reports = true,
+            "--json" => parsed.json = true,
+            other => {
+                return Err(format!("unknown flag for `diag-export`: {other}"));
+            }
+        }
+        i += 1;
+    }
+    Ok(parsed)
+}
+
+fn run_diag_export_cli(args: &[String]) -> i32 {
+    let parsed = match parse_diag_export_args(args) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return 2;
+        }
+    };
+    if parsed.help {
+        println!(
+            "USAGE:\n  kuku remote diag-export [--host <host>] [--out <path>] [--no-crash-reports] [--json]"
+        );
+        return 0;
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("unable to initialize tokio runtime for kuku CLI");
+    rt.block_on(backend::run_diag_export_command(
+        parsed.host_id,
+        parsed.out,
+        parsed.no_crash_reports,
+        parsed.json,
+    ))
+}
+
 pub fn run_from_env() -> i32 {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.len() >= 2 && raw_args[0] == "remote" && raw_args[1] == "diag-export" {
+        return run_diag_export_cli(&raw_args[2..]);
+    }
     runner::run_from_args(&raw_args)
 }
 
@@ -493,5 +574,43 @@ mod tests {
         assert!(after_clear.latest_snapshot_for(Some("host-alpha")).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_parser_handles_diag_export_args() {
+        assert_eq!(
+            super::parse_diag_export_args(&[]).unwrap(),
+            super::DiagExportArgs {
+                host_id: None,
+                out: None,
+                no_crash_reports: false,
+                json: false,
+                help: false,
+            }
+        );
+        assert_eq!(
+            super::parse_diag_export_args(&vec_str(&[
+                "--host",
+                "srv-1",
+                "--out",
+                "/tmp/diag.zip",
+                "--no-crash-reports",
+                "--json"
+            ]))
+            .unwrap(),
+            super::DiagExportArgs {
+                host_id: Some("srv-1".into()),
+                out: Some("/tmp/diag.zip".into()),
+                no_crash_reports: true,
+                json: true,
+                help: false,
+            }
+        );
+        assert_eq!(
+            super::parse_diag_export_args(&vec_str(&["-o", "./out.zip"])).unwrap().out.as_deref(),
+            Some("./out.zip")
+        );
+        assert!(super::parse_diag_export_args(&vec_str(&["--host"])).is_err());
+        assert!(super::parse_diag_export_args(&vec_str(&["--unknown"])).is_err());
     }
 }

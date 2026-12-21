@@ -82,6 +82,8 @@ pub fn portal_streams_to_monitors(streams: &[PortalStreamInfo]) -> Vec<DesktopMo
                 name: format!("Display {} · {tag} [Portal]{suffix}", idx + 1),
                 width: s.logical_w.max(1),
                 height: s.logical_h.max(1),
+                pixel_width: 0,
+                pixel_height: 0,
                 origin_x: s.logical_x,
                 origin_y: s.logical_y,
                 refresh_rate: 60,

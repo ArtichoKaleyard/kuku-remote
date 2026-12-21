@@ -3759,6 +3759,8 @@ extern "system" fn monitor_enum_cb(
                 name: String::new(),
                 width: w,
                 height: h,
+                pixel_width: 0,
+                pixel_height: 0,
                 origin_x: ox,
                 origin_y: oy,
                 refresh_rate: hz,
@@ -4602,6 +4604,8 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
                 name: "Display 1 (Primary)".into(),
                 width: 1920,
                 height: 1080,
+                pixel_width: 0,
+                pixel_height: 0,
                 origin_x: 0,
                 origin_y: 0,
                 refresh_rate: 60,
@@ -8850,18 +8854,20 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
     const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
     const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
 
+    crate::keep_awake::record_host_power_args(listening, active_controllers);
     let packed_args = ((u64::from(listening)) << 32) | ((active_controllers.min(u32::MAX as usize)) as u64);
     WIN_LAST_KEEPAWAKE_ARGS.store(packed_args, Ordering::Release);
     if listening && !cfg!(test) {
         ensure_win_display_topology_watcher();
     }
 
+    let forced = crate::keep_awake::is_keep_awake_forced();
     let suspended = WIN_HOST_POWER_SUSPENDED.load(Ordering::Acquire);
     let desired = if suspended {
         ES_CONTINUOUS
     } else if active_controllers > 0 {
         ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
-    } else if listening {
+    } else if listening || forced {
         ES_CONTINUOUS | ES_SYSTEM_REQUIRED
     } else {
         ES_CONTINUOUS
@@ -19472,6 +19478,8 @@ mod win_unit_tests {
             name: "Display 2".into(),
             width: 3840,
             height: 2160,
+            pixel_width: 0,
+            pixel_height: 0,
             origin_x: -3840,
             origin_y: -1080,
             refresh_rate: 120,

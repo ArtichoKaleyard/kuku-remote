@@ -32,6 +32,7 @@ export interface HostConnectionTotpPanelProps {
     mode?: HostTotpMode | null;
     requireTotpForTrusted?: boolean | null;
     requireTotpEvenWithPiv?: boolean | null;
+    requireTotpForSameAccount?: boolean | null;
   }) => Promise<HostTotpStatusView>;
   onCopySecret?: (secret: string) => Promise<void> | void;
 }
@@ -152,6 +153,7 @@ export function HostConnectionTotpPanel({
     mode?: HostTotpMode | null;
     requireTotpForTrusted?: boolean | null;
     requireTotpEvenWithPiv?: boolean | null;
+    requireTotpForSameAccount?: boolean | null;
   }) => {
     setBusy(true);
     setErr(null);
@@ -581,6 +583,32 @@ export function HostConnectionTotpPanel({
               })}
             </div>
           </div>
+
+          <label
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              cursor: "pointer",
+            }}
+          >
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-strong)" }}>
+                {t("hostTotp.requireForSameAccountTitle")}
+              </div>
+              <div style={{ fontSize: 10.5, color: "var(--text-muted)", marginTop: 1, lineHeight: 1.4 }}>
+                {t("hostTotp.requireForSameAccountDesc")}
+              </div>
+            </div>
+            <Switch
+              checked={Boolean(status?.require_totp_for_same_account)}
+              disabled={busy}
+              onCheckedChange={(checked) =>
+                void handlePolicyPatch({ requireTotpForSameAccount: checked })
+              }
+            />
+          </label>
 
           <label
             style={{

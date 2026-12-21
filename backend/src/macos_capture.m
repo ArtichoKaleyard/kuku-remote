@@ -81,6 +81,9 @@ int kuku_macos_wake_display(void);
     dispatch_source_t _legacyFallbackTimer;
     NSSet<NSNumber *> *_excludedWindowIds;
     uint64_t _checkedExclusionGen;
+    uint64_t _checkedMacos12AppGen;
+    uint64_t _lastMacos12PidScanNs;
+    NSSet<NSNumber *> *_macos12KnownOnScreenPids;
     uint64_t _exclusionBackoffUntilNs;
     uint32_t _exclusionFailStreak;
     uint64_t _lastPollNs;
@@ -867,6 +870,9 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
         _legacyFallbackTimer = nil;
         _excludedWindowIds = nil;
         _checkedExclusionGen = 0;
+        _checkedMacos12AppGen = 0;
+        _lastMacos12PidScanNs = 0;
+        _macos12KnownOnScreenPids = nil;
         _exclusionBackoffUntilNs = 0;
         _exclusionFailStreak = 0;
         _lastPollNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -1481,6 +1487,7 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
     CVPixelBufferRef oldPb = _lastPixelBuf;
     _lastPixelBuf = NULL;
     _excludedWindowIds = nil;
+    _macos12KnownOnScreenPids = nil;
     [self clearH264RingLocked];
     if (_rgbaBuf) {
         free(_rgbaBuf);
@@ -1789,6 +1796,9 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             _legacyCgStream = NULL;
             _legacyFallbackTimer = nil;
             _excludedWindowIds = nil;
+            _checkedMacos12AppGen = 0;
+            _lastMacos12PidScanNs = 0;
+            _macos12KnownOnScreenPids = nil;
         }
         os_unfair_lock_unlock(&_lock);
         if (kuku_is_sck_user_stopped_error(error)) {
@@ -2522,6 +2532,9 @@ int kuku_macos_selftest_audio_planar_f32_decode(
 #define KUKU_RGBA_SUBSCRIBER_HOLD_NS (3ULL * 1000000000ULL)
 
 static _Atomic uint64_t gExclusionGen = 1;
+static _Atomic uint64_t gMacos12AppSnapshotGen = 1;
+static _Atomic uint32_t gMacos12DelayedBumpPending = 0;
+static const uint64_t KUKU_MACOS12_PID_SCAN_INTERVAL_NS = 1500000000ULL;
 static BOOL kuku_is_own_excluded_window_title(NSString * _Nullable title);
 
 static BOOL kuku_is_host_guard_window_title(NSString * _Nullable title) {
@@ -2779,6 +2792,53 @@ static void kuku_ensure_exclusion_window_observers(void) {
                 [nc addObserverForName:NSWindowWillCloseNotification object:nil queue:mq usingBlock:onWinEvt];
                 [nc addObserverForName:NSWindowDidMoveNotification object:nil queue:mq usingBlock:onWinGeomEvt];
                 [nc addObserverForName:NSWindowDidResizeNotification object:nil queue:mq usingBlock:onWinGeomEvt];
+            }
+        });
+    });
+}
+
+static inline BOOL kuku_is_macos12_sck_workaround_active(void) {
+    if (@available(macOS 13.0, *)) {
+        return NO;
+    }
+    if (@available(macOS 12.3, *)) {
+        return YES;
+    }
+    return NO;
+}
+
+static void kuku_ensure_macos12_app_observers(void) {
+    if (!kuku_is_macos12_sck_workaround_active()) {
+        return;
+    }
+    static dispatch_once_t sMacos12AppObsOnce;
+    dispatch_once(&sMacos12AppObsOnce, ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                NSNotificationCenter *wsnc = [[NSWorkspace sharedWorkspace] notificationCenter];
+                [wsnc addObserverForName:NSWorkspaceDidLaunchApplicationNotification
+                                  object:nil
+                                   queue:[NSOperationQueue mainQueue]
+                              usingBlock:^(NSNotification *note) {
+                    (void)note;
+                    atomic_fetch_add_explicit(&gMacos12AppSnapshotGen, 1, memory_order_release);
+                    uint32_t expected = 0;
+                    if (atomic_compare_exchange_strong_explicit(
+                            &gMacos12DelayedBumpPending,
+                            &expected,
+                            1,
+                            memory_order_acq_rel,
+                            memory_order_acquire)) {
+                        dispatch_after(
+                            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)),
+                            dispatch_get_main_queue(),
+                            ^{
+                                atomic_store_explicit(&gMacos12DelayedBumpPending, 0, memory_order_release);
+                                atomic_fetch_add_explicit(&gMacos12AppSnapshotGen, 1, memory_order_release);
+                            }
+                        );
+                    }
+                }];
             }
         });
     });
@@ -3075,6 +3135,9 @@ static void kuku_teardown_capture_instance_body(KukuMacCaptureOutput *cap) {
     cap->_legacyCgStream = NULL;
     cap->_legacyFallbackTimer = nil;
     cap->_excludedWindowIds = nil;
+    cap->_checkedMacos12AppGen = 0;
+    cap->_lastMacos12PidScanNs = 0;
+    cap->_macos12KnownOnScreenPids = nil;
     cap->_filterRefreshPending = NO;
     cap->_firstFrameSem = nil;
     cap->_active = NO;
@@ -3361,6 +3424,87 @@ static NSArray<SCWindow *> *kuku_macos_excluded_scwindows(
     return excluded;
 }
 
+static NSSet<NSNumber *> *kuku_collect_macos12_onscreen_window_pids(void) {
+    NSMutableSet<NSNumber *> *pids = [NSMutableSet set];
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+    if (!list) {
+        return pids;
+    }
+    CFIndex total = CFArrayGetCount(list);
+    for (CFIndex i = 0; i < total; i++) {
+        NSDictionary *w = (__bridge NSDictionary *)CFArrayGetValueAtIndex(list, i);
+        if (![w isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        NSNumber *layerNum = w[(__bridge id)kCGWindowLayer];
+        if (layerNum != nil && [layerNum intValue] < 0) {
+            continue;
+        }
+        pid_t ownerPid = [w[(__bridge id)kCGWindowOwnerPID] intValue];
+        if (ownerPid > 0) {
+            [pids addObject:@(ownerPid)];
+        }
+    }
+    CFRelease(list);
+    return pids;
+}
+
+API_AVAILABLE(macos(12.3))
+static NSSet<NSNumber *> *kuku_merge_macos12_known_pids(
+    SCShareableContent *content,
+    NSSet<NSNumber *> * _Nullable liveOnScreenPids
+) {
+    NSMutableSet<NSNumber *> *merged = liveOnScreenPids
+        ? [liveOnScreenPids mutableCopy]
+        : [kuku_collect_macos12_onscreen_window_pids() mutableCopy];
+    if (content != nil && content.applications != nil) {
+        for (SCRunningApplication *app in content.applications) {
+            if (app.processID > 0) {
+                [merged addObject:@(app.processID)];
+            }
+        }
+    }
+    return merged;
+}
+
+API_AVAILABLE(macos(12.3))
+static SCContentFilter *kuku_macos_display_filter(
+    SCShareableContent *content,
+    SCDisplay *display,
+    NSArray<SCWindow *> * _Nullable excludedWindows
+) {
+    NSArray<SCWindow *> *safeExcluded = excludedWindows ?: @[];
+    if (@available(macOS 13.0, *)) {
+        return [[SCContentFilter alloc] initWithDisplay:display excludingWindows:safeExcluded];
+    }
+    // macOS 12.3–12.7 Monterey workaround (#80):
+    // `initWithDisplay:excludingWindows:` (notably with `@[]` on Intel Macs) can start cleanly
+    // while `replayd` delivers 0 frames. Use `includingApplications:exceptingWindows:` with the
+    // live `content.applications` snapshot, filtering `exceptingWindows` to apps actually present
+    // in `apps` so `SCContentFilter` never inverts an excluded window into an included one.
+    NSArray<SCRunningApplication *> *apps = content ? content.applications : nil;
+    if (apps != nil && apps.count > 0) {
+        NSArray<SCWindow *> *exceptWins = safeExcluded;
+        if (safeExcluded.count > 0) {
+            NSMutableSet<NSNumber *> *appPids = [NSMutableSet setWithCapacity:apps.count];
+            for (SCRunningApplication *app in apps) {
+                [appPids addObject:@(app.processID)];
+            }
+            NSMutableArray<SCWindow *> *filtered = [NSMutableArray arrayWithCapacity:safeExcluded.count];
+            for (SCWindow *w in safeExcluded) {
+                if (w.owningApplication != nil && [appPids containsObject:@(w.owningApplication.processID)]) {
+                    [filtered addObject:w];
+                }
+            }
+            exceptWins = filtered;
+        }
+        return [[SCContentFilter alloc] initWithDisplay:display
+                                  includingApplications:apps
+                                       exceptingWindows:exceptWins];
+    }
+    return [[SCContentFilter alloc] initWithDisplay:display excludingWindows:safeExcluded];
+}
+
 // 100% passive, zero-popup Screen Recording grant check via WindowServer metadata.
 // IMPORTANT: Never call `SCShareableContent` or `CGRequestScreenCaptureAccess` in any preflight
 // or polling path — `SCShareableContent` triggers a repeating macOS system consent modal whenever
@@ -3585,34 +3729,80 @@ static void kuku_schedule_cached_idr(KukuMacCaptureOutput *cap, uint64_t minIdrA
 }
 
 static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *cap) {
-    if (!cap || !(@available(macOS 12.3, *))) {
+    if (!cap) {
         return;
     }
+    if (@available(macOS 12.3, *)) {
+    } else {
+        return;
+    }
+    BOOL isMacos12Workaround = kuku_is_macos12_sck_workaround_active();
     uint64_t curExclGen = atomic_load_explicit(&gExclusionGen, memory_order_acquire);
+    uint64_t curAppGen = isMacos12Workaround
+        ? atomic_load_explicit(&gMacos12AppSnapshotGen, memory_order_acquire)
+        : 0;
     uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     os_unfair_lock_lock(&cap->_lock);
     if (!cap->_active
         || cap->_stream == nil
         || cap->_filterRefreshPending
-        || cap->_checkedExclusionGen == curExclGen
         || (cap->_exclusionBackoffUntilNs != 0 && nowNs < cap->_exclusionBackoffUntilNs)) {
         os_unfair_lock_unlock(&cap->_lock);
         return;
     }
+    BOOL exclGenDirty = (cap->_checkedExclusionGen != curExclGen);
+    BOOL appGenDirty = isMacos12Workaround && (cap->_checkedMacos12AppGen != curAppGen);
+    BOOL needPidScan = isMacos12Workaround
+        && !exclGenDirty
+        && !appGenDirty
+        && (cap->_lastMacos12PidScanNs == 0
+            || nowNs < cap->_lastMacos12PidScanNs
+            || (nowNs - cap->_lastMacos12PidScanNs) >= KUKU_MACOS12_PID_SCAN_INTERVAL_NS);
+    if (!exclGenDirty && !appGenDirty && !needPidScan) {
+        os_unfair_lock_unlock(&cap->_lock);
+        return;
+    }
+    if (needPidScan) {
+        cap->_lastMacos12PidScanNs = nowNs;
+    }
     NSSet<NSNumber *> *knownExcluded = cap->_excludedWindowIds;
+    NSSet<NSNumber *> *knownPids = isMacos12Workaround ? cap->_macos12KnownOnScreenPids : nil;
     os_unfair_lock_unlock(&cap->_lock);
 
-    NSSet<NSNumber *> *liveOwnExcluded = kuku_collect_own_excluded_cgwindow_ids();
-    if (liveOwnExcluded.count == 0 || (knownExcluded != nil && [liveOwnExcluded isSubsetOfSet:knownExcluded])) {
-        os_unfair_lock_lock(&cap->_lock);
-        cap->_checkedExclusionGen = curExclGen;
-        cap->_exclusionFailStreak = 0;
-        cap->_exclusionBackoffUntilNs = 0;
-        os_unfair_lock_unlock(&cap->_lock);
+    NSSet<NSNumber *> *liveOwnExcluded = nil;
+    BOOL needExclRefresh = NO;
+    if (exclGenDirty) {
+        liveOwnExcluded = kuku_collect_own_excluded_cgwindow_ids();
+        needExclRefresh = (liveOwnExcluded.count > 0
+            && (knownExcluded == nil || ![liveOwnExcluded isSubsetOfSet:knownExcluded]));
+    }
+    NSSet<NSNumber *> *liveOnScreenPidsSnap = nil;
+    BOOL needAppRefresh = appGenDirty;
+    if (isMacos12Workaround && !needExclRefresh && !needAppRefresh && needPidScan) {
+        liveOnScreenPidsSnap = kuku_collect_macos12_onscreen_window_pids();
+        if (liveOnScreenPidsSnap.count > 0
+            && (knownPids == nil || ![liveOnScreenPidsSnap isSubsetOfSet:knownPids])) {
+            needAppRefresh = YES;
+        }
+    }
+    if (!needExclRefresh && !needAppRefresh) {
+        if (exclGenDirty) {
+            os_unfair_lock_lock(&cap->_lock);
+            cap->_checkedExclusionGen = curExclGen;
+            cap->_exclusionFailStreak = 0;
+            cap->_exclusionBackoffUntilNs = 0;
+            os_unfair_lock_unlock(&cap->_lock);
+        }
         return;
     }
     if (!kuku_macos_preflight_screen_capture()) {
         return;
+    }
+    if (!liveOwnExcluded) {
+        liveOwnExcluded = kuku_collect_own_excluded_cgwindow_ids();
+    }
+    if (isMacos12Workaround && !liveOnScreenPidsSnap) {
+        liveOnScreenPidsSnap = kuku_collect_macos12_onscreen_window_pids();
     }
 
     os_unfair_lock_lock(&cap->_lock);
@@ -3644,10 +3834,12 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
             if (error || !content || content.displays.count == 0) {
                 uint64_t errNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                 os_unfair_lock_lock(&cap->_lock);
-                cap->_filterRefreshPending = NO;
-                uint32_t streak = cap->_exclusionFailStreak < 5 ? (cap->_exclusionFailStreak + 1) : 6;
-                cap->_exclusionFailStreak = streak;
-                cap->_exclusionBackoffUntilNs = errNs + (KUKU_EXCLUSION_BACKOFF_BASE_NS << (streak - 1));
+                if (cap->_streamGen == expectedStreamGen && cap->_stream == activeStream) {
+                    cap->_filterRefreshPending = NO;
+                    uint32_t streak = cap->_exclusionFailStreak < 5 ? (cap->_exclusionFailStreak + 1) : 6;
+                    cap->_exclusionFailStreak = streak;
+                    cap->_exclusionBackoffUntilNs = errNs + (KUKU_EXCLUSION_BACKOFF_BASE_NS << (streak - 1));
+                }
                 os_unfair_lock_unlock(&cap->_lock);
                 return;
             }
@@ -3664,10 +3856,12 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
             if (!target) {
                 uint64_t errNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                 os_unfair_lock_lock(&cap->_lock);
-                cap->_filterRefreshPending = NO;
-                uint32_t streak = cap->_exclusionFailStreak < 5 ? (cap->_exclusionFailStreak + 1) : 6;
-                cap->_exclusionFailStreak = streak;
-                cap->_exclusionBackoffUntilNs = errNs + (KUKU_EXCLUSION_BACKOFF_BASE_NS << (streak - 1));
+                if (cap->_streamGen == expectedStreamGen && cap->_stream == activeStream) {
+                    cap->_filterRefreshPending = NO;
+                    uint32_t streak = cap->_exclusionFailStreak < 5 ? (cap->_exclusionFailStreak + 1) : 6;
+                    cap->_exclusionFailStreak = streak;
+                    cap->_exclusionBackoffUntilNs = errNs + (KUKU_EXCLUSION_BACKOFF_BASE_NS << (streak - 1));
+                }
                 os_unfair_lock_unlock(&cap->_lock);
                 return;
             }
@@ -3676,26 +3870,36 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
             NSSet<NSNumber *> *mergedKnown = matchedIds
                 ? [matchedIds setByAddingObjectsFromSet:liveOwnExcluded]
                 : liveOwnExcluded;
-            SCContentFilter *newFilter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excludedWins];
+            NSSet<NSNumber *> *knownPidsSnap = isMacos12Workaround
+                ? kuku_merge_macos12_known_pids(content, liveOnScreenPidsSnap)
+                : nil;
+            SCContentFilter *newFilter = kuku_macos_display_filter(content, target, excludedWins);
             [activeStream updateContentFilter:newFilter completionHandler:^(NSError * _Nullable updErr) {
                 @autoreleasepool {
                     BOOL sameStream = NO;
                     uint64_t doneNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
                     os_unfair_lock_lock(&cap->_lock);
-                    cap->_filterRefreshPending = NO;
-                    if (updErr) {
-                        uint32_t streak = cap->_exclusionFailStreak < 5 ? (cap->_exclusionFailStreak + 1) : 6;
-                        cap->_exclusionFailStreak = streak;
-                        cap->_exclusionBackoffUntilNs = doneNs + (KUKU_EXCLUSION_BACKOFF_BASE_NS << (streak - 1));
-                    } else if (cap->_active && cap->_stream == activeStream && cap->_streamGen == expectedStreamGen) {
-                        cap->_activeFilter = newFilter;
-                        cap->_excludedWindowIds = mergedKnown;
-                        cap->_checkedExclusionGen = curExclGen;
-                        cap->_exclusionFailStreak = 0;
-                        cap->_exclusionBackoffUntilNs = 0;
-                        cap->_forceKeyframe = YES;
-                        cap->_idleSettleLeft = 2;
-                        sameStream = YES;
+                    if (cap->_streamGen == expectedStreamGen && cap->_stream == activeStream) {
+                        cap->_filterRefreshPending = NO;
+                        if (updErr) {
+                            uint32_t streak = cap->_exclusionFailStreak < 5 ? (cap->_exclusionFailStreak + 1) : 6;
+                            cap->_exclusionFailStreak = streak;
+                            cap->_exclusionBackoffUntilNs = doneNs + (KUKU_EXCLUSION_BACKOFF_BASE_NS << (streak - 1));
+                        } else if (cap->_active) {
+                            cap->_activeFilter = newFilter;
+                            cap->_excludedWindowIds = mergedKnown;
+                            cap->_checkedExclusionGen = curExclGen;
+                            if (isMacos12Workaround) {
+                                cap->_checkedMacos12AppGen = curAppGen;
+                                cap->_lastMacos12PidScanNs = doneNs;
+                                cap->_macos12KnownOnScreenPids = knownPidsSnap;
+                            }
+                            cap->_exclusionFailStreak = 0;
+                            cap->_exclusionBackoffUntilNs = 0;
+                            cap->_forceKeyframe = YES;
+                            cap->_idleSettleLeft = 2;
+                            sameStream = YES;
+                        }
                     }
                     os_unfair_lock_unlock(&cap->_lock);
 
@@ -3872,6 +4076,54 @@ int kuku_macos_cgs_set_display_mode(uint32_t display_id, int32_t mode_number, ui
     return (int)doneRc;
 }
 
+static void kuku_normalize_rotated_pixel_dims(uint32_t srcW, uint32_t srcH, size_t *pxW, size_t *pxH) {
+    if (!pxW || !pxH || srcW == 0 || srcH == 0 || *pxW == 0 || *pxH == 0) {
+        return;
+    }
+    if (srcW != srcH && *pxW != *pxH && (srcW < srcH) != (*pxW < *pxH)) {
+        size_t tmp = *pxW;
+        *pxW = *pxH;
+        *pxH = tmp;
+    }
+}
+
+static void kuku_resolve_display_pixel_dims(
+    uint32_t display_id,
+    uint32_t logicalW,
+    uint32_t logicalH,
+    uint32_t *outW,
+    uint32_t *outH
+) {
+    uint32_t resW = logicalW;
+    uint32_t resH = logicalH;
+    CGDisplayModeRef dmode = CGDisplayCopyDisplayMode(display_id);
+    if (dmode != NULL) {
+        size_t pxW = CGDisplayModeGetPixelWidth(dmode);
+        size_t pxH = CGDisplayModeGetPixelHeight(dmode);
+        CGDisplayModeRelease(dmode);
+        kuku_normalize_rotated_pixel_dims(logicalW, logicalH, &pxW, &pxH);
+        if (pxW >= (size_t)logicalW && pxH >= (size_t)logicalH && pxW <= 16384 && pxH <= 16384) {
+            resW = (uint32_t)pxW;
+            resH = (uint32_t)pxH;
+        }
+    } else {
+        KukuMacDisplayModeInfo cgsInfo;
+        if (kuku_macos_cgs_get_current_display_mode(display_id, &cgsInfo) == 0) {
+            size_t pxW = cgsInfo.pixel_width;
+            size_t pxH = cgsInfo.pixel_height;
+            kuku_normalize_rotated_pixel_dims(logicalW, logicalH, &pxW, &pxH);
+            if (pxW >= (size_t)logicalW && pxH >= (size_t)logicalH && pxW <= 16384 && pxH <= 16384) {
+                resW = (uint32_t)pxW;
+                resH = (uint32_t)pxH;
+            }
+        }
+    }
+    if (outW) *outW = resW;
+    if (outH) *outH = resH;
+}
+
+void kuku_macos_capture_notify_display_resized(uint32_t display_id);
+
 int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t max_h, uint32_t fps, int mark_primary) {
     @autoreleasepool {
     (void)max_w;
@@ -3886,6 +4138,7 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
         return -7;
     }
     kuku_ensure_exclusion_window_observers();
+    kuku_ensure_macos12_app_observers();
 
     uint32_t resolvedId = kuku_resolve_display_id(display_id);
     KukuMacCaptureOutput *cap = kuku_get_or_create_capture_for_display(resolvedId, mark_primary != 0);
@@ -3898,15 +4151,38 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
         BOOL hasActiveHandle = (cap->_active
             && (cap->_stream != nil || cap->_legacyCgStream != NULL || cap->_legacyFallbackTimer != nil));
         BOOL stalledZeroFrame = (cap->_lastPixelBuf == NULL && cap->_h264Seq == 0);
+        uint32_t curSrcW = cap->_srcDisplayW;
+        uint32_t curSrcH = cap->_srcDisplayH;
+        BOOL hasSckStream = (cap->_stream != nil);
         os_unfair_lock_unlock(&cap->_lock);
         BOOL displayAwake = (CGDisplayIsAsleep(resolvedId) == 0);
-        BOOL alreadySame = hasActiveHandle && !(stalledZeroFrame && displayAwake);
+        BOOL backingSizeChanged = NO;
+        if (hasActiveHandle && curSrcW >= 240 && curSrcH >= 240) {
+            CGRect liveBounds = CGDisplayBounds(resolvedId);
+            uint32_t logW = liveBounds.size.width >= 64.0 ? (uint32_t)llround(liveBounds.size.width) : 0;
+            uint32_t logH = liveBounds.size.height >= 64.0 ? (uint32_t)llround(liveBounds.size.height) : 0;
+            if (logW >= 240 && logH >= 240) {
+                uint32_t targetPxW = logW;
+                uint32_t targetPxH = logH;
+                kuku_resolve_display_pixel_dims(resolvedId, logW, logH, &targetPxW, &targetPxH);
+                if (targetPxW != curSrcW || targetPxH != curSrcH) {
+                    backingSizeChanged = YES;
+                }
+            }
+        }
+        BOOL alreadySame = hasActiveHandle
+            && !(stalledZeroFrame && displayAwake)
+            && (!backingSizeChanged || hasSckStream);
         if (alreadySame) {
             kuku_ensure_dedicated_audio_started_async(resolvedId);
-            kuku_maybe_refresh_excluded_windows_for_cap(cap);
-            // Instant 0ms display switch / secondary viewer attach: emit an immediate IDR keyframe
-            // from the already-warm `SCStream` & `VTCompressionSession` without tearing down anything!
-            kuku_schedule_cached_idr(cap, 15000000ULL);
+            if (backingSizeChanged) {
+                kuku_macos_capture_notify_display_resized(resolvedId);
+            } else {
+                kuku_maybe_refresh_excluded_windows_for_cap(cap);
+                // Instant 0ms display switch / secondary viewer attach: emit an immediate IDR keyframe
+                // from the already-warm `SCStream` & `VTCompressionSession` without tearing down anything!
+                kuku_schedule_cached_idr(cap, 15000000ULL);
+            }
             finalCode = 0;
             return;
         }
@@ -3942,6 +4218,9 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
         cap->_legacyCgStream = NULL;
         cap->_legacyFallbackTimer = nil;
         cap->_excludedWindowIds = nil;
+        cap->_checkedMacos12AppGen = 0;
+        cap->_lastMacos12PidScanNs = 0;
+        cap->_macos12KnownOnScreenPids = nil;
         cap->_filterRefreshPending = NO;
         cap->_firstFrameSem = nil;
         cap->_active = NO;
@@ -3993,6 +4272,13 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
             // Query `onScreenWindowsOnly:NO` so borderless `NSWindowSharingNone` / staged `alpha=0`
             // privacy blackout curtains (`KuKuPrivacyCurtain`) and `"KuKu 远程安全提示"` banners are
             // ALWAYS returned in `content.windows` and excluded from `SCContentFilter` right from frame 0!
+            BOOL isMacos12Workaround = kuku_is_macos12_sck_workaround_active();
+            uint64_t appGenSnap = isMacos12Workaround
+                ? atomic_load_explicit(&gMacos12AppSnapshotGen, memory_order_acquire)
+                : 0;
+            NSSet<NSNumber *> *liveOnScreenPidsSnap = isMacos12Workaround
+                ? kuku_collect_macos12_onscreen_window_pids()
+                : nil;
             [SCShareableContent getShareableContentExcludingDesktopWindows:NO
                                                        onScreenWindowsOnly:NO
                                                          completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
@@ -4032,26 +4318,7 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
                 uint32_t srcH = (uint32_t)target.height;
                 // Query native Retina backing pixel dimensions (`2x` HiDPI) so 1280x800 / 1440x900 / 1512x982
                 // Retina displays stream razor-sharp 1920x1200+ pixels instead of blurry 1x logical points.
-                CGDisplayModeRef dmode = CGDisplayCopyDisplayMode(target.displayID);
-                if (dmode != NULL) {
-                    size_t pxW = CGDisplayModeGetPixelWidth(dmode);
-                    size_t pxH = CGDisplayModeGetPixelHeight(dmode);
-                    CGDisplayModeRelease(dmode);
-                    if (pxW >= (size_t)srcW && pxH >= (size_t)srcH && pxW <= 16384 && pxH <= 16384) {
-                        srcW = (uint32_t)pxW;
-                        srcH = (uint32_t)pxH;
-                    }
-                } else {
-                    KukuMacDisplayModeInfo cgsInfo;
-                    if (kuku_macos_cgs_get_current_display_mode(target.displayID, &cgsInfo) == 0
-                        && cgsInfo.pixel_width >= srcW
-                        && cgsInfo.pixel_height >= srcH
-                        && cgsInfo.pixel_width <= 16384
-                        && cgsInfo.pixel_height <= 16384) {
-                        srcW = cgsInfo.pixel_width;
-                        srcH = cgsInfo.pixel_height;
-                    }
-                }
+                kuku_resolve_display_pixel_dims(target.displayID, srcW, srcH, &srcW, &srcH);
                 if (srcW == 0) srcW = 1280;
                 if (srcH == 0) srcH = 720;
 
@@ -4073,7 +4340,10 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
                 uint64_t exclGenSnap = atomic_load_explicit(&gExclusionGen, memory_order_acquire);
                 NSSet<NSNumber *> *matchedExcludedIds = nil;
                 NSArray<SCWindow *> *excludedWins = kuku_macos_excluded_scwindows(content, &matchedExcludedIds);
-                SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excludedWins];
+                NSSet<NSNumber *> *knownPidsSnap = isMacos12Workaround
+                    ? kuku_merge_macos12_known_pids(content, liveOnScreenPidsSnap)
+                    : nil;
+                SCContentFilter *filter = kuku_macos_display_filter(content, target, excludedWins);
                 BOOL showCursor = atomic_load_explicit(&g_shows_cursor, memory_order_acquire) ? YES : NO;
                 SCStreamConfiguration *cfg = kuku_build_scstream_config(outW, outH, clampedFps, showCursor, useNv12);
 
@@ -4099,6 +4369,11 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
                     cap->_activeFilter = filter;
                     cap->_excludedWindowIds = matchedExcludedIds;
                     cap->_checkedExclusionGen = exclGenSnap;
+                    if (isMacos12Workaround) {
+                        cap->_checkedMacos12AppGen = appGenSnap;
+                        cap->_lastMacos12PidScanNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                        cap->_macos12KnownOnScreenPids = knownPidsSnap;
+                    }
                     cap->_exclusionFailStreak = 0;
                     cap->_exclusionBackoffUntilNs = 0;
                     cap->_firstFrameSem = firstFrameSem;
@@ -4136,6 +4411,9 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
                             cap->_stream = nil;
                             cap->_activeFilter = nil;
                             cap->_excludedWindowIds = nil;
+                            cap->_checkedMacos12AppGen = 0;
+                            cap->_lastMacos12PidScanNs = 0;
+                            cap->_macos12KnownOnScreenPids = nil;
                             cap->_firstFrameSem = nil;
                         }
                         os_unfair_lock_unlock(&cap->_lock);
@@ -4158,6 +4436,9 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
                                 cap->_stream = nil;
                                 cap->_activeFilter = nil;
                                 cap->_excludedWindowIds = nil;
+                                cap->_checkedMacos12AppGen = 0;
+                                cap->_lastMacos12PidScanNs = 0;
+                                cap->_macos12KnownOnScreenPids = nil;
                                 cap->_firstFrameSem = nil;
                             }
                         }
@@ -4193,6 +4474,9 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
                     cap->_active = NO;
                     cap->_activeFilter = nil;
                     cap->_excludedWindowIds = nil;
+                    cap->_checkedMacos12AppGen = 0;
+                    cap->_lastMacos12PidScanNs = 0;
+                    cap->_macos12KnownOnScreenPids = nil;
                     cap->_firstFrameSem = nil;
                 }
                 os_unfair_lock_unlock(&cap->_lock);
@@ -4270,6 +4554,7 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
                 size_t pxW = CGDisplayModeGetPixelWidth(dmode);
                 size_t pxH = CGDisplayModeGetPixelHeight(dmode);
                 CGDisplayModeRelease(dmode);
+                kuku_normalize_rotated_pixel_dims(srcW, srcH, &pxW, &pxH);
                 if (pxW >= (size_t)srcW && pxH >= (size_t)srcH && pxW <= 16384 && pxH <= 16384) {
                     srcW = (uint32_t)pxW;
                     srcH = (uint32_t)pxH;
@@ -4856,26 +5141,7 @@ void kuku_macos_capture_notify_display_resized(uint32_t display_id) {
                 CGRect bounds = CGDisplayBounds(did);
                 uint32_t srcW = bounds.size.width >= 64.0 ? (uint32_t)llround(bounds.size.width) : 0;
                 uint32_t srcH = bounds.size.height >= 64.0 ? (uint32_t)llround(bounds.size.height) : 0;
-                CGDisplayModeRef dmode = CGDisplayCopyDisplayMode(did);
-                if (dmode != NULL) {
-                    size_t pxW = CGDisplayModeGetPixelWidth(dmode);
-                    size_t pxH = CGDisplayModeGetPixelHeight(dmode);
-                    CGDisplayModeRelease(dmode);
-                    if (pxW >= (size_t)srcW && pxH >= (size_t)srcH && pxW <= 16384 && pxH <= 16384) {
-                        srcW = (uint32_t)pxW;
-                        srcH = (uint32_t)pxH;
-                    }
-                } else {
-                    KukuMacDisplayModeInfo cgsInfo;
-                    if (kuku_macos_cgs_get_current_display_mode(did, &cgsInfo) == 0
-                        && cgsInfo.pixel_width >= srcW
-                        && cgsInfo.pixel_height >= srcH
-                        && cgsInfo.pixel_width <= 16384
-                        && cgsInfo.pixel_height <= 16384) {
-                        srcW = cgsInfo.pixel_width;
-                        srcH = cgsInfo.pixel_height;
-                    }
-                }
+                kuku_resolve_display_pixel_dims(did, srcW, srcH, &srcW, &srcH);
                 if (srcW >= 240 && srcH >= 240 && (srcW != cap->_srcDisplayW || srcH != cap->_srcDisplayH)) {
                     cap->_srcDisplayW = srcW;
                     cap->_srcDisplayH = srcH;
@@ -4891,6 +5157,13 @@ void kuku_macos_capture_notify_display_resized(uint32_t display_id) {
                 kuku_schedule_cached_idr(cap, 0);
                 if (@available(macOS 12.3, *)) {
                     if (canQuerySck && activeStream != nil && targetDisplayId != 0) {
+                        BOOL isMacos12Workaround = kuku_is_macos12_sck_workaround_active();
+                        uint64_t appGenSnap = isMacos12Workaround
+                            ? atomic_load_explicit(&gMacos12AppSnapshotGen, memory_order_acquire)
+                            : 0;
+                        NSSet<NSNumber *> *liveOnScreenPidsSnap = isMacos12Workaround
+                            ? kuku_collect_macos12_onscreen_window_pids()
+                            : nil;
                         [SCShareableContent getShareableContentExcludingDesktopWindows:NO
                                                                    onScreenWindowsOnly:NO
                                                                      completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
@@ -4911,7 +5184,10 @@ void kuku_macos_capture_notify_display_resized(uint32_t display_id) {
                                 uint64_t exclGenSnap = atomic_load_explicit(&gExclusionGen, memory_order_acquire);
                                 NSSet<NSNumber *> *matchedIds = nil;
                                 NSArray<SCWindow *> *excludedWins = kuku_macos_excluded_scwindows(content, &matchedIds);
-                                SCContentFilter *freshFilter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excludedWins];
+                                NSSet<NSNumber *> *knownPidsSnap = isMacos12Workaround
+                                    ? kuku_merge_macos12_known_pids(content, liveOnScreenPidsSnap)
+                                    : nil;
+                                SCContentFilter *freshFilter = kuku_macos_display_filter(content, target, excludedWins);
                                 [activeStream updateContentFilter:freshFilter completionHandler:^(NSError * _Nullable updErr) {
                                     @autoreleasepool {
                                         if (updErr) {
@@ -4929,32 +5205,18 @@ void kuku_macos_capture_notify_display_resized(uint32_t display_id) {
                                                 cap->_excludedWindowIds = matchedIds;
                                             }
                                             cap->_checkedExclusionGen = exclGenSnap;
+                                            if (isMacos12Workaround) {
+                                                cap->_checkedMacos12AppGen = appGenSnap;
+                                                cap->_lastMacos12PidScanNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                                                cap->_macos12KnownOnScreenPids = knownPidsSnap;
+                                            }
                                             cap->_exclusionFailStreak = 0;
                                             cap->_exclusionBackoffUntilNs = 0;
                                             cap->_forceKeyframe = YES;
                                             cap->_idleSettleLeft = 3;
                                             uint32_t latestSrcW = (uint32_t)target.width;
                                             uint32_t latestSrcH = (uint32_t)target.height;
-                                            CGDisplayModeRef latestMode = CGDisplayCopyDisplayMode(targetDisplayId);
-                                            if (latestMode != NULL) {
-                                                size_t lPxW = CGDisplayModeGetPixelWidth(latestMode);
-                                                size_t lPxH = CGDisplayModeGetPixelHeight(latestMode);
-                                                CGDisplayModeRelease(latestMode);
-                                                if (lPxW >= (size_t)latestSrcW && lPxH >= (size_t)latestSrcH && lPxW <= 16384 && lPxH <= 16384) {
-                                                    latestSrcW = (uint32_t)lPxW;
-                                                    latestSrcH = (uint32_t)lPxH;
-                                                }
-                                            } else {
-                                                KukuMacDisplayModeInfo cgsInfo;
-                                                if (kuku_macos_cgs_get_current_display_mode(targetDisplayId, &cgsInfo) == 0
-                                                    && cgsInfo.pixel_width >= latestSrcW
-                                                    && cgsInfo.pixel_height >= latestSrcH
-                                                    && cgsInfo.pixel_width <= 16384
-                                                    && cgsInfo.pixel_height <= 16384) {
-                                                    latestSrcW = cgsInfo.pixel_width;
-                                                    latestSrcH = cgsInfo.pixel_height;
-                                                }
-                                            }
+                                            kuku_resolve_display_pixel_dims(targetDisplayId, latestSrcW, latestSrcH, &latestSrcW, &latestSrcH);
                                             if (latestSrcW >= 240 && latestSrcH >= 240 && (latestSrcW != cap->_srcDisplayW || latestSrcH != cap->_srcDisplayH)) {
                                                 cap->_srcDisplayW = latestSrcW;
                                                 cap->_srcDisplayH = latestSrcH;
@@ -5324,7 +5586,7 @@ static void kuku_ensure_dedicated_audio_started_async(uint32_t hintDisplayId) {
                 target = content.displays.firstObject;
             }
 
-            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
+            SCContentFilter *filter = kuku_macos_display_filter(content, target, @[]);
             SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
             cfg.width = 64;
             cfg.height = 64;
@@ -7050,6 +7312,13 @@ void kuku_macos_sync_blackout_screen_geometry(void) {
 }
 
 static void kuku_macos_refresh_stream_filter_for_blackout(uint64_t blackoutGen, BOOL revealCurtainsOnDone) {
+    if (@available(macOS 12.3, *)) {
+    } else {
+        if (revealCurtainsOnDone) {
+            kuku_macos_reveal_curtains_for_gen_on_main(blackoutGen);
+        }
+        return;
+    }
     if (!kuku_macos_preflight_screen_capture()) {
         if (revealCurtainsOnDone) {
             kuku_macos_reveal_curtains_for_gen_on_main(blackoutGen);
@@ -7085,6 +7354,13 @@ static void kuku_macos_refresh_stream_filter_for_blackout(uint64_t blackoutGen, 
         );
     }
 
+    BOOL isMacos12Workaround = kuku_is_macos12_sck_workaround_active();
+    uint64_t appGenSnap = isMacos12Workaround
+        ? atomic_load_explicit(&gMacos12AppSnapshotGen, memory_order_acquire)
+        : 0;
+    NSSet<NSNumber *> *liveOnScreenPidsSnap = isMacos12Workaround
+        ? kuku_collect_macos12_onscreen_window_pids()
+        : nil;
     [SCShareableContent getShareableContentExcludingDesktopWindows:NO
                                                onScreenWindowsOnly:NO
                                                  completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
@@ -7098,6 +7374,9 @@ static void kuku_macos_refresh_stream_filter_for_blackout(uint64_t blackoutGen, 
         uint64_t exclGenSnap = atomic_load_explicit(&gExclusionGen, memory_order_acquire);
         NSSet<NSNumber *> *matchedIds = nil;
         NSArray<SCWindow *> *excludedWins = kuku_macos_excluded_scwindows(content, &matchedIds);
+        NSSet<NSNumber *> *knownPidsSnap = isMacos12Workaround
+            ? kuku_merge_macos12_known_pids(content, liveOnScreenPidsSnap)
+            : nil;
         dispatch_group_t grp = dispatch_group_create();
 
         for (KukuMacCaptureOutput *cap in activeCaps) {
@@ -7136,24 +7415,29 @@ static void kuku_macos_refresh_stream_filter_for_blackout(uint64_t blackoutGen, 
                 continue;
             }
 
-            SCContentFilter *newFilter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excludedWins];
+            SCContentFilter *newFilter = kuku_macos_display_filter(content, target, excludedWins);
             dispatch_group_enter(grp);
             [activeStream updateContentFilter:newFilter completionHandler:^(NSError * _Nullable updErr) {
                 @autoreleasepool {
                 BOOL sameStream = NO;
                 os_unfair_lock_lock(&cap->_lock);
                 if (cap->_active && cap->_stream == activeStream && cap->_streamGen == expectedStreamGen) {
-                    cap->_activeFilter = newFilter;
-                    cap->_excludedWindowIds = matchedIds;
                     if (!updErr) {
+                        cap->_activeFilter = newFilter;
+                        cap->_excludedWindowIds = matchedIds;
                         cap->_checkedExclusionGen = exclGenSnap;
+                        if (isMacos12Workaround) {
+                            cap->_checkedMacos12AppGen = appGenSnap;
+                            cap->_lastMacos12PidScanNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                            cap->_macos12KnownOnScreenPids = knownPidsSnap;
+                        }
                         cap->_exclusionFailStreak = 0;
                         cap->_exclusionBackoffUntilNs = 0;
                     }
+                    cap->_forceKeyframe = YES;
+                    cap->_idleSettleLeft = 2;
                     sameStream = YES;
                 }
-                cap->_forceKeyframe = YES;
-                cap->_idleSettleLeft = 2;
                 os_unfair_lock_unlock(&cap->_lock);
 
                 dispatch_group_leave(grp);
@@ -7343,6 +7627,7 @@ static void kuku_macos_apply_blackout_on_main(BOOL enable) {
         gBlackoutLocalMonitor = lMon;
         gBlackoutScreenObserver = scrObs;
         os_unfair_lock_unlock(&gBlackoutLock);
+        kuku_macos_bump_exclusion_gen();
 
         kuku_macos_refresh_stream_filter_for_blackout(myBlackoutGen, streamCurrentlyActive);
     }

@@ -97,6 +97,8 @@ pub fn drm_descs_to_monitors(descs: &[DrmMonitorDesc]) -> Vec<DesktopMonitorInfo
                 name: format!("Display {} · {} [DRM]{suffix}", idx + 1, d.connector_name),
                 width: d.width,
                 height: d.height,
+                pixel_width: 0,
+                pixel_height: 0,
                 origin_x: d.origin_x,
                 origin_y: d.origin_y,
                 refresh_rate: d.refresh_rate.clamp(30, 144),

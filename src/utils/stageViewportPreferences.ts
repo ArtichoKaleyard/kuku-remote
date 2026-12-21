@@ -10,6 +10,10 @@ import {
   type CustomStageShortcutsMap,
 } from "./customShortcuts.ts";
 import {
+  normalizeCustomRemoteCombos,
+  type CustomRemoteComboItem,
+} from "./customRemoteCombos.ts";
+import {
   normalizeSmartClipboardWindowMinutes,
   type SmartClipboardWindowMinutes,
 } from "./smartClipboard.ts";
@@ -111,6 +115,10 @@ export interface StageShortcutPreferences {
   mobilePcKeyboardLayout: MobilePcKeyboardLayout;
   /** Single-finger long-press action on mobile remote desktop (`"right_click"` default with double-tap-and-drag, or `"drag"` to hold left button). */
   mobileLongPressAction: MobileLongPressAction;
+  /** Enable smooth pointer acceleration curve in mobile trackpad/mouse pointer mode (`false` default). */
+  mobilePointerAcceleration: boolean;
+  /** Cross-platform custom remote combo buttons (Control Center, Mobile Keyboard Dock, Desktop Stage Bar). */
+  customRemoteCombos: CustomRemoteComboItem[];
   /** Default screen orientation behavior when entering a remote control session on a mobile device. */
   mobileDefaultOrientation: MobileStageOrientationMode;
   /** Enables timestamp-aware Smart Clipboard auto-sync upon entering/focusing a remote session and during active control. */
@@ -181,6 +189,8 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   mobileImeShortcutBarStyle: "standard",
   mobilePcKeyboardLayout: "classic_2page",
   mobileLongPressAction: "right_click",
+  mobilePointerAcceleration: false,
+  customRemoteCombos: [],
   mobileDefaultOrientation: "keep_portrait",
   smartClipboardEnabled: true,
   smartClipboardWindowMinutes: 5,
@@ -681,6 +691,11 @@ function normalizeStageShortcutPreferences(
       parsed.mobileLongPressAction,
       DEFAULT_STAGE_SHORTCUT_PREFS.mobileLongPressAction
     ),
+    mobilePointerAcceleration:
+      typeof parsed.mobilePointerAcceleration === "boolean"
+        ? parsed.mobilePointerAcceleration
+        : DEFAULT_STAGE_SHORTCUT_PREFS.mobilePointerAcceleration,
+    customRemoteCombos: normalizeCustomRemoteCombos(parsed.customRemoteCombos),
     mobileDefaultOrientation: normalizeMobileStageOrientationMode(
       parsed.mobileDefaultOrientation,
       DEFAULT_STAGE_SHORTCUT_PREFS.mobileDefaultOrientation
@@ -875,6 +890,14 @@ export function saveStageShortcutPreferences(
             current.mobileLongPressAction
           )
         : current.mobileLongPressAction,
+    mobilePointerAcceleration:
+      patch.mobilePointerAcceleration !== undefined
+        ? patch.mobilePointerAcceleration === true
+        : current.mobilePointerAcceleration,
+    customRemoteCombos:
+      patch.customRemoteCombos !== undefined
+        ? normalizeCustomRemoteCombos(patch.customRemoteCombos)
+        : current.customRemoteCombos,
     mobileDefaultOrientation:
       patch.mobileDefaultOrientation !== undefined
         ? normalizeMobileStageOrientationMode(

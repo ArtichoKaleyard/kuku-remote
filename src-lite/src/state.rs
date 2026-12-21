@@ -700,6 +700,7 @@ pub struct LiteAppState {
     pub host_totp_last_recovery_codes: Vec<String>,
     pub host_totp_require_trusted_toggle: bool,
     pub host_totp_require_piv_toggle: bool,
+    pub host_totp_require_same_account_toggle: bool,
     pub host_min_direct_encryption_mode: String,
     pub allow_terminal_toggle: bool,
     pub allow_power_toggle: bool,
@@ -911,6 +912,7 @@ impl LiteAppState {
             host_totp_last_recovery_codes: Vec::new(),
             host_totp_require_trusted_toggle: host_status.require_totp_for_trusted,
             host_totp_require_piv_toggle: host_status.require_totp_even_with_piv,
+            host_totp_require_same_account_toggle: host_status.require_totp_for_same_account,
             host_min_direct_encryption_mode: ui_prefs.host_min_direct_encryption_mode.clone(),
             allow_terminal_toggle: host_status.allow_remote_terminal,
             allow_power_toggle: host_status.allow_guest_power_control,
@@ -1814,6 +1816,7 @@ impl LiteAppState {
         self.require_piv_hardware_controller_toggle = st.require_piv_hardware_controller;
         self.host_totp_require_trusted_toggle = st.require_totp_for_trusted;
         self.host_totp_require_piv_toggle = st.require_totp_even_with_piv;
+        self.host_totp_require_same_account_toggle = st.require_totp_for_same_account;
         self.allow_terminal_toggle = st.allow_remote_terminal;
         self.allow_power_toggle = st.allow_guest_power_control;
         if !st.filesystem_scope.is_empty() {

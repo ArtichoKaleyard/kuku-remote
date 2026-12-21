@@ -1,3 +1,13 @@
+import {
+  buildRemoteComboString,
+  CUSTOM_REMOTE_COMBO_KEY_OPTIONS,
+  deleteCustomRemoteCombo,
+  formatRemoteComboForDisplay,
+  MAX_CUSTOM_REMOTE_COMBO_LABEL_LEN,
+  MAX_CUSTOM_REMOTE_COMBOS,
+  upsertCustomRemoteCombo,
+  type RemoteComboModifiers,
+} from "../utils/customRemoteCombos";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { SessionPrefsCloudSyncCard } from "./SessionPrefsCloudSyncCard";
 import type { SessionPrefsSyncAuthMode } from "../utils/sessionPrefsCloudSync";
@@ -85,6 +95,7 @@ import {
   type DynamicNetworkProfile,
   type EntitlementPolicy,
   type HostTotpStatusView,
+  type KeepAwakeStatus,
   type LinuxPreloginStatus,
   type LocalNetworkProfileOverride,
   type MacosPreloginStatus,
@@ -109,6 +120,7 @@ import {
   type VirtualDisplayHostStatus,
 } from "../types/remote";
 import type { AppLockConfig } from "./MobileAppLockOverlay";
+import { APP_LOCK_IDLE_OPTIONS } from "../utils/appLock";
 import { AppUpdateCard } from "./UpdateAndAnnouncementCenter";
 import { WebLocalStateCard } from "./WebLocalStateCard";
 import { HostWolConfigCard } from "./HostWolConfigCard";
@@ -187,6 +199,7 @@ export type SettingsMenuSection =
   | "security"
   | "permissions"
   | "shortcuts"
+  | "display"
   | "general"
   | "about";
 
@@ -237,6 +250,7 @@ interface SettingsCenterViewProps {
   setSelectedSelfHostedId: (val: string) => void;
   appLockConfig: AppLockConfig;
   onOpenAppLockSetup: () => void;
+  onUpdateAppLockConfig?: (patch: Partial<AppLockConfig>) => void;
   onLockNow: () => void;
   onOpenQrScanner: () => void;
   onOpenAuthModal: (mode: "qr" | "login" | "register") => void;
@@ -633,6 +647,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     setSelectedSelfHostedId,
     appLockConfig,
     onOpenAppLockSetup,
+    onUpdateAppLockConfig,
     onLockNow,
     onOpenQrScanner,
     onOpenAuthModal,
@@ -1626,6 +1641,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [vddMsg, setVddMsg] = useState<string | null>(null);
   const [vddPresetKey, setVddPresetKey] = useState<"1080p" | "1440p" | "2160p">("1080p");
   const [vddHiDpi, setVddHiDpi] = useState(false);
+  const [keepAwakeStatus, setKeepAwakeStatus] = useState<KeepAwakeStatus | null>(null);
+  const [keepAwakeBusy, setKeepAwakeBusy] = useState(false);
+  const [keepAwakeMsg, setKeepAwakeMsg] = useState<string | null>(null);
 
   const isMacDesktop =
     !isNativeMobilePlatform &&
@@ -1749,31 +1767,52 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         .then((states) => setMcpEmergencyPaused(states.some((s) => s.paused)))
         .catch(() => {});
     }
-    if (isMacDesktop && (activeMenu === "security" || activeMenu === "general")) {
+    if (!isNativeMobilePlatform && !isWebControllerRuntime() && (activeMenu === "general" || !keepAwakeStatus)) {
+      void remoteApi
+        .getKeepAwakeStatus()
+        .then((st) => setKeepAwakeStatus(st))
+        .catch(() => {});
+    }
+    if (isMacDesktop && (activeMenu === "general" || !macPrelogin)) {
       void remoteApi
         .getMacosPreloginStatus()
         .then((st) => setMacPrelogin(st))
         .catch(() => {});
     }
-    if (isWinDesktop && (activeMenu === "security" || activeMenu === "general")) {
+    if (isWinDesktop && (activeMenu === "general" || !winPrelogin)) {
       void remoteApi
         .getWindowsPreloginStatus()
         .then((st) => setWinPrelogin(st))
         .catch(() => {});
     }
-    if (isLinuxDesktop && (activeMenu === "security" || activeMenu === "general")) {
+    if (isLinuxDesktop && (activeMenu === "general" || !linuxPrelogin)) {
       void remoteApi
         .getLinuxPreloginStatus()
         .then((st) => setLinuxPrelogin(st))
         .catch(() => {});
     }
-    if ((isWinDesktop || isMacDesktop) && (activeMenu === "security" || activeMenu === "general")) {
+    if ((isWinDesktop || isMacDesktop) && (activeMenu === "display" || !vddStatus)) {
       void remoteApi
         .getVirtualDisplayHostStatus()
         .then((st) => setVddStatus(st))
         .catch(() => {});
     }
   }, [activeMenu, isNativeMobilePlatform, isMacDesktop, isWinDesktop, isLinuxDesktop, Boolean(agentHostStatus), refreshHostTotpStatus]);
+
+  useEffect(() => {
+    if (isNativeMobilePlatform || isWebControllerRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    void listenHostEvent<KeepAwakeStatus>("keep-awake-updated", (ev) => {
+      if (ev.payload && typeof ev.payload.enabled === "boolean") {
+        setKeepAwakeStatus(ev.payload);
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [isNativeMobilePlatform]);
 
   const handleSyncDynamicNetworkProfile = async () => {
     if (syncingNetProfile) return;
@@ -1889,6 +1928,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       key: "general",
       label: t("mobile.settingsMenuGeneral"),
     },
+    {
+      key: "display",
+      label: t("mobile.settingsMenuDisplay"),
+      badge: Boolean(vddStatus && vddStatus.virtual_display_count > 0),
+    },
     ...(!isNativeMobilePlatform
       ? [
           {
@@ -1932,6 +1976,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     security: t("desk.sec"),
     permissions: t("desk.perm"),
     shortcuts: t("desk.shortcuts"),
+    display: t("desk.displayInfo"),
     general: t("desk.gen"),
     about: t("desk.about"),
   };
@@ -1951,6 +1996,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [stagePrefs, setStagePrefs] = useState<StageShortcutPreferences>(() =>
     loadStageShortcutPreferences()
   );
+  const [draftComboMods, setDraftComboMods] = useState<RemoteComboModifiers>({
+    ctrl: true,
+    alt: false,
+    shift: false,
+    meta: false,
+  });
+  const [draftComboKey, setDraftComboKey] = useState<string>("escape");
+  const [draftComboLabel, setDraftComboLabel] = useState<string>("");
   const [globalDataSaver, setGlobalDataSaver] = useState<boolean>(
     () => loadStageDisplayPreferencesStore().globalDefault.dataSaver
   );
@@ -2156,6 +2209,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     setDisclosureOpenMap((prev) => ({ ...prev, [id]: next }));
   }, []);
 
+  const hasPreloginService =
+    (isMacDesktop && (macPrelogin === null || Boolean(macPrelogin.supported))) ||
+    (isWinDesktop && (winPrelogin === null || Boolean(winPrelogin.supported))) ||
+    (isLinuxDesktop && (linuxPrelogin === null || Boolean(linuxPrelogin.supported)));
+  const hasVirtualDisplay =
+    (isWinDesktop || isMacDesktop) &&
+    Boolean(agentHostStatus?.supported) &&
+    (vddStatus === null || Boolean(vddStatus.supported));
   const outlineFlags = useMemo<SettingsOutlineFlags>(
     () => ({
       isNativeMobilePlatform,
@@ -2165,7 +2226,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       hostListening: Boolean(agentHostStatus?.listening),
       hasTerminalAndMcp: Boolean(
         props.onUpdateTerminalAndMcpOptions ||
-          props.onUpdatePortMappingOptions
+          (!isNativeMobilePlatform && props.onUpdatePortMappingOptions)
       ),
       hasMcpGateway: Boolean(mcpGateway),
       mcpGatewayRunning: Boolean(mcpGateway?.running),
@@ -2174,6 +2235,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       signedIn: Boolean(account?.signed_in),
       cloudEnabled,
       isMobileUi: isMobile,
+      hasVirtualDisplay,
+      virtualDisplayActive: Boolean(vddStatus && vddStatus.virtual_display_count > 0),
+      hasPreloginService,
+      keepAwakeSupported:
+        !isNativeMobilePlatform &&
+        !isWebControllerRuntime() &&
+        (keepAwakeStatus === null || Boolean(keepAwakeStatus.supported)),
+      keepAwakeActive: Boolean(keepAwakeStatus?.active || keepAwakeStatus?.prevent_lid_sleep),
+      appLockEnabled: Boolean(appLockConfig.enabled),
+      hostTotpEnabled: Boolean(hostTotpStatus?.enabled || agentHostStatus?.host_totp_enabled),
+      agentOnlyEnabled: Boolean(agentHostStatus?.agent_only_mode_enabled),
+      dataSaverEnabled: Boolean(globalDataSaver),
     }),
     [
       isNativeMobilePlatform,
@@ -2181,6 +2254,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       agentHostStatus?.supported,
       agentHostStatus?.listening,
       agentHostStatus?.wol_enabled,
+      agentHostStatus?.host_totp_enabled,
+      agentHostStatus?.agent_only_mode_enabled,
       props.onUpdateTerminalAndMcpOptions,
       props.onUpdatePortMappingOptions,
       mcpGateway,
@@ -2188,6 +2263,13 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       account?.signed_in,
       cloudEnabled,
       isMobile,
+      hasVirtualDisplay,
+      vddStatus,
+      hasPreloginService,
+      keepAwakeStatus,
+      appLockConfig.enabled,
+      hostTotpStatus?.enabled,
+      globalDataSaver,
     ]
   );
 
@@ -2404,41 +2486,44 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     [setDisclosureOpen]
   );
 
-  const handleSelectSearchResult = useCallback(
-    (res: SettingsSearchResult) => {
-      if (res.disclosureId) {
-        setDisclosureOpen(res.disclosureId, true);
+  const jumpToSection = useCallback(
+    (menu: SettingsMenuSection, id: string, disclosureId?: string) => {
+      if (disclosureId) {
+        setDisclosureOpen(disclosureId, true);
       }
-      setActiveOutlineId(res.id);
+      setActiveOutlineId(id);
       scrollLockUntilRef.current = Date.now() + 650;
-      setFlashingAnchor(res.id);
+      setFlashingAnchor(id);
       if (flashTimerRef.current !== null) {
         window.clearTimeout(flashTimerRef.current);
       }
       flashTimerRef.current = window.setTimeout(() => {
-        setFlashingAnchor((prev) => (prev === res.id ? null : prev));
+        setFlashingAnchor((prev) => (prev === id ? null : prev));
         flashTimerRef.current = null;
       }, 1400);
 
-      pendingSearchJumpRef.current = {
-        id: res.id,
-        menu: res.menu,
-        disclosureId: res.disclosureId,
-      };
+      pendingSearchJumpRef.current = { id, menu, disclosureId };
+
+      if (isMobile) {
+        triggerHapticSafe("light");
+        setActiveMenu(menu);
+        setMobileSubpage(menu);
+      } else {
+        setActiveMenu(menu);
+      }
+    },
+    [isMobile, setDisclosureOpen]
+  );
+
+  const handleSelectSearchResult = useCallback(
+    (res: SettingsSearchResult) => {
       setSearchQuery("");
       setSearchOpen(false);
       setActiveSearchIndex(0);
       searchInputRef.current?.blur();
-
-      if (isMobile) {
-        triggerHapticSafe("light");
-        setActiveMenu(res.menu);
-        setMobileSubpage(res.menu);
-      } else {
-        setActiveMenu(res.menu);
-      }
+      jumpToSection(res.menu, res.id, res.disclosureId);
     },
-    [isMobile, setDisclosureOpen]
+    [jumpToSection]
   );
 
   const handleSearchKeyDown = useCallback(
@@ -2813,6 +2898,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     }> = [
       { key: "general", icon: SlidersHorizontal, title: t("mobile.settingsMenuGeneral"),
         detail: <>{theme === "dark" ? t("app.themeDark") : t("app.themeLight")} · {currentLocaleName}</> },
+      { key: "display", icon: Monitor, title: t("mobile.settingsMenuDisplay"),
+        detail: <>{globalPreferredCodec.toUpperCase()}{globalDataSaver ? ` · ${t("stage.dataSaverIdleZeroBadge")}` : ""}</> },
       { key: "private_net", icon: Network, title: t("mobile.settingsMenuPrivateNet"),
         detail: privateCloud?.enabled ? t("me.privateNetOn") : selfHostedNodes.length > 0
           ? t("me.relayCount", { count: selfHostedNodes.length }) : t("me.officialNet") },
@@ -3729,7 +3816,12 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </div>
                     )}
                     {cloudEnabled && account.cloud_url && (
-                      <div style={{ marginTop: 12 }}>
+                      <div
+                        id="sec-account-totp"
+                        data-settings-anchor="sec-account-totp"
+                        data-flash={flashingAnchor === "sec-account-totp" ? "true" : undefined}
+                        style={{ marginTop: 12 }}
+                      >
                         <TotpTwoFactorPanel
                           status={totpStatus}
                           loading={totpLoading}
@@ -3758,6 +3850,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       onUpdateSessionPrefsSyncWithPassphrase &&
                       onUnlockSessionPrefsSync &&
                       onDisableSessionPrefsSync && (
+                        <div
+                          id="sec-account-cloud-sync"
+                          data-settings-anchor="sec-account-cloud-sync"
+                          data-flash={flashingAnchor === "sec-account-cloud-sync" ? "true" : undefined}
+                        >
                         <SessionPrefsCloudSyncCard
                           t={t}
                           totpEnabled={Boolean(totpStatus?.totp_enabled)}
@@ -3771,6 +3868,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           onUnlockWithPassphrase={onUnlockSessionPrefsSync}
                           onDisable={onDisableSessionPrefsSync}
                         />
+                        </div>
                       )}
                   </>
                 ) : (
@@ -3819,6 +3917,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 )}
 
                 <div
+                  id="sec-account-oauth"
+                  data-settings-anchor="sec-account-oauth"
+                  data-flash={flashingAnchor === "sec-account-oauth" ? "true" : undefined}
                   style={{
                     marginTop: 4,
                     paddingTop: 10,
@@ -6179,40 +6280,88 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           {/* ================= 3. HOST & SECURITY PROTECTION ================= */}
           {activeMenu === "security" && (
             <>
-              {isMobile && (
-                <Card
-                  id="sec-sec-app-lock"
-                  data-settings-anchor="sec-sec-app-lock"
-                  data-flash={flashingAnchor === "sec-sec-app-lock" ? "true" : undefined}
-                  className="overflow-visible p-5 shadow-none"
-                  style={{ display: "flex", flexDirection: "column", gap: 10 }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("kuku.appLockCardTitle")}</span>
-                    {appLockConfig.enabled && <span className="kr-status-pill online">ON</span>}
-                  </div>
-                  <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-                    {!appLockConfig.enabled
-                      ? t("kuku.appLockStatusOff")
-                      : `${
-                          appLockConfig.mode === "gesture"
-                            ? t("kuku.appLockStatusGesture")
+              <Card
+                id="sec-sec-app-lock"
+                data-settings-anchor="sec-sec-app-lock"
+                data-flash={flashingAnchor === "sec-sec-app-lock" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 10 }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("kuku.appLockCardTitle")}</span>
+                  {appLockConfig.enabled && <span className="kr-status-pill online">ON</span>}
+                </div>
+                <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                  {!appLockConfig.enabled
+                    ? t(isMobile ? "kuku.appLockStatusOff" : "kuku.appLockCardDescDesktop")
+                    : `${
+                        appLockConfig.mode === "gesture"
+                          ? t("kuku.appLockStatusGesture")
+                          : appLockConfig.mode === "password"
+                            ? t("kuku.appLockStatusPassword")
                             : t("kuku.appLockStatusPin")
-                        }${appLockConfig.biometricEnabled ? t("kuku.appLockBioSuffix") : ""}`}
-                  </div>
-                  <div style={{ display: "flex", gap: 8 }}>
-                    <Button type="button" variant={appLockConfig.enabled ? "outline" : "default"}
-                      className="h-10 flex-1" onClick={onOpenAppLockSetup}>
-                      {appLockConfig.enabled ? t("kuku.appLockManageBtn") : t("kuku.appLockSetupBtn")}
-                    </Button>
-                    {appLockConfig.enabled && (
-                      <Button type="button" variant="outline" size="sm" style={{ flex: 1 }} onClick={onLockNow}>
-                        {t("kuku.appLockNowBtn")}
-                      </Button>
+                      }${appLockConfig.biometricEnabled ? t("kuku.appLockBioSuffix") : ""}`}
+                </div>
+                {appLockConfig.enabled && onUpdateAppLockConfig && (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                      padding: "10px 12px",
+                      borderRadius: 9,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, cursor: "pointer" }}>
+                      <span style={{ fontSize: 12, fontWeight: 600 }}>{t("kuku.appLockOnStartupLabel")}</span>
+                      <Switch
+                        checked={appLockConfig.lockOnStartup}
+                        onCheckedChange={(checked) => onUpdateAppLockConfig({ lockOnStartup: checked })}
+                      />
+                    </label>
+                    {!isMobile && (
+                      <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, cursor: "pointer" }}>
+                        <span style={{ fontSize: 12, fontWeight: 600 }}>{t("kuku.appLockOnMinimizeLabel")}</span>
+                        <Switch
+                          checked={appLockConfig.lockOnMinimize}
+                          onCheckedChange={(checked) => onUpdateAppLockConfig({ lockOnMinimize: checked })}
+                        />
+                      </label>
                     )}
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                      <span style={{ fontSize: 12, fontWeight: 600 }}>{t("kuku.appLockIdleLabel")}</span>
+                      <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                        {APP_LOCK_IDLE_OPTIONS.map((mins) => (
+                          <Button
+                            key={mins}
+                            type="button"
+                            size="xs"
+                            variant={appLockConfig.idleLockMinutes === mins ? "default" : "outline"}
+                            aria-pressed={appLockConfig.idleLockMinutes === mins}
+                            onClick={() => onUpdateAppLockConfig({ idleLockMinutes: mins })}
+                          >
+                            {mins === 0 ? t("kuku.appLockIdleOff") : t("kuku.appLockIdleMins", { mins })}
+                          </Button>
+                        ))}
+                      </div>
+                    </div>
                   </div>
-                </Card>
-              )}
+                )}
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <Button type="button" variant={appLockConfig.enabled ? "outline" : "default"}
+                    className={isMobile ? "h-10 flex-1" : ""} size={isMobile ? undefined : "sm"} onClick={onOpenAppLockSetup}>
+                    {appLockConfig.enabled ? t("kuku.appLockManageBtn") : t("kuku.appLockSetupBtn")}
+                  </Button>
+                  {appLockConfig.enabled && (
+                    <Button type="button" variant="outline" className={isMobile ? "h-10 flex-1" : ""} size="sm" onClick={onLockNow}>
+                      <Lock className="size-3.5" />
+                      <span>{t("kuku.appLockNowBtn")}</span>
+                    </Button>
+                  )}
+                </div>
+              </Card>
 
               {!isWebControllerRuntime() && !agentHostStatus && (
                 <Card
@@ -7193,6 +7342,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </div>
 
                       {!isWebControllerRuntime() && agentHostStatus && (
+                        <div
+                          id="sec-sec-host-totp"
+                          data-settings-anchor="sec-sec-host-totp"
+                          data-flash={flashingAnchor === "sec-sec-host-totp" ? "true" : undefined}
+                        >
                         <HostConnectionTotpPanel
                           status={hostTotpStatus}
                           hasStaticPin={Boolean(
@@ -7214,6 +7368,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             await copyTextSafe(secret);
                           }}
                         />
+                        </div>
                       )}
 
                       {!agentHostStatus.dynamic_token_enabled &&
@@ -7263,6 +7418,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         };
                         return (
                           <div
+                            id="sec-sec-agent-only"
+                            data-settings-anchor="sec-sec-agent-only"
+                            data-flash={flashingAnchor === "sec-sec-agent-only" ? "true" : undefined}
                             style={{
                               borderTop: "1px solid var(--border-subtle)",
                               paddingTop: 10,
@@ -7398,6 +7556,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       })()}
 
                       <div
+                        id="sec-sec-trusted-audit"
+                        data-settings-anchor="sec-sec-trusted-audit"
+                        data-flash={flashingAnchor === "sec-sec-trusted-audit" ? "true" : undefined}
                         style={{
                           borderTop: "1px solid var(--border-subtle)",
                           paddingTop: 9,
@@ -7587,9 +7748,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </div>
                     </Card>
 
-                      {!isNativeMobilePlatform &&
-                        (props.onUpdateTerminalAndMcpOptions ||
-                          props.onUpdatePortMappingOptions) && (
+                      {(props.onUpdateTerminalAndMcpOptions ||
+                        (!isNativeMobilePlatform &&
+                          props.onUpdatePortMappingOptions)) && (
                         <Card
                           id="sec-sec-terminal-mcp"
                           data-settings-anchor="sec-sec-terminal-mcp"
@@ -7598,50 +7759,54 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           style={{ display: "flex", flexDirection: "column", gap: 12 }}
                         >
                           <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
-                            {t("mcpHost.sectionTitle")}
+                            {t(isNativeMobilePlatform ? "mcpHost.allowMcpTitle" : "mcpHost.sectionTitle")}
                           </div>
 
                           {props.onUpdateTerminalAndMcpOptions && (
                           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
 
                           <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
-                            <label style={desktopToggleTileStyle}>
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                  {t("mcpHost.allowRemoteTerminalTitle")}
-                                </div>
-                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                  {t("mcpHost.allowRemoteTerminalDesc")}
-                                </div>
-                              </div>
-                              <Switch
-                                checked={agentHostStatus.allow_remote_terminal !== false}
-                                onCheckedChange={(checked) =>
-                                  props.onUpdateTerminalAndMcpOptions?.({
-                                    allowRemoteTerminal: checked,
-                                  })
-                                }
-                              />
-                            </label>
+                            {!isNativeMobilePlatform && (
+                              <>
+                                <label style={desktopToggleTileStyle}>
+                                  <div style={{ minWidth: 0 }}>
+                                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                      {t("mcpHost.allowRemoteTerminalTitle")}
+                                    </div>
+                                    <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                      {t("mcpHost.allowRemoteTerminalDesc")}
+                                    </div>
+                                  </div>
+                                  <Switch
+                                    checked={agentHostStatus.allow_remote_terminal !== false}
+                                    onCheckedChange={(checked) =>
+                                      props.onUpdateTerminalAndMcpOptions?.({
+                                        allowRemoteTerminal: checked,
+                                      })
+                                    }
+                                  />
+                                </label>
 
-                            <label style={desktopToggleTileStyle}>
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                  {t("bento.allowGuestPowerTitle")}
-                                </div>
-                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                  {t("bento.allowGuestPowerDesc")}
-                                </div>
-                              </div>
-                              <Switch
-                                checked={Boolean(agentHostStatus.allow_guest_power_control)}
-                                onCheckedChange={(checked) =>
-                                  props.onUpdateTerminalAndMcpOptions?.({
-                                    allowGuestPowerControl: checked,
-                                  })
-                                }
-                              />
-                            </label>
+                                <label style={desktopToggleTileStyle}>
+                                  <div style={{ minWidth: 0 }}>
+                                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                      {t("bento.allowGuestPowerTitle")}
+                                    </div>
+                                    <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                      {t("bento.allowGuestPowerDesc")}
+                                    </div>
+                                  </div>
+                                  <Switch
+                                    checked={Boolean(agentHostStatus.allow_guest_power_control)}
+                                    onCheckedChange={(checked) =>
+                                      props.onUpdateTerminalAndMcpOptions?.({
+                                        allowGuestPowerControl: checked,
+                                      })
+                                    }
+                                  />
+                                </label>
+                              </>
+                            )}
 
                             <label style={desktopToggleTileStyle}>
                               <div style={{ minWidth: 0 }}>
@@ -7662,26 +7827,75 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               />
                             </label>
 
-                            <label style={desktopToggleTileStyle}>
-                              <div style={{ minWidth: 0 }}>
-                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                  {t("micUplink.allowHostTitle")}
+                            {!isNativeMobilePlatform && (
+                              <label style={desktopToggleTileStyle}>
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                    {t("micUplink.allowHostTitle")}
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                    {t("micUplink.allowHostDesc")}
+                                  </div>
                                 </div>
-                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                  {t("micUplink.allowHostDesc")}
-                                </div>
-                              </div>
-                              <Switch
-                                checked={Boolean(agentHostStatus.allow_mic_uplink)}
-                                onCheckedChange={(checked) => {
-                                  void remoteApi
-                                    .setHostAllowMicUplink(checked)
-                                    .then(() => onRefreshAgentStatus())
-                                    .catch((err) => onShowToast?.(localizeRemoteError(err, t)));
-                                }}
-                              />
-                            </label>
+                                <Switch
+                                  checked={Boolean(agentHostStatus.allow_mic_uplink)}
+                                  onCheckedChange={(checked) => {
+                                    void remoteApi
+                                      .setHostAllowMicUplink(checked)
+                                      .then(() => onRefreshAgentStatus())
+                                      .catch((err) => onShowToast?.(localizeRemoteError(err, t)));
+                                  }}
+                                />
+                              </label>
+                            )}
                           </div>
+
+                          {agentHostStatus.mcp_allowed && !agentHostStatus.listening && (
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 10,
+                                flexWrap: "wrap",
+                                padding: "8px 10px",
+                                borderRadius: 8,
+                                background: "rgba(245, 158, 11, 0.1)",
+                                border: "1px solid rgba(245, 158, 11, 0.35)",
+                              }}
+                            >
+                              <div
+                                style={{
+                                  flex: "1 1 200px",
+                                  minWidth: 0,
+                                  fontSize: 11.5,
+                                  color: "var(--status-warning, #f59e0b)",
+                                  lineHeight: 1.45,
+                                }}
+                              >
+                                {t("mcpHost.hostPausedHint")}
+                              </div>
+                              {isNativeMobilePlatform && !isIosMobile && !inputGranted ? (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={onOpenA11yWizard}
+                                >
+                                  {t("agentShield.a11yPermBtn")}
+                                </Button>
+                              ) : (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={onResumeAgentHost}
+                                >
+                                  {t("agentShield.resumeHostBtn")}
+                                </Button>
+                              )}
+                            </div>
+                          )}
 
                           {agentHostStatus.mcp_allowed && (
                             <div
@@ -7697,17 +7911,19 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 fontSize: 11.5,
                               }}
                             >
-                              <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
-                                <Switch
-                                  checked={agentHostStatus.mcp_allow_terminal_exec !== false}
-                                  onCheckedChange={(checked) =>
-                                    props.onUpdateTerminalAndMcpOptions?.({
-                                      mcpAllowTerminalExec: checked,
-                                    })
-                                  }
-                                />
-                                <span>{t("mcpHost.scopeTerminal")}</span>
-                              </label>
+                              {!isNativeMobilePlatform && (
+                                <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                                  <Switch
+                                    checked={agentHostStatus.mcp_allow_terminal_exec !== false}
+                                    onCheckedChange={(checked) =>
+                                      props.onUpdateTerminalAndMcpOptions?.({
+                                        mcpAllowTerminalExec: checked,
+                                      })
+                                    }
+                                  />
+                                  <span>{t("mcpHost.scopeTerminal")}</span>
+                                </label>
+                              )}
                               <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
                                 <Switch
                                   checked={agentHostStatus.mcp_allow_file_read !== false}
@@ -7758,7 +7974,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           </div>
                           )}
 
-                      {props.onUpdatePortMappingOptions && (
+                      {!isNativeMobilePlatform && props.onUpdatePortMappingOptions && (
                         <div
                           style={{
                             borderTop: "1px solid var(--border-subtle)",
@@ -7879,14 +8095,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       )}
 
                       <Card
-                        id="sec-sec-persistence"
-                        data-settings-anchor="sec-sec-persistence"
-                        data-flash={flashingAnchor === "sec-sec-persistence" ? "true" : undefined}
+                        id="sec-sec-guard-lan"
+                        data-settings-anchor="sec-sec-guard-lan"
+                        data-flash={flashingAnchor === "sec-sec-guard-lan" ? "true" : undefined}
                         className="overflow-visible p-5 shadow-none"
                         style={{ display: "flex", flexDirection: "column", gap: 12 }}
                       >
                         <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
-                          {t("kuku.hostPersistenceSection")}
+                          {t("desk.secSecGuardLan")}
                         </div>
 
                         {(agentHostStatus.active_controllers?.length ?? 0) > 0 &&
@@ -7936,25 +8152,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         {!isNativeMobilePlatform ? (
                           <>
                             <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
-                              <label style={desktopToggleTileStyle}>
-                                <div style={{ minWidth: 0 }}>
-                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                    {t("kuku.rememberHostStateTitle")}
-                                  </div>
-                                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                    {t("kuku.rememberHostStateDesc")}
-                                  </div>
-                                </div>
-                                <Switch
-                                  checked={agentHostStatus.remember_hosting_state ?? true}
-                                  onCheckedChange={(checked) =>
-                                    onUpdateHostPreferences?.({
-                                      rememberHostingState: checked,
-                                    })
-                                  }
-                                />
-                              </label>
-
                               <label style={desktopToggleTileStyle}>
                                 <div style={{ minWidth: 0 }}>
                                   <div style={{ fontSize: 12.5, fontWeight: 600 }}>
@@ -8029,87 +8226,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 </div>
                                 {renderHostMinDirectEncryptionButtons(true)}
                               </div>
-
-                              <label style={desktopToggleTileStyle}>
-                                <div style={{ minWidth: 0 }}>
-                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                    {t("kuku.launchAtLoginTitle")}
-                                  </div>
-                                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                    {t("kuku.launchAtLoginDesc")}
-                                  </div>
-                                </div>
-                                <Switch
-                                  checked={Boolean(agentHostStatus.launch_at_login)}
-                                  onCheckedChange={(checked) =>
-                                    onUpdateHostPreferences?.({ launchAtLogin: checked })
-                                  }
-                                />
-                              </label>
-
-                              <label style={desktopToggleTileStyle}>
-                                <div style={{ minWidth: 0 }}>
-                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                    {t("kuku.closeToTrayTitle")}
-                                  </div>
-                                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                    {t("kuku.closeToTrayDesc")}
-                                  </div>
-                                </div>
-                                <Switch
-                                  checked={agentHostStatus.close_to_tray ?? true}
-                                  onCheckedChange={(checked) =>
-                                    onUpdateHostPreferences?.({ closeToTray: checked })
-                                  }
-                                />
-                              </label>
-
-                              {isMacDesktop && (
-                                <label style={desktopToggleTileStyle}>
-                                  <div style={{ minWidth: 0 }}>
-                                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                      {t("kuku.hideDockWhenInTrayTitle")}
-                                    </div>
-                                    <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                      {t("kuku.hideDockWhenInTrayDesc")}
-                                    </div>
-                                    {!(agentHostStatus.close_to_tray ?? true) && (
-                                      <div
-                                        style={{
-                                          fontSize: 11,
-                                          color: "var(--warning, #d97706)",
-                                          marginTop: 4,
-                                        }}
-                                      >
-                                        {t("kuku.hideDockNeedsCloseToTrayHint")}
-                                      </div>
-                                    )}
-                                  </div>
-                                  <Switch
-                                    checked={hideDockWhenInTray}
-                                    onCheckedChange={(checked) =>
-                                      void handleToggleHideDockWhenInTray(checked)
-                                    }
-                                  />
-                                </label>
-                              )}
-
-                              <label style={desktopToggleTileStyle}>
-                                <div style={{ minWidth: 0 }}>
-                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                    {t("kuku.silentAutostartTitle")}
-                                  </div>
-                                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                    {t("kuku.silentAutostartDesc")}
-                                  </div>
-                                </div>
-                                <Switch
-                                  checked={agentHostStatus.silent_autostart ?? true}
-                                  onCheckedChange={(checked) =>
-                                    onUpdateHostPreferences?.({ silentAutostart: checked })
-                                  }
-                                />
-                              </label>
                             </div>
 
                             <div
@@ -8170,714 +8286,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               />
                             </label>
 
-                            {isMacDesktop && macPrelogin?.supported && (
-                              <div
-                                style={{
-                                  marginTop: 6,
-                                  paddingTop: 10,
-                                  borderTop: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
-                                  display: "flex",
-                                  flexDirection: "column",
-                                  gap: 8,
-                                }}
-                              >
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    justifyContent: "space-between",
-                                    gap: 8,
-                                    flexWrap: "wrap",
-                                  }}
-                                >
-                                  <span style={{ fontSize: 12.5, fontWeight: 700 }}>
-                                    {t("kuku.macPreLoginTitle")}
-                                  </span>
-                                  <span
-                                    className={`kr-status-pill ${macPrelogin.service_installed ? "online" : ""}`}
-                                    style={{ fontSize: 10.5 }}
-                                  >
-                                    {macPrelogin.service_installed
-                                      ? t("kuku.macPreLoginInstalled")
-                                      : t("kuku.macPreLoginNotInstalled")}
-                                  </span>
-                                </div>
-                                <div
-                                  style={{
-                                    fontSize: 11.5,
-                                    color: "var(--text-muted)",
-                                    lineHeight: 1.5,
-                                  }}
-                                >
-                                  {t("kuku.macPreLoginDesc")}
-                                </div>
-                                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                                  <Button
-                                    type="button"
-                                    size="sm"
-                                    disabled={macPreloginBusy}
-                                    onClick={() => {
-                                      setMacPreloginBusy(true);
-                                      setMacPreloginMsg(null);
-                                      void remoteApi
-                                        .installMacosPreloginService()
-                                        .then((st) => {
-                                          setMacPrelogin(st);
-                                          setMacPreloginMsg(t("kuku.macPreLoginSuccessToast"));
-                                          onRefreshAgentStatus();
-                                        })
-                                        .catch((err: unknown) => {
-                                          setMacPreloginMsg(String(err));
-                                        })
-                                        .finally(() => setMacPreloginBusy(false));
-                                    }}
-                                  >
-                                    {t("kuku.macPreLoginInstallBtn")}
-                                  </Button>
-                                  {macPrelogin.service_installed && (
-                                    <Button
-                                      type="button"
-                                      variant="outline" size="sm"
-                                      disabled={macPreloginBusy}
-                                      onClick={() => {
-                                        setMacPreloginBusy(true);
-                                        setMacPreloginMsg(null);
-                                        void remoteApi
-                                          .uninstallMacosPreloginService()
-                                          .then((st) => {
-                                            setMacPrelogin(st);
-                                            setMacPreloginMsg(t("kuku.macPreLoginRemovedToast"));
-                                          })
-                                          .catch((err: unknown) => {
-                                            setMacPreloginMsg(String(err));
-                                          })
-                                          .finally(() => setMacPreloginBusy(false));
-                                      }}
-                                    >
-                                      {t("kuku.macPreLoginRemoveBtn")}
-                                    </Button>
-                                  )}
-                                </div>
-
-                                <div
-                                  style={{
-                                    marginTop: 4,
-                                    padding: "8px 10px",
-                                    borderRadius: 8,
-                                    background: "rgba(99, 102, 241, 0.08)",
-                                    border: "1px solid rgba(99, 102, 241, 0.22)",
-                                    display: "flex",
-                                    flexDirection: "column",
-                                    gap: 6,
-                                  }}
-                                >
-                                  <div style={{ fontSize: 12, fontWeight: 600 }}>
-                                    {t("kuku.macFileVaultTitle")}
-                                  </div>
-                                  <div
-                                    style={{
-                                      fontSize: 11,
-                                      color: "var(--text-secondary)",
-                                      lineHeight: 1.5,
-                                    }}
-                                  >
-                                    {macPrelogin.filevault_active
-                                      ? t("kuku.macFileVaultActiveDesc")
-                                      : t("kuku.macFileVaultOffDesc")}
-                                  </div>
-                                  {macPrelogin.filevault_active && (
-                                    <div>
-                                      <Button
-                                        type="button"
-                                        variant="outline" size="sm"
-                                        onClick={() => {
-                                          if (
-                                            typeof window !== "undefined" &&
-                                            !window.confirm(t("kuku.macFileVaultRestartConfirm"))
-                                          ) {
-                                            return;
-                                          }
-                                          void remoteApi
-                                            .triggerMacosFilevaultAuthrestart()
-                                            .catch((err: unknown) => {
-                                              setMacPreloginMsg(String(err));
-                                            });
-                                        }}
-                                      >
-                                        {t("kuku.macFileVaultRestartBtn")}
-                                      </Button>
-                                    </div>
-                                  )}
-                                </div>
-
-                                {macPreloginMsg && (
-                                  <div
-                                    style={{
-                                      fontSize: 11.5,
-                                      color: "var(--accent-primary, #6366f1)",
-                                      fontWeight: 500,
-                                    }}
-                                  >
-                                    {macPreloginMsg}
-                                  </div>
-                                )}
-                              </div>
-                            )}
-
-                            {isWinDesktop && winPrelogin?.supported && (
-                              <div
-                                style={{
-                                  marginTop: 6,
-                                  paddingTop: 10,
-                                  borderTop: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
-                                  display: "flex",
-                                  flexDirection: "column",
-                                  gap: 8,
-                                }}
-                              >
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    justifyContent: "space-between",
-                                    gap: 8,
-                                    flexWrap: "wrap",
-                                  }}
-                                >
-                                  <span style={{ fontSize: 12.5, fontWeight: 700 }}>
-                                    {t("kuku.winPreLoginTitle")}
-                                  </span>
-                                  <span
-                                    className={`kr-status-pill ${winPrelogin.service_installed ? "online" : ""}`}
-                                    style={{ fontSize: 10.5 }}
-                                  >
-                                    {winPrelogin.service_installed
-                                      ? t("kuku.winPreLoginInstalled")
-                                      : t("kuku.winPreLoginNotInstalled")}
-                                  </span>
-                                </div>
-                                <div
-                                  style={{
-                                    fontSize: 11.5,
-                                    color: "var(--text-muted)",
-                                    lineHeight: 1.5,
-                                  }}
-                                >
-                                  {t("kuku.winPreLoginDesc")}
-                                </div>
-                                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                                  <Button
-                                    type="button"
-                                    size="sm"
-                                    disabled={winPreloginBusy}
-                                    onClick={() => {
-                                      setWinPreloginBusy(true);
-                                      setWinPreloginMsg(null);
-                                      void remoteApi
-                                        .installWindowsPreloginService()
-                                        .then((st) => {
-                                          setWinPrelogin(st);
-                                          setWinPreloginMsg(t("kuku.winPreLoginSuccessToast"));
-                                          onRefreshAgentStatus();
-                                        })
-                                        .catch((err: unknown) => {
-                                          setWinPreloginMsg(String(err));
-                                        })
-                                        .finally(() => setWinPreloginBusy(false));
-                                    }}
-                                  >
-                                    {t("kuku.winPreLoginInstallBtn")}
-                                  </Button>
-                                  {winPrelogin.service_installed && (
-                                    <Button
-                                      type="button"
-                                      variant="outline" size="sm"
-                                      disabled={winPreloginBusy}
-                                      onClick={() => {
-                                        setWinPreloginBusy(true);
-                                        setWinPreloginMsg(null);
-                                        void remoteApi
-                                          .uninstallWindowsPreloginService()
-                                          .then((st) => {
-                                            setWinPrelogin(st);
-                                            setWinPreloginMsg(t("kuku.winPreLoginRemovedToast"));
-                                          })
-                                          .catch((err: unknown) => {
-                                            setWinPreloginMsg(String(err));
-                                          })
-                                          .finally(() => setWinPreloginBusy(false));
-                                      }}
-                                    >
-                                      {t("kuku.winPreLoginRemoveBtn")}
-                                    </Button>
-                                  )}
-                                </div>
-                                {winPrelogin.service_installed && (
-                                  <div
-                                    style={{
-                                      fontSize: 11,
-                                      color: "var(--text-secondary)",
-                                      lineHeight: 1.45,
-                                    }}
-                                  >
-                                    {t("kuku.winPreLoginSasNote")}
-                                  </div>
-                                )}
-                                {winPreloginMsg && (
-                                  <div
-                                    style={{
-                                      fontSize: 11.5,
-                                      color: "var(--accent-primary, #6366f1)",
-                                      fontWeight: 500,
-                                    }}
-                                  >
-                                    {winPreloginMsg}
-                                  </div>
-                                )}
-                              </div>
-                            )}
-
-                            {isLinuxDesktop && linuxPrelogin?.supported && (
-                              <div
-                                style={{
-                                  marginTop: 6,
-                                  paddingTop: 10,
-                                  borderTop: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
-                                  display: "flex",
-                                  flexDirection: "column",
-                                  gap: 8,
-                                }}
-                              >
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    justifyContent: "space-between",
-                                    gap: 8,
-                                    flexWrap: "wrap",
-                                  }}
-                                >
-                                  <span style={{ fontSize: 12.5, fontWeight: 700 }}>
-                                    {t("kuku.linuxPreLoginTitle")}
-                                  </span>
-                                  <span
-                                    className={`kr-status-pill ${
-                                      linuxPrelogin.service_installed && linuxPrelogin.service_running
-                                        ? "online"
-                                        : ""
-                                    }`}
-                                    style={{ fontSize: 10.5 }}
-                                  >
-                                    {linuxPrelogin.service_installed
-                                      ? linuxPrelogin.service_running
-                                        ? t("kuku.linuxPreLoginInstalled")
-                                        : t("kuku.linuxPreLoginStopped")
-                                      : t("kuku.linuxPreLoginNotInstalled")}
-                                  </span>
-                                </div>
-                                <div
-                                  style={{
-                                    fontSize: 11.5,
-                                    color: "var(--text-muted)",
-                                    lineHeight: 1.5,
-                                  }}
-                                >
-                                  {t("kuku.linuxPreLoginDesc")}
-                                </div>
-                                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", fontSize: 11 }}>
-                                  {linuxPrelogin.active_display_manager && (
-                                    <span className="kr-status-pill" style={{ fontSize: 10.5 }}>
-                                      DM: {linuxPrelogin.active_display_manager}
-                                    </span>
-                                  )}
-                                  <span
-                                    className={`kr-status-pill ${linuxPrelogin.drm_capable ? "online" : ""}`}
-                                    style={{ fontSize: 10.5 }}
-                                  >
-                                    DRM CRTC: {linuxPrelogin.active_crtc_count}
-                                  </span>
-                                  <span
-                                    className={`kr-status-pill ${linuxPrelogin.uinput_ready ? "online" : ""}`}
-                                    style={{ fontSize: 10.5 }}
-                                  >
-                                    uinput: {linuxPrelogin.uinput_ready ? "OK" : "N/A"}
-                                  </span>
-                                  <span
-                                    className={`kr-status-pill ${linuxPrelogin.helper_connected ? "online" : ""}`}
-                                    style={{ fontSize: 10.5 }}
-                                  >
-                                    Helper: {linuxPrelogin.helper_connected ? "Connected" : "Idle"}
-                                  </span>
-                                </div>
-                                {linuxPrelogin.is_appimage && (
-                                  <div
-                                    style={{
-                                      fontSize: 11,
-                                      color: "var(--status-warning, #f59e0b)",
-                                      lineHeight: 1.45,
-                                    }}
-                                  >
-                                    {t("kuku.linuxPreLoginAppImageWarning")}
-                                  </div>
-                                )}
-                                {linuxPrelogin.nvidia_modeset_ok === false && (
-                                  <div
-                                    style={{
-                                      fontSize: 11,
-                                      color: "var(--status-warning, #f59e0b)",
-                                      lineHeight: 1.45,
-                                    }}
-                                  >
-                                    {t("kuku.linuxDrmNvidiaWarning")}
-                                  </div>
-                                )}
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    justifyContent: "space-between",
-                                    gap: 10,
-                                    padding: "6px 0",
-                                  }}
-                                >
-                                  <div style={{ minWidth: 0 }}>
-                                    <div style={{ fontSize: 12, fontWeight: 600 }}>
-                                      {t("kuku.linuxPreferDrmTitle")}
-                                    </div>
-                                    <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.4 }}>
-                                      {t(
-                                        linuxPrelogin.service_installed
-                                          ? "kuku.linuxPreferDrmDesc"
-                                          : "kuku.linuxPreferDrmRequiresService"
-                                      )}
-                                    </div>
-                                  </div>
-                                  <Switch
-                                    checked={linuxPrelogin.prefer_drm_capture}
-                                    disabled={linuxPreloginBusy || !linuxPrelogin.service_installed}
-                                    onCheckedChange={(checked) => {
-                                      setLinuxPreloginBusy(true);
-                                      setLinuxPreloginMsg(null);
-                                      void remoteApi
-                                        .setLinuxPreferDrmCapture(checked)
-                                        .then((st) => {
-                                          setLinuxPrelogin(st);
-                                          setLinuxPreloginMsg(t("kuku.linuxPreferDrmUpdatedToast"));
-                                          onRefreshAgentStatus();
-                                        })
-                                        .catch((err: unknown) => {
-                                          setLinuxPreloginMsg(String(err));
-                                        })
-                                        .finally(() => setLinuxPreloginBusy(false));
-                                    }}
-                                  />
-                                </div>
-                                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                                  <Button
-                                    type="button"
-                                    size="sm"
-                                    disabled={linuxPreloginBusy || Boolean(linuxPrelogin.is_appimage)}
-                                    onClick={() => {
-                                      setLinuxPreloginBusy(true);
-                                      setLinuxPreloginMsg(null);
-                                      void remoteApi
-                                        .installLinuxPreloginService()
-                                        .then((st) => {
-                                          setLinuxPrelogin(st);
-                                          setLinuxPreloginMsg(t("kuku.linuxPreLoginSuccessToast"));
-                                          onRefreshAgentStatus();
-                                        })
-                                        .catch((err: unknown) => {
-                                          setLinuxPreloginMsg(String(err));
-                                        })
-                                        .finally(() => setLinuxPreloginBusy(false));
-                                    }}
-                                  >
-                                    {t("kuku.linuxPreLoginInstallBtn")}
-                                  </Button>
-                                  {linuxPrelogin.service_installed && (
-                                    <Button
-                                      type="button"
-                                      variant="outline" size="sm"
-                                      disabled={linuxPreloginBusy}
-                                      onClick={() => {
-                                        setLinuxPreloginBusy(true);
-                                        setLinuxPreloginMsg(null);
-                                        void remoteApi
-                                          .uninstallLinuxPreloginService()
-                                          .then((st) => {
-                                            setLinuxPrelogin(st);
-                                            setLinuxPreloginMsg(t("kuku.linuxPreLoginRemovedToast"));
-                                            onRefreshAgentStatus();
-                                          })
-                                          .catch((err: unknown) => {
-                                            setLinuxPreloginMsg(String(err));
-                                          })
-                                          .finally(() => setLinuxPreloginBusy(false));
-                                      }}
-                                    >
-                                      {t("kuku.linuxPreLoginRemoveBtn")}
-                                    </Button>
-                                  )}
-                                </div>
-                                {linuxPrelogin.detail && (
-                                  <div
-                                    style={{
-                                      fontSize: 11,
-                                      color: "var(--text-secondary)",
-                                      lineHeight: 1.45,
-                                    }}
-                                  >
-                                    {linuxPrelogin.detail}
-                                  </div>
-                                )}
-                                {linuxPreloginMsg && (
-                                  <div
-                                    style={{
-                                      fontSize: 11.5,
-                                      color: "var(--accent-primary, #6366f1)",
-                                      fontWeight: 500,
-                                    }}
-                                  >
-                                    {linuxPreloginMsg}
-                                  </div>
-                                )}
-                              </div>
-                            )}
-
-                            {(isWinDesktop || isMacDesktop) && vddStatus?.supported && (
-                              <div
-                                style={{
-                                  marginTop: 6,
-                                  paddingTop: 10,
-                                  borderTop: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
-                                  display: "flex",
-                                  flexDirection: "column",
-                                  gap: 8,
-                                }}
-                              >
-                                <div
-                                  style={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    justifyContent: "space-between",
-                                    gap: 8,
-                                    flexWrap: "wrap",
-                                  }}
-                                >
-                                  <span style={{ fontSize: 12.5, fontWeight: 700 }}>
-                                    {t("kuku.headlessVddTitle")}
-                                  </span>
-                                  <span
-                                    className={`kr-status-pill ${vddStatus.status_code === "ready" ? "online" : ""}`}
-                                    style={{ fontSize: 10.5 }}
-                                  >
-                                    {vddStatus.status_code === "ready"
-                                      ? t("kuku.headlessVddStatusReady")
-                                      : vddStatus.status_code === "os_too_old"
-                                      ? t("kuku.headlessVddStatusOsTooOld")
-                                      : vddStatus.status_code === "driver_disabled"
-                                      ? t("kuku.headlessVddStatusDisabled")
-                                      : t("kuku.headlessVddStatusMissing")}
-                                  </span>
-                                </div>
-                                <div
-                                  style={{
-                                    fontSize: 11.5,
-                                    color: "var(--text-muted)",
-                                    lineHeight: 1.5,
-                                  }}
-                                >
-                                  {t("kuku.headlessVddDesc")}
-                                </div>
-                                <div
-                                  style={{
-                                    fontSize: 11,
-                                    color: "var(--text-secondary)",
-                                    padding: "6px 8px",
-                                    borderRadius: 7,
-                                    background: "var(--bg-elevated)",
-                                    border: "1px solid var(--border-subtle)",
-                                    lineHeight: 1.5,
-                                  }}
-                                >
-                                  {t("kuku.headlessVddDiagSummary", {
-                                    phys: vddStatus.physical_display_count,
-                                    virt: vddStatus.virtual_display_count,
-                                    gpu: vddStatus.preferred_gpu || "default",
-                                  })}
-                                  {vddStatus.driver_name ? ` · ${vddStatus.driver_name}` : ""}
-                                  {vddStatus.basic_display_only
-                                    ? ` · ${t("kuku.headlessVddBasicDisplayWarn")}`
-                                    : ""}
-                                </div>
-                                <label style={desktopToggleTileStyle}>
-                                  <div style={{ minWidth: 0 }}>
-                                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                                      {t("kuku.headlessVddAutoToggleTitle")}
-                                    </div>
-                                    <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                      {t("kuku.headlessVddAutoToggleDesc")}
-                                    </div>
-                                  </div>
-                                  <Switch
-                                    disabled={vddBusy}
-                                    checked={vddStatus.headless_auto_enabled}
-                                    onCheckedChange={(checked) => {
-                                      const next = checked;
-                                      setVddBusy(true);
-                                      setVddMsg(null);
-                                      void remoteApi
-                                        .setHeadlessVirtualDisplayPref(next)
-                                        .then((st) => {
-                                          setVddStatus(st);
-                                          onRefreshAgentStatus();
-                                        })
-                                        .catch((err: unknown) => {
-                                          setVddMsg(String(err));
-                                        })
-                                        .finally(() => setVddBusy(false));
-                                    }}
-                                  />
-                                </label>
-                                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                                  {vddStatus.virtual_display_count === 0 &&
-                                    ([
-                                      { key: "1080p" as const, label: "1080p" },
-                                      { key: "1440p" as const, label: "2K" },
-                                      { key: "2160p" as const, label: "4K" },
-                                    ] as const).map((p) => (
-                                      <Button
-                                        key={p.key}
-                                        type="button"
-                                        size="xs"
-                                        variant={vddPresetKey === p.key ? "default" : "outline"}
-                                        disabled={vddBusy}
-                                        onClick={() => setVddPresetKey(p.key)}
-                                      >
-                                        {p.label}
-                                      </Button>
-                                    ))}
-                                  {isMacDesktop && vddStatus.virtual_display_count === 0 && (
-                                    <Button
-                                      type="button"
-                                      size="xs"
-                                      variant={vddHiDpi ? "default" : "outline"}
-                                      disabled={vddBusy}
-                                      onClick={() => setVddHiDpi((v) => !v)}
-                                    >
-                                      HiDPI {vddHiDpi ? "ON" : "OFF"}
-                                    </Button>
-                                  )}
-                                </div>
-                                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                                  {isWinDesktop && vddStatus.status_code !== "ready" && (
-                                    <Button
-                                      type="button"
-                                      size="sm"
-                                      disabled={vddBusy || !vddStatus.os_compatible}
-                                      onClick={() => {
-                                        setVddBusy(true);
-                                        setVddMsg(null);
-                                        void remoteApi
-                                          .prepareLocalVirtualDisplayDriver(false)
-                                          .then((st) => {
-                                            setVddStatus(st);
-                                            setVddMsg(t("kuku.headlessVddDriverReadyToast"));
-                                            onRefreshAgentStatus();
-                                          })
-                                          .catch((err: unknown) => {
-                                            setVddMsg(String(err));
-                                          })
-                                          .finally(() => setVddBusy(false));
-                                      }}
-                                    >
-                                      {t("kuku.headlessVddInstallDriverBtn")}
-                                    </Button>
-                                  )}
-                                  <Button
-                                    type="button"
-                                    variant={vddStatus.virtual_display_count > 0 ? "outline" : "default"} size="sm"
-                                    disabled={vddBusy || !vddStatus.os_compatible}
-                                    onClick={() => {
-                                      const wantActive = vddStatus.virtual_display_count === 0;
-                                      const presetDims =
-                                        vddPresetKey === "2160p"
-                                          ? { width: 3840, height: 2160, label: "4K" }
-                                          : vddPresetKey === "1440p"
-                                          ? { width: 2560, height: 1440, label: "2K" }
-                                          : { width: 1920, height: 1080, label: "1080p" };
-                                      setVddBusy(true);
-                                      setVddMsg(null);
-                                      void remoteApi
-                                        .setLocalVirtualDisplayActive(
-                                          wantActive,
-                                          wantActive
-                                            ? {
-                                                width: presetDims.width,
-                                                height: presetDims.height,
-                                                hiDpi: isMacDesktop ? vddHiDpi : false,
-                                              }
-                                            : undefined
-                                        )
-                                        .then((st) => {
-                                          setVddStatus(st);
-                                          setVddMsg(
-                                            wantActive
-                                              ? t("kuku.headlessVddActivatedToast", {
-                                                  res: `${presetDims.width}×${presetDims.height}`,
-                                                })
-                                              : t("kuku.headlessVddRemovedToast")
-                                          );
-                                          onRefreshAgentStatus();
-                                        })
-                                        .catch((err: unknown) => {
-                                          setVddMsg(String(err));
-                                        })
-                                        .finally(() => setVddBusy(false));
-                                    }}
-                                  >
-                                    {vddStatus.virtual_display_count > 0
-                                      ? t("kuku.headlessVddDeactivateBtn")
-                                      : t("kuku.headlessVddActivateBtn", {
-                                          res:
-                                            vddPresetKey === "2160p"
-                                              ? "4K"
-                                              : vddPresetKey === "1440p"
-                                              ? "2K"
-                                              : "1080p",
-                                        })}
-                                  </Button>
-                                  <Button
-                                    type="button"
-                                    variant="outline" size="sm"
-                                    disabled={vddBusy}
-                                    onClick={() => {
-                                      setVddBusy(true);
-                                      setVddMsg(null);
-                                      void remoteApi
-                                        .getVirtualDisplayHostStatus()
-                                        .then((st) => setVddStatus(st))
-                                        .catch((err: unknown) => setVddMsg(String(err)))
-                                        .finally(() => setVddBusy(false));
-                                    }}
-                                  >
-                                    {t("kuku.headlessVddRefreshBtn")}
-                                  </Button>
-                                </div>
-                                {vddMsg && (
-                                  <div
-                                    style={{
-                                      fontSize: 11.5,
-                                      color: "var(--accent-primary, #6366f1)",
-                                      fontWeight: 500,
-                                    }}
-                                  >
-                                    {vddMsg}
-                                  </div>
-                                )}
-                              </div>
-                            )}
                           </>
                         ) : (
                           <>
@@ -9682,14 +9090,55 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       type="button"
                       variant="outline"
                       size="sm"
-                      onClick={() => setActiveMenu("security")}
+                      onClick={() => jumpToSection("security", "sec-sec-terminal-mcp")}
                     >
                       {t("permCenter.openSecurityBtn")}
                     </Button>
                   </div>
                   {renderFilesystemScopePicker()}
                   {props.onUpdateTerminalAndMcpOptions && (
-                    <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
+                    <>
+                      {!agentHostStatus.mcp_allowed && (
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 10,
+                            flexWrap: "wrap",
+                            padding: "8px 10px",
+                            borderRadius: 8,
+                            background: "rgba(245, 158, 11, 0.1)",
+                            border: "1px solid rgba(245, 158, 11, 0.35)",
+                          }}
+                        >
+                          <div
+                            style={{
+                              flex: "1 1 200px",
+                              minWidth: 0,
+                              fontSize: 11.5,
+                              color: "var(--status-warning, #f59e0b)",
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {t("permCenter.mcpDisabledHint")}
+                          </div>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => {
+                              triggerHapticSafe("light");
+                              props.onUpdateTerminalAndMcpOptions?.({
+                                mcpAllowed: true,
+                              });
+                            }}
+                          >
+                            {t("permCenter.enableMcpBtn")}
+                          </Button>
+                        </div>
+                      )}
+                      <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
                       <label style={desktopToggleTileStyle}>
                         <div style={{ minWidth: 0 }}>
                           <div style={{ fontSize: 12.5, fontWeight: 600 }}>
@@ -9732,6 +9181,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         />
                       </label>
                     </div>
+                    </>
                   )}
                 </Card>
               )}
@@ -9818,85 +9268,1012 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               )}
             </Card>
 
-            <Card
-              id="sec-general-labs"
-              data-settings-anchor="sec-general-labs"
-              className="overflow-visible p-5 shadow-none"
-              style={{ display: "flex", flexDirection: "column", gap: 12 }}
-            >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
-                  {t("stage.hybridGfxLabsSectionTitle")}
-                </div>
-                <span className="kr-status-pill">
-                  {t("stage.hybridGfxBadgeLabs")}
-                </span>
-              </div>
-              <label
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 12,
-                  cursor: "pointer",
-                }}
+            {!isNativeMobilePlatform && agentHostStatus?.supported && (
+              <Card
+                id="sec-host-startup"
+                data-settings-anchor="sec-host-startup"
+                data-flash={flashingAnchor === "sec-host-startup" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 12 }}
               >
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                    {t("stage.hybridGfxToggle")}
-                  </div>
-                  <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                    {t("stage.hybridGfxHint")}
-                  </div>
+                <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                  {t("desk.secHostStartup")}
                 </div>
-                <Switch
-                  checked={Boolean(hybridGfxEnabled)}
-                  onCheckedChange={(checked) => {
-                    triggerHapticSafe("light");
-                    onChangeHybridGfxEnabled?.(checked);
-                  }}
-                />
-              </label>
-              {!isNativeMobilePlatform && agentHostStatus?.supported && onChangeHostHybridGfxAllowed && (
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                    cursor: "pointer",
-                    paddingTop: 10,
-                    borderTop: "1px solid var(--border-subtle)",
-                  }}
-                >
+                <div className="kr-settings-toggle-grid" style={desktopToggleGridStyle}>
+                              <label style={desktopToggleTileStyle}>
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                    {t("kuku.rememberHostStateTitle")}
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                    {t("kuku.rememberHostStateDesc")}
+                                  </div>
+                                </div>
+                                <Switch
+                                  checked={agentHostStatus.remember_hosting_state ?? true}
+                                  onCheckedChange={(checked) =>
+                                    onUpdateHostPreferences?.({
+                                      rememberHostingState: checked,
+                                    })
+                                  }
+                                />
+                              </label>
+
+
+
+                              <label style={desktopToggleTileStyle}>
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                    {t("kuku.launchAtLoginTitle")}
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                    {t("kuku.launchAtLoginDesc")}
+                                  </div>
+                                </div>
+                                <Switch
+                                  checked={Boolean(agentHostStatus.launch_at_login)}
+                                  onCheckedChange={(checked) =>
+                                    onUpdateHostPreferences?.({ launchAtLogin: checked })
+                                  }
+                                />
+                              </label>
+
+                              <label style={desktopToggleTileStyle}>
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                    {t("kuku.closeToTrayTitle")}
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                    {t("kuku.closeToTrayDesc")}
+                                  </div>
+                                </div>
+                                <Switch
+                                  checked={agentHostStatus.close_to_tray ?? true}
+                                  onCheckedChange={(checked) =>
+                                    onUpdateHostPreferences?.({ closeToTray: checked })
+                                  }
+                                />
+                              </label>
+
+                              {isMacDesktop && (
+                                <label style={desktopToggleTileStyle}>
+                                  <div style={{ minWidth: 0 }}>
+                                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                      {t("kuku.hideDockWhenInTrayTitle")}
+                                    </div>
+                                    <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                      {t("kuku.hideDockWhenInTrayDesc")}
+                                    </div>
+                                    {!(agentHostStatus.close_to_tray ?? true) && (
+                                      <div
+                                        style={{
+                                          fontSize: 11,
+                                          color: "var(--warning, #d97706)",
+                                          marginTop: 4,
+                                        }}
+                                      >
+                                        {t("kuku.hideDockNeedsCloseToTrayHint")}
+                                      </div>
+                                    )}
+                                  </div>
+                                  <Switch
+                                    checked={hideDockWhenInTray}
+                                    onCheckedChange={(checked) =>
+                                      void handleToggleHideDockWhenInTray(checked)
+                                    }
+                                  />
+                                </label>
+                              )}
+
+                              <label style={desktopToggleTileStyle}>
+                                <div style={{ minWidth: 0 }}>
+                                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                    {t("kuku.silentAutostartTitle")}
+                                  </div>
+                                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                    {t("kuku.silentAutostartDesc")}
+                                  </div>
+                                </div>
+                                <Switch
+                                  checked={agentHostStatus.silent_autostart ?? true}
+                                  onCheckedChange={(checked) =>
+                                    onUpdateHostPreferences?.({ silentAutostart: checked })
+                                  }
+                                />
+                              </label>
+
+                </div>
+              </Card>
+            )}
+            {!isNativeMobilePlatform && !isWebControllerRuntime() && (keepAwakeStatus === null || keepAwakeStatus.supported) && (
+              <Card
+                id="sec-host-keepawake"
+                data-settings-anchor="sec-host-keepawake"
+                data-flash={flashingAnchor === "sec-host-keepawake" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                      {t("keepAwake.title")}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                      {t("keepAwake.subtitle")}
+                    </div>
+                  </div>
+                  <span
+                    className={`kr-status-pill ${
+                      keepAwakeStatus?.prevent_lid_sleep || keepAwakeStatus?.active ? "online" : ""
+                    }`}
+                    style={{ fontSize: 10.5 }}
+                  >
+                    {keepAwakeStatus?.prevent_lid_sleep
+                      ? t("keepAwake.statusLidActive")
+                      : keepAwakeStatus?.active
+                        ? t("keepAwake.statusActive")
+                        : t("keepAwake.statusOff")}
+                  </span>
+                </div>
+
+                <label style={desktopToggleTileStyle}>
                   <div style={{ minWidth: 0 }}>
                     <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                      {t("stage.hybridGfxHostPolicyTitle")}
+                      {t("keepAwake.enableTitle")}
                     </div>
                     <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                      {t("stage.hybridGfxHostPolicyDesc")}
+                      {t("keepAwake.enableDesc")}
                     </div>
                   </div>
                   <Switch
-                    checked={Boolean(hostHybridGfxAllowed)}
+                    disabled={keepAwakeBusy || !keepAwakeStatus}
+                    checked={Boolean(keepAwakeStatus?.enabled)}
                     onCheckedChange={(checked) => {
-                      triggerHapticSafe("light");
-                      onChangeHostHybridGfxAllowed(checked);
+                      setKeepAwakeBusy(true);
+                      setKeepAwakeMsg(null);
+                      void remoteApi
+                        .setKeepAwakePreferences({ enabled: checked })
+                        .then((st) => {
+                          setKeepAwakeStatus(st);
+                          onShowToast?.(
+                            t(checked ? "keepAwake.toggledOnToast" : "keepAwake.toggledOffToast")
+                          );
+                        })
+                        .catch((err: unknown) => {
+                          setKeepAwakeMsg(localizeRemoteError(err, t));
+                        })
+                        .finally(() => setKeepAwakeBusy(false));
                     }}
                   />
                 </label>
+
+                {keepAwakeStatus?.lid_sleep_supported && (
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                      padding: "10px 12px",
+                      borderRadius: 9,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, cursor: "pointer" }}>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("keepAwake.lidTitle")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                          {t("keepAwake.lidDesc")}
+                        </div>
+                      </div>
+                      <Switch
+                        disabled={keepAwakeBusy}
+                        checked={Boolean(keepAwakeStatus.prevent_lid_sleep)}
+                        onCheckedChange={(checked) => {
+                          setKeepAwakeBusy(true);
+                          setKeepAwakeMsg(null);
+                          void remoteApi
+                            .setKeepAwakePreferences({ preventLidSleep: checked })
+                            .then((st) => {
+                              setKeepAwakeStatus(st);
+                              onShowToast?.(
+                                t(checked ? "keepAwake.lidOnToast" : "keepAwake.lidOffToast")
+                              );
+                            })
+                            .catch((err: unknown) => {
+                              setKeepAwakeMsg(localizeRemoteError(err, t));
+                            })
+                            .finally(() => setKeepAwakeBusy(false));
+                        }}
+                      />
+                    </label>
+                    <div style={{ fontSize: 11, color: "var(--warning, #d97706)", lineHeight: 1.45 }}>
+                      {t("keepAwake.lidSafetyNote")}
+                    </div>
+                  </div>
+                )}
+
+                {keepAwakeStatus && (
+                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    {t("keepAwake.methodLabel", { method: keepAwakeStatus.method })}
+                  </div>
+                )}
+                {keepAwakeMsg && (
+                  <div style={{ fontSize: 11.5, color: "var(--destructive, #ef4444)", lineHeight: 1.45 }}>
+                    {keepAwakeMsg}
+                  </div>
+                )}
+              </Card>
+            )}
+            {!isNativeMobilePlatform && agentHostStatus?.supported && hasPreloginService && (
+              <Card
+                id="sec-host-prelogin"
+                data-settings-anchor="sec-host-prelogin"
+                data-flash={flashingAnchor === "sec-host-prelogin" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 10 }}
+              >
+                <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                  {t("desk.secHostPrelogin")}
+                </div>
+                            {isMacDesktop && macPrelogin?.supported && (
+                              <div
+                                style={{
+                                  marginTop: 6,
+                                  paddingTop: 10,
+                                  borderTop: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  gap: 8,
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: 8,
+                                    flexWrap: "wrap",
+                                  }}
+                                >
+                                  <span style={{ fontSize: 12.5, fontWeight: 700 }}>
+                                    {t("kuku.macPreLoginTitle")}
+                                  </span>
+                                  <span
+                                    className={`kr-status-pill ${macPrelogin.service_installed ? "online" : ""}`}
+                                    style={{ fontSize: 10.5 }}
+                                  >
+                                    {macPrelogin.service_installed
+                                      ? t("kuku.macPreLoginInstalled")
+                                      : t("kuku.macPreLoginNotInstalled")}
+                                  </span>
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: 11.5,
+                                    color: "var(--text-muted)",
+                                    lineHeight: 1.5,
+                                  }}
+                                >
+                                  {t("kuku.macPreLoginDesc")}
+                                </div>
+                                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    disabled={macPreloginBusy}
+                                    onClick={() => {
+                                      setMacPreloginBusy(true);
+                                      setMacPreloginMsg(null);
+                                      void remoteApi
+                                        .installMacosPreloginService()
+                                        .then((st) => {
+                                          setMacPrelogin(st);
+                                          setMacPreloginMsg(t("kuku.macPreLoginSuccessToast"));
+                                          onRefreshAgentStatus();
+                                        })
+                                        .catch((err: unknown) => {
+                                          setMacPreloginMsg(String(err));
+                                        })
+                                        .finally(() => setMacPreloginBusy(false));
+                                    }}
+                                  >
+                                    {t("kuku.macPreLoginInstallBtn")}
+                                  </Button>
+                                  {macPrelogin.service_installed && (
+                                    <Button
+                                      type="button"
+                                      variant="outline" size="sm"
+                                      disabled={macPreloginBusy}
+                                      onClick={() => {
+                                        setMacPreloginBusy(true);
+                                        setMacPreloginMsg(null);
+                                        void remoteApi
+                                          .uninstallMacosPreloginService()
+                                          .then((st) => {
+                                            setMacPrelogin(st);
+                                            setMacPreloginMsg(t("kuku.macPreLoginRemovedToast"));
+                                          })
+                                          .catch((err: unknown) => {
+                                            setMacPreloginMsg(String(err));
+                                          })
+                                          .finally(() => setMacPreloginBusy(false));
+                                      }}
+                                    >
+                                      {t("kuku.macPreLoginRemoveBtn")}
+                                    </Button>
+                                  )}
+                                </div>
+
+                                <div
+                                  style={{
+                                    marginTop: 4,
+                                    padding: "8px 10px",
+                                    borderRadius: 8,
+                                    background: "rgba(99, 102, 241, 0.08)",
+                                    border: "1px solid rgba(99, 102, 241, 0.22)",
+                                    display: "flex",
+                                    flexDirection: "column",
+                                    gap: 6,
+                                  }}
+                                >
+                                  <div style={{ fontSize: 12, fontWeight: 600 }}>
+                                    {t("kuku.macFileVaultTitle")}
+                                  </div>
+                                  <div
+                                    style={{
+                                      fontSize: 11,
+                                      color: "var(--text-secondary)",
+                                      lineHeight: 1.5,
+                                    }}
+                                  >
+                                    {macPrelogin.filevault_active
+                                      ? t("kuku.macFileVaultActiveDesc")
+                                      : t("kuku.macFileVaultOffDesc")}
+                                  </div>
+                                  {macPrelogin.filevault_active && (
+                                    <div>
+                                      <Button
+                                        type="button"
+                                        variant="outline" size="sm"
+                                        onClick={() => {
+                                          if (
+                                            typeof window !== "undefined" &&
+                                            !window.confirm(t("kuku.macFileVaultRestartConfirm"))
+                                          ) {
+                                            return;
+                                          }
+                                          void remoteApi
+                                            .triggerMacosFilevaultAuthrestart()
+                                            .catch((err: unknown) => {
+                                              setMacPreloginMsg(String(err));
+                                            });
+                                        }}
+                                      >
+                                        {t("kuku.macFileVaultRestartBtn")}
+                                      </Button>
+                                    </div>
+                                  )}
+                                </div>
+
+                                {macPreloginMsg && (
+                                  <div
+                                    style={{
+                                      fontSize: 11.5,
+                                      color: "var(--accent-primary, #6366f1)",
+                                      fontWeight: 500,
+                                    }}
+                                  >
+                                    {macPreloginMsg}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            {isWinDesktop && winPrelogin?.supported && (
+                              <div
+                                style={{
+                                  marginTop: 6,
+                                  paddingTop: 10,
+                                  borderTop: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  gap: 8,
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: 8,
+                                    flexWrap: "wrap",
+                                  }}
+                                >
+                                  <span style={{ fontSize: 12.5, fontWeight: 700 }}>
+                                    {t("kuku.winPreLoginTitle")}
+                                  </span>
+                                  <span
+                                    className={`kr-status-pill ${winPrelogin.service_installed ? "online" : ""}`}
+                                    style={{ fontSize: 10.5 }}
+                                  >
+                                    {winPrelogin.service_installed
+                                      ? t("kuku.winPreLoginInstalled")
+                                      : t("kuku.winPreLoginNotInstalled")}
+                                  </span>
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: 11.5,
+                                    color: "var(--text-muted)",
+                                    lineHeight: 1.5,
+                                  }}
+                                >
+                                  {t("kuku.winPreLoginDesc")}
+                                </div>
+                                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    disabled={winPreloginBusy}
+                                    onClick={() => {
+                                      setWinPreloginBusy(true);
+                                      setWinPreloginMsg(null);
+                                      void remoteApi
+                                        .installWindowsPreloginService()
+                                        .then((st) => {
+                                          setWinPrelogin(st);
+                                          setWinPreloginMsg(t("kuku.winPreLoginSuccessToast"));
+                                          onRefreshAgentStatus();
+                                        })
+                                        .catch((err: unknown) => {
+                                          setWinPreloginMsg(String(err));
+                                        })
+                                        .finally(() => setWinPreloginBusy(false));
+                                    }}
+                                  >
+                                    {t("kuku.winPreLoginInstallBtn")}
+                                  </Button>
+                                  {winPrelogin.service_installed && (
+                                    <Button
+                                      type="button"
+                                      variant="outline" size="sm"
+                                      disabled={winPreloginBusy}
+                                      onClick={() => {
+                                        setWinPreloginBusy(true);
+                                        setWinPreloginMsg(null);
+                                        void remoteApi
+                                          .uninstallWindowsPreloginService()
+                                          .then((st) => {
+                                            setWinPrelogin(st);
+                                            setWinPreloginMsg(t("kuku.winPreLoginRemovedToast"));
+                                          })
+                                          .catch((err: unknown) => {
+                                            setWinPreloginMsg(String(err));
+                                          })
+                                          .finally(() => setWinPreloginBusy(false));
+                                      }}
+                                    >
+                                      {t("kuku.winPreLoginRemoveBtn")}
+                                    </Button>
+                                  )}
+                                </div>
+                                {winPrelogin.service_installed && (
+                                  <div
+                                    style={{
+                                      fontSize: 11,
+                                      color: "var(--text-secondary)",
+                                      lineHeight: 1.45,
+                                    }}
+                                  >
+                                    {t("kuku.winPreLoginSasNote")}
+                                  </div>
+                                )}
+                                {winPreloginMsg && (
+                                  <div
+                                    style={{
+                                      fontSize: 11.5,
+                                      color: "var(--accent-primary, #6366f1)",
+                                      fontWeight: 500,
+                                    }}
+                                  >
+                                    {winPreloginMsg}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            {isLinuxDesktop && linuxPrelogin?.supported && (
+                              <div
+                                style={{
+                                  marginTop: 6,
+                                  paddingTop: 10,
+                                  borderTop: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  gap: 8,
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: 8,
+                                    flexWrap: "wrap",
+                                  }}
+                                >
+                                  <span style={{ fontSize: 12.5, fontWeight: 700 }}>
+                                    {t("kuku.linuxPreLoginTitle")}
+                                  </span>
+                                  <span
+                                    className={`kr-status-pill ${
+                                      linuxPrelogin.service_installed && linuxPrelogin.service_running
+                                        ? "online"
+                                        : ""
+                                    }`}
+                                    style={{ fontSize: 10.5 }}
+                                  >
+                                    {linuxPrelogin.service_installed
+                                      ? linuxPrelogin.service_running
+                                        ? t("kuku.linuxPreLoginInstalled")
+                                        : t("kuku.linuxPreLoginStopped")
+                                      : t("kuku.linuxPreLoginNotInstalled")}
+                                  </span>
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: 11.5,
+                                    color: "var(--text-muted)",
+                                    lineHeight: 1.5,
+                                  }}
+                                >
+                                  {t("kuku.linuxPreLoginDesc")}
+                                </div>
+                                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", fontSize: 11 }}>
+                                  {linuxPrelogin.active_display_manager && (
+                                    <span className="kr-status-pill" style={{ fontSize: 10.5 }}>
+                                      DM: {linuxPrelogin.active_display_manager}
+                                    </span>
+                                  )}
+                                  <span
+                                    className={`kr-status-pill ${linuxPrelogin.drm_capable ? "online" : ""}`}
+                                    style={{ fontSize: 10.5 }}
+                                  >
+                                    DRM CRTC: {linuxPrelogin.active_crtc_count}
+                                  </span>
+                                  <span
+                                    className={`kr-status-pill ${linuxPrelogin.uinput_ready ? "online" : ""}`}
+                                    style={{ fontSize: 10.5 }}
+                                  >
+                                    uinput: {linuxPrelogin.uinput_ready ? "OK" : "N/A"}
+                                  </span>
+                                  <span
+                                    className={`kr-status-pill ${linuxPrelogin.helper_connected ? "online" : ""}`}
+                                    style={{ fontSize: 10.5 }}
+                                  >
+                                    Helper: {linuxPrelogin.helper_connected ? "Connected" : "Idle"}
+                                  </span>
+                                </div>
+                                {linuxPrelogin.is_appimage && (
+                                  <div
+                                    style={{
+                                      fontSize: 11,
+                                      color: "var(--status-warning, #f59e0b)",
+                                      lineHeight: 1.45,
+                                    }}
+                                  >
+                                    {t("kuku.linuxPreLoginAppImageWarning")}
+                                  </div>
+                                )}
+                                {linuxPrelogin.nvidia_modeset_ok === false && (
+                                  <div
+                                    style={{
+                                      fontSize: 11,
+                                      color: "var(--status-warning, #f59e0b)",
+                                      lineHeight: 1.45,
+                                    }}
+                                  >
+                                    {t("kuku.linuxDrmNvidiaWarning")}
+                                  </div>
+                                )}
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: 10,
+                                    padding: "6px 0",
+                                  }}
+                                >
+                                  <div style={{ minWidth: 0 }}>
+                                    <div style={{ fontSize: 12, fontWeight: 600 }}>
+                                      {t("kuku.linuxPreferDrmTitle")}
+                                    </div>
+                                    <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.4 }}>
+                                      {t(
+                                        linuxPrelogin.service_installed
+                                          ? "kuku.linuxPreferDrmDesc"
+                                          : "kuku.linuxPreferDrmRequiresService"
+                                      )}
+                                    </div>
+                                  </div>
+                                  <Switch
+                                    checked={linuxPrelogin.prefer_drm_capture}
+                                    disabled={linuxPreloginBusy || !linuxPrelogin.service_installed}
+                                    onCheckedChange={(checked) => {
+                                      setLinuxPreloginBusy(true);
+                                      setLinuxPreloginMsg(null);
+                                      void remoteApi
+                                        .setLinuxPreferDrmCapture(checked)
+                                        .then((st) => {
+                                          setLinuxPrelogin(st);
+                                          setLinuxPreloginMsg(t("kuku.linuxPreferDrmUpdatedToast"));
+                                          onRefreshAgentStatus();
+                                        })
+                                        .catch((err: unknown) => {
+                                          setLinuxPreloginMsg(String(err));
+                                        })
+                                        .finally(() => setLinuxPreloginBusy(false));
+                                    }}
+                                  />
+                                </div>
+                                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    disabled={linuxPreloginBusy || Boolean(linuxPrelogin.is_appimage)}
+                                    onClick={() => {
+                                      setLinuxPreloginBusy(true);
+                                      setLinuxPreloginMsg(null);
+                                      void remoteApi
+                                        .installLinuxPreloginService()
+                                        .then((st) => {
+                                          setLinuxPrelogin(st);
+                                          setLinuxPreloginMsg(t("kuku.linuxPreLoginSuccessToast"));
+                                          onRefreshAgentStatus();
+                                        })
+                                        .catch((err: unknown) => {
+                                          setLinuxPreloginMsg(String(err));
+                                        })
+                                        .finally(() => setLinuxPreloginBusy(false));
+                                    }}
+                                  >
+                                    {t("kuku.linuxPreLoginInstallBtn")}
+                                  </Button>
+                                  {linuxPrelogin.service_installed && (
+                                    <Button
+                                      type="button"
+                                      variant="outline" size="sm"
+                                      disabled={linuxPreloginBusy}
+                                      onClick={() => {
+                                        setLinuxPreloginBusy(true);
+                                        setLinuxPreloginMsg(null);
+                                        void remoteApi
+                                          .uninstallLinuxPreloginService()
+                                          .then((st) => {
+                                            setLinuxPrelogin(st);
+                                            setLinuxPreloginMsg(t("kuku.linuxPreLoginRemovedToast"));
+                                            onRefreshAgentStatus();
+                                          })
+                                          .catch((err: unknown) => {
+                                            setLinuxPreloginMsg(String(err));
+                                          })
+                                          .finally(() => setLinuxPreloginBusy(false));
+                                      }}
+                                    >
+                                      {t("kuku.linuxPreLoginRemoveBtn")}
+                                    </Button>
+                                  )}
+                                </div>
+                                {linuxPrelogin.detail && (
+                                  <div
+                                    style={{
+                                      fontSize: 11,
+                                      color: "var(--text-secondary)",
+                                      lineHeight: 1.45,
+                                    }}
+                                  >
+                                    {linuxPrelogin.detail}
+                                  </div>
+                                )}
+                                {linuxPreloginMsg && (
+                                  <div
+                                    style={{
+                                      fontSize: 11.5,
+                                      color: "var(--accent-primary, #6366f1)",
+                                      fontWeight: 500,
+                                    }}
+                                  >
+                                    {linuxPreloginMsg}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+
+              </Card>
+            )}
+              {isWebControllerRuntime() && (
+                <div
+                  id="sec-general-web-state"
+                  data-settings-anchor="sec-general-web-state"
+                  data-flash={flashingAnchor === "sec-general-web-state" ? "true" : undefined}
+                >
+                  <WebLocalStateCard t={t} onAfterWipe={onSignOut} />
+                </div>
               )}
-            </Card>
+            </>
+          )}
+
+          {/* ================= 4B. DISPLAY, VIDEO & STAGE ================= */}
+          {activeMenu === "display" && (
+            <>
+              {(isWinDesktop || isMacDesktop) && agentHostStatus?.supported && (vddStatus === null || vddStatus.supported) && (
+                <Card
+                  id="sec-display-virtual"
+                  data-settings-anchor="sec-display-virtual"
+                  data-flash={flashingAnchor === "sec-display-virtual" ? "true" : undefined}
+                  className="overflow-visible p-5 shadow-none"
+                  style={{ display: "flex", flexDirection: "column", gap: 10 }}
+                >
+                  {vddStatus === null ? (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      <span style={{ fontSize: 14, fontWeight: 700 }}>{t("kuku.headlessVddTitle")}</span>
+                      <span style={{ fontSize: 12, color: "var(--text-muted)" }}>{t("hostTotp.loading")}</span>
+                    </div>
+                  ) : (
+                    <>
+                            {true && (
+                              <div
+                                style={{
+                                  marginTop: 6,
+                                  paddingTop: 10,
+                                  borderTop: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  gap: 8,
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: 8,
+                                    flexWrap: "wrap",
+                                  }}
+                                >
+                                  <span style={{ fontSize: 12.5, fontWeight: 700 }}>
+                                    {t("kuku.headlessVddTitle")}
+                                  </span>
+                                  <span
+                                    className={`kr-status-pill ${vddStatus.status_code === "ready" ? "online" : ""}`}
+                                    style={{ fontSize: 10.5 }}
+                                  >
+                                    {vddStatus.status_code === "ready"
+                                      ? t("kuku.headlessVddStatusReady")
+                                      : vddStatus.status_code === "os_too_old"
+                                      ? t("kuku.headlessVddStatusOsTooOld")
+                                      : vddStatus.status_code === "driver_disabled"
+                                      ? t("kuku.headlessVddStatusDisabled")
+                                      : t("kuku.headlessVddStatusMissing")}
+                                  </span>
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: 11.5,
+                                    color: "var(--text-muted)",
+                                    lineHeight: 1.5,
+                                  }}
+                                >
+                                  {t("kuku.headlessVddDesc")}
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: 11,
+                                    color: "var(--text-secondary)",
+                                    padding: "6px 8px",
+                                    borderRadius: 7,
+                                    background: "var(--bg-elevated)",
+                                    border: "1px solid var(--border-subtle)",
+                                    lineHeight: 1.5,
+                                  }}
+                                >
+                                  {t("kuku.headlessVddDiagSummary", {
+                                    phys: vddStatus.physical_display_count,
+                                    virt: vddStatus.virtual_display_count,
+                                    gpu: vddStatus.preferred_gpu || "default",
+                                  })}
+                                  {vddStatus.driver_name ? ` · ${vddStatus.driver_name}` : ""}
+                                  {vddStatus.basic_display_only
+                                    ? ` · ${t("kuku.headlessVddBasicDisplayWarn")}`
+                                    : ""}
+                                </div>
+                                <label style={desktopToggleTileStyle}>
+                                  <div style={{ minWidth: 0 }}>
+                                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                      {t("kuku.headlessVddAutoToggleTitle")}
+                                    </div>
+                                    <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                      {t("kuku.headlessVddAutoToggleDesc")}
+                                    </div>
+                                  </div>
+                                  <Switch
+                                    disabled={vddBusy}
+                                    checked={vddStatus.headless_auto_enabled}
+                                    onCheckedChange={(checked) => {
+                                      const next = checked;
+                                      setVddBusy(true);
+                                      setVddMsg(null);
+                                      void remoteApi
+                                        .setHeadlessVirtualDisplayPref(next)
+                                        .then((st) => {
+                                          setVddStatus(st);
+                                          onRefreshAgentStatus();
+                                        })
+                                        .catch((err: unknown) => {
+                                          setVddMsg(String(err));
+                                        })
+                                        .finally(() => setVddBusy(false));
+                                    }}
+                                  />
+                                </label>
+                                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                                  {vddStatus.virtual_display_count === 0 &&
+                                    ([
+                                      { key: "1080p" as const, label: "1080p" },
+                                      { key: "1440p" as const, label: "2K" },
+                                      { key: "2160p" as const, label: "4K" },
+                                    ] as const).map((p) => (
+                                      <Button
+                                        key={p.key}
+                                        type="button"
+                                        size="xs"
+                                        variant={vddPresetKey === p.key ? "default" : "outline"}
+                                        disabled={vddBusy}
+                                        onClick={() => setVddPresetKey(p.key)}
+                                      >
+                                        {p.label}
+                                      </Button>
+                                    ))}
+                                  {isMacDesktop && vddStatus.virtual_display_count === 0 && (
+                                    <Button
+                                      type="button"
+                                      size="xs"
+                                      variant={vddHiDpi ? "default" : "outline"}
+                                      disabled={vddBusy}
+                                      onClick={() => setVddHiDpi((v) => !v)}
+                                    >
+                                      HiDPI {vddHiDpi ? "ON" : "OFF"}
+                                    </Button>
+                                  )}
+                                </div>
+                                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                                  {isWinDesktop && vddStatus.status_code !== "ready" && (
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      disabled={vddBusy || !vddStatus.os_compatible}
+                                      onClick={() => {
+                                        setVddBusy(true);
+                                        setVddMsg(null);
+                                        void remoteApi
+                                          .prepareLocalVirtualDisplayDriver(false)
+                                          .then((st) => {
+                                            setVddStatus(st);
+                                            setVddMsg(t("kuku.headlessVddDriverReadyToast"));
+                                            onRefreshAgentStatus();
+                                          })
+                                          .catch((err: unknown) => {
+                                            setVddMsg(String(err));
+                                          })
+                                          .finally(() => setVddBusy(false));
+                                      }}
+                                    >
+                                      {t("kuku.headlessVddInstallDriverBtn")}
+                                    </Button>
+                                  )}
+                                  <Button
+                                    type="button"
+                                    variant={vddStatus.virtual_display_count > 0 ? "outline" : "default"} size="sm"
+                                    disabled={vddBusy || !vddStatus.os_compatible}
+                                    onClick={() => {
+                                      const wantActive = vddStatus.virtual_display_count === 0;
+                                      const presetDims =
+                                        vddPresetKey === "2160p"
+                                          ? { width: 3840, height: 2160, label: "4K" }
+                                          : vddPresetKey === "1440p"
+                                          ? { width: 2560, height: 1440, label: "2K" }
+                                          : { width: 1920, height: 1080, label: "1080p" };
+                                      setVddBusy(true);
+                                      setVddMsg(null);
+                                      void remoteApi
+                                        .setLocalVirtualDisplayActive(
+                                          wantActive,
+                                          wantActive
+                                            ? {
+                                                width: presetDims.width,
+                                                height: presetDims.height,
+                                                hiDpi: isMacDesktop ? vddHiDpi : false,
+                                              }
+                                            : undefined
+                                        )
+                                        .then((st) => {
+                                          setVddStatus(st);
+                                          setVddMsg(
+                                            wantActive
+                                              ? t("kuku.headlessVddActivatedToast", {
+                                                  res: `${presetDims.width}×${presetDims.height}`,
+                                                })
+                                              : t("kuku.headlessVddRemovedToast")
+                                          );
+                                          onRefreshAgentStatus();
+                                        })
+                                        .catch((err: unknown) => {
+                                          setVddMsg(String(err));
+                                        })
+                                        .finally(() => setVddBusy(false));
+                                    }}
+                                  >
+                                    {vddStatus.virtual_display_count > 0
+                                      ? t("kuku.headlessVddDeactivateBtn")
+                                      : t("kuku.headlessVddActivateBtn", {
+                                          res:
+                                            vddPresetKey === "2160p"
+                                              ? "4K"
+                                              : vddPresetKey === "1440p"
+                                              ? "2K"
+                                              : "1080p",
+                                        })}
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    variant="outline" size="sm"
+                                    disabled={vddBusy}
+                                    onClick={() => {
+                                      setVddBusy(true);
+                                      setVddMsg(null);
+                                      void remoteApi
+                                        .getVirtualDisplayHostStatus()
+                                        .then((st) => setVddStatus(st))
+                                        .catch((err: unknown) => setVddMsg(String(err)))
+                                        .finally(() => setVddBusy(false));
+                                    }}
+                                  >
+                                    {t("kuku.headlessVddRefreshBtn")}
+                                  </Button>
+                                </div>
+                                {vddMsg && (
+                                  <div
+                                    style={{
+                                      fontSize: 11.5,
+                                      color: "var(--accent-primary, #6366f1)",
+                                      fontWeight: 500,
+                                    }}
+                                  >
+                                    {vddMsg}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                    </>
+                  )}
+                </Card>
+              )}
 
             <Card
-              id="sec-general-session"
-              data-settings-anchor="sec-general-session"
-              data-flash={flashingAnchor === "sec-general-session" ? "true" : undefined}
+              id="sec-display-stage"
+              data-settings-anchor="sec-display-stage"
+              data-flash={flashingAnchor === "sec-display-stage" ? "true" : undefined}
               className="overflow-visible p-5 shadow-none"
               style={{ display: "flex", flexDirection: "column", gap: 12 }}
             >
                   <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
-                    {t("stage.sessionBgPrefsTitle")}
+                    {t("desk.secDisplayStage")}
                   </div>
 
                   <label
@@ -9924,120 +10301,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     />
                   </label>
 
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("stage.smartClipPrefTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                        {t("stage.smartClipPrefDesc")}
-                      </div>
-                    </div>
-                    <Switch
-                      checked={stagePrefs.smartClipboardEnabled ?? true}
-                      onCheckedChange={(checked) =>
-                        updateStagePrefs({ smartClipboardEnabled: checked })
-                      }
-                    />
-                  </label>
-
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 12,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("stage.clipboardFilePromptPrefTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                        {t("stage.clipboardFilePromptPrefDesc")}
-                      </div>
-                    </div>
-                    <Switch
-                      checked={stagePrefs.clipboardFilePromptEnabled ?? true}
-                      onCheckedChange={(checked) => {
-                        triggerHapticSafe("light");
-                        updateStagePrefs({ clipboardFilePromptEnabled: checked });
-                      }}
-                    />
-                  </label>
-
-                  {(stagePrefs.smartClipboardEnabled ?? true) && (() => {
-                    const currentClipWin: SmartClipboardWindowMinutes =
-                      stagePrefs.smartClipboardWindowMinutes ?? 5;
-                    const clipWinOptions: Array<{
-                      minutes: SmartClipboardWindowMinutes;
-                      label: string;
-                    }> = [
-                      { minutes: 1, label: t("stage.smartClipWin1m") },
-                      { minutes: 5, label: t("stage.smartClipWin5m") },
-                      { minutes: 15, label: t("stage.smartClipWin15m") },
-                      { minutes: 0, label: t("stage.smartClipWinUnlimited") },
-                    ];
-                    return (
-                      <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
-                        <div>
-                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                            {t("stage.smartClipWindowTitle")}
-                          </div>
-                          <div
-                            style={{
-                              fontSize: 11,
-                              color: "var(--text-muted)",
-                              marginTop: 2,
-                              lineHeight: 1.45,
-                            }}
-                          >
-                            {t("stage.smartClipWindowDesc")}
-                          </div>
-                        </div>
-                        <div
-                          role="group"
-                          aria-label={t("stage.smartClipWindowTitle")}
-                          style={{
-                            display: "flex",
-                            gap: 6,
-                            background: "var(--bg-subbox)",
-                            padding: 3,
-                            borderRadius: 8,
-                            border: "1px solid var(--border-subtle)",
-                          }}
-                        >
-                          {clipWinOptions.map((opt) => {
-                            const active = currentClipWin === opt.minutes;
-                            return (
-                              <Button
-                                key={opt.minutes}
-                                type="button"
-                                aria-pressed={active} variant="ghost" size="sm" className="ku-pref-choice"
-                                onClick={() => {
-                                  triggerHapticSafe("light");
-                                  updateStagePrefs({
-                                    smartClipboardWindowMinutes: opt.minutes,
-                                  });
-                                }}
-                              >
-                                {opt.label}
-                              </Button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    );
-                  })()}
 
                   {isMobile && !isWebControllerRuntime() && (
                     <label
@@ -10250,6 +10513,267 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             );
                           })}
                         </div>
+                      </div>
+                    );
+                  })()}
+
+                  {isMobile && (
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("kuku.ptrAccelTitle")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                          {t("kuku.ptrAccelDesc")}
+                        </div>
+                      </div>
+                      <Switch
+                        checked={stagePrefs.mobilePointerAcceleration === true}
+                        onCheckedChange={(checked) => {
+                          triggerHapticSafe("light");
+                          updateStagePrefs({ mobilePointerAcceleration: checked });
+                        }}
+                      />
+                    </label>
+                  )}
+
+                  {isMobile && (() => {
+                    const draftCanonicalCombo = buildRemoteComboString(
+                      draftComboMods,
+                      draftComboKey
+                    );
+                    const draftChordDisplay = draftCanonicalCombo
+                      ? formatRemoteComboForDisplay(draftCanonicalCombo, false)
+                      : "";
+                    const draftComboDuplicate = Boolean(
+                      draftCanonicalCombo &&
+                        stagePrefs.customRemoteCombos.some(
+                          (item) => item.combo === draftCanonicalCombo
+                        )
+                    );
+                    return (
+                      <div
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
+                          paddingTop: 4,
+                        }}
+                      >
+                        <div>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("kuku.customCombosTitle")}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              marginTop: 2,
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {t("kuku.customCombosDesc")}
+                          </div>
+                        </div>
+
+                        {stagePrefs.customRemoteCombos.length === 0 ? (
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {t("kuku.customCombosEmpty")}
+                          </div>
+                        ) : (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                            {stagePrefs.customRemoteCombos.map((item) => {
+                              const chord = formatRemoteComboForDisplay(item.combo, false);
+                              const title = item.label.trim() || chord;
+                              return (
+                                <div
+                                  key={item.id}
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: 8,
+                                    padding: "6px 8px",
+                                    borderRadius: 8,
+                                    background: "var(--bg-subbox)",
+                                    border: "1px solid var(--border-subtle)",
+                                  }}
+                                >
+                                  <div
+                                    style={{
+                                      minWidth: 0,
+                                      display: "flex",
+                                      alignItems: "center",
+                                      gap: 8,
+                                      flexWrap: "wrap",
+                                    }}
+                                  >
+                                    <span
+                                      style={{
+                                        fontSize: 12,
+                                        fontWeight: 600,
+                                        overflow: "hidden",
+                                        textOverflow: "ellipsis",
+                                        whiteSpace: "nowrap",
+                                      }}
+                                    >
+                                      {title}
+                                    </span>
+                                    {title !== chord && (
+                                      <Badge variant="secondary" style={{ fontSize: 10.5 }}>
+                                        {chord}
+                                      </Badge>
+                                    )}
+                                  </div>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    aria-label={t("kuku.customCombosDeleteAria")}
+                                    style={{ width: 26, height: 26, padding: 0, flexShrink: 0 }}
+                                    onClick={() => {
+                                      triggerHapticSafe("light");
+                                      updateStagePrefs({
+                                        customRemoteCombos: deleteCustomRemoteCombo(
+                                          stagePrefs.customRemoteCombos,
+                                          item.id
+                                        ),
+                                      });
+                                    }}
+                                  >
+                                    <X size={14} />
+                                  </Button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {stagePrefs.customRemoteCombos.length >= MAX_CUSTOM_REMOTE_COMBOS ? (
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {t("kuku.customCombosLimitHint", { max: MAX_CUSTOM_REMOTE_COMBOS })}
+                          </div>
+                        ) : (
+                          <div
+                            style={{
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 8,
+                              padding: 8,
+                              borderRadius: 8,
+                              background: "var(--bg-subbox)",
+                              border: "1px solid var(--border-subtle)",
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: "grid",
+                                gridTemplateColumns: "repeat(4, minmax(0, 1fr))",
+                                gap: 6,
+                              }}
+                            >
+                              {(
+                                [
+                                  { key: "ctrl", label: "Ctrl" },
+                                  { key: "shift", label: "Shift" },
+                                  { key: "alt", label: "Alt" },
+                                  { key: "meta", label: "Win/\u2318" },
+                                ] as const
+                              ).map((mod) => {
+                                const active = draftComboMods[mod.key];
+                                return (
+                                  <Button
+                                    key={mod.key}
+                                    type="button"
+                                    variant={active ? "default" : "outline"}
+                                    size="sm"
+                                    aria-pressed={active}
+                                    style={{ height: 30, fontSize: 11.5 }}
+                                    onClick={() => {
+                                      triggerHapticSafe("light");
+                                      setDraftComboMods((prev) => ({
+                                        ...prev,
+                                        [mod.key]: !prev[mod.key],
+                                      }));
+                                    }}
+                                  >
+                                    {mod.label}
+                                  </Button>
+                                );
+                              })}
+                            </div>
+                            <div
+                              style={{
+                                display: "grid",
+                                gridTemplateColumns: "110px minmax(0, 1fr)",
+                                gap: 6,
+                              }}
+                            >
+                              <KrSelect
+                                value={draftComboKey}
+                                ariaLabel={t("kuku.customCombosTitle")}
+                                style={{ width: "100%", height: 34 }}
+                                options={CUSTOM_REMOTE_COMBO_KEY_OPTIONS.map((opt) => ({
+                                  value: opt.token,
+                                  label: opt.label,
+                                }))}
+                                onChange={(val) => {
+                                  if (val) setDraftComboKey(val);
+                                }}
+                              />
+                              <Input
+                                value={draftComboLabel}
+                                maxLength={MAX_CUSTOM_REMOTE_COMBO_LABEL_LEN}
+                                placeholder={t("kuku.customCombosNamePlaceholder")}
+                                onChange={(e) => setDraftComboLabel(e.target.value)}
+                                style={{ height: 34, fontSize: 12 }}
+                              />
+                            </div>
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                              }}
+                            >
+                              <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                {draftChordDisplay}
+                              </span>
+                              <Button
+                                type="button"
+                                size="sm"
+                                disabled={!draftCanonicalCombo || draftComboDuplicate}
+                                style={{ height: 30, fontSize: 11.5 }}
+                                onClick={() => {
+                                  if (!draftCanonicalCombo || draftComboDuplicate) return;
+                                  triggerHapticSafe("light");
+                                  updateStagePrefs({
+                                    customRemoteCombos: upsertCustomRemoteCombo(
+                                      stagePrefs.customRemoteCombos,
+                                      {
+                                        label: draftComboLabel,
+                                        combo: draftCanonicalCombo,
+                                      }
+                                    ),
+                                  });
+                                  setDraftComboLabel("");
+                                }}
+                              >
+                                <Plus size={13} />
+                                {t("kuku.customCombosAddBtn")}
+                              </Button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     );
                   })()}
@@ -10607,6 +11131,207 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   })()}
                 </Card>
 
+
+              <Card
+                id="sec-display-clipboard-audio"
+                data-settings-anchor="sec-display-clipboard-audio"
+                data-flash={flashingAnchor === "sec-display-clipboard-audio" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              >
+                <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                  {t("desk.secDisplayClipboardAudio")}
+                </div>
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("stage.smartClipPrefTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("stage.smartClipPrefDesc")}
+                      </div>
+                    </div>
+                    <Switch
+                      checked={stagePrefs.smartClipboardEnabled ?? true}
+                      onCheckedChange={(checked) =>
+                        updateStagePrefs({ smartClipboardEnabled: checked })
+                      }
+                    />
+                  </label>
+
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("stage.clipboardFilePromptPrefTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("stage.clipboardFilePromptPrefDesc")}
+                      </div>
+                    </div>
+                    <Switch
+                      checked={stagePrefs.clipboardFilePromptEnabled ?? true}
+                      onCheckedChange={(checked) => {
+                        triggerHapticSafe("light");
+                        updateStagePrefs({ clipboardFilePromptEnabled: checked });
+                      }}
+                    />
+                  </label>
+
+                  {(stagePrefs.smartClipboardEnabled ?? true) && (() => {
+                    const currentClipWin: SmartClipboardWindowMinutes =
+                      stagePrefs.smartClipboardWindowMinutes ?? 5;
+                    const clipWinOptions: Array<{
+                      minutes: SmartClipboardWindowMinutes;
+                      label: string;
+                    }> = [
+                      { minutes: 1, label: t("stage.smartClipWin1m") },
+                      { minutes: 5, label: t("stage.smartClipWin5m") },
+                      { minutes: 15, label: t("stage.smartClipWin15m") },
+                      { minutes: 0, label: t("stage.smartClipWinUnlimited") },
+                    ];
+                    return (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                        <div>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("stage.smartClipWindowTitle")}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              marginTop: 2,
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {t("stage.smartClipWindowDesc")}
+                          </div>
+                        </div>
+                        <div
+                          role="group"
+                          aria-label={t("stage.smartClipWindowTitle")}
+                          style={{
+                            display: "flex",
+                            gap: 6,
+                            background: "var(--bg-subbox)",
+                            padding: 3,
+                            borderRadius: 8,
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {clipWinOptions.map((opt) => {
+                            const active = currentClipWin === opt.minutes;
+                            return (
+                              <Button
+                                key={opt.minutes}
+                                type="button"
+                                aria-pressed={active} variant="ghost" size="sm" className="ku-pref-choice"
+                                onClick={() => {
+                                  triggerHapticSafe("light");
+                                  updateStagePrefs({
+                                    smartClipboardWindowMinutes: opt.minutes,
+                                  });
+                                }}
+                              >
+                                {opt.label}
+                              </Button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+
+              </Card>
+
+            <Card
+              id="sec-general-labs"
+              data-settings-anchor="sec-general-labs"
+              data-flash={flashingAnchor === "sec-general-labs" ? "true" : undefined}
+              className="overflow-visible p-5 shadow-none"
+              style={{ display: "flex", flexDirection: "column", gap: 12 }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                  {t("stage.hybridGfxLabsSectionTitle")}
+                </div>
+                <span className="kr-status-pill">
+                  {t("stage.hybridGfxBadgeLabs")}
+                </span>
+              </div>
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  cursor: "pointer",
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                    {t("stage.hybridGfxToggle")}
+                  </div>
+                  <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                    {t("stage.hybridGfxHint")}
+                  </div>
+                </div>
+                <Switch
+                  checked={Boolean(hybridGfxEnabled)}
+                  onCheckedChange={(checked) => {
+                    triggerHapticSafe("light");
+                    onChangeHybridGfxEnabled?.(checked);
+                  }}
+                />
+              </label>
+              {!isNativeMobilePlatform && agentHostStatus?.supported && onChangeHostHybridGfxAllowed && (
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    cursor: "pointer",
+                    paddingTop: 10,
+                    borderTop: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                      {t("stage.hybridGfxHostPolicyTitle")}
+                    </div>
+                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                      {t("stage.hybridGfxHostPolicyDesc")}
+                    </div>
+                  </div>
+                  <Switch
+                    checked={Boolean(hostHybridGfxAllowed)}
+                    onCheckedChange={(checked) => {
+                      triggerHapticSafe("light");
+                      onChangeHostHybridGfxAllowed(checked);
+                    }}
+                  />
+                </label>
+              )}
+            </Card>
+
+
               <Card
                 id="sec-general-data-saver"
                 data-settings-anchor="sec-general-data-saver"
@@ -10656,7 +11381,12 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 </label>
               </Card>
 
-              <Card style={{ padding: "12px 14px", marginBottom: 12 }}>
+              <Card
+                id="sec-display-codec"
+                data-settings-anchor="sec-display-codec"
+                data-flash={flashingAnchor === "sec-display-codec" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+              >
                 <div
                   style={{
                     display: "flex",
@@ -10915,15 +11645,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 );
               })()}
 
-              {isWebControllerRuntime() && (
-                <div
-                  id="sec-general-web-state"
-                  data-settings-anchor="sec-general-web-state"
-                  data-flash={flashingAnchor === "sec-general-web-state" ? "true" : undefined}
-                >
-                  <WebLocalStateCard t={t} onAfterWipe={onSignOut} />
-                </div>
-              )}
+
             </>
           )}
 
@@ -11909,6 +12631,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   key={item.id}
                   type="button"
                   className="ku-settings-toc-item"
+                  data-indent={item.indent ? "true" : undefined}
                   aria-current={active ? "location" : undefined}
                   onClick={() => handleJumpToOutlineItem(item)}
                 >

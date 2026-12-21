@@ -31,6 +31,7 @@ import type {
   HostTotpSetupView,
   HostTotpStatusView,
   InputDomainEvent,
+  KeepAwakeStatus,
   KeymapProfile,
   LocalClipboardBundle,
   LocalCrashPendingReport,
@@ -658,6 +659,20 @@ export const remoteApi = {
     return invoke<import("../types/remote").ExportedDiagnosticZip>("export_diagnostic_logs_zip", {
       extraEnvJson: extraEnvJson ?? null,
     });
+  },
+
+  async exportRemoteHostDiagnosticLogsZip(
+    hostId: string,
+    includeCrashReports = true
+  ): Promise<import("../types/remote").ExportedDiagnosticZip> {
+    if (isWebControllerRuntime()) {
+      const rt = await loadWebRuntime();
+      return rt.exportRemoteHostDiagnosticLogsZip(hostId, includeCrashReports);
+    }
+    return invoke<import("../types/remote").ExportedDiagnosticZip>(
+      "export_remote_host_diagnostic_logs_zip",
+      { hostId, includeCrashReports }
+    );
   },
 
   getPendingCrashReport(): Promise<LocalCrashPendingReport | null> {
@@ -3635,11 +3650,13 @@ export const remoteApi = {
     mode?: HostTotpMode | null;
     requireTotpForTrusted?: boolean | null;
     requireTotpEvenWithPiv?: boolean | null;
+    requireTotpForSameAccount?: boolean | null;
   }): Promise<HostTotpStatusView> {
     return invoke<HostTotpStatusView>("set_host_totp_policy", {
       mode: opts.mode ?? null,
       requireTotpForTrusted: opts.requireTotpForTrusted ?? null,
       requireTotpEvenWithPiv: opts.requireTotpEvenWithPiv ?? null,
+      requireTotpForSameAccount: opts.requireTotpForSameAccount ?? null,
     });
   },
 
@@ -4051,6 +4068,20 @@ export const remoteApi = {
 
   getMacosPreloginStatus(): Promise<import("../types/remote").MacosPreloginStatus> {
     return invoke<import("../types/remote").MacosPreloginStatus>("get_macos_prelogin_status");
+  },
+
+  getKeepAwakeStatus(): Promise<KeepAwakeStatus> {
+    return invoke<KeepAwakeStatus>("get_keep_awake_status");
+  },
+
+  setKeepAwakePreferences(opts: {
+    enabled?: boolean | null;
+    preventLidSleep?: boolean | null;
+  }): Promise<KeepAwakeStatus> {
+    return invoke<KeepAwakeStatus>("set_keep_awake_preferences", {
+      enabled: opts.enabled ?? null,
+      preventLidSleep: opts.preventLidSleep ?? null,
+    });
   },
 
   installMacosPreloginService(): Promise<import("../types/remote").MacosPreloginStatus> {

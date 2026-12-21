@@ -19,6 +19,8 @@ pub mod autostart;
 pub mod cloud_account;
 pub mod desktop_host;
 pub mod frame_ws;
+pub mod keep_awake;
+pub use keep_awake::KeepAwakeStatus;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod linux;
 pub mod linux_service;
@@ -465,6 +467,8 @@ pub struct AgentHostStatusView {
     pub require_totp_for_trusted: bool,
     #[serde(default)]
     pub require_totp_even_with_piv: bool,
+    #[serde(default)]
+    pub require_totp_for_same_account: bool,
     #[serde(default = "ui_pref_default_true")]
     pub allow_host_hybrid_gfx: bool,
 }
@@ -477,6 +481,8 @@ pub struct HostTotpStatusView {
     pub recovery_codes_remaining: usize,
     pub require_totp_for_trusted: bool,
     pub require_totp_even_with_piv: bool,
+    #[serde(default)]
+    pub require_totp_for_same_account: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

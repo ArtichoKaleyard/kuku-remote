@@ -325,6 +325,7 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 }
 [data-settings-anchor][data-flash="true"] {
   border-color:var(--ring) !important;
+  border-radius:10px;
   box-shadow:0 0 0 2px color-mix(in srgb, var(--ring) 22%, transparent);
 }
 [data-settings-anchor][data-flash="true"] > [data-slot="card"] {
@@ -332,11 +333,11 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
   box-shadow:0 0 0 2px color-mix(in srgb, var(--ring) 22%, transparent);
 }
 .ku-settings-toc {
-  flex:none; width:218px;
+  flex:none; width:232px;
   border-left:1px solid var(--border);
   background:var(--background);
   background:color-mix(in srgb, var(--sidebar) 48%, var(--background));
-  padding:20px 14px;
+  padding:18px 12px;
   overflow-y:auto; scrollbar-width:thin;
   display:flex; flex-direction:column; gap:10px;
 }
@@ -346,20 +347,26 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
   font-size:11.5px; font-weight:600; color:var(--muted-foreground);
 }
 .ku-settings-toc-list {
-  display:flex; flex-direction:column; gap:2px; min-width:0;
+  display:flex; flex-direction:column; gap:1px; min-width:0;
   margin-left:4px;
   border-left:1px solid var(--border);
 }
 .ku-settings-toc-item {
-  width:calc(100% + 1px); min-height:32px;
+  width:calc(100% + 1px); min-height:30px;
   margin-left:-1px;
-  display:flex; align-items:center; gap:8px;
-  padding:6px 10px 6px 11px;
+  display:flex; align-items:center; gap:7px;
+  padding:5px 9px 5px 11px;
   border:0; border-left:2px solid transparent;
   border-radius:0 var(--radius) var(--radius) 0;
   background:transparent; text-align:left;
-  font-size:12.5px; line-height:1.35; color:var(--muted-foreground);
+  font-size:12px; line-height:1.35; color:var(--muted-foreground);
   transition:background-color .15s ease, color .15s ease, border-color .15s ease;
+}
+.ku-settings-toc-item[data-indent="true"] {
+  min-height:27px;
+  padding:4px 9px 4px 20px;
+  font-size:11.5px;
+  opacity:.92;
 }
 .ku-settings-toc-icon { opacity:.72; transition:opacity .15s ease; }
 .ku-settings-toc-item:hover { background:var(--muted); color:var(--foreground); }
@@ -895,9 +902,23 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .ku-scan-viewfinder[data-error=true] video { position:absolute; opacity:0; }
 
 
-.ku-lock-overlay { position:fixed; inset:0; z-index:120; display:flex; flex-direction:column; align-items:center;
+.ku-lock-overlay { position:fixed; inset:0; z-index:200; display:flex; flex-direction:column; align-items:center;
   justify-content:safe center; gap:14px; background:#09090b; color:#fafafa; overflow-y:auto; text-align:center;
   padding:calc(16px + max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px))) 20px calc(16px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px))); }
+.ku-lock-overlay-desktop {
+  background:radial-gradient(circle at 50% 25%, rgba(37, 99, 235, 0.16), rgba(9, 9, 11, 0.96) 62%);
+  backdrop-filter:blur(18px);
+  -webkit-backdrop-filter:blur(18px);
+}
+.ku-lock-card {
+  width:min(420px, calc(100vw - 32px));
+  display:flex; flex-direction:column; align-items:center; gap:14px;
+  padding:32px 28px;
+  border-radius:20px;
+  border:1px solid rgb(255 255 255 / .12);
+  background:rgb(15 23 42 / .82);
+  box-shadow:0 24px 64px rgb(0 0 0 / .48);
+}
 .ku-lock-overlay > * { flex-shrink:0; }
 .ku-lock-pad { display:grid; grid-template-columns:repeat(3,68px); gap:14px; }
 .ku-lock-pad [data-slot=button] { width:68px; height:68px; border-radius:999px; background:rgb(255 255 255/.08);

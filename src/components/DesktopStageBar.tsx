@@ -76,6 +76,7 @@ import {
   type WinToMacModifierMap,
 } from "../utils/stageViewportPreferences";
 import { isLocalMacClient } from "../utils/hidKeyMap";
+import { formatRemoteComboForDisplay } from "../utils/customRemoteCombos";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
   formatCleanPeerAddr,
@@ -643,6 +644,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   };
   const [checkingHostOta, setCheckingHostOta] = useState(false);
   const [triggeringHostOta, setTriggeringHostOta] = useState(false);
+  const [exportingHostLogs, setExportingHostLogs] = useState(false);
   const [virtualDispBusy, setVirtualDispBusy] = useState(false);
   const [virtualKeysOpen, setVirtualKeysOpen] = useState(false);
   const [hoverTopOverlay, setHoverTopOverlay] = useState(false);
@@ -3974,6 +3976,61 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                 </Button>
               )}
 
+              {(() => {
+                const rotDeg = normalizeStageRotationDeg(cssRotated90);
+                const displayDeg = rotDeg === -90 ? 270 : rotDeg;
+                const supportsVmLifecycle = Boolean(
+                  activeTarget?.capabilities.android?.supports_vm_lifecycle
+                );
+                const useLocalRotate = Boolean(
+                  onToggleRotateScreen && (isDesktopTarget || !supportsVmLifecycle)
+                );
+                if (!useLocalRotate && !supportsVmLifecycle) return null;
+                const isDisabled = !useLocalRotate && (!isTargetRunning || viewOnlyMode);
+                const rotTitle =
+                  displayDeg !== 0
+                    ? t("stage.proRotateScreenAngle", { deg: displayDeg })
+                    : useLocalRotate
+                    ? t("stage.proRotateScreen")
+                    : t("stage.proRotate90");
+                return (
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    type="button"
+                    disabled={isDisabled}
+                    className={`kr-pro-badge-pill kr-pro-rotate-pill${rotDeg !== 0 ? " accent" : ""}`}
+                    title={rotTitle}
+                    aria-label={rotTitle}
+                    aria-pressed={rotDeg !== 0}
+                    onClick={() => {
+                      if (useLocalRotate && onToggleRotateScreen) {
+                        onToggleRotateScreen();
+                      } else {
+                        onSendNav("rotate");
+                      }
+                    }}
+                  >
+                    <svg
+                      width="12"
+                      height="12"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2.1"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <path d="M21 12a9 9 0 1 1-3-6.7" />
+                      <polyline points="21 3 21 9 15 9" />
+                    </svg>
+                    {displayDeg !== 0 && (
+                      <span className="kr-rotate-angle-badge">{displayDeg}°</span>
+                    )}
+                  </Button>
+                );
+              })()}
+
               {onOpenPortMapping && (
                 <Button variant="ghost" size="xs"
                   type="button"
@@ -4837,6 +4894,42 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </div>
                       );
                     })()}
+                    {(() => {
+                      const rotDeg = normalizeStageRotationDeg(cssRotated90);
+                      const displayDeg = rotDeg === -90 ? 270 : rotDeg;
+                      const supportsVmLifecycle = Boolean(
+                        activeTarget?.capabilities.android?.supports_vm_lifecycle
+                      );
+                      const useLocalRotate = Boolean(
+                        onToggleRotateScreen && (isDesktopTarget || !supportsVmLifecycle)
+                      );
+                      if (!useLocalRotate && !supportsVmLifecycle) return null;
+                      return (
+                        <div className="kr-pro-inline-row">
+                          <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                            {t("stage.proRotateScreen")}
+                          </span>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            type="button"
+                            disabled={!useLocalRotate && (!isTargetRunning || viewOnlyMode)}
+                            className={`kr-pro-mini-toggle${rotDeg !== 0 ? " active" : ""}`}
+                            onClick={() => {
+                              if (useLocalRotate && onToggleRotateScreen) {
+                                onToggleRotateScreen();
+                              } else {
+                                onSendNav("rotate");
+                              }
+                            }}
+                          >
+                            {useLocalRotate
+                              ? t("stage.proRotateScreenAngle", { deg: displayDeg })
+                              : t("stage.proRotate90")}
+                          </Button>
+                        </div>
+                      );
+                    })()}
                   </TabsContent>
 
                   {/* 2. Pointer & Input Mode */}
@@ -5267,19 +5360,26 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       {(() => {
                         const rotDeg = normalizeStageRotationDeg(cssRotated90);
                         const displayDeg = rotDeg === -90 ? 270 : rotDeg;
+                        const supportsVmLifecycle = Boolean(
+                          activeTarget?.capabilities.android?.supports_vm_lifecycle
+                        );
+                        const useLocalRotate = Boolean(
+                          onToggleRotateScreen && (isDesktopTarget || !supportsVmLifecycle)
+                        );
                         return (
                           <Button variant="ghost" size="xs"
                             type="button"
                             className={`kr-pro-tile-btn${rotDeg !== 0 ? " active" : ""}`}
+                            disabled={!useLocalRotate && (!isTargetRunning || viewOnlyMode)}
                             onClick={() => {
-                              if (isDesktopTarget && onToggleRotateScreen) {
+                              if (useLocalRotate && onToggleRotateScreen) {
                                 onToggleRotateScreen();
                               } else {
                                 onSendNav("rotate");
                               }
                             }}
                           >
-                            {isDesktopTarget && onToggleRotateScreen
+                            {useLocalRotate
                               ? t("stage.proRotateScreenAngle", { deg: displayDeg })
                               : t("stage.proRotate90")}
                           </Button>
@@ -5433,6 +5533,39 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             {t("stage.proWakeScreen")}
                           </Button>
                         </div>
+
+                        {stagePrefs.customRemoteCombos.length > 0 && (
+                          <div className="kr-pro-custom-combo-section">
+                            <div className="kr-pro-custom-combo-head">
+                              {t("kuku.customCombosSectionTitle")}
+                            </div>
+                            <div className="kr-pro-custom-combo-row">
+                              {stagePrefs.customRemoteCombos.map((item) => {
+                                const formattedCombo = formatRemoteComboForDisplay(
+                                  item.combo,
+                                  isMacTarget
+                                );
+                                const chipLabel = (item.label || formattedCombo).trim();
+                                return (
+                                  <Button
+                                    variant="outline"
+                                    size="xs"
+                                    key={item.id}
+                                    type="button"
+                                    className="kr-pro-chip-btn kr-pro-custom-combo-chip"
+                                    title={formattedCombo}
+                                    onClick={() => {
+                                      onSendKeyCombo?.(item.combo);
+                                      setOpenMenu("none");
+                                    }}
+                                  >
+                                    {chipLabel}
+                                  </Button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
 
                         {virtualKeysOpen && (
                           <div className="kr-pro-vkeys-wrap">
@@ -5998,6 +6131,54 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </div>
                       );
                     })()}
+
+                    {activeHost?.connected && (
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: 9,
+                          background: "rgba(255, 255, 255, 0.04)",
+                          border: "1px solid var(--border-subtle)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 6,
+                        }}
+                      >
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          type="button"
+                          className="kr-btn"
+                          style={{
+                            width: "100%",
+                            height: 26,
+                            minHeight: 26,
+                            fontSize: 11,
+                            padding: "0 8px",
+                          }}
+                          disabled={exportingHostLogs}
+                          onClick={() => {
+                            if (exportingHostLogs || !activeHost?.host_id) return;
+                            setExportingHostLogs(true);
+                            void remoteApi
+                              .exportRemoteHostDiagnosticLogsZip(activeHost.host_id, true)
+                              .then((res) => {
+                                onShowToast?.(
+                                  t("stage.exportHostDiagLogsSavedToast", {
+                                    path: res.zip_path || res.file_name,
+                                  })
+                                );
+                              })
+                              .catch((err) => onShowToast?.(localizeRemoteError(err, t)))
+                              .finally(() => setExportingHostLogs(false));
+                          }}
+                        >
+                          {exportingHostLogs
+                            ? t("stage.exportHostDiagLogsBusy")
+                            : t("stage.exportHostDiagLogsBtn")}
+                        </Button>
+                      </div>
+                    )}
                   </TabsContent>
                   {onDisconnectSession && (
                     <Button variant="destructive" size="xs"

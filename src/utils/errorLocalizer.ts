@@ -119,6 +119,15 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (/AGENT_ONLY_UNLOCK_PIN_INVALID|agent_only_unlock_pin_invalid/i.test(raw)) {
     return t("errors.agentOnlyUnlockPinInvalid");
   }
+  if (/remote_diag_export_unsupported|unknown variant.*export_diagnostic_logs/i.test(raw)) {
+    return t("stage.errHostDiagExportUnsupported");
+  }
+  if (/PERM_DIAG_EXPORT_DENIED|SCOPE_DENIED.*desktop_control|scope_denied.*desktop_control/i.test(raw)) {
+    return t("stage.errHostDiagExportDenied");
+  }
+  if (/diag_export_rate_limited/i.test(raw)) {
+    return t("stage.errHostDiagExportRateLimited");
+  }
   if (/AUTH_COOLDOWN|rate_limited|auth_brute_force_locked|rate_limit_exceeded|too many requests|\bhttp 429\b/i.test(raw)) {
     const secs = extractCooldownSeconds(raw);
     return secs != null ? t("errors.authCooldown", { sec: secs }) : t("errors.authCooldownNoSec");
@@ -309,7 +318,7 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (raw.includes("PERM_TERMINAL_DISABLED")) {
     return t("terminal.errTerminalDisabled");
   }
-  if (raw.includes("PERM_MCP_DISABLED")) {
+  if (raw.includes("PERM_MCP_DISABLED") || /MCP_SCOPE_DENIED/i.test(raw)) {
     return t("errors.mcpDisabled");
   }
   if (raw.includes("PERM_PRIVILEGED_PORT_BLOCKED")) {

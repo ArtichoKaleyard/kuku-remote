@@ -120,6 +120,24 @@ await describe("FitOscillationGuard", async () => {
     assert.equal(guard.isTripped(key), false);
   });
 
+  await it("does not trip when allowHiDpi2x is true for 1920x1080 logical request with 3840x2160 physical observation", () => {
+    const guard = new FitOscillationGuard();
+    const key = "mac-4k::display-0";
+
+    guard.recordApplied(key, 1920, 1080, 1_000, true);
+    assert.deepEqual(guard.observeHostResolution(key, 3840, 2160, 2_200), {
+      tripped: false,
+      justTripped: false,
+    });
+
+    guard.recordApplied(key, 1920, 1080, 2_500, true);
+    assert.deepEqual(guard.observeHostResolution(key, 3840, 2160, 3_600), {
+      tripped: false,
+      justTripped: false,
+    });
+    assert.equal(guard.isTripped(key), false);
+  });
+
   await it("trips immediately on fast sub-2.5s stream flips (2560x1440 <-> 1920x1200) without a second recordApplied", () => {
     const guard = new FitOscillationGuard();
     const key = "h2::disp-mobile";

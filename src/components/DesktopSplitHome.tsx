@@ -241,6 +241,9 @@ export interface DesktopSplitHomeProps {
   terminalTargetId?: string | null;
   agentOnlyModeEnabled?: boolean;
   onOpenSecuritySettings?: () => void;
+  appLockEnabled?: boolean;
+  onLockNow?: () => void;
+  onOpenAppLockSetup?: () => void;
 }
 
 type SidebarItem = ActiveWorkbenchDeviceItem;
