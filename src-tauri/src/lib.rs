@@ -11,6 +11,7 @@ pub mod desktop_tray;
 pub mod mcp;
 pub mod pointer_lock;
 pub mod system_key_hook;
+pub mod tray_i18n;
 
 pub use kuku_remote_backend::*;
 pub use kuku_remote::SavedHostBookmark;
@@ -2937,6 +2938,7 @@ pub fn run() {
                 let tun_active = kuku_remote::discovery::is_any_tun_adapter_active();
                 let phys_egress = kuku_remote::discovery::find_primary_physical_egress_v4_if_tun_active();
                 let phys_egress_v6 = kuku_remote::discovery::find_primary_physical_egress_v6_if_tun_active();
+                kuku_remote_backend::desktop_host::log_macos_tcc_boot_diagnostics();
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Info,
                     "net.env",
@@ -3308,20 +3310,15 @@ pub fn run() {
                         &state.data_dir,
                     )
                     .and_then(|r| r.env_preview.locale);
-                    let resolved_lang = ui_prefs
-                        .language
-                        .or(fallback_locale)
-                        .and_then(|s| sanitize_pref_token(&s))
-                        .unwrap_or_else(|| "en-US".to_owned());
+                    let locale = crate::tray_i18n::AppLocale::from_tag(
+                        ui_prefs.language.as_deref().or(fallback_locale.as_deref()),
+                    );
+                    let resolved_lang = locale.code();
                     let resolved_theme = ui_prefs
                         .theme
                         .and_then(|s| sanitize_pref_token(&s))
                         .unwrap_or_else(|| "light".to_owned());
-                    let title = if resolved_lang.to_ascii_lowercase().starts_with("zh") {
-                        "KuKu 远程 · 崩溃诊断与匿名上报".to_owned()
-                    } else {
-                        "KuKu Remote · Crash Guard & Anonymous Report".to_owned()
-                    };
+                    let title = crate::tray_i18n::crash_window_title(locale).to_owned();
                     let url = format!(
                         "index.html?view=crash&lang={resolved_lang}&theme={resolved_theme}"
                     );
@@ -3556,6 +3553,7 @@ pub fn run() {
                         .map(|g| g.clone())
                         .unwrap_or_else(|_| load_ui_preferences(&st.data_dir));
                     boss_key::init(app.handle(), &boot_prefs);
+                    boss_key::init_host_disconnect_hotkey(app.handle().clone());
                 }
             }
             #[cfg(not(mobile))]
@@ -3753,6 +3751,7 @@ pub fn run() {
             commands::get_pending_crash_report,
             cloud_commands::submit_anonymous_crash_report,
             commands::dismiss_pending_crash_report,
+            commands::relaunch_app,
             commands::record_frontend_fatal_error,
             commands::get_diagnostic_log_snapshot,
             commands::record_diagnostic_event,

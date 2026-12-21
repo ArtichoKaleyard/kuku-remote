@@ -243,11 +243,7 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                         .clicked()
                                 {
                                     let email = state.email_input.clone();
-                                    let loc = match lang {
-                                        crate::state::Lang::Zh => "zh-CN",
-                                        crate::state::Lang::En => "en-US",
-                                    }
-                                    .to_owned();
+                                    let loc = lang.code().to_owned();
                                     let cloud = kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned();
                                     let b = Arc::clone(&backend);
                                     state.spawn_backend(async move {
@@ -275,11 +271,7 @@ pub fn render_account_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                         .clicked()
                                 {
                                     let email = state.email_input.clone();
-                                    let loc = match lang {
-                                        crate::state::Lang::Zh => "zh-CN",
-                                        crate::state::Lang::En => "en-US",
-                                    }
-                                    .to_owned();
+                                    let loc = lang.code().to_owned();
                                     let cloud = kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned();
                                     let b = Arc::clone(&backend);
                                     state.spawn_backend(async move {

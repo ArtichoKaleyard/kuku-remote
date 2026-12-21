@@ -458,9 +458,12 @@ export function AvatarPickerModal({
   const [compressedBytes, setCompressedBytes] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
+    const wasOpen = wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!open || wasOpen) return;
     setDraftAvatar(resolveEffectiveAvatar(account, localAvatar));
     setDraftName(account?.display_name || "");
     setCompressedBytes(null);

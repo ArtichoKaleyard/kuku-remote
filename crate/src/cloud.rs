@@ -12160,6 +12160,31 @@ impl CloudMeshHandle {
         self.client_prefs_json.read().ok()?.clone()
     }
 
+    /// Updates the locally cached profile & preferences snapshot after a confirmed HTTP write
+    /// so periodic `sync_account_from_cloud_handle` polls never revert to a stale pre-edit value.
+    pub fn update_cached_profile(
+        &self,
+        display_name: &str,
+        avatar: &str,
+        client_prefs_json: Option<&str>,
+    ) -> u64 {
+        if let Ok(mut g) = self.profile.write() {
+            *g = Some((display_name.to_owned(), avatar.to_owned()));
+        }
+        if let Some(cp) = client_prefs_json
+            && let Ok(mut g) = self.client_prefs_json.write()
+        {
+            *g = if cp.trim().is_empty() {
+                None
+            } else {
+                Some(cp.to_owned())
+            };
+        }
+        self.profile_rev
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1
+    }
+
     pub fn feedback_event_snapshot(&self) -> (u64, Option<serde_json::Value>) {
         let rev = self.feedback_rev.load(std::sync::atomic::Ordering::SeqCst);
         let ev = self.latest_feedback_event.read().ok().and_then(|g| g.clone());

@@ -715,17 +715,67 @@ pub struct LocalAgentHostBackend {
     cached_desktop_caps: Mutex<(u64, bool, bool)>,
 }
 
+fn is_path_strictly_within_dir(candidate: &Path, root: &Path) -> bool {
+    if candidate.as_os_str().is_empty() || root.as_os_str().is_empty() {
+        return false;
+    }
+    let cand_norm = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    let root_norm = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if cand_norm
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+        || root_norm
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    cand_norm == root_norm || cand_norm.starts_with(&root_norm)
+}
+
+fn can_persist_host_security(
+    is_portable: bool,
+    is_read_only: bool,
+    portable_allow_host: bool,
+    host_data_dir: &Path,
+    portable_data_dir: &Path,
+) -> bool {
+    if is_read_only {
+        return false;
+    }
+    if !is_portable {
+        return true;
+    }
+    portable_allow_host && is_path_strictly_within_dir(host_data_dir, portable_data_dir)
+}
+
 fn load_persisted_host_security_and_pin(
     host_data_dir: &Path,
     security_config_file: &Path,
     os_platform: &str,
 ) -> (Option<PersistedHostSecuritySettings>, Option<String>) {
-    let loaded_sec_opt: Option<PersistedHostSecuritySettings> =
-        fs::read_to_string(security_config_file)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok());
-    let Some(mut saved_sec) = loaded_sec_opt else {
-        return (None, None);
+    let raw = match fs::read_to_string(security_config_file) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (None, None),
+        Err(err) => {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "host.security",
+                &format!("failed to read {}: {err}", security_config_file.display()),
+            );
+            return (None, None);
+        }
+    };
+    let mut saved_sec: PersistedHostSecuritySettings = match serde_json::from_str(&raw) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "host.security",
+                &format!("failed to parse {}: {err}", security_config_file.display()),
+            );
+            return (None, None);
+        }
     };
     let norm = normalize_host_filesystem_scope(&saved_sec.filesystem_scope, os_platform);
     // Legacy versions had no UI toggle and silently persisted `user_home`;
@@ -851,7 +901,14 @@ impl LocalAgentHostBackend {
             _ => staging_dir.clone(),
         };
         let security_config_file = host_data_dir.join("host_security.json");
-        let (loaded_sec_opt, decrypted_pin) = if portable_or_ro {
+        let allow_sec_persist = can_persist_host_security(
+            kuku_remote::portable::is_portable_mode(),
+            kuku_remote::portable::is_read_only_portable(),
+            kuku_remote::portable::portable_allow_host_mode(),
+            &host_data_dir,
+            &kuku_remote::portable::resolve_remote_data_dir(),
+        );
+        let (loaded_sec_opt, decrypted_pin) = if !allow_sec_persist {
             (None, None)
         } else {
             load_persisted_host_security_and_pin(
@@ -1591,15 +1648,19 @@ impl LocalAgentHostBackend {
         pin: Option<String>,
         custom_device_name: Option<String>,
     ) {
-        if kuku_remote::portable::is_portable_mode()
-            || kuku_remote::portable::is_read_only_portable()
-        {
-            return;
-        }
         let host_data_dir = self
             .security_config_file
             .parent()
             .unwrap_or(&self.staging_dir);
+        if !can_persist_host_security(
+            kuku_remote::portable::is_portable_mode(),
+            kuku_remote::portable::is_read_only_portable(),
+            kuku_remote::portable::portable_allow_host_mode(),
+            host_data_dir,
+            &kuku_remote::portable::resolve_remote_data_dir(),
+        ) {
+            return;
+        }
         let sealed_pin = pin
             .as_deref()
             .map(str::trim)
@@ -1677,9 +1738,22 @@ impl LocalAgentHostBackend {
             agent_only_mode_enabled: self.agent_only_mode_enabled.load(Ordering::SeqCst),
         };
         if let Ok(json) = serde_json::to_string_pretty(&cfg) {
-            let _ = crate::pin_vault::atomic_write_string(&self.security_config_file, &json);
+            let write_res =
+                crate::pin_vault::atomic_write_string(&self.security_config_file, &json);
+            if let Err(err) = write_res {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "host.security",
+                    &format!(
+                        "failed to persist {}: {err}",
+                        self.security_config_file.display()
+                    ),
+                );
+            }
             #[cfg(target_os = "windows")]
-            if !crate::desktop_host::is_process_elevated() {
+            if !kuku_remote::portable::is_portable_mode()
+                && !crate::desktop_host::is_process_elevated()
+            {
                 let dir = self.host_data_dir.clone();
                 let _ = std::thread::Builder::new()
                     .name("kuku-win-svc-sync-sec".into())
@@ -1693,9 +1767,13 @@ impl LocalAgentHostBackend {
     /// Reloads `host_security.json` and `trusted_controllers.json` from `self.host_data_dir`
     /// into the running host backend using the same load helpers as startup.
     pub fn reload_security_and_trust_from_disk(&self) {
-        if kuku_remote::portable::is_portable_mode()
-            || kuku_remote::portable::is_read_only_portable()
-        {
+        if !can_persist_host_security(
+            kuku_remote::portable::is_portable_mode(),
+            kuku_remote::portable::is_read_only_portable(),
+            kuku_remote::portable::portable_allow_host_mode(),
+            &self.host_data_dir,
+            &kuku_remote::portable::resolve_remote_data_dir(),
+        ) {
             return;
         }
         let (loaded_sec_opt, decrypted_pin) = load_persisted_host_security_and_pin(
@@ -5627,6 +5705,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 *g = None;
             }
         }
+        #[cfg(target_os = "macos")]
+        self.invalidate_desktop_caps_cache();
         desktop_host::wake_capture(self.target_capture_fps.load(Ordering::Relaxed));
         if is_pure_hidpi_toggle
             && applied.logical == (mon.width, mon.height)
@@ -7954,12 +8034,27 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
     }
 
-    fn wake_capture(&self, _target_id: &str, moving_fps: u32) {
+    fn wake_capture(&self, target_id: &str, moving_fps: u32) {
         if self.is_shield_paused() {
             return;
         }
         if self.is_desktop_host() {
-            desktop_host::wake_capture(moving_fps.clamp(15, 144));
+            let fps = moving_fps.clamp(15, 144);
+            #[cfg(target_os = "windows")]
+            {
+                if !desktop_host::wake_capture_for_target(target_id, fps) {
+                    if let Some(mon) = self.resolve_desktop_monitor(target_id) {
+                        let _ = desktop_host::ensure_capture_started(&mon, fps);
+                    } else {
+                        desktop_host::wake_capture(fps);
+                    }
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = target_id;
+                desktop_host::wake_capture(fps);
+            }
         }
     }
 
@@ -14092,5 +14187,36 @@ mod tests {
         assert!(is_host_reboot_in_progress());
         HOST_REBOOT_IN_PROGRESS_UNTIL_MS.store(0, Ordering::Release);
         assert!(!is_host_reboot_in_progress());
+    }
+
+    #[test]
+    fn portable_host_security_persistence_is_strictly_scoped_to_data_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "kuku-portable-sec-guard-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let portable_dir = base.join("portable-data");
+        let nested_dir = portable_dir.join("host-sub");
+        let outside_dir = base.join("outside-host");
+        let _ = fs::create_dir_all(&nested_dir);
+        let _ = fs::create_dir_all(&outside_dir);
+
+        // Non-portable, non-read-only always persists.
+        assert!(can_persist_host_security(false, false, false, &outside_dir, &portable_dir));
+        // Read-only portable never persists.
+        assert!(!can_persist_host_security(true, true, true, &portable_dir, &portable_dir));
+        assert!(!can_persist_host_security(false, true, true, &portable_dir, &portable_dir));
+        // Portable with portable_allow_host_mode = false never persists.
+        assert!(!can_persist_host_security(true, false, false, &portable_dir, &portable_dir));
+        // Portable with portable_allow_host_mode = true allows only portable_dir itself or its descendants.
+        assert!(can_persist_host_security(true, false, true, &portable_dir, &portable_dir));
+        assert!(can_persist_host_security(true, false, true, &nested_dir, &portable_dir));
+        // Rejects paths outside portable_dir or using parent traversal.
+        assert!(!can_persist_host_security(true, false, true, &outside_dir, &portable_dir));
+        let traversal = portable_dir.join("..").join("nonexistent-escape");
+        assert!(!can_persist_host_security(true, false, true, &traversal, &portable_dir));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

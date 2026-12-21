@@ -1274,6 +1274,12 @@ pub struct DesktopPermissionStatus {
     pub wayland_restore_token_saved: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub portal_session_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub macos_bundle_path: Option<String>,
+    #[serde(default)]
+    pub macos_app_translocated: bool,
+    #[serde(default)]
+    pub macos_outside_applications: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1936,6 +1942,225 @@ impl std::io::Write for BoundedVecWriter {
     }
 }
 
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+const CLIPBOARD_PNG_DOWNSCALE_FACTORS: &[f64] = &[0.75, 0.5, 0.35, 0.25];
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn pack_rgb_if_opaque(rgba: &[u8]) -> Option<Vec<u8>> {
+    let pixels = rgba.as_chunks::<4>().0;
+    if pixels.iter().any(|px| px[3] < 255) {
+        return None;
+    }
+    let mut rgb = Vec::with_capacity(pixels.len() * 3);
+    for px in pixels {
+        rgb.extend_from_slice(&px[..3]);
+    }
+    Some(rgb)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn encode_png_bounded(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    color_type: png::ColorType,
+    compression: png::Compression,
+) -> Option<Vec<u8>> {
+    let mut bounded = BoundedVecWriter {
+        buf: Vec::new(),
+        max: kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES,
+    };
+    {
+        let mut enc = png::Encoder::new(&mut bounded, width, height);
+        enc.set_color(color_type);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(compression);
+        enc.set_filter(png::Filter::Adaptive);
+        let mut writer = enc.write_header().ok()?;
+        writer.write_image_data(pixels).ok()?;
+    }
+    Some(bounded.buf)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn downscale_area_u8(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    channels: usize,
+) -> Vec<u8> {
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut dst = vec![0u8; dw * dh * channels];
+    let x_scale = sw as f64 / dw as f64;
+    let y_scale = sh as f64 / dh as f64;
+    let mut acc = [0.0f64; 4];
+
+    for dy in 0..dh {
+        let y0 = dy as f64 * y_scale;
+        let y1 = (dy + 1) as f64 * y_scale;
+        let sy0 = (y0.floor() as usize).min(sh - 1);
+        let sy1 = (y1.ceil() as usize).min(sh);
+        for dx in 0..dw {
+            let x0 = dx as f64 * x_scale;
+            let x1 = (dx + 1) as f64 * x_scale;
+            let sx0 = (x0.floor() as usize).min(sw - 1);
+            let sx1 = (x1.ceil() as usize).min(sw);
+            for v in &mut acc[..channels] {
+                *v = 0.0;
+            }
+            let mut weight_sum = 0.0f64;
+            for sy in sy0..sy1 {
+                let wy = (y1.min((sy + 1) as f64) - y0.max(sy as f64)).max(0.0);
+                let row_off = sy * sw * channels;
+                for sx in sx0..sx1 {
+                    let wx = (x1.min((sx + 1) as f64) - x0.max(sx as f64)).max(0.0);
+                    let w = wx * wy;
+                    let s_off = row_off + sx * channels;
+                    for c in 0..channels {
+                        acc[c] += src[s_off + c] as f64 * w;
+                    }
+                    weight_sum += w;
+                }
+            }
+            let d_off = (dy * dw + dx) * channels;
+            if weight_sum > 0.0 {
+                for c in 0..channels {
+                    dst[d_off + c] = (acc[c] / weight_sum).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+    dst
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn fit_pixels_to_clipboard_png(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    channels: usize,
+) -> Option<Vec<u8>> {
+    let color_type = match channels {
+        3 => png::ColorType::Rgb,
+        4 => png::ColorType::Rgba,
+        _ => return None,
+    };
+    if let Some(buf) =
+        encode_png_bounded(pixels, width, height, color_type, png::Compression::Balanced)
+    {
+        return Some(buf);
+    }
+    if let Some(buf) =
+        encode_png_bounded(pixels, width, height, color_type, png::Compression::High)
+    {
+        return Some(buf);
+    }
+    for &scale in CLIPBOARD_PNG_DOWNSCALE_FACTORS {
+        let nw = ((f64::from(width) * scale).round() as u32).max(1);
+        let nh = ((f64::from(height) * scale).round() as u32).max(1);
+        if nw == width && nh == height {
+            continue;
+        }
+        let scaled = downscale_area_u8(pixels, width, height, nw, nh, channels);
+        if let Some(buf) =
+            encode_png_bounded(&scaled, nw, nh, color_type, png::Compression::Balanced)
+        {
+            return Some(buf);
+        }
+        if let Some(buf) = encode_png_bounded(&scaled, nw, nh, color_type, png::Compression::High) {
+            return Some(buf);
+        }
+    }
+    None
+}
+
+/// Ensures a raw clipboard PNG buffer is a valid PNG fitting within
+/// `kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES` (4 MiB). Opaque RGBA PNGs are
+/// stripped to RGB, recompressed with `Default`/`Best` + `Adaptive` filtering,
+/// and progressively area-downscaled if still oversized.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn fit_clipboard_png_bytes(raw_png: Vec<u8>) -> Option<Vec<u8>> {
+    if raw_png.len() < CLIPBOARD_PNG_MAGIC.len() || raw_png[..8] != CLIPBOARD_PNG_MAGIC {
+        return None;
+    }
+    if raw_png.len() <= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES {
+        return Some(raw_png);
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(&raw_png));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    let width = info.width;
+    let height = info.height;
+    if width == 0
+        || height == 0
+        || width > 8192
+        || height > 8192
+        || u64::from(width) * u64::from(height) > 16_777_216
+    {
+        return None;
+    }
+    let buf_len = reader.output_buffer_size()?;
+    if buf_len > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut decoded = vec![0u8; buf_len];
+    let out_info = reader.next_frame(&mut decoded).ok()?;
+    let src = &decoded[..out_info.buffer_size()];
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    match out_info.color_type {
+        png::ColorType::Rgb => {
+            if src.len() < pixel_count.checked_mul(3)? {
+                return None;
+            }
+            fit_pixels_to_clipboard_png(&src[..pixel_count * 3], width, height, 3)
+        }
+        png::ColorType::Rgba => {
+            let needed = pixel_count.checked_mul(4)?;
+            if src.len() < needed {
+                return None;
+            }
+            let rgba = &src[..needed];
+            if let Some(rgb) = pack_rgb_if_opaque(rgba) {
+                fit_pixels_to_clipboard_png(&rgb, width, height, 3)
+            } else {
+                fit_pixels_to_clipboard_png(rgba, width, height, 4)
+            }
+        }
+        png::ColorType::Grayscale => {
+            if src.len() < pixel_count {
+                return None;
+            }
+            let mut rgb = Vec::with_capacity(pixel_count * 3);
+            for &g in &src[..pixel_count] {
+                rgb.extend_from_slice(&[g, g, g]);
+            }
+            fit_pixels_to_clipboard_png(&rgb, width, height, 3)
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let needed = pixel_count.checked_mul(2)?;
+            if src.len() < needed {
+                return None;
+            }
+            let mut rgba = Vec::with_capacity(pixel_count * 4);
+            for px in src[..needed].as_chunks::<2>().0 {
+                rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+            if let Some(rgb) = pack_rgb_if_opaque(&rgba) {
+                fit_pixels_to_clipboard_png(&rgb, width, height, 3)
+            } else {
+                fit_pixels_to_clipboard_png(&rgba, width, height, 4)
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Converts a Windows `CF_DIB` / `CF_DIBV5` memory block (`BITMAPINFOHEADER` / `V4` / `V5`)
 /// into a compact lossless PNG (`<= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES`).
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -2069,19 +2294,11 @@ pub fn dib_to_png_bytes(dib: &[u8]) -> Option<Vec<u8>> {
         }
     }
 
-    let mut bounded = BoundedVecWriter {
-        buf: Vec::new(),
-        max: kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES,
-    };
-    {
-        let mut enc = png::Encoder::new(&mut bounded, width, height);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(png::Compression::Fast);
-        let mut writer = enc.write_header().ok()?;
-        writer.write_image_data(&rgba).ok()?;
+    if let Some(rgb) = pack_rgb_if_opaque(&rgba) {
+        fit_pixels_to_clipboard_png(&rgb, width, height, 3)
+    } else {
+        fit_pixels_to_clipboard_png(&rgba, width, height, 4)
     }
-    Some(bounded.buf)
 }
 
 /// Decodes a validated PNG payload (`<= MAX_CLIPBOARD_IMAGE_PNG_BYTES`) into a bottom-up 32bpp
@@ -2530,6 +2747,21 @@ pub use platform::{
     write_local_clipboard_image,
 };
 
+/// Wakes a specific capture target (`target_id`) on Windows when its worker is still warm, or
+/// wakes the platform capture loop unconditionally on non-Windows targets.
+pub fn wake_capture_for_target(target_id: &str, wake_fps: u32) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        platform::wake_capture_for_target(target_id, wake_fps)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = target_id;
+        wake_capture(wake_fps);
+        true
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub use self::platform::{
     activate_app_foreground, clear_local_event_suppression, has_any_active_capture_stream,
@@ -2544,6 +2776,55 @@ pub fn request_screen_capture_tcc_once() {
     #[cfg(target_os = "macos")]
     {
         platform::request_screen_capture_tcc_once();
+    }
+}
+
+/// Logs macOS bundle location, TCC preflight state, and codesign summary on a background thread;
+/// no-op on non-macOS platforms.
+pub fn log_macos_tcc_boot_diagnostics() {
+    #[cfg(target_os = "macos")]
+    {
+        platform::log_macos_tcc_boot_diagnostics();
+    }
+}
+
+/// Explicitly resets macOS ScreenCapture & Accessibility TCC grants for `com.kukuvm.remote`,
+/// clears cached probe state, re-prompts, and opens System Settings.
+/// Must ONLY be called after an explicit user click (`macos_tcc_reset`).
+pub fn reset_macos_tcc_permissions() -> Result<DesktopPermissionStatus, String> {
+    #[cfg(target_os = "macos")]
+    {
+        platform::reset_macos_tcc_permissions()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("unsupported platform".to_owned())
+    }
+}
+
+/// Registers the macOS Carbon global disconnect hotkey slot (`id = 2`, distinct from Boss Key
+/// `id = 1`, works without Accessibility permission); returns `false` on non-macOS platforms.
+pub fn register_macos_disconnect_hotkey(
+    keycode: u32,
+    mods: u32,
+    cb: extern "C" fn(),
+) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        platform::register_disconnect_hotkey(keycode, mods, cb)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (keycode, mods, cb);
+        false
+    }
+}
+
+/// Unregisters the macOS Carbon global disconnect hotkey slot (`id = 2`); no-op on non-macOS.
+pub fn unregister_macos_disconnect_hotkey() {
+    #[cfg(target_os = "macos")]
+    {
+        platform::unregister_disconnect_hotkey();
     }
 }
 
@@ -4087,7 +4368,8 @@ mod tests {
         let mut reader = dec.read_info().unwrap();
         let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
         let info = reader.next_frame(&mut buf).unwrap();
-        assert_eq!(&buf[..info.buffer_size()], &[0, 255, 0, 255]);
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+        assert_eq!(&buf[..info.buffer_size()], &[0, 255, 0]);
 
         // 2) Excessive biClrUsed (> 256) must be rejected cleanly instead of shifting offsets:
         let mut bad_clr = vec![0u8; 40 + 4];
@@ -4116,6 +4398,140 @@ mod tests {
         assert!(is_valid_png_bytes(&bomb_png));
         let err = png_to_dib_bytes(&bomb_png).unwrap_err();
         assert!(err.contains("CLIPBOARD_IMAGE_TOO_MANY_PIXELS"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn dib_to_png_encodes_opaque_as_rgb_and_preserves_transparent_rgba() {
+        let w = 64u32;
+        let h = 64u32;
+        let pixel_bytes = (w * h * 4) as usize;
+
+        // 1. Opaque noisy 32bpp DIB (all alpha = 255) -> ColorType::Rgb and smaller than RGBA PNG
+        let mut dib_opaque = vec![0u8; 40 + pixel_bytes];
+        dib_opaque[0..4].copy_from_slice(&40u32.to_le_bytes());
+        dib_opaque[4..8].copy_from_slice(&(w as i32).to_le_bytes());
+        dib_opaque[8..12].copy_from_slice(&(-(h as i32)).to_le_bytes());
+        dib_opaque[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib_opaque[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib_opaque[16..20].copy_from_slice(&0u32.to_le_bytes());
+        dib_opaque[20..24].copy_from_slice(&(pixel_bytes as u32).to_le_bytes());
+
+        let mut rgba_ref = vec![0u8; pixel_bytes];
+        let mut seed = 0x1234_5678u32;
+        for i in 0..(w * h) as usize {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let r = (seed >> 24) as u8;
+            let g = (seed >> 16) as u8;
+            let b = (seed >> 8) as u8;
+            let off = i * 4;
+            dib_opaque[40 + off] = b;
+            dib_opaque[40 + off + 1] = g;
+            dib_opaque[40 + off + 2] = r;
+            dib_opaque[40 + off + 3] = 255;
+            rgba_ref[off] = r;
+            rgba_ref[off + 1] = g;
+            rgba_ref[off + 2] = b;
+            rgba_ref[off + 3] = 255;
+        }
+
+        let opaque_png = dib_to_png_bytes(&dib_opaque).expect("opaque DIB must encode");
+        assert!(is_valid_png_bytes(&opaque_png));
+        let rgba_baseline = encode_png_bounded(
+            &rgba_ref,
+            w,
+            h,
+            png::ColorType::Rgba,
+            png::Compression::Balanced,
+        )
+        .expect("RGBA baseline must encode");
+        assert!(
+            opaque_png.len() < rgba_baseline.len(),
+            "RGB PNG ({}) should be smaller than RGBA PNG ({})",
+            opaque_png.len(),
+            rgba_baseline.len()
+        );
+        let dec = png::Decoder::new(std::io::Cursor::new(&opaque_png));
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+        assert_eq!(info.width, w);
+        assert_eq!(info.height, h);
+        assert_eq!(&buf[..3], &rgba_ref[..3]);
+
+        // 2. Transparent 32bpp BITMAPV5HEADER with BI_BITFIELDS -> preserves ColorType::Rgba
+        let mut dib_trans = vec![0u8; 124 + pixel_bytes];
+        dib_trans[0..4].copy_from_slice(&124u32.to_le_bytes());
+        dib_trans[4..8].copy_from_slice(&(w as i32).to_le_bytes());
+        dib_trans[8..12].copy_from_slice(&(-(h as i32)).to_le_bytes());
+        dib_trans[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib_trans[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib_trans[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        dib_trans[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        dib_trans[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+        dib_trans[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+        dib_trans[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+        for i in 0..(w * h) as usize {
+            let off = 124 + i * 4;
+            let a = if i == 0 { 128u8 } else { 255u8 };
+            dib_trans[off..off + 4].copy_from_slice(&[10, 20, 30, a]);
+        }
+
+        let trans_png = dib_to_png_bytes(&dib_trans).expect("transparent DIB must encode");
+        assert!(is_valid_png_bytes(&trans_png));
+        let dec = png::Decoder::new(std::io::Cursor::new(&trans_png));
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Rgba);
+        assert_eq!(&buf[..4], &[30, 20, 10, 128]);
+    }
+
+    #[test]
+    fn fit_clipboard_png_bytes_compresses_and_downscales_oversized_png() {
+        // Invalid header rejected
+        assert!(fit_clipboard_png_bytes(b"not-a-png".to_vec()).is_none());
+
+        // Oversized (> 4 MiB) opaque RGBA noisy PNG -> re-encoded as RGB and downscaled to <= 4 MiB
+        let w = 1280u32;
+        let h = 1152u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        let mut seed = 0xDEAD_BEEFu32;
+        for px in rgba.as_chunks_mut::<4>().0 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let s2 = seed.rotate_left(13).wrapping_mul(2246822519);
+            px[0] = (seed >> 24) as u8;
+            px[1] = (seed >> 16) as u8;
+            px[2] = (s2 >> 24) as u8;
+            px[3] = 255;
+        }
+        let mut oversized_png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut oversized_png, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(png::Compression::Fast);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&rgba).unwrap();
+        }
+        assert!(
+            oversized_png.len() > kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES,
+            "expected test PNG > 4 MiB, got {} bytes",
+            oversized_png.len()
+        );
+
+        let fitted =
+            fit_clipboard_png_bytes(oversized_png).expect("oversized PNG must fit <= 4 MiB");
+        assert!(fitted.len() <= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES);
+        assert!(is_valid_png_bytes(&fitted));
+
+        let dec = png::Decoder::new(std::io::Cursor::new(&fitted));
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+        assert!(info.width > 0 && info.height > 0);
+        assert!(info.width <= w && info.height <= h);
     }
 
     #[test]

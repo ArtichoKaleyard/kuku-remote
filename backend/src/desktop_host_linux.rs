@@ -2586,6 +2586,9 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
             input_backend: Some("linux_uinput".to_owned()),
             wayland_restore_token_saved: None,
             portal_session_active: None,
+            macos_bundle_path: None,
+            macos_app_translocated: false,
+            macos_outside_applications: false,
         };
     }
 
@@ -2731,6 +2734,9 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
         input_backend,
         wayland_restore_token_saved: tok_saved,
         portal_session_active: if wayland { Some(portal_active) } else { None },
+        macos_bundle_path: None,
+        macos_app_translocated: false,
+        macos_outside_applications: false,
     }
 }
 
@@ -2807,6 +2813,9 @@ pub fn permission_status() -> DesktopPermissionStatus {
             input_backend: None,
             wayland_restore_token_saved: None,
             portal_session_active: None,
+            macos_bundle_path: None,
+            macos_app_translocated: false,
+            macos_outside_applications: false,
         }
     }
 }
@@ -3645,6 +3654,8 @@ fn linux_capture_worker_loop() {
     let mut has_emitted_seed = false;
     let mut active_mon_key: (String, u32, u32, i32, i32) = (String::new(), 0, 0, 0, 0);
     let mut last_lock_probe_at: Option<Instant> = None;
+    let mut last_prelogin_drm_warn_at: Option<Instant> = None;
+    let mut last_lock_drm_fallback_warn_at: Option<Instant> = None;
     let mut cached_session_locked = false;
     ensure_linux_lockscreen_watcher();
 
@@ -3710,6 +3721,7 @@ fn linux_capture_worker_loop() {
 
         let tick_start = Instant::now();
         let mut captured_dims: Option<(u32, u32)> = None;
+        let mut tried_helper_drm = false;
         let mut portal_arc_frame: Option<(u32, u32, std::sync::Arc<Vec<u8>>)> = None;
         let mut portal_unchanged = false;
         let mut already_scaled = false;
@@ -3749,12 +3761,30 @@ fn linux_capture_worker_loop() {
                 captured_dims = Some(d);
                 already_scaled = true;
                 ACTIVE_CAPTURE_USING_DRM.store(true, Ordering::Release);
+            } else if last_prelogin_drm_warn_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+            {
+                last_prelogin_drm_warn_at = Some(Instant::now());
+                let drm_status = crate::linux::drm_capture::probe_drm_kms_status();
+                let egl_in_cooldown = crate::linux::egl_detile::is_egl_detile_in_cooldown();
+                tracing::warn!(
+                    monitor_id = %mon.id,
+                    cards_found = drm_status.cards_found,
+                    active_crtcs = drm_status.active_crtcs,
+                    cap_sys_admin_ok = drm_status.cap_sys_admin_ok,
+                    egl_detile_available = drm_status.egl_detile_available,
+                    egl_detile_cooldown = egl_in_cooldown,
+                    nvidia_detected = drm_status.nvidia_detected,
+                    nvidia_modeset_ok = drm_status.nvidia_modeset_ok,
+                    "[video.prelogin_drm] capture_drm_monitor_into returned None"
+                );
             }
         } else if (prefer_drm || session_locked)
             && crate::linux::helper_ipc::is_helper_connected_or_available()
         {
             x11_sess = None;
             x11_multi_sessions.clear();
+            tried_helper_drm = true;
             if let Some(d) = crate::linux::helper_ipc::helper_capture_drm_into(
                 &mon,
                 max_short,
@@ -3766,8 +3796,20 @@ fn linux_capture_worker_loop() {
                 if !ACTIVE_CAPTURE_USING_DRM.swap(true, Ordering::AcqRel) {
                     invalidate_monitor_cache();
                 }
+            } else if session_locked
+                && wayland_sess
+                && last_lock_drm_fallback_warn_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+            {
+                last_lock_drm_fallback_warn_at = Some(Instant::now());
+                tracing::warn!(
+                    monitor_id = %mon.id,
+                    "[video.linux] helper_capture_drm_into returned None while Wayland session is locked; falling back to PipeWire capture"
+                );
             }
-        } else if wayland_sess {
+        }
+
+        if !prelogin_mode && captured_dims.is_none() && wayland_sess {
             x11_sess = None;
             x11_multi_sessions.clear();
             match crate::linux::pipewire_capture::capture_portal_monitor_arc(
@@ -3793,7 +3835,8 @@ fn linux_capture_worker_loop() {
                     }
                 }
                 None => {
-                    if crate::linux::helper_ipc::is_helper_connected_or_available()
+                    if !tried_helper_drm
+                        && crate::linux::helper_ipc::is_helper_connected_or_available()
                         && let Some(d) = crate::linux::helper_ipc::helper_capture_drm_into(
                             &mon,
                             max_short,
@@ -8061,7 +8104,7 @@ pub fn write_local_clipboard_image(png_bytes: &[u8]) -> Result<u64, String> {
                 bin,
                 args,
                 png_bytes,
-                Duration::from_millis(900),
+                Duration::from_millis(3000),
             ) {
                 let fp = format!("image:{}", super::sha256_hex_bytes(png_bytes));
                 return Ok(bump_or_read_linux_clip_seq(&fp, true).0);

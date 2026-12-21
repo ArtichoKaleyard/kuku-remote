@@ -4,8 +4,21 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { reportHotUiBootFailure } from "../api/remote";
 import { logDiag } from "../utils/diagLogger";
-import enMessages from "../i18n/locales/en-US.json";
-import zhMessages from "../i18n/locales/zh-CN.json";
+import { translateDirect } from "../i18n";
+
+function readBoundaryLanguage(): string {
+  if (typeof window === "undefined") return "en";
+  try {
+    return (
+      window.localStorage.getItem("kuku_remote_ui_language") ||
+      window.localStorage.getItem("kuku_remote_lang") ||
+      navigator.language ||
+      "en"
+    );
+  } catch {
+    return typeof navigator !== "undefined" && navigator.language ? navigator.language : "en";
+  }
+}
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -56,20 +69,15 @@ export class ErrorBoundary extends React.Component<
 
   override render() {
     if (this.state.hasError) {
-      const lang =
-        (typeof window !== "undefined" &&
-          (window.localStorage.getItem("kuku_remote_lang") || navigator.language)) ||
-        "en";
-      const isZh = lang.toLowerCase().startsWith("zh");
-      const dict = isZh ? zhMessages : enMessages;
+      const lang = readBoundaryLanguage();
       return (
         <main className="grid h-full min-h-0 w-full place-items-center overflow-auto bg-background p-5 text-foreground">
           <Card role="alert" className="flex w-full max-w-md flex-col items-start gap-4 p-6">
             <CircleAlert className="size-5 text-destructive" aria-hidden="true" />
-            <h2 className="text-base font-semibold">{dict.app.errorTitle}</h2>
+            <h2 className="text-base font-semibold">{translateDirect(lang, "app.errorTitle")}</h2>
             <p className="w-full break-words text-sm leading-6 text-muted-foreground">{this.state.message}</p>
             <Button type="button" onClick={() => window.location.reload()}>
-              <RotateCw aria-hidden="true" />{dict.app.errorReloadBtn}
+              <RotateCw aria-hidden="true" />{translateDirect(lang, "app.errorReloadBtn")}
             </Button>
           </Card>
         </main>
@@ -117,17 +125,12 @@ export class PanelErrorBoundary extends React.Component<
 
   override render() {
     if (this.state.hasError) {
-      const lang =
-        (typeof window !== "undefined" &&
-          (window.localStorage.getItem("kuku_remote_lang") || navigator.language)) ||
-        "en";
-      const isZh = lang.toLowerCase().startsWith("zh");
-      const dict = isZh ? zhMessages : enMessages;
+      const lang = readBoundaryLanguage();
       return (
         <Card role="alert" className="m-3 flex flex-col items-start gap-3 p-4">
           <div className="flex items-center gap-2 text-sm font-semibold text-destructive">
             <CircleAlert className="size-4 shrink-0" aria-hidden="true" />
-            <span>{this.props.title ?? dict.app.panelErrorTitle}</span>
+            <span>{this.props.title ?? translateDirect(lang, "app.panelErrorTitle")}</span>
           </div>
           <p className="w-full break-words text-xs leading-5 text-muted-foreground">
             {this.state.message}
@@ -142,7 +145,7 @@ export class PanelErrorBoundary extends React.Component<
             }}
           >
             <RotateCw className="size-3.5" aria-hidden="true" />
-            {this.props.resetLabel ?? dict.app.panelErrorResetBtn}
+            {this.props.resetLabel ?? translateDirect(lang, "app.panelErrorResetBtn")}
           </Button>
         </Card>
       );

@@ -116,7 +116,20 @@ fn sync_account_from_cloud_handle_parts(
         return None;
     }
     let mut changed = false;
-    if let Some((_, disp_name, avatar)) = latest_prof {
+    let last_rev = state
+        .cloud
+        .last_synced_profile_rev
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let prof_is_newer = latest_prof
+        .as_ref()
+        .is_some_and(|(rev, _, _)| *rev > last_rev);
+    if let Some((rev, disp_name, avatar)) = latest_prof
+        && rev > last_rev
+    {
+        state
+            .cloud
+            .last_synced_profile_rev
+            .fetch_max(rev, std::sync::atomic::Ordering::SeqCst);
         let next_name = disp_name.trim().to_owned();
         if !next_name.is_empty() && updated.display_name.as_deref() != Some(next_name.as_str()) {
             updated.display_name = Some(next_name);
@@ -132,7 +145,8 @@ fn sync_account_from_cloud_handle_parts(
             changed = true;
         }
     }
-    if let Some(cp) = latest_prefs.filter(|s| !s.is_empty())
+    if prof_is_newer
+        && let Some(cp) = latest_prefs.filter(|s| !s.is_empty())
         && updated.client_prefs_json.as_deref() != Some(cp.as_str())
     {
         updated.client_prefs_json = Some(cp);
@@ -483,6 +497,8 @@ async fn sign_in_pioneer_account_inner(
             state
                 .agent_backend
                 .set_bound_user_id(Some(res.lease.user_id.clone()));
+            #[cfg(not(mobile))]
+            maybe_auto_restore_hosting_after_login(state, "trusted");
             if !state.agent_backend.is_shield_paused() {
                 if state.agent_backend.krp_port() == 0 {
                     state
@@ -624,6 +640,10 @@ async fn sign_in_pioneer_account_inner(
     if let Ok(mut g) = state.account.write() {
         *g = session.clone();
     }
+    #[cfg(all(feature = "role-agent", not(mobile)))]
+    if !state.agent_backend.is_shield_paused() {
+        reconfigure_private_cloud_standby(state);
+    }
     apply_effective_cloud_base_url(state);
     persist_account_respecting_trust_mode(&state.data_dir, &session);
     if kuku_remote::trusted_cloud_authority_pubkey().is_none()
@@ -637,6 +657,25 @@ async fn sign_in_pioneer_account_inner(
         });
     }
     Ok(session)
+}
+
+#[cfg(all(feature = "cloud", feature = "role-agent", not(mobile)))]
+fn maybe_auto_restore_hosting_after_login(state: &RemoteAppState, trust_mode: &str) {
+    if !kuku_remote::portable::portable_allow_host_mode()
+        || matches!(trust_mode, "temporary" | "piv_portable")
+    {
+        return;
+    }
+    if state.agent_backend.should_auto_restore_hosting()
+        && (state.agent_backend.is_shield_paused() || state.agent_backend.krp_port() == 0)
+        && let Err(err) = resume_agent_hosting_core(state, false)
+    {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "host.restore",
+            &format!("post-login auto-restore hosting skipped/failed: {err}"),
+        );
+    }
 }
 
 #[cfg(feature = "cloud")]
@@ -701,6 +740,8 @@ pub fn activate_logged_in_session(
             state
                 .agent_backend
                 .set_bound_user_id(Some(res.lease.user_id.clone()));
+            #[cfg(not(mobile))]
+            maybe_auto_restore_hosting_after_login(state, &tm_str);
             if !state.agent_backend.is_shield_paused() {
                 if state.agent_backend.krp_port() == 0 {
                     state
@@ -807,12 +848,19 @@ pub fn activate_logged_in_session(
     if let Ok(mut g) = state.account.write() {
         *g = session.clone();
     }
+    #[cfg(all(feature = "role-agent", not(mobile)))]
+    if !state.agent_backend.is_shield_paused() {
+        reconfigure_private_cloud_standby(state);
+    }
     apply_effective_cloud_base_url(state);
     persist_account_respecting_trust_mode(&state.data_dir, &session);
     session
 }
 
 pub fn force_sign_out_state(state: &RemoteAppState, reason: &str) -> AccountSessionView {
+    state
+        .startup_handoff_armed
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     state.shutdown_cloud();
     if let Ok(mut ch) = state.mobile_host_antifraud_challenge.lock() {
         *ch = None;
@@ -1418,6 +1466,11 @@ async fn refresh_cloud_policy_inner(
     if let Ok(mut g) = state.account.write() {
         *g = updated.clone();
     }
+    state.cloud.record_local_profile_update(
+        updated.display_name.as_deref().unwrap_or(""),
+        updated.avatar.as_deref().unwrap_or(""),
+        updated.client_prefs_json.as_deref(),
+    );
     let is_ephemeral = updated.trust_mode == "temporary"
         || updated.trust_mode == "piv_portable"
         || kuku_remote::portable::is_portable_mode();
@@ -3101,6 +3154,11 @@ pub async fn update_account_client_prefs_json(
     if let Ok(mut g) = state.account.write() {
         *g = updated.clone();
     }
+    state.cloud.record_local_profile_update(
+        updated.display_name.as_deref().unwrap_or(""),
+        updated.avatar.as_deref().unwrap_or(""),
+        updated.client_prefs_json.as_deref(),
+    );
     persist_account_respecting_trust_mode(&state.data_dir, &updated);
     Ok(get_account_session(state))
 }
@@ -4302,17 +4360,42 @@ pub fn try_auto_restore_agent_hosting(state: &RemoteAppState) {
         let handoff_armed = state
             .startup_handoff_armed
             .load(std::sync::atomic::Ordering::SeqCst);
+        let status_before = state.agent_backend.status_view();
         let should_restore = handoff_armed || state.agent_backend.should_auto_restore_hosting();
-        if should_restore
-            && (state.agent_backend.is_shield_paused() || state.agent_backend.krp_port() == 0)
-            && let Err(err) = resume_agent_hosting_inner(state)
-        {
-            kuku_proto::record_diag(
-                kuku_proto::DiagLevel::Warn,
-                "host.restore",
-                &format!("auto-restore hosting skipped/failed: {err}"),
-            );
+        let paused_before = status_before.shield_paused;
+        let port_before = status_before.krp_port;
+        let outcome = if !should_restore {
+            "skipped"
+        } else if !paused_before && port_before != 0 {
+            "already_active"
+        } else {
+            match resume_agent_hosting_inner(state) {
+                Ok(_) => "restored",
+                Err(err) => {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "host.restore",
+                        &format!("auto-restore hosting skipped/failed: {err}"),
+                    );
+                    "skipped"
+                }
+            }
+        };
+        if matches!(outcome, "restored" | "already_active") {
+            state
+                .startup_handoff_armed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
         }
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "host.restore",
+            &format!(
+                "handoff_armed={handoff_armed} remember_hosting_state={} hosting_remembered={} allow_remote_terminal={} paused={paused_before} port={port_before} outcome={outcome}",
+                status_before.remember_hosting_state,
+                status_before.hosting_remembered,
+                status_before.allow_remote_terminal,
+            ),
+        );
     }
     #[cfg(feature = "cloud")]
     {
@@ -4375,6 +4458,9 @@ pub fn stop_all_agent_sessions_inner(
     state: &RemoteAppState,
     reason: &str,
 ) -> AgentHostStatusView {
+    state
+        .startup_handoff_armed
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     state.shutdown_cloud();
     if let Ok(mut sh) = state.standby_sh_shutdown.lock()
         && let Some(prev) = sh.take() {
@@ -4608,6 +4694,13 @@ pub fn disconnect_active_agent_sessions_inner(
 pub fn resume_agent_hosting_inner(
     state: &RemoteAppState,
 ) -> Result<AgentHostStatusView, String> {
+    resume_agent_hosting_core(state, true)
+}
+
+fn resume_agent_hosting_core(
+    state: &RemoteAppState,
+    sync_transports: bool,
+) -> Result<AgentHostStatusView, String> {
     if !kuku_remote::portable::portable_allow_host_mode() {
         return Err(
             "便携模式下默认禁止开启宿主机被控端 (portable_allow_host_mode = false)".into(),
@@ -4615,7 +4708,7 @@ pub fn resume_agent_hosting_inner(
     }
     #[cfg(not(feature = "role-agent"))]
     {
-        let _ = state;
+        let _ = (state, sync_transports);
         Err("agent host role is not enabled in this edition".into())
     }
     #[cfg(all(
@@ -4650,13 +4743,15 @@ pub fn resume_agent_hosting_inner(
             state.agent_backend.set_bound_user_id(Some(uid));
         } else {
             let has_sh_relay = resolve_preferred_self_hosted_relay(state, None).is_some();
-            let has_account_uid = state
-                .account
-                .read()
-                .ok()
-                .and_then(|a| a.lease.as_ref().map(|l| l.user_id.clone()));
-            if let Some(uid) = has_account_uid {
-                state.agent_backend.set_bound_user_id(Some(uid));
+            if sync_transports {
+                let has_account_uid = state
+                    .account
+                    .read()
+                    .ok()
+                    .and_then(|a| a.lease.as_ref().map(|l| l.user_id.clone()));
+                if let Some(uid) = has_account_uid {
+                    state.agent_backend.set_bound_user_id(Some(uid));
+                }
             }
             if state.agent_backend.bound_account_user_id().is_none()
                 && !state.agent_backend.has_any_active_verification()
@@ -4665,16 +4760,21 @@ pub fn resume_agent_hosting_inner(
                 return Err("请先登录账号，或开启安全码 / 5分钟安全令牌 / 手动接收申请".into());
             }
         }
-        let _port = state
+        let port = state
             .agent_backend
             .start_lan_listener(state.agent_backend.preferred_krp_port());
+        if port == 0 {
+            return Err("failed to bind KRP host listener port".into());
+        }
         if state.agent_backend.status_view().remember_hosting_state {
             state.agent_backend.mark_hosting_remembered(true);
         } else {
             state.agent_backend.notify_guard_ui_changed();
         }
-        reconfigure_private_cloud_standby(state);
-        sync_cloud_mesh_registration_inner(state);
+        if sync_transports {
+            reconfigure_private_cloud_standby(state);
+            sync_cloud_mesh_registration_inner(state);
+        }
         Ok(state.agent_backend.status_view())
     }
     #[cfg(all(
@@ -4688,7 +4788,7 @@ pub fn resume_agent_hosting_inner(
         ))
     ))]
     {
-        let _ = state;
+        let _ = (state, sync_transports);
         Err("agent host role is only active on Android, iOS, macOS, and Windows devices".into())
     }
 }
@@ -9171,5 +9271,154 @@ mod tests {
         );
         let entry_count = u16::from_le_bytes(zip[zip.len() - 12..zip.len() - 10].try_into().unwrap());
         assert_eq!(entry_count, 2);
+    }
+
+    #[cfg(all(feature = "cloud", feature = "role-agent", not(mobile)))]
+    #[tokio::test]
+    async fn maybe_auto_restore_hosting_after_login_respects_trust_mode_and_remembered_flag() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-auto-restore-test-{}-{}",
+            std::process::id(),
+            kuku_remote::now_epoch_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        state.agent_backend.set_bound_user_id(Some("usr-restore-1".into()));
+        // Enable remote terminal so headless/CI macOS passes desktop_terminal_ready without TCC.
+        state.agent_backend.set_terminal_and_mcp_options(
+            Some(true),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        state
+            .agent_backend
+            .set_host_preferences(Some(true), None, None);
+
+        // 1) `hosting_remembered == false` -> must NOT restore.
+        state.agent_backend.mark_hosting_remembered(false);
+        state.agent_backend.emergency_stop("test_pause_unremembered");
+        assert!(state.agent_backend.is_shield_paused());
+        super::maybe_auto_restore_hosting_after_login(&state, "trusted");
+        assert!(state.agent_backend.is_shield_paused());
+        assert_eq!(state.agent_backend.krp_port(), 0);
+
+        // 2) `hosting_remembered == true`, but `trust_mode == "temporary"` -> must NOT restore.
+        state.agent_backend.mark_hosting_remembered(true);
+        assert!(state.agent_backend.should_auto_restore_hosting());
+        assert!(state.agent_backend.is_shield_paused());
+        super::maybe_auto_restore_hosting_after_login(&state, "temporary");
+        assert!(state.agent_backend.is_shield_paused());
+        assert_eq!(state.agent_backend.krp_port(), 0);
+
+        // 2b) `trust_mode == "piv_portable"` -> must NOT restore.
+        super::maybe_auto_restore_hosting_after_login(&state, "piv_portable");
+        assert!(state.agent_backend.is_shield_paused());
+        assert_eq!(state.agent_backend.krp_port(), 0);
+
+        // 3) `hosting_remembered == true` and `trust_mode == "trusted"` -> restores hosting,
+        // binds KRP port, and preserves `bound_account_user_id` even while `state.account` is signed out.
+        use kuku_remote::RemoteHostBackend;
+        assert!(!state.account.read().unwrap().signed_in);
+        super::maybe_auto_restore_hosting_after_login(&state, "trusted");
+        assert!(!state.agent_backend.is_shield_paused());
+        assert_ne!(state.agent_backend.krp_port(), 0);
+        assert_eq!(
+            state.agent_backend.bound_account_user_id().as_deref(),
+            Some("usr-restore-1")
+        );
+
+        state.agent_backend.emergency_stop("test_cleanup");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn sync_account_from_cloud_handle_respects_profile_rev_and_never_reverts_local_edit() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku_test_prof_rev_{}_{}",
+            std::process::id(),
+            kuku_remote::now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = crate::RemoteAppState::with_data_dir(dir.clone());
+        let policy = kuku_proto::EntitlementPolicy::default();
+        if let Ok(mut g) = state.account.write() {
+            g.signed_in = true;
+            g.display_name = Some("OldName".to_owned());
+            g.avatar = Some("preset:aurora".to_owned());
+            g.client_prefs_json = Some("{\"theme\":\"dark\"}".to_owned());
+            g.policy = policy.clone();
+        }
+
+        // Initial rev=1 applies cleanly from cloud handle snapshot.
+        let r1 = super::sync_account_from_cloud_handle_parts(
+            &state,
+            Some((1, "CloudV1".to_owned(), "preset:ocean".to_owned())),
+            Some("{\"theme\":\"light\"}".to_owned()),
+            policy.clone(),
+        );
+        assert!(r1.is_some());
+        assert_eq!(
+            state.account.read().unwrap().display_name.as_deref(),
+            Some("CloudV1")
+        );
+        assert_eq!(
+            state
+                .cloud
+                .last_synced_profile_rev
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        // User edits nickname locally (advances watermark or same stale rev=1 remains).
+        if let Ok(mut g) = state.account.write() {
+            g.display_name = Some("NewNick".to_owned());
+            g.client_prefs_json = Some("{\"theme\":\"light\",\"v\":2}".to_owned());
+        }
+        // Repeated sync with stale rev=1 must NEVER revert display_name or client_prefs_json.
+        let r_stale = super::sync_account_from_cloud_handle_parts(
+            &state,
+            Some((1, "CloudV1".to_owned(), "preset:ocean".to_owned())),
+            Some("{\"theme\":\"light\"}".to_owned()),
+            policy.clone(),
+        );
+        assert!(r_stale.is_none());
+        assert_eq!(
+            state.account.read().unwrap().display_name.as_deref(),
+            Some("NewNick")
+        );
+        assert_eq!(
+            state.account.read().unwrap().client_prefs_json.as_deref(),
+            Some("{\"theme\":\"light\",\"v\":2}")
+        );
+
+        // A genuinely newer cloud revision (rev=2 from another device) MUST still apply.
+        let r2 = super::sync_account_from_cloud_handle_parts(
+            &state,
+            Some((2, "OtherDeviceNick".to_owned(), "preset:forest".to_owned())),
+            Some("{\"theme\":\"dark\",\"v\":3}".to_owned()),
+            policy,
+        );
+        assert!(r2.is_some());
+        assert_eq!(
+            state.account.read().unwrap().display_name.as_deref(),
+            Some("OtherDeviceNick")
+        );
+        assert_eq!(
+            state.account.read().unwrap().avatar.as_deref(),
+            Some("preset:forest")
+        );
+        assert_eq!(
+            state.account.read().unwrap().client_prefs_json.as_deref(),
+            Some("{\"theme\":\"dark\",\"v\":3}")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

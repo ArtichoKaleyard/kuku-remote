@@ -988,7 +988,7 @@ export function StartupUpdateAndAnnouncementPopups({
 
 export function AppUpdateCard({
   currentVersion,
-  language = "zh-CN",
+  language = "en",
   t,
   onShowToast,
   hasActiveRemoteSession = false,

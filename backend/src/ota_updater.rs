@@ -1752,6 +1752,45 @@ fn parse_content_range_total_len(raw_hdr: &str) -> Option<u64> {
     trimmed.parse::<u64>().ok().filter(|&v| v > 0)
 }
 
+/// Parses a `Content-Range` header of the form `bytes <start>-<end>/<total|*>`.
+/// Returns `(start, Option<total>)` on success, rejecting `bytes */<total>` and malformed headers.
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+fn parse_content_range_start(header_val: &str) -> Option<(u64, Option<u64>)> {
+    let trimmed = header_val.trim();
+    let (unit, tail) = trimmed.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range_part, total_part) = tail.trim().split_once('/')?;
+    let range_trimmed = range_part.trim();
+    if range_trimmed == "*" {
+        return None;
+    }
+    let (start_s, end_s) = range_trimmed.split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    let total_trimmed = total_part.trim();
+    let total = if total_trimmed == "*" {
+        None
+    } else {
+        let t = total_trimmed.parse::<u64>().ok()?;
+        if t == 0 || end >= t {
+            return None;
+        }
+        Some(t)
+    };
+    Some((start, total))
+}
+
 #[cfg(any(
     test,
     not(any(
@@ -2200,6 +2239,7 @@ async fn download_ota_parallel_ranges(
 ))]
 async fn stream_ota_single_response_to_file(
     mut resp: reqwest::Response,
+    fallback_resume_url: &str,
     tmp_path: &Path,
     expected_sha256: &str,
     fast_failover: bool,
@@ -2210,7 +2250,20 @@ async fn stream_ota_single_response_to_file(
 
     const FLUSH_CHUNK_BYTES: usize = 256 * 1024;
     const FAST_FAILOVER_MIN_BPS: u64 = 48 * 1024;
-    let total_bytes = resp.content_length().unwrap_or(0);
+    const MAX_SINGLE_STREAM_RESUME_RETRIES: u8 = 3;
+    const RESUME_PRIMARY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+    const RESUME_DIRECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+
+    let mut total_bytes = resp.content_length().unwrap_or(0);
+    let mut accept_ranges = response_supports_byte_ranges(resp.headers());
+    let resume_url = {
+        let u = resp.url().as_str();
+        if u.is_empty() {
+            fallback_resume_url.to_owned()
+        } else {
+            u.to_owned()
+        }
+    };
     let tmp_init = tmp_path.to_path_buf();
     let writer = tokio::task::spawn_blocking(
         move || -> Result<std::sync::Arc<std::sync::Mutex<std::fs::File>>, String> {
@@ -2230,34 +2283,72 @@ async fn stream_ota_single_response_to_file(
     let mut sha_ctx = Sha256::new();
     let mut buf: Vec<u8> = Vec::with_capacity(FLUSH_CHUNK_BYTES + 65_536);
     let mut downloaded = 0u64;
+    let mut resume_retries = 0u8;
     let started = std::time::Instant::now();
 
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("流式读取更新包中断: {e}"))?
-    {
-        if chunk.is_empty() {
-            continue;
-        }
-        sha_ctx.update(&chunk);
-        downloaded = downloaded.saturating_add(chunk.len() as u64);
-        buf.extend_from_slice(&chunk);
+    loop {
+        let chunk_res = resp.chunk().await;
+        let maybe_resume_reason = match chunk_res {
+            Ok(Some(chunk)) => {
+                if chunk.is_empty() {
+                    continue;
+                }
+                sha_ctx.update(&chunk);
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                buf.extend_from_slice(&chunk);
 
-        let elapsed_ms = started.elapsed().as_millis() as u64;
-        if fast_failover && elapsed_ms >= 5_000 && total_bytes > 256 * 1024 {
-            let avg_bps = downloaded.saturating_mul(1000) / elapsed_ms.max(1);
-            if avg_bps < FAST_FAILOVER_MIN_BPS {
-                return Err("镜像源吞吐率过低，正在自动切换加速源".into());
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                if fast_failover && elapsed_ms >= 5_000 && total_bytes > 256 * 1024 {
+                    let avg_bps = downloaded.saturating_mul(1000) / elapsed_ms.max(1);
+                    if avg_bps < FAST_FAILOVER_MIN_BPS {
+                        return Err("镜像源吞吐率过低，正在自动切换加速源".into());
+                    }
+                }
+                let speed_bps = downloaded
+                    .saturating_mul(1000)
+                    .checked_div(elapsed_ms)
+                    .unwrap_or(0);
+                reporter.report_throttled(downloaded, total_bytes.max(downloaded), speed_bps, 80);
+
+                if buf.len() >= FLUSH_CHUNK_BYTES {
+                    let to_write =
+                        std::mem::replace(&mut buf, Vec::with_capacity(FLUSH_CHUNK_BYTES + 65_536));
+                    let w_ref = std::sync::Arc::clone(&writer);
+                    tokio::task::spawn_blocking(move || -> Result<(), String> {
+                        let mut g = w_ref
+                            .lock()
+                            .map_err(|_| "文件写入互斥锁异常".to_owned())?;
+                        g.write_all(&to_write)
+                            .map_err(|e| format!("写入更新包失败: {e}"))
+                    })
+                    .await
+                    .map_err(|e| format!("写入线程异常: {e}"))??;
+                }
+                continue;
             }
-        }
-        let speed_bps = downloaded
-            .saturating_mul(1000)
-            .checked_div(elapsed_ms)
-            .unwrap_or(0);
-        reporter.report_throttled(downloaded, total_bytes.max(downloaded), speed_bps, 80);
+            Ok(None) => {
+                if total_bytes > 0 && downloaded < total_bytes {
+                    Some(format!(
+                        "流式读取提前结束 ({downloaded}/{total_bytes} bytes)"
+                    ))
+                } else {
+                    break;
+                }
+            }
+            Err(e) => Some(format!("流式读取更新包中断: {e}")),
+        };
 
-        if buf.len() >= FLUSH_CHUNK_BYTES {
+        let drop_reason = maybe_resume_reason.unwrap_or_else(|| "流式读取更新包中断".into());
+        let can_resume = !fast_failover
+            && resume_retries < MAX_SINGLE_STREAM_RESUME_RETRIES
+            && downloaded > 0
+            && ((total_bytes > 0 && downloaded < total_bytes) || (total_bytes == 0 && accept_ranges));
+        if !can_resume {
+            return Err(drop_reason);
+        }
+
+        // Flush already-received bytes so the partial file, `downloaded`, and `sha_ctx` stay aligned.
+        if !buf.is_empty() {
             let to_write =
                 std::mem::replace(&mut buf, Vec::with_capacity(FLUSH_CHUNK_BYTES + 65_536));
             let w_ref = std::sync::Arc::clone(&writer);
@@ -2266,11 +2357,79 @@ async fn stream_ota_single_response_to_file(
                     .lock()
                     .map_err(|_| "文件写入互斥锁异常".to_owned())?;
                 g.write_all(&to_write)
-                    .map_err(|e| format!("写入更新包失败: {e}"))
+                    .map_err(|e| format!("断点续传刷新缓冲失败: {e}"))
             })
             .await
-            .map_err(|e| format!("写入线程异常: {e}"))??;
+            .map_err(|e| format!("断点续传写入线程异常: {e}"))??;
         }
+
+        resume_retries = resume_retries.saturating_add(1);
+        let range_hdr = format!("bytes={downloaded}-");
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "ota.single_stream_resume",
+            &format!(
+                "retry {resume_retries}/{MAX_SINGLE_STREAM_RESUME_RETRIES} from {range_hdr} after: {drop_reason} ({})",
+                summarize_url_for_diag(&resume_url)
+            ),
+        );
+
+        let cli = build_ota_http_client(false)?;
+        let next_resp = match tokio::time::timeout(
+            RESUME_PRIMARY_TIMEOUT,
+            cli.get(&resume_url)
+                .header(reqwest::header::RANGE, &range_hdr)
+                .send(),
+        )
+        .await
+        {
+            Ok(Ok(r)) if !r.status().is_server_error() => r,
+            _ => {
+                let direct = build_ota_http_client(true)?;
+                tokio::time::timeout(
+                    RESUME_DIRECT_TIMEOUT,
+                    direct
+                        .get(&resume_url)
+                        .header(reqwest::header::RANGE, &range_hdr)
+                        .send(),
+                )
+                .await
+                .map_err(|_| format!("{drop_reason}（断点续传请求超时）"))?
+                .map_err(|e| format!("{drop_reason}（断点续传请求失败: {e}）"))?
+            }
+        };
+
+        if next_resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(format!(
+                "{drop_reason}（断点续传未返回 HTTP 206，实际 {}）",
+                next_resp.status()
+            ));
+        }
+        let cr_raw = next_resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| format!("{drop_reason}（断点续传缺少有效的 Content-Range 响应头）"))?;
+        let (cr_start, cr_total) = parse_content_range_start(cr_raw).ok_or_else(|| {
+            format!("{drop_reason}（断点续传 Content-Range 格式非法: {cr_raw}）")
+        })?;
+        if cr_start != downloaded {
+            return Err(format!(
+                "{drop_reason}（断点续传偏移不匹配: 期望 {downloaded}, 实际 {cr_start}）"
+            ));
+        }
+        if let Some(t) = cr_total {
+            if total_bytes > 0 && t != total_bytes {
+                return Err(format!(
+                    "{drop_reason}（断点续传文件总长变化: 期望 {total_bytes}, 实际 {t}）"
+                ));
+            }
+            if total_bytes == 0 {
+                total_bytes = t;
+            }
+        }
+        accept_ranges = accept_ranges || response_supports_byte_ranges(next_resp.headers());
+        resp = next_resp;
     }
 
     {
@@ -2295,7 +2454,21 @@ async fn stream_ota_single_response_to_file(
     if downloaded < 128 {
         return Err("下载的更新包体积异常过小".into());
     }
-    let actual_hex = hex_lower_32(&sha_ctx.finalize());
+    let actual_hex = if resume_retries > 0 {
+        let verify_path = tmp_path.to_path_buf();
+        let (disk_hex, disk_len) =
+            tokio::task::spawn_blocking(move || compute_file_sha256_streaming(&verify_path))
+                .await
+                .map_err(|e| format!("校验线程异常: {e}"))??;
+        if disk_len != downloaded {
+            return Err(format!(
+                "断点续传文件长度不一致 (磁盘 {disk_len}, 累计 {downloaded})"
+            ));
+        }
+        disk_hex
+    } else {
+        hex_lower_32(&sha_ctx.finalize())
+    };
     if expected_sha256.len() == 64 && actual_hex != expected_sha256 {
         return Err(format!(
             "更新包 SHA-256 完整性校验未通过 (期望 {expected_sha256}, 实际 {actual_hex})"
@@ -2783,6 +2956,7 @@ async fn download_verified_ota_artifact_unboxed(
 
     stream_ota_single_response_to_file(
         single_resp,
+        &resolved_url,
         tmp_guard.path(),
         &expected,
         fast_failover,
@@ -3785,6 +3959,11 @@ pub(crate) fn verify_macos_app_codesign(app_path: &Path, bin_path: &Path) -> Res
         String::from_utf8_lossy(&info_out.stdout),
         String::from_utf8_lossy(&info_out.stderr)
     );
+    if cs_meta.contains("Signature=adhoc") {
+        return Err(
+            "KuKu Remote.app 为临时签名 (ad-hoc)，已拦截替换以保护录屏与辅助功能权限".into(),
+        );
+    }
     if !cs_meta.contains("Identifier=com.kukuvm.remote")
         || cs_meta.contains("Info.plist=not bound")
         || cs_meta.contains("linker-signed")
@@ -6331,5 +6510,176 @@ mod tests {
             ),
             "kuku-remote_0.1.9.014_amd64.deb"
         );
+    }
+
+    #[test]
+    fn parse_content_range_start_validates_strict_range_headers() {
+        assert_eq!(
+            parse_content_range_start("bytes 100-199/200"),
+            Some((100, Some(200)))
+        );
+        assert_eq!(
+            parse_content_range_start("  Bytes 0-0/1  "),
+            Some((0, Some(1)))
+        );
+        assert_eq!(
+            parse_content_range_start("bytes 512-1023/*"),
+            Some((512, None))
+        );
+        // Unsatisfied range (`*/total`), inverted bounds, overflow, zero total, malformed.
+        assert_eq!(parse_content_range_start("bytes */200"), None);
+        assert_eq!(parse_content_range_start("bytes 200-100/300"), None);
+        assert_eq!(parse_content_range_start("bytes 100-200/200"), None);
+        assert_eq!(parse_content_range_start("bytes 0-0/0"), None);
+        assert_eq!(parse_content_range_start("items 0-10/20"), None);
+        assert_eq!(parse_content_range_start("bytes 0-10"), None);
+        assert_eq!(parse_content_range_start(""), None);
+        assert_eq!(parse_content_range_start("bytes abc-def/100"), None);
+    }
+
+    #[tokio::test]
+    async fn single_stream_ota_resumes_on_valid_206_and_aborts_on_bad_resume_responses() {
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Clone, Copy)]
+        enum ResumeMode {
+            Valid206,
+            Returns200,
+            Returns416,
+            MismatchedOffset,
+        }
+
+        let payload: Vec<u8> = (0..16_384usize)
+            .map(|i| ((i.wrapping_mul(73) ^ (i >> 5)) & 0xff) as u8)
+            .collect();
+        let expected_sha = hex_lower_32(&Sha256::digest(&payload));
+        let split_at = 4_096usize;
+        let dir = std::env::temp_dir().join(format!("kuku-ota-resume-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        for (idx, mode) in [
+            ResumeMode::Valid206,
+            ResumeMode::Returns200,
+            ResumeMode::Returns416,
+            ResumeMode::MismatchedOffset,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let data = payload.clone();
+            let srv = tokio::spawn(async move {
+                let mut req_num = 0usize;
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut req_buf = vec![0u8; 4096];
+                    let n = match sock.read(&mut req_buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => continue,
+                    };
+                    let req = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+                    let range_hdr = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("range").then(|| v.trim().to_owned())
+                    });
+                    req_num += 1;
+                    let total = data.len();
+                    if req_num == 1 && range_hdr.is_none() {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&data[..split_at]).await;
+                        let _ = sock.shutdown().await;
+                        continue;
+                    }
+                    assert_eq!(range_hdr.as_deref(), Some("bytes=4096-"));
+                    match mode {
+                        ResumeMode::Valid206 => {
+                            let rest = &data[split_at..];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {split_at}-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                total - 1,
+                                rest.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(rest).await;
+                        }
+                        ResumeMode::Returns200 => {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&data).await;
+                        }
+                        ResumeMode::Returns416 => {
+                            let hdr = format!(
+                                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                        }
+                        ResumeMode::MismatchedOffset => {
+                            let rest = &data[split_at + 128..];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                split_at + 128,
+                                total - 1,
+                                rest.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(rest).await;
+                        }
+                    }
+                    let _ = sock.shutdown().await;
+                    break;
+                }
+            });
+
+            let url = format!("http://127.0.0.1:{port}/ota.bin");
+            let cli = build_ota_http_client(true).unwrap();
+            let resp = cli.get(&url).send().await.unwrap();
+            let tmp_path = dir.join(format!("resume-{idx}.part"));
+            let reporter = std::sync::Arc::new(MonotonicDownloadReporter::new(std::sync::Arc::new(
+                |_, _, _| {},
+            )));
+            let res = stream_ota_single_response_to_file(
+                resp,
+                &url,
+                &tmp_path,
+                &expected_sha,
+                false,
+                reporter,
+            )
+            .await;
+
+            match mode {
+                ResumeMode::Valid206 => {
+                    assert!(res.is_ok(), "expected valid 206 resume to succeed: {res:?}");
+                    assert_eq!(std::fs::read(&tmp_path).unwrap(), payload);
+                }
+                ResumeMode::Returns200 => {
+                    let err = res.unwrap_err();
+                    assert!(err.contains("206"), "unexpected error: {err}");
+                    assert_eq!(std::fs::metadata(&tmp_path).unwrap().len(), split_at as u64);
+                }
+                ResumeMode::Returns416 => {
+                    let err = res.unwrap_err();
+                    assert!(err.contains("416"), "unexpected error: {err}");
+                    assert_eq!(std::fs::metadata(&tmp_path).unwrap().len(), split_at as u64);
+                }
+                ResumeMode::MismatchedOffset => {
+                    let err = res.unwrap_err();
+                    assert!(err.contains("偏移不匹配"), "unexpected error: {err}");
+                    assert_eq!(std::fs::metadata(&tmp_path).unwrap().len(), split_at as u64);
+                }
+            }
+            let _ = srv.await;
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

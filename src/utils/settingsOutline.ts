@@ -186,7 +186,16 @@ export function buildDesktopSettingsOutline(
     }
 
     case "security": {
-      const items: SettingsOutlineItem[] = [
+      const items: SettingsOutlineItem[] = [];
+      if (flags.agentSupported) {
+        items.push({
+          id: "sec-sec-host-shield",
+          labelKey: "desk.secHostShield",
+          icon: "shield",
+          badgeTone: flags.hostListening ? "online" : undefined,
+        });
+      }
+      items.push(
         {
           id: "sec-sec-privacy",
           labelKey: "desk.secPrivacyDefaults",
@@ -196,22 +205,14 @@ export function buildDesktopSettingsOutline(
           id: "sec-sec-encryption",
           labelKey: "desk.secDirectEncryption",
           icon: "lock",
-        },
-      ];
+        }
+      );
       if (flags.agentSupported) {
-        items.push(
-          {
-            id: "sec-sec-host-shield",
-            labelKey: "desk.secHostShield",
-            icon: "shield",
-            badgeTone: flags.hostListening ? "online" : undefined,
-          },
-          {
-            id: "sec-sec-auth-policy",
-            labelKey: "desk.secAuthPolicy",
-            icon: "key",
-          }
-        );
+        items.push({
+          id: "sec-sec-auth-policy",
+          labelKey: "desk.secAuthPolicy",
+          icon: "key",
+        });
         if (flags.hasTerminalAndMcp) {
           items.push({
             id: "sec-sec-terminal-mcp",

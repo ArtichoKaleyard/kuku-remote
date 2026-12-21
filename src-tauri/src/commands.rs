@@ -12033,11 +12033,67 @@ pub async fn set_agent_port_mapping_options(
 pub(crate) fn relaunch_clean_main_executable() {
     #[cfg(not(mobile))]
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe)
+        let mut relaunch_args = vec!["--ota-relaunch"];
+        if kuku_remote::portable::is_portable_mode() {
+            relaunch_args.push("--portable");
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(bundle_path) = exe
+            .parent()
+            .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("MacOS"))
+            .and_then(|p| p.parent())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("Contents"))
+            .and_then(|p| p.parent())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
+            && std::process::Command::new("/usr/bin/open")
+                .args(["-n"])
+                .arg(bundle_path)
+                .arg("--args")
+                .args(&relaunch_args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok()
+        {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        let target_exe = std::env::var_os("APPIMAGE")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or(exe);
+        #[cfg(not(target_os = "linux"))]
+        let target_exe = exe;
+        let _ = std::process::Command::new(target_exe)
+            .args(&relaunch_args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
+    }
+}
+
+#[tauri::command]
+pub fn relaunch_app(app: AppHandle) -> Result<(), String> {
+    #[cfg(not(mobile))]
+    {
+        crate::desktop_tray::mark_quitting();
+        if let Some(st) = app.try_state::<crate::RemoteAppState>() {
+            if !kuku_remote::portable::is_read_only_portable() {
+                kuku_proto::mark_clean_process_exit(&st.data_dir);
+            }
+            kuku_remote_backend::piv_auth::lock_and_zeroize(&st, "process_exit");
+        }
+        kuku_remote_backend::desktop_host::release_single_instance_mutex();
+        relaunch_clean_main_executable();
+        app.exit(0);
+        Ok(())
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Err("relaunch_app is only supported on desktop".into())
     }
 }
 
@@ -12160,7 +12216,7 @@ pub fn sync_ui_preferences(
 ) -> crate::UiPreferencesView {
     let direct_cipher_changed =
         direct_encryption_mode.is_some() || allow_wan_p2p_unencrypted.is_some();
-    #[cfg(target_os = "macos")]
+    #[cfg(not(mobile))]
     let language_changed = language.is_some();
     let saved = kuku_remote_backend::ops::sync_ui_preferences_patch(
         kuku_remote_backend::UiPreferencesPatch {
@@ -12198,7 +12254,11 @@ pub fn sync_ui_preferences(
             crate::desktop_tray::set_hide_dock_when_in_tray_checked(enabled);
             crate::sync_macos_dock_visibility(&app);
         }
-        if hide_dock_when_in_tray.is_some() || language_changed {
+    }
+    #[cfg(not(mobile))]
+    {
+        let dock_changed = cfg!(target_os = "macos") && hide_dock_when_in_tray.is_some();
+        if dock_changed || language_changed {
             crate::desktop_tray::refresh_desktop_tray_and_guard(&app);
         }
     }

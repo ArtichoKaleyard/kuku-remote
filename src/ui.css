@@ -135,4 +135,13 @@
   html {
     @apply font-sans;
     }
+  html:lang(zh-TW) {
+    --font-sans: "Inter Variable", "PingFang TC", "Microsoft JhengHei UI", "Microsoft JhengHei", "Noto Sans CJK TC", "Noto Sans TC", system-ui, sans-serif;
+    }
+  html:lang(ja) {
+    --font-sans: "Inter Variable", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Yu Gothic", "Meiryo UI", "Noto Sans CJK JP", "Noto Sans JP", system-ui, sans-serif;
+    }
+  html:lang(ko) {
+    --font-sans: "Inter Variable", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", system-ui, sans-serif;
+    }
 }

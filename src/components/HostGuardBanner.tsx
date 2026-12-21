@@ -416,6 +416,7 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
         onStop={() => { void remoteApi.stopAllAgentSessions("desktop_guard_pause_host"); }}
         micUplinkActive={micUplinkActive}
         micUplinkControllerName={micUplinkControllerName}
+        isMacPlatform={isMacPlatform}
         onCutMicUplink={() => {
           const api = remoteApi as unknown as {
             hostMuteMicUplink?: (reason?: string) => Promise<unknown>;
@@ -572,6 +573,7 @@ function GuardContent({
   missingMacScreenCapture = false, onOpenMacScreenCapture,
   missingMacAccessibility = false, onOpenMacAccessibility,
   micUplinkActive = false, micUplinkControllerName = null, onCutMicUplink,
+  isMacPlatform,
 }: {
   t: TranslateFn;
   pending: PendingControlApprovalView | null;
@@ -594,7 +596,13 @@ function GuardContent({
   micUplinkActive?: boolean;
   micUplinkControllerName?: string | null;
   onCutMicUplink?: () => void;
+  isMacPlatform?: boolean;
 }) {
+  const effectiveIsMac =
+    isMacPlatform ??
+    (typeof navigator !== "undefined" &&
+      /mac/i.test(navigator.platform || navigator.userAgent || ""));
+  const disconnectHotkey = effectiveIsMac ? "⌃⌥⇧D" : "Ctrl+Alt+Shift+D";
   const toggleLabel = t(collapsed ? "kuku.guardExpandBtn" : "kuku.guardCollapseBtn");
   const toggle = (
     <Button type="button" variant="ghost" size="icon-xs" title={toggleLabel}
@@ -697,6 +705,12 @@ function GuardContent({
             )}
             {streams > 0 && <Badge variant="outline">{t("portMapping.guardActivePill", { count: streams })}</Badge>}
             <span className="truncate" title={activity}>{activity}</span>
+            <span
+              className="min-w-0 shrink truncate opacity-75"
+              title={t("kuku.guardDisconnectHotkeyHint", { hotkey: disconnectHotkey })}
+            >
+              {disconnectHotkey}
+            </span>
           </div>
         </div>
       </div>
@@ -735,7 +749,13 @@ function GuardContent({
             {t("micUplink.hostCutBtn")}
           </Button>
         )}
-        <Button type="button" variant="destructive" size={size} onClick={onDisconnect}>
+        <Button
+          type="button"
+          variant="destructive"
+          size={size}
+          title={t("kuku.guardDisconnectBtnTitle", { hotkey: disconnectHotkey })}
+          onClick={onDisconnect}
+        >
           {t("kuku.guardDisconnectBtn")}
         </Button>
         {!hidePauseHostBtn && (

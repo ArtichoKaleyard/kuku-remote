@@ -10774,6 +10774,9 @@ pub fn permission_status() -> DesktopPermissionStatus {
         input_backend: None,
         wayland_restore_token_saved: None,
         portal_session_active: None,
+        macos_bundle_path: None,
+        macos_app_translocated: false,
+        macos_outside_applications: false,
     }
 }
 
@@ -10881,6 +10884,16 @@ fn is_sampled_rgba_all_black(rgba: &[u8]) -> bool {
 }
 
 const WIN_CAPTURE_IDLE_TIMEOUT_MS: u64 = 15_000;
+const WIN_CAPTURE_IDLE_TIMEOUT_CONNECTED_MS: u64 = 35_000;
+
+#[inline]
+fn win_capture_idle_timeout_ms() -> u64 {
+    if WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Relaxed) {
+        WIN_CAPTURE_IDLE_TIMEOUT_CONNECTED_MS
+    } else {
+        WIN_CAPTURE_IDLE_TIMEOUT_MS
+    }
+}
 
 struct WinCapturedFrame {
     width: u32,
@@ -10940,7 +10953,7 @@ fn any_win_vblank_slot_active(now_ms: u64) -> bool {
     {
         return map.values().any(|s| {
             let p = s.last_poll_ms.load(Ordering::Relaxed);
-            p > 0 && now_ms.saturating_sub(p) <= WIN_CAPTURE_IDLE_TIMEOUT_MS
+            p > 0 && now_ms.saturating_sub(p) <= win_capture_idle_timeout_ms()
         });
     }
     false
@@ -11894,14 +11907,15 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
         //    dGPUs enter D3cold sleep, recycle the held depth-1 buffer, and park at 0.00% CPU!
         let now_ms = win_monotonic_ms();
         let last_poll = slot.last_poll_ms.load(Ordering::Acquire);
-        if last_poll == 0 || now_ms.saturating_sub(last_poll) > WIN_CAPTURE_IDLE_TIMEOUT_MS {
+        let idle_timeout_ms = win_capture_idle_timeout_ms();
+        if last_poll == 0 || now_ms.saturating_sub(last_poll) > idle_timeout_ms {
             eng.release_all();
             let evicted = {
                 let mut g = slot.latest.lock().unwrap_or_else(|e| e.into_inner());
                 let recheck_poll = slot.last_poll_ms.load(Ordering::Acquire);
                 let now2 = win_monotonic_ms();
                 if recheck_poll == 0
-                    || now2.saturating_sub(recheck_poll) > WIN_CAPTURE_IDLE_TIMEOUT_MS
+                    || now2.saturating_sub(recheck_poll) > win_capture_idle_timeout_ms()
                 {
                     slot.latest_seq.store(0, Ordering::Release);
                     g.take()
@@ -11925,7 +11939,7 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
                     let poll_now = slot.last_poll_ms.load(Ordering::Acquire);
                     poll_now == 0
                         || win_monotonic_ms().saturating_sub(poll_now)
-                            > WIN_CAPTURE_IDLE_TIMEOUT_MS
+                            > win_capture_idle_timeout_ms()
                 }
             {
                 guard = slot.wake_pair.1.wait(guard).unwrap_or_else(|e| e.into_inner());
@@ -12164,7 +12178,7 @@ fn run_win_all_monitors_compositor_loop(slot: std::sync::Arc<WinMonitorVblankSlo
         }
         let now_ms = win_monotonic_ms();
         let last_poll = slot.last_poll_ms.load(Ordering::Acquire);
-        if last_poll == 0 || now_ms.saturating_sub(last_poll) > WIN_CAPTURE_IDLE_TIMEOUT_MS {
+        if last_poll == 0 || now_ms.saturating_sub(last_poll) > win_capture_idle_timeout_ms() {
             last_child_seqs.clear();
             last_topo_sig = 0;
             last_canvas_dims = (0, 0);
@@ -12173,7 +12187,7 @@ fn run_win_all_monitors_compositor_loop(slot: std::sync::Arc<WinMonitorVblankSlo
                 let recheck_poll = slot.last_poll_ms.load(Ordering::Acquire);
                 let now2 = win_monotonic_ms();
                 if recheck_poll == 0
-                    || now2.saturating_sub(recheck_poll) > WIN_CAPTURE_IDLE_TIMEOUT_MS
+                    || now2.saturating_sub(recheck_poll) > win_capture_idle_timeout_ms()
                 {
                     slot.latest_seq.store(0, Ordering::Release);
                     g.take()
@@ -12197,7 +12211,7 @@ fn run_win_all_monitors_compositor_loop(slot: std::sync::Arc<WinMonitorVblankSlo
                     let poll_now = slot.last_poll_ms.load(Ordering::Acquire);
                     poll_now == 0
                         || win_monotonic_ms().saturating_sub(poll_now)
-                            > WIN_CAPTURE_IDLE_TIMEOUT_MS
+                            > win_capture_idle_timeout_ms()
                 }
             {
                 guard = slot.wake_pair.1.wait(guard).unwrap_or_else(|e| e.into_inner());
@@ -12422,7 +12436,7 @@ fn run_win_all_monitors_compositor_loop(slot: std::sync::Arc<WinMonitorVblankSlo
             let child_slot = get_or_spawn_win_vblank_slot(m);
             let prev_child_poll = child_slot.last_poll_ms.swap(child_poll_now, Ordering::AcqRel);
             if (prev_child_poll == 0
-                || child_poll_now.saturating_sub(prev_child_poll) > WIN_CAPTURE_IDLE_TIMEOUT_MS
+                || child_poll_now.saturating_sub(prev_child_poll) > win_capture_idle_timeout_ms()
                 || child_slot.latest_seq.load(Ordering::Acquire) == 0)
                 && let Ok(mut ready) = child_slot.wake_pair.0.lock()
             {
@@ -12586,8 +12600,21 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
     let slot = get_or_spawn_win_vblank_slot(monitor);
     let now_ms = win_monotonic_ms().max(1);
     let prev_poll = slot.last_poll_ms.swap(now_ms, Ordering::AcqRel);
+    let needs_monitor_update = slot
+        .monitor
+        .read()
+        .map(|mg| {
+            mg.native_id != monitor.native_id
+                || mg.width != monitor.width
+                || mg.height != monitor.height
+                || mg.origin_x != monitor.origin_x
+                || mg.origin_y != monitor.origin_y
+                || mg.refresh_rate != monitor.refresh_rate
+        })
+        .unwrap_or(false);
     let mut geom_changed = false;
-    if let Ok(mut mg) = slot.monitor.write()
+    if needs_monitor_update
+        && let Ok(mut mg) = slot.monitor.write()
         && (mg.native_id != monitor.native_id
             || mg.width != monitor.width
             || mg.height != monitor.height
@@ -12620,7 +12647,7 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
             .unwrap_or(false);
     let need_wake = !has_live_frame
         || prev_poll == 0
-        || now_ms.saturating_sub(prev_poll) > WIN_CAPTURE_IDLE_TIMEOUT_MS;
+        || now_ms.saturating_sub(prev_poll) > win_capture_idle_timeout_ms();
     if need_wake
         && let Ok(mut ready) = slot.wake_pair.0.lock()
     {
@@ -12753,6 +12780,23 @@ pub fn request_h264_keyframe() {
             }
         }
     }
+}
+pub fn wake_capture_for_target(target_id: &str, wake_fps: u32) -> bool {
+    let Some(slot) = lookup_win_vblank_slot(target_id) else {
+        return false;
+    };
+    let last_poll_ms = slot.last_poll_ms.load(Ordering::Acquire);
+    let now_ms = win_monotonic_ms().max(1);
+    if last_poll_ms == 0 || now_ms.saturating_sub(last_poll_ms) > win_capture_idle_timeout_ms() {
+        return false;
+    }
+    WIN_TARGET_CAPTURE_FPS.store(wake_fps.clamp(15, 144), Ordering::Relaxed);
+    slot.last_poll_ms.store(now_ms, Ordering::Release);
+    if let Ok(mut ready) = slot.wake_pair.0.lock() {
+        *ready = true;
+        slot.wake_pair.1.notify_all();
+    }
+    true
 }
 pub fn wake_capture(wake_fps: u32) {
     WIN_TARGET_CAPTURE_FPS.store(wake_fps.clamp(15, 144), Ordering::Relaxed);
@@ -17021,6 +17065,112 @@ unsafe fn alloc_win_clipboard_hglobal(bytes: &[u8]) -> Result<*mut c_void, Strin
     Ok(h)
 }
 
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+const MAX_WIN_CLIPBOARD_RAW_PNG_BYTES: usize = 32 * 1024 * 1024;
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WinClipboardFormatDecision {
+    OpaqueFiles,
+    Files,
+    Image,
+    Text,
+    Empty,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, Default)]
+struct WinClipboardFormatProbe {
+    include_files: bool,
+    has_copy_files: bool,
+    has_resolved_file_paths: bool,
+    has_image_data: bool,
+    has_text: bool,
+    text_is_multiline: bool,
+    text_char_len: usize,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn should_prefer_win_clipboard_image_over_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    !trimmed.contains('\n') && !trimmed.contains('\r') && trimmed.chars().count() <= 1024
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn decide_win_clipboard_format(p: WinClipboardFormatProbe) -> WinClipboardFormatDecision {
+    if p.has_copy_files {
+        if p.include_files && p.has_resolved_file_paths {
+            return WinClipboardFormatDecision::Files;
+        }
+        // SnowAir / Snipaste / WeChat ("保存并复制图片") place both CF_HDROP and explicit
+        // bitmap formats (PNG / image/png / CF_DIBV5 / CF_DIB) on the clipboard.
+        if !p.include_files && p.has_image_data {
+            return WinClipboardFormatDecision::Image;
+        }
+        if !p.include_files {
+            return WinClipboardFormatDecision::OpaqueFiles;
+        }
+    }
+    let prefer_image_over_text = !p.has_text || (!p.text_is_multiline && p.text_char_len <= 1024);
+    if p.has_image_data && prefer_image_over_text {
+        return WinClipboardFormatDecision::Image;
+    }
+    if p.has_text {
+        return WinClipboardFormatDecision::Text;
+    }
+    if p.has_image_data {
+        return WinClipboardFormatDecision::Image;
+    }
+    WinClipboardFormatDecision::Empty
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+static LAST_WIN_CLIPBOARD_IMAGE_WARN_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn maybe_warn_win_clipboard_image_failure(
+    seq: u64,
+    png_avail: bool,
+    image_png_avail: bool,
+    dibv5_avail: bool,
+    dib_avail: bool,
+    raw_png_len: usize,
+    raw_image_png_len: usize,
+    raw_dibv5_len: usize,
+    raw_dib_len: usize,
+) {
+    let now_ms = super::now_clipboard_epoch_ms();
+    let prev = LAST_WIN_CLIPBOARD_IMAGE_WARN_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) >= 8_000
+        && LAST_WIN_CLIPBOARD_IMAGE_WARN_MS
+            .compare_exchange(
+                prev,
+                now_ms,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        tracing::warn!(
+            seq,
+            png_avail,
+            image_png_avail,
+            dibv5_avail,
+            dib_avail,
+            raw_png_len,
+            raw_image_png_len,
+            raw_dibv5_len,
+            raw_dib_len,
+            "[clipboard.win] image clipboard format present but decode/fit failed"
+        );
+    }
+}
+
 #[cfg_attr(test, allow(unreachable_code))]
 pub fn read_local_clipboard_bundle_ex(
     include_files: bool,
@@ -17094,19 +17244,8 @@ pub fn read_local_clipboard_bundle_ex(
             }
         }
 
-        let bundle = if !include_files && has_copy_files {
-            clip_guard.close_clipboard();
-            super::LocalClipboardBundle {
-                kind: "files".into(),
-                text: String::new(),
-                files: Vec::new(),
-                seq,
-                updated_at_ms,
-                age_ms,
-                image_png_base64: None,
-                image_sha256: None,
-            }
-        } else if !raw_paths.is_empty() {
+        let mut skip_cache = false;
+        let bundle = if include_files && !raw_paths.is_empty() {
             clip_guard.close_clipboard();
             let files = super::build_clipboard_file_entries(&raw_paths, 64);
             if !files.is_empty() {
@@ -17134,7 +17273,8 @@ pub fn read_local_clipboard_bundle_ex(
             }
         } else {
             let mut text = String::new();
-            if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 {
+            if (include_files || !has_copy_files) && IsClipboardFormatAvailable(CF_UNICODETEXT) != 0
+            {
                 let h = GetClipboardData(CF_UNICODETEXT);
                 if !h.is_null() {
                     let ptr_u16 = GlobalLock(h) as *const u16;
@@ -17152,27 +17292,116 @@ pub fn read_local_clipboard_bundle_ex(
                     }
                 }
             }
+
+            let png_fmt_name = wide_z("PNG");
+            let cf_png = RegisterClipboardFormatW(png_fmt_name.as_ptr());
+            let image_png_fmt_name = wide_z("image/png");
+            let cf_image_png = RegisterClipboardFormatW(image_png_fmt_name.as_ptr());
+
+            let png_avail = cf_png != 0 && IsClipboardFormatAvailable(cf_png) != 0;
+            let image_png_avail = cf_image_png != 0 && IsClipboardFormatAvailable(cf_image_png) != 0;
+            let dibv5_avail = IsClipboardFormatAvailable(CF_DIBV5) != 0;
+            let dib_avail = IsClipboardFormatAvailable(CF_DIB) != 0;
+            let image_format_present = png_avail || image_png_avail || dibv5_avail || dib_avail;
+
+            let probe_image = image_format_present
+                && ((!include_files && has_copy_files)
+                    || should_prefer_win_clipboard_image_over_text(&text));
+
             let mut raw_png: Option<Vec<u8>> = None;
+            let mut raw_image_png: Option<Vec<u8>> = None;
             let mut raw_dib_v5: Option<Vec<u8>> = None;
             let mut raw_dib_legacy: Option<Vec<u8>> = None;
-            if text.is_empty() {
-                let png_fmt_name = wide_z("PNG");
-                let cf_png = RegisterClipboardFormatW(png_fmt_name.as_ptr());
-                if let Some(bytes) =
-                    read_win_clipboard_global_bytes(cf_png, kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES)
-                    && super::is_valid_png_bytes(&bytes)
-                {
-                    raw_png = Some(bytes);
+            if probe_image {
+                if png_avail {
+                    raw_png =
+                        read_win_clipboard_global_bytes(cf_png, MAX_WIN_CLIPBOARD_RAW_PNG_BYTES);
                 }
-                if raw_png.is_none() {
+                if image_png_avail {
+                    raw_image_png = read_win_clipboard_global_bytes(
+                        cf_image_png,
+                        MAX_WIN_CLIPBOARD_RAW_PNG_BYTES,
+                    );
+                }
+                if dibv5_avail {
                     raw_dib_v5 = read_win_clipboard_global_bytes(CF_DIBV5, 64 * 1024 * 1024);
+                }
+                if dib_avail {
                     raw_dib_legacy = read_win_clipboard_global_bytes(CF_DIB, 64 * 1024 * 1024);
                 }
             }
             clip_guard.close_clipboard();
 
-            if !text.is_empty() {
-                super::LocalClipboardBundle {
+            let raw_png_len = raw_png.as_ref().map_or(0, Vec::len);
+            let raw_image_png_len = raw_image_png.as_ref().map_or(0, Vec::len);
+            let raw_dibv5_len = raw_dib_v5.as_ref().map_or(0, Vec::len);
+            let raw_dib_len = raw_dib_legacy.as_ref().map_or(0, Vec::len);
+
+            let decoded_png = if probe_image {
+                raw_png
+                    .and_then(super::fit_clipboard_png_bytes)
+                    .or_else(|| raw_image_png.and_then(super::fit_clipboard_png_bytes))
+                    .or_else(|| raw_dib_v5.as_deref().and_then(super::dib_to_png_bytes))
+                    .or_else(|| raw_dib_legacy.as_deref().and_then(super::dib_to_png_bytes))
+            } else {
+                None
+            };
+
+            if probe_image && decoded_png.is_none() {
+                maybe_warn_win_clipboard_image_failure(
+                    seq,
+                    png_avail,
+                    image_png_avail,
+                    dibv5_avail,
+                    dib_avail,
+                    raw_png_len,
+                    raw_image_png_len,
+                    raw_dibv5_len,
+                    raw_dib_len,
+                );
+            }
+
+            let trimmed_text = text.trim();
+            let decision = decide_win_clipboard_format(WinClipboardFormatProbe {
+                include_files,
+                has_copy_files,
+                has_resolved_file_paths: false,
+                has_image_data: decoded_png.is_some(),
+                has_text: !trimmed_text.is_empty(),
+                text_is_multiline: trimmed_text.contains('\n') || trimmed_text.contains('\r'),
+                text_char_len: trimmed_text.chars().count(),
+            });
+
+            match decision {
+                WinClipboardFormatDecision::OpaqueFiles => {
+                    if probe_image && decoded_png.is_none() {
+                        skip_cache = true;
+                    }
+                    super::LocalClipboardBundle {
+                        kind: "files".into(),
+                        text: String::new(),
+                        files: Vec::new(),
+                        seq,
+                        updated_at_ms,
+                        age_ms,
+                        image_png_base64: None,
+                        image_sha256: None,
+                    }
+                }
+                WinClipboardFormatDecision::Image => {
+                    let png_bytes = decoded_png.unwrap_or_default();
+                    super::LocalClipboardBundle {
+                        kind: "image".into(),
+                        text: String::new(),
+                        files: Vec::new(),
+                        seq,
+                        updated_at_ms,
+                        age_ms,
+                        image_png_base64: Some(kuku_remote::base64_encode(&png_bytes)),
+                        image_sha256: Some(super::sha256_hex_bytes(&png_bytes)),
+                    }
+                }
+                WinClipboardFormatDecision::Text => super::LocalClipboardBundle {
                     kind: "text".into(),
                     text,
                     files: Vec::new(),
@@ -17181,35 +17410,26 @@ pub fn read_local_clipboard_bundle_ex(
                     age_ms,
                     image_png_base64: None,
                     image_sha256: None,
-                }
-            } else if let Some(png_bytes) = raw_png
-                .or_else(|| raw_dib_v5.as_deref().and_then(super::dib_to_png_bytes))
-                .or_else(|| raw_dib_legacy.as_deref().and_then(super::dib_to_png_bytes))
-            {
-                super::LocalClipboardBundle {
-                    kind: "image".into(),
-                    text: String::new(),
-                    files: Vec::new(),
-                    seq,
-                    updated_at_ms,
-                    age_ms,
-                    image_png_base64: Some(kuku_remote::base64_encode(&png_bytes)),
-                    image_sha256: Some(super::sha256_hex_bytes(&png_bytes)),
-                }
-            } else {
-                super::LocalClipboardBundle {
-                    kind: "empty".into(),
-                    text: String::new(),
-                    files: Vec::new(),
-                    seq,
-                    updated_at_ms,
-                    age_ms,
-                    image_png_base64: None,
-                    image_sha256: None,
+                },
+                WinClipboardFormatDecision::Files | WinClipboardFormatDecision::Empty => {
+                    if probe_image && decoded_png.is_none() {
+                        skip_cache = true;
+                    }
+                    super::LocalClipboardBundle {
+                        kind: "empty".into(),
+                        text: String::new(),
+                        files: Vec::new(),
+                        seq,
+                        updated_at_ms,
+                        age_ms,
+                        image_png_base64: None,
+                        image_sha256: None,
+                    }
                 }
             }
         };
         if seq != 0
+            && !skip_cache
             && let Ok(mut guard) = cache.lock()
         {
             *guard = Some((seq, include_files, bundle.clone()));
@@ -20188,5 +20408,111 @@ mod win_unit_tests {
         assert_eq!(compute_win_capture_max_h_for_rotation(1920, 1080, 2, 1080), 1080);
         assert_eq!(compute_win_capture_max_h_for_rotation(1920, 1080, 1, 1080), 0);
         assert_eq!(compute_win_capture_max_h_for_rotation(3840, 2160, 4, 1440), 1440);
+    }
+
+    #[test]
+    fn win_clipboard_format_priority_handles_snowair_save_and_copy() {
+        // 1. SnowAir/Snipaste/WeChat: CF_HDROP + bitmap image with include_files=false -> Image
+        assert_eq!(
+            decide_win_clipboard_format(WinClipboardFormatProbe {
+                include_files: false,
+                has_copy_files: true,
+                has_resolved_file_paths: false,
+                has_image_data: true,
+                has_text: false,
+                text_is_multiline: false,
+                text_char_len: 0,
+            }),
+            WinClipboardFormatDecision::Image
+        );
+
+        // 2. Normal file copy in Explorer: CF_HDROP without bitmap, include_files=false -> OpaqueFiles
+        assert_eq!(
+            decide_win_clipboard_format(WinClipboardFormatProbe {
+                include_files: false,
+                has_copy_files: true,
+                has_resolved_file_paths: false,
+                has_image_data: false,
+                has_text: false,
+                text_is_multiline: false,
+                text_char_len: 0,
+            }),
+            WinClipboardFormatDecision::OpaqueFiles
+        );
+
+        // 3. File sync enabled with resolved paths -> Files
+        assert_eq!(
+            decide_win_clipboard_format(WinClipboardFormatProbe {
+                include_files: true,
+                has_copy_files: true,
+                has_resolved_file_paths: true,
+                has_image_data: true,
+                has_text: false,
+                text_is_multiline: false,
+                text_char_len: 0,
+            }),
+            WinClipboardFormatDecision::Files
+        );
+
+        // 4. Image + single-line file path / URL metadata -> Image
+        assert_eq!(
+            decide_win_clipboard_format(WinClipboardFormatProbe {
+                include_files: false,
+                has_copy_files: false,
+                has_resolved_file_paths: false,
+                has_image_data: true,
+                has_text: true,
+                text_is_multiline: false,
+                text_char_len: 42,
+            }),
+            WinClipboardFormatDecision::Image
+        );
+        assert!(should_prefer_win_clipboard_image_over_text(
+            r"C:\Users\demo\Pictures\SnowAir_20261221.png"
+        ));
+        assert!(should_prefer_win_clipboard_image_over_text("   "));
+
+        // 5. Image + multiline rich text/table -> Text
+        assert_eq!(
+            decide_win_clipboard_format(WinClipboardFormatProbe {
+                include_files: false,
+                has_copy_files: false,
+                has_resolved_file_paths: false,
+                has_image_data: true,
+                has_text: true,
+                text_is_multiline: true,
+                text_char_len: 20,
+            }),
+            WinClipboardFormatDecision::Text
+        );
+        assert!(!should_prefer_win_clipboard_image_over_text("col1\tcol2\nrow1\trow2"));
+
+        // 6. Image + huge single-line text (> 1024 chars) -> Text
+        assert_eq!(
+            decide_win_clipboard_format(WinClipboardFormatProbe {
+                include_files: false,
+                has_copy_files: false,
+                has_resolved_file_paths: false,
+                has_image_data: true,
+                has_text: true,
+                text_is_multiline: false,
+                text_char_len: 2048,
+            }),
+            WinClipboardFormatDecision::Text
+        );
+
+        // 7. Plain text only -> Text; nothing -> Empty
+        assert_eq!(
+            decide_win_clipboard_format(WinClipboardFormatProbe {
+                has_text: true,
+                text_char_len: 5,
+                ..Default::default()
+            }),
+            WinClipboardFormatDecision::Text
+        );
+        assert_eq!(
+            decide_win_clipboard_format(WinClipboardFormatProbe::default()),
+            WinClipboardFormatDecision::Empty
+        );
     }
 }

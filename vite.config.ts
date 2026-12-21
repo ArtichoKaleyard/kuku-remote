@@ -93,7 +93,13 @@ export default defineConfig(async () => ({
           ) {
             return "ui-primitives";
           }
-          if (id.includes("/src/i18n/")) {
+          const normalizedId = id.replace(/\\/g, "/");
+          const localeMatch = normalizedId.match(/\/src\/i18n\/locales\/([^/]+)\.json$/);
+          if (localeMatch) {
+            const stem = localeMatch[1];
+            return stem === "en" ? "i18n-catalog" : `i18n-locale-${stem}`;
+          }
+          if (normalizedId.includes("/src/i18n/")) {
             return "i18n-catalog";
           }
           if (

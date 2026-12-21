@@ -425,6 +425,28 @@ function resolveStreamQualityWireWithYuv444(
   return resolveStreamQualityWire(preset, options);
 }
 
+function buildStreamQualitySignature(
+  preset: StreamQualityPreset,
+  maxFps?: number | null,
+  maxHeightPx?: number | null,
+  bitrateKbps?: number | null,
+  dynamicFps?: boolean | null,
+  yuv444?: boolean | null,
+  dataSaver?: boolean | null,
+  preferredCodec?: PreferredVideoCodec | null
+): string {
+  return JSON.stringify([
+    preset,
+    maxFps ?? null,
+    maxHeightPx ?? null,
+    bitrateKbps ?? null,
+    dynamicFps ?? null,
+    yuv444 ?? null,
+    dataSaver ?? null,
+    preferredCodec ?? null,
+  ]);
+}
+
 function setRemoteStreamQualityWithYuv444(
   hostId: string,
   targetId: string,
@@ -2194,7 +2216,11 @@ export default function App() {
           a.capture_backend === b.capture_backend &&
           a.input_backend === b.input_backend &&
           a.wayland_restore_token_saved === b.wayland_restore_token_saved &&
-          a.portal_session_active === b.portal_session_active
+          a.portal_session_active === b.portal_session_active &&
+          a.permission_hint === b.permission_hint &&
+          a.macos_bundle_path === b.macos_bundle_path &&
+          a.macos_app_translocated === b.macos_app_translocated &&
+          a.macos_outside_applications === b.macos_outside_applications
       );
 
     const refreshFull = () => {
@@ -2290,6 +2316,35 @@ export default function App() {
     isStandaloneSession,
     windowView.kind,
   ]);
+
+  // Bounded retry when native agentHostStatus is still null shortly after mount (e.g. cold IPC startup).
+  useEffect(() => {
+    if (
+      isWebControllerRuntime() ||
+      isStandaloneSession ||
+      windowView.kind === "host-guard" ||
+      windowView.kind === "crash" ||
+      agentHostStatusRef.current !== null
+    ) {
+      return;
+    }
+    let cancelled = false;
+    const timers = [1000, 3000, 6000].map((delay) =>
+      window.setTimeout(() => {
+        if (cancelled || agentHostStatusRef.current !== null) return;
+        void remoteApi
+          .getAgentHostStatus()
+          .then((st) => {
+            if (!cancelled) setAgentHostStatus(st);
+          })
+          .catch(() => {});
+      }, delay)
+    );
+    return () => {
+      cancelled = true;
+      for (const id of timers) window.clearTimeout(id);
+    };
+  }, [isStandaloneSession, windowView.kind]);
 
   useEffect(() => {
     const resolved = applyThemePreferencesToDom(themePrefs);
@@ -6636,6 +6691,26 @@ export default function App() {
     []
   );
 
+  const lastClipSyncErrToastRef = useRef<{ msg: string; at: number }>({ msg: "", at: 0 });
+  const notifyClipboardSyncError = useCallback(
+    (err: unknown) => {
+      const raw = err instanceof Error ? err.message : String(err ?? "");
+      if (!/CLIPBOARD_IMAGE_TOO_LARGE|CAPABILITY_UNSUPPORTED/i.test(raw)) {
+        return;
+      }
+      const msg = localizeRemoteError(err, tFuncRef.current);
+      const now = Date.now();
+      const prev = lastClipSyncErrToastRef.current;
+      if (prev.msg === msg && now - prev.at < 8000) {
+        return;
+      }
+      lastClipSyncErrToastRef.current = { msg, at: now };
+      console.warn("[clipboard.sync]", raw);
+      showToast(msg);
+    },
+    [showToast]
+  );
+
   const preSyncLocalClipboardForContextMenu = useCallback(
     async (hostArg?: ConnectedHostView | null, targetArg?: RemoteTargetSummary | null) => {
       if (!autoClipboardRef.current || viewOnlyModeRef.current) return;
@@ -6707,15 +6782,18 @@ export default function App() {
               lastSyncedLocalClipSeqRef.current = bundle.seq;
             }
             remoteClipboardOwnedRef.current = false;
+          } else if (pngBytes > MAX_CLIPBOARD_IMAGE_PNG_BYTES) {
+            notifyClipboardSyncError("CLIPBOARD_IMAGE_TOO_LARGE");
           }
         }
-      } catch {
-        // Non-blocking pre-sync: never interrupt user focus or right-click interaction
+      } catch (err) {
+        // Non-blocking pre-sync: surface actionable clipboard errors without breaking focus/menu flow
+        notifyClipboardSyncError(err);
       } finally {
         preSyncClipInFlightRef.current = false;
       }
     },
-    [computeLocalClipFingerprint]
+    [computeLocalClipFingerprint, notifyClipboardSyncError]
   );
 
   const computeFastTextHash = useCallback((text: string): string => {
@@ -6832,6 +6910,9 @@ export default function App() {
           }
           const pngBytes = decodedBase64ByteLength(decision.imagePngBase64);
           if (pngBytes <= 0 || pngBytes > MAX_CLIPBOARD_IMAGE_PNG_BYTES) {
+            if (pngBytes > MAX_CLIPBOARD_IMAGE_PNG_BYTES) {
+              notifyClipboardSyncError("CLIPBOARD_IMAGE_TOO_LARGE");
+            }
             return;
           }
           await remoteApi.setRemoteClipboardImage(
@@ -7022,8 +7103,9 @@ export default function App() {
             ageLabel,
           });
         }
-      } catch {
-        // Non-blocking Smart Clipboard reconciliation
+      } catch (err) {
+        // Non-blocking Smart Clipboard reconciliation; still surface oversize/capability errors
+        notifyClipboardSyncError(err);
       } finally {
         smartReconcileInFlightRef.current = false;
         if (pendingSmartReconcileRetryRef.current) {
@@ -7034,7 +7116,7 @@ export default function App() {
         }
       }
     },
-    [computeFastTextHash, computeLocalClipFingerprint, showToast]
+    [computeFastTextHash, computeLocalClipFingerprint, notifyClipboardSyncError, showToast]
   );
   reconcileSmartClipboardRef.current = reconcileSmartClipboard;
 
@@ -7144,6 +7226,8 @@ export default function App() {
                 lastSyncedLocalClipSeqRef.current = bundle.seq;
               }
               remoteClipboardOwnedRef.current = false;
+            } else if (pngBytes > MAX_CLIPBOARD_IMAGE_PNG_BYTES) {
+              notifyClipboardSyncError("CLIPBOARD_IMAGE_TOO_LARGE");
             }
           } else if (
             hasFreshLocalCopy &&
@@ -7160,8 +7244,9 @@ export default function App() {
             await remoteApi.setRemoteClipboard(host.host_id, target.id, bundle.text);
           }
         }
-      } catch {
-        // Proceed with remote paste chord even if local bundle read fails
+      } catch (err) {
+        // Proceed with remote paste chord even if local bundle read fails; surface actionable errors
+        notifyClipboardSyncError(err);
       } finally {
         pasteSyncInFlightRef.current = false;
       }
@@ -7172,6 +7257,7 @@ export default function App() {
     [
       computeLocalClipFingerprint,
       enqueueStageUploadBatch,
+      notifyClipboardSyncError,
       sendTargetPasteCombo,
       showToast,
       waitForStageHostReconnect,
@@ -7854,20 +7940,43 @@ export default function App() {
                       yuv444: qCfg.preferYuv444,
                     }
                   );
+                  const reconnectBitrateKbps =
+                    qCfg.customBitrateMbps != null
+                      ? Math.round(qCfg.customBitrateMbps * 1000)
+                      : null;
+                  const reconnectQualitySig = buildStreamQualitySignature(
+                    wirePreset,
+                    reqFps,
+                    maxHeightPx,
+                    reconnectBitrateKbps,
+                    qCfg.userStreamFps == null,
+                    qCfg.preferYuv444,
+                    qCfg.dataSaver,
+                    codecFlags.preferredCodec
+                  );
+                  lastAppliedStreamQualityRef.current = {
+                    hostId: reconnectedView.host_id,
+                    sig: reconnectQualitySig,
+                  };
                   void setRemoteStreamQualityWithYuv444(
                     reconnectedView.host_id,
                     nextTarget.id,
                     wirePreset,
                     reqFps,
                     maxHeightPx,
-                    qCfg.customBitrateMbps != null
-                      ? Math.round(qCfg.customBitrateMbps * 1000)
-                      : null,
+                    reconnectBitrateKbps,
                     qCfg.userStreamFps == null,
                     qCfg.preferYuv444,
                     qCfg.dataSaver,
                     codecFlags.preferredCodec
-                  ).catch(() => {});
+                  ).catch(() => {
+                    if (
+                      lastAppliedStreamQualityRef.current?.hostId === reconnectedView.host_id &&
+                      lastAppliedStreamQualityRef.current.sig === reconnectQualitySig
+                    ) {
+                      lastAppliedStreamQualityRef.current = null;
+                    }
+                  });
                   if (relativeMouseLockedRef.current) {
                     void remoteApi
                       .setRemoteCursorCapture(reconnectedView.host_id, nextTarget.id, true)
@@ -10336,6 +10445,7 @@ export default function App() {
   const prevStreamHostIdRef = useRef<string | null>(null);
   const activeStreamTargetIdInSessionRef = useRef<string | null>(null);
   const subscribedHostInWindowRef = useRef<string | null>(null);
+  const lastAppliedStreamQualityRef = useRef<{ hostId: string; sig: string } | null>(null);
   const streamHotSwitchRef = useRef<{
     hostId: string;
     switchTarget: (nextTargetId: string) => void;
@@ -10366,6 +10476,7 @@ export default function App() {
     activePointersRef.current.clear();
     if (switchedHost) {
       activeStreamTargetIdInSessionRef.current = null;
+      lastAppliedStreamQualityRef.current = null;
       renderedFramesInSessionRef.current = 0;
       streamDimsRef.current = { w: 0, h: 0 };
       viewportRef.current = DEFAULT_VIEWPORT;
@@ -10443,6 +10554,7 @@ export default function App() {
       setHasFirstFrame(false);
       setStreamStats({ fps: 0, w: 0, h: 0 });
     } else if (!activeHostConnected) {
+      lastAppliedStreamQualityRef.current = null;
       setStreamStats((prev) => (prev.fps === 0 ? prev : { ...prev, fps: 0 }));
     }
     if (!streamShouldRun || !activeHostId || !hasActiveTarget) {
@@ -10451,6 +10563,7 @@ export default function App() {
       if (prevSubHost) {
         subscribedHostInWindowRef.current = null;
         activeStreamTargetIdInSessionRef.current = null;
+        lastAppliedStreamQualityRef.current = null;
         // Pause frame transmission ONLY when THIS window previously subscribed to the stream!
         void remoteApi
           .unsubscribeRemoteStream(prevSubHost, prevSubTarget, isDedicatedSlotWindow)
@@ -10466,6 +10579,7 @@ export default function App() {
       const prevSubTarget = activeStreamTargetIdInSessionRef.current;
       subscribedHostInWindowRef.current = null;
       activeStreamTargetIdInSessionRef.current = null;
+      lastAppliedStreamQualityRef.current = null;
       void remoteApi
         .unsubscribeRemoteStream(prevSubHost, prevSubTarget, isDedicatedSlotWindow)
         .catch(() => {});
@@ -11248,22 +11362,45 @@ export default function App() {
               yuv444: latestQ.preferYuv444,
             }
           );
-          void setRemoteStreamQualityWithYuv444(
-            activeHostId,
-            targetIdToSub,
+          const customBitrateKbps =
+            latestQ.customBitrateMbps != null
+              ? Math.round(latestQ.customBitrateMbps * 1000)
+              : null;
+          const qualitySig = buildStreamQualitySignature(
             wirePreset,
             latestReqFps,
             maxHeightPx,
-            latestQ.customBitrateMbps != null
-              ? Math.round(latestQ.customBitrateMbps * 1000)
-              : null,
+            customBitrateKbps,
             latestAutoFps,
             latestQ.preferYuv444,
             latestQ.dataSaver,
             codecFlags.preferredCodec
-          ).catch(() => {});
-          if (isHotMonitorSwitch) {
-            void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
+          );
+          const skipQualityRpc =
+            isHotMonitorSwitch &&
+            lastAppliedStreamQualityRef.current?.hostId === activeHostId &&
+            lastAppliedStreamQualityRef.current.sig === qualitySig;
+          if (!skipQualityRpc) {
+            lastAppliedStreamQualityRef.current = { hostId: activeHostId, sig: qualitySig };
+            void setRemoteStreamQualityWithYuv444(
+              activeHostId,
+              targetIdToSub,
+              wirePreset,
+              latestReqFps,
+              maxHeightPx,
+              customBitrateKbps,
+              latestAutoFps,
+              latestQ.preferYuv444,
+              latestQ.dataSaver,
+              codecFlags.preferredCodec
+            ).catch(() => {
+              if (
+                lastAppliedStreamQualityRef.current?.hostId === activeHostId &&
+                lastAppliedStreamQualityRef.current.sig === qualitySig
+              ) {
+                lastAppliedStreamQualityRef.current = null;
+              }
+            });
           }
           sessionHybridBlockedRef.current = false;
           const targetMediaCaps = activeTargetObjRef.current?.capabilities?.media;
@@ -11280,7 +11417,7 @@ export default function App() {
                 activeHostId,
                 targetIdToSub,
                 true,
-                true,
+                !isHotMonitorSwitch,
                 hybridGfxMaxPatchKbpsRef.current,
                 allowPureTileLite
               )
@@ -12003,20 +12140,43 @@ export default function App() {
                         yuv444: qCfg.preferYuv444,
                       }
                     );
+                    const stallBitrateKbps =
+                      qCfg.customBitrateMbps != null
+                        ? Math.round(qCfg.customBitrateMbps * 1000)
+                        : null;
+                    const stallQualitySig = buildStreamQualitySignature(
+                      wirePreset,
+                      resubFps,
+                      maxHeightPx,
+                      stallBitrateKbps,
+                      qCfg.userStreamFps == null,
+                      qCfg.preferYuv444,
+                      qCfg.dataSaver,
+                      preferredCodecRef.current
+                    );
+                    lastAppliedStreamQualityRef.current = {
+                      hostId: activeHostId,
+                      sig: stallQualitySig,
+                    };
                     void setRemoteStreamQualityWithYuv444(
                       activeHostId,
                       curTid,
                       wirePreset,
                       resubFps,
                       maxHeightPx,
-                      qCfg.customBitrateMbps != null
-                        ? Math.round(qCfg.customBitrateMbps * 1000)
-                        : null,
+                      stallBitrateKbps,
                       qCfg.userStreamFps == null,
                       qCfg.preferYuv444,
                       qCfg.dataSaver,
                       preferredCodecRef.current
-                    ).catch(() => {});
+                    ).catch(() => {
+                      if (
+                        lastAppliedStreamQualityRef.current?.hostId === activeHostId &&
+                        lastAppliedStreamQualityRef.current.sig === stallQualitySig
+                      ) {
+                        lastAppliedStreamQualityRef.current = null;
+                      }
+                    });
                     void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
                   })
                   .catch(() => {});
@@ -12121,18 +12281,41 @@ export default function App() {
                 yuv444: qCfg.preferYuv444,
               }
             );
+            const wakeBitrateKbps =
+              qCfg.customBitrateMbps != null ? Math.round(qCfg.customBitrateMbps * 1000) : null;
+            const wakeQualitySig = buildStreamQualitySignature(
+              wirePreset,
+              resubFps,
+              maxHeightPx,
+              wakeBitrateKbps,
+              qCfg.userStreamFps == null,
+              qCfg.preferYuv444,
+              qCfg.dataSaver,
+              preferredCodecRef.current
+            );
+            lastAppliedStreamQualityRef.current = {
+              hostId: activeHostId,
+              sig: wakeQualitySig,
+            };
             void setRemoteStreamQualityWithYuv444(
               activeHostId,
               curTid,
               wirePreset,
               resubFps,
               maxHeightPx,
-              qCfg.customBitrateMbps != null ? Math.round(qCfg.customBitrateMbps * 1000) : null,
+              wakeBitrateKbps,
               qCfg.userStreamFps == null,
               qCfg.preferYuv444,
               qCfg.dataSaver,
               preferredCodecRef.current
-            ).catch(() => {});
+            ).catch(() => {
+              if (
+                lastAppliedStreamQualityRef.current?.hostId === activeHostId &&
+                lastAppliedStreamQualityRef.current.sig === wakeQualitySig
+              ) {
+                lastAppliedStreamQualityRef.current = null;
+              }
+            });
             void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
           })
           .catch(() => {});
@@ -12173,6 +12356,7 @@ export default function App() {
         const prevTid = activeStreamTargetIdInSessionRef.current;
         subscribedHostInWindowRef.current = null;
         activeStreamTargetIdInSessionRef.current = null;
+        lastAppliedStreamQualityRef.current = null;
         void remoteApi
           .unsubscribeRemoteStream(activeHostId, prevTid, isDedicatedSlotWindow)
           .catch(() => {});
@@ -14312,14 +14496,38 @@ export default function App() {
       prevTrigger.viewerShort === nextTrigger.viewerShort &&
       prevTrigger.viewerLong === nextTrigger.viewerLong &&
       prevTrigger.minAutoShortPx === nextTrigger.minAutoShortPx;
+    const targetBitrateKbps =
+      customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null;
+    const nextQualitySig = buildStreamQualitySignature(
+      wirePreset,
+      reqFps,
+      maxHeightPx,
+      targetBitrateKbps,
+      isDynamicFps,
+      currentYuv444,
+      dataSaver,
+      preferredCodecRef.current
+    );
+    if (
+      sameConnectedHost &&
+      prevTrigger.activeTargetId !== nextTrigger.activeTargetId &&
+      lastAppliedStreamQualityRef.current?.hostId === activeHostId &&
+      lastAppliedStreamQualityRef.current.sig === nextQualitySig
+    ) {
+      return;
+    }
     const sendQuality = () => {
+      lastAppliedStreamQualityRef.current = {
+        hostId: activeHostId,
+        sig: nextQualitySig,
+      };
       void setRemoteStreamQualityWithYuv444(
         activeHostId,
         activeTargetId,
         wirePreset,
         reqFps,
         maxHeightPx,
-        customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null,
+        targetBitrateKbps,
         isDynamicFps,
         currentYuv444,
         dataSaver,
@@ -14330,7 +14538,14 @@ export default function App() {
             void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (
+            lastAppliedStreamQualityRef.current?.hostId === activeHostId &&
+            lastAppliedStreamQualityRef.current.sig === nextQualitySig
+          ) {
+            lastAppliedStreamQualityRef.current = null;
+          }
+        });
     };
     if (onlyViewportChanged) {
       const timer = window.setTimeout(sendQuality, 320);
@@ -14873,13 +15088,28 @@ export default function App() {
         dataSaver: resolvedDataSaver,
         yuv444: resolvedYuv444,
       });
+      const customBitrateKbps = customMbps != null ? Math.round(customMbps * 1000) : null;
+      const nextQualitySig = buildStreamQualitySignature(
+        wirePreset,
+        fpsVal,
+        maxHeightPx,
+        customBitrateKbps,
+        isDynamicFps,
+        resolvedYuv444,
+        resolvedDataSaver,
+        preferredCodecRef.current
+      );
+      lastAppliedStreamQualityRef.current = {
+        hostId: activeHost.host_id,
+        sig: nextQualitySig,
+      };
       void setRemoteStreamQualityWithYuv444(
         activeHost.host_id,
         activeTarget.id,
         wirePreset,
         fpsVal,
         maxHeightPx,
-        customMbps != null ? Math.round(customMbps * 1000) : null,
+        customBitrateKbps,
         isDynamicFps,
         resolvedYuv444,
         resolvedDataSaver,
@@ -14890,7 +15120,15 @@ export default function App() {
             void remoteApi.requestRemoteKeyframe(activeHost.host_id).catch(() => {});
           }
         })
-        .catch((err) => showToast(localizeRemoteError(err, t)));
+        .catch((err) => {
+          if (
+            lastAppliedStreamQualityRef.current?.hostId === activeHost.host_id &&
+            lastAppliedStreamQualityRef.current.sig === nextQualitySig
+          ) {
+            lastAppliedStreamQualityRef.current = null;
+          }
+          showToast(localizeRemoteError(err, t));
+        });
     },
     [
       activeHost,
@@ -15075,20 +15313,44 @@ export default function App() {
           codecFlags.preferVp9,
           codecFlags.preferredCodec
         )
-        .then(() =>
-          setRemoteStreamQualityWithYuv444(
+        .then(() => {
+          const codecBitrateKbps =
+            customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null;
+          const codecQualitySig = buildStreamQualitySignature(
+            wirePreset,
+            fpsVal,
+            maxHeightPx,
+            codecBitrateKbps,
+            isDynamicFps,
+            preferYuv444,
+            dataSaver,
+            saved
+          );
+          lastAppliedStreamQualityRef.current = {
+            hostId: activeHost.host_id,
+            sig: codecQualitySig,
+          };
+          return setRemoteStreamQualityWithYuv444(
             activeHost.host_id,
             activeTarget.id,
             wirePreset,
             fpsVal,
             maxHeightPx,
-            customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null,
+            codecBitrateKbps,
             isDynamicFps,
             preferYuv444,
             dataSaver,
             saved
-          )
-        )
+          ).catch((err) => {
+            if (
+              lastAppliedStreamQualityRef.current?.hostId === activeHost.host_id &&
+              lastAppliedStreamQualityRef.current.sig === codecQualitySig
+            ) {
+              lastAppliedStreamQualityRef.current = null;
+            }
+            throw err;
+          });
+        })
         .then(() => remoteApi.requestRemoteKeyframe(activeHost.host_id))
         .catch((err) => showToast(localizeRemoteError(err, t)));
     },
@@ -18362,7 +18624,7 @@ export default function App() {
     }>("local-clipboard-changed", (ev) => {
       if (!active || !autoClipboardRef.current) return;
       if (typeof document !== "undefined") {
-        if (!document.hasFocus() || document.visibilityState !== "visible") return;
+        if (document.visibilityState !== "visible") return;
       }
       const curHostId = activeHostIdRef.current;
       if (!curHostId) return;
@@ -18378,7 +18640,7 @@ export default function App() {
         debounceTimer = null;
         if (!active || !autoClipboardRef.current) return;
         if (typeof document !== "undefined") {
-          if (!document.hasFocus() || document.visibilityState !== "visible") return;
+          if (document.visibilityState !== "visible") return;
         }
         void reconcileSmartClipboardRef.current?.();
       }, 60);
@@ -19824,12 +20086,32 @@ export default function App() {
   );
   startEnableHostFlowRef.current = startEnableHostFlow;
 
+  const handleRefreshAgentHostStatus = useCallback(() => {
+    void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+  }, []);
+
+  const handleResetMacosTcc = useCallback(() => {
+    void remoteApi
+      .requestDesktopPermission("macos_tcc_reset")
+      .then((perms) => {
+        desktopPermissionsRef.current = perms;
+        setDesktopPermissions(perms);
+        void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+        showToast(t("macosPerm.resetTccToast"));
+      })
+      .catch((e) => showToast(localizeRemoteError(e, t)));
+  }, [showToast, t]);
+
+  const handleRelaunchApp = useCallback(() => {
+    void remoteApi.relaunchApp().catch((e) => showToast(localizeRemoteError(e, t)));
+  }, [showToast, t]);
+
   const handleRequestWindowsAdminAction = useCallback(() => {
     void remoteApi
       .requestDesktopPermission("admin")
       .then((perms) => {
         setDesktopPermissions(perms);
-        if (!perms.is_elevated) {
+        if (!perms.is_elevated && !perms.service_bridge_ready) {
           showToast(t("agentShield.winElevateCancelledLimitedToast"));
         }
       })
@@ -20041,6 +20323,9 @@ export default function App() {
           .catch((e) => showToast(localizeRemoteError(e, t)));
       }}
       onRequestWindowsAdmin={handleRequestWindowsAdminAction}
+      onRefreshAgentHostStatus={handleRefreshAgentHostStatus}
+      onResetMacosTcc={handleResetMacosTcc}
+      onRelaunchApp={handleRelaunchApp}
       onSaveAgentPin={(pin) => {
         const cleaned = (pin ?? "").trim();
         void remoteApi
@@ -20428,7 +20713,7 @@ export default function App() {
       <MfaLoginChallengeDialog
         open={Boolean(mfaChallenge)}
         emailHint={mfaChallenge?.emailHint}
-        locale={language.startsWith("en") ? "en" : "zh"}
+        locale={language.startsWith("zh") ? "zh" : "en"}
         busy={mfaBusy}
         error={mfaError}
         onSubmit={handleVerifyMfaLogin}
@@ -22453,6 +22738,9 @@ export default function App() {
           onRequestCapturePerm={handleRequestCapturePermAction}
           onOpenA11yWizard={handleOpenA11yWizardAction}
           onRequestWindowsAdmin={handleRequestWindowsAdminAction}
+          onRefreshAgentHostStatus={handleRefreshAgentHostStatus}
+          onResetMacosTcc={handleResetMacosTcc}
+          onRelaunchApp={handleRelaunchApp}
           wallCount={screenWallConfig.items.length}
           wallPinnedItems={screenWallConfig.items}
           searchQuery={searchQuery}

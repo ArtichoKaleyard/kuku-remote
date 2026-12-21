@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
 import { ArrowDownLeft, ArrowUpRight, Check, ChevronDown, Copy, Ellipsis, LoaderCircle, Monitor, Pencil, Radar, ShieldAlert, ShieldCheck, Trash2, X } from "lucide-react";
-import { copyTextSafe, remoteApi } from "../api/remote";
+import { copyTextSafe, isWebControllerRuntime, remoteApi } from "../api/remote";
 import {
   dedupeBookmarks,
   extractBookmarkPeerCode,
@@ -34,6 +34,7 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
     onUpdateHostPreferences, onToggleLocalHosting, onOpenSettings, onShowToast,
     onRemoveBookmark, onConnectAddr, onConnectAssistInput, bookmarks, deviceMetaMap, connecting,
     desktopPermissions, onRequestCapturePerm, onOpenA11yWizard, onRequestWindowsAdmin,
+    onRefreshAgentHostStatus, onResetMacosTcc, onRelaunchApp,
   } = model;
   const localPeerNotice = resolveHomePeerIdNoticeState({
     hasLocalPeerCode: Boolean(privateCloud?.peer_code),
@@ -188,6 +189,11 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
             onClick={() => onToggleLocalHosting(!agentHostStatus.listening)}>
             {listening ? t("desk.stopReceiving") : t("proHome.assistAllowBtn")}
           </Button>}
+          {!isWebControllerRuntime() && !agentHostStatus && onRefreshAgentHostStatus && (
+            <Button type="button" variant="outline" size="sm" onClick={onRefreshAgentHostStatus}>
+              {t("desk.railHostRetry")}
+            </Button>
+          )}
         </div>
         {(() => {
           const macScreenGranted = Boolean(
@@ -203,6 +209,16 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
           ) {
             return null;
           }
+          const macPerm = desktopPermissions as typeof desktopPermissions & {
+            macos_bundle_path?: string | null;
+            macos_app_translocated?: boolean;
+            macos_outside_applications?: boolean;
+          };
+          const macOutsideApps = Boolean(
+            macPerm.macos_app_translocated || macPerm.macos_outside_applications
+          );
+          const resetCmd =
+            "tccutil reset ScreenCapture com.kukuvm.remote && tccutil reset Accessibility com.kukuvm.remote";
           const titleKey =
             !macScreenGranted && !macInputGranted
               ? "macosPerm.homeBannerBothTitle"
@@ -241,6 +257,40 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
                         {t("macosPerm.openScreenBtn")}
                       </Button>
                     )}
+                  </div>
+                  <div className="mt-2 space-y-1.5 border-t border-amber-500/25 pt-2">
+                    <div className="text-xs font-semibold">
+                      {t(macOutsideApps ? "macosPerm.outsideAppsWarnTitle" : "macosPerm.staleTccTitle")}
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">
+                      {macOutsideApps
+                        ? t("macosPerm.outsideAppsWarnDesc", { path: macPerm.macos_bundle_path || "" })
+                        : t("macosPerm.staleTccDesc")}
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {onResetMacosTcc && (
+                        <Button type="button" variant="outline" size="xs" onClick={onResetMacosTcc}>
+                          {t("macosPerm.resetTccBtn")}
+                        </Button>
+                      )}
+                      {onRelaunchApp && (
+                        <Button type="button" variant="outline" size="xs" onClick={onRelaunchApp}>
+                          {t("macosPerm.relaunchBtn")}
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => {
+                          void copyTextSafe(resetCmd).then((ok) =>
+                            onShowToast(ok ? t("macosPerm.copyResetCmdToast") : t("desk.copyFailed"))
+                          );
+                        }}
+                      >
+                        {t("macosPerm.copyResetCmdBtn")}
+                      </Button>
+                    </div>
                   </div>
                 </div>
               </div>

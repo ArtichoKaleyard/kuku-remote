@@ -758,6 +758,9 @@ export interface DesktopPermissionStatus {
   input_backend?: string | null;
   wayland_restore_token_saved?: boolean | null;
   portal_session_active?: boolean | null;
+  macos_bundle_path?: string | null;
+  macos_app_translocated?: boolean;
+  macos_outside_applications?: boolean;
 }
 
 export interface PortMappingTargetCapabilities {

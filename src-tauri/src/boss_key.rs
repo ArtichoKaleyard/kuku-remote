@@ -53,6 +53,8 @@ mod platform_imp {
     }
 
     pub fn set_recording(_recording: bool) {}
+    pub fn init_host_disconnect_hotkey(_app: AppHandle) {}
+    pub fn set_host_disconnect_hotkey_armed(_armed: bool) {}
     pub fn toggle_boss_mode(_app: &AppHandle) -> bool {
         false
     }
@@ -107,6 +109,7 @@ mod platform_imp {
     static BOSS_ENABLED: AtomicBool = AtomicBool::new(false);
     static BOSS_RECORDING: AtomicBool = AtomicBool::new(false);
     static BOSS_HIDDEN: AtomicBool = AtomicBool::new(false);
+    static HOST_DISCONNECT_ARMED: AtomicBool = AtomicBool::new(false);
     static BOSS_MODS_MASK: AtomicU8 = AtomicU8::new(0);
     static BOSS_WIN_VK: AtomicU32 = AtomicU32::new(0);
     #[cfg(target_os = "windows")]
@@ -308,6 +311,35 @@ mod platform_imp {
     static BOSS_TOGGLE_EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
     static LAST_BOSS_TOGGLE_MS: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0);
+    static LAST_HOST_DISCONNECT_MS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+
+    fn trigger_host_disconnect_global() {
+        if !HOST_DISCONNECT_ARMED.load(Ordering::Acquire) {
+            return;
+        }
+        let now_ms = BOSS_TOGGLE_EPOCH
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64
+            + 1;
+        let prev_ms = LAST_HOST_DISCONNECT_MS.load(Ordering::Acquire);
+        if prev_ms > 0 && now_ms.saturating_sub(prev_ms) < 250 {
+            return;
+        }
+        LAST_HOST_DISCONNECT_MS.store(now_ms, Ordering::Release);
+        let Some(app) = APP_HANDLE.get().cloned() else {
+            return;
+        };
+        if let Some(st) = app.try_state::<crate::RemoteAppState>() {
+            let _ = kuku_remote_backend::ops::disconnect_active_agent_sessions_inner(
+                &st,
+                "host_guard_hotkey",
+            );
+        }
+        let _ = app.emit("agent-host-guard-updated", ());
+        crate::desktop_tray::refresh_desktop_tray_and_guard(&app);
+    }
 
     fn trigger_toggle_global() {
         if BOSS_RECORDING.load(Ordering::Acquire) {
@@ -415,9 +447,16 @@ mod platform_imp {
         use crate::desktop_host::platform::WINMSG;
 
         const HOTKEY_ID: i32 = 0x4B4B;
+        const DISCONNECT_HOTKEY_ID: i32 = 2;
         const WM_HOTKEY: u32 = 0x0312;
         const WM_APP_RECONFIGURE: u32 = 0x8051;
+        const WM_APP_SET_DISCONNECT: u32 = 0x8052;
         const PM_NOREMOVE: u32 = 0x0000;
+        const MOD_ALT: u32 = 0x0001;
+        const MOD_CONTROL: u32 = 0x0002;
+        const MOD_SHIFT: u32 = 0x0004;
+        const MOD_NOREPEAT: u32 = 0x4000;
+        const VK_D: u32 = 0x44;
 
         #[link(name = "user32")]
         unsafe extern "system" {
@@ -468,10 +507,36 @@ mod platform_imp {
                         let _ = tid_tx.send(GetCurrentThreadId());
 
                         let mut active_registered = false;
+                        let mut disconnect_registered = false;
                         let mut msg = WINMSG::default();
                         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
-                            if msg.message == WM_HOTKEY && msg.w_param == HOTKEY_ID as usize {
-                                super::trigger_toggle_global();
+                            if msg.message == WM_HOTKEY {
+                                if msg.w_param == HOTKEY_ID as usize {
+                                    super::trigger_toggle_global();
+                                } else if msg.w_param == DISCONNECT_HOTKEY_ID as usize {
+                                    std::thread::Builder::new()
+                                        .name("kuku-host-disconnect".into())
+                                        .spawn(super::trigger_host_disconnect_global)
+                                        .ok();
+                                }
+                                continue;
+                            }
+                            if msg.message == WM_APP_SET_DISCONNECT {
+                                let want = msg.w_param != 0;
+                                if want && !disconnect_registered {
+                                    if RegisterHotKey(
+                                        ptr::null_mut(),
+                                        DISCONNECT_HOTKEY_ID,
+                                        MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
+                                        VK_D,
+                                    ) != 0
+                                    {
+                                        disconnect_registered = true;
+                                    }
+                                } else if !want && disconnect_registered {
+                                    let _ = UnregisterHotKey(ptr::null_mut(), DISCONNECT_HOTKEY_ID);
+                                    disconnect_registered = false;
+                                }
                                 continue;
                             }
                             if msg.message == WM_APP_RECONFIGURE {
@@ -499,6 +564,9 @@ mod platform_imp {
                         }
                         if active_registered {
                             let _ = UnregisterHotKey(ptr::null_mut(), HOTKEY_ID);
+                        }
+                        if disconnect_registered {
+                            let _ = UnregisterHotKey(ptr::null_mut(), DISCONNECT_HOTKEY_ID);
                         }
                     });
                 let tid = tid_rx.recv().unwrap_or(0);
@@ -534,6 +602,19 @@ mod platform_imp {
                 Err(_) => (false, Some("hotkey_backend_timeout".to_owned())),
             }
         }
+
+        pub(crate) fn set_disconnect_armed(armed: bool) {
+            let entry = if armed {
+                ensure_worker()
+            } else {
+                WORKER_HANDLE.get().filter(|(tid, _)| *tid != 0)
+            };
+            if let Some((tid, _)) = entry {
+                unsafe {
+                    let _ = PostThreadMessageW(*tid, WM_APP_SET_DISCONNECT, usize::from(armed), 0);
+                }
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -554,8 +635,35 @@ mod platform_imp {
             super::trigger_toggle_global();
         }
 
+        // Carbon virtual key code & modifier masks (`HIToolbox/Events.h`):
+        // kVK_ANSI_D = 0x02, cmdKey = 0x0100, shiftKey = 0x0200,
+        // optionKey = 0x0800, controlKey = 0x1000 => controlKey | optionKey | shiftKey = 0x1A00.
+        const MAC_KVK_ANSI_D: u32 = 0x02;
+        const MAC_SHIFT_KEY: u32 = 0x0200;
+        const MAC_OPTION_KEY: u32 = 0x0800;
+        const MAC_CONTROL_KEY: u32 = 0x1000;
+
+        extern "C" fn on_carbon_disconnect_hotkey() {
+            std::thread::Builder::new()
+                .name("kuku-host-disconnect".into())
+                .spawn(super::trigger_host_disconnect_global)
+                .ok();
+        }
+
         pub(crate) fn backend_name() -> &'static str {
             "macos_carbon_hotkey"
+        }
+
+        pub(crate) fn set_disconnect_armed(armed: bool) {
+            if armed {
+                let _ = kuku_remote_backend::desktop_host::register_macos_disconnect_hotkey(
+                    MAC_KVK_ANSI_D,
+                    MAC_CONTROL_KEY | MAC_OPTION_KEY | MAC_SHIFT_KEY,
+                    on_carbon_disconnect_hotkey,
+                );
+            } else {
+                kuku_remote_backend::desktop_host::unregister_macos_disconnect_hotkey();
+            }
         }
 
         pub(crate) fn apply(parsed: Option<&ParsedBossShortcut>) -> (bool, Option<String>) {
@@ -596,6 +704,10 @@ mod platform_imp {
         const GRAB_MODE_ASYNC: c_int = 1;
         const LOCK_MASK: c_uint = 1 << 1;
         const MOD2_MASK: c_uint = 1 << 4;
+        const XK_D: c_ulong = 0x0064;
+        const X11_SHIFT_MASK: c_uint = 1 << 0;
+        const X11_CONTROL_MASK: c_uint = 1 << 2;
+        const X11_MOD1_MASK: c_uint = 1 << 3;
 
         #[repr(C)]
         #[derive(Clone, Copy)]
@@ -678,9 +790,12 @@ mod platform_imp {
             0
         }
 
-        struct LinuxReq {
-            target: Option<(u32, u32)>,
-            ack_tx: mpsc::SyncSender<Result<bool, &'static str>>,
+        enum LinuxReq {
+            SetBoss {
+                target: Option<(u32, u32)>,
+                ack_tx: mpsc::SyncSender<Result<bool, &'static str>>,
+            },
+            SetDisconnect(bool),
         }
 
         static LINUX_WORKER: OnceLock<Option<(c_int, mpsc::Sender<LinuxReq>)>> = OnceLock::new();
@@ -743,74 +858,138 @@ mod platform_imp {
                             let root = x_root(dpy);
                             let xfd = x_conn(dpy);
                             let mut active_grab: Option<(c_int, c_uint)> = None;
+                            let mut disconnect_grab: Option<(c_int, c_uint)> = None;
 
                             loop {
                                 while x_pending(dpy) > 0 {
                                     let mut ev = std::mem::zeroed::<XEvent>();
                                     let _ = x_next(dpy, &mut ev);
-                                    if ev.type_ == KEY_PRESS
-                                        && let Some((kc, mods)) = active_grab
-                                    {
+                                    if ev.type_ == KEY_PRESS {
                                         let clean_state = ev.xkey.state & !(LOCK_MASK | MOD2_MASK);
-                                        if ev.xkey.keycode == kc as c_uint && clean_state == mods {
+                                        if let Some((kc, mods)) = active_grab
+                                            && ev.xkey.keycode == kc as c_uint
+                                            && clean_state == mods
+                                        {
                                             super::trigger_toggle_global();
+                                        }
+                                        if let Some((kc, mods)) = disconnect_grab
+                                            && ev.xkey.keycode == kc as c_uint
+                                            && clean_state == mods
+                                        {
+                                            std::thread::Builder::new()
+                                                .name("kuku-host-disconnect".into())
+                                                .spawn(super::trigger_host_disconnect_global)
+                                                .ok();
                                         }
                                     }
                                 }
 
                                 while let Ok(req) = req_rx.try_recv() {
-                                    if let Some((old_kc, old_mods)) = active_grab.take() {
-                                        for extra in
-                                            [0, LOCK_MASK, MOD2_MASK, LOCK_MASK | MOD2_MASK]
-                                        {
-                                            let _ = x_ungrab(dpy, old_kc, old_mods | extra, root);
-                                        }
-                                        let _ = x_sync(dpy, 0);
-                                    }
-                                    let res = match req.target {
-                                        Some((keysym, mods)) => {
-                                            let kc = x_sym2kc(dpy, keysym as c_ulong) as c_int;
-                                            if kc == 0 {
-                                                Err("unsupported_shortcut_key")
-                                            } else {
-                                                X11_GRAB_ERROR.store(false, Ordering::Release);
-                                                let prev_err = x_err(Some(x11_error_handler));
+                                    match req {
+                                        LinuxReq::SetBoss { target, ack_tx } => {
+                                            if let Some((old_kc, old_mods)) = active_grab.take() {
                                                 for extra in
                                                     [0, LOCK_MASK, MOD2_MASK, LOCK_MASK | MOD2_MASK]
                                                 {
-                                                    let _ = x_grab(
-                                                        dpy,
-                                                        kc,
-                                                        mods | extra,
-                                                        root,
-                                                        0,
-                                                        GRAB_MODE_ASYNC,
-                                                        GRAB_MODE_ASYNC,
-                                                    );
+                                                    let _ = x_ungrab(dpy, old_kc, old_mods | extra, root);
                                                 }
                                                 let _ = x_sync(dpy, 0);
-                                                let _ = x_err(prev_err);
-                                                if X11_GRAB_ERROR.load(Ordering::Acquire) {
-                                                    for extra in [
-                                                        0,
-                                                        LOCK_MASK,
-                                                        MOD2_MASK,
-                                                        LOCK_MASK | MOD2_MASK,
-                                                    ] {
-                                                        let _ =
-                                                            x_ungrab(dpy, kc, mods | extra, root);
+                                            }
+                                            let res = match target {
+                                                Some((keysym, mods)) => {
+                                                    let kc = x_sym2kc(dpy, keysym as c_ulong) as c_int;
+                                                    if kc == 0 {
+                                                        Err("unsupported_shortcut_key")
+                                                    } else {
+                                                        X11_GRAB_ERROR.store(false, Ordering::Release);
+                                                        let prev_err = x_err(Some(x11_error_handler));
+                                                        for extra in
+                                                            [0, LOCK_MASK, MOD2_MASK, LOCK_MASK | MOD2_MASK]
+                                                        {
+                                                            let _ = x_grab(
+                                                                dpy,
+                                                                kc,
+                                                                mods | extra,
+                                                                root,
+                                                                0,
+                                                                GRAB_MODE_ASYNC,
+                                                                GRAB_MODE_ASYNC,
+                                                            );
+                                                        }
+                                                        let _ = x_sync(dpy, 0);
+                                                        let _ = x_err(prev_err);
+                                                        if X11_GRAB_ERROR.load(Ordering::Acquire) {
+                                                            for extra in [
+                                                                0,
+                                                                LOCK_MASK,
+                                                                MOD2_MASK,
+                                                                LOCK_MASK | MOD2_MASK,
+                                                            ] {
+                                                                let _ =
+                                                                    x_ungrab(dpy, kc, mods | extra, root);
+                                                            }
+                                                            let _ = x_sync(dpy, 0);
+                                                            Err("hotkey_conflict")
+                                                        } else {
+                                                            active_grab = Some((kc, mods));
+                                                            Ok(true)
+                                                        }
+                                                    }
+                                                }
+                                                None => Ok(false),
+                                            };
+                                            let _ = ack_tx.send(res);
+                                        }
+                                        LinuxReq::SetDisconnect(want) => {
+                                            if let Some((old_kc, old_mods)) = disconnect_grab.take() {
+                                                for extra in
+                                                    [0, LOCK_MASK, MOD2_MASK, LOCK_MASK | MOD2_MASK]
+                                                {
+                                                    let _ = x_ungrab(dpy, old_kc, old_mods | extra, root);
+                                                }
+                                                let _ = x_sync(dpy, 0);
+                                            }
+                                            if want {
+                                                let kc = x_sym2kc(dpy, XK_D) as c_int;
+                                                let mods = X11_CONTROL_MASK
+                                                    | X11_MOD1_MASK
+                                                    | X11_SHIFT_MASK;
+                                                if kc != 0 {
+                                                    X11_GRAB_ERROR.store(false, Ordering::Release);
+                                                    let prev_err = x_err(Some(x11_error_handler));
+                                                    for extra in
+                                                        [0, LOCK_MASK, MOD2_MASK, LOCK_MASK | MOD2_MASK]
+                                                    {
+                                                        let _ = x_grab(
+                                                            dpy,
+                                                            kc,
+                                                            mods | extra,
+                                                            root,
+                                                            0,
+                                                            GRAB_MODE_ASYNC,
+                                                            GRAB_MODE_ASYNC,
+                                                        );
                                                     }
                                                     let _ = x_sync(dpy, 0);
-                                                    Err("hotkey_conflict")
-                                                } else {
-                                                    active_grab = Some((kc, mods));
-                                                    Ok(true)
+                                                    let _ = x_err(prev_err);
+                                                    if X11_GRAB_ERROR.load(Ordering::Acquire) {
+                                                        for extra in [
+                                                            0,
+                                                            LOCK_MASK,
+                                                            MOD2_MASK,
+                                                            LOCK_MASK | MOD2_MASK,
+                                                        ] {
+                                                            let _ =
+                                                                x_ungrab(dpy, kc, mods | extra, root);
+                                                        }
+                                                        let _ = x_sync(dpy, 0);
+                                                    } else {
+                                                        disconnect_grab = Some((kc, mods));
+                                                    }
                                                 }
                                             }
                                         }
-                                        None => Ok(false),
-                                    };
-                                    let _ = req.ack_tx.send(res);
+                                    }
                                 }
 
                                 let mut pfds = [
@@ -833,6 +1012,12 @@ mod platform_imp {
                                     let mut drain = [0u8; 32];
                                     let _ = read(wake_r, drain.as_mut_ptr().cast(), drain.len());
                                 }
+                            }
+                            if let Some((old_kc, old_mods)) = disconnect_grab.take() {
+                                for extra in [0, LOCK_MASK, MOD2_MASK, LOCK_MASK | MOD2_MASK] {
+                                    let _ = x_ungrab(dpy, old_kc, old_mods | extra, root);
+                                }
+                                let _ = x_sync(dpy, 0);
                             }
                             let _ = close(wake_r);
                             let _ = x_close(dpy);
@@ -858,7 +1043,7 @@ mod platform_imp {
             };
             let (ack_tx, ack_rx) = mpsc::sync_channel(1);
             if req_tx
-                .send(LinuxReq {
+                .send(LinuxReq::SetBoss {
                     target: parsed.map(|p| (p.x11_keysym, p.x11_mods)),
                     ack_tx,
                 })
@@ -876,11 +1061,39 @@ mod platform_imp {
                 Err(_) => (false, Some("hotkey_backend_timeout".to_owned())),
             }
         }
+
+        pub(crate) fn set_disconnect_armed(armed: bool) {
+            let worker = if armed {
+                ensure_linux_worker()
+            } else {
+                LINUX_WORKER.get().and_then(|opt| opt.as_ref())
+            };
+            let Some((wfd, req_tx)) = worker else {
+                return;
+            };
+            if req_tx.send(LinuxReq::SetDisconnect(armed)).is_ok() {
+                let b = [1u8; 1];
+                unsafe {
+                    let _ = write(*wfd, b.as_ptr().cast(), 1);
+                }
+            }
+        }
     }
 
     pub fn init(app: &AppHandle, prefs: &crate::UiPreferencesView) {
         let _ = APP_HANDLE.set(app.clone());
         let _ = reconfigure(app, prefs);
+    }
+
+    pub fn init_host_disconnect_hotkey(app: AppHandle) {
+        let _ = APP_HANDLE.set(app);
+    }
+
+    pub fn set_host_disconnect_hotkey_armed(armed: bool) {
+        if HOST_DISCONNECT_ARMED.swap(armed, Ordering::AcqRel) == armed {
+            return;
+        }
+        os_hotkey::set_disconnect_armed(armed);
     }
 
     pub fn reconfigure(app: &AppHandle, prefs: &crate::UiPreferencesView) -> BossKeyStatusView {
@@ -1088,7 +1301,8 @@ mod platform_imp {
 }
 
 pub use platform_imp::{
-    exit_boss_mode, init, is_boss_hidden, reconfigure, set_recording, status, toggle_boss_mode,
+    exit_boss_mode, init, init_host_disconnect_hotkey, is_boss_hidden, reconfigure,
+    set_host_disconnect_hotkey_armed, set_recording, status, toggle_boss_mode,
 };
 
 #[cfg(target_os = "windows")]

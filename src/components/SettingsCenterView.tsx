@@ -67,6 +67,7 @@ import { HostConnectionTotpPanel } from "./HostConnectionTotpPanel";
 import { ThemePaletteControls } from "../theme/ThemePaletteControls";
 import { resolveIncomingControllerTransport } from "../utils/lanTransport";
 import { isLocalMacClient } from "../utils/hidKeyMap";
+import { normalizeLocaleCode } from "../i18n/localeUtils";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import type { ThemePreferencesV2 } from "../theme/themeEngine";
 import { CLOUD_COMPILED_IN, isCloudEnabled } from "../config/cloudFeature";
@@ -291,6 +292,9 @@ interface SettingsCenterViewProps {
   onRotateDynamicToken: () => void;
   onCopyDynamicToken: (token: string) => void;
   onRefreshAgentStatus: () => void;
+  onRefreshAgentHostStatus?: () => void;
+  onResetMacosTcc?: () => void;
+  onRelaunchApp?: () => void;
   onRemoveSelfHostedRelay: (id: string) => void;
   onUpdateSelfHostedRelayLinkMode?: (id: string, linkMode: RelayLinkMode) => void;
   onUpdateSelfHostedRelay?: (params: {
@@ -651,6 +655,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onRotateDynamicToken,
     onCopyDynamicToken,
     onRefreshAgentStatus,
+    onRefreshAgentHostStatus,
+    onResetMacosTcc,
+    onRelaunchApp,
     onRemoveSelfHostedRelay,
     onUpdateSelfHostedRelayLinkMode,
     onUpdateSelfHostedRelay,
@@ -3050,6 +3057,125 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     </div>
   );
 
+  const renderMacosTccRecoveryBlock = (screenGranted: boolean, inputGranted: boolean) => {
+    if (!isMacDesktop || !desktopPermissions?.supported || (screenGranted && inputGranted)) {
+      return null;
+    }
+    const macPerm = desktopPermissions as typeof desktopPermissions & {
+      macos_bundle_path?: string | null;
+      macos_app_translocated?: boolean;
+      macos_outside_applications?: boolean;
+    };
+    const macOutsideApps = Boolean(
+      macPerm.macos_app_translocated || macPerm.macos_outside_applications
+    );
+    const resetCmd =
+      "tccutil reset ScreenCapture com.kukuvm.remote && tccutil reset Accessibility com.kukuvm.remote";
+    return (
+      <div
+        role="alert"
+        className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2.5"
+        style={{ display: "flex", flexDirection: "column", gap: 6 }}
+      >
+        <div style={{ fontSize: 12, fontWeight: 600 }}>
+          {t(macOutsideApps ? "macosPerm.outsideAppsWarnTitle" : "macosPerm.staleTccTitle")}
+        </div>
+        <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+          {macOutsideApps
+            ? t("macosPerm.outsideAppsWarnDesc", { path: macPerm.macos_bundle_path || "" })
+            : t("macosPerm.staleTccDesc")}
+        </div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+          {onResetMacosTcc && (
+            <Button type="button" variant="outline" size="sm" onClick={onResetMacosTcc}>
+              {t("macosPerm.resetTccBtn")}
+            </Button>
+          )}
+          {onRelaunchApp && (
+            <Button type="button" variant="outline" size="sm" onClick={onRelaunchApp}>
+              {t("macosPerm.relaunchBtn")}
+            </Button>
+          )}
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              void copyTextSafe(resetCmd).then((ok) =>
+                onShowToast?.(ok ? t("macosPerm.copyResetCmdToast") : t("desk.copyFailed"))
+              );
+            }}
+          >
+            {t("macosPerm.copyResetCmdBtn")}
+          </Button>
+        </div>
+      </div>
+    );
+  };
+
+  const renderSecurityPrivacyDefaultsCard = () => (
+    <Card
+      id="sec-sec-privacy"
+      data-settings-anchor="sec-sec-privacy"
+      data-flash={flashingAnchor === "sec-sec-privacy" ? "true" : undefined}
+      className="overflow-visible p-5 shadow-none"
+      style={{ gap: 15 }}
+    >
+      <h3 className="text-sm font-semibold">{t("stage.privacyDefaultsTitle")}</h3>
+      <label
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 12,
+          cursor: "pointer",
+        }}
+      >
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+            {t("stage.prefDefaultBlackoutTitle")}
+          </div>
+          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+            {t("stage.prefDefaultBlackoutDesc")}
+          </div>
+        </div>
+        <Switch
+          checked={stagePrefs.defaultPrivacyBlackoutOnConnect}
+          onCheckedChange={(checked) => {
+            triggerHapticSafe("light");
+            updateStagePrefs({ defaultPrivacyBlackoutOnConnect: checked });
+          }}
+        />
+      </label>
+
+      <label
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 12,
+          cursor: "pointer",
+        }}
+      >
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+            {t("stage.prefDefaultLockOnExitTitle")}
+          </div>
+          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+            {t("stage.prefDefaultLockOnExitDesc")}
+          </div>
+        </div>
+        <Switch
+          checked={stagePrefs.defaultLockHostOnDisconnect}
+          onCheckedChange={(checked) => {
+            triggerHapticSafe("light");
+            updateStagePrefs({ defaultLockHostOnDisconnect: checked });
+          }}
+        />
+      </label>
+    </Card>
+  );
+
   const renderDirectEncryptionCard = (anchorId?: string) => {
     const activeShort =
       isWebControllerRuntime() || directEncryptionMode === "full"
@@ -3607,7 +3733,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         <TotpTwoFactorPanel
                           status={totpStatus}
                           loading={totpLoading}
-                          locale={language.startsWith("en") ? "en" : "zh"}
+                          locale={language.startsWith("zh") ? "zh" : "en"}
                           onRefresh={refreshTotpStatus}
                           onSetup={(password) => remoteApi.totp2faSetup(password)}
                           onConfirm={(code) => remoteApi.totp2faConfirm(code)}
@@ -6088,70 +6214,42 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 </Card>
               )}
 
-              {/* Controller-side privacy defaults applied to remote hosts this client controls */}
-              <Card
-                id="sec-sec-privacy"
-                data-settings-anchor="sec-sec-privacy"
-                data-flash={flashingAnchor === "sec-sec-privacy" ? "true" : undefined}
-                className="overflow-visible p-5 shadow-none"
-                style={{ gap: 15 }}
-              >
-                <h3 className="text-sm font-semibold">{t("stage.privacyDefaultsTitle")}</h3>
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                    cursor: "pointer",
-                  }}
+              {!isWebControllerRuntime() && !agentHostStatus && (
+                <Card
+                  id="sec-sec-host-shield"
+                  data-settings-anchor="sec-sec-host-shield"
+                  data-flash={flashingAnchor === "sec-sec-host-shield" ? "true" : undefined}
+                  className="overflow-visible p-5 shadow-none"
+                  style={{ display: "flex", flexDirection: "column", gap: 10 }}
                 >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                      {t("stage.prefDefaultBlackoutTitle")}
-                    </div>
-                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                      {t("stage.prefDefaultBlackoutDesc")}
-                    </div>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("mobile.meShieldSection")}</span>
                   </div>
-                  <Switch
-                    checked={stagePrefs.defaultPrivacyBlackoutOnConnect}
-                    onCheckedChange={(checked) => {
-                      triggerHapticSafe("light");
-                      updateStagePrefs({ defaultPrivacyBlackoutOnConnect: checked });
-                    }}
-                  />
-                </label>
-
-                <label
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 12,
-                    cursor: "pointer",
-                  }}
-                >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                      {t("stage.prefDefaultLockOnExitTitle")}
-                    </div>
-                    <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                      {t("stage.prefDefaultLockOnExitDesc")}
-                    </div>
+                  <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                    {t("desk.railHostLoading")}
                   </div>
-                  <Switch
-                    checked={stagePrefs.defaultLockHostOnDisconnect}
-                    onCheckedChange={(checked) => {
-                      triggerHapticSafe("light");
-                      updateStagePrefs({ defaultLockHostOnDisconnect: checked });
-                    }}
-                  />
-                </label>
-              </Card>
+                  <div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => (onRefreshAgentHostStatus ?? onRefreshAgentStatus)()}
+                    >
+                      {t("desk.railHostRetry")}
+                    </Button>
+                  </div>
+                </Card>
+              )}
 
-              {/* Direct LAN & P2P Encryption Tiers (always visible in Security too) */}
-              {renderDirectEncryptionCard("sec-sec-encryption")}
+              {!agentHostStatus?.supported && (
+                <>
+                  {/* Controller-side privacy defaults applied to remote hosts this client controls */}
+                  {renderSecurityPrivacyDefaultsCard()}
+
+                  {/* Direct LAN & P2P Encryption Tiers (always visible in Security too) */}
+                  {renderDirectEncryptionCard("sec-sec-encryption")}
+                </>
+              )}
 
               {agentHostStatus?.supported &&
                 (() => {
@@ -6176,11 +6274,16 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     : t("agentShield.a11yPermBtn");
                   const missingPerms: string[] = [];
                   if (!screenGranted) missingPerms.push(screenPermLabel);
-                  if (!inputGranted) missingPerms.push(inputPermLabel);
+                  if (!isIosMobile && !inputGranted) missingPerms.push(inputPermLabel);
                   const desktopTerminalReady =
                     !isNativeMobilePlatform && agentHostStatus.allow_remote_terminal !== false;
-                  const permissionsReady = missingPerms.length === 0 || desktopTerminalReady;
-                  const missingSeparator = language.startsWith("zh") ? "\u3001" : ", ";
+                  const normMissingLang = normalizeLocaleCode(language);
+                  const missingSeparator =
+                    normMissingLang === "zh-CN" ||
+                    normMissingLang === "zh-TW" ||
+                    normMissingLang === "ja"
+                      ? "\u3001"
+                      : ", ";
 
                   return (
                     <>
@@ -6375,7 +6478,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       ) : (
                         <Button
                           size="sm"
-                          disabled={!permissionsReady}
+                          disabled={isNativeMobilePlatform && !isIosMobile ? !inputGranted : false}
                           onClick={onResumeAgentHost}
                         >
                           {t("agentShield.resumeHostBtn")}
@@ -6443,6 +6546,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           {t("agentShield.iosFilesAppTip")}
                         </div>
                       )}
+
+                      {renderMacosTccRecoveryBlock(screenGranted, inputGranted)}
 
                       {desktopPermissions?.platform === "linux" &&
                         (!screenGranted ||
@@ -6797,6 +6902,12 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         </div>
                       )}
                     </Card>
+
+                    {/* Controller-side privacy defaults applied to remote hosts this client controls */}
+                    {renderSecurityPrivacyDefaultsCard()}
+
+                    {/* Direct LAN & P2P Encryption Tiers (always visible in Security too) */}
+                    {renderDirectEncryptionCard("sec-sec-encryption")}
 
                     <Card
                       id="sec-sec-auth-policy"
@@ -9283,6 +9394,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     ? t("agentShield.desktopInputPermBtn")
                     : t("agentShield.a11yPermBtn");
                   return (
+                    <>
                     <div className="ku-permission-actions">
                       <Button
                         type="button"
@@ -9327,6 +9439,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         </Button>
                       )}
                     </div>
+                    {renderMacosTccRecoveryBlock(screenGranted, inputGranted)}
+                    </>
                   );
                 })()}
 

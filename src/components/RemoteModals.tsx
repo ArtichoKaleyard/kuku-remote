@@ -15,6 +15,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { isWebControllerRuntime, remoteApi } from "../api/remote";
+import { normalizeLocaleCode } from "../i18n/localeUtils";
 import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import { SelfHostedRelayQuickDeployCard } from "./SelfHostedRelayDeployModal";
 import { KrSelect } from "./KrSelect";
@@ -155,7 +156,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
     initialTab = "peer_id",
     onClose,
     t,
-    language = "zh-CN",
+    language = "en",
     isMobile,
     account,
     cloudNodes = [],
@@ -213,7 +214,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
   const [linuxPresetName, setLinuxPresetName] = useState("");
   const [linuxInstallMode, setLinuxInstallMode] = useState<"server" | "desktop" | "user">("server");
   const [linuxMirror, setLinuxMirror] = useState<"cn" | "intl">(() =>
-    language.toLowerCase().startsWith("zh-cn") ? "cn" : "intl"
+    normalizeLocaleCode(language) === "zh-CN" ? "cn" : "intl"
   );
   const [linuxAllowMcp, setLinuxAllowMcp] = useState(false);
   const [enrollTokenView, setEnrollTokenView] = useState<DeviceEnrollTokenView | null>(null);
@@ -263,7 +264,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
       return;
     }
     setTab(!effectiveCloudEnabled && initialTab === "account" ? "peer_id" : initialTab);
-    setLinuxMirror(language.toLowerCase().startsWith("zh-cn") ? "cn" : "intl");
+    setLinuxMirror(normalizeLocaleCode(language) === "zh-CN" ? "cn" : "intl");
   }, [open, initialTab, language, effectiveCloudEnabled]);
 
   useEffect(() => {

@@ -3531,7 +3531,7 @@ fn process_inbound_video_ack(
         any_udp_frame_acked.store(false, std::sync::atomic::Ordering::Relaxed);
         first_udp_sent_seq.store(0, std::sync::atomic::Ordering::Relaxed);
         let next_strikes = saturating_inc_atomic_u8(udp_demote_strikes);
-        let cooldown = host_udp_demote_cooldown(next_strikes, 20);
+        let cooldown = host_udp_demote_cooldown(next_strikes, 30);
         let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo {
             duration: Some(cooldown),
         });
@@ -3561,7 +3561,7 @@ fn process_inbound_video_ack(
                 any_udp_frame_acked.store(false, std::sync::atomic::Ordering::Relaxed);
                 first_udp_sent_seq.store(0, std::sync::atomic::Ordering::Relaxed);
                 let next_strikes = saturating_inc_atomic_u8(udp_demote_strikes);
-                let cooldown = host_udp_demote_cooldown(next_strikes, 20);
+                let cooldown = host_udp_demote_cooldown(next_strikes, 30);
                 let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo {
                     duration: Some(cooldown),
                 });
@@ -4280,6 +4280,56 @@ pub(crate) fn compute_sw_next_tick(
 
 const SHARED_ENCODE_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 const SHARED_ENCODE_MAX_CONSECUTIVE_ERRORS: u8 = 8;
+const SHARED_ENCODE_WARM_STANDBY: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WarmStandbyOutcome {
+    Resumed,
+    ShutdownOrExpired,
+}
+
+async fn wait_shared_encode_warm_standby(
+    hub: &Arc<SharedStreamHub>,
+    target_id: &str,
+    standby_timeout: Duration,
+) -> WarmStandbyOutcome {
+    let deadline = tokio::time::Instant::now() + standby_timeout;
+    loop {
+        let notified = hub.worker_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let has_active_sessions = hub
+                .active_sessions
+                .lock()
+                .map(|g| !g.is_empty())
+                .unwrap_or(false);
+            let mut guard = hub.targets.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(st) = guard.get_mut(target_id) else {
+                return WarmStandbyOutcome::ShutdownOrExpired;
+            };
+            let (_, _, _, _, _, _, _, _, _, any_sw_enc) =
+                SharedStreamHub::aggregate_for_state(st);
+            if any_sw_enc {
+                st.latch_force_keyframe();
+                return WarmStandbyOutcome::Resumed;
+            }
+            if !has_active_sessions
+                || hub.backend_weak.strong_count() == 0
+                || tokio::time::Instant::now() >= deadline
+            {
+                st.worker_running = false;
+                st.shared_ring.clear();
+                st.kf_in_flight_epoch = None;
+                return WarmStandbyOutcome::ShutdownOrExpired;
+            }
+        }
+        tokio::select! {
+            _ = notified => {}
+            _ = tokio::time::sleep_until(deadline) => {}
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SharedEncodeZeroOutputOutcome {
@@ -4358,12 +4408,16 @@ impl SharedStreamHub {
     /// Removes `session_id` from active authenticated sessions and returns `true`
     /// when the last active controller has disconnected.
     fn remove_active_session(&self, session_id: &str) -> bool {
-        if let Ok(mut guard) = self.active_sessions.lock() {
+        let empty = if let Ok(mut guard) = self.active_sessions.lock() {
             guard.remove(session_id);
             guard.is_empty()
         } else {
             false
+        };
+        if empty {
+            self.worker_notify.notify_waiters();
         }
+        empty
     }
 
     #[allow(clippy::type_complexity)]
@@ -4524,10 +4578,11 @@ impl SharedStreamHub {
                 }
             }
             let st = guard.entry(target_id.to_owned()).or_default();
-            let prev_agg_eff_fps = if st.subscribers.is_empty() {
-                0
+            let (prev_agg_eff_fps, prev_any_sw_enc) = if st.subscribers.is_empty() {
+                (0, false)
             } else {
-                Self::aggregate_for_state(st).1
+                let prev_agg = Self::aggregate_for_state(st);
+                (prev_agg.1, prev_agg.9)
             };
             let prev_force_kf = st.force_keyframe;
             let is_new_sub = !st.subscribers.contains_key(session_id);
@@ -4594,6 +4649,12 @@ impl SharedStreamHub {
                 all_hevc,
                 any_sw_enc,
             ) = Self::aggregate_for_state(st);
+            if !prev_any_sw_enc && any_sw_enc {
+                if !(rising_kf_demand || is_new_sub) {
+                    st.latch_force_keyframe();
+                }
+                wake_worker = true;
+            }
             let fps_woke = prev_agg_eff_fps > 0 && agg_eff_fps > prev_agg_eff_fps;
             if fps_woke {
                 wake_worker = true;
@@ -4713,6 +4774,7 @@ impl SharedStreamHub {
             backend.wake_capture(target_id, w_fps);
         }
         if wake_worker {
+            self.worker_notify.notify_waiters();
             self.worker_notify.notify_one();
         }
 
@@ -4807,6 +4869,7 @@ impl SharedStreamHub {
             }
         }
         st.latch_force_keyframe();
+        self.worker_notify.notify_waiters();
         self.worker_notify.notify_one();
     }
 
@@ -4953,10 +5016,15 @@ impl SharedStreamHub {
                     ) = Self::aggregate_for_state(st);
                     let all_yuv444 = Self::all_subscribers_yuv444(st);
                     if !any_sw_enc {
-                        st.worker_running = false;
                         st.shared_ring.clear();
-                        break;
-                    }
+                        st.kf_in_flight_epoch = None;
+                        if encoder.is_some() && !sw_enc_active {
+                            None
+                        } else {
+                            st.worker_running = false;
+                            break;
+                        }
+                    } else {
                     let is_auto_bps = !st
                         .subscribers
                         .values()
@@ -5048,7 +5116,7 @@ impl SharedStreamHub {
                         })
                         .unwrap_or(kuku_proto::PreferredVideoCodec::Auto);
                     let eff_backlog = if force_kf { 0 } else { ring_backlog };
-                    (
+                    Some((
                         agg_moving_fps.clamp(15, 144),
                         agg_eff_fps.clamp(1, 144),
                         agg_bps,
@@ -5070,7 +5138,32 @@ impl SharedStreamHub {
                         dispatched_kf_epoch,
                         eff_backlog,
                         all_paused,
+                    ))
+                    }
+                };
+
+                let Some(step_cfg) = step_cfg else {
+                    // Keep the hardware encoder warm in zero-CPU standby for up to 30s so
+                    // switching back to this monitor emits an IDR without re-creating the MFT.
+                    worker_no_output_since = None;
+                    backlog_stall_since = None;
+                    match wait_shared_encode_warm_standby(
+                        &hub,
+                        &target_id,
+                        SHARED_ENCODE_WARM_STANDBY,
                     )
+                    .await
+                    {
+                        WarmStandbyOutcome::Resumed => {
+                            emitted_in_worker = false;
+                            pending_async_polls = 0;
+                            pending_static_refinements = 0;
+                            last_captured_seq = 0;
+                            next_tick = tokio::time::Instant::now();
+                            continue;
+                        }
+                        WarmStandbyOutcome::ShutdownOrExpired => break,
+                    }
                 };
 
                 let (
@@ -6414,6 +6507,7 @@ impl SharedStreamHub {
             }
         };
         if need_wake_worker {
+            self.worker_notify.notify_waiters();
             self.worker_notify.notify_one();
         }
         chosen
@@ -6708,6 +6802,8 @@ async fn serve_krp_ws_stream(
     };
     let mut rx_cipher: Option<crate::e2ee::KrpE2eeHalfCipher> = None;
     let mut e2ee_transcript_id: Option<[u8; 32]> = None;
+    let mut e2ee_enable_sent_at: Option<Instant> = None;
+    let mut handshake_rtt_ms: Option<u32> = None;
     let mut authenticated = false;
     let mut authenticated_ctrl_pubkey: Option<String> = None;
     let mut authenticated_client_id: Option<String> = None;
@@ -6802,7 +6898,7 @@ async fn serve_krp_ws_stream(
         }
     }
     let mut hybrid_gfx_state: Option<SessionHybridGfxState> = None;
-    let link_profile = if is_self_hosted_relay {
+    let mut link_profile = if is_self_hosted_relay {
         QosLinkProfile::PrivateCloudRelay
     } else if mask_outbound {
         QosLinkProfile::OfficialRelay
@@ -7810,6 +7906,7 @@ async fn serve_krp_ws_stream(
                 &shared_media_rx,
                 &active_media_lane_count,
                 negotiated_cipher,
+                handshake_rtt_ms,
             );
             for msg in resp_list {
                 if let Ok(json) = serialize_rpc_reply(&msg, None) {
@@ -8069,6 +8166,7 @@ async fn serve_krp_ws_stream(
                                 handshake_reply: reply,
                                 tx_cipher: host_tx,
                             });
+                            e2ee_enable_sent_at = Some(Instant::now());
                             continue;
                         }
                         Err(_) => {
@@ -8437,6 +8535,13 @@ async fn serve_krp_ws_stream(
                     let prev_hevc = client_accepts_hevc;
                     let prev_yuv444 = client_accepts_yuv444;
                     let was_auth = authenticated;
+                    let measured_handshake_rtt_ms = if !authenticated {
+                        e2ee_enable_sent_at
+                            .take()
+                            .map(|sent_at| sent_at.elapsed().as_millis().clamp(1, 2_000) as u32)
+                    } else {
+                        None
+                    };
                     let (mut resp_list, fatal_auth) = handle_rpc_text(
                         txt,
                         frame_is_full_aead,
@@ -8495,6 +8600,13 @@ async fn serve_krp_ws_stream(
                         &mut mic_uplink_target,
                     )
                     .await;
+                    if let Some(rtt_ms) = measured_handshake_rtt_ms
+                        && (authenticated || pending_auth.is_some())
+                    {
+                        handshake_rtt_ms = Some(rtt_ms);
+                        qos.seed_initial_rtt_ms(rtt_ms);
+                        link_profile = qos.link_profile();
+                    }
                     let mut newly_negotiated_cipher: Option<kuku_proto::DirectCipherMode> = None;
                     if !was_auth && authenticated {
                         let neg = resp_list
@@ -8531,6 +8643,7 @@ async fn serve_krp_ws_stream(
                             &shared_media_rx,
                             &active_media_lane_count,
                             neg,
+                            handshake_rtt_ms,
                         );
                     }
                     let did_subscribe_stream = resp_list.iter().any(|m| {
@@ -8579,7 +8692,11 @@ async fn serve_krp_ws_stream(
                                 qos.arm_narrowband_relay_slow_start();
                             }
                         } else {
-                            qos.set_link_profile(link_profile);
+                            if !(link_profile == QosLinkProfile::LanDirect
+                                && qos.link_profile() == QosLinkProfile::WanP2pDirect)
+                            {
+                                qos.set_link_profile(link_profile);
+                            }
                             qos.set_relay_session_cap_kbps(relay_session_cap_kbps);
                         }
                         if let Some(ref tid) = subscribed_target {
@@ -10654,7 +10771,10 @@ async fn serve_krp_ws_stream(
             let wall_check = Instant::now();
             let post_input_hot =
                 wall_check.saturating_duration_since(last_user_input_at) < Duration::from_millis(320);
-            if (!qos.can_send(wall_check, !mask_outbound && is_lan)
+            if (!qos.can_send(
+                wall_check,
+                !mask_outbound && qos.link_profile() == QosLinkProfile::LanDirect,
+            )
                 && extra_stream_slots.is_empty())
                 || video_tx.capacity() == 0
             {
@@ -11368,6 +11488,7 @@ fn attach_newly_authenticated_session(
     shared_media_rx: &SharedEncodedMediaRx,
     active_media_lane_count: &Arc<std::sync::atomic::AtomicUsize>,
     selected_direct_cipher: kuku_proto::DirectCipherMode,
+    initial_rtt_ms: Option<u32>,
 ) {
     session_disconnect_guard.mark_active();
     if let Some(pty_mgr) = backend.pty_manager() {
@@ -11412,6 +11533,9 @@ fn attach_newly_authenticated_session(
             {
                 if let Some(confirmed_sa) = udp_stream_peer_addr {
                     uhandle.preconfirm_peer(confirmed_sa);
+                }
+                if let Some(rtt_ms) = initial_rtt_ms.filter(|&r| r > 0) {
+                    uhandle.update_srtt_ms(rtt_ms);
                 }
                 *udp_inbound_rx = Some(urx);
                 let _ = ctrl_tx.send(ServerCtrlOutbound::AttachUdp {
@@ -13564,16 +13688,21 @@ async fn handle_rpc_text(
             match stream_slot {
                 None | Some(0) => {
                     *explicit_input_target = None;
+                    let is_same_session_target_switch = subscribed_target.is_some();
                     let saved_profile = qos.link_profile();
                     let saved_relay_cap = qos.relay_session_cap_kbps();
                     let saved_data_saver = qos.is_data_saver();
-                    qos.reset_for_link(matches!(
-                        saved_profile,
-                        QosLinkProfile::WanP2pDirect | QosLinkProfile::OfficialRelay
-                    ));
-                    qos.set_link_profile(saved_profile);
-                    qos.set_relay_session_cap_kbps(saved_relay_cap);
-                    qos.set_data_saver(Some(saved_data_saver));
+                    if is_same_session_target_switch {
+                        qos.clear_in_flight_for_target_switch();
+                    } else {
+                        qos.reset_for_link(matches!(
+                            saved_profile,
+                            QosLinkProfile::WanP2pDirect | QosLinkProfile::OfficialRelay
+                        ));
+                        qos.set_link_profile(saved_profile);
+                        qos.set_relay_session_cap_kbps(saved_relay_cap);
+                        qos.set_data_saver(Some(saved_data_saver));
+                    }
                     cadence.set_data_saver(saved_data_saver);
                     cadence.set_fixed_fps(qos.dynamic_fps() == Some(false));
                     *target_stream_fps = eff_fps.max(1);
@@ -13644,7 +13773,9 @@ async fn handle_rpc_text(
                     qos.set_hevc_mode(eff_want_hevc);
                     *last_sent_seq = 0;
                     // Arm compact Frame-0 slow-start on WAN relays when session cap is unset or < 15 Mbps.
-                    if is_relay
+                    // Skip on same-session target switches so learned bandwidth/RTT state is preserved.
+                    if !is_same_session_target_switch
+                        && is_relay
                         && !is_lan
                         && qos.preset == StreamQualityPreset::Auto
                         && !qos.is_data_saver()
@@ -17663,6 +17794,7 @@ pub(crate) struct VideoQosController {
     last_render_bloat_ms: f64,
     baseline_rtt_ms: Option<f64>,
     min_rtt: SlidingMinRttEstimator,
+    ack_count: u64,
     queue_delay_samples: VecDeque<f64>,
     congestion_scale: f64,
     latest_rtt_ms: f64,
@@ -17836,6 +17968,7 @@ impl VideoQosController {
             last_render_bloat_ms: 0.0,
             baseline_rtt_ms: None,
             min_rtt: SlidingMinRttEstimator::new(),
+            ack_count: 0,
             queue_delay_samples: VecDeque::with_capacity(8),
             congestion_scale: 1.0,
             latest_rtt_ms: 0.0,
@@ -17882,6 +18015,39 @@ impl VideoQosController {
 
     pub fn link_profile(&self) -> QosLinkProfile {
         self.link_profile
+    }
+
+    pub(crate) fn seed_initial_rtt_ms(&mut self, rtt_ms: u32) {
+        if self.srtt_ms > 0.0 || rtt_ms == 0 {
+            return;
+        }
+        let sample = f64::from(rtt_ms);
+        self.latest_rtt_ms = sample;
+        self.srtt_ms = sample;
+        self.srtt_fast_ms = sample;
+        self.baseline_rtt_ms = Some(sample);
+        self.min_rtt.observe(sample, Instant::now());
+        if self.link_profile == QosLinkProfile::LanDirect && rtt_ms >= 20 {
+            self.reclassify_high_rtt_lan_to_wan(sample, "handshake_rtt");
+        }
+    }
+
+    fn reclassify_high_rtt_lan_to_wan(&mut self, rtt_ms: f64, source: &str) {
+        if self.link_profile != QosLinkProfile::LanDirect {
+            return;
+        }
+        self.set_link_profile(QosLinkProfile::WanP2pDirect);
+        let ceil = self.auto_link_ceil_bps_for_profile(QosLinkProfile::WanP2pDirect);
+        if self.target_bps > 0.0 {
+            self.target_bps = self.target_bps.min(ceil);
+        }
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "qos.link",
+            &format!(
+                "reclassified high-RTT pseudo-LAN ({rtt_ms:.1}ms via {source}) from LanDirect to WanP2pDirect"
+            ),
+        );
     }
 
     pub fn set_link_profile(&mut self, profile: QosLinkProfile) {
@@ -18006,6 +18172,26 @@ impl VideoQosController {
         self.reset_for_link(wan);
     }
 
+    /// Clears stale per-target in-flight tracking on same-session monitor switches
+    /// while preserving learned bandwidth, RTT, and rate-control state.
+    pub fn clear_in_flight_for_target_switch(&mut self) {
+        self.in_flight.clear();
+        self.in_flight_bbr.clear();
+        self.recent_ooo_sent.clear();
+        self.prev_sent_at = None;
+        self.delivered_bytes = 0;
+        self.delivered_at = None;
+        self.last_acked_sent_at = None;
+        self.last_pli_keyframe_at = None;
+        self.last_pli_emitted_seq = 0;
+        self.last_keyframe_sent_seq = 0;
+        self.last_keyframe_sent_at = None;
+        self.pending_pli_recovery = false;
+        self.deferred_pli_pending = false;
+        self.deferred_pli_since = None;
+        self.deferred_pli_acked_seq = 0;
+    }
+
     pub fn reset_for_link(&mut self, is_wan_or_relay: bool) {
         let now = Instant::now();
         let profile = if is_wan_or_relay {
@@ -18065,6 +18251,7 @@ impl VideoQosController {
         self.last_render_bloat_ms = 0.0;
         self.baseline_rtt_ms = None;
         self.min_rtt.clear();
+        self.ack_count = 0;
         self.queue_delay_samples.clear();
         self.congestion_scale = 1.0;
         self.latest_rtt_ms = 0.0;
@@ -19313,6 +19500,16 @@ impl VideoQosController {
         // 25s windowed Min-RTT propagation floor (`RTprop`)
         let base_rtt_ms = self.min_rtt.observe(base_rtt_sample_ms, now);
         self.baseline_rtt_ms = Some(base_rtt_ms);
+        self.ack_count = self.ack_count.saturating_add(1);
+        if self.link_profile == QosLinkProfile::LanDirect
+            && self.ack_count >= 5
+            && self
+                .min_rtt
+                .min_rtt_ms()
+                .is_some_and(|min_r| min_r >= 20.0)
+        {
+            self.reclassify_high_rtt_lan_to_wan(base_rtt_ms, "ack_min_rtt");
+        }
         let queue_delay_ms = (self.srtt_fast_ms - base_rtt_ms).max(0.0);
         let inst_queue_delay_ms = (rtt_ms - base_rtt_ms).max(0.0);
         let render_bloat_ms = if is_dpb_hold {
@@ -19556,9 +19753,14 @@ impl VideoQosController {
                         self.target_bps
                     };
                     let mut next_bps = 0.82 * self.target_bps.min(bw_cap);
-                    // One-step goodput snap (`docs/33` §4): on 3M–5M relays, jump straight to
+                    // One-step goodput snap (`docs/33` §4): on 3M–5M relays (and severely queued
+                    // or TCP-demoted WAN/high-RTT pseudo-LAN links), jump straight to
                     // `0.92 * ewma_goodput_bps` instead of taking 14 multiplicative cuts (~9s)!
-                    if self.is_relay_link
+                    let fast_snap_eligible = self.is_relay_link
+                        || ((self.link_profile == QosLinkProfile::WanP2pDirect
+                            || self.srtt_ms >= 20.0)
+                            && (eff_queue_ms >= 90.0 || self.tcp_demoted));
+                    if fast_snap_eligible
                         && let Some(gp) = self.ewma_goodput_bps
                         && gp >= 1_200_000.0
                         && self.target_bps >= gp * 2.2
@@ -19587,7 +19789,11 @@ impl VideoQosController {
                 if cut_cooldown_ok {
                     self.ensure_live_rate_control();
                     let mut next_bps = 0.85 * self.target_bps;
-                    if self.is_relay_link
+                    let fast_snap_eligible = self.is_relay_link
+                        || ((self.link_profile == QosLinkProfile::WanP2pDirect
+                            || self.srtt_ms >= 20.0)
+                            && (eff_queue_ms >= 90.0 || self.tcp_demoted));
+                    if fast_snap_eligible
                         && eff_queue_ms >= 45.0
                         && let Some(gp) = self.ewma_goodput_bps
                         && gp >= 1_200_000.0
@@ -20156,7 +20362,7 @@ impl VideoQosController {
             && !self.in_active_congestion
             && self.last_render_bloat_ms < 45.0
             && self.last_queue_delay_ms < 15.0
-            && (!self.h264_active || self.srtt_ms < 12.0)
+            && (!self.h264_active || (self.srtt_ms > 0.0 && self.srtt_ms < 12.0))
             && (!self.has_saturated_btl_bw || self.btl_bw_bps >= 45_000_000.0);
         let is_fast_private_cloud = !is_lan_direct
             && self.link_profile == QosLinkProfile::PrivateCloudRelay
@@ -20761,6 +20967,7 @@ impl VideoQosController {
                     && self.last_render_bloat_ms < 35.0
                     && self.last_queue_delay_ms < 15.0
                     && ((eff_profile == QosLinkProfile::LanDirect
+                        && self.srtt_ms > 0.0
                         && self.srtt_ms < 12.0
                         && (!self.has_saturated_btl_bw || self.btl_bw_bps >= 45_000_000.0))
                         || (eff_profile == QosLinkProfile::PrivateCloudRelay
@@ -21163,7 +21370,8 @@ mod tests {
                 sent + Duration::from_millis(230),
             );
         }
-        assert_eq!(recovery_qos.quality_tier(), 0);
+        assert_eq!(recovery_qos.link_profile(), QosLinkProfile::WanP2pDirect);
+        assert_eq!(recovery_qos.quality_tier(), 1);
 
         // Explicit keyframe request flag sets force_keyframe immediately
         qos.on_ack(
@@ -22081,6 +22289,157 @@ mod tests {
 
         hub.remove_session(fast_sid);
         hub.remove_session(stalled_sid);
+    }
+
+    #[tokio::test]
+    async fn shared_encode_warm_standby_resumes_with_force_kf_and_exits_on_expiry_or_disconnect() {
+        let backend: Arc<dyn RemoteHostBackend> = Arc::new(PinAuthUdpHost);
+        let hub = SharedStreamHub::for_backend(&backend);
+        let tid = "display-warm-standby";
+        let sid = "viewer-warm-1";
+
+        hub.add_active_session(sid);
+        {
+            let mut guard = hub.targets.lock().unwrap();
+            let st = guard.entry(tid.to_owned()).or_default();
+            st.worker_running = true;
+            st.force_keyframe = false;
+        }
+
+        // 1. Resubscribe during warm standby wakes the parked worker and latches force_keyframe.
+        let hub_bg = Arc::clone(&hub);
+        let waiter = tokio::spawn(async move {
+            wait_shared_encode_warm_standby(&hub_bg, tid, Duration::from_secs(5)).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        {
+            let mut guard = hub.targets.lock().unwrap();
+            let st = guard.get_mut(tid).unwrap();
+            assert!(st.worker_running, "worker must stay alive during warm standby");
+            st.subscribers.insert(
+                sid.to_owned(),
+                SubscriberStreamSpec {
+                    qos_fps: 60,
+                    is_still: false,
+                    qos_ratio: 1.0,
+                    h264_qp_min: 15,
+                    h264_qp_max: 37,
+                    target_bps: 8_000_000,
+                    is_auto_bitrate: true,
+                    dynamic_fps: None,
+                    max_height: 0,
+                    accepts_h264: true,
+                    accepts_hevc: false,
+                    accepts_yuv444: false,
+                    want_yuv444: false,
+                    want_shared_sw_enc: true,
+                    pause_shared_enc: false,
+                },
+            );
+        }
+        hub.worker_notify.notify_waiters();
+        assert_eq!(waiter.await.unwrap(), WarmStandbyOutcome::Resumed);
+        {
+            let mut guard = hub.targets.lock().unwrap();
+            let st = guard.get_mut(tid).unwrap();
+            assert!(st.worker_running);
+            assert!(st.force_keyframe, "resuming from standby must force IDR keyframe");
+            st.force_keyframe = false;
+            st.subscribers.clear();
+            st.shared_ring.push_back(SharedEncodedVideoUnit {
+                codec: VideoFrameCodec::H264AnnexB,
+                width: 1920,
+                height: 1080,
+                seq: 1,
+                cap_seq: 1,
+                rot: 0,
+                keyframe: true,
+                annex_b: Arc::new(vec![0, 0, 0, 1, 0x65]),
+                capture_tenths_ms: 5,
+                encode_tenths_ms: 10,
+            });
+        }
+
+        // 2. Unsubscribed deadline expiry clears ring and resets worker_running.
+        let expired =
+            wait_shared_encode_warm_standby(&hub, tid, Duration::from_millis(25)).await;
+        assert_eq!(expired, WarmStandbyOutcome::ShutdownOrExpired);
+        {
+            let mut guard = hub.targets.lock().unwrap();
+            let st = guard.get_mut(tid).unwrap();
+            assert!(!st.worker_running);
+            assert!(st.shared_ring.is_empty());
+            st.worker_running = true;
+        }
+
+        // 3. Last active session disconnect exits standby promptly before deadline.
+        let hub_disc = Arc::clone(&hub);
+        let waiter_disc = tokio::spawn(async move {
+            wait_shared_encode_warm_standby(&hub_disc, tid, Duration::from_secs(5)).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(hub.remove_active_session(sid));
+        let disc_outcome =
+            tokio::time::timeout(Duration::from_millis(500), waiter_disc)
+                .await
+                .expect("standby must exit immediately when last session disconnects")
+                .unwrap();
+        assert_eq!(disc_outcome, WarmStandbyOutcome::ShutdownOrExpired);
+        {
+            let guard = hub.targets.lock().unwrap();
+            let st = guard.get(tid).unwrap();
+            assert!(!st.worker_running);
+        }
+        hub.remove_session(sid);
+    }
+
+    #[test]
+    fn qos_clear_in_flight_for_target_switch_preserves_learned_bandwidth_and_rtt() {
+        let mut qos = VideoQosController::new_for_link(true);
+        qos.btl_bw_bps = 24_000_000.0;
+        qos.has_saturated_btl_bw = true;
+        qos.has_live_rate_control = true;
+        qos.target_bps = 18_000_000.0;
+        qos.srtt_ms = 22.0;
+        qos.baseline_rtt_ms = Some(18.0);
+        qos.current_fps = 60;
+        qos.in_flight.push_back((7, Instant::now(), 12_000, 16));
+        qos.recent_ooo_sent.push_back((7, Instant::now(), 12_000, 16));
+        qos.delivered_bytes = 9_000;
+        qos.delivered_at = Some(Instant::now());
+        qos.prev_sent_at = Some(Instant::now());
+        qos.last_pli_keyframe_at = Some(Instant::now());
+        qos.last_pli_emitted_seq = 42;
+        qos.last_keyframe_sent_seq = 39;
+        qos.last_keyframe_sent_at = Some(Instant::now());
+        qos.pending_pli_recovery = true;
+        qos.deferred_pli_pending = true;
+        qos.deferred_pli_since = Some(Instant::now());
+        qos.deferred_pli_acked_seq = 41;
+
+        qos.clear_in_flight_for_target_switch();
+
+        assert!(qos.in_flight.is_empty());
+        assert!(qos.in_flight_bbr.is_empty());
+        assert!(qos.recent_ooo_sent.is_empty());
+        assert_eq!(qos.delivered_bytes, 0);
+        assert!(qos.delivered_at.is_none());
+        assert!(qos.prev_sent_at.is_none());
+        assert!(qos.last_pli_keyframe_at.is_none());
+        assert_eq!(qos.last_pli_emitted_seq, 0);
+        assert_eq!(qos.last_keyframe_sent_seq, 0);
+        assert!(qos.last_keyframe_sent_at.is_none());
+        assert!(!qos.pending_pli_recovery);
+        assert!(!qos.deferred_pli_pending);
+        assert!(qos.deferred_pli_since.is_none());
+        assert_eq!(qos.deferred_pli_acked_seq, 0);
+        assert_eq!(qos.btl_bw_bps, 24_000_000.0);
+        assert!(qos.has_saturated_btl_bw);
+        assert!(qos.has_live_rate_control);
+        assert_eq!(qos.target_bps, 18_000_000.0);
+        assert_eq!(qos.srtt_ms, 22.0);
+        assert_eq!(qos.baseline_rtt_ms, Some(18.0));
+        assert_eq!(qos.current_fps, 60);
     }
 
     #[test]
@@ -30276,5 +30635,43 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[test]
+    fn high_rtt_pseudo_lan_reclassifies_and_zero_srtt_gates_fast_path() {
+        let now = Instant::now();
+        let mut qos = VideoQosController::new_for_link(false);
+        qos.set_link_profile(QosLinkProfile::LanDirect);
+        qos.set_h264_mode(true);
+        assert!(qos.take_force_keyframe());
+        qos.peer_supports_ack = true;
+        for seq in 1..=6u32 {
+            qos.in_flight.push_back((seq, now, 500_000, 16));
+        }
+        // Unprobed `srtt_ms == 0.0` must NOT bypass BDP pacing or enable unthrottled fast link.
+        assert!(!qos.can_send(now, true));
+        let unprobed_bps = qos.target_h264_bitrate_bps_for_mode(false, false, true, false);
+        assert!(unprobed_bps > 0);
+
+        // True low-RTT LAN stays `LanDirect` and unlocks fast path once RTT is known (`6 < 12`).
+        qos.seed_initial_rtt_ms(3);
+        assert_eq!(qos.link_profile(), QosLinkProfile::LanDirect);
+        assert!(qos.can_send(now, true));
+
+        // High-RTT routed `10.x`/VPN link (`55ms`) reclassifies `LanDirect -> WanP2pDirect`.
+        let mut vpn_qos = VideoQosController::new_for_link(false);
+        vpn_qos.set_link_profile(QosLinkProfile::LanDirect);
+        vpn_qos.set_h264_mode(true);
+        assert!(vpn_qos.take_force_keyframe());
+        vpn_qos.peer_supports_ack = true;
+        for seq in 1..=6u32 {
+            vpn_qos.in_flight.push_back((seq, now, 500_000, 16));
+        }
+        vpn_qos.target_bps = 95_000_000.0;
+        vpn_qos.seed_initial_rtt_ms(55);
+        assert_eq!(vpn_qos.link_profile(), QosLinkProfile::WanP2pDirect);
+        assert!(vpn_qos.target_bps <= 60_000_000.0);
+        assert!(!vpn_qos.can_send(now, false));
+        assert!(!vpn_qos.can_send(now, true));
     }
 }

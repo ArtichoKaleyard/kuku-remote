@@ -1,20 +1,36 @@
 /// <reference types="vite/client" />
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { listenHostEvent, remoteApi } from "../api/remote";
-import enUS from "./locales/en-US.json";
+import enBundle from "./locales/en.json";
+import {
+  AVAILABLE_LOCALES,
+  ROOT_FALLBACK_LANGUAGE,
+  detectHostSystemLocale,
+  normalizeLocaleCode,
+  type LocaleMeta,
+} from "./localeUtils";
 
-export type TextDirection = "ltr" | "rtl";
+export {
+  AVAILABLE_LOCALES,
+  CANONICAL_LOCALE_CODES,
+  ROOT_FALLBACK_LANGUAGE,
+  detectHostSystemLocale,
+  matchSupportedLocale,
+  normalizeLocaleCode,
+  resolveBrowserLocale,
+  type LocaleMeta,
+  type TextDirection,
+} from "./localeUtils";
 
-export interface LocaleMeta {
-  code: string;
-  name: string;
-  nativeName: string;
-  androidLocale: string;
-  dir: TextDirection;
-  fallback?: string;
-}
-
-export type TranslationBundle = typeof enUS;
+export type TranslationBundle = typeof enBundle;
 export type TranslationVars = Record<string, string | number | null | undefined>;
 
 type DotJoin<K, P> = K extends string | number
@@ -32,63 +48,93 @@ type NestedLeafKeys<T> = {
 export type TranslationKey = NestedLeafKeys<TranslationBundle>;
 
 const STORAGE_LANG_KEY = "kuku_remote_ui_language";
-const ROOT_FALLBACK_LANGUAGE = "en-US";
+const LEGACY_STORAGE_LANG_KEY = "kuku_remote_lang";
 
-function detectHostSystemLocale(): string {
-  if (typeof navigator === "undefined") return ROOT_FALLBACK_LANGUAGE;
-  const candidates = [
-    ...(Array.isArray(navigator.languages) ? navigator.languages : []),
-    navigator.language,
-  ].filter((v): v is string => typeof v === "string" && v.trim().length > 0);
-  return candidates[0] ?? ROOT_FALLBACK_LANGUAGE;
+// Statically keep `en.json` inside `i18n-catalog` as guaranteed synchronous fallback,
+// and lazily load the other 9 locales as individual per-locale chunks.
+const localeLoaders = import.meta.glob<Record<string, unknown>>(
+  ["./locales/*.json", "!./locales/en.json"],
+  { import: "default" }
+);
+
+const LOADED_LOCALES: Record<string, Record<string, unknown>> = {
+  [ROOT_FALLBACK_LANGUAGE]: enBundle as unknown as Record<string, unknown>,
+};
+
+const INFLIGHT_LOADS = new Map<string, Promise<void>>();
+
+function readQueryLanguageOverride(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const q = new URLSearchParams(window.location.search).get("lang");
+    return q && q.trim() ? q.trim() : null;
+  } catch {
+    return null;
+  }
 }
 
-const rawModules = import.meta.glob<Record<string, unknown>>("./locales/*.json", {
-  eager: true,
-  import: "default",
-});
-
-const LOCALES_MAP: Record<string, Record<string, unknown>> = {};
-const AVAILABLE_LOCALES_LIST: LocaleMeta[] = [];
-
-for (const [path, mod] of Object.entries(rawModules)) {
-  const filenameCode = path.split("/").pop()?.replace(/\.json$/i, "") ?? "";
-  const rawMeta = (mod._meta ?? {}) as Partial<LocaleMeta>;
-  const code = (rawMeta.code || filenameCode).trim();
-  if (!code) continue;
-  LOCALES_MAP[code] = mod;
-  AVAILABLE_LOCALES_LIST.push({
-    code,
-    name: rawMeta.name || code,
-    nativeName: rawMeta.nativeName || rawMeta.name || code,
-    androidLocale: rawMeta.androidLocale || code,
-    dir: rawMeta.dir === "rtl" ? "rtl" : "ltr",
-    fallback: rawMeta.fallback,
-  });
+function readStoredLanguage(): string | null {
+  try {
+    return localStorage.getItem(STORAGE_LANG_KEY) || localStorage.getItem(LEGACY_STORAGE_LANG_KEY);
+  } catch {
+    return null;
+  }
 }
 
-AVAILABLE_LOCALES_LIST.sort((a, b) => {
-  const rank = (c: string) => (c === "zh-CN" ? 0 : c === "en-US" ? 1 : 2);
-  const diff = rank(a.code) - rank(b.code);
-  return diff !== 0 ? diff : a.code.localeCompare(b.code);
-});
+function resolveInitialLanguage(): string {
+  const queryLang = readQueryLanguageOverride();
+  if (queryLang) {
+    return normalizeLocaleCode(queryLang);
+  }
+  const stored = readStoredLanguage();
+  if (stored && stored.trim()) {
+    return normalizeLocaleCode(stored);
+  }
+  return detectHostSystemLocale();
+}
 
-export const AVAILABLE_LOCALES: LocaleMeta[] = AVAILABLE_LOCALES_LIST;
+/**
+ * Ensures the async chunk for the given locale is loaded into memory.
+ * Deduplicates concurrent requests and never throws on chunk failure
+ * (leaving synchronous `"en"` fallback active).
+ */
+export function ensureLocaleLoaded(code: string): Promise<void> {
+  const norm = normalizeLocaleCode(code);
+  if (norm === ROOT_FALLBACK_LANGUAGE || LOADED_LOCALES[norm]) {
+    return Promise.resolve();
+  }
+  const existing = INFLIGHT_LOADS.get(norm);
+  if (existing) {
+    return existing;
+  }
+  const loaderKey = `./locales/${norm}.json`;
+  const loader = localeLoaders[loaderKey];
+  if (!loader) {
+    return Promise.resolve();
+  }
+  const promise = loader()
+    .then((mod) => {
+      if (mod && typeof mod === "object") {
+        LOADED_LOCALES[norm] = mod;
+      }
+    })
+    .catch((err) => {
+      console.warn(`[i18n] failed to load locale "${norm}", falling back to "${ROOT_FALLBACK_LANGUAGE}":`, err);
+    })
+    .finally(() => {
+      INFLIGHT_LOADS.delete(norm);
+    });
+  INFLIGHT_LOADS.set(norm, promise);
+  return promise;
+}
 
-export function normalizeLocaleCode(raw?: string | null): string {
-  const clean = (raw ?? "").trim().replace(/_/g, "-");
-  if (!clean) return ROOT_FALLBACK_LANGUAGE;
-  if (LOCALES_MAP[clean]) return clean;
-  const lower = clean.toLowerCase();
-  const exactCi = AVAILABLE_LOCALES_LIST.find(
-    (l) => l.code.toLowerCase() === lower || l.androidLocale.toLowerCase() === lower
-  );
-  if (exactCi) return exactCi.code;
-  const primary = lower.split("-")[0];
-  const primaryMatch = AVAILABLE_LOCALES_LIST.find(
-    (l) => l.code.toLowerCase().split("-")[0] === primary
-  );
-  return primaryMatch?.code ?? ROOT_FALLBACK_LANGUAGE;
+/**
+ * Preloads the resolved startup locale chunk before React renders frame 0.
+ */
+export async function preloadInitialLocale(): Promise<string> {
+  const code = resolveInitialLanguage();
+  await ensureLocaleLoaded(code);
+  return code;
 }
 
 function lookupNested(obj: Record<string, unknown> | undefined, key: string): string | undefined {
@@ -116,9 +162,9 @@ export function translateDirect(
 ): string {
   const norm = normalizeLocaleCode(language);
   const raw =
-    lookupNested(LOCALES_MAP[norm], key) ??
-    lookupNested(LOCALES_MAP[ROOT_FALLBACK_LANGUAGE], key) ??
-    lookupNested(enUS as unknown as Record<string, unknown>, key) ??
+    lookupNested(LOADED_LOCALES[norm], key) ??
+    (norm === "zh-TW" ? lookupNested(LOADED_LOCALES["zh-CN"], key) : undefined) ??
+    lookupNested(enBundle as unknown as Record<string, unknown>, key) ??
     key;
   return interpolate(raw, vars);
 }
@@ -137,36 +183,56 @@ const I18nContext = createContext<I18nContextValue>({
   locales: AVAILABLE_LOCALES,
 });
 
-function readQueryLanguageOverride(): string | null {
-  if (typeof window === "undefined") return null;
-  try {
-    const q = new URLSearchParams(window.location.search).get("lang");
-    return q && q.trim() ? q.trim() : null;
-  } catch {
-    return null;
-  }
-}
-
 export function I18nProvider({ children }: { children: React.ReactNode }) {
-  const [language, setLanguageState] = useState<string>(() => {
-    const queryLang = readQueryLanguageOverride();
-    if (queryLang) {
-      return normalizeLocaleCode(queryLang);
-    }
-    try {
-      return normalizeLocaleCode(localStorage.getItem(STORAGE_LANG_KEY) || detectHostSystemLocale());
-    } catch {
-      return normalizeLocaleCode(detectHostSystemLocale());
-    }
-  });
+  const [language, setLanguageState] = useState<string>(() => resolveInitialLanguage());
+  const [catalogTick, setCatalogTick] = useState(0);
+  const switchSeqRef = useRef(0);
 
   useEffect(() => {
-    const meta = AVAILABLE_LOCALES_LIST.find((l) => l.code === language);
+    const meta = AVAILABLE_LOCALES.find((l) => l.code === language);
     if (typeof document !== "undefined") {
       document.documentElement.lang = language;
       document.documentElement.dir = meta?.dir ?? "ltr";
     }
   }, [language]);
+
+  // If startup preload timed out before the initial locale chunk arrived, finish loading it.
+  useEffect(() => {
+    if (language === ROOT_FALLBACK_LANGUAGE || LOADED_LOCALES[language]) return;
+    let active = true;
+    const seq = switchSeqRef.current;
+    void ensureLocaleLoaded(language).then(() => {
+      if (!active || seq !== switchSeqRef.current) return;
+      if (LOADED_LOCALES[language]) {
+        setCatalogTick((v) => v + 1);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [language]);
+
+  const applyLanguageAsync = useCallback(
+    async (rawLang: string, options?: { persistLocal?: boolean; syncHost?: boolean }) => {
+      const code = normalizeLocaleCode(rawLang);
+      const seq = ++switchSeqRef.current;
+      if (options?.persistLocal) {
+        try {
+          localStorage.setItem(STORAGE_LANG_KEY, code);
+        } catch {
+          // ignore
+        }
+      }
+      if (options?.syncHost) {
+        void remoteApi.syncUiPreferences(code, null).catch(() => {});
+      }
+      await ensureLocaleLoaded(code);
+      if (seq !== switchSeqRef.current) return;
+      setLanguageState(code);
+      setCatalogTick((v) => v + 1);
+    },
+    []
+  );
 
   // Inherit persisted host app language across isolated WebView2 profiles (`--crash-dialog`)
   // and migrate existing localStorage language to `<data_dir>/ui_preferences.json`.
@@ -180,24 +246,17 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
         if (prefs?.language && prefs.language.trim()) {
           const code = normalizeLocaleCode(prefs.language);
           if (!queryLang) {
-            setLanguageState(code);
-          }
-          try {
-            localStorage.setItem(STORAGE_LANG_KEY, code);
-          } catch {
-            // ignore
+            void applyLanguageAsync(code, { persistLocal: true });
+          } else {
+            try {
+              localStorage.setItem(STORAGE_LANG_KEY, code);
+            } catch {
+              // ignore
+            }
           }
         } else if (!queryLang) {
           // Persist the main app's resolved language so `--crash-dialog` always inherits it.
-          const initCode = normalizeLocaleCode(
-            (() => {
-              try {
-                return localStorage.getItem(STORAGE_LANG_KEY) || detectHostSystemLocale();
-              } catch {
-                return detectHostSystemLocale();
-              }
-            })()
-          );
+          const initCode = resolveInitialLanguage();
           void remoteApi.syncUiPreferences(initCode, null).catch(() => {});
         }
       })
@@ -206,13 +265,7 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
     let unlisten: (() => void) | undefined;
     void listenHostEvent<{ language?: string | null }>("kuku-ui-preferences-updated", (ev) => {
       if (ev.payload?.language) {
-        const next = normalizeLocaleCode(ev.payload.language);
-        setLanguageState(next);
-        try {
-          localStorage.setItem(STORAGE_LANG_KEY, next);
-        } catch {
-          // ignore
-        }
+        void applyLanguageAsync(ev.payload.language, { persistLocal: true });
       }
     })
       .then((fn) => {
@@ -225,34 +278,33 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
       active = false;
       unlisten?.();
     };
-  }, []);
+  }, [applyLanguageAsync]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onStorage = (ev: StorageEvent) => {
-      if (ev.key === STORAGE_LANG_KEY && ev.newValue) {
-        setLanguageState(normalizeLocaleCode(ev.newValue));
+      if (
+        (ev.key === STORAGE_LANG_KEY || ev.key === LEGACY_STORAGE_LANG_KEY) &&
+        ev.newValue
+      ) {
+        void applyLanguageAsync(ev.newValue);
       }
     };
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
-  }, []);
+  }, [applyLanguageAsync]);
 
-  const setLanguage = useCallback((nextLang: string) => {
-    const code = normalizeLocaleCode(nextLang);
-    setLanguageState(code);
-    try {
-      localStorage.setItem(STORAGE_LANG_KEY, code);
-    } catch {
-      // ignore
-    }
-    void remoteApi.syncUiPreferences(code, null).catch(() => {});
-  }, []);
+  const setLanguage = useCallback(
+    (nextLang: string) => {
+      void applyLanguageAsync(nextLang, { persistLocal: true, syncHost: true });
+    },
+    [applyLanguageAsync]
+  );
 
   const t = useCallback(
     (key: TranslationKey | (string & {}), vars?: TranslationVars) =>
       translateDirect(language, key, vars),
-    [language]
+    [language, catalogTick]
   );
 
   const value = useMemo(

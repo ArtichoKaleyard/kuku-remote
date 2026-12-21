@@ -993,6 +993,21 @@ pub struct UdpReassemblyOutcome {
     pub nack_requests: Vec<(u32, Vec<u16>)>,
 }
 
+#[inline]
+fn ooo_recovery_grace_ms(eff_rtt_ms: u32) -> u64 {
+    u64::from(eff_rtt_ms.saturating_mul(2).saturating_add(60)).clamp(220, 420)
+}
+
+#[inline]
+fn tlp_retry_delay_ms(eff_rtt_ms: u32) -> u64 {
+    u64::from(eff_rtt_ms.saturating_add(eff_rtt_ms / 4).saturating_add(12)).clamp(35, 180)
+}
+
+#[inline]
+fn tlp_max_age_ms(eff_rtt_ms: u32) -> u64 {
+    u64::from(eff_rtt_ms.saturating_mul(4).saturating_add(80)).clamp(360, 600)
+}
+
 /// Client-side zero-HOL-blocking UDP video frame reassembler with 0ms block XOR parity recovery
 /// and selective 1-RTT fragment NACK/RTX retransmission.
 #[derive(Default)]
@@ -1001,12 +1016,11 @@ pub struct UdpVideoReassembler {
     last_completed_seq: u32,
     completed_bitmap: u64,
     last_accept_at: Option<Instant>,
+    last_rtt_ms: u32,
     in_flight: HashMap<u32, PartialUdpFrame>,
 }
 
 impl UdpVideoReassembler {
-    const OOO_RECOVERY_GRACE: Duration = Duration::from_millis(220);
-
     /// Resets completion watermarks and in-flight fragments when the stream subscription restarts
     /// (e.g. returning from background `UnsubscribeStream` -> `SubscribeStream` or target switch)
     /// so a restarted host `frame_seq` (`1, 2, ...`) is never dropped as an already-completed duplicate.
@@ -1015,6 +1029,7 @@ impl UdpVideoReassembler {
         self.last_completed_seq = 0;
         self.completed_bitmap = 0;
         self.last_accept_at = None;
+        self.last_rtt_ms = 0;
         self.in_flight.clear();
     }
 
@@ -1118,14 +1133,16 @@ impl UdpVideoReassembler {
     /// RFC 8985-inspired Tail-Loss Probe (TLP) & 2nd-chance retry NACK scanner:
     /// Fires when an incomplete frame receives no datagrams for `clamp(rtt/2, 10, 24)ms` (recovering
     /// dropped trailing fragments in 1 RTT without waiting for the next video frame!) and allows one
-    /// bounded retry NACK after `clamp(rtt, 30, 85)ms` if the initial NACK/RTX packet dropped.
+    /// bounded retry NACK after `clamp(rtt + rtt/4 + 12, 35, 180)ms` if the initial NACK/RTX dropped.
     pub fn poll_tail_loss_nacks(&mut self, now: Instant, rtt_ms: u32) -> Vec<(u32, Vec<u16>)> {
+        self.last_rtt_ms = rtt_ms;
         if self.in_flight.is_empty() {
             return Vec::new();
         }
         let eff_rtt = if rtt_ms == 0 { 28 } else { rtt_ms };
         let tlp_silence = Duration::from_millis(u64::from((eff_rtt / 2).clamp(10, 24)));
-        let retry_delay = Duration::from_millis(u64::from(eff_rtt.clamp(30, 85)));
+        let retry_delay = Duration::from_millis(tlp_retry_delay_ms(eff_rtt));
+        let max_age = Duration::from_millis(tlp_max_age_ms(eff_rtt));
         let mut out = Vec::new();
         let mut seqs: Vec<u32> = self.in_flight.keys().copied().collect();
         seqs.sort_unstable();
@@ -1133,7 +1150,7 @@ impl UdpVideoReassembler {
             let Some(entry) = self.in_flight.get_mut(&seq) else {
                 continue;
             };
-            if now.saturating_duration_since(entry.started_at) >= Duration::from_millis(360)
+            if now.saturating_duration_since(entry.started_at) >= max_age
                 || entry.frag_total.saturating_sub(entry.received_count) > 64
                 || now.saturating_duration_since(entry.last_pkt_at) < tlp_silence
             {
@@ -1219,13 +1236,14 @@ impl UdpVideoReassembler {
         for part in finished.chunks.into_iter().flatten() {
             full.extend_from_slice(&part);
         }
+        let ooo_grace = Duration::from_millis(ooo_recovery_grace_ms(self.last_rtt_ms));
         self.in_flight.retain(|&s, f| {
             if s >= frame_seq {
                 now.saturating_duration_since(f.started_at) < Duration::from_millis(650)
             } else {
-                // Keep young (<220ms) incomplete older frames alive so 1-RTT NACK/RTX + Parity FEC
-                // finish recovering out-of-order packets instead of firing premature PLI storms!
-                let keep = now.saturating_duration_since(f.started_at) < Self::OOO_RECOVERY_GRACE;
+                // Keep young (RTT-scaled 220..=420ms) incomplete older frames alive so 1-RTT
+                // NACK/RTX + Parity FEC finish recovering out-of-order packets instead of PLI storms.
+                let keep = now.saturating_duration_since(f.started_at) < ooo_grace;
                 if !keep {
                     loss_detected = true;
                 }
@@ -1283,11 +1301,12 @@ impl UdpVideoReassembler {
                 self.collect_older_frame_nacks(frame_seq, now, &mut nack_requests);
             }
             let mut expired_older_loss = false;
+            let ooo_grace = Duration::from_millis(ooo_recovery_grace_ms(self.last_rtt_ms));
             self.in_flight.retain(|&s, f| {
                 if s >= frame_seq {
                     now.saturating_duration_since(f.started_at) < Duration::from_millis(650)
                 } else {
-                    let keep = now.saturating_duration_since(f.started_at) < Self::OOO_RECOVERY_GRACE;
+                    let keep = now.saturating_duration_since(f.started_at) < ooo_grace;
                     if !keep {
                         expired_older_loss = true;
                     }
@@ -1977,7 +1996,7 @@ impl HostUdpSessionHandle {
         let cur_bps_for_fec = self.slot.target_bps.load(Ordering::Relaxed);
         let narrowband_link = !is_lan_peer && cur_bps_for_fec > 0 && cur_bps_for_fec <= 6_000_000;
         let srtt_ms = self.slot.srtt_ms.load(Ordering::Relaxed);
-        let clean_low_rtt_lan = is_lan_peer && srtt_ms < 25 && fec_group_size == 0;
+        let clean_low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 25 && fec_group_size == 0;
         // Proactively attach Parity FEC on WAN (>= 6 Mbps) and lossy/higher-RTT LAN multi-chunk
         // frames, while disabling speculative +25% parity bloat on narrowband <= 6 Mbps links
         // so 3M–5M relays/policers are never flooded (`docs/33` §4).
@@ -2057,12 +2076,14 @@ impl HostUdpSessionHandle {
         let burst_wire_bytes: usize = dgrams.iter().map(Vec::len).sum();
         let actual_sndbuf = self.mux.actual_udp_sndbuf;
         let exceeds_sndbuf_half = burst_wire_bytes > (actual_sndbuf / 2).max(64 * 1024);
-        let low_rtt_lan = is_lan_peer && srtt_ms < 30 && !exceeds_sndbuf_half;
+        let low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 30 && !exceeds_sndbuf_half;
         let cur_bps_for_burst = self.slot.target_bps.load(Ordering::Relaxed);
         let fast_burst_cap = if is_lan_peer && srtt_ms > 0 && srtt_ms < 15 && !exceeds_sndbuf_half {
             32
         } else if low_rtt_lan {
             16
+        } else if is_lan_peer && srtt_ms >= 25 {
+            8
         } else if cur_bps_for_burst > 0 && cur_bps_for_burst <= 10_000_000 {
             4
         } else {
@@ -2095,7 +2116,7 @@ impl HostUdpSessionHandle {
                 burst_wire_bytes,
                 actual_sndbuf,
             );
-            let pace_stride = if is_lan_peer && srtt_ms < 15 && exceeds_sndbuf_half {
+            let pace_stride = if is_lan_peer && srtt_ms > 0 && srtt_ms < 15 && exceeds_sndbuf_half {
                 32
             } else {
                 16
@@ -2156,8 +2177,8 @@ fn compute_udp_pacing_params_for_sndbuf(
 ) -> (u64, Duration) {
     let sndbuf_half = (actual_udp_sndbuf / 2).max(64 * 1024);
     let exceeds_sndbuf_half = burst_wire_bytes > sndbuf_half;
-    let low_rtt_lan = is_lan_peer && srtt_ms < 30 && !exceeds_sndbuf_half;
-    let lan_sndbuf_fast = is_lan_peer && srtt_ms < 15 && exceeds_sndbuf_half;
+    let low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 30 && !exceeds_sndbuf_half;
+    let lan_sndbuf_fast = is_lan_peer && srtt_ms > 0 && srtt_ms < 15 && exceeds_sndbuf_half;
     let pace_bps = if lan_sndbuf_fast {
         if srtt_ms < 10 {
             400_000_000u64
@@ -2166,7 +2187,7 @@ fn compute_udp_pacing_params_for_sndbuf(
         }
     } else if low_rtt_lan {
         96_000_000u64
-    } else if is_lan_peer && srtt_ms < 30 {
+    } else if is_lan_peer && srtt_ms > 0 && srtt_ms < 30 {
         (u64::from(cur_bps) * 2).clamp(48_000_000, 96_000_000)
     } else {
         let base_bps = u64::from(cur_bps.max(1_200_000));
@@ -3889,24 +3910,25 @@ mod tests {
         let tlp1 = reasm.poll_tail_loss_nacks(t0 + Duration::from_millis(20), 36);
         assert_eq!(tlp1, vec![(77, vec![3])]);
 
-        // If the first NACK datagram itself was lost on Wi-Fi, 2nd-chance retry fires after RTT (~36ms)
+        // If the first NACK datagram itself was lost on Wi-Fi, 2nd-chance retry fires after
+        // RTT-scaled backoff (`36 + 9 + 12 = 57ms` -> fires by +78ms, not prematurely at +62ms).
         assert!(
             reasm
-                .poll_tail_loss_nacks(t0 + Duration::from_millis(35), 36)
+                .poll_tail_loss_nacks(t0 + Duration::from_millis(62), 36)
                 .is_empty()
         );
-        let tlp2 = reasm.poll_tail_loss_nacks(t0 + Duration::from_millis(62), 36);
+        let tlp2 = reasm.poll_tail_loss_nacks(t0 + Duration::from_millis(78), 36);
         assert_eq!(tlp2, vec![(77, vec![3])]);
 
         // Deliver RTX chunk #3 and verify zero-loss frame completion
         let rtx_plain = rtx_cache
-            .fetch_for_rtx(77, 3, t0 + Duration::from_millis(65))
+            .fetch_for_rtx(77, 3, t0 + Duration::from_millis(81))
             .unwrap();
         let rtx_dgram = host_cipher
             .seal_datagram(UDP_PKT_VIDEO_RTX, DIR_HOST_TO_CLIENT, &rtx_plain)
             .unwrap();
         let (rtx_kind, rtx_opened) = open_host_datagram(&client_cipher, &rtx_dgram).unwrap();
-        let done = reasm.push_datagram(rtx_kind, &rtx_opened, t0 + Duration::from_millis(66));
+        let done = reasm.push_datagram(rtx_kind, &rtx_opened, t0 + Duration::from_millis(82));
         assert!(done.rtx_recovered);
         assert_eq!(done.completed_frame.unwrap(), orig_frame);
         assert!(!reasm.has_inflight());
@@ -4586,5 +4608,23 @@ mod tests {
         // Controller microphone uplink travels via UDP_PKT_CTRL_INPUT, which MUST stay Full AEAD b"KU".
         assert!(!is_udp_bulk_media_kind(UDP_PKT_CTRL_INPUT));
         assert!(is_udp_bulk_media_kind(UDP_PKT_AUDIO_FRAME));
+    }
+
+    #[test]
+    fn high_rtt_udp_tlp_and_ooo_grace_scale_with_rtt() {
+        assert_eq!(tlp_retry_delay_ms(5), 35);
+        assert_eq!(tlp_retry_delay_ms(50), 74);
+        assert_eq!(tlp_retry_delay_ms(100), 137);
+        assert_eq!(tlp_retry_delay_ms(180), 180);
+
+        assert_eq!(ooo_recovery_grace_ms(5), 220);
+        assert_eq!(ooo_recovery_grace_ms(50), 220);
+        assert_eq!(ooo_recovery_grace_ms(100), 260);
+        assert_eq!(ooo_recovery_grace_ms(180), 420);
+
+        assert_eq!(tlp_max_age_ms(5), 360);
+        assert_eq!(tlp_max_age_ms(50), 360);
+        assert_eq!(tlp_max_age_ms(100), 480);
+        assert_eq!(tlp_max_age_ms(180), 600);
     }
 }

@@ -3440,6 +3440,40 @@ int kuku_macos_probe_screen_capture_live(void) {
     }
 }
 
+void kuku_macos_reset_permission_probe_state(void) {
+    @autoreleasepool {
+        os_unfair_lock_lock(&gPermProbeLock);
+        gScreenCaptureConfirmed = 0;
+        gScreenCaptureRequested = 0;
+        gLastA11yPromptAt = 0.0;
+        os_unfair_lock_unlock(&gPermProbeLock);
+        atomic_store_explicit(&g_audio_tcc_denied_until_ns, 0, memory_order_release);
+    }
+}
+
+int kuku_macos_copy_bundle_identifier(char *buf, size_t cap) {
+    if (!buf || cap == 0) {
+        return 0;
+    }
+    buf[0] = '\0';
+    @autoreleasepool {
+        NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
+        if (!bid || bid.length == 0) {
+            return 0;
+        }
+        const char *utf8 = [bid UTF8String];
+        if (!utf8 || utf8[0] == '\0') {
+            return 0;
+        }
+        size_t len = strlen(utf8);
+        if (len >= cap) {
+            return 0;
+        }
+        memcpy(buf, utf8, len + 1);
+        return (int)len;
+    }
+}
+
 int kuku_macos_request_screen_capture(void) {
     @autoreleasepool {
         atomic_store_explicit(&g_audio_tcc_denied_until_ns, 0, memory_order_release);
@@ -3698,6 +3732,146 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
     }];
 }
 
+// ============================================================================
+// SkyLight CGS Live Display-Mode Bridge (bypasses stale per-process CG cache)
+// ============================================================================
+
+typedef struct {
+    uint32_t modeNumber;
+    uint32_t flags;
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+    uint8_t unknown[170];
+    uint16_t freq;
+    uint8_t more[16];
+    float density;
+} KukuCGSDisplayMode;
+
+_Static_assert(sizeof(KukuCGSDisplayMode) == 212, "KukuCGSDisplayMode must be 212 bytes");
+
+typedef struct {
+    int32_t mode_number;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pixel_width;
+    uint32_t pixel_height;
+    uint32_t refresh_rate_milli;
+    uint32_t io_flags;
+} KukuMacDisplayModeInfo;
+
+typedef int (*KukuCGSGetNumberOfDisplayModesFn)(CGDirectDisplayID, int *);
+typedef int (*KukuCGSGetDisplayModeDescFn)(CGDirectDisplayID, int, KukuCGSDisplayMode *, int);
+typedef int (*KukuCGSGetCurrentDisplayModeFn)(CGDirectDisplayID, int *);
+typedef int (*KukuCGSConfigureDisplayModeFn)(CGDisplayConfigRef, CGDirectDisplayID, int);
+
+typedef struct {
+    KukuCGSGetNumberOfDisplayModesFn get_num;
+    KukuCGSGetDisplayModeDescFn get_desc;
+    KukuCGSGetCurrentDisplayModeFn get_cur;
+    KukuCGSConfigureDisplayModeFn cfg_mode;
+} KukuCGSSyms;
+
+static const KukuCGSSyms *kuku_cgs_syms(void) {
+    static KukuCGSSyms syms = { NULL, NULL, NULL, NULL };
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void *sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+        void *src = sl ? sl : RTLD_DEFAULT;
+        syms.get_num = (KukuCGSGetNumberOfDisplayModesFn)dlsym(src, "CGSGetNumberOfDisplayModes");
+        if (!syms.get_num && sl) syms.get_num = (KukuCGSGetNumberOfDisplayModesFn)dlsym(RTLD_DEFAULT, "CGSGetNumberOfDisplayModes");
+        syms.get_desc = (KukuCGSGetDisplayModeDescFn)dlsym(src, "CGSGetDisplayModeDescriptionOfLength");
+        if (!syms.get_desc && sl) syms.get_desc = (KukuCGSGetDisplayModeDescFn)dlsym(RTLD_DEFAULT, "CGSGetDisplayModeDescriptionOfLength");
+        syms.get_cur = (KukuCGSGetCurrentDisplayModeFn)dlsym(src, "CGSGetCurrentDisplayMode");
+        if (!syms.get_cur && sl) syms.get_cur = (KukuCGSGetCurrentDisplayModeFn)dlsym(RTLD_DEFAULT, "CGSGetCurrentDisplayMode");
+        syms.cfg_mode = (KukuCGSConfigureDisplayModeFn)dlsym(src, "CGSConfigureDisplayMode");
+        if (!syms.cfg_mode && sl) syms.cfg_mode = (KukuCGSConfigureDisplayModeFn)dlsym(RTLD_DEFAULT, "CGSConfigureDisplayMode");
+    });
+    return &syms;
+}
+
+static BOOL kuku_cgs_mode_to_info(const KukuCGSDisplayMode *m, KukuMacDisplayModeInfo *out) {
+    if (!m || !out || m->width == 0 || m->height == 0) {
+        return NO;
+    }
+    double scale = (m->density > 1.25f && m->density <= 4.0f) ? (double)m->density : 1.0;
+    uint32_t pxW = (uint32_t)llround((double)m->width * scale);
+    uint32_t pxH = (uint32_t)llround((double)m->height * scale);
+    if (pxW < m->width) pxW = m->width;
+    if (pxH < m->height) pxH = m->height;
+    out->mode_number = (int32_t)m->modeNumber;
+    out->width = m->width;
+    out->height = m->height;
+    out->pixel_width = pxW;
+    out->pixel_height = pxH;
+    out->refresh_rate_milli = (m->freq >= 10 && m->freq <= 480) ? ((uint32_t)m->freq * 1000u) : 60000u;
+    out->io_flags = m->flags;
+    return YES;
+}
+
+static BOOL kuku_cgs_mode_is_usable(const KukuCGSDisplayMode *m) {
+    return (m != NULL
+        && m->width > 0
+        && m->height > 0
+        && m->depth >= 4
+        && (m->flags & 0x1u) != 0
+        && (m->flags & 0x40000000u) == 0);
+}
+
+int kuku_macos_cgs_get_current_display_mode(uint32_t display_id, KukuMacDisplayModeInfo *out_info) {
+    if (display_id == 0 || !out_info) return -1;
+    const KukuCGSSyms *s = kuku_cgs_syms();
+    if (!s->get_cur || !s->get_desc) return -2;
+    int cur = -1;
+    if (s->get_cur(display_id, &cur) != 0 || cur < 0) return -3;
+    KukuCGSDisplayMode desc;
+    memset(&desc, 0, sizeof(desc));
+    if (s->get_desc(display_id, cur, &desc, (int)sizeof(desc)) != 0) return -4;
+    if (!kuku_cgs_mode_to_info(&desc, out_info)) return -5;
+    return 0;
+}
+
+int kuku_macos_cgs_list_display_modes(uint32_t display_id, KukuMacDisplayModeInfo *out_modes, int max_modes) {
+    if (display_id == 0 || !out_modes || max_modes <= 0) return -1;
+    const KukuCGSSyms *s = kuku_cgs_syms();
+    if (!s->get_num || !s->get_desc) return -2;
+    int n = 0;
+    if (s->get_num(display_id, &n) != 0 || n <= 0) return -3;
+    int written = 0;
+    for (int i = 0; i < n && written < max_modes; i++) {
+        KukuCGSDisplayMode desc;
+        memset(&desc, 0, sizeof(desc));
+        if (s->get_desc(display_id, i, &desc, (int)sizeof(desc)) != 0) {
+            continue;
+        }
+        if (!kuku_cgs_mode_is_usable(&desc)) {
+            continue;
+        }
+        if (kuku_cgs_mode_to_info(&desc, &out_modes[written])) {
+            written++;
+        }
+    }
+    return written;
+}
+
+int kuku_macos_cgs_set_display_mode(uint32_t display_id, int32_t mode_number, uint32_t configure_option) {
+    if (display_id == 0 || mode_number < 0) return -1;
+    const KukuCGSSyms *s = kuku_cgs_syms();
+    if (!s->cfg_mode) return -2;
+    CGDisplayConfigRef cfg = NULL;
+    CGError beginRc = CGBeginDisplayConfiguration(&cfg);
+    if (beginRc != kCGErrorSuccess || !cfg) {
+        return (int)beginRc;
+    }
+    int cfgRc = s->cfg_mode(cfg, display_id, (int)mode_number);
+    if (cfgRc != 0) {
+        CGCancelDisplayConfiguration(cfg);
+        return cfgRc;
+    }
+    CGError doneRc = CGCompleteDisplayConfiguration(cfg, (CGConfigureOption)configure_option);
+    return (int)doneRc;
+}
+
 int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t max_h, uint32_t fps, int mark_primary) {
     @autoreleasepool {
     (void)max_w;
@@ -3866,6 +4040,16 @@ int kuku_macos_capture_start_ex(uint32_t display_id, uint32_t max_w, uint32_t ma
                     if (pxW >= (size_t)srcW && pxH >= (size_t)srcH && pxW <= 16384 && pxH <= 16384) {
                         srcW = (uint32_t)pxW;
                         srcH = (uint32_t)pxH;
+                    }
+                } else {
+                    KukuMacDisplayModeInfo cgsInfo;
+                    if (kuku_macos_cgs_get_current_display_mode(target.displayID, &cgsInfo) == 0
+                        && cgsInfo.pixel_width >= srcW
+                        && cgsInfo.pixel_height >= srcH
+                        && cgsInfo.pixel_width <= 16384
+                        && cgsInfo.pixel_height <= 16384) {
+                        srcW = cgsInfo.pixel_width;
+                        srcH = cgsInfo.pixel_height;
                     }
                 }
                 if (srcW == 0) srcW = 1280;
@@ -4681,6 +4865,16 @@ void kuku_macos_capture_notify_display_resized(uint32_t display_id) {
                         srcW = (uint32_t)pxW;
                         srcH = (uint32_t)pxH;
                     }
+                } else {
+                    KukuMacDisplayModeInfo cgsInfo;
+                    if (kuku_macos_cgs_get_current_display_mode(did, &cgsInfo) == 0
+                        && cgsInfo.pixel_width >= srcW
+                        && cgsInfo.pixel_height >= srcH
+                        && cgsInfo.pixel_width <= 16384
+                        && cgsInfo.pixel_height <= 16384) {
+                        srcW = cgsInfo.pixel_width;
+                        srcH = cgsInfo.pixel_height;
+                    }
                 }
                 if (srcW >= 240 && srcH >= 240 && (srcW != cap->_srcDisplayW || srcH != cap->_srcDisplayH)) {
                     cap->_srcDisplayW = srcW;
@@ -4749,6 +4943,16 @@ void kuku_macos_capture_notify_display_resized(uint32_t display_id) {
                                                 if (lPxW >= (size_t)latestSrcW && lPxH >= (size_t)latestSrcH && lPxW <= 16384 && lPxH <= 16384) {
                                                     latestSrcW = (uint32_t)lPxW;
                                                     latestSrcH = (uint32_t)lPxH;
+                                                }
+                                            } else {
+                                                KukuMacDisplayModeInfo cgsInfo;
+                                                if (kuku_macos_cgs_get_current_display_mode(targetDisplayId, &cgsInfo) == 0
+                                                    && cgsInfo.pixel_width >= latestSrcW
+                                                    && cgsInfo.pixel_height >= latestSrcH
+                                                    && cgsInfo.pixel_width <= 16384
+                                                    && cgsInfo.pixel_height <= 16384) {
+                                                    latestSrcW = cgsInfo.pixel_width;
+                                                    latestSrcH = cgsInfo.pixel_height;
                                                 }
                                             }
                                             if (latestSrcW >= 240 && latestSrcH >= 240 && (latestSrcW != cap->_srcDisplayW || latestSrcH != cap->_srcDisplayH)) {
@@ -7169,6 +7373,11 @@ void kuku_macos_set_privacy_blackout(int enabled) {
 - (void)setVendorID:(uint32_t)vid;
 - (void)setSerialNum:(uint32_t)sn;
 - (void)setQueue:(dispatch_queue_t)q;
+- (void)setDispatchQueue:(dispatch_queue_t)q;
+- (void)setRedPrimary:(CGPoint)pt;
+- (void)setGreenPrimary:(CGPoint)pt;
+- (void)setBluePrimary:(CGPoint)pt;
+- (void)setWhitePoint:(CGPoint)pt;
 - (instancetype)initWithWidth:(uint32_t)w height:(uint32_t)h refreshRate:(double)hz;
 - (void)setHiDPI:(uint32_t)hiDpi;
 - (void)setModes:(NSArray *)modes;
@@ -7284,9 +7493,10 @@ static id kuku_build_virtual_display_settings(
     double hz,
     BOOL useHiDpi,
     uint32_t maxW,
-    uint32_t maxH
+    uint32_t maxH,
+    BOOL singleModeOnly
 ) {
-    NSMutableArray *modes = [NSMutableArray arrayWithCapacity:10];
+    NSMutableArray *modes = [NSMutableArray arrayWithCapacity:singleModeOnly ? 3 : 12];
     kuku_append_virtual_mode_unique(modes, modeCls, w, h, hz, maxW, maxH);
     if (useHiDpi) {
         if (w * 2 <= maxW && h * 2 <= maxH) {
@@ -7296,24 +7506,26 @@ static id kuku_build_virtual_display_settings(
             kuku_append_virtual_mode_unique(modes, modeCls, w / 2, h / 2, hz, maxW, maxH);
         }
     }
-    const uint32_t extraRes[9][2] = {
-        {1280, 720},
-        {1440, 900},
-        {1600, 900},
-        {1920, 1080},
-        {1920, 1200},
-        {2560, 1440},
-        {2560, 1600},
-        {3840, 2160},
-        {5120, 2880},
-    };
-    for (size_t i = 0; i < 9; i++) {
-        kuku_append_virtual_mode_unique(modes, modeCls, extraRes[i][0], extraRes[i][1], hz, maxW, maxH);
-    }
-    if (useHiDpi) {
-        // Intermediate 2x Retina backing modes that fit cleanly inside a 4K (3840x2160) budget.
-        kuku_append_virtual_mode_unique(modes, modeCls, 2880, 1800, hz, maxW, maxH);
-        kuku_append_virtual_mode_unique(modes, modeCls, 3200, 1800, hz, maxW, maxH);
+    if (!singleModeOnly) {
+        const uint32_t extraRes[9][2] = {
+            {1280, 720},
+            {1440, 900},
+            {1600, 900},
+            {1920, 1080},
+            {1920, 1200},
+            {2560, 1440},
+            {2560, 1600},
+            {3840, 2160},
+            {5120, 2880},
+        };
+        for (size_t i = 0; i < 9; i++) {
+            kuku_append_virtual_mode_unique(modes, modeCls, extraRes[i][0], extraRes[i][1], hz, maxW, maxH);
+        }
+        if (useHiDpi) {
+            // Intermediate 2x Retina backing modes that fit cleanly inside a 4K (3840x2160) budget.
+            kuku_append_virtual_mode_unique(modes, modeCls, 2880, 1800, hz, maxW, maxH);
+            kuku_append_virtual_mode_unique(modes, modeCls, 3200, 1800, hz, maxW, maxH);
+        }
     }
 
     id settings = [[settingsCls alloc] init];
@@ -7348,6 +7560,24 @@ int kuku_macos_update_virtual_display_hidpi(
     uint32_t maxH = 1440;
     kuku_compute_virtual_display_max_bounds(w, h, useHiDpi, &maxW, &maxH);
 
+    // Snapshot pre-update mode table so we wait until WindowServer actually publishes the NEW table
+    // instead of returning early on stale mode numbers from the previous `applySettings:` call.
+    uint64_t prevTableHash = 1469598103934665603ULL;
+    int prevModeCount = 0;
+    {
+        KukuMacDisplayModeInfo prevModes[256];
+        int pc = kuku_macos_cgs_list_display_modes(displayId, prevModes, 256);
+        if (pc > 0) {
+            prevModeCount = pc;
+            for (int i = 0; i < pc; i++) {
+                prevTableHash = (prevTableHash ^ (uint64_t)(uint32_t)prevModes[i].mode_number) * 1099511628211ULL;
+                prevTableHash = (prevTableHash ^ (uint64_t)prevModes[i].width) * 1099511628211ULL;
+                prevTableHash = (prevTableHash ^ (uint64_t)prevModes[i].height) * 1099511628211ULL;
+                prevTableHash = (prevTableHash ^ (uint64_t)prevModes[i].pixel_width) * 1099511628211ULL;
+            }
+        }
+    }
+
     __block BOOL applied = NO;
     __block uint32_t effectiveMaxW = maxW;
     __block uint32_t effectiveMaxH = maxH;
@@ -7365,23 +7595,33 @@ int kuku_macos_update_virtual_display_hidpi(
                     effectiveMaxH = (uint32_t)llround(sz.height);
                 }
             }
-            id settings = kuku_build_virtual_display_settings(modeCls, settingsCls, w, h, hz, useHiDpi, effectiveMaxW, effectiveMaxH);
+            id settings = kuku_build_virtual_display_settings(modeCls, settingsCls, w, h, hz, useHiDpi, effectiveMaxW, effectiveMaxH, NO);
             if (settings && [vdisp respondsToSelector:@selector(applySettings:)]) {
                 applied = [vdisp applySettings:settings];
             }
         }
     });
     if (applied) {
+        // Flush SkyLight's per-process display-mode table immediately so `CGSGetNumberOfDisplayModes`
+        // reflects the newly applied `CGVirtualDisplaySettings` instead of lagging one call behind.
+        CGDisplayConfigRef flushCfg = NULL;
+        if (CGBeginDisplayConfiguration(&flushCfg) == kCGErrorSuccess && flushCfg) {
+            (void)CGCompleteDisplayConfiguration(flushCfg, kCGConfigureForAppOnly);
+        }
         uint32_t expectW = (useHiDpi && (w * 2 > effectiveMaxW || h * 2 > effectiveMaxH) && (w / 2) >= 800 && (h / 2) >= 600)
             ? ((w / 2) & ~1u)
             : w;
         uint32_t expectH = (useHiDpi && (w * 2 > effectiveMaxW || h * 2 > effectiveMaxH) && (w / 2) >= 800 && (h / 2) >= 600)
             ? ((h / 2) & ~1u)
             : h;
-        for (int iter = 0; iter < 16; iter++) {
+        // Let WindowServer commit the newly submitted CGVirtualDisplaySettings before polling.
+        struct timespec initWait = { 0, 40 * 1000 * 1000 };
+        nanosleep(&initWait, NULL);
+        for (int iter = 0; iter < 32; iter++) {
             BOOL anyMatchingDpi = NO;
             BOOL anyHiDpi = NO;
             BOOL exactTargetReady = NO;
+            BOOL tableChanged = (prevModeCount == 0);
             CFArrayRef arr = (CFArrayRef)kuku_macos_copy_all_display_modes(displayId);
             if (arr != NULL) {
                 CFIndex n = CFArrayGetCount(arr);
@@ -7407,12 +7647,42 @@ int kuku_macos_update_virtual_display_hidpi(
                     }
                 }
                 CFRelease(arr);
+                tableChanged = YES;
+            } else {
+                KukuMacDisplayModeInfo cgsModes[256];
+                int cgsCount = kuku_macos_cgs_list_display_modes(displayId, cgsModes, 256);
+                uint64_t curHash = 1469598103934665603ULL;
+                for (int i = 0; i < cgsCount; i++) {
+                    curHash = (curHash ^ (uint64_t)(uint32_t)cgsModes[i].mode_number) * 1099511628211ULL;
+                    curHash = (curHash ^ (uint64_t)cgsModes[i].width) * 1099511628211ULL;
+                    curHash = (curHash ^ (uint64_t)cgsModes[i].height) * 1099511628211ULL;
+                    curHash = (curHash ^ (uint64_t)cgsModes[i].pixel_width) * 1099511628211ULL;
+                    BOOL modeIsHiDpi = (cgsModes[i].pixel_width > cgsModes[i].width) ? YES : NO;
+                    if (modeIsHiDpi) {
+                        anyHiDpi = YES;
+                    }
+                    if (modeIsHiDpi == useHiDpi) {
+                        anyMatchingDpi = YES;
+                        if (cgsModes[i].width == expectW && cgsModes[i].height == expectH) {
+                            exactTargetReady = YES;
+                        }
+                    }
+                }
+                if (cgsCount != prevModeCount || curHash != prevTableHash) {
+                    tableChanged = YES;
+                }
             }
             BOOL ready = useHiDpi
-                ? (exactTargetReady || (iter >= 4 && anyMatchingDpi))
-                : (anyMatchingDpi && (!anyHiDpi || iter >= 4));
+                ? ((tableChanged && exactTargetReady) || (iter >= 16 && anyMatchingDpi))
+                : ((tableChanged && exactTargetReady) || (iter >= 16 && anyMatchingDpi && !anyHiDpi));
             if (ready) {
                 break;
+            }
+            if (!tableChanged && (iter == 6 || iter == 14)) {
+                CGDisplayConfigRef flushCfg2 = NULL;
+                if (CGBeginDisplayConfiguration(&flushCfg2) == kCGErrorSuccess && flushCfg2) {
+                    (void)CGCompleteDisplayConfiguration(flushCfg2, kCGConfigureForAppOnly);
+                }
             }
             struct timespec ts = { 0, 25 * 1000 * 1000 };
             nanosleep(&ts, NULL);
@@ -7420,6 +7690,114 @@ int kuku_macos_update_virtual_display_hidpi(
         return 0;
     }
     return -2;
+    }
+}
+
+int kuku_macos_force_virtual_display_mode(
+    uint32_t displayId,
+    uint32_t width,
+    uint32_t height,
+    uint32_t refreshRate,
+    int hiDpi
+) {
+    if (displayId == 0) return -1;
+    @autoreleasepool {
+    Class modeCls = NSClassFromString(@"CGVirtualDisplayMode");
+    Class settingsCls = NSClassFromString(@"CGVirtualDisplaySettings");
+    if (!modeCls || !settingsCls) return -1;
+
+    uint32_t w = width >= 800 ? (width & ~1u) : 1920;
+    uint32_t h = height >= 600 ? (height & ~1u) : 1080;
+    double hz = (refreshRate >= 30 && refreshRate <= 144) ? (double)refreshRate : 60.0;
+    BOOL useHiDpi = (hiDpi != 0);
+    uint32_t maxW = 3840;
+    uint32_t maxH = 2160;
+    kuku_compute_virtual_display_max_bounds(w, h, useHiDpi, &maxW, &maxH);
+
+    __block BOOL foundDisplay = NO;
+    __block BOOL applied = NO;
+    __block uint32_t effectiveMaxW = maxW;
+    __block uint32_t effectiveMaxH = maxH;
+    dispatch_sync(kuku_virtual_display_queue(), ^{
+        @autoreleasepool {
+            os_unfair_lock_lock(&gVirtualDisplayLock);
+            id vdisp = gVirtualDisplays ? gVirtualDisplays[@(displayId)] : nil;
+            NSValue *savedBounds = gVirtualDisplayMaxBounds ? gVirtualDisplayMaxBounds[@(displayId)] : nil;
+            os_unfair_lock_unlock(&gVirtualDisplayLock);
+            if (!vdisp) return;
+            foundDisplay = YES;
+            if (savedBounds) {
+                NSSize sz = [savedBounds sizeValue];
+                if (sz.width >= 800.0 && sz.height >= 600.0) {
+                    effectiveMaxW = (uint32_t)llround(sz.width);
+                    effectiveMaxH = (uint32_t)llround(sz.height);
+                }
+            }
+            id settings = kuku_build_virtual_display_settings(modeCls, settingsCls, w, h, hz, useHiDpi, effectiveMaxW, effectiveMaxH, YES);
+            if (settings && [vdisp respondsToSelector:@selector(applySettings:)]) {
+                applied = [vdisp applySettings:settings];
+            }
+        }
+    });
+    if (!foundDisplay) return -1;
+    if (!applied) return -2;
+
+    uint32_t expectW = (useHiDpi && (w * 2 > effectiveMaxW || h * 2 > effectiveMaxH) && (w / 2) >= 800 && (h / 2) >= 600)
+        ? ((w / 2) & ~1u)
+        : w;
+    uint32_t expectH = (useHiDpi && (w * 2 > effectiveMaxW || h * 2 > effectiveMaxH) && (w / 2) >= 800 && (h / 2) >= 600)
+        ? ((h / 2) & ~1u)
+        : h;
+    BOOL matched = NO;
+    for (int iter = 0; iter < 16; iter++) {
+        BOOL haveCur = NO;
+        uint32_t lw = 0;
+        uint32_t lh = 0;
+        BOOL modeIsHiDpi = NO;
+        CGDisplayModeRef curMode = CGDisplayCopyDisplayMode(displayId);
+        if (curMode != NULL) {
+            lw = (uint32_t)CGDisplayModeGetWidth(curMode);
+            lh = (uint32_t)CGDisplayModeGetHeight(curMode);
+            modeIsHiDpi = (CGDisplayModeGetPixelWidth(curMode) > lw) ? YES : NO;
+            CGDisplayModeRelease(curMode);
+            haveCur = YES;
+        } else {
+            KukuMacDisplayModeInfo cgsCur;
+            if (kuku_macos_cgs_get_current_display_mode(displayId, &cgsCur) == 0) {
+                lw = cgsCur.width;
+                lh = cgsCur.height;
+                modeIsHiDpi = (cgsCur.pixel_width > cgsCur.width) ? YES : NO;
+                haveCur = YES;
+            }
+        }
+        if (haveCur && lw == expectW && lh == expectH && (!useHiDpi || modeIsHiDpi == useHiDpi)) {
+            matched = YES;
+            break;
+        }
+        if (iter == 2) {
+            // On macOS, `applySettings:` alone does not switch between same-aspect-ratio modes
+            // (e.g. 1920x1080 -> 2560x1440); apply the exact live SkyLight mode number explicitly.
+            KukuMacDisplayModeInfo cgsModes[256];
+            int cgsCount = kuku_macos_cgs_list_display_modes(displayId, cgsModes, 256);
+            int32_t bestNum = -1;
+            for (int i = 0; i < cgsCount; i++) {
+                BOOL mHi = (cgsModes[i].pixel_width > cgsModes[i].width) ? YES : NO;
+                if (cgsModes[i].width == expectW && cgsModes[i].height == expectH && mHi == useHiDpi) {
+                    bestNum = cgsModes[i].mode_number;
+                    break;
+                }
+            }
+            if (bestNum >= 0) {
+                (void)kuku_macos_cgs_set_display_mode(displayId, bestNum, kCGConfigureForAppOnly);
+            }
+        }
+        struct timespec ts = { 0, 25 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    if (matched) {
+        kuku_macos_capture_notify_display_resized(displayId);
+    }
+    return 0;
     }
 }
 
@@ -7478,12 +7856,24 @@ int kuku_macos_create_virtual_display(
             if ([desc respondsToSelector:@selector(setSizeInMillimeters:)]) {
                 [desc setSizeInMillimeters:CGSizeMake(600.0, 338.0)];
             }
+            if ([desc respondsToSelector:@selector(setRedPrimary:)]) [desc setRedPrimary:CGPointMake(0.64, 0.33)];
+            if ([desc respondsToSelector:@selector(setGreenPrimary:)]) [desc setGreenPrimary:CGPointMake(0.30, 0.60)];
+            if ([desc respondsToSelector:@selector(setBluePrimary:)]) [desc setBluePrimary:CGPointMake(0.15, 0.06)];
+            if ([desc respondsToSelector:@selector(setWhitePoint:)]) [desc setWhitePoint:CGPointMake(0.3127, 0.3290)];
             if ([desc respondsToSelector:@selector(setVendorID:)]) [desc setVendorID:0x4B55];
             if ([desc respondsToSelector:@selector(setProductID:)]) [desc setProductID:(0x5600 + serial)];
             if ([desc respondsToSelector:@selector(setSerialNum:)]) [desc setSerialNum:serial];
-            if ([desc respondsToSelector:@selector(setQueue:)]) [desc setQueue:kuku_virtual_display_queue()];
+            // CoreGraphics / WindowServer requires `dispatch_get_main_queue()` on
+            // `CGVirtualDisplayDescriptor.queue`; using a custom serial or global queue causes
+            // `CGDisplayCopyAllDisplayModes()` to return NULL forever on macOS!
+            dispatch_queue_t vdQueue = dispatch_get_main_queue();
+            if ([desc respondsToSelector:@selector(setQueue:)]) {
+                [desc setQueue:vdQueue];
+            } else if ([desc respondsToSelector:@selector(setDispatchQueue:)]) {
+                [desc setDispatchQueue:vdQueue];
+            }
 
-            id settings = kuku_build_virtual_display_settings(modeCls, settingsCls, w, h, hz, useHiDpi, maxW, maxH);
+            id settings = kuku_build_virtual_display_settings(modeCls, settingsCls, w, h, hz, useHiDpi, maxW, maxH, NO);
 
             id vdisp = [[dispCls alloc] initWithDescriptor:desc];
             if (!vdisp) return;
@@ -8946,6 +9336,12 @@ static uint8_t kuku_pack_ns_scroll_phases(NSEventPhase phase, NSEventPhase momen
     return (uint8_t)((low & 0x0F) | ((high & 0x0F) << 4));
 }
 
+// Tracks the monotonic timestamp (ns) of the last synthetic precise scroll phase emitted when
+// scroll smoothers like Mos / SmoothScroll emit `hasPreciseScrollingDeltas == YES` with
+// `phase == 0 && momentumPhase == 0`.
+static _Atomic(uint64_t) gMacLastSynthPreciseScrollNs = 0;
+static const uint64_t KUKU_SYNTH_SCROLL_NEW_GESTURE_GAP_NS = 150ULL * 1000000ULL;
+
 static void kuku_mac_event_client_xy(NSWindow *win, NSEvent *ev, double *out_x, double *out_y) {
     double cx = 0.0;
     double cy = 0.0;
@@ -9451,14 +9847,41 @@ static void kuku_mac_ensure_appkit_monitors_on_main(void) {
                 case NSEventTypeScrollWheel: {
                     if ([ev hasPreciseScrollingDeltas]) {
                         uint8_t packed = kuku_pack_ns_scroll_phases([ev phase], [ev momentumPhase]);
+                        CGFloat sdx = [ev scrollingDeltaX];
+                        CGFloat sdy = [ev scrollingDeltaY];
+                        if (packed == 0) {
+                            // Smoothers like Mos / SmoothScroll or Magic Mouse drivers may emit
+                            // precise pixel scroll deltas without native NSEvent phases.
+                            // Synthesize `Began` (1) after >150ms idle gap or `Changed` (2) while
+                            // streaming so the host takes the continuous pixel path (1.0x) instead
+                            // of falling back to the unphased 0.32x discrete wheel path.
+                            if (fabs(sdx) > 1e-4 || fabs(sdy) > 1e-4) {
+                                uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                                uint64_t prevNs = atomic_exchange_explicit(
+                                    &gMacLastSynthPreciseScrollNs,
+                                    nowNs,
+                                    memory_order_acq_rel
+                                );
+                                bool isNewGesture = (prevNs == 0)
+                                    || (nowNs < prevNs)
+                                    || ((nowNs - prevNs) > KUKU_SYNTH_SCROLL_NEW_GESTURE_GAP_NS);
+                                packed = isNewGesture ? 1 : 2;
+                            }
+                        } else {
+                            atomic_store_explicit(
+                                &gMacLastSynthPreciseScrollNs,
+                                0,
+                                memory_order_release
+                            );
+                        }
                         if (packed != 0) {
                             kuku_mac_event_client_xy(win, ev, &clientX, &clientY);
                             trackpadCb(
                                 winPtr,
                                 0, // ScrollPhase
                                 packed,
-                                (float)[ev scrollingDeltaX],
-                                (float)[ev scrollingDeltaY],
+                                (float)sdx,
+                                (float)sdy,
                                 altHeld,
                                 clientX,
                                 clientY
@@ -9741,6 +10164,8 @@ void kuku_macos_clear_window_input_capture(uintptr_t ns_window_ptr) {
 typedef void (*KukuMacBossKeyCallback)(void);
 static _Atomic(KukuMacBossKeyCallback) gMacBossKeyCb = NULL;
 static EventHotKeyRef gMacBossHotKeyRef = NULL;
+static _Atomic(KukuMacBossKeyCallback) gMacDisconnectKeyCb = NULL;
+static EventHotKeyRef gMacDisconnectHotKeyRef = NULL;
 static EventHandlerRef gMacBossEventHandlerRef = NULL;
 
 static OSStatus kuku_mac_boss_hotkey_handler(
@@ -9760,15 +10185,38 @@ static OSStatus kuku_mac_boss_hotkey_handler(
             NULL,
             &hkId
         ) == noErr) {
-        if (hkId.signature == 'KUKU' && hkId.id == 1) {
-            KukuMacBossKeyCallback cb =
-                atomic_load_explicit(&gMacBossKeyCb, memory_order_acquire);
-            if (cb != NULL) {
-                cb();
+        if (hkId.signature == 'KUKU') {
+            if (hkId.id == 1) {
+                KukuMacBossKeyCallback cb =
+                    atomic_load_explicit(&gMacBossKeyCb, memory_order_acquire);
+                if (cb != NULL) {
+                    cb();
+                }
+            } else if (hkId.id == 2) {
+                KukuMacBossKeyCallback cb =
+                    atomic_load_explicit(&gMacDisconnectKeyCb, memory_order_acquire);
+                if (cb != NULL) {
+                    cb();
+                }
             }
         }
     }
     return noErr;
+}
+
+static void kuku_mac_ensure_hotkey_handler_main(void) {
+    if (gMacBossEventHandlerRef == NULL) {
+        EventTypeSpec spec;
+        spec.eventClass = kEventClassKeyboard;
+        spec.eventKind = kEventHotKeyPressed;
+        InstallApplicationEventHandler(
+            &kuku_mac_boss_hotkey_handler,
+            1,
+            &spec,
+            NULL,
+            &gMacBossEventHandlerRef
+        );
+    }
 }
 
 void kuku_macos_set_boss_key_callback(KukuMacBossKeyCallback cb) {
@@ -9783,18 +10231,7 @@ int32_t kuku_macos_register_boss_hotkey(uint32_t keycode, uint32_t carbon_mods) 
                 UnregisterEventHotKey(gMacBossHotKeyRef);
                 gMacBossHotKeyRef = NULL;
             }
-            if (gMacBossEventHandlerRef == NULL) {
-                EventTypeSpec spec;
-                spec.eventClass = kEventClassKeyboard;
-                spec.eventKind = kEventHotKeyPressed;
-                InstallApplicationEventHandler(
-                    &kuku_mac_boss_hotkey_handler,
-                    1,
-                    &spec,
-                    NULL,
-                    &gMacBossEventHandlerRef
-                );
-            }
+            kuku_mac_ensure_hotkey_handler_main();
             EventHotKeyID hkId;
             hkId.signature = 'KUKU';
             hkId.id = 1;
@@ -9823,6 +10260,61 @@ void kuku_macos_unregister_boss_hotkey(void) {
                 UnregisterEventHotKey(gMacBossHotKeyRef);
                 gMacBossHotKeyRef = NULL;
             }
+        }
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), work);
+    }
+}
+
+int kuku_macos_register_disconnect_hotkey(uint32_t keycode, uint32_t mods, void (*cb)(void)) {
+    __block OSStatus result = noErr;
+    dispatch_block_t work = ^{
+        @autoreleasepool {
+            if (gMacDisconnectHotKeyRef != NULL) {
+                UnregisterEventHotKey(gMacDisconnectHotKeyRef);
+                gMacDisconnectHotKeyRef = NULL;
+            }
+            atomic_store_explicit(&gMacDisconnectKeyCb, cb, memory_order_release);
+            if (cb == NULL) {
+                return;
+            }
+            kuku_mac_ensure_hotkey_handler_main();
+            EventHotKeyID hkId;
+            hkId.signature = 'KUKU';
+            hkId.id = 2;
+            result = RegisterEventHotKey(
+                keycode,
+                mods,
+                hkId,
+                GetApplicationEventTarget(),
+                0,
+                &gMacDisconnectHotKeyRef
+            );
+            if (result != noErr) {
+                gMacDisconnectHotKeyRef = NULL;
+                atomic_store_explicit(&gMacDisconnectKeyCb, NULL, memory_order_release);
+            }
+        }
+    };
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), work);
+    }
+    return (int)result;
+}
+
+void kuku_macos_unregister_disconnect_hotkey(void) {
+    dispatch_block_t work = ^{
+        @autoreleasepool {
+            if (gMacDisconnectHotKeyRef != NULL) {
+                UnregisterEventHotKey(gMacDisconnectHotKeyRef);
+                gMacDisconnectHotKeyRef = NULL;
+            }
+            atomic_store_explicit(&gMacDisconnectKeyCb, NULL, memory_order_release);
         }
     };
     if ([NSThread isMainThread]) {

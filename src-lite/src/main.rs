@@ -8,6 +8,7 @@
 #[cfg(feature = "readme-demo")]
 mod demo;
 mod host_display_prefs;
+mod i18n;
 mod remote_session;
 mod state;
 #[cfg(feature = "cloud")]
@@ -52,10 +53,12 @@ struct KuKuLiteApp {
     last_tray_attempt_ms: u64,
     last_tray_listening: Option<bool>,
     last_tray_has_remote: Option<bool>,
+    last_tray_lang: Option<Lang>,
     pending_hide_main: bool,
     pending_reveal_main: bool,
     pending_reveal_prefer_hub: bool,
     pending_reopen_main: bool,
+    recreating_main_window: bool,
     pending_focus_ticks: u8,
     wayland_compositor_session: bool,
     started_hidden: bool,
@@ -66,14 +69,79 @@ struct KuKuLiteApp {
     allow_quit: bool,
     initial_refresh_started: bool,
     applied_dark_mode: Option<bool>,
+    applied_locale_lang: Option<Lang>,
     last_tab: Tab,
     last_main_scroll_offset: f32,
     last_tick_refresh_ms: u64,
     last_mesh_poll_ms: u64,
     last_perm_poll_ms: u64,
     pending_copy_text: Option<String>,
-    boot_host_restore_retried: bool,
+    boot_host_restore_in_flight: bool,
+    boot_host_restore_attempts: u8,
+    boot_host_restore_user_paused: bool,
     scaled_video_cache: video_decoder::ScaledVideoCache,
+}
+
+const MAX_BOOT_HOST_RESTORE_ATTEMPTS: u8 = 8;
+
+fn is_user_or_signout_pause_reason(reason: Option<&str>) -> bool {
+    let Some(r) = reason else { return false };
+    matches!(
+        r,
+        "lite_user_pause"
+            | "tray_pause"
+            | "lite_header_pause"
+            | "manual_emergency_stop"
+            | "account_signed_out"
+            | "cloud_remote_signout"
+            | "signed_out_by_mobile"
+    ) || r.starts_with("sign_out")
+        || r.contains("logout")
+}
+
+fn should_attempt_boot_host_restore(
+    allow_host_mode: bool,
+    should_restore: bool,
+    needs_listener: bool,
+    in_flight: bool,
+    attempts: u8,
+    user_paused: bool,
+) -> bool {
+    allow_host_mode
+        && should_restore
+        && needs_listener
+        && !in_flight
+        && !user_paused
+        && attempts < MAX_BOOT_HOST_RESTORE_ATTEMPTS
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RevealNavAction {
+    KeepCurrent,
+    ShowHostApproval,
+    ShowRemoteHub,
+    FocusActiveRemote,
+}
+
+fn decide_reveal_nav_action(
+    prefer_main_hub: bool,
+    has_pending_approval: bool,
+    has_active_remote: bool,
+    remote_view_show_hub: bool,
+) -> RevealNavAction {
+    if has_pending_approval {
+        RevealNavAction::ShowHostApproval
+    } else if has_active_remote {
+        if prefer_main_hub {
+            RevealNavAction::ShowRemoteHub
+        } else if !remote_view_show_hub {
+            RevealNavAction::FocusActiveRemote
+        } else {
+            RevealNavAction::KeepCurrent
+        }
+    } else {
+        RevealNavAction::KeepCurrent
+    }
 }
 
 enum WindowAction {
@@ -100,10 +168,12 @@ impl KuKuLiteApp {
             last_tray_attempt_ms: 0,
             last_tray_listening: None,
             last_tray_has_remote: None,
+            last_tray_lang: None,
             pending_hide_main: false,
             pending_reveal_main: false,
             pending_reveal_prefer_hub: false,
             pending_reopen_main: false,
+            recreating_main_window: false,
             pending_focus_ticks: 0,
             wayland_compositor_session: is_wayland_compositor_session(),
             started_hidden,
@@ -114,21 +184,21 @@ impl KuKuLiteApp {
             allow_quit: false,
             initial_refresh_started: false,
             applied_dark_mode: None,
+            applied_locale_lang: None,
             last_tab: initial_tab,
             last_main_scroll_offset: 0.0,
             last_tick_refresh_ms: now_ms,
             last_mesh_poll_ms: now_ms,
             last_perm_poll_ms: now_ms,
             pending_copy_text: None,
-            boot_host_restore_retried: false,
+            boot_host_restore_in_flight: false,
+            boot_host_restore_attempts: 0,
+            boot_host_restore_user_paused: false,
             scaled_video_cache: video_decoder::ScaledVideoCache::default(),
         }
     }
 
     fn maybe_retry_boot_host_restore(&mut self) {
-        if self.boot_host_restore_retried || !kuku_remote::portable::portable_allow_host_mode() {
-            return;
-        }
         let b = Arc::clone(&self.state.backend);
         let should_restore = b
             .startup_handoff_armed
@@ -136,26 +206,45 @@ impl KuKuLiteApp {
             || b.agent_backend.should_auto_restore_hosting();
         let needs_listener =
             b.agent_backend.is_shield_paused() || b.agent_backend.krp_port() == 0;
-        if should_restore && needs_listener {
-            self.boot_host_restore_retried = true;
-            self.state.spawn_backend(async move {
-                ops::try_auto_restore_agent_hosting(&b);
-                LiteMsg::HostStatus(Ok(ops::get_agent_host_status_inner(&b)))
-            });
+        if !should_attempt_boot_host_restore(
+            kuku_remote::portable::portable_allow_host_mode(),
+            should_restore,
+            needs_listener,
+            self.boot_host_restore_in_flight,
+            self.boot_host_restore_attempts,
+            self.boot_host_restore_user_paused,
+        ) {
+            return;
         }
+        self.boot_host_restore_in_flight = true;
+        self.boot_host_restore_attempts = self.boot_host_restore_attempts.saturating_add(1);
+        let attempt = self.boot_host_restore_attempts;
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "lite.host",
+            &format!(
+                "retrying boot host auto-restore (attempt {attempt}/{MAX_BOOT_HOST_RESTORE_ATTEMPTS})"
+            ),
+        );
+        self.state.spawn_backend(async move {
+            ops::try_auto_restore_agent_hosting(&b);
+            LiteMsg::BootHostRestoreDone(ops::get_agent_host_status_inner(&b))
+        });
     }
 
     fn apply_ui_prefs_after_sync(&mut self) {
         let ui_prefs = ops::get_ui_preferences(&self.state.backend);
         self.state.dark_mode = ui_prefs.theme.as_deref() != Some("light");
-        let next_lang = match ui_prefs.language.as_deref() {
-            Some("en") | Some("en-US") => Lang::En,
-            _ => Lang::Zh,
-        };
+        let next_lang = ui_prefs
+            .language
+            .as_deref()
+            .map(|s| Lang::from_tag(Some(s)))
+            .unwrap_or_else(i18n::detect_os_locale);
         if self.state.lang != next_lang {
             self.state.lang = next_lang;
             self.last_tray_listening = None;
             self.last_tray_has_remote = None;
+            self.last_tray_lang = None;
         }
         self.state.direct_encryption_mode = ui_prefs.direct_encryption_mode.clone();
         self.state.allow_wan_p2p_unencrypted_toggle = ui_prefs.allow_wan_p2p_unencrypted;
@@ -261,7 +350,29 @@ impl KuKuLiteApp {
                 #[cfg(feature = "cloud")]
                 self.state.handle_account_session_prefs_sync_updated();
             }
-            LiteMsg::HostStatus(Ok(st)) => self.state.apply_host_status(st),
+            LiteMsg::HostStatus(Ok(st)) => {
+                if !st.shield_paused && st.krp_port > 0 {
+                    self.boot_host_restore_user_paused = false;
+                    self.boot_host_restore_attempts = 0;
+                } else if st.shield_paused
+                    && is_user_or_signout_pause_reason(st.last_disconnect_reason.as_deref())
+                {
+                    self.boot_host_restore_user_paused = true;
+                }
+                self.state.apply_host_status(st);
+            }
+            LiteMsg::BootHostRestoreDone(st) => {
+                self.boot_host_restore_in_flight = false;
+                if !st.shield_paused && st.krp_port > 0 {
+                    self.boot_host_restore_user_paused = false;
+                    self.boot_host_restore_attempts = 0;
+                } else if st.shield_paused
+                    && is_user_or_signout_pause_reason(st.last_disconnect_reason.as_deref())
+                {
+                    self.boot_host_restore_user_paused = true;
+                }
+                self.state.apply_host_status(st);
+            }
             LiteMsg::HostStatus(Err(err)) => {
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Warn,
@@ -711,14 +822,14 @@ impl KuKuLiteApp {
                         let last_attempt = self.state.last_mesh_connect_attempt.take();
                         let display_err = match crate::state::parse_lite_pinned_failed_error(&err) {
                             Some((addr, reason)) if reason.to_ascii_lowercase().contains("timeout") => {
-                                if self.state.lang == Lang::Zh {
+                                if self.state.lang == Lang::ZhCn {
                                     format!("指定连接地址 {addr} 响应超时")
                                 } else {
                                     format!("Pinned endpoint {addr} timed out")
                                 }
                             }
                             Some((addr, reason)) => {
-                                if self.state.lang == Lang::Zh {
+                                if self.state.lang == Lang::ZhCn {
                                     format!("指定连接地址 {addr} 连接失败（{reason}）")
                                 } else {
                                     format!("Pinned endpoint {addr} failed ({reason})")
@@ -854,7 +965,7 @@ impl KuKuLiteApp {
                                     .lang
                                     .pick("已更新远程显示设置", "Remote display settings updated")
                                     .to_owned()
-                            } else if self.state.lang == Lang::Zh {
+                            } else if self.state.lang == Lang::ZhCn {
                                 format!("显示设置已应用: {msg}")
                             } else {
                                 format!("Display updated: {msg}")
@@ -1064,7 +1175,7 @@ impl KuKuLiteApp {
                 self.state.apply_host_status(st);
                 if res.ok {
                     self.state.toast(
-                        if lang == crate::state::Lang::Zh {
+                        if lang == crate::state::Lang::ZhCn {
                             format!(
                                 "WoL 可用性检测通过（派发 {} 组幻数据包 · 在线局域网转发节点 {} 台）",
                                 res.packets_sent, res.online_lan_peer_count
@@ -1101,7 +1212,7 @@ impl KuKuLiteApp {
                         .map(|e| format!(": {e}"))
                         .unwrap_or_default();
                     self.state.toast(
-                        if lang == crate::state::Lang::Zh {
+                        if lang == crate::state::Lang::ZhCn {
                             format!("已尝试唤醒 {macs}，但本机直发 0 组且暂无在线局域网转发节点{err_detail}")
                         } else {
                             format!("Attempted WoL for {macs}, but 0 local packets sent and no online LAN peer available{err_detail}")
@@ -1110,7 +1221,7 @@ impl KuKuLiteApp {
                     );
                 } else {
                     self.state.toast(
-                        if lang == crate::state::Lang::Zh {
+                        if lang == crate::state::Lang::ZhCn {
                             format!(
                                 "已向 {macs} 发送唤醒包（本机 {} 组 · 同账号节点 {} 台）",
                                 res.local_packets_sent, res.peer_forwarded_count
@@ -1209,13 +1320,19 @@ impl KuKuLiteApp {
         };
         if self.last_tray_listening != Some(listening)
             || self.last_tray_has_remote != Some(has_remote)
+            || self.last_tray_lang != Some(self.state.lang)
         {
             self.last_tray_listening = Some(listening);
             self.last_tray_has_remote = Some(has_remote);
+            self.last_tray_lang = Some(self.state.lang);
             let tooltip = if listening {
-                "KuKu Remote Lite — Hosting Ready"
+                self.state
+                    .lang
+                    .pick("KuKu Remote Lite — 后台待命中", "KuKu Remote Lite — Hosting Ready")
             } else {
-                "KuKu Remote Lite — Paused"
+                self.state
+                    .lang
+                    .pick("KuKu Remote Lite — 已暂停", "KuKu Remote Lite — Paused")
             };
             tray.set_tooltip(tooltip);
             let toggle_label = if listening {
@@ -1250,7 +1367,16 @@ impl KuKuLiteApp {
         let events: Vec<TrayEvent> = tray.events().collect();
         for ev in events {
             match ev {
-                TrayEvent::Clicked => self.reveal_main_window(app, true),
+                TrayEvent::Clicked => {
+                    if self.state.active_remote.is_some() {
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Info,
+                            "lite.tray",
+                            "tray clicked while active_remote is connected; preserving remote viewer",
+                        );
+                    }
+                    self.reveal_main_window(app, false);
+                }
                 TrayEvent::Menu(id) => match id.as_str() {
                     "show" => self.reveal_main_window(app, true),
                     "resume_remote" => {
@@ -1262,6 +1388,7 @@ impl KuKuLiteApp {
                     "toggle_host" => {
                         let b = Arc::clone(&self.state.backend);
                         if listening {
+                            self.boot_host_restore_user_paused = true;
                             self.state.spawn_backend(async move {
                                 LiteMsg::HostStatus(
                                     ops::stop_all_agent_sessions(
@@ -1272,6 +1399,8 @@ impl KuKuLiteApp {
                                 )
                             });
                         } else {
+                            self.boot_host_restore_user_paused = false;
+                            self.boot_host_restore_attempts = 0;
                             self.state.spawn_backend(async move {
                                 LiteMsg::HostStatus(ops::resume_agent_hosting(&b).await)
                             });
@@ -1532,30 +1661,29 @@ impl KuKuLiteApp {
                     ui.text(acc_label).text_sm().muted().truncate();
                 });
 
-                // Language & Theme toggles
+                // 10-language selector (native names) & Theme toggle
+                let mut selected_lang = lang;
+                let lang_opts: [(Lang, &'static str); 10] =
+                    Lang::ALL.map(|l| (l, l.native_name()));
+                if ui.select(&mut selected_lang, &lang_opts).small().w_fill().changed()
+                    && selected_lang != lang
+                {
+                    self.state.lang = selected_lang;
+                    self.last_tray_listening = None;
+                    self.last_tray_has_remote = None;
+                    self.last_tray_lang = None;
+                    ui.set_locale(selected_lang.cpui_locale());
+                    self.applied_locale_lang = Some(selected_lang);
+                    ops::sync_ui_preferences_patch(
+                        kuku_remote_backend::UiPreferencesPatch {
+                            language: Some(selected_lang.code()),
+                            ..Default::default()
+                        },
+                        &self.state.backend,
+                    );
+                }
+
                 ui.row().w_fill().gap(6).children(|ui| {
-                    if ui
-                        .button(if lang == Lang::Zh { "EN" } else { "中文" })
-                        .outline()
-                        .small()
-                        .w_fill()
-                        .clicked()
-                    {
-                        self.state.lang = if lang == Lang::Zh { Lang::En } else { Lang::Zh };
-                        self.last_tray_listening = None;
-                        self.last_tray_has_remote = None;
-                        ops::sync_ui_preferences_patch(
-                            kuku_remote_backend::UiPreferencesPatch {
-                                language: Some(if self.state.lang == Lang::Zh {
-                                    "zh-CN"
-                                } else {
-                                    "en-US"
-                                }),
-                                ..Default::default()
-                            },
-                            &self.state.backend,
-                        );
-                    }
                     if ui
                         .button(if self.state.dark_mode {
                             lang.pick("浅色", "Light")
@@ -1722,6 +1850,7 @@ impl KuKuLiteApp {
                     Tab::Host => {
                         let listening = self.state.host_status.listening
                             && !self.state.host_status.shield_paused;
+                        let allow_host_mode = kuku_remote::portable::portable_allow_host_mode();
                         if listening {
                             if ui
                                 .button(lang.pick("暂停被控", "Pause Host"))
@@ -1730,6 +1859,7 @@ impl KuKuLiteApp {
                                 .small()
                                 .clicked()
                             {
+                                self.boot_host_restore_user_paused = true;
                                 let b = Arc::clone(&self.state.backend);
                                 self.state.spawn_backend(async move {
                                     LiteMsg::HostStatus(
@@ -1746,12 +1876,25 @@ impl KuKuLiteApp {
                             .icon(IconName::Play)
                             .primary()
                             .small()
+                            .disabled(!allow_host_mode)
                             .clicked()
                         {
-                            let b = Arc::clone(&self.state.backend);
-                            self.state.spawn_backend(async move {
-                                LiteMsg::HostStatus(ops::resume_agent_hosting(&b).await)
-                            });
+                            let win_needs_admin = cfg!(target_os = "windows")
+                                && self
+                                    .state
+                                    .permissions
+                                    .as_ref()
+                                    .is_some_and(|p| !p.is_elevated && !p.service_bridge_ready);
+                            if win_needs_admin {
+                                self.state.win_host_elevate_prompt_open = true;
+                            } else {
+                                self.boot_host_restore_user_paused = false;
+                                self.boot_host_restore_attempts = 0;
+                                let b = Arc::clone(&self.state.backend);
+                                self.state.spawn_backend(async move {
+                                    LiteMsg::HostStatus(ops::resume_agent_hosting(&b).await)
+                                });
+                            }
                         }
                     }
                     #[cfg(feature = "cloud")]
@@ -1814,6 +1957,12 @@ impl App for KuKuLiteApp {
                 Appearance::Light
             };
             ui.set_appearance(appearance);
+        }
+        // Note: `cpui` accepts `FontSet::cjk_language` only at window creation; Han glyph
+        // preference updates on next launch while widget locale strings update immediately here.
+        if self.applied_locale_lang != Some(self.state.lang) {
+            self.applied_locale_lang = Some(self.state.lang);
+            ui.set_locale(self.state.lang.cpui_locale());
         }
 
         let want_fullscreen = self.state.tab == Tab::Remote
@@ -1994,6 +2143,27 @@ impl App for KuKuLiteApp {
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
+        if self.recreating_main_window || self.pending_reopen_main {
+            self.recreating_main_window = false;
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "lite.window",
+                "close_requested during Wayland main window recreate; preserving active remote session",
+            );
+            return true;
+        }
+        if self.state.active_remote.is_some() {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "lite.window",
+                &format!(
+                    "close_requested while active_remote is connected (hide_to_tray={}, allow_quit={}, tray_ready={})",
+                    self.state.lite_hide_to_tray,
+                    self.allow_quit,
+                    self.tray.is_some()
+                ),
+            );
+        }
         if !self.allow_quit && self.state.lite_hide_to_tray && self.tray.is_some() {
             self.pending_hide_main = true;
             if let Some(ref w) = self.state.waker {
@@ -2064,6 +2234,7 @@ impl App for KuKuLiteApp {
 
         if self.pending_reopen_main && !app.windows().contains(&Window::MAIN) {
             self.pending_reopen_main = false;
+            self.recreating_main_window = false;
             self.window_hidden = false;
             self.applied_fullscreen = false;
             self.state.ui_port.set_window_visibility(true, true);
@@ -2184,9 +2355,20 @@ impl App for KuKuLiteApp {
                 ));
             }
         }
+        let needs_host_restore_poll = {
+            let b = &self.state.backend;
+            kuku_remote::portable::portable_allow_host_mode()
+                && !self.boot_host_restore_user_paused
+                && self.boot_host_restore_attempts < MAX_BOOT_HOST_RESTORE_ATTEMPTS
+                && (b
+                    .startup_handoff_armed
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    || b.agent_backend.should_auto_restore_hosting())
+                && (b.agent_backend.is_shield_paused() || b.agent_backend.krp_port() == 0)
+        };
         if !skip_poll
             && now.saturating_sub(self.last_perm_poll_ms) >= 5_000
-            && matches!(self.state.tab, Tab::Host | Tab::Service)
+            && (matches!(self.state.tab, Tab::Host | Tab::Service) || needs_host_restore_poll)
         {
             let needs_perm_poll = self.state.permissions.as_ref().is_none_or(|p| {
                 !p.screen_capture_granted
@@ -2198,6 +2380,9 @@ impl App for KuKuLiteApp {
                 self.state.spawn_backend(async move {
                     LiteMsg::DesktopPermissions(ops::get_desktop_permissions().await)
                 });
+            } else if needs_host_restore_poll {
+                self.last_perm_poll_ms = now;
+                self.maybe_retry_boot_host_restore();
             }
         }
     }
@@ -2207,20 +2392,51 @@ impl KuKuLiteApp {
     fn reveal_main_window(&mut self, app: &mut AppControl<'_>, prefer_main_hub: bool) {
         self.started_hidden = false;
         self.state.ui_port.set_window_visibility(true, true);
-        if prefer_main_hub && self.state.active_remote.is_some() {
-            if self.state.host_status.pending_approval.is_some() {
+        let has_pending_approval = self.state.host_status.pending_approval.is_some();
+        let has_active_remote = self.state.active_remote.is_some();
+        let nav = decide_reveal_nav_action(
+            prefer_main_hub,
+            has_pending_approval,
+            has_active_remote,
+            self.state.remote_view_show_hub,
+        );
+        if has_active_remote {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "lite.window",
+                &format!(
+                    "reveal_main_window prefer_main_hub={prefer_main_hub} nav={nav:?} remote_view_show_hub={} pending_approval={has_pending_approval}",
+                    self.state.remote_view_show_hub
+                ),
+            );
+        }
+        match nav {
+            RevealNavAction::ShowHostApproval => {
                 self.state.tab = Tab::Host;
-            } else {
+                if self.state.remote_fullscreen {
+                    self.state.remote_fullscreen = false;
+                    self.state.remote_hud_hidden = false;
+                    self.state.remote_hud_hover_revealed = false;
+                    self.state.remote_hud_popover_open = false;
+                    self.state.remote_hud_bottom_px = None;
+                }
+            }
+            RevealNavAction::ShowRemoteHub => {
                 self.state.tab = Tab::Remote;
                 self.state.remote_view_show_hub = true;
+                if self.state.remote_fullscreen {
+                    self.state.remote_fullscreen = false;
+                    self.state.remote_hud_hidden = false;
+                    self.state.remote_hud_hover_revealed = false;
+                    self.state.remote_hud_popover_open = false;
+                    self.state.remote_hud_bottom_px = None;
+                }
             }
-            if self.state.remote_fullscreen {
-                self.state.remote_fullscreen = false;
-                self.state.remote_hud_hidden = false;
-                self.state.remote_hud_hover_revealed = false;
-                self.state.remote_hud_popover_open = false;
-                self.state.remote_hud_bottom_px = None;
+            RevealNavAction::FocusActiveRemote => {
+                self.state.tab = Tab::Remote;
+                self.state.remote_needs_focus = true;
             }
+            RevealNavAction::KeepCurrent => {}
         }
         let has_main = app.windows().contains(&Window::MAIN);
         let was_hidden = self.window_hidden;
@@ -2228,6 +2444,7 @@ impl KuKuLiteApp {
         if has_main {
             if self.wayland_compositor_session && was_hidden {
                 self.pending_reopen_main = true;
+                self.recreating_main_window = true;
                 app.close_window(Window::MAIN);
             } else {
                 app.focus_window(Window::MAIN);
@@ -2486,10 +2703,7 @@ fn build_kuku_theme(dark: bool) -> Theme {
 
 fn build_kuku_fonts(lang: Lang) -> FontSet {
     let mut fonts = FontSet::default();
-    fonts.cjk_language = Some(match lang {
-        Lang::Zh => "zh-CN".to_owned(),
-        Lang::En => "en-US".to_owned(),
-    });
+    fonts.cjk_language = Some(lang.cjk_tag().to_owned());
     fonts
 }
 
@@ -2541,6 +2755,7 @@ fn main_window_options(dark_mode: bool, lang: Lang) -> Options {
         .app_id("kuku-remote-lite")
         .icon(build_window_icon())
         .fonts(build_kuku_fonts(lang))
+        .locale(lang.cpui_locale())
         .size(DEFAULT_WIDTH, DEFAULT_HEIGHT)
         .min_size(MIN_WIDTH, MIN_HEIGHT)
         .centered()
@@ -2891,6 +3106,7 @@ fn main() -> Result<(), cpui::Error> {
     backend.set_ui_port(Arc::clone(&dyn_ui));
     backend.agent_backend.attach_ui_port(dyn_ui);
 
+    kuku_remote_backend::desktop_host::log_macos_tcc_boot_diagnostics();
     if kuku_remote::portable::portable_allow_host_mode() {
         ops::try_auto_restore_agent_hosting(&backend);
     }
@@ -2970,8 +3186,10 @@ fn main() -> Result<(), cpui::Error> {
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_main_scroll_boost, infer_xmodifiers_value, is_wayland_compositor_session_from_env,
-        parse_crash_dialog_arg, parse_x11_display_number, should_quit_when_windowless,
+        MAX_BOOT_HOST_RESTORE_ATTEMPTS, RevealNavAction, compute_main_scroll_boost,
+        decide_reveal_nav_action, infer_xmodifiers_value, is_wayland_compositor_session_from_env,
+        parse_crash_dialog_arg, parse_x11_display_number, should_attempt_boot_host_restore,
+        should_quit_when_windowless,
     };
     use kuku_remote_backend::ops;
 
@@ -3203,6 +3421,70 @@ mod tests {
             parse_crash_dialog_arg(as_os(&["--crash-dialog=/tmp/pending_456.json"])),
             Some(Some(std::path::PathBuf::from("/tmp/pending_456.json")))
         );
+    }
+
+    #[test]
+    fn reveal_nav_action_preserves_remote_viewer_on_tray_click() {
+        // Tray click (prefer_main_hub = false) with active remote viewer restores focus without flipping to Hub.
+        assert_eq!(
+            decide_reveal_nav_action(false, false, true, false),
+            RevealNavAction::FocusActiveRemote
+        );
+        // Tray click while already on Remote Hub leaves Hub alone.
+        assert_eq!(
+            decide_reveal_nav_action(false, false, true, true),
+            RevealNavAction::KeepCurrent
+        );
+        // Explicit "Show Main" menu item (prefer_main_hub = true) switches to Remote Hub.
+        assert_eq!(
+            decide_reveal_nav_action(true, false, true, false),
+            RevealNavAction::ShowRemoteHub
+        );
+        // Pending approval always jumps to Host tab regardless of prefer_main_hub.
+        assert_eq!(
+            decide_reveal_nav_action(false, true, true, false),
+            RevealNavAction::ShowHostApproval
+        );
+        assert_eq!(
+            decide_reveal_nav_action(true, true, false, false),
+            RevealNavAction::ShowHostApproval
+        );
+        // No active remote session keeps current view.
+        assert_eq!(
+            decide_reveal_nav_action(false, false, false, false),
+            RevealNavAction::KeepCurrent
+        );
+    }
+
+    #[test]
+    fn boot_host_restore_retry_guard_state_machine() {
+        assert!(should_attempt_boot_host_restore(true, true, true, false, 0, false));
+        assert!(should_attempt_boot_host_restore(
+            true,
+            true,
+            true,
+            false,
+            MAX_BOOT_HOST_RESTORE_ATTEMPTS - 1,
+            false
+        ));
+        // Stop when attempt cap is reached
+        assert!(!should_attempt_boot_host_restore(
+            true,
+            true,
+            true,
+            false,
+            MAX_BOOT_HOST_RESTORE_ATTEMPTS,
+            false
+        ));
+        // Do not overlap in-flight restore attempts
+        assert!(!should_attempt_boot_host_restore(true, true, true, true, 1, false));
+        // Stop immediately on explicit user pause
+        assert!(!should_attempt_boot_host_restore(true, true, true, false, 1, true));
+        // Stop once listener is already healthy (!is_shield_paused && krp_port > 0)
+        assert!(!should_attempt_boot_host_restore(true, true, false, false, 1, false));
+        // Stop when host mode is disallowed or auto-restore is disabled
+        assert!(!should_attempt_boot_host_restore(false, true, true, false, 0, false));
+        assert!(!should_attempt_boot_host_restore(true, false, true, false, 0, false));
     }
 
     #[cfg(target_os = "macos")]

@@ -24,6 +24,15 @@
   --shadow-lg: 0 12px 36px rgb(0 0 0 / .12);
   --ku-font: "Inter Variable", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", system-ui, sans-serif;
 }
+:root[data-theme]:lang(zh-TW) {
+  --ku-font: "Inter Variable", "PingFang TC", "Microsoft JhengHei UI", "Microsoft JhengHei", "Noto Sans CJK TC", "Noto Sans TC", system-ui, sans-serif;
+}
+:root[data-theme]:lang(ja) {
+  --ku-font: "Inter Variable", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Yu Gothic", "Meiryo UI", "Noto Sans CJK JP", "Noto Sans JP", system-ui, sans-serif;
+}
+:root[data-theme]:lang(ko) {
+  --ku-font: "Inter Variable", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR", system-ui, sans-serif;
+}
 :root[data-theme="dark"] {
   --bg-modal-backdrop: rgb(0 0 0 / .62);
   --shadow-sm: 0 1px 3px rgb(0 0 0 / .38);
@@ -651,7 +660,7 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .ku-guard-consent .ku-guard-icon { color:#a16207; }
 :root[data-theme="dark"] .ku-guard-consent .ku-guard-icon { color:#facc15; }
 .ku-guard-meta { color:var(--muted-foreground); font-size:12px; margin-top:3px; flex-wrap:wrap; gap:5px; }
-.ku-guard-active .ku-guard-meta { font-size:11px; flex-wrap:nowrap; }
+.ku-guard-active .ku-guard-meta { font-size:11px; flex-wrap:nowrap; overflow:hidden; }
 .ku-guard :is([role=timer],[data-slot=badge]) { flex-shrink:0; white-space:nowrap; }
 .ku-guard [data-slot=badge] { font-size:10px; padding:1px 5px; height:17px; }
 .ku-guard-actions { margin-left:auto; gap:5px; }

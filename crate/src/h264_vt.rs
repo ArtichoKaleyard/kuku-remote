@@ -3823,10 +3823,30 @@ mod win_mf {
     const WIN_MFT_INPUT_RING_LEN: usize = 12;
     const MFT_OUTPUT_STATUS_INCOMPLETE_FLAG: u32 = 0x0000_0001;
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct CachedMftWinner {
+        key: String,
+        adapter_luid: Option<u64>,
+    }
+
+    fn mft_winner_cache() -> &'static std::sync::RwLock<std::collections::HashMap<u8, CachedMftWinner>>
+    {
+        static CACHE: std::sync::OnceLock<
+            std::sync::RwLock<std::collections::HashMap<u8, CachedMftWinner>>,
+        > = std::sync::OnceLock::new();
+        CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+    }
+
+    fn mft_candidate_cache_key(clsid: Option<GUID>, mft_name: &str) -> String {
+        match clsid {
+            Some(g) => format!("clsid:{g:?}"),
+            None => format!("name:{mft_name}"),
+        }
+    }
+
     struct MftCandidateEntry {
         activate: IMFActivate,
-        transform: IMFTransform,
-        is_async: bool,
+        clsid: Option<GUID>,
         is_sw_cpu: bool,
         adapter_luid: Option<u64>,
         has_display_output: bool,
@@ -4714,18 +4734,23 @@ mod win_mf {
                 // `1080p@30fps`) downgrades `accepted_fps` below the requested high FPS while another GPU MFT
                 // (e.g. `Intel UHD Graphics 630` QuickSync) is available, keep probing for a full-FPS GPU MFT!
                 let mut selected: Option<SelectedMftInstance> = None;
+                let mut selected_winner: Option<CachedMftWinner> = None;
                 let mut fallback_capped_hw: Option<SelectedMftInstance> = None;
+                let mut fallback_winner: Option<CachedMftWinner> = None;
                 let desired_hw_fps = hw_nominal_mft_fps.min(144);
 
                 if prefer_hw_mft {
-                    match Self::enumerate_mft_candidates(&target_subtype, !target_is_h264) {
+                    match Self::enumerate_mft_candidates(
+                        target_codec,
+                        &target_subtype,
+                        !target_is_h264,
+                    ) {
                         Ok(candidates) => {
                             let cand_count = candidates.len();
                             for (idx, cand) in candidates.into_iter().enumerate() {
                                 let MftCandidateEntry {
                                     activate: act,
-                                    transform: mft,
-                                    is_async,
+                                    clsid,
                                     is_sw_cpu,
                                     adapter_luid,
                                     has_display_output,
@@ -4734,12 +4759,30 @@ mod win_mf {
                                     mft_name,
                                 } = cand;
                                 if selected.is_some() || (is_sw_cpu && fallback_capped_hw.is_some()) {
-                                    if let Ok(sh) = mft.cast::<IMFShutdown>() {
-                                        let _ = sh.Shutdown();
-                                    }
                                     let _ = act.ShutdownObject();
                                     continue;
                                 }
+                                let mft = match act.ActivateObject::<IMFTransform>() {
+                                    Ok(m) => m,
+                                    Err(err) => {
+                                        record_mft_warn_once(&format!(
+                                            "windows MFT ActivateObject failed (name=\"{mft_name}\" adapter=\"{adapter_name}\" clsid={clsid:?} luid={adapter_luid:?}): {err}"
+                                        ));
+                                        let _ = act.ShutdownObject();
+                                        continue;
+                                    }
+                                };
+                                let is_async = mft
+                                    .GetAttributes()
+                                    .ok()
+                                    .and_then(|a| {
+                                        a.GetUINT32(
+                                            &windows::Win32::Media::MediaFoundation::MF_TRANSFORM_ASYNC,
+                                        )
+                                        .ok()
+                                    })
+                                    .unwrap_or(0)
+                                    != 0;
                                 kuku_proto::record_diag_verbose(
                                     "video.encoder",
                                     &format!(
@@ -4822,6 +4865,10 @@ mod win_mf {
                                             Some((m, d)) => (Some(m), Some(d)),
                                             None => (None, None),
                                         };
+                                        let winner_meta = (!is_sw_cpu).then(|| CachedMftWinner {
+                                            key: mft_candidate_cache_key(clsid, &mft_name),
+                                            adapter_luid,
+                                        });
                                         let inst = SelectedMftInstance {
                                             transform: mft,
                                             activate: Some(act),
@@ -4859,6 +4906,7 @@ mod win_mf {
                                                 if let Some(old) = fallback_capped_hw.replace(inst) {
                                                     shutdown_candidate_inst(old);
                                                 }
+                                                fallback_winner = winner_meta;
                                             } else {
                                                 shutdown_candidate_inst(inst);
                                             }
@@ -4866,7 +4914,9 @@ mod win_mf {
                                             if let Some(old) = fallback_capped_hw.take() {
                                                 shutdown_candidate_inst(old);
                                             }
+                                            fallback_winner = None;
                                             selected = Some(inst);
+                                            selected_winner = winner_meta;
                                         }
                                     }
                                     Err(err) => {
@@ -4888,6 +4938,14 @@ mod win_mf {
                             }
                             if selected.is_none() {
                                 selected = fallback_capped_hw.take();
+                                selected_winner = fallback_winner.take();
+                            }
+                            if let Ok(mut cache) = mft_winner_cache().write() {
+                                if let Some(winner) = selected_winner.take() {
+                                    cache.insert(target_codec as u8, winner);
+                                } else {
+                                    cache.remove(&(target_codec as u8));
+                                }
                             }
                             if selected.is_none() {
                                 record_mft_warn_once(&format!(
@@ -5481,6 +5539,7 @@ mod win_mf {
         }
 
         unsafe fn enumerate_mft_candidates(
+            target_codec: kuku_proto::VideoFrameCodec,
             subtype: &GUID,
             hw_only: bool,
         ) -> Result<Vec<MftCandidateEntry>, String> {
@@ -5490,7 +5549,6 @@ mod win_mf {
             use windows::Win32::Media::MediaFoundation::{
                 IMFAttributes, MFCreateAttributes, MFT_ENUM_ADAPTER_LUID, MFT_ENUM_FLAG,
                 MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-                MF_TRANSFORM_ASYNC,
             };
             unsafe fn try_mft_enum2(
                 category: windows::core::GUID,
@@ -5610,47 +5668,27 @@ mod win_mf {
                                         .map(|(_, disp, vid, name)| (*disp, *vid, name.clone()))
                                 })
                                 .unwrap_or_else(|| (false, 0, "Global".to_owned()));
-                            match act.ActivateObject::<IMFTransform>() {
-                                Ok(mft) => {
-                                    let is_async = mft
-                                        .GetAttributes()
-                                        .ok()
-                                        .and_then(|a| a.GetUINT32(&MF_TRANSFORM_ASYNC).ok())
-                                        .unwrap_or(0)
-                                        != 0;
-                                    let is_hw_mft = Self::is_genuine_hw_mft_activate(
-                                        &act,
-                                        eff_luid,
-                                        clsid,
-                                        &mft_name,
-                                    );
-                                    let is_sw_cpu = !is_hw_mft;
-                                    if hw_only && is_sw_cpu {
-                                        if let Ok(sh) = mft.cast::<IMFShutdown>() {
-                                            let _ = sh.Shutdown();
-                                        }
-                                        let _ = act.ShutdownObject();
-                                        continue;
-                                    }
-                                    candidates.push(MftCandidateEntry {
-                                        activate: act,
-                                        transform: mft,
-                                        is_async,
-                                        is_sw_cpu,
-                                        adapter_luid: eff_luid,
-                                        has_display_output,
-                                        vendor_id,
-                                        adapter_name,
-                                        mft_name,
-                                    });
-                                }
-                                Err(err) => {
-                                    record_mft_warn_once(&format!(
-                                        "windows MFT ActivateObject failed (name=\"{mft_name}\" adapter=\"{adapter_name}\" clsid={clsid:?} luid={eff_luid:?}): {err}"
-                                    ));
-                                    let _ = act.ShutdownObject();
-                                }
+                            let is_hw_mft = Self::is_genuine_hw_mft_activate(
+                                &act,
+                                eff_luid,
+                                clsid,
+                                &mft_name,
+                            );
+                            let is_sw_cpu = !is_hw_mft;
+                            if hw_only && is_sw_cpu {
+                                let _ = act.ShutdownObject();
+                                continue;
                             }
+                            candidates.push(MftCandidateEntry {
+                                activate: act,
+                                clsid,
+                                is_sw_cpu,
+                                adapter_luid: eff_luid,
+                                has_display_output,
+                                vendor_id,
+                                adapter_name,
+                                mft_name,
+                            });
                         }
                     }
                     CoTaskMemFree(Some(activates_ptr.cast_const().cast()));
@@ -5699,19 +5737,22 @@ mod win_mf {
                     collect_activates(activates_ptr, count, None);
                 }
 
-                // Prioritize:
-                // 1) Async hardware MFTs -> Sync hardware MFTs -> Software CPU fallback
+                // Prioritize (before calling `ActivateObject` lazily):
+                // 0) Cached winning hardware MFT (`clsid`/`name` + `adapter_luid`) for this codec
+                // 1) Hardware MFTs ahead of Software CPU fallback
                 // 2) Display-attached GPUs (`has_display_output == true`, e.g. `Intel UHD 630`
                 //    driving `display-0`) ahead of headless secondary OEM cards (e.g. `Radeon 520`)
                 // 3) Modern NVENC (`0x10DE`) / Intel QuickSync (`0x8086`) / AMD (`0x1002`)
+                let cached_winner = mft_winner_cache()
+                    .read()
+                    .ok()
+                    .and_then(|g| g.get(&(target_codec as u8)).cloned());
                 candidates.sort_by_key(|c| {
-                    let tier = if c.is_sw_cpu {
-                        2u8
-                    } else if c.is_async {
-                        0u8
-                    } else {
-                        1u8
-                    };
+                    let is_cached_winner = cached_winner.as_ref().is_some_and(|w| {
+                        w.adapter_luid == c.adapter_luid
+                            && w.key == mft_candidate_cache_key(c.clsid, &c.mft_name)
+                    });
+                    let cache_rank = u8::from(!is_cached_winner);
                     let display_rank = u8::from(!c.has_display_output);
                     let vendor_rank = match c.vendor_id {
                         0x10DE => 0u8,
@@ -5719,10 +5760,10 @@ mod win_mf {
                         0x1002 => 2u8,
                         _ => 3u8,
                     };
-                    (tier, display_rank, vendor_rank)
+                    (cache_rank, c.is_sw_cpu, display_rank, vendor_rank)
                 });
                 if candidates.is_empty() {
-                    Err("ActivateObject::<IMFTransform> failed for all enumerated MFTs".into())
+                    Err("No matching MFT candidates enumerated".into())
                 } else {
                     Ok(candidates)
                 }

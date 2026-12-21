@@ -49,6 +49,7 @@ pub fn should_block_linux_audio_capture(is_prelogin_service: bool, shutting_down
 }
 
 #[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinuxSinkState {
     Running,
@@ -111,6 +112,56 @@ pub fn is_excluded_linux_sink(name: &str, description: &str) -> bool {
     }
     crate::mic_uplink::should_exclude_loopback_endpoint_name(trimmed)
         || crate::mic_uplink::should_exclude_loopback_endpoint_name(description)
+}
+
+/// Returns `true` when Tier-1 PipeWire (`stream.capture.sink=true`) must yield to Tier-2
+/// PulseAudio because a `#35` virtual microphone mirror endpoint is active. PipeWire's generic
+/// sink-capture stream cannot enumerate and exclude specific sinks, whereas PulseAudio explicitly
+/// enforces `is_excluded_linux_sink`.
+#[cfg(any(target_os = "linux", test))]
+pub fn should_yield_pipewire_for_vmic_exclusion(active_mirror: Option<&str>) -> bool {
+    active_mirror.is_some()
+}
+
+/// Outcome classification controlling whether Tier-1 PipeWire applies the 60s failure cooldown.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PipeWireFallbackAction {
+    CleanIdleExit,
+    YieldToPulseNoCooldown,
+    FallbackToPulseWithCooldown,
+}
+
+/// Updates `pw_fallback_until_ms` without penalizing vmic-exclusion yields with a cooldown.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn decide_pw_fallback_until_ms(
+    current_until_ms: u64,
+    now_ms: u64,
+    cooldown_ms: u64,
+    action: PipeWireFallbackAction,
+) -> u64 {
+    match action {
+        PipeWireFallbackAction::FallbackToPulseWithCooldown => now_ms.saturating_add(cooldown_ms),
+        PipeWireFallbackAction::YieldToPulseNoCooldown
+        | PipeWireFallbackAction::CleanIdleExit => current_until_ms,
+    }
+}
+
+/// Tracks continuous time spent outside `PAUSED`/`STREAMING`. Resets whenever the stream is linked
+/// so brief hotplug blips after startup do not trigger a false fallback timeout.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn update_pw_unlinked_timeout(
+    unlinked_since_ms: &mut Option<u64>,
+    is_linked: bool,
+    now_ms: u64,
+    timeout_ms: u64,
+) -> bool {
+    if is_linked {
+        *unlinked_since_ms = None;
+        return false;
+    }
+    let since = *unlinked_since_ms.get_or_insert(now_ms);
+    now_ms.saturating_sub(since) > timeout_ms
 }
 
 /// Resolves the monitor source name corresponding to a sink.
@@ -467,6 +518,7 @@ mod runtime {
 
     enum PipeWireSessionOutcome {
         CleanIdleExit,
+        YieldToPulseForVmicExclusion,
         FallbackToPulse,
     }
 
@@ -569,10 +621,12 @@ mod runtime {
                     let d = &*(*spa_buf).datas;
                     if !d.data.is_null() && !d.chunk.is_null() && d.maxsize > 0 {
                         let chunk = &*d.chunk;
+                        const SPA_CHUNK_FLAG_CORRUPTED: i32 = 1;
                         let offset = chunk.offset as usize;
                         let size = chunk.size as usize;
                         let maxsize = d.maxsize as usize;
-                        if size > 0
+                        if (chunk.flags & SPA_CHUNK_FLAG_CORRUPTED) == 0
+                            && size > 0
                             && let Some(end) = offset.checked_add(size)
                             && end <= maxsize
                         {
@@ -631,8 +685,8 @@ mod runtime {
         pw_context: *mut c_void,
         pw_core: *mut c_void,
         stream: *mut c_void,
-        hook: Option<Box<SpaHook>>,
-        ctx: Option<Box<PwAudioStreamCtx>>,
+        hook: *mut SpaHook,
+        ctx: Option<Arc<PwAudioStreamCtx>>,
     }
 
     impl Drop for PwAudioSessionGuard {
@@ -645,7 +699,10 @@ mod runtime {
                         (self.lib.pw_stream_destroy)(self.stream);
                         self.stream = ptr::null_mut();
                     }
-                    drop(self.hook.take());
+                    if !self.hook.is_null() {
+                        drop(Box::from_raw(self.hook));
+                        self.hook = ptr::null_mut();
+                    }
                     drop(self.ctx.take());
                     if !self.pw_core.is_null() {
                         let _ = (self.lib.pw_core_disconnect)(self.pw_core);
@@ -664,7 +721,10 @@ mod runtime {
                         (self.lib.pw_context_destroy)(self.pw_context);
                         self.pw_context = ptr::null_mut();
                     }
-                    drop(self.hook.take());
+                    if !self.hook.is_null() {
+                        drop(Box::from_raw(self.hook));
+                        self.hook = ptr::null_mut();
+                    }
                     drop(self.ctx.take());
                 }
             }
@@ -706,7 +766,7 @@ mod runtime {
             pw_context,
             pw_core: ptr::null_mut(),
             stream: ptr::null_mut(),
-            hook: None,
+            hook: ptr::null_mut(),
             ctx: None,
         };
 
@@ -735,6 +795,13 @@ mod runtime {
                 ptr::null::<c_char>(),
             )
         };
+        if props.is_null() {
+            record_diag_warn_throttled(
+                "pw_properties_new returned null; falling back to PulseAudio",
+            );
+            unsafe { (lib.pw_thread_loop_unlock)(pw_loop) };
+            return PipeWireSessionOutcome::FallbackToPulse;
+        }
         let stream =
             unsafe { (lib.pw_stream_new)(pw_core, c"KuKu Remote Audio Capture".as_ptr(), props) };
         if stream.is_null() {
@@ -742,8 +809,8 @@ mod runtime {
             return PipeWireSessionOutcome::FallbackToPulse;
         }
 
-        let mut hook = Box::new(SpaHook::default());
-        let mut ctx = Box::new(PwAudioStreamCtx {
+        let hook_ptr = Box::into_raw(Box::new(SpaHook::default()));
+        let ctx = Arc::new(PwAudioStreamCtx {
             lib,
             stream,
             state: AtomicI32::new(PW_STREAM_STATE_UNCONNECTED),
@@ -754,9 +821,12 @@ mod runtime {
                 encoded_batch: Vec::with_capacity(8),
             }),
         });
-        let ctx_ptr = (&mut *ctx as *mut PwAudioStreamCtx).cast::<c_void>();
+        let ctx_ptr = Arc::as_ptr(&ctx).cast_mut().cast::<c_void>();
+        session.stream = stream;
+        session.hook = hook_ptr;
+        session.ctx = Some(ctx);
         unsafe {
-            (lib.pw_stream_add_listener)(stream, &mut *hook, &PW_AUDIO_STREAM_EVENTS, ctx_ptr);
+            (lib.pw_stream_add_listener)(stream, hook_ptr, &PW_AUDIO_STREAM_EVENTS, ctx_ptr);
         }
 
         let audio_pod = build_enum_audio_format_pod(LINUX_AUDIO_SAMPLE_RATE_HZ, 2);
@@ -772,18 +842,14 @@ mod runtime {
                 params.len() as u32,
             )
         };
-        session.stream = stream;
-        session.hook = Some(hook);
-        session.ctx = Some(ctx);
         unsafe { (lib.pw_thread_loop_unlock)(pw_loop) };
 
         if rc < 0 {
             record_diag_warn_throttled(&format!(
                 "pw_stream_connect failed rc={rc}; falling back to PulseAudio"
             ));
-            if let Some(ref c) = session.ctx
-                && let Ok(mut ing) = c.ingress.lock()
-            {
+            if let Some(ref c) = session.ctx {
+                let mut ing = c.ingress.lock().unwrap_or_else(|e| e.into_inner());
                 *framer = ing.framer.take();
             }
             return PipeWireSessionOutcome::FallbackToPulse;
@@ -792,12 +858,20 @@ mod runtime {
         #[cfg(test)]
         LINUX_AUDIO_LAST_BACKEND_TAG.store(1, Ordering::Release);
 
-        let started_ms = monotonic_ms();
+        let mut unlinked_since_ms: Option<u64> = None;
         let outcome = loop {
             if LINUX_AUDIO_SHUTTING_DOWN.load(Ordering::Acquire)
                 || LINUX_AUDIO_STOP_REQUESTED.load(Ordering::Acquire)
             {
                 break PipeWireSessionOutcome::CleanIdleExit;
+            }
+            if should_yield_pipewire_for_vmic_exclusion(
+                crate::mic_uplink::active_mirror_endpoint_name().as_deref(),
+            ) {
+                record_diag_info(
+                    "yielding Linux PipeWire capture to PulseAudio while virtual mic uplink is active",
+                );
+                break PipeWireSessionOutcome::YieldToPulseForVmicExclusion;
             }
             let now_ms = monotonic_ms();
             if now_ms.saturating_sub(LINUX_AUDIO_LAST_POLL_MS.load(Ordering::Relaxed))
@@ -810,10 +884,13 @@ mod runtime {
                     break PipeWireSessionOutcome::FallbackToPulse;
                 }
                 let st = c.state.load(Ordering::Acquire);
-                if st != PW_STREAM_STATE_PAUSED
-                    && st != PW_STREAM_STATE_STREAMING
-                    && now_ms.saturating_sub(started_ms) > PW_START_TIMEOUT_MS
-                {
+                let is_linked = st == PW_STREAM_STATE_PAUSED || st == PW_STREAM_STATE_STREAMING;
+                if update_pw_unlinked_timeout(
+                    &mut unlinked_since_ms,
+                    is_linked,
+                    now_ms,
+                    PW_START_TIMEOUT_MS,
+                ) {
                     record_diag_warn_throttled(
                         "PipeWire audio stream failed to link within timeout; falling back to PulseAudio",
                     );
@@ -834,12 +911,14 @@ mod runtime {
                 (session.lib.pw_stream_destroy)(session.stream);
                 session.stream = ptr::null_mut();
             }
-            drop(session.hook.take());
+            if !session.hook.is_null() {
+                drop(Box::from_raw(session.hook));
+                session.hook = ptr::null_mut();
+            }
             (session.lib.pw_thread_loop_unlock)(session.pw_loop);
         }
-        if let Some(mut c) = session.ctx.take()
-            && let Ok(ing) = c.ingress.get_mut()
-        {
+        if let Some(c) = session.ctx.take() {
+            let mut ing = c.ingress.lock().unwrap_or_else(|e| e.into_inner());
             *framer = ing.framer.take();
         }
         outcome
@@ -937,9 +1016,10 @@ mod runtime {
             unsafe extern "C" fn(*mut c_void, *const c_char, c_uint, *const c_void) -> c_int,
         context_disconnect: unsafe extern "C" fn(*mut c_void),
         context_get_state: unsafe extern "C" fn(*const c_void) -> c_int,
-        context_set_state_callback: unsafe extern "C" fn(*mut c_void, ContextNotifyCb, *mut c_void),
+        context_set_state_callback:
+            unsafe extern "C" fn(*mut c_void, Option<ContextNotifyCb>, *mut c_void),
         context_set_subscribe_callback:
-            unsafe extern "C" fn(*mut c_void, ContextSubscribeCb, *mut c_void),
+            unsafe extern "C" fn(*mut c_void, Option<ContextSubscribeCb>, *mut c_void),
         context_subscribe: unsafe extern "C" fn(
             *mut c_void,
             c_uint,
@@ -964,8 +1044,10 @@ mod runtime {
             unsafe extern "C" fn(*mut c_void, *const c_char, *const PaBufferAttr, c_uint) -> c_int,
         stream_disconnect: unsafe extern "C" fn(*mut c_void) -> c_int,
         stream_get_state: unsafe extern "C" fn(*const c_void) -> c_int,
-        stream_set_state_callback: unsafe extern "C" fn(*mut c_void, StreamNotifyCb, *mut c_void),
-        stream_set_read_callback: unsafe extern "C" fn(*mut c_void, StreamRequestCb, *mut c_void),
+        stream_set_state_callback:
+            unsafe extern "C" fn(*mut c_void, Option<StreamNotifyCb>, *mut c_void),
+        stream_set_read_callback:
+            unsafe extern "C" fn(*mut c_void, Option<StreamRequestCb>, *mut c_void),
         stream_peek: unsafe extern "C" fn(*mut c_void, *mut *const c_void, *mut usize) -> c_int,
         stream_drop: unsafe extern "C" fn(*mut c_void) -> c_int,
     }
@@ -1039,6 +1121,7 @@ mod runtime {
         sinks_done: bool,
         default_sink: Option<String>,
         sinks: Vec<LinuxSinkCandidate>,
+        current_stream: *mut c_void,
         stream_failed: bool,
         stream_ready: bool,
         stream_readable: bool,
@@ -1057,6 +1140,7 @@ mod runtime {
                 sinks_done: false,
                 default_sink: None,
                 sinks: Vec::new(),
+                current_stream: ptr::null_mut(),
                 stream_failed: false,
                 stream_ready: false,
                 stream_readable: false,
@@ -1072,8 +1156,9 @@ mod runtime {
             let Some(api) = PA_API.get().and_then(Option::as_ref) else {
                 return;
             };
+            let state = unsafe { (api.context_get_state)(ctx) };
             let st = unsafe { &mut *(userdata as *mut SessionCallbackState) };
-            match unsafe { (api.context_get_state)(ctx) } {
+            match state {
                 PA_CONTEXT_READY => st.ctx_ready = true,
                 PA_CONTEXT_FAILED | PA_CONTEXT_TERMINATED => st.ctx_failed = true,
                 _ => {}
@@ -1165,8 +1250,19 @@ mod runtime {
             let Some(api) = PA_API.get().and_then(Option::as_ref) else {
                 return;
             };
+            let is_current = {
+                let st = unsafe { &*(userdata as *const SessionCallbackState) };
+                !st.current_stream.is_null() && stream == st.current_stream
+            };
+            if !is_current {
+                return;
+            }
+            let state = unsafe { (api.stream_get_state)(stream) };
             let st = unsafe { &mut *(userdata as *mut SessionCallbackState) };
-            match unsafe { (api.stream_get_state)(stream) } {
+            if st.current_stream.is_null() || stream != st.current_stream {
+                return;
+            }
+            match state {
                 PA_STREAM_READY => st.stream_ready = true,
                 PA_STREAM_FAILED | PA_STREAM_TERMINATED => {
                     st.stream_ready = false;
@@ -1178,7 +1274,7 @@ mod runtime {
     }
 
     unsafe extern "C" fn on_stream_read(
-        _stream: *mut c_void,
+        stream: *mut c_void,
         nbytes: usize,
         userdata: *mut c_void,
     ) {
@@ -1187,6 +1283,9 @@ mod runtime {
                 return;
             }
             let st = unsafe { &mut *(userdata as *mut SessionCallbackState) };
+            if st.current_stream.is_null() || stream != st.current_stream {
+                return;
+            }
             st.stream_readable = true;
         });
     }
@@ -1196,21 +1295,28 @@ mod runtime {
         stream: *mut c_void,
         ctx: *mut c_void,
         ml: *mut c_void,
-        cb_state: Box<SessionCallbackState>,
+        cb_state: *mut SessionCallbackState,
     }
 
     impl PulseSessionGuard<'_> {
         fn close_stream(&mut self) {
-            if !self.stream.is_null() {
-                unsafe {
-                    let _ = (self.api.stream_disconnect)(self.stream);
-                    (self.api.stream_unref)(self.stream);
-                }
-                self.stream = ptr::null_mut();
+            if !self.cb_state.is_null() {
+                let st = unsafe { &mut *self.cb_state };
+                st.current_stream = ptr::null_mut();
+                st.stream_ready = false;
+                st.stream_failed = false;
+                st.stream_readable = false;
             }
-            self.cb_state.stream_ready = false;
-            self.cb_state.stream_failed = false;
-            self.cb_state.stream_readable = false;
+            if !self.stream.is_null() {
+                let stream = self.stream;
+                self.stream = ptr::null_mut();
+                unsafe {
+                    (self.api.stream_set_state_callback)(stream, None, ptr::null_mut());
+                    (self.api.stream_set_read_callback)(stream, None, ptr::null_mut());
+                    let _ = (self.api.stream_disconnect)(stream);
+                    (self.api.stream_unref)(stream);
+                }
+            }
         }
     }
 
@@ -1218,42 +1324,56 @@ mod runtime {
         fn drop(&mut self) {
             self.close_stream();
             if !self.ctx.is_null() {
-                unsafe {
-                    (self.api.context_disconnect)(self.ctx);
-                    (self.api.context_unref)(self.ctx);
-                }
+                let ctx = self.ctx;
                 self.ctx = ptr::null_mut();
+                unsafe {
+                    (self.api.context_set_state_callback)(ctx, None, ptr::null_mut());
+                    (self.api.context_set_subscribe_callback)(ctx, None, ptr::null_mut());
+                    (self.api.context_disconnect)(ctx);
+                    (self.api.context_unref)(ctx);
+                }
             }
             if !self.ml.is_null() {
-                unsafe {
-                    (self.api.mainloop_free)(self.ml);
-                }
+                let ml = self.ml;
                 self.ml = ptr::null_mut();
+                unsafe {
+                    (self.api.mainloop_free)(ml);
+                }
+            }
+            if !self.cb_state.is_null() {
+                let cb_state = self.cb_state;
+                self.cb_state = ptr::null_mut();
+                unsafe {
+                    drop(Box::from_raw(cb_state));
+                }
             }
         }
     }
 
     fn start_topology_refresh(session: &mut PulseSessionGuard<'_>) {
-        let st = &mut *session.cb_state;
-        st.refresh_requested = false;
-        st.refresh_in_flight = true;
-        st.server_info_done = false;
-        st.sinks_done = false;
-        st.sinks.clear();
-        let ud = (st as *mut SessionCallbackState).cast::<c_void>();
-        unsafe {
-            let op_srv = (session.api.context_get_server_info)(session.ctx, on_server_info, ud);
-            if !op_srv.is_null() {
-                (session.api.operation_unref)(op_srv);
-            } else {
-                st.server_info_done = true;
-            }
-            let op_sinks = (session.api.context_get_sink_info_list)(session.ctx, on_sink_info, ud);
-            if !op_sinks.is_null() {
-                (session.api.operation_unref)(op_sinks);
-            } else {
-                st.sinks_done = true;
-            }
+        let ud = session.cb_state.cast::<c_void>();
+        {
+            let st = unsafe { &mut *session.cb_state };
+            st.refresh_requested = false;
+            st.refresh_in_flight = true;
+            st.server_info_done = false;
+            st.sinks_done = false;
+            st.default_sink = None;
+            st.sinks.clear();
+        }
+        let op_srv =
+            unsafe { (session.api.context_get_server_info)(session.ctx, on_server_info, ud) };
+        if !op_srv.is_null() {
+            unsafe { (session.api.operation_unref)(op_srv) };
+        } else {
+            unsafe { &mut *session.cb_state }.server_info_done = true;
+        }
+        let op_sinks =
+            unsafe { (session.api.context_get_sink_info_list)(session.ctx, on_sink_info, ud) };
+        if !op_sinks.is_null() {
+            unsafe { (session.api.operation_unref)(op_sinks) };
+        } else {
+            unsafe { &mut *session.cb_state }.sinks_done = true;
         }
     }
 
@@ -1275,7 +1395,7 @@ mod runtime {
             minreq: u32::MAX,
             fragsize: LINUX_AUDIO_FRAME_BYTES as u32,
         };
-        let ud = (&mut *session.cb_state as *mut SessionCallbackState).cast::<c_void>();
+        let ud = session.cb_state.cast::<c_void>();
         let stream = unsafe {
             (session.api.stream_new)(
                 session.ctx,
@@ -1287,15 +1407,32 @@ mod runtime {
         if stream.is_null() {
             return Err("pa_stream_new returned null".to_owned());
         }
+        {
+            let st = unsafe { &mut *session.cb_state };
+            st.current_stream = stream;
+            st.stream_failed = false;
+            st.stream_ready = false;
+            st.stream_readable = false;
+        }
         unsafe {
-            (session.api.stream_set_state_callback)(stream, on_stream_state, ud);
-            (session.api.stream_set_read_callback)(stream, on_stream_read, ud);
+            (session.api.stream_set_state_callback)(stream, Some(on_stream_state), ud);
+            (session.api.stream_set_read_callback)(stream, Some(on_stream_read), ud);
         }
         let flags = PA_STREAM_ADJUST_LATENCY | PA_STREAM_DONT_INHIBIT_AUTO_SUSPEND;
         let rc =
             unsafe { (session.api.stream_connect_record)(stream, dev_c.as_ptr(), &attr, flags) };
         if rc < 0 {
+            {
+                let st = unsafe { &mut *session.cb_state };
+                st.current_stream = ptr::null_mut();
+                st.stream_failed = false;
+                st.stream_ready = false;
+                st.stream_readable = false;
+            }
             unsafe {
+                (session.api.stream_set_state_callback)(stream, None, ptr::null_mut());
+                (session.api.stream_set_read_callback)(stream, None, ptr::null_mut());
+                let _ = (session.api.stream_disconnect)(stream);
                 (session.api.stream_unref)(stream);
             }
             return Err(format!(
@@ -1303,9 +1440,6 @@ mod runtime {
             ));
         }
         session.stream = stream;
-        session.cb_state.stream_failed = false;
-        session.cb_state.stream_ready = false;
-        session.cb_state.stream_readable = false;
         Ok(())
     }
 
@@ -1314,11 +1448,14 @@ mod runtime {
         framer: &mut LinuxAudioFrameFramer,
         encoded_batch: &mut Vec<(u32, Arc<Vec<u8>>)>,
     ) {
-        if session.stream.is_null() || !session.cb_state.stream_ready {
-            session.cb_state.stream_readable = false;
+        let ready = {
+            let st = unsafe { &mut *session.cb_state };
+            st.stream_readable = false;
+            st.stream_ready
+        };
+        if session.stream.is_null() || !ready {
             return;
         }
-        session.cb_state.stream_readable = false;
         encoded_batch.clear();
         for _ in 0..MAX_DRAIN_ITERS_PER_TICK {
             let mut data_ptr: *const c_void = ptr::null();
@@ -1353,7 +1490,6 @@ mod runtime {
         encoded_batch: &mut Vec<(u32, Arc<Vec<u8>>)>,
         logged_first_bind: &mut bool,
     ) -> bool {
-        let cb_state = Box::new(SessionCallbackState::new());
         let ml = unsafe { (api.mainloop_new)() };
         if ml.is_null() {
             record_diag_warn_throttled("pa_mainloop_new returned null");
@@ -1366,6 +1502,7 @@ mod runtime {
             record_diag_warn_throttled("pa_context_new returned null");
             return false;
         }
+        let cb_state = Box::into_raw(Box::new(SessionCallbackState::new()));
         let mut session = PulseSessionGuard {
             api,
             stream: ptr::null_mut(),
@@ -1373,10 +1510,10 @@ mod runtime {
             ml,
             cb_state,
         };
-        let ud = (&mut *session.cb_state as *mut SessionCallbackState).cast::<c_void>();
+        let ud = session.cb_state.cast::<c_void>();
         unsafe {
-            (api.context_set_state_callback)(ctx, on_context_state, ud);
-            (api.context_set_subscribe_callback)(ctx, on_context_subscribe, ud);
+            (api.context_set_state_callback)(ctx, Some(on_context_state), ud);
+            (api.context_set_subscribe_callback)(ctx, Some(on_context_subscribe), ud);
             if (api.context_connect)(ctx, ptr::null(), PA_CONTEXT_NOAUTOSPAWN, ptr::null()) < 0 {
                 record_diag_warn_throttled("pa_context_connect failed (no sound server?)");
                 return false;
@@ -1416,12 +1553,16 @@ mod runtime {
                 return false;
             }
 
-            if session.cb_state.ctx_failed {
+            let (ctx_failed, ctx_ready) = {
+                let st = unsafe { &*session.cb_state };
+                (st.ctx_failed, st.ctx_ready)
+            };
+            if ctx_failed {
                 record_diag_warn_throttled("PulseAudio/PipeWire context disconnected; will retry");
                 return false;
             }
 
-            if session.cb_state.ctx_ready && !subscribed {
+            if ctx_ready && !subscribed {
                 subscribed = true;
                 let mask = PA_SUBSCRIPTION_MASK_SERVER | PA_SUBSCRIPTION_MASK_SINK;
                 let op =
@@ -1433,33 +1574,40 @@ mod runtime {
             }
 
             let now_after = monotonic_ms();
-            if subscribed
-                && !session.cb_state.refresh_in_flight
-                && ((session.cb_state.refresh_requested
-                    && now_after >= session.cb_state.refresh_after_ms)
-                    || (active_monitor.is_none()
-                        && next_retry_ms > 0
-                        && now_after >= next_retry_ms))
-            {
+            let should_refresh = {
+                let st = unsafe { &*session.cb_state };
+                subscribed
+                    && !st.refresh_in_flight
+                    && ((st.refresh_requested && now_after >= st.refresh_after_ms)
+                        || (active_monitor.is_none()
+                            && next_retry_ms > 0
+                            && now_after >= next_retry_ms))
+            };
+            if should_refresh {
                 next_retry_ms = 0;
                 start_topology_refresh(&mut session);
             }
 
-            if session.cb_state.refresh_in_flight
-                && session.cb_state.server_info_done
-                && session.cb_state.sinks_done
-            {
-                session.cb_state.refresh_in_flight = false;
-                let selection = select_linux_capture_monitor_source(
-                    session.cb_state.default_sink.as_deref(),
-                    &session.cb_state.sinks,
-                );
+            let refresh_result = {
+                let st = unsafe { &mut *session.cb_state };
+                if st.refresh_in_flight && st.server_info_done && st.sinks_done {
+                    st.refresh_in_flight = false;
+                    let selection = select_linux_capture_monitor_source(
+                        st.default_sink.as_deref(),
+                        &st.sinks,
+                    );
+                    Some((selection, st.stream_failed))
+                } else {
+                    None
+                }
+            };
+            if let Some((selection, stream_failed_now)) = refresh_result {
                 match selection {
                     Some(sel) => {
                         let same_source = active_monitor.as_deref()
                             == Some(sel.monitor_source.as_str())
                             && !session.stream.is_null()
-                            && !session.cb_state.stream_failed;
+                            && !stream_failed_now;
                         if !same_source {
                             let prev_sink = active_sink.clone();
                             session.close_stream();
@@ -1505,15 +1653,24 @@ mod runtime {
                 }
             }
 
-            if session.cb_state.topology_events != last_topology_events {
-                last_topology_events = session.cb_state.topology_events;
+            let (topology_events, stream_ready, stream_failed, stream_readable) = {
+                let st = unsafe { &*session.cb_state };
+                (
+                    st.topology_events,
+                    st.stream_ready,
+                    st.stream_failed,
+                    st.stream_readable,
+                )
+            };
+            if topology_events != last_topology_events {
+                last_topology_events = topology_events;
                 stream_fail_streak = 0;
             }
-            if session.cb_state.stream_ready {
+            if stream_ready {
                 stream_fail_streak = 0;
             }
 
-            if session.cb_state.stream_failed {
+            if stream_failed {
                 session.close_stream();
                 framer.reset_buffers_for_rebind();
                 active_monitor = None;
@@ -1524,11 +1681,12 @@ mod runtime {
                     2 => 500,
                     _ => 1_000,
                 };
-                session.cb_state.refresh_requested = true;
-                session.cb_state.refresh_after_ms = now_after.saturating_add(retry_delay_ms);
+                let st = unsafe { &mut *session.cb_state };
+                st.refresh_requested = true;
+                st.refresh_after_ms = now_after.saturating_add(retry_delay_ms);
             }
 
-            if session.cb_state.stream_readable {
+            if stream_readable {
                 drain_stream(&mut session, framer, encoded_batch);
             }
         }
@@ -1572,7 +1730,11 @@ mod runtime {
             }
 
             let mode = LINUX_AUDIO_BACKEND_MODE.load(Ordering::Acquire);
+            let yield_for_vmic = should_yield_pipewire_for_vmic_exclusion(
+                crate::mic_uplink::active_mirror_endpoint_name().as_deref(),
+            );
             let try_pipewire = mode != BACKEND_MODE_FORCE_PULSE
+                && !yield_for_vmic
                 && (mode != BACKEND_MODE_AUTO || now_ms >= pw_fallback_until_ms);
 
             if try_pipewire && let Some(pw) = PipeWireLib::load() {
@@ -1581,15 +1743,36 @@ mod runtime {
                         if let Some(f) = framer_slot.as_mut() {
                             f.reset_buffers_for_rebind();
                         }
+                        pw_fallback_until_ms = decide_pw_fallback_until_ms(
+                            pw_fallback_until_ms,
+                            monotonic_ms(),
+                            PW_FALLBACK_COOLDOWN_MS,
+                            PipeWireFallbackAction::CleanIdleExit,
+                        );
                         open_fail_streak = 0;
                         continue;
+                    }
+                    PipeWireSessionOutcome::YieldToPulseForVmicExclusion => {
+                        if let Some(f) = framer_slot.as_mut() {
+                            f.reset_buffers_for_rebind();
+                        }
+                        pw_fallback_until_ms = decide_pw_fallback_until_ms(
+                            pw_fallback_until_ms,
+                            monotonic_ms(),
+                            PW_FALLBACK_COOLDOWN_MS,
+                            PipeWireFallbackAction::YieldToPulseNoCooldown,
+                        );
                     }
                     PipeWireSessionOutcome::FallbackToPulse => {
                         if let Some(f) = framer_slot.as_mut() {
                             f.reset_buffers_for_rebind();
                         }
-                        pw_fallback_until_ms =
-                            monotonic_ms().saturating_add(PW_FALLBACK_COOLDOWN_MS);
+                        pw_fallback_until_ms = decide_pw_fallback_until_ms(
+                            pw_fallback_until_ms,
+                            monotonic_ms(),
+                            PW_FALLBACK_COOLDOWN_MS,
+                            PipeWireFallbackAction::FallbackToPulseWithCooldown,
+                        );
                         #[cfg(test)]
                         if mode == BACKEND_MODE_FORCE_PIPEWIRE {
                             if sleep_audio_interruptible(Duration::from_millis(200)) {
@@ -1757,6 +1940,11 @@ mod runtime {
     pub(super) fn active_workers() -> usize {
         LINUX_AUDIO_ACTIVE_WORKERS.load(Ordering::Acquire)
     }
+
+    #[cfg(test)]
+    pub(super) fn reset_shutting_down_for_test() {
+        LINUX_AUDIO_SHUTTING_DOWN.store(false, Ordering::Release);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1785,6 +1973,116 @@ mod tests {
         assert!(should_block_linux_audio_capture(false, true));
         assert!(should_block_linux_audio_capture(true, true));
         assert!(!should_block_linux_audio_capture(false, false));
+    }
+
+    #[test]
+    fn pipewire_yields_for_vmic_exclusion_without_cooldown() {
+        assert!(!should_yield_pipewire_for_vmic_exclusion(None));
+        assert!(should_yield_pipewire_for_vmic_exclusion(Some(
+            "KuKu Remote Virtual Mic"
+        )));
+        assert!(should_yield_pipewire_for_vmic_exclusion(Some(
+            "kuku_remote_vmic_sink"
+        )));
+
+        assert_eq!(
+            decide_pw_fallback_until_ms(
+                0,
+                10_000,
+                60_000,
+                PipeWireFallbackAction::YieldToPulseNoCooldown
+            ),
+            0
+        );
+        assert_eq!(
+            decide_pw_fallback_until_ms(
+                12_345,
+                15_000,
+                60_000,
+                PipeWireFallbackAction::YieldToPulseNoCooldown
+            ),
+            12_345
+        );
+        assert_eq!(
+            decide_pw_fallback_until_ms(
+                0,
+                10_000,
+                60_000,
+                PipeWireFallbackAction::CleanIdleExit
+            ),
+            0
+        );
+        assert_eq!(
+            decide_pw_fallback_until_ms(
+                0,
+                10_000,
+                60_000,
+                PipeWireFallbackAction::FallbackToPulseWithCooldown
+            ),
+            70_000
+        );
+    }
+
+    #[test]
+    fn pipewire_unlinked_timeout_survives_brief_hotplug_blip() {
+        let mut unlinked_since = None;
+
+        // Initial startup stays within timeout and resets once linked.
+        assert!(!update_pw_unlinked_timeout(
+            &mut unlinked_since,
+            false,
+            1_000,
+            2_000
+        ));
+        assert_eq!(unlinked_since, Some(1_000));
+        assert!(!update_pw_unlinked_timeout(
+            &mut unlinked_since,
+            true,
+            1_500,
+            2_000
+        ));
+        assert_eq!(unlinked_since, None);
+
+        // Brief hotplug unlink well after 2s uptime does NOT falsely time out.
+        assert!(!update_pw_unlinked_timeout(
+            &mut unlinked_since,
+            false,
+            10_000,
+            2_000
+        ));
+        assert!(!update_pw_unlinked_timeout(
+            &mut unlinked_since,
+            false,
+            11_900,
+            2_000
+        ));
+        assert!(!update_pw_unlinked_timeout(
+            &mut unlinked_since,
+            true,
+            11_950,
+            2_000
+        ));
+        assert_eq!(unlinked_since, None);
+
+        // Sustained unlink beyond timeout triggers fallback.
+        assert!(!update_pw_unlinked_timeout(
+            &mut unlinked_since,
+            false,
+            20_000,
+            2_000
+        ));
+        assert!(!update_pw_unlinked_timeout(
+            &mut unlinked_since,
+            false,
+            22_000,
+            2_000
+        ));
+        assert!(update_pw_unlinked_timeout(
+            &mut unlinked_since,
+            false,
+            22_001,
+            2_000
+        ));
     }
 
     #[test]
@@ -2035,6 +2333,7 @@ mod tests {
         impl Drop for CleanupGuard {
             fn drop(&mut self) {
                 shutdown_for_process_exit();
+                runtime::reset_shutting_down_for_test();
                 let _ = Command::new("pactl")
                     .args(["set-default-sink", &self.orig_default])
                     .status();

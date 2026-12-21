@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cpui::accesskit::Role;
-use cpui::{Appearance, Context, FontSet, Locale, Offscreen, Snapshot, TextAntialias};
+use cpui::{Appearance, Context, FontSet, Offscreen, Snapshot, TextAntialias};
 use cpui_desktop::{Acquired, SingleInstance};
 use kuku_remote::spawn_krp_host_server;
 use kuku_remote_backend::RemoteAppState;
@@ -31,15 +31,8 @@ pub fn should_run_headless() -> bool {
 }
 
 fn demo_lang_from_env() -> Lang {
-    match std::env::var("KUKU_LITE_DEMO_LANG")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "zh" | "zh-cn" | "zh_cn" | "cn" => Lang::Zh,
-        _ => Lang::En,
-    }
+    let raw = std::env::var("KUKU_LITE_DEMO_LANG").ok();
+    Lang::from_tag(raw.as_deref())
 }
 
 fn acquire_demo_single_instance() -> Result<SingleInstance, String> {
@@ -67,10 +60,7 @@ fn build_demo_context(lang: Lang, dark_mode: bool, motion: bool) -> Context {
     } else {
         Appearance::Light
     });
-    ctx.set_locale(match lang {
-        Lang::Zh => Locale::zh_cn(),
-        Lang::En => Locale::en(),
-    });
+    ctx.set_locale(lang.cpui_locale());
     ctx.set_text_antialias(TextAntialias::Grayscale);
     ctx
 }
@@ -415,10 +405,7 @@ pub fn run_headless_demo() -> Result<(), String> {
     let mut app = KuKuLiteApp::new(lite_state, rx, instance);
 
     let mut fonts = FontSet::default();
-    fonts.cjk_language = Some(match lang {
-        Lang::Zh => "zh-CN".to_owned(),
-        Lang::En => "en-US".to_owned(),
-    });
+    fonts.cjk_language = Some(lang.cjk_tag().to_owned());
     let mut target = Offscreen::with_fonts(
         DEFAULT_WIDTH as f32,
         DEFAULT_HEIGHT as f32,

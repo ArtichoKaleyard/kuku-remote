@@ -13,6 +13,7 @@ import {
   isWebControllerRuntime,
   pasteTextSafe,
 } from "../api/remote";
+import { normalizeLocaleCode } from "../i18n/localeUtils";
 import type {
   RelayConnectionMode,
   RelayLinkMode,
@@ -134,7 +135,7 @@ export interface SelfHostedRelayQuickDeployCardProps {
 export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeployCardProps) {
   const {
     t,
-    language = "zh-CN",
+    language = "en",
     syncedAccessKey = "",
     onSyncAccessKey,
     onSyncWsUrl,
@@ -145,7 +146,7 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
   const [deployMode, setDeployMode] = useState<RelayDeployMode>("systemd");
   const [dockerFlavor, setDockerFlavor] = useState<RelayDockerFlavor>("script");
   const [mirror, setMirror] = useState<RelayScriptMirror>(() =>
-    language.toLowerCase().startsWith("zh-cn") ? "cn" : "github"
+    normalizeLocaleCode(language) === "zh-CN" ? "cn" : "github"
   );
   const [hostInput, setHostInput] = useState<string>("");
   const [portInput, setPortInput] = useState<string>(DEFAULT_RELAY_PORT);
@@ -156,7 +157,7 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
   const [copiedQuickCode, setCopiedQuickCode] = useState<boolean>(false);
 
   useEffect(() => {
-    setMirror(language.toLowerCase().startsWith("zh-cn") ? "cn" : "github");
+    setMirror(normalizeLocaleCode(language) === "zh-CN" ? "cn" : "github");
   }, [language]);
 
   const effectivePort = parseValidPort(portInput) ?? 17690;
@@ -666,7 +667,7 @@ export function AddSelfHostedRelayModal(props: AddSelfHostedRelayModalProps) {
     open,
     onClose,
     t,
-    language = "zh-CN",
+    language = "en",
     onSubmit,
     onImportCode,
     onShowToast,

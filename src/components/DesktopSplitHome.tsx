@@ -129,6 +129,9 @@ export interface DesktopSplitHomeProps {
   onRequestCapturePerm?: () => void;
   onOpenA11yWizard?: () => void;
   onRequestWindowsAdmin?: () => void;
+  onRefreshAgentHostStatus?: () => void;
+  onResetMacosTcc?: () => void;
+  onRelaunchApp?: () => void;
   wallCount: number;
   wallPinnedItems: PersistedWallItem[];
   searchQuery: string;
@@ -300,7 +303,7 @@ function formatDurationShort(connectedAtMs: number, nowMs: number): string {
 export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const {
     t,
-    language = "zh-CN",
+    language = "en",
     themePrefs,
     deviceMetaMap,
     onSetDeviceRemark,
@@ -369,6 +372,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     terminalTargetId = null,
     agentOnlyModeEnabled = false,
     onOpenSecuritySettings,
+    onResetMacosTcc,
+    onRelaunchApp,
   } = props;
 
   const [paneMode, setPaneMode] = useState<"device" | "manager" | "assist" | "toolbox">("device");
@@ -1294,7 +1299,17 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
           if (f) void handlePickedApkFile(f);
         }}
       />
-      <WorkspaceRail model={props} pane={paneMode} setPane={setPaneMode} userTitle={userTitle}>
+      <WorkspaceRail
+        model={props}
+        pane={paneMode}
+        setPane={setPaneMode}
+        userTitle={userTitle}
+        onJumpToReceive={() => {
+          onChangeSection("devices");
+          setConnectionSide("receive");
+          setPaneMode("assist");
+        }}
+      >
         {!agentOnlyModeEnabled && !(activeSection === "devices" && paneMode === "manager") && (sidebarItems.length > 0 || customGroups.length > 0 || unconnectedBookmarks.length > 0) && <>
           <div className="mx-4 my-1"><Separator /></div>
           <div className="relative mx-4 mt-4 mb-2">
@@ -1532,6 +1547,14 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             ) {
               return null;
             }
+            const macPerm = desktopPermissions as typeof desktopPermissions & {
+              macos_bundle_path?: string | null;
+              macos_app_translocated?: boolean;
+              macos_outside_applications?: boolean;
+            };
+            const macOutsideApps = Boolean(
+              macPerm.macos_app_translocated || macPerm.macos_outside_applications
+            );
             const titleKey =
               !macScreenGranted && !macInputGranted
                 ? "macosPerm.homeBannerBothTitle"
@@ -1553,8 +1576,16 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   <div className="flex min-w-0 flex-1 items-start gap-2.5">
                     <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-500" />
                     <div className="min-w-0 flex-1 space-y-1">
-                      <div className="text-[13px] font-semibold">{t(titleKey)}</div>
-                      <p className="text-xs leading-relaxed text-muted-foreground">{t(descKey)}</p>
+                      <div className="text-[13px] font-semibold">
+                        {t(macOutsideApps ? "macosPerm.outsideAppsWarnTitle" : titleKey)}
+                      </div>
+                      <p className="text-xs leading-relaxed text-muted-foreground">
+                        {macOutsideApps
+                          ? t("macosPerm.outsideAppsWarnDesc", {
+                              path: macPerm.macos_bundle_path || "",
+                            })
+                          : t(descKey)}
+                      </p>
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -1571,6 +1602,16 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                         onClick={onRequestCapturePerm}
                       >
                         {t("macosPerm.openScreenBtn")}
+                      </Button>
+                    )}
+                    {onResetMacosTcc && (
+                      <Button type="button" variant="outline" size="sm" onClick={onResetMacosTcc}>
+                        {t("macosPerm.resetTccBtn")}
+                      </Button>
+                    )}
+                    {onRelaunchApp && (
+                      <Button type="button" variant="outline" size="sm" onClick={onRelaunchApp}>
+                        {t("macosPerm.relaunchBtn")}
                       </Button>
                     )}
                     <Button
@@ -1737,10 +1778,23 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   </div>
                 </div>
 
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 10 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 10, flexWrap: "wrap" }}>
+                  {agentHostStatus?.supported && (
+                    <Button
+                      type="button"
+                      variant={agentHostStatus.listening ? "outline" : "default"}
+                      size="default"
+                      onClick={() => props.onToggleLocalHosting(!agentHostStatus.listening)}
+                    >
+                      {agentHostStatus.listening
+                        ? t("desk.stopReceiving")
+                        : t("proHome.assistAllowBtn")}
+                    </Button>
+                  )}
                   <Button
                     type="button"
                     size="default"
+                    variant={agentHostStatus?.supported && !agentHostStatus.listening ? "outline" : "default"}
                     onClick={() => {
                       if (onOpenSecuritySettings) {
                         onOpenSecuritySettings();

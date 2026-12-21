@@ -56,21 +56,21 @@ fn format_last_sync_summary(lang: Lang, last_sync_at_ms: u64) -> String {
     if elapsed_secs < 5 {
         lang.pick("刚刚已同步", "Just now").to_owned()
     } else if elapsed_secs < 60 {
-        if lang == Lang::Zh {
+        if lang == Lang::ZhCn {
             format!("{elapsed_secs} 秒前")
         } else {
             format!("{elapsed_secs}s ago")
         }
     } else if elapsed_secs < 3600 {
         let mins = elapsed_secs / 60;
-        if lang == Lang::Zh {
+        if lang == Lang::ZhCn {
             format!("{mins} 分钟前")
         } else {
             format!("{mins}m ago")
         }
     } else {
         let hours = elapsed_secs / 3600;
-        if lang == Lang::Zh {
+        if lang == Lang::ZhCn {
             format!("{hours} 小时前")
         } else {
             format!("{hours}h ago")
@@ -218,7 +218,7 @@ pub fn render_piv_lock_screen(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 ui.icon(IconName::Warning)
                                     .size(16)
                                     .text_color(theme.danger);
-                                ui.text(if lang == Lang::Zh {
+                                ui.text(if lang == Lang::ZhCn {
                                     format!(
                                         "警告：当前硬件密钥 PIN 仅剩 {retries} 次尝试机会，连续输错将锁定芯片！确认无误后请勾选下方强制重试。"
                                     )
@@ -274,16 +274,14 @@ pub fn render_piv_lock_screen(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             should_unlock = true;
                         }
 
-                        if ui
-                            .button(lang.pick("切换语言", "Language"))
-                            .outline()
-                            .clicked()
+                        let mut selected_lang = lang;
+                        let lang_opts: [(Lang, &'static str); 10] =
+                            Lang::ALL.map(|l| (l, l.native_name()));
+                        if ui.select(&mut selected_lang, &lang_opts).changed()
+                            && selected_lang != lang
                         {
-                            state.lang = if lang == Lang::Zh {
-                                Lang::En
-                            } else {
-                                Lang::Zh
-                            };
+                            state.lang = selected_lang;
+                            ui.set_locale(selected_lang.cpui_locale());
                         }
 
                         ui.spacer();

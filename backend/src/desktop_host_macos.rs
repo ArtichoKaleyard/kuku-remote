@@ -40,6 +40,7 @@ struct CGRect {
 }
 
 const K_CG_HID_EVENT_TAP: u32 = 0;
+const K_CG_SESSION_EVENT_TAP: u32 = 1;
 const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
 const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
 const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
@@ -65,6 +66,8 @@ const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
 
 const K_CG_SCROLL_UNIT_PIXEL: u32 = 0;
 const K_CG_SCROLL_UNIT_LINE: u32 = 1;
+const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_1: u32 = 11;
+const K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_2: u32 = 12;
 const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
 const K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS: u32 = 88;
 const K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_1: u32 = 93;
@@ -164,6 +167,8 @@ unsafe extern "C" {
     // From `src/macos_capture.m` (`ScreenCaptureKit` + TCC helpers)
     fn kuku_macos_preflight_screen_capture() -> i32;
     fn kuku_macos_probe_screen_capture_live() -> i32;
+    fn kuku_macos_reset_permission_probe_state();
+    fn kuku_macos_copy_bundle_identifier(buf: *mut std::ffi::c_char, cap: usize) -> i32;
     fn kuku_macos_request_screen_capture() -> i32;
     fn kuku_macos_is_accessibility_trusted() -> i32;
     fn kuku_macos_prompt_accessibility() -> i32;
@@ -287,6 +292,27 @@ unsafe extern "C" {
         refresh_rate: u32,
         hi_dpi: i32,
     ) -> i32;
+    fn kuku_macos_force_virtual_display_mode(
+        display_id: u32,
+        width: u32,
+        height: u32,
+        refresh_rate: u32,
+        hi_dpi: i32,
+    ) -> i32;
+    fn kuku_macos_cgs_get_current_display_mode(
+        display_id: u32,
+        out_info: *mut KukuMacDisplayModeInfo,
+    ) -> i32;
+    fn kuku_macos_cgs_list_display_modes(
+        display_id: u32,
+        out_modes: *mut KukuMacDisplayModeInfo,
+        max_modes: i32,
+    ) -> i32;
+    fn kuku_macos_cgs_set_display_mode(
+        display_id: u32,
+        mode_number: i32,
+        configure_option: u32,
+    ) -> i32;
     fn kuku_macos_create_virtual_display(
         width: u32,
         height: u32,
@@ -335,6 +361,12 @@ unsafe extern "C" {
     fn kuku_macos_clear_local_event_suppression();
     fn kuku_macos_start_relative_mouse_monitor(cb: extern "C" fn(f64, f64, u8, u8)) -> i32;
     fn kuku_macos_stop_relative_mouse_monitor();
+    fn kuku_macos_register_disconnect_hotkey(
+        keycode: u32,
+        mods: u32,
+        cb: extern "C" fn(),
+    ) -> i32;
+    fn kuku_macos_unregister_disconnect_hotkey();
     #[cfg(test)]
     fn kuku_macos_selftest_audio_planar_f32_decode(
         out_frames_pushed: *mut u32,
@@ -354,6 +386,9 @@ unsafe extern "C" {
         display_count: *mut u32,
     ) -> i32;
     fn CGDisplayIsAsleep(display: u32) -> u32;
+    fn CGDisplayIsBuiltin(display: u32) -> u32;
+    fn CGDisplayVendorNumber(display: u32) -> u32;
+    fn CGDisplayScreenSize(display: u32) -> CGSize;
     fn CGMainDisplayID() -> u32;
     fn CGDisplayBounds(display: u32) -> CGRect;
     fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
@@ -423,6 +458,211 @@ static MAC_AUTO_HEADLESS_DISPLAY_ID: std::sync::atomic::AtomicU32 =
 static MAC_AUTO_HEADLESS_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
     std::sync::OnceLock::new();
 
+const K_MAC_VENDOR_UNKNOWN: u32 = 0x756e_6b6e; // 'unkn'
+const K_MAC_VENDOR_APPLE: u32 = 0x0610;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MacDisplayHealthProbe {
+    display_id: u32,
+    is_kuku_virtual: bool,
+    is_builtin: bool,
+    is_asleep: bool,
+    vendor_id: u32,
+    screen_mm_w: u32,
+    screen_mm_h: u32,
+    cur_width: u32,
+    cur_height: u32,
+    cur_is_hidpi: bool,
+    usable_unique_res_count: usize,
+}
+
+fn is_macos_synthetic_headless_fallback(p: MacDisplayHealthProbe) -> bool {
+    if p.is_kuku_virtual || p.is_builtin {
+        return false;
+    }
+    if p.usable_unique_res_count > 1 {
+        return false;
+    }
+    p.usable_unique_res_count == 0
+        || p.vendor_id == 0
+        || p.vendor_id == K_MAC_VENDOR_UNKNOWN
+        || p.vendor_id == K_MAC_VENDOR_APPLE
+        || p.screen_mm_w <= 1
+        || p.screen_mm_h <= 1
+        || (p.cur_width == 1920 && p.cur_height == 1080 && !p.cur_is_hidpi)
+}
+
+fn is_macos_unusable_for_resolution_control(p: MacDisplayHealthProbe) -> bool {
+    !p.is_kuku_virtual && !p.is_builtin && (p.is_asleep || is_macos_synthetic_headless_fallback(p))
+}
+
+fn should_spawn_macos_headless_display(
+    probes: &[MacDisplayHealthProbe],
+    allow_when_online_asleep: bool,
+) -> bool {
+    if probes.iter().any(|p| p.is_kuku_virtual) {
+        return false;
+    }
+    let has_usable_physical = probes.iter().any(|&p| {
+        !is_macos_synthetic_headless_fallback(p) && (!p.is_asleep || !allow_when_online_asleep)
+    });
+    !has_usable_physical
+}
+
+fn filter_displays_during_headless_takeover(
+    probes: &[MacDisplayHealthProbe],
+    auto_headless_did: u32,
+) -> Vec<u32> {
+    if auto_headless_did != 0 && probes.iter().any(|p| p.display_id == auto_headless_did) {
+        return probes
+            .iter()
+            .filter(|&&p| {
+                p.display_id == auto_headless_did || !is_macos_unusable_for_resolution_control(p)
+            })
+            .map(|p| p.display_id)
+            .collect();
+    }
+    probes.iter().map(|p| p.display_id).collect()
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KukuMacDisplayModeInfo {
+    mode_number: i32,
+    width: u32,
+    height: u32,
+    pixel_width: u32,
+    pixel_height: u32,
+    refresh_rate_milli: u32,
+    io_flags: u32,
+}
+
+impl KukuMacDisplayModeInfo {
+    fn to_spec(self) -> MacDisplayModeSpec {
+        MacDisplayModeSpec {
+            width: self.width,
+            height: self.height,
+            pixel_width: self.pixel_width.max(self.width),
+            pixel_height: self.pixel_height.max(self.height),
+            refresh_rate_milli: if self.refresh_rate_milli >= 10_000 {
+                self.refresh_rate_milli
+            } else {
+                60_000
+            },
+            io_flags: self.io_flags,
+        }
+    }
+}
+
+fn read_live_macos_display_mode(did: u32) -> Option<MacDisplayModeSpec> {
+    unsafe {
+        let cur_mode = CGDisplayCopyDisplayMode(did);
+        if !cur_mode.is_null() {
+            let sp = read_cg_mode_spec(cur_mode);
+            CGDisplayModeRelease(cur_mode);
+            if sp.is_some() {
+                return sp;
+            }
+        }
+        let mut info = KukuMacDisplayModeInfo::default();
+        if kuku_macos_cgs_get_current_display_mode(did, &mut info) == 0
+            && info.width > 0
+            && info.height > 0
+        {
+            return Some(info.to_spec());
+        }
+    }
+    None
+}
+
+fn enumerate_cgs_display_modes(did: u32) -> Vec<(i32, MacDisplayModeSpec)> {
+    let mut buf = [KukuMacDisplayModeInfo::default(); 256];
+    let cnt =
+        unsafe { kuku_macos_cgs_list_display_modes(did, buf.as_mut_ptr(), buf.len() as i32) };
+    if cnt <= 0 {
+        return Vec::new();
+    }
+    buf.iter()
+        .take(cnt as usize)
+        .filter(|m| m.mode_number >= 0 && m.width > 0 && m.height > 0)
+        .map(|m| (m.mode_number, m.to_spec()))
+        .collect()
+}
+
+fn probe_macos_display_health(did: u32) -> MacDisplayHealthProbe {
+    let is_kuku_virtual = unsafe { kuku_macos_is_virtual_display(did) != 0 };
+    let is_builtin = unsafe { CGDisplayIsBuiltin(did) != 0 };
+    let is_asleep = unsafe { CGDisplayIsAsleep(did) != 0 };
+    let vendor_id = unsafe { CGDisplayVendorNumber(did) };
+    let mm = unsafe { CGDisplayScreenSize(did) };
+    let screen_mm_w = if mm.width.is_finite() && mm.width > 0.0 {
+        mm.width.round() as u32
+    } else {
+        0
+    };
+    let screen_mm_h = if mm.height.is_finite() && mm.height > 0.0 {
+        mm.height.round() as u32
+    } else {
+        0
+    };
+    let bounds = unsafe { CGDisplayBounds(did) };
+    let mut cur_width = if bounds.size.width.is_finite() && bounds.size.width > 0.0 {
+        bounds.size.width.round() as u32
+    } else {
+        0
+    };
+    let mut cur_height = if bounds.size.height.is_finite() && bounds.size.height > 0.0 {
+        bounds.size.height.round() as u32
+    } else {
+        0
+    };
+    let mut cur_is_hidpi = false;
+    if let Some(sp) = read_live_macos_display_mode(did) {
+        cur_width = sp.width;
+        cur_height = sp.height;
+        cur_is_hidpi = sp.is_hidpi();
+    }
+    let mut uniq_res = std::collections::HashSet::new();
+    unsafe {
+        let arr = kuku_macos_copy_all_display_modes(did);
+        if !arr.is_null() {
+            let n = CFArrayGetCount(arr);
+            for i in 0..n {
+                let m = CFArrayGetValueAtIndex(arr, i);
+                if m.is_null() || !CGDisplayModeIsUsableForDesktopGUI(m) {
+                    continue;
+                }
+                if let Some(sp) = read_cg_mode_spec(m)
+                    && is_usable_macos_mode_dimensions(&sp)
+                {
+                    uniq_res.insert((sp.width, sp.height));
+                }
+            }
+            CFRelease(arr);
+        }
+    }
+    if uniq_res.is_empty() {
+        for (_, sp) in enumerate_cgs_display_modes(did) {
+            if is_usable_macos_mode_dimensions(&sp) {
+                uniq_res.insert((sp.width, sp.height));
+            }
+        }
+    }
+    MacDisplayHealthProbe {
+        display_id: did,
+        is_kuku_virtual,
+        is_builtin,
+        is_asleep,
+        vendor_id,
+        screen_mm_w,
+        screen_mm_h,
+        cur_width,
+        cur_height,
+        cur_is_hidpi,
+        usable_unique_res_count: uniq_res.len(),
+    }
+}
+
 fn ensure_headless_virtual_display_inner(allow_when_online_asleep: bool) -> bool {
     if cfg!(test) || !super::is_headless_virtual_display_enabled() {
         return false;
@@ -431,26 +671,42 @@ fn ensure_headless_virtual_display_inner(allow_when_online_asleep: bool) -> bool
     if auto_did != 0 && unsafe { kuku_macos_is_virtual_display(auto_did) != 0 } {
         return false;
     }
-    let mut ids = [0u32; 16];
-    let mut count = 0u32;
-    let st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
-    if st == 0 && count > 0 {
-        return false;
-    }
-    if !allow_when_online_asleep {
-        let mut online_ids = [0u32; 16];
-        let mut online_count = 0u32;
-        if unsafe {
-            CGGetOnlineDisplayList(
-                online_ids.len() as u32,
-                online_ids.as_mut_ptr(),
-                &mut online_count,
-            )
-        } == 0
-            && online_count > 0
-        {
-            return false;
+    let check_needs_spawn = || -> bool {
+        let mut ids = [0u32; 16];
+        let mut count = 0u32;
+        let st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+        if st == 0 && count > 0 {
+            let active_probes: Vec<MacDisplayHealthProbe> = ids
+                .iter()
+                .take(count as usize)
+                .map(|&d| probe_macos_display_health(d))
+                .collect();
+            return should_spawn_macos_headless_display(&active_probes, allow_when_online_asleep);
         }
+        if !allow_when_online_asleep {
+            let mut online_ids = [0u32; 16];
+            let mut online_count = 0u32;
+            if unsafe {
+                CGGetOnlineDisplayList(
+                    online_ids.len() as u32,
+                    online_ids.as_mut_ptr(),
+                    &mut online_count,
+                )
+            } == 0
+                && online_count > 0
+            {
+                let online_probes: Vec<MacDisplayHealthProbe> = online_ids
+                    .iter()
+                    .take(online_count as usize)
+                    .map(|&d| probe_macos_display_health(d))
+                    .collect();
+                return should_spawn_macos_headless_display(&online_probes, false);
+            }
+        }
+        true
+    };
+    if !check_needs_spawn() {
+        return false;
     }
     let lock = MAC_AUTO_HEADLESS_LOCK.get_or_init(|| std::sync::Mutex::new(()));
     let Ok(_guard) = lock.lock() else {
@@ -461,27 +717,8 @@ fn ensure_headless_virtual_display_inner(allow_when_online_asleep: bool) -> bool
     if auto_did_recheck != 0 && unsafe { kuku_macos_is_virtual_display(auto_did_recheck) != 0 } {
         return false;
     }
-    let mut recheck_count = 0u32;
-    if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut recheck_count) }
-        == 0
-        && recheck_count > 0
-    {
+    if !check_needs_spawn() {
         return false;
-    }
-    if !allow_when_online_asleep {
-        let mut online_ids = [0u32; 16];
-        let mut online_count = 0u32;
-        if unsafe {
-            CGGetOnlineDisplayList(
-                online_ids.len() as u32,
-                online_ids.as_mut_ptr(),
-                &mut online_count,
-            )
-        } == 0
-            && online_count > 0
-        {
-            return false;
-        }
     }
     let cname = std::ffi::CString::new("KuKu Headless Display").ok();
     let name_ptr = cname.as_ref().map_or(ptr::null(), |c| c.as_ptr());
@@ -529,10 +766,21 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
     let mut ids = [0u32; 16];
     let mut count = 0u32;
     let mut st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
-    if st != 0 || count == 0 {
+    if st == 0 && count > 0 {
+        let active_probes: Vec<MacDisplayHealthProbe> = ids
+            .iter()
+            .take(count as usize)
+            .map(|&d| probe_macos_display_health(d))
+            .collect();
+        if should_spawn_macos_headless_display(&active_probes, false)
+            && ensure_headless_virtual_display_if_needed()
+        {
+            st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+        }
+    } else {
         // Passive beacon / enumeration path: if physical display(s) are connected and merely asleep
-        // (`online_count > 0`), return their metadata WITHOUT waking the display and WITHOUT
-        // spawning a headless virtual display.
+        // with real EDID modes (`!should_spawn_macos_headless_display`), return their metadata
+        // WITHOUT waking the display and WITHOUT spawning a headless virtual display.
         let mut online_ids = [0u32; 16];
         let mut online_count = 0u32;
         let online_st = unsafe {
@@ -543,9 +791,22 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
             )
         };
         if online_st == 0 && online_count > 0 {
-            ids = online_ids;
-            count = online_count;
-            st = 0;
+            let online_probes: Vec<MacDisplayHealthProbe> = online_ids
+                .iter()
+                .take(online_count as usize)
+                .map(|&d| probe_macos_display_health(d))
+                .collect();
+            if should_spawn_macos_headless_display(&online_probes, false)
+                && ensure_headless_virtual_display_if_needed()
+            {
+                st = unsafe {
+                    CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count)
+                };
+            } else {
+                ids = online_ids;
+                count = online_count;
+                st = 0;
+            }
         } else if ensure_headless_virtual_display_if_needed() {
             st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
         }
@@ -564,24 +825,22 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
             native_id: unsafe { CGMainDisplayID() } as u64,
         }];
     }
+    let final_probes: Vec<MacDisplayHealthProbe> = ids
+        .iter()
+        .take(count as usize)
+        .map(|&d| probe_macos_display_health(d))
+        .collect();
+    let auto_headless_did =
+        MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
+    let filtered_ids = filter_displays_during_headless_takeover(&final_probes, auto_headless_did);
     let main_id = unsafe { CGMainDisplayID() };
-    let mut out = Vec::with_capacity(count as usize);
-    for (idx, &did) in ids.iter().take(count as usize).enumerate() {
+    let mut out = Vec::with_capacity(filtered_ids.len());
+    for (idx, did) in filtered_ids.into_iter().enumerate() {
         let bounds = unsafe { CGDisplayBounds(did) };
-        let hz = unsafe {
-            let mode = CGDisplayCopyDisplayMode(did);
-            if !mode.is_null() {
-                let rate = CGDisplayModeGetRefreshRate(mode);
-                CGDisplayModeRelease(mode);
-                if rate >= 30.0 {
-                    (rate.round() as u32).clamp(30, 144)
-                } else {
-                    60
-                }
-            } else {
-                60
-            }
-        };
+        let hz = read_live_macos_display_mode(did)
+            .map(|sp| (sp.refresh_rate_milli as f64 / 1000.0).round() as u32)
+            .filter(|&r| r >= 30)
+            .map_or(60, |r| r.clamp(30, 144));
         let is_primary = if main_id != 0 {
             did == main_id
         } else {
@@ -1449,6 +1708,53 @@ unsafe fn restore_single_macos_display(did: u32, saved: &MacSavedDisplayMode) ->
     fallback_ok
 }
 
+fn merge_virtual_display_preset_modes(
+    mode_caps: &mut std::collections::HashMap<(u32, u32), (bool, bool)>,
+    max_w: u32,
+    max_h: u32,
+) {
+    const PRESETS: [(u32, u32); 8] = [
+        (3840, 2160),
+        (2560, 1600),
+        (2560, 1440),
+        (1920, 1200),
+        (1920, 1080),
+        (1600, 900),
+        (1440, 900),
+        (1280, 720),
+    ];
+    for (pw, ph) in PRESETS {
+        if pw <= max_w && ph <= max_h {
+            let entry = mode_caps.entry((pw, ph)).or_insert((false, false));
+            entry.1 = true;
+            if pw.saturating_mul(2) <= max_w && ph.saturating_mul(2) <= max_h {
+                entry.0 = true;
+            }
+        }
+    }
+}
+
+unsafe fn verify_active_mode_matches(
+    did: u32,
+    target: &MacDisplayModeSpec,
+    strict_hidpi: bool,
+) -> Option<MacDisplayModeSpec> {
+    // Allow a brief WindowServer commit window for virtual display mode switches.
+    for attempt in 0..6 {
+        if let Some(actual) = read_live_macos_display_mode(did)
+            && actual.width == target.width
+            && actual.height == target.height
+            && (!strict_hidpi || actual.is_hidpi() == target.is_hidpi())
+        {
+            return Some(actual);
+        }
+        if attempt < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+    None
+}
+
 pub fn list_monitor_display_modes(
     monitor: &DesktopMonitorInfo,
 ) -> Result<kuku_proto::DisplayModesSnapshot, String> {
@@ -1473,7 +1779,20 @@ pub fn list_monitor_display_modes(
             scale_options: Vec::new(),
         });
     }
-    let did = monitor.native_id as u32;
+    let mut did = monitor.native_id as u32;
+    let mut is_virtual = monitor.is_virtual || unsafe { kuku_macos_is_virtual_display(did) != 0 };
+    if !is_virtual && !cfg!(test) && super::is_headless_virtual_display_enabled() {
+        let probe = probe_macos_display_health(did);
+        if is_macos_unusable_for_resolution_control(probe) {
+            let _ = ensure_headless_virtual_display_inner(true);
+            let auto_did =
+                MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
+            if auto_did != 0 && unsafe { kuku_macos_is_virtual_display(auto_did) != 0 } {
+                did = auto_did;
+                is_virtual = true;
+            }
+        }
+    }
     let cur_bounds = unsafe { CGDisplayBounds(did) };
     let mut cur = (
         (cur_bounds.size.width.round().max(320.0)) as u32,
@@ -1481,16 +1800,10 @@ pub fn list_monitor_display_modes(
     );
     let mut current_hi_dpi = false;
     let mut cur_spec_opt: Option<MacDisplayModeSpec> = None;
-    unsafe {
-        let cur_mode = CGDisplayCopyDisplayMode(did);
-        if !cur_mode.is_null() {
-            if let Some(sp) = read_cg_mode_spec(cur_mode) {
-                cur = (sp.width, sp.height);
-                current_hi_dpi = sp.is_hidpi();
-                cur_spec_opt = Some(sp);
-            }
-            CGDisplayModeRelease(cur_mode);
-        }
+    if let Some(sp) = read_live_macos_display_mode(did) {
+        cur = (sp.width, sp.height);
+        current_hi_dpi = sp.is_hidpi();
+        cur_spec_opt = Some(sp);
     }
     let orig = MAC_SAVED_MODES
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
@@ -1528,6 +1841,20 @@ pub fn list_monitor_display_modes(
             CFRelease(arr);
         }
     }
+    if raw_specs.is_empty() {
+        for (_, sp) in enumerate_cgs_display_modes(did) {
+            if is_usable_macos_mode_dimensions(&sp) {
+                raw_specs.push(sp);
+                let entry = mode_caps.entry((sp.width, sp.height)).or_insert((false, false));
+                if sp.is_hidpi() {
+                    entry.0 = true;
+                    any_hi_dpi = true;
+                } else {
+                    entry.1 = true;
+                }
+            }
+        }
+    }
     let virtual_base = MAC_VIRTUAL_BASE_SIZES
         .get()
         .and_then(|lk| lk.lock().ok())
@@ -1540,15 +1867,19 @@ pub fn list_monitor_display_modes(
         refresh_rate_milli: 60_000,
         io_flags: 0,
     });
-    let virtual_max_bounds = if monitor.is_virtual {
+    let virtual_max_bounds = if is_virtual {
         query_virtual_display_max_bounds(did)
     } else {
         None
     };
+    if is_virtual {
+        let (max_w, max_h) = virtual_max_bounds.unwrap_or((3840, 2160));
+        merge_virtual_display_preset_modes(&mut mode_caps, max_w, max_h);
+    }
     let scale_catalog = compute_macos_scale_catalog(
         cur_spec_for_scale,
         &raw_specs,
-        monitor.is_virtual,
+        is_virtual,
         virtual_base,
         virtual_max_bounds,
     );
@@ -1581,7 +1912,7 @@ pub fn list_monitor_display_modes(
         original: orig,
         modes,
         current_hi_dpi,
-        supports_hi_dpi: any_hi_dpi || current_hi_dpi || monitor.is_virtual,
+        supports_hi_dpi: any_hi_dpi || current_hi_dpi || is_virtual,
         current_scale_percent: scale_catalog.current_percent,
         recommended_scale_percent: scale_catalog.recommended_percent,
         scale_options,
@@ -1602,7 +1933,8 @@ pub fn set_monitor_display_resolution(
                 .into(),
         );
     }
-    let did = monitor.native_id as u32;
+    let mut did = monitor.native_id as u32;
+    let mut is_virtual = monitor.is_virtual || unsafe { kuku_macos_is_virtual_display(did) != 0 };
     let saved_lock =
         MAC_SAVED_MODES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
@@ -1642,17 +1974,21 @@ pub fn set_monitor_display_resolution(
         });
     }
 
-    let cur_bounds = unsafe { CGDisplayBounds(did) };
-    let cur_mode_spec = unsafe {
-        let cur_m = CGDisplayCopyDisplayMode(did);
-        if !cur_m.is_null() {
-            let sp = read_cg_mode_spec(cur_m);
-            CGDisplayModeRelease(cur_m);
-            sp
-        } else {
-            None
+    if !is_virtual && !cfg!(test) && super::is_headless_virtual_display_enabled() {
+        let probe = probe_macos_display_health(did);
+        if is_macos_unusable_for_resolution_control(probe) {
+            let _ = ensure_headless_virtual_display_inner(true);
+            let auto_did =
+                MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
+            if auto_did != 0 && unsafe { kuku_macos_is_virtual_display(auto_did) != 0 } {
+                did = auto_did;
+                is_virtual = true;
+            }
         }
-    };
+    }
+
+    let cur_bounds = unsafe { CGDisplayBounds(did) };
+    let cur_mode_spec = read_live_macos_display_mode(did);
     let mut req_w = if width > 0 {
         width
     } else {
@@ -1697,6 +2033,13 @@ pub fn set_monitor_display_resolution(
                 CFRelease(arr);
             }
         }
+        if pre_specs.is_empty() {
+            for (_, sp) in enumerate_cgs_display_modes(did) {
+                if is_usable_macos_mode_dimensions(&sp) {
+                    pre_specs.push(sp);
+                }
+            }
+        }
         let cur_sp = cur_mode_spec.unwrap_or(MacDisplayModeSpec {
             width: req_w,
             height: req_h,
@@ -1705,7 +2048,7 @@ pub fn set_monitor_display_resolution(
             refresh_rate_milli: 60_000,
             io_flags: 0,
         });
-        let virt_bounds = if monitor.is_virtual {
+        let virt_bounds = if is_virtual {
             query_virtual_display_max_bounds(did)
         } else {
             None
@@ -1713,11 +2056,11 @@ pub fn set_monitor_display_resolution(
         let cat = compute_macos_scale_catalog(
             cur_sp,
             &pre_specs,
-            monitor.is_virtual,
+            is_virtual,
             virtual_base,
             virt_bounds,
         );
-        if !monitor.is_virtual && cat.options.len() < 2 {
+        if !is_virtual && cat.options.len() < 2 {
             return Err(
                 "DISPLAY_SCALE_UNSUPPORTED: 当前物理显示器不支持 macOS 系统缩放倍率调节".into(),
             );
@@ -1726,7 +2069,7 @@ pub fn set_monitor_display_resolution(
             req_w = opt.width;
             req_h = opt.height;
             eff_hi_dpi = Some(opt.hi_dpi);
-        } else if monitor.is_virtual {
+        } else if is_virtual {
             let base = virtual_base.unwrap_or_else(|| {
                 if cur_sp.is_hidpi() {
                     (cur_sp.pixel_width, cur_sp.pixel_height)
@@ -1748,7 +2091,7 @@ pub fn set_monitor_display_resolution(
     let mut prefer_hidpi = false;
     let mut newly_inserted_saved = false;
     let mut saved_lodpi_dims: Option<(u32, u32)> = None;
-    if !monitor.is_virtual
+    if !is_virtual
         && let Ok(mut guard) = saved_lock.lock()
     {
         if let Some(existing) = guard.get(&did) {
@@ -1822,82 +2165,127 @@ pub fn set_monitor_display_resolution(
     // If this is a live `CGVirtualDisplay`, dynamically update `CGVirtualDisplaySettings` when
     // HiDPI is explicitly toggled OR when a requested resolution (e.g. Fit-to-Window / 4K) is missing
     // from current modes or exceeds the current 2x backing limit.
-    let virtual_max_bounds = if monitor.is_virtual {
+    let virtual_max_bounds = if is_virtual {
         query_virtual_display_max_bounds(did)
     } else {
         None
     };
-    if monitor.is_virtual {
+    let mut did_settings_update = false;
+    if is_virtual {
         let (max_w, max_h) = virtual_max_bounds.unwrap_or((3840, 2160));
-        let mut need_settings_update = eff_hi_dpi.is_some();
+        req_w = (req_w & !1).clamp(800, max_w);
+        req_h = (req_h & !1).clamp(600, max_h);
+        let mut need_settings_update = false;
         let mut fallback_hi = cur_mode_spec.is_some_and(|c| c.is_hidpi());
-        if !need_settings_update {
-            let mut has_requested_mode = false;
-            unsafe {
-                let arr = kuku_macos_copy_all_display_modes(did);
-                if !arr.is_null() {
-                    let n = CFArrayGetCount(arr);
-                    for i in 0..n {
-                        let m = CFArrayGetValueAtIndex(arr, i);
-                        if !m.is_null()
-                            && CGDisplayModeIsUsableForDesktopGUI(m)
-                            && let Some(sp) = read_cg_mode_spec(m)
-                            && sp.width == req_w
+        let want_hi_opt = eff_hi_dpi.unwrap_or(fallback_hi);
+        let mut has_exact_mode_and_dpi = false;
+        let mut has_any_hidpi_mode = false;
+        let mut saw_any_cg_mode = false;
+        unsafe {
+            let arr = kuku_macos_copy_all_display_modes(did);
+            if !arr.is_null() {
+                let n = CFArrayGetCount(arr);
+                for i in 0..n {
+                    let m = CFArrayGetValueAtIndex(arr, i);
+                    if !m.is_null()
+                        && CGDisplayModeIsUsableForDesktopGUI(m)
+                        && let Some(sp) = read_cg_mode_spec(m)
+                    {
+                        saw_any_cg_mode = true;
+                        if sp.is_hidpi() {
+                            has_any_hidpi_mode = true;
+                        }
+                        if sp.width == req_w
                             && sp.height == req_h
+                            && (eff_hi_dpi.is_none() || sp.is_hidpi() == want_hi_opt)
                         {
-                            has_requested_mode = true;
-                            break;
+                            has_exact_mode_and_dpi = true;
                         }
                     }
-                    CFRelease(arr);
+                }
+                CFRelease(arr);
+            }
+        }
+        if !saw_any_cg_mode {
+            for (_, sp) in enumerate_cgs_display_modes(did) {
+                if sp.is_hidpi() {
+                    has_any_hidpi_mode = true;
+                }
+                if sp.width == req_w
+                    && sp.height == req_h
+                    && (eff_hi_dpi.is_none() || sp.is_hidpi() == want_hi_opt)
+                {
+                    has_exact_mode_and_dpi = true;
                 }
             }
-            if !has_requested_mode
-                || (fallback_hi && (req_w.saturating_mul(2) > max_w || req_h.saturating_mul(2) > max_h))
-            {
-                need_settings_update = true;
-                fallback_hi =
-                    fallback_hi && req_w.saturating_mul(2) <= max_w && req_h.saturating_mul(2) <= max_h;
-            }
+        }
+        let dpi_mismatch = eff_hi_dpi == Some(true) && !has_any_hidpi_mode;
+        if !has_exact_mode_and_dpi
+            || dpi_mismatch
+            || (eff_hi_dpi.is_none()
+                && fallback_hi
+                && (req_w.saturating_mul(2) > max_w || req_h.saturating_mul(2) > max_h))
+        {
+            need_settings_update = true;
+            fallback_hi =
+                fallback_hi && req_w.saturating_mul(2) <= max_w && req_h.saturating_mul(2) <= max_h;
         }
         if need_settings_update {
             let use_hi = eff_hi_dpi.unwrap_or(fallback_hi);
-            unsafe {
-                let _ = kuku_macos_update_virtual_display_hidpi(
+            let upd_rc = unsafe {
+                kuku_macos_update_virtual_display_hidpi(
                     did,
                     req_w,
                     req_h,
                     monitor.refresh_rate.clamp(30, 144),
                     i32::from(use_hi),
-                );
-            }
+                )
+            };
+            did_settings_update = upd_rc == 0;
         }
     }
 
-    let chosen_spec: MacDisplayModeSpec;
+    let mut chosen_spec: MacDisplayModeSpec;
     let applied_scale_percent: Option<u32>;
     unsafe {
         let arr = kuku_macos_copy_all_display_modes(did);
-        if arr.is_null() {
-            rollback_newly_saved();
-            return Err("无法枚举 macOS 显示器分辨率列表".into());
-        }
-        let n = CFArrayGetCount(arr);
         let mut mode_ptrs: Vec<*const c_void> = Vec::new();
+        let mut mode_cgs_nums: Vec<Option<i32>> = Vec::new();
         let mut mode_specs: Vec<MacDisplayModeSpec> = Vec::new();
         let mut any_hidpi_available = false;
-        for i in 0..n {
-            let m = CFArrayGetValueAtIndex(arr, i);
-            if m.is_null() || !CGDisplayModeIsUsableForDesktopGUI(m) {
-                continue;
+        if !arr.is_null() {
+            let n = CFArrayGetCount(arr);
+            for i in 0..n {
+                let m = CFArrayGetValueAtIndex(arr, i);
+                if m.is_null() || !CGDisplayModeIsUsableForDesktopGUI(m) {
+                    continue;
+                }
+                if let Some(sp) = read_cg_mode_spec(m) {
+                    if sp.is_hidpi() && is_usable_macos_mode_dimensions(&sp) {
+                        any_hidpi_available = true;
+                    }
+                    mode_ptrs.push(m);
+                    mode_cgs_nums.push(None);
+                    mode_specs.push(sp);
+                }
             }
-            if let Some(sp) = read_cg_mode_spec(m) {
+        }
+        if mode_specs.is_empty() {
+            for (mode_num, sp) in enumerate_cgs_display_modes(did) {
                 if sp.is_hidpi() && is_usable_macos_mode_dimensions(&sp) {
                     any_hidpi_available = true;
                 }
-                mode_ptrs.push(m);
+                mode_ptrs.push(ptr::null());
+                mode_cgs_nums.push(Some(mode_num));
                 mode_specs.push(sp);
             }
+        }
+        if mode_specs.is_empty() {
+            if !arr.is_null() {
+                CFRelease(arr);
+            }
+            rollback_newly_saved();
+            return Err("无法枚举 macOS 显示器分辨率列表".into());
         }
         let eff_pref = match eff_hi_dpi {
             Some(v) => Some(v),
@@ -1911,7 +2299,9 @@ pub fn set_monitor_display_resolution(
         };
         let Some(best_idx) = select_best_target_mode_index(req_w, req_h, eff_pref, &mode_specs)
         else {
-            CFRelease(arr);
+            if !arr.is_null() {
+                CFRelease(arr);
+            }
             rollback_newly_saved();
             if eff_hi_dpi == Some(true) && !any_hidpi_available {
                 return Err(
@@ -1927,11 +2317,149 @@ pub fn set_monitor_display_resolution(
             return Err(format!("当前显示器不支持 {req_w}×{req_h} 分辨率"));
         };
         chosen_spec = mode_specs[best_idx];
+        let chosen_cgs_num = mode_cgs_nums[best_idx];
+        let retained = if !mode_ptrs[best_idx].is_null() {
+            CGDisplayModeRetain(mode_ptrs[best_idx])
+        } else {
+            ptr::null()
+        };
+        if !arr.is_null() {
+            CFRelease(arr);
+        }
+
+        let apply_selected = |option: u32| -> Result<(), i32> {
+            if !retained.is_null() {
+                apply_cg_display_mode_with_option(did, retained, option)
+            } else if let Some(mnum) = chosen_cgs_num {
+                let rc = kuku_macos_cgs_set_display_mode(did, mnum, option);
+                if rc == 0 { Ok(()) } else { Err(rc) }
+            } else {
+                Err(-1)
+            }
+        };
+
+        let mut apply_res = if !retained.is_null() {
+            apply_cg_display_mode(did, retained, permanent && !is_virtual)
+        } else if permanent && !is_virtual {
+            apply_selected(K_CG_CONFIGURE_PERMANENTLY)
+                .or_else(|_| apply_selected(K_CG_CONFIGURE_FOR_SESSION))
+        } else {
+            apply_selected(K_CG_CONFIGURE_FOR_APP_ONLY)
+        };
+        if is_virtual {
+            let strict_hi = eff_hi_dpi.is_some();
+            let mut verified = if apply_res.is_ok() {
+                verify_active_mode_matches(did, &chosen_spec, strict_hi)
+            } else {
+                None
+            };
+            if verified.is_none() {
+                let sess_res = apply_selected(K_CG_CONFIGURE_FOR_SESSION);
+                if sess_res.is_ok() {
+                    apply_res = Ok(());
+                    verified = verify_active_mode_matches(did, &chosen_spec, strict_hi);
+                }
+            }
+            if verified.is_none() && !did_settings_update {
+                let hz = monitor.refresh_rate.clamp(30, 144);
+                let use_hi = i32::from(chosen_spec.is_hidpi());
+                if kuku_macos_update_virtual_display_hidpi(
+                    did,
+                    chosen_spec.width,
+                    chosen_spec.height,
+                    hz,
+                    use_hi,
+                ) == 0
+                {
+                    let arr2 = kuku_macos_copy_all_display_modes(did);
+                    let mut ptrs2: Vec<*const c_void> = Vec::new();
+                    let mut cgs2: Vec<Option<i32>> = Vec::new();
+                    let mut specs2: Vec<MacDisplayModeSpec> = Vec::new();
+                    if !arr2.is_null() {
+                        let n2 = CFArrayGetCount(arr2);
+                        for i in 0..n2 {
+                            let m = CFArrayGetValueAtIndex(arr2, i);
+                            if m.is_null() || !CGDisplayModeIsUsableForDesktopGUI(m) {
+                                continue;
+                            }
+                            if let Some(sp) = read_cg_mode_spec(m) {
+                                ptrs2.push(m);
+                                cgs2.push(None);
+                                specs2.push(sp);
+                            }
+                        }
+                    }
+                    if specs2.is_empty() {
+                        for (mode_num, sp) in enumerate_cgs_display_modes(did) {
+                            ptrs2.push(ptr::null());
+                            cgs2.push(Some(mode_num));
+                            specs2.push(sp);
+                        }
+                    }
+                    if let Some(idx2) = select_best_target_mode_index(
+                        chosen_spec.width,
+                        chosen_spec.height,
+                        Some(chosen_spec.is_hidpi()),
+                        &specs2,
+                    ) {
+                        let retry_res = if !ptrs2[idx2].is_null() {
+                            let ret2 = CGDisplayModeRetain(ptrs2[idx2]);
+                            let r = apply_cg_display_mode_with_option(
+                                did,
+                                ret2,
+                                K_CG_CONFIGURE_FOR_SESSION,
+                            );
+                            CGDisplayModeRelease(ret2);
+                            r
+                        } else if let Some(mnum2) = cgs2[idx2] {
+                            let rc = kuku_macos_cgs_set_display_mode(
+                                did,
+                                mnum2,
+                                K_CG_CONFIGURE_FOR_SESSION,
+                            );
+                            if rc == 0 { Ok(()) } else { Err(rc) }
+                        } else {
+                            Err(-1)
+                        };
+                        if retry_res.is_ok() {
+                            apply_res = Ok(());
+                            verified = verify_active_mode_matches(did, &specs2[idx2], strict_hi);
+                        }
+                    }
+                    if !arr2.is_null() {
+                        CFRelease(arr2);
+                    }
+                }
+            }
+            if verified.is_none() {
+                let hz = monitor.refresh_rate.clamp(30, 144);
+                let force_w = chosen_spec.width;
+                let force_h = chosen_spec.height;
+                let force_hi = i32::from(chosen_spec.is_hidpi());
+                if kuku_macos_force_virtual_display_mode(did, force_w, force_h, hz, force_hi) == 0
+                    && let Some(actual) = read_live_macos_display_mode(did)
+                {
+                    if actual.width == force_w && actual.height == force_h {
+                        apply_res = Ok(());
+                    }
+                    chosen_spec = actual;
+                }
+            } else if let Some(actual) = verified {
+                chosen_spec = actual;
+            }
+        }
+        if !retained.is_null() {
+            CGDisplayModeRelease(retained);
+        }
+        if let Err(rc) = apply_res {
+            rollback_newly_saved();
+            return Err(format!("切换分辨率失败 (CGError {rc})"));
+        }
         applied_scale_percent = if scale_percent.is_some() {
             compute_macos_scale_catalog(
                 chosen_spec,
                 &mode_specs,
-                monitor.is_virtual,
+                is_virtual,
                 virtual_base,
                 virtual_max_bounds,
             )
@@ -1940,16 +2468,7 @@ pub fn set_monitor_display_resolution(
         } else {
             None
         };
-        let retained = CGDisplayModeRetain(mode_ptrs[best_idx]);
-        CFRelease(arr);
-
-        let apply_res = apply_cg_display_mode(did, retained, permanent && !monitor.is_virtual);
-        CGDisplayModeRelease(retained);
-        if let Err(rc) = apply_res {
-            rollback_newly_saved();
-            return Err(format!("切换分辨率失败 (CGError {rc})"));
-        }
-        if monitor.is_virtual && scale_percent.is_none() && width > 0 && height > 0 {
+        if is_virtual && scale_percent.is_none() && width > 0 && height > 0 {
             let vbase_lock = MAC_VIRTUAL_BASE_SIZES
                 .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
             if let Ok(mut g) = vbase_lock.lock() {
@@ -1963,7 +2482,7 @@ pub fn set_monitor_display_resolution(
             }
         }
         if permanent
-            && !monitor.is_virtual
+            && !is_virtual
             && let Ok(mut guard) = saved_lock.lock()
             && let Some(prev_saved) = guard.remove(&did)
         {
@@ -2231,8 +2750,204 @@ pub fn core_capture_input_permissions() -> (bool, bool) {
     )
 }
 
+struct MacBundleInfo {
+    exe_path: String,
+    bundle_path: Option<String>,
+    translocated: bool,
+    in_dmg: bool,
+    in_applications: bool,
+    outside_applications: bool,
+}
+
+fn inspect_macos_bundle_location_from_path(exe: &std::path::Path) -> MacBundleInfo {
+    let exe_path = exe.to_string_lossy().into_owned();
+    let bundle_path = exe
+        .ancestors()
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
+        .map(|p| p.to_string_lossy().into_owned());
+    let check_path = bundle_path.as_deref().unwrap_or(exe_path.as_str());
+    let translocated = check_path.contains("/AppTranslocation/");
+    let in_dmg = check_path.starts_with("/Volumes/");
+    let home_applications_match = std::env::var_os("HOME")
+        .map(|h| {
+            let mut base = h.to_string_lossy().into_owned();
+            if !base.ends_with('/') {
+                base.push('/');
+            }
+            base.push_str("Applications/");
+            check_path.starts_with(&base)
+        })
+        .unwrap_or(false)
+        || check_path
+            .strip_prefix("/Users/")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(user, tail)| !user.is_empty() && tail.starts_with("Applications/"));
+    let in_applications = !translocated
+        && !in_dmg
+        && (check_path.starts_with("/Applications/") || home_applications_match);
+    let outside_applications = !in_applications;
+    MacBundleInfo {
+        exe_path,
+        bundle_path,
+        translocated,
+        in_dmg,
+        in_applications,
+        outside_applications,
+    }
+}
+
+fn inspect_macos_bundle_location() -> MacBundleInfo {
+    match std::env::current_exe() {
+        Ok(exe) => inspect_macos_bundle_location_from_path(&exe),
+        Err(_) => MacBundleInfo {
+            exe_path: String::new(),
+            bundle_path: None,
+            translocated: false,
+            in_dmg: false,
+            in_applications: false,
+            outside_applications: true,
+        },
+    }
+}
+
+fn collect_codesign_summary(target: &str) -> String {
+    let mut parts = Vec::new();
+    match Command::new("/usr/bin/codesign")
+        .args(["-dvvv", target])
+        .output()
+    {
+        Ok(out) => {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let mut authorities = 0usize;
+            for line in text.lines() {
+                let t = line.trim();
+                if t.starts_with("Identifier=")
+                    || t.starts_with("CDHash=")
+                    || t.starts_with("Signature=")
+                {
+                    parts.push(t.to_owned());
+                } else if t.starts_with("Authority=") && authorities < 2 {
+                    authorities += 1;
+                    parts.push(t.to_owned());
+                }
+            }
+            if !out.status.success() {
+                parts.push(format!("dvvv_exit={}", out.status));
+            }
+        }
+        Err(e) => {
+            parts.push(format!("dvvv_err={e}"));
+        }
+    }
+    match Command::new("/usr/bin/codesign")
+        .args(["-dr", "-", target])
+        .output()
+    {
+        Ok(out) => {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if let Some(line) = text.lines().find(|l| l.contains("designated =>")) {
+                parts.push(line.trim().to_owned());
+            } else if !out.status.success() {
+                parts.push(format!("dr_exit={}", out.status));
+            }
+        }
+        Err(e) => {
+            parts.push(format!("dr_err={e}"));
+        }
+    }
+    if parts.is_empty() {
+        "none".to_owned()
+    } else {
+        parts.join("; ")
+    }
+}
+
+fn build_macos_permission_hint(
+    info: &MacBundleInfo,
+    screen_ok: bool,
+    input_ok: bool,
+) -> Option<String> {
+    if screen_ok && input_ok {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if info.translocated {
+        parts.push("App Translocation detected: move KuKu Remote.app to /Applications and relaunch so macOS TCC permissions persist");
+    } else if info.in_dmg {
+        parts.push("Running directly from a mounted DMG (/Volumes): move KuKu Remote.app to /Applications and relaunch");
+    } else if info.outside_applications {
+        parts.push("Running outside /Applications: move KuKu Remote.app to /Applications so macOS TCC permissions remain bound to a stable bundle path");
+    }
+    if !screen_ok {
+        parts.push("grant Screen Recording in System Settings -> Privacy & Security -> Screen Recording");
+    }
+    if !input_ok {
+        parts.push("grant Accessibility in System Settings -> Privacy & Security -> Accessibility");
+    }
+    Some(parts.join("; "))
+}
+
+pub fn log_macos_tcc_boot_diagnostics() {
+    if cfg!(test) {
+        return;
+    }
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("kuku-macos-tcc-diag".into())
+            .spawn(|| {
+                let info = inspect_macos_bundle_location();
+                let (cg_preflight, ax_trusted) = core_capture_input_permissions();
+                let target = info.bundle_path.as_deref().unwrap_or(info.exe_path.as_str());
+                let cs_summary = if !target.is_empty() {
+                    collect_codesign_summary(target)
+                } else {
+                    "target=unknown".to_owned()
+                };
+                let bundle_disp = info.bundle_path.as_deref().unwrap_or("<none>");
+                let msg = format!(
+                    "exe={} bundle={} translocated={} in_dmg={} in_applications={} cg_preflight={} ax_trusted={} codesign=[{}]",
+                    info.exe_path,
+                    bundle_disp,
+                    info.translocated,
+                    info.in_dmg,
+                    info.in_applications,
+                    cg_preflight,
+                    ax_trusted,
+                    cs_summary
+                );
+                kuku_proto::record_diag(kuku_proto::DiagLevel::Info, "macos.tcc", &msg);
+                if (info.translocated || info.in_dmg || info.outside_applications)
+                    && (!cg_preflight || !ax_trusted)
+                {
+                    let warn_msg = format!(
+                        "TCC grant missing while running from non-standard location (translocated={} in_dmg={} outside_applications={} cg_preflight={} ax_trusted={} bundle={})",
+                        info.translocated,
+                        info.in_dmg,
+                        info.outside_applications,
+                        cg_preflight,
+                        ax_trusted,
+                        bundle_disp
+                    );
+                    kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "macos.tcc", &warn_msg);
+                }
+            });
+    });
+}
+
 pub fn permission_status() -> DesktopPermissionStatus {
     let (screen_capture_granted, input_control_granted) = core_capture_input_permissions();
+    let info = inspect_macos_bundle_location();
+    let permission_hint =
+        build_macos_permission_hint(&info, screen_capture_granted, input_control_granted);
     DesktopPermissionStatus {
         supported: true,
         platform: "macos".into(),
@@ -2243,12 +2958,100 @@ pub fn permission_status() -> DesktopPermissionStatus {
         firewall_ready: true,
         virtual_display_ready: true,
         session_type: None,
-        permission_hint: None,
+        permission_hint,
         capture_backend: None,
         input_backend: None,
         wayland_restore_token_saved: None,
         portal_session_active: None,
+        macos_bundle_path: info.bundle_path,
+        macos_app_translocated: info.translocated,
+        macos_outside_applications: info.outside_applications,
     }
+}
+
+fn resolve_macos_bundle_id() -> String {
+    let mut buf = [0u8; 256];
+    let n = unsafe {
+        kuku_macos_copy_bundle_identifier(
+            buf.as_mut_ptr() as *mut std::ffi::c_char,
+            buf.len(),
+        )
+    };
+    if n > 0 {
+        let len = (n as usize).min(buf.len().saturating_sub(1));
+        if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    if crate::ops::is_lite_edition() {
+        "com.kukuvm.remote.lite".to_owned()
+    } else {
+        "com.kukuvm.remote".to_owned()
+    }
+}
+
+pub fn reset_macos_tcc_permissions() -> Result<DesktopPermissionStatus, String> {
+    let bundle_id = resolve_macos_bundle_id();
+    let mut outcomes = Vec::new();
+    for service in ["ScreenCapture", "Accessibility"] {
+        match Command::new("/usr/bin/tccutil")
+            .args(["reset", service, &bundle_id])
+            .output()
+        {
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                let outcome = if out.status.success() {
+                    format!("{service}=ok")
+                } else {
+                    format!("{service}=err({}, {stderr})", out.status)
+                };
+                outcomes.push(outcome);
+            }
+            Err(e) => {
+                outcomes.push(format!("{service}=spawn_err({e})"));
+            }
+        }
+    }
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "macos.tcc",
+        &format!("tccutil reset {bundle_id}: {}", outcomes.join("; ")),
+    );
+
+    unsafe { kuku_macos_reset_permission_probe_state() };
+
+    let screen_ok = unsafe { kuku_macos_request_screen_capture() != 0 };
+    let ax_ok = unsafe { kuku_macos_prompt_accessibility() != 0 };
+
+    if !screen_ok {
+        let mut cmd = Command::new("open");
+        cmd.arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture");
+        spawn_reaped_macos_child(cmd);
+    }
+    if !ax_ok {
+        let mut cmd = Command::new("open");
+        cmd.arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
+        spawn_reaped_macos_child(cmd);
+    }
+
+    Ok(permission_status())
+}
+
+pub fn register_disconnect_hotkey(keycode: u32, mods: u32, cb: extern "C" fn()) -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    unsafe { kuku_macos_register_disconnect_hotkey(keycode, mods, cb) == 0 }
+}
+
+pub fn unregister_disconnect_hotkey() {
+    if cfg!(test) {
+        return;
+    }
+    unsafe { kuku_macos_unregister_disconnect_hotkey() };
 }
 
 pub fn request_screen_capture_tcc_once() {
@@ -2334,6 +3137,7 @@ pub fn request_permission(kind: &str) -> bool {
             }
             ok
         }
+        "macos_tcc_reset" => reset_macos_tcc_permissions().is_ok(),
         _ => false,
     }
 }
@@ -2890,9 +3694,28 @@ fn ensure_displays_awake_for_capture(preferred_did: u32) -> u32 {
     let mut ids = [0u32; 16];
     let mut count = 0u32;
     let st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    let active_probes: Vec<MacDisplayHealthProbe> = if st == 0 && count > 0 {
+        ids.iter()
+            .take(count as usize)
+            .map(|&d| probe_macos_display_health(d))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let preferred_unusable = preferred_did != 0
+        && active_probes
+            .iter()
+            .find(|p| p.display_id == preferred_did)
+            .is_some_and(|&p| is_macos_unusable_for_resolution_control(p));
+    let all_unusable = !active_probes.is_empty()
+        && active_probes
+            .iter()
+            .all(|&p| is_macos_unusable_for_resolution_control(p));
     let needs_wake = st != 0
         || count == 0
-        || (preferred_did != 0 && unsafe { CGDisplayIsAsleep(preferred_did) != 0 });
+        || (preferred_did != 0 && unsafe { CGDisplayIsAsleep(preferred_did) != 0 })
+        || preferred_unusable
+        || all_unusable;
     if !needs_wake {
         return if preferred_did != 0 {
             preferred_did
@@ -2925,40 +3748,47 @@ fn ensure_displays_awake_for_capture(preferred_did: u32) -> u32 {
     let final_st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
     if final_st == 0 && count > 0 {
         let active_slice = &ids[..count as usize];
-        if preferred_did != 0
-            && active_slice.contains(&preferred_did)
-            && unsafe { CGDisplayIsAsleep(preferred_did) == 0 }
-        {
+        let final_probes: Vec<MacDisplayHealthProbe> = active_slice
+            .iter()
+            .map(|&d| probe_macos_display_health(d))
+            .collect();
+        let is_usable = |did: u32| -> bool {
+            final_probes
+                .iter()
+                .find(|p| p.display_id == did)
+                .is_some_and(|&p| !is_macos_unusable_for_resolution_control(p))
+        };
+        if preferred_did != 0 && active_slice.contains(&preferred_did) && is_usable(preferred_did) {
             return preferred_did;
         }
         let main_id = unsafe { CGMainDisplayID() };
-        if main_id != 0
-            && active_slice.contains(&main_id)
-            && unsafe { CGDisplayIsAsleep(main_id) == 0 }
-        {
+        if main_id != 0 && active_slice.contains(&main_id) && is_usable(main_id) {
             return main_id;
         }
-        if let Some(&awake_did) = active_slice
+        if let Some(usable) = final_probes
             .iter()
-            .find(|&&d| unsafe { CGDisplayIsAsleep(d) == 0 })
+            .find(|&&p| !is_macos_unusable_for_resolution_control(p))
         {
-            return awake_did;
+            return usable.display_id;
         }
-        return active_slice[0];
     }
 
-    // Only fall back to headless virtual display if still 0 active displays after wake timeout.
+    // Fall back to headless virtual display if no usable awake display exists (either 0 active
+    // displays, all asleep, or only synthetic single-mode 1920x1080 headless fallback).
     if ensure_headless_virtual_display_inner(true) {
+        let auto_did = MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
+        if auto_did != 0 {
+            return auto_did;
+        }
         count = 0;
         if unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) } == 0
             && count > 0
         {
             return ids[0];
         }
-        let auto_did = MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
-        if auto_did != 0 {
-            return auto_did;
-        }
+    }
+    if final_st == 0 && count > 0 {
+        return ids[0];
     }
     if preferred_did != 0 {
         preferred_did
@@ -3622,6 +4452,37 @@ fn decode_macos_cg_wheel_phases(phase_flags: u8) -> (i64, i64) {
         _ => 0,
     };
     (cg_scroll_phase, cg_momentum_phase)
+}
+
+/// Returns the CoreGraphics event tap for synthetic remote scroll wheel events.
+/// Uses `kCGSessionEventTap` (1) instead of `kCGHIDEventTap` (0) so HID-level scroll
+/// smoothers/interceptors (`Mos`, `LinearMouse`, `SmoothScroll`) do not intercept and
+/// swallow already-quantized remote scroll events.
+const fn macos_scroll_wheel_event_tap() -> u32 {
+    K_CG_SESSION_EVENT_TAP
+}
+
+/// Computes a non-zero signed line delta for `kCGScrollWheelEventDeltaAxis1/2` when posting
+/// non-continuous (`is_continuous == false`) scroll events:
+/// - `K_CG_SCROLL_UNIT_LINE`: `raw_delta` is already expressed in lines.
+/// - `K_CG_SCROLL_UNIT_PIXEL`: CoreGraphics truncates `raw_delta / 10` toward zero, which turns
+///   micro-deltas (`|raw_delta| < 10`, e.g. Mos/SmoothScroll or small unphased deltas) into `0`.
+///   Round `raw_delta / 10.0` and clamp any non-zero input to at least `±1`.
+fn compute_macos_discrete_scroll_line_delta(unit: u32, raw_delta: i32) -> i64 {
+    if raw_delta == 0 {
+        return 0;
+    }
+    if unit == K_CG_SCROLL_UNIT_LINE {
+        return i64::from(raw_delta);
+    }
+    let lines = (f64::from(raw_delta) / 10.0).round() as i64;
+    if lines != 0 {
+        lines
+    } else if raw_delta > 0 {
+        1
+    } else {
+        -1
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -4364,17 +5225,37 @@ pub fn dispatch_input(
                                 K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_2,
                                 params.fixed_dx,
                             );
-                        } else if params.unit == K_CG_SCROLL_UNIT_PIXEL {
-                            CGEventSetDoubleValueField(
-                                ev,
-                                K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_1,
-                                params.fixed_dy,
-                            );
-                            CGEventSetDoubleValueField(
-                                ev,
-                                K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_2,
-                                params.fixed_dx,
-                            );
+                        } else {
+                            if params.unit == K_CG_SCROLL_UNIT_PIXEL {
+                                CGEventSetDoubleValueField(
+                                    ev,
+                                    K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_1,
+                                    params.fixed_dy,
+                                );
+                                CGEventSetDoubleValueField(
+                                    ev,
+                                    K_CG_SCROLL_WHEEL_EVENT_FIXED_PT_DELTA_AXIS_2,
+                                    params.fixed_dx,
+                                );
+                            }
+                            let line_dy =
+                                compute_macos_discrete_scroll_line_delta(params.unit, params.wy);
+                            let line_dx =
+                                compute_macos_discrete_scroll_line_delta(params.unit, params.wx);
+                            if line_dy != 0 {
+                                CGEventSetIntegerValueField(
+                                    ev,
+                                    K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_1,
+                                    line_dy,
+                                );
+                            }
+                            if line_dx != 0 {
+                                CGEventSetIntegerValueField(
+                                    ev,
+                                    K_CG_SCROLL_WHEEL_EVENT_DELTA_AXIS_2,
+                                    line_dx,
+                                );
+                            }
                         }
                         if cg_scroll_phase != 0 {
                             CGEventSetIntegerValueField(
@@ -4391,7 +5272,7 @@ pub fn dispatch_input(
                             );
                         }
                         CGEventSetFlags(ev, flags);
-                        CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                        CGEventPost(macos_scroll_wheel_event_tap(), ev);
                         CFRelease(ev.cast());
                     }
                 }
@@ -5713,6 +6594,64 @@ mod macos_host_tests {
     }
 
     #[test]
+    fn macos_scroll_uses_session_tap_and_nonzero_discrete_line_deltas() {
+        // Remote scroll events must target kCGSessionEventTap (1) to bypass HID-level smoothers
+        // like Mos / LinearMouse / SmoothScroll that otherwise swallow synthetic wheel events.
+        assert_eq!(macos_scroll_wheel_event_tap(), K_CG_SESSION_EVENT_TAP);
+        assert_eq!(macos_scroll_wheel_event_tap(), 1);
+
+        // Zero stays zero.
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_PIXEL, 0),
+            0
+        );
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_LINE, 0),
+            0
+        );
+
+        // Mos/SmoothScroll micro-deltas (`|wy| < 10` in pixel units) must never collapse to 0.
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_PIXEL, -1),
+            -1
+        );
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_PIXEL, -5),
+            -1
+        );
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_PIXEL, -9),
+            -1
+        );
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_PIXEL, 1),
+            1
+        );
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_PIXEL, 4),
+            1
+        );
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_PIXEL, -37),
+            -4
+        );
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_PIXEL, 25),
+            3
+        );
+
+        // Line-unit deltas pass through unchanged.
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_LINE, -3),
+            -3
+        );
+        assert_eq!(
+            compute_macos_discrete_scroll_line_delta(K_CG_SCROLL_UNIT_LINE, 2),
+            2
+        );
+    }
+
+    #[test]
     fn macos_cursor_shape_query_and_scroll_dispatch_succeed_cleanly() {
         let sync = current_cursor_shape();
         if sync.shape == CursorShapeKind::Hidden {
@@ -6369,6 +7308,194 @@ mod macos_host_tests {
             compute_virtual_display_initial_dims(3840, 2160, false, None),
             (3840, 2160, 3840, 2160, false)
         );
+    }
+
+    #[test]
+    fn macos_headless_fallback_detection_distinguishes_monitor_off_from_real_displays() {
+        let real_ext = MacDisplayHealthProbe {
+            display_id: 2,
+            is_kuku_virtual: false,
+            is_builtin: false,
+            is_asleep: false,
+            vendor_id: 0x4d79,
+            screen_mm_w: 602,
+            screen_mm_h: 330,
+            cur_width: 2560,
+            cur_height: 1440,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 15,
+        };
+        assert!(!is_macos_synthetic_headless_fallback(real_ext));
+        assert!(!should_spawn_macos_headless_display(&[real_ext], false));
+
+        // Built-in MacBook display even with 1 mode is never treated as a synthetic headless fallback.
+        let builtin_single = MacDisplayHealthProbe {
+            display_id: 1,
+            is_kuku_virtual: false,
+            is_builtin: true,
+            is_asleep: false,
+            vendor_id: K_MAC_VENDOR_APPLE,
+            screen_mm_w: 300,
+            screen_mm_h: 200,
+            cur_width: 1920,
+            cur_height: 1080,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 1,
+        };
+        assert!(!is_macos_synthetic_headless_fallback(builtin_single));
+        assert!(!should_spawn_macos_headless_display(
+            &[builtin_single],
+            false
+        ));
+
+        // KuKu virtual display even with 1 mode is never a fallback and prevents duplicate spawning.
+        let kuku_virt = MacDisplayHealthProbe {
+            display_id: 99,
+            is_kuku_virtual: true,
+            is_builtin: false,
+            is_asleep: false,
+            vendor_id: 0x4b55,
+            screen_mm_w: 600,
+            screen_mm_h: 338,
+            cur_width: 1920,
+            cur_height: 1080,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 1,
+        };
+        assert!(!is_macos_synthetic_headless_fallback(kuku_virt));
+        assert!(!should_spawn_macos_headless_display(&[kuku_virt], true));
+
+        // Apple Silicon headless 1920x1080 single-mode fallback (unknown vendor or cached vendor).
+        let fallback_unkn = MacDisplayHealthProbe {
+            display_id: 3,
+            is_kuku_virtual: false,
+            is_builtin: false,
+            is_asleep: false,
+            vendor_id: K_MAC_VENDOR_UNKNOWN,
+            screen_mm_w: 0,
+            screen_mm_h: 0,
+            cur_width: 1920,
+            cur_height: 1080,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 1,
+        };
+        let fallback_cached_vendor = MacDisplayHealthProbe {
+            vendor_id: 0x4d79,
+            screen_mm_w: 600,
+            screen_mm_h: 338,
+            ..fallback_unkn
+        };
+        assert!(is_macos_synthetic_headless_fallback(fallback_unkn));
+        assert!(is_macos_synthetic_headless_fallback(fallback_cached_vendor));
+        assert!(should_spawn_macos_headless_display(&[fallback_unkn], false));
+        assert!(should_spawn_macos_headless_display(
+            &[fallback_cached_vendor],
+            false
+        ));
+
+        // Powered-off monitor with zero usable modes.
+        let zero_modes = MacDisplayHealthProbe {
+            display_id: 4,
+            is_kuku_virtual: false,
+            is_builtin: false,
+            is_asleep: false,
+            vendor_id: 0x4d79,
+            screen_mm_w: 602,
+            screen_mm_h: 330,
+            cur_width: 2560,
+            cur_height: 1440,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 0,
+        };
+        assert!(is_macos_synthetic_headless_fallback(zero_modes));
+        assert!(should_spawn_macos_headless_display(&[zero_modes], false));
+
+        // Asleep multi-mode physical monitor: don't spawn on passive idle probe, DO take over on active request.
+        let asleep_real = MacDisplayHealthProbe {
+            is_asleep: true,
+            ..real_ext
+        };
+        assert!(!is_macos_synthetic_headless_fallback(asleep_real));
+        assert!(!should_spawn_macos_headless_display(&[asleep_real], false));
+        assert!(should_spawn_macos_headless_display(&[asleep_real], true));
+        assert!(should_spawn_macos_headless_display(&[], false));
+    }
+
+    #[test]
+    fn macos_headless_takeover_filter_hides_dead_fallback_but_keeps_real_awake_monitor() {
+        let fallback_1920 = MacDisplayHealthProbe {
+            display_id: 3,
+            is_kuku_virtual: false,
+            is_builtin: false,
+            is_asleep: false,
+            vendor_id: K_MAC_VENDOR_UNKNOWN,
+            screen_mm_w: 0,
+            screen_mm_h: 0,
+            cur_width: 1920,
+            cur_height: 1080,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 1,
+        };
+        let real_awake_2k = MacDisplayHealthProbe {
+            display_id: 2,
+            is_kuku_virtual: false,
+            is_builtin: false,
+            is_asleep: false,
+            vendor_id: 0x4d79,
+            screen_mm_w: 602,
+            screen_mm_h: 330,
+            cur_width: 2560,
+            cur_height: 1440,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 15,
+        };
+        let auto_headless = MacDisplayHealthProbe {
+            display_id: 99,
+            is_kuku_virtual: true,
+            is_builtin: false,
+            is_asleep: false,
+            vendor_id: 0x4b55,
+            screen_mm_w: 600,
+            screen_mm_h: 338,
+            cur_width: 1920,
+            cur_height: 1080,
+            cur_is_hidpi: false,
+            usable_unique_res_count: 8,
+        };
+
+        assert_eq!(
+            filter_displays_during_headless_takeover(&[fallback_1920, auto_headless], 99),
+            vec![99]
+        );
+        assert_eq!(
+            filter_displays_during_headless_takeover(&[real_awake_2k, auto_headless], 99),
+            vec![2, 99]
+        );
+        assert_eq!(
+            filter_displays_during_headless_takeover(&[fallback_1920], 0),
+            vec![3]
+        );
+    }
+
+    #[test]
+    fn macos_virtual_display_preset_merge_exposes_full_catalog_within_max_bounds() {
+        let mut caps_4k = std::collections::HashMap::new();
+        caps_4k.insert((1920, 1080), (false, true));
+        merge_virtual_display_preset_modes(&mut caps_4k, 3840, 2160);
+        assert_eq!(caps_4k.get(&(3840, 2160)), Some(&(false, true)));
+        assert_eq!(caps_4k.get(&(2560, 1440)), Some(&(false, true)));
+        assert_eq!(caps_4k.get(&(1920, 1080)), Some(&(true, true)));
+        assert_eq!(caps_4k.get(&(1600, 900)), Some(&(true, true)));
+        assert_eq!(caps_4k.get(&(1440, 900)), Some(&(true, true)));
+        assert_eq!(caps_4k.get(&(1280, 720)), Some(&(true, true)));
+
+        let mut caps_2k = std::collections::HashMap::new();
+        caps_2k.insert((1920, 1080), (false, true));
+        merge_virtual_display_preset_modes(&mut caps_2k, 2560, 1440);
+        assert!(!caps_2k.contains_key(&(3840, 2160)));
+        assert!(!caps_2k.contains_key(&(2560, 1600)));
+        assert_eq!(caps_2k.get(&(2560, 1440)), Some(&(false, true)));
+        assert_eq!(caps_2k.get(&(1280, 720)), Some(&(true, true)));
     }
 
     #[test]

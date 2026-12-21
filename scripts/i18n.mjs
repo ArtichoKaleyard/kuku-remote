@@ -4,7 +4,7 @@
  *
  * Usage:
  *   node scripts/i18n.mjs check
- *   node scripts/i18n.mjs init <bcp47> [--name "Japanese"] [--native "日本語"] [--android "ja-JP"] [--dir ltr|rtl] [--fallback en-US]
+ *   node scripts/i18n.mjs init <bcp47> [--name "Japanese"] [--native "日本語"] [--android "ja-JP"] [--dir ltr|rtl] [--fallback en]
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -15,7 +15,19 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const APP_DIR = path.resolve(SCRIPT_DIR, "..");
 const SRC_DIR = path.join(APP_DIR, "src");
 const LOCALES_DIR = path.join(SRC_DIR, "i18n", "locales");
-const MASTER_CODE = "en-US";
+const MASTER_CODE = "en";
+const REQUIRED_LOCALES = [
+  "en",
+  "zh-CN",
+  "ja",
+  "es",
+  "de",
+  "pt-BR",
+  "ru",
+  "ko",
+  "zh-TW",
+  "fr",
+];
 const CJK_RE = /[\u4e00-\u9fff]/;
 
 function flatten(obj, prefix = "") {
@@ -64,6 +76,12 @@ function runCheck() {
   if (!files.includes(`${MASTER_CODE}.json`)) {
     console.error(`Missing master template ${MASTER_CODE}.json in ${LOCALES_DIR}`);
     process.exit(1);
+  }
+  for (const requiredCode of REQUIRED_LOCALES) {
+    if (!files.includes(`${requiredCode}.json`)) {
+      console.error(`Missing required locale ${requiredCode}.json in ${LOCALES_DIR}`);
+      process.exit(1);
+    }
   }
 
   const master = JSON.parse(
@@ -173,7 +191,7 @@ function runInit(args) {
   const code = (args[0] || "").trim();
   if (!code || !/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$/.test(code)) {
     console.error(
-      "Usage: node scripts/i18n.mjs init <bcp47-code> [--name \"Japanese\"] [--native \"日本語\"] [--android \"ja-JP\"] [--dir ltr|rtl] [--fallback en-US]"
+      "Usage: node scripts/i18n.mjs init <bcp47-code> [--name \"Japanese\"] [--native \"日本語\"] [--android \"ja-JP\"] [--dir ltr|rtl] [--fallback en]"
     );
     process.exit(1);
   }

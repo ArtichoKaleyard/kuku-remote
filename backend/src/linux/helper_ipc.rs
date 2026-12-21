@@ -1100,8 +1100,17 @@ pub fn is_helper_connected_or_available() -> bool {
 #[cfg(target_os = "linux")]
 pub fn helper_yield_prelogin_host_detailed() -> (bool, bool) {
     with_control_helper_client(|conn| {
-        write_exact_frame(&mut conn.stream, OP_YIELD_PRELOGIN_HOST, b"{}")?;
-        let (_, payload) = read_exact_frame(&mut conn.stream)?;
+        // Server waits up to 1500ms for the pre-login host loop to finish yielding;
+        // raise read_timeout strictly above that bound so we don't time out mid-handoff.
+        let _ = conn
+            .stream
+            .set_read_timeout(Some(Duration::from_millis(3500)));
+        let io_res = write_exact_frame(&mut conn.stream, OP_YIELD_PRELOGIN_HOST, b"{}")
+            .and_then(|_| read_exact_frame(&mut conn.stream));
+        let _ = conn
+            .stream
+            .set_read_timeout(Some(Duration::from_millis(1500)));
+        let (_, payload) = io_res?;
         let resp: BoolResp = serde_json::from_slice(&payload).map_err(|e| e.to_string())?;
         Ok((
             resp.ok,

@@ -2098,7 +2098,7 @@ async function tryInvokeCloudCommand<T>(
           method: "POST",
           body: JSON.stringify({
             email: String(args.email ?? "").trim(),
-            locale: String(args.locale ?? "zh-CN"),
+            locale: String(args.locale ?? "en"),
           }),
         }
       );

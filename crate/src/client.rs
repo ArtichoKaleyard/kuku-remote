@@ -2776,12 +2776,13 @@ fn should_demote_udp_on_post_activation_drought(
         && last_frag_ms >= act_ms.max(sub_ms)
         && now_ms.saturating_sub(last_frag_ms) <= 1_200
         && last_frag_ms.saturating_sub(last_v_ms) >= 1_000;
+    let req_age_ms = now_ms.saturating_sub(last_req_ms);
     let active_silence = last_v_ms > 0
         && last_v_ms >= act_ms.max(sub_ms)
         && now_ms.saturating_sub(last_v_ms) >= 3_000
         && last_req_ms > last_v_ms
         && last_req_ms >= act_ms.max(sub_ms)
-        && now_ms.saturating_sub(last_req_ms) <= 4_000;
+        && (1_500..=4_000).contains(&req_age_ms);
     frag_drought || active_silence
 }
 
@@ -12178,6 +12179,14 @@ mod tests {
         ));
         assert!(should_demote_udp_on_post_activation_drought(
             4_100, 500, 500, 1_000, 1_000, 2_200, 0
+        ));
+        // Fresh input/PLI (`now - last_req < 1500ms`) on an otherwise static desktop must NOT
+        // trigger spurious `active_silence` UDP->TCP demotion (regression for fb_17b474b3).
+        assert!(!should_demote_udp_on_post_activation_drought(
+            6_280, 500, 500, 2_338, 2_240, 6_200, 0
+        ));
+        assert!(should_demote_udp_on_post_activation_drought(
+            7_800, 500, 500, 2_338, 2_240, 6_200, 0
         ));
         // Once host moves video onto the reliable stream (`last_tcp_v_ms > last_v_ms` and recent),
         // client must NOT trigger spurious `active_silence` drought or loss-hint PLIs!

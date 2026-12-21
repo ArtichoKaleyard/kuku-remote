@@ -1006,16 +1006,21 @@ async fn update_account_profile_inner(
         };
         let profile = CloudClient::new(&url).update_profile(&tok, &req).await?;
         let mut updated = state.account.read().map(|g| g.clone()).unwrap_or_default();
-        updated.display_name = Some(profile.display_name);
-        updated.avatar = Some(profile.avatar).filter(|s| !s.is_empty());
+        updated.display_name = Some(profile.display_name.clone());
+        updated.avatar = Some(profile.avatar.clone()).filter(|s| !s.is_empty());
         if let Some(cp) = profile.client_prefs_json.or(client_prefs_json) {
             updated.client_prefs_json = if cp.trim().is_empty() { None } else { Some(cp) };
         }
         if let Ok(mut g) = state.account.write() {
             *g = updated.clone();
         }
+        state.cloud.record_local_profile_update(
+            &profile.display_name,
+            &profile.avatar,
+            updated.client_prefs_json.as_deref(),
+        );
         persist_account_respecting_trust_mode(&state.data_dir, &updated);
-        return Ok(updated);
+        return Ok(kuku_remote_backend::ops::get_account_session(&state));
     }
     let mut updated = state.account.read().map(|g| g.clone()).unwrap_or_default();
     if let Some(name) = display_name
@@ -1108,7 +1113,7 @@ pub async fn request_cloud_password_reset(
         })
         .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
     let res = CloudClient::new(&base_url)
-        .request_password_reset(&email, locale.as_deref().unwrap_or("zh-CN"))
+        .request_password_reset(&email, locale.as_deref().unwrap_or("en"))
         .await?;
     Ok(res.cooldown_secs)
 }

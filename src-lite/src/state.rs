@@ -39,18 +39,131 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::remote_session::ActiveRemoteSession;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Lang {
-    Zh,
     En,
+    ZhCn,
+    Ja,
+    Es,
+    De,
+    PtBr,
+    Ru,
+    Ko,
+    ZhTw,
+    Fr,
 }
 
 impl Lang {
-    pub fn pick<'a>(self, zh: &'a str, en: &'a str) -> &'a str {
+    pub const ALL: [Lang; 10] = [
+        Lang::En,
+        Lang::ZhCn,
+        Lang::ZhTw,
+        Lang::Ja,
+        Lang::Es,
+        Lang::De,
+        Lang::PtBr,
+        Lang::Ru,
+        Lang::Ko,
+        Lang::Fr,
+    ];
+
+    pub const fn code(self) -> &'static str {
         match self {
-            Lang::Zh => zh,
-            Lang::En => en,
+            Lang::En => "en",
+            Lang::ZhCn => "zh-CN",
+            Lang::Ja => "ja",
+            Lang::Es => "es",
+            Lang::De => "de",
+            Lang::PtBr => "pt-BR",
+            Lang::Ru => "ru",
+            Lang::Ko => "ko",
+            Lang::ZhTw => "zh-TW",
+            Lang::Fr => "fr",
         }
+    }
+
+    pub const fn native_name(self) -> &'static str {
+        match self {
+            Lang::En => "English",
+            Lang::ZhCn => "简体中文",
+            Lang::Ja => "日本語",
+            Lang::Es => "Español",
+            Lang::De => "Deutsch",
+            Lang::PtBr => "Português (Brasil)",
+            Lang::Ru => "Русский",
+            Lang::Ko => "한국어",
+            Lang::ZhTw => "繁體中文",
+            Lang::Fr => "Français",
+        }
+    }
+
+    pub const fn cjk_tag(self) -> &'static str {
+        match self {
+            Lang::ZhCn => "zh-CN",
+            Lang::ZhTw => "zh-TW",
+            Lang::Ja => "ja",
+            Lang::Ko => "ko",
+            Lang::En | Lang::Es | Lang::De | Lang::PtBr | Lang::Ru | Lang::Fr => "en",
+        }
+    }
+
+    /// Normalizes a BCP-47 / POSIX locale tag into one of the 10 canonical languages.
+    /// Any unsupported, empty, or unknown tag strictly falls back to `Lang::En`.
+    pub fn from_tag(raw: Option<&str>) -> Lang {
+        let Some(raw) = raw else {
+            return Lang::En;
+        };
+        let base = raw.trim().split(['.', '@']).next().unwrap_or_default();
+        if base.is_empty() {
+            return Lang::En;
+        }
+        let norm = base.replace('_', "-").to_ascii_lowercase();
+        if norm == "zh-tw"
+            || norm.starts_with("zh-tw-")
+            || norm == "zh-hk"
+            || norm.starts_with("zh-hk-")
+            || norm == "zh-mo"
+            || norm.starts_with("zh-mo-")
+            || norm == "zh-hant"
+            || norm.starts_with("zh-hant-")
+        {
+            Lang::ZhTw
+        } else if norm == "zh"
+            || norm == "cn"
+            || norm == "zh-cn"
+            || norm.starts_with("zh-cn-")
+            || norm == "zh-sg"
+            || norm.starts_with("zh-sg-")
+            || norm == "zh-hans"
+            || norm.starts_with("zh-hans-")
+        {
+            Lang::ZhCn
+        } else if norm == "ja" || norm.starts_with("ja-") {
+            Lang::Ja
+        } else if norm == "es" || norm.starts_with("es-") {
+            Lang::Es
+        } else if norm == "de" || norm.starts_with("de-") {
+            Lang::De
+        } else if norm == "pt" || norm.starts_with("pt-") {
+            Lang::PtBr
+        } else if norm == "ru" || norm.starts_with("ru-") {
+            Lang::Ru
+        } else if norm == "ko" || norm.starts_with("ko-") {
+            Lang::Ko
+        } else if norm == "fr" || norm.starts_with("fr-") {
+            Lang::Fr
+        } else {
+            // `en`, `en-*`, and any unsupported/unknown tag strictly fall back to `Lang::En`.
+            Lang::En
+        }
+    }
+
+    pub fn cpui_locale(self) -> cpui::Locale {
+        cpui::Locale::for_language(self.cjk_tag()).unwrap_or_else(cpui::Locale::en)
+    }
+
+    pub fn pick<'a>(self, zh: &'a str, en: &'a str) -> &'a str {
+        crate::i18n::lookup(self, zh, en)
     }
 }
 
@@ -189,6 +302,7 @@ pub struct PendingToast {
 pub enum LiteMsg {
     RefreshAll,
     HostStatus(Result<AgentHostStatusView, String>),
+    BootHostRestoreDone(AgentHostStatusView),
     AccountUpdated(Result<AccountSessionView, String>),
     #[cfg(feature = "cloud")]
     SessionSignedOutRemotely(AccountSessionView),
@@ -750,10 +864,11 @@ impl LiteAppState {
         let account = ops::get_account_session(&backend);
         let ui_prefs = ops::get_ui_preferences(&backend);
         let dark_mode = ui_prefs.theme.as_deref() != Some("light");
-        let lang = match ui_prefs.language.as_deref() {
-            Some("en") | Some("en-US") => Lang::En,
-            _ => Lang::Zh,
-        };
+        let lang = ui_prefs
+            .language
+            .as_deref()
+            .map(|s| Lang::from_tag(Some(s)))
+            .unwrap_or_else(crate::i18n::detect_os_locale);
         let self_hosted_relays = ops::list_self_hosted_relays(&backend);
         let private_cloud = ops::get_private_cloud_config(&backend);
         let proxy_settings = ops::get_network_proxy_settings(&backend);
@@ -1992,7 +2107,7 @@ pub fn localize_lite_error(lang: Lang, raw: &str) -> String {
     }
     let low = trimmed.to_ascii_lowercase();
 
-    if lang == Lang::En {
+    if lang != Lang::ZhCn {
         return match trimmed {
             s if s.contains("二维码已过期") => "QR code expired; please refresh on desktop.".to_owned(),
             s if s.contains("当前密码不正确") => "Current password is incorrect.".to_owned(),
@@ -2230,7 +2345,7 @@ mod tests {
         #[cfg(feature = "cloud")]
         {
             assert_eq!(
-                format_active_relay_summary(Lang::Zh, "", "", &relays, &official),
+                format_active_relay_summary(Lang::ZhCn, "", "", &relays, &official),
                 "官方中继 · 自动选优"
             );
             assert_eq!(
@@ -2241,7 +2356,7 @@ mod tests {
         #[cfg(not(feature = "cloud"))]
         {
             assert_eq!(
-                format_active_relay_summary(Lang::Zh, "", "", &relays, &official),
+                format_active_relay_summary(Lang::ZhCn, "", "", &relays, &official),
                 "自动（自建中继 / 直连）"
             );
             assert_eq!(
@@ -2250,7 +2365,7 @@ mod tests {
             );
         }
         assert_eq!(
-            format_active_relay_summary(Lang::Zh, "sh-1", "hk-1", &relays, &official),
+            format_active_relay_summary(Lang::ZhCn, "sh-1", "hk-1", &relays, &official),
             "自建中继: OfficeRelay"
         );
     }
@@ -2258,18 +2373,18 @@ mod tests {
     #[cfg(feature = "cloud")]
     #[test]
     fn qr_status_label_localizes_all_known_states() {
-        assert_eq!(qr_status_label(Lang::Zh, "pending"), "等待扫码");
+        assert_eq!(qr_status_label(Lang::ZhCn, "pending"), "等待扫码");
         assert_eq!(qr_status_label(Lang::En, "pending"), "Waiting for scan");
-        assert_eq!(qr_status_label(Lang::Zh, "scanned"), "已扫码，请在手机端确认");
+        assert_eq!(qr_status_label(Lang::ZhCn, "scanned"), "已扫码，请在手机端确认");
         assert_eq!(
             qr_status_label(Lang::En, "scanned"),
             "Scanned, confirm on mobile"
         );
-        assert_eq!(qr_status_label(Lang::Zh, "confirmed"), "已确认登录");
+        assert_eq!(qr_status_label(Lang::ZhCn, "confirmed"), "已确认登录");
         assert_eq!(qr_status_label(Lang::En, "confirmed"), "Confirmed");
-        assert_eq!(qr_status_label(Lang::Zh, "expired"), "已过期，请刷新二维码");
+        assert_eq!(qr_status_label(Lang::ZhCn, "expired"), "已过期，请刷新二维码");
         assert_eq!(qr_status_label(Lang::En, "expired"), "Expired");
-        assert_eq!(qr_status_label(Lang::Zh, "cancelled"), "已取消");
+        assert_eq!(qr_status_label(Lang::ZhCn, "cancelled"), "已取消");
         assert_eq!(qr_status_label(Lang::En, "canceled"), "Cancelled");
     }
 
@@ -2306,27 +2421,27 @@ mod tests {
     #[test]
     fn localize_lite_error_translates_common_cloud_and_network_errors() {
         assert_eq!(
-            localize_lite_error(Lang::Zh, "invalid email or password"),
+            localize_lite_error(Lang::ZhCn, "invalid email or password"),
             "邮箱或密码错误，请核对后重试"
         );
         assert_eq!(
-            localize_lite_error(Lang::Zh, "HTTP 401 Unauthorized: token expired"),
+            localize_lite_error(Lang::ZhCn, "HTTP 401 Unauthorized: token expired"),
             "登录凭证已过期或失效，请重新登录"
         );
         assert_eq!(
-            localize_lite_error(Lang::Zh, "error sending request for url (https://api.kukuvm.com)"),
+            localize_lite_error(Lang::ZhCn, "error sending request for url (https://api.kukuvm.com)"),
             "网络请求失败，请检查网络连接或代理配置"
         );
         assert_eq!(
-            localize_lite_error(Lang::Zh, "tcp connect: connection refused"),
+            localize_lite_error(Lang::ZhCn, "tcp connect: connection refused"),
             "连接被拒绝，请检查目标主机或服务端口是否可达"
         );
         assert_eq!(
-            localize_lite_error(Lang::Zh, "REMOTE_RPC_TIMED_OUT: handshake timed out"),
+            localize_lite_error(Lang::ZhCn, "REMOTE_RPC_TIMED_OUT: handshake timed out"),
             "连接或请求超时，请检查网络状况后重试"
         );
         assert_eq!(
-            localize_lite_error(Lang::Zh, "account is banned by administrator"),
+            localize_lite_error(Lang::ZhCn, "account is banned by administrator"),
             "当前账号已被禁用或受限，请联系管理员"
         );
         assert_eq!(
@@ -2335,6 +2450,10 @@ mod tests {
         );
         assert_eq!(
             localize_lite_error(Lang::En, "当前密码不正确"),
+            "Current password is incorrect."
+        );
+        assert_eq!(
+            localize_lite_error(Lang::Ja, "当前密码不正确"),
             "Current password is incorrect."
         );
     }

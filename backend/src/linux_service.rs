@@ -496,6 +496,7 @@ fn ensure_linux_prelogin_yield_keeper_with_initial(initial_yielded: bool) {
                     if !yielded_on_conn {
                         if super::linux::helper_ipc::helper_yield_prelogin_host() {
                             yielded_on_conn = true;
+                            crate::desktop_host::platform::invalidate_linux_capture_caches();
                         }
                     } else if !super::linux::helper_ipc::is_helper_connected_or_available() {
                         yielded_on_conn = false;
@@ -526,6 +527,9 @@ pub fn notify_prelogin_service_user_gui_ready(_user_data_dir: &Path) -> bool {
     {
         let (ipc_ok, prelogin_was_active) =
             super::linux::helper_ipc::helper_yield_prelogin_host_detailed();
+        if !ipc_ok {
+            crate::linux::helper_ipc::invalidate_helper_avail_cache();
+        }
         crate::desktop_host::platform::invalidate_linux_capture_caches();
         ensure_linux_prelogin_yield_keeper_with_initial(ipc_ok);
         return prelogin_was_active;

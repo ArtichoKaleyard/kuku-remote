@@ -118,26 +118,98 @@ fn format_last_seen_ago(last_seen_ms: u64, lang: Lang) -> String {
         lang.pick("刚刚离线", "Just went offline").to_owned()
     } else if elapsed_sec < 3600 {
         let m = elapsed_sec / 60;
-        if lang == Lang::Zh {
+        if lang == Lang::ZhCn {
             format!("{m} 分钟前在线")
         } else {
             format!("{m}m ago")
         }
     } else if elapsed_sec < 86_400 {
         let h = elapsed_sec / 3600;
-        if lang == Lang::Zh {
+        if lang == Lang::ZhCn {
             format!("{h} 小时前在线")
         } else {
             format!("{h}h ago")
         }
     } else {
         let d = elapsed_sec / 86_400;
-        if lang == Lang::Zh {
+        if lang == Lang::ZhCn {
             format!("{d} 天前在线")
         } else {
             format!("{d}d ago")
         }
     }
+}
+
+fn is_active_remote_device(state: &LiteAppState, device_id: &str) -> bool {
+    !device_id.is_empty()
+        && state
+            .active_remote
+            .as_ref()
+            .is_some_and(|s| s.host_id == device_id)
+}
+
+fn extract_bookmark_peer_code(bm: &SavedHostBookmark) -> Option<String> {
+    if let Some(code) = bm
+        .peer_code
+        .as_deref()
+        .map(kuku_proto::normalize_peer_code)
+        .filter(|c| !c.is_empty())
+    {
+        return Some(code);
+    }
+    if let Some(raw) = bm.host_id.strip_prefix("peer:") {
+        let code = kuku_proto::normalize_peer_code(raw);
+        if !code.is_empty() {
+            return Some(code);
+        }
+    }
+    if let Some(raw) = bm.host_id.strip_prefix("peer-") {
+        let code = kuku_proto::normalize_peer_code(raw);
+        if !code.is_empty() {
+            return Some(code);
+        }
+    }
+    if let Some(raw) = bm.addr.strip_prefix("peer:") {
+        let raw = raw.trim();
+        let code = if remote_session::is_kcremote_host_id(raw) {
+            kuku_proto::derive_peer_code(raw)
+        } else {
+            kuku_proto::normalize_peer_code(raw)
+        };
+        if !code.is_empty() {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn normalize_bookmark_addr(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower
+        .strip_prefix("udp://")
+        .or_else(|| lower.strip_prefix("tcp://"))
+        .unwrap_or(&lower)
+        .trim()
+        .to_owned()
+}
+
+fn is_active_remote_bookmark(state: &LiteAppState, bm: &SavedHostBookmark) -> bool {
+    let Some(s) = state.active_remote.as_ref() else {
+        return false;
+    };
+    if is_active_remote_device(state, &bm.host_id) {
+        return true;
+    }
+    if let Some(bm_code) = extract_bookmark_peer_code(bm) {
+        let active_code = kuku_proto::derive_peer_code(&s.host_id);
+        if !active_code.is_empty() && bm_code == active_code {
+            return true;
+        }
+    }
+    let bm_addr = normalize_bookmark_addr(&bm.addr);
+    let active_addr = normalize_bookmark_addr(&s.addr);
+    !bm_addr.is_empty() && !active_addr.is_empty() && bm_addr == active_addr
 }
 
 #[cfg(feature = "cloud")]
@@ -298,22 +370,37 @@ pub fn render_mesh_device_row(
 
                     let row_key = format!("mesh:{}", node.device_id);
                     let row_connecting = state.is_connecting_target(&row_key);
+                    let is_active_here = is_active_remote_device(state, &node.device_id);
+                    let btn_label = if is_active_here {
+                        lang.pick("返回远控", "Resume")
+                    } else {
+                        lang.pick("连接控制", "Connect")
+                    };
+                    let btn_icon = if is_active_here {
+                        IconName::Monitor
+                    } else {
+                        IconName::Play
+                    };
                     if ui
-                        .button(lang.pick("连接控制", "Connect"))
-                        .icon(IconName::Play)
+                        .button(btn_label)
+                        .icon(btn_icon)
                         .primary()
                         .small()
-                        .loading(row_connecting)
-                        .disabled(connecting && !row_connecting)
+                        .loading(!is_active_here && row_connecting)
+                        .disabled(!is_active_here && connecting && !row_connecting)
                         .clicked()
-                        && !connecting
                     {
-                        if let Some(addr) = live_lan_addr.clone()
-                            && !node.online
-                        {
-                            state.connect_direct_addr_with_key(addr, None, row_key);
-                        } else {
-                            state.connect_mesh_node(node.clone());
+                        if is_active_here {
+                            state.remote_view_show_hub = false;
+                            state.remote_needs_focus = true;
+                        } else if !connecting {
+                            if let Some(addr) = live_lan_addr.clone()
+                                && !node.online
+                            {
+                                state.connect_direct_addr_with_key(addr, None, row_key);
+                            } else {
+                                state.connect_mesh_node(node.clone());
+                            }
                         }
                     }
                 }
@@ -663,12 +750,12 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             .size(18)
                             .text_color(Color::hex(0xf59e0b));
                         ui.heading(if ctx.failed_pinned_addr.is_some() {
-                            if lang == Lang::Zh {
+                            if lang == Lang::ZhCn {
                                 format!("指定地址连接「{}」失败", ctx.node.display_name)
                             } else {
                                 format!("Pinned address failed for {}", ctx.node.display_name)
                             }
-                        } else if lang == Lang::Zh {
+                        } else if lang == Lang::ZhCn {
                             format!("连接「{}」失败 — 换条线路试试", ctx.node.display_name)
                         } else {
                             format!("Failed to connect to {} — Try another route", ctx.node.display_name)
@@ -1325,21 +1412,37 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 ui.row().gap(6).items_center().children(|ui| {
                                     let row_key = format!("lan:{}", peer.addr);
                                     let row_connecting = state.is_connecting_target(&row_key);
+                                    let is_active_here =
+                                        is_active_remote_device(state, &peer.beacon.host_id);
+                                    let btn_label = if is_active_here {
+                                        lang.pick("返回远控", "Resume")
+                                    } else {
+                                        lang.pick("局域网连接", "Connect")
+                                    };
+                                    let btn_icon = if is_active_here {
+                                        IconName::Monitor
+                                    } else {
+                                        IconName::Play
+                                    };
                                     if ui
-                                        .button(lang.pick("局域网连接", "Connect"))
-                                        .icon(IconName::Play)
+                                        .button(btn_label)
+                                        .icon(btn_icon)
                                         .primary()
                                         .small()
-                                        .loading(row_connecting)
-                                        .disabled(connecting && !row_connecting)
+                                        .loading(!is_active_here && row_connecting)
+                                        .disabled(!is_active_here && connecting && !row_connecting)
                                         .clicked()
-                                        && !connecting
                                     {
-                                        state.connect_direct_addr_with_key(
-                                            peer.addr.clone(),
-                                            None,
-                                            row_key,
-                                        );
+                                        if is_active_here {
+                                            state.remote_view_show_hub = false;
+                                            state.remote_needs_focus = true;
+                                        } else if !connecting {
+                                            state.connect_direct_addr_with_key(
+                                                peer.addr.clone(),
+                                                None,
+                                                row_key,
+                                            );
+                                        }
                                     }
                                     if ui
                                         .button(lang.pick("收藏", "Bookmark"))
@@ -1445,43 +1548,62 @@ fn render_device_hub(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 ui.row().gap(6).items_center().children(|ui| {
                                     let row_key = format!("bm:{}:{}", bm.host_id, bm.addr);
                                     let row_connecting = state.is_connecting_target(&row_key);
+                                    let is_active_here =
+                                        is_active_remote_bookmark(state, &bm);
+                                    let btn_label = if is_active_here {
+                                        lang.pick("返回远控", "Resume")
+                                    } else {
+                                        lang.pick("连接控制", "Connect")
+                                    };
+                                    let btn_icon = if is_active_here {
+                                        IconName::Monitor
+                                    } else {
+                                        IconName::Play
+                                    };
                                     if ui
-                                        .button(lang.pick("连接控制", "Connect"))
-                                        .icon(IconName::Play)
+                                        .button(btn_label)
+                                        .icon(btn_icon)
                                         .primary()
                                         .small()
-                                        .loading(row_connecting)
-                                        .disabled(connecting && !row_connecting)
+                                        .loading(!is_active_here && row_connecting)
+                                        .disabled(!is_active_here && connecting && !row_connecting)
                                         .clicked()
-                                        && !connecting
                                     {
-                                        if is_demo {
-                                            state.connect_direct_addr_with_key(
-                                                bm.addr.clone(),
-                                                bm.security_pin.clone(),
-                                                row_key,
-                                            );
-                                        } else {
-                                            let bm_c = bm.clone();
-                                            let pref_off = (!state
-                                                .preferred_official_relay_id
-                                                .trim()
-                                                .is_empty())
-                                            .then(|| {
-                                                state.preferred_official_relay_id.trim().to_owned()
-                                            });
-                                            let b = Arc::clone(&backend);
-                                            let ui_port = Arc::clone(&state.ui_port);
-                                            let tx = state.tx.clone();
-                                            state.begin_remote_connect(row_key);
-                                            state.spawn_backend(async move {
-                                                LiteMsg::RemoteConnected(
-                                                    remote_session::connect_bookmark(
-                                                        bm_c, pref_off, b, ui_port, tx,
+                                        if is_active_here {
+                                            state.remote_view_show_hub = false;
+                                            state.remote_needs_focus = true;
+                                        } else if !connecting {
+                                            if is_demo {
+                                                state.connect_direct_addr_with_key(
+                                                    bm.addr.clone(),
+                                                    bm.security_pin.clone(),
+                                                    row_key,
+                                                );
+                                            } else {
+                                                let bm_c = bm.clone();
+                                                let pref_off = (!state
+                                                    .preferred_official_relay_id
+                                                    .trim()
+                                                    .is_empty())
+                                                .then(|| {
+                                                    state
+                                                        .preferred_official_relay_id
+                                                        .trim()
+                                                        .to_owned()
+                                                });
+                                                let b = Arc::clone(&backend);
+                                                let ui_port = Arc::clone(&state.ui_port);
+                                                let tx = state.tx.clone();
+                                                state.begin_remote_connect(row_key);
+                                                state.spawn_backend(async move {
+                                                    LiteMsg::RemoteConnected(
+                                                        remote_session::connect_bookmark(
+                                                            bm_c, pref_off, b, ui_port, tx,
+                                                        )
+                                                        .await,
                                                     )
-                                                    .await,
-                                                )
-                                            });
+                                                });
+                                            }
                                         }
                                     }
                                     if ui
@@ -1634,7 +1756,7 @@ fn render_endpoint_popover_body(
                                 ));
                             } else {
                                 state.toast(
-                                    if lang == Lang::Zh {
+                                    if lang == Lang::ZhCn {
                                         format!("已设为优先直连：{}", cand.display_addr)
                                     } else {
                                         format!("Pinned endpoint: {}", cand.display_addr)
@@ -1695,7 +1817,7 @@ fn render_endpoint_popover_body(
                         state.custom_endpoint_draft.clear();
                         state.set_preferred_endpoint(&node.device_id, Some(norm.clone()));
                         state.toast(
-                            if lang == Lang::Zh {
+                            if lang == Lang::ZhCn {
                                 format!("已设为优先直连：{norm}")
                             } else {
                                 format!("Pinned endpoint: {norm}")

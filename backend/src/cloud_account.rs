@@ -50,6 +50,7 @@ pub struct CloudRuntimeState {
     pub refresh_lock: Arc<tokio::sync::Mutex<()>>,
     pub refresh_in_flight: Arc<AtomicBool>,
     pub last_refresh_attempt_ms: AtomicU64,
+    pub last_synced_profile_rev: AtomicU64,
 }
 
 #[cfg(feature = "cloud")]
@@ -77,6 +78,7 @@ impl CloudRuntimeState {
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
             last_refresh_attempt_ms: AtomicU64::new(0),
+            last_synced_profile_rev: AtomicU64::new(0),
         }
     }
 
@@ -100,7 +102,25 @@ impl CloudRuntimeState {
                 prev.shutdown();
             }
             *ch = next;
+            self.last_synced_profile_rev.store(0, Ordering::SeqCst);
             self.handle_gen.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Updates the live handle's cached profile/prefs snapshot after a confirmed HTTP write
+    /// and advances `last_synced_profile_rev` so subsequent sync ticks never revert the local edit.
+    pub fn record_local_profile_update(
+        &self,
+        display_name: &str,
+        avatar: &str,
+        client_prefs_json: Option<&str>,
+    ) {
+        if let Ok(ch) = self.handle.lock()
+            && let Some(ref handle) = *ch
+        {
+            let next_rev = handle.update_cached_profile(display_name, avatar, client_prefs_json);
+            self.last_synced_profile_rev
+                .fetch_max(next_rev, Ordering::SeqCst);
         }
     }
 }
@@ -113,6 +133,7 @@ impl CloudRuntimeState {
             && let Some(prev) = ch.take()
         {
             prev.shutdown();
+            self.last_synced_profile_rev.store(0, Ordering::SeqCst);
             self.handle_gen.fetch_add(1, Ordering::SeqCst);
         }
     }

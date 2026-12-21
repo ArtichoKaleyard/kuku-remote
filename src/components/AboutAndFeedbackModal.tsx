@@ -830,6 +830,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                     { value: "connection", label: t("app.fbCatConnection") },
                     { value: "performance", label: t("app.fbCatPerformance") },
                     { value: "kuku_gfx", label: t("app.fbCatKukuGfx") },
+                    { value: "i18n", label: t("app.fbCatI18n") },
                     { value: "feature", label: t("app.fbCatFeature") },
                     { value: "account", label: t("app.fbCatAccount") },
                     { value: "other", label: t("app.fbCatOther") },

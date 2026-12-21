@@ -585,13 +585,14 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             );
                             state.skipped_update_version = saved;
                             state.toast(
-                                match lang {
-                                    crate::state::Lang::Zh => format!(
+                                if lang == crate::state::Lang::ZhCn {
+                                    format!(
                                         "已忽略 v{latest_ver} 的更新提醒，发布更高版本后将自动恢复提醒"
-                                    ),
-                                    crate::state::Lang::En => format!(
+                                    )
+                                } else {
+                                    format!(
                                         "Skipped reminder for v{latest_ver}. You'll be notified again on a newer release."
-                                    ),
+                                    )
                                 },
                                 false,
                             );
@@ -605,15 +606,16 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                 #[cfg(feature = "cloud")]
                 if let Some(ref chk) = state.update_check {
                     ui.text(if chk.has_update && is_skipped_update {
-                        match lang {
-                            crate::state::Lang::Zh => format!(
+                        if lang == crate::state::Lang::ZhCn {
+                            format!(
                                 "已设置不再提醒 v{}，仍可点击上方按钮手动下载更新",
                                 chk.latest_version
-                            ),
-                            crate::state::Lang::En => format!(
+                            )
+                        } else {
+                            format!(
                                 "Reminders for v{} are muted. You can still download it manually above.",
                                 chk.latest_version
-                            ),
+                            )
                         }
                     } else if chk.has_update {
                         format!(

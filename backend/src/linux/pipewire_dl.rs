@@ -848,6 +848,7 @@ pub fn parse_negotiated_audio_format_bytes(raw: &[u8]) -> Option<NegotiatedAudio
     }
 
     let mut media_type = 0u32;
+    let mut media_subtype: Option<u32> = None;
     let mut spa_format = SPA_AUDIO_FORMAT_UNKNOWN;
     let mut rate = 0u32;
     let mut channels = 0u32;
@@ -866,6 +867,9 @@ pub fn parse_negotiated_audio_format_bytes(raw: &[u8]) -> Option<NegotiatedAudio
         match prop_key {
             SPA_FORMAT_MEDIA_TYPE if val_type == SPA_TYPE_ID && val.len() >= 4 => {
                 media_type = read_u32_ne(val, 0)?;
+            }
+            SPA_FORMAT_MEDIA_SUBTYPE if val_type == SPA_TYPE_ID && val.len() >= 4 => {
+                media_subtype = Some(read_u32_ne(val, 0)?);
             }
             SPA_FORMAT_AUDIO_FORMAT => {
                 if val_type == SPA_TYPE_ID && val.len() >= 4 {
@@ -903,6 +907,7 @@ pub fn parse_negotiated_audio_format_bytes(raw: &[u8]) -> Option<NegotiatedAudio
     }
 
     if media_type != SPA_MEDIA_TYPE_AUDIO
+        || media_subtype.is_some_and(|st| st != SPA_MEDIA_SUBTYPE_RAW)
         || spa_format == SPA_AUDIO_FORMAT_UNKNOWN
         || rate == 0
         || channels == 0
@@ -1264,5 +1269,15 @@ mod tests {
 
         let video_pod = build_enum_video_format_pod(60);
         assert!(parse_negotiated_audio_format_bytes(video_pod.as_bytes()).is_none());
+
+        let mut non_raw_audio = SpaPodBuilder::new();
+        non_raw_audio.write_object(SPA_TYPE_OBJECT_FORMAT, SPA_PARAM_FORMAT, |obj| {
+            obj.add_prop_id(SPA_FORMAT_MEDIA_TYPE, SPA_MEDIA_TYPE_AUDIO);
+            obj.add_prop_id(SPA_FORMAT_MEDIA_SUBTYPE, SPA_MEDIA_SUBTYPE_RAW + 1);
+            obj.add_prop_id(SPA_FORMAT_AUDIO_FORMAT, SPA_AUDIO_FORMAT_S16_LE);
+            obj.add_prop_int(SPA_FORMAT_AUDIO_RATE, 24_000);
+            obj.add_prop_int(SPA_FORMAT_AUDIO_CHANNELS, 2);
+        });
+        assert!(parse_negotiated_audio_format_bytes(non_raw_audio.as_bytes()).is_none());
     }
 }

@@ -93,6 +93,47 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                 }))
                                 .text_sm()
                                 .muted();
+                            } else if perm.platform == "macos" {
+                                ui.text(lang.pick(
+                                    "KuKu Remote Lite (com.kukuvm.remote.lite) 需单独授权系统录屏与辅助功能/输入控制权限，否则远控连接后无法看到画面或无法点击/键盘操作。",
+                                    "KuKu Remote Lite requires separate Screen Recording and Accessibility/Input Control permissions; otherwise remote clicks and keyboard input will be blocked.",
+                                ))
+                                .text_sm()
+                                .muted();
+                                if perm.macos_app_translocated || perm.macos_outside_applications {
+                                    let reason_zh = if perm.macos_app_translocated {
+                                        "检测到应用正从 macOS 随机隔离路径 (App Translocation) 运行"
+                                    } else {
+                                        "检测到应用不在 /Applications 目录中"
+                                    };
+                                    let reason_en = if perm.macos_app_translocated {
+                                        "App is running from a macOS App Translocation path"
+                                    } else {
+                                        "App is running outside /Applications"
+                                    };
+                                    let path_suffix = perm
+                                        .macos_bundle_path
+                                        .as_deref()
+                                        .filter(|s| !s.is_empty())
+                                        .map(|p| format!(" ({p})"))
+                                        .unwrap_or_default();
+                                    ui.text(format!(
+                                        "{}{path_suffix} — {}",
+                                        lang.pick(reason_zh, reason_en),
+                                        lang.pick(
+                                            "请先将 KuKu Remote Lite 移入「应用程序 (/Applications)」并从该位置重新打开，再重新授权。",
+                                            "Move KuKu Remote Lite into /Applications and relaunch from there before granting permissions.",
+                                        )
+                                    ))
+                                    .text_sm()
+                                    .text_color(theme.warning);
+                                }
+                                ui.text(lang.pick(
+                                    "若升级后开关仍显示已勾选但实际无效，请点击「重置旧授权并重新申请」，并在系统设置中重新打开录屏与辅助功能开关后重启应用。",
+                                    "If permissions appear enabled after an update but still fail, click 'Reset TCC & Re-request', re-enable Screen Recording and Accessibility in System Settings, and relaunch.",
+                                ))
+                                .text_sm()
+                                .muted();
                             } else {
                                 ui.text(lang.pick(
                                     "KuKu Remote Lite (com.kukuvm.remote.lite) 需单独授权系统录屏与辅助功能/输入控制权限，否则远控连接后无法看到画面或无法点击/键盘操作。",
@@ -158,6 +199,28 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                         LiteMsg::DesktopPermissions(
                                             ops::request_desktop_permission(
                                                 "accessibility".to_owned(),
+                                                &b,
+                                            )
+                                            .await,
+                                        )
+                                    });
+                                }
+                                if perm.platform == "macos"
+                                    && (needs_screen || needs_input)
+                                    && ui
+                                        .button(lang.pick(
+                                            "重置旧授权并重新申请",
+                                            "Reset TCC & Re-request",
+                                        ))
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                {
+                                    let b = Arc::clone(&backend);
+                                    state.spawn_backend(async move {
+                                        LiteMsg::DesktopPermissions(
+                                            ops::request_desktop_permission(
+                                                "macos_tcc_reset".to_owned(),
                                                 &b,
                                             )
                                             .await,

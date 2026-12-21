@@ -1,0 +1,82 @@
+name: Localization & Translation / 多语言与翻译问题反馈
+description: Report untranslated strings, inaccurate terminology, language-switching issues, or UI text overflow/clipping across any of the 10 supported languages
+title: "[i18n]: "
+labels: ["i18n", "bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping improve **KuKu Remote** / **KuKuVM** localization across our 10 supported languages (`en`, `zh-CN`, `zh-TW`, `ja`, `es`, `de`, `pt-BR`, `ru`, `ko`, `fr`)!
+        You can report mistranslations, awkward terminology (e.g. HK/TW phrasing in `zh-TW` or Brazilian Portuguese in `pt-BR`), missing translations, language auto-detection/fallback issues, or UI text overflow/clipping.
+  - type: dropdown
+    id: language
+    attributes:
+      label: Affected Language / 涉及语言
+      options:
+        - en (English)
+        - zh-CN (简体中文)
+        - zh-TW (繁體中文)
+        - ja (日本語)
+        - es (Español)
+        - de (Deutsch)
+        - pt-BR (Português - Brasil)
+        - ru (Русский)
+        - ko (한국어)
+        - fr (Français)
+        - Other / Fallback to English (e.g. it, hi, ar)
+    validations:
+      required: true
+  - type: dropdown
+    id: issue_type
+    attributes:
+      label: Problem Type / 问题类型
+      options:
+        - Mistranslation or unnatural terminology / 翻译错误或术语不地道
+        - Untranslated text or wrong language fallback / 未翻译文本或回退语言错误
+        - UI text overflow, truncation, or layout overlap / 界面文字溢出、截断或排版错位
+        - Language auto-detection or switching bug / 系统或浏览器语言自动识别与切换异常
+        - System tray, email, or website localization issue / 系统托盘、邮件或官网本地化问题
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: App / Website Surface / 所在端或页面
+      options:
+        - KuKu Remote Desktop (Windows / macOS / Linux)
+        - KuKu Remote Lite (CPU-rendered Desktop)
+        - KuKu Remote Mobile (Android / iOS / HarmonyOS)
+        - KuKu Remote Web Controller (web-remote)
+        - KuKuVM Desktop App (macOS)
+        - KuKu Remote Official Website (remote.kukuvm.com / yc.kukuvm.com)
+        - KuKuVM Official Website (kukuvm.com)
+        - KuKu Cloud Email / Docs SSR / Auth Pages
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: App Version or Page URL / 版本号或网页地址
+      placeholder: "e.g. 0.1.9.xxx or https://remote.kukuvm.com/ja/downloads/"
+    validations:
+      required: true
+  - type: textarea
+    id: current_text
+    attributes:
+      label: Current Text & Location / 当前显示内容与所在界面位置
+      description: Tell us which screen, tab, dialog, or menu item shows the problem, and paste the current text (or attach a screenshot below).
+      placeholder: |
+        - Location (e.g. Settings -> Security -> Host Mode, or System Tray menu):
+        - Current text:
+    validations:
+      required: true
+  - type: textarea
+    id: suggested_fix
+    attributes:
+      label: Suggested Translation or Fix / 建议修改后的文案或修复说明
+      description: Optional — share your preferred native wording or layout note.
+      placeholder: |
+        - Suggested text:
+        - Screenshot (drag & drop an image if text is clipped or overlapping):
+    validations:
+      required: false

@@ -415,6 +415,9 @@ pub fn demo_permissions() -> DesktopPermissionStatus {
         input_backend: None,
         wayland_restore_token_saved: None,
         portal_session_active: None,
+        macos_bundle_path: None,
+        macos_app_translocated: false,
+        macos_outside_applications: false,
     }
 }
 

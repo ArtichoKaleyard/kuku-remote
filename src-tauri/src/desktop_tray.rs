@@ -285,7 +285,7 @@ pub(crate) fn resolve_host_guard_layout(
     } else if requested_collapsed {
         (true, 172.0, 36.0)
     } else {
-        (false, 476.0, 58.0)
+        (false, 540.0, 58.0)
     }
 }
 
@@ -438,37 +438,46 @@ fn build_tray_menu(
         })
         .unwrap_or((false, 0, String::new(), None::<String>, true));
 
+    let ui_prefs = app
+        .try_state::<crate::RemoteAppState>()
+        .map(|st| kuku_remote_backend::ops::get_ui_preferences(&st));
+    let locale = crate::tray_i18n::AppLocale::from_tag(
+        ui_prefs.as_ref().and_then(|p| p.language.as_deref()),
+    );
+
     let autostart_on = crate::autostart::is_autostart_enabled();
 
     let (status_label, tooltip) = if active_count > 0 {
         (
-            format!("正在被远控中 ({active_count} 台连接 · {first_peer})"),
-            format!("KuKu 远程 · 正在被 {first_peer} 远控"),
+            crate::tray_i18n::status_active(locale, active_count, &first_peer),
+            crate::tray_i18n::tooltip_active(locale, &first_peer),
         )
     } else if let Some(ref req_peer) = pending_peer {
         (
-            format!("待确认远控请求 ({req_peer})"),
-            format!("KuKu 远程 · 待确认来自 {req_peer} 的远控申请"),
+            crate::tray_i18n::status_pending(locale, req_peer),
+            crate::tray_i18n::tooltip_pending(locale, req_peer),
         )
     } else if listening {
         (
-            "状态：本机被控已开启（后台待命）".to_owned(),
-            "KuKu 远程 · 本机被控后台待命中".to_owned(),
+            crate::tray_i18n::status_listening(locale).to_owned(),
+            crate::tray_i18n::tooltip_listening(locale).to_owned(),
         )
     } else {
         (
-            "状态：本机被控未开启".to_owned(),
-            "KuKu 远程 · 未开启本机被控".to_owned(),
+            crate::tray_i18n::status_stopped(locale).to_owned(),
+            crate::tray_i18n::tooltip_stopped(locale).to_owned(),
         )
     };
 
     let status_item = MenuItemBuilder::with_id("tray_status", status_label)
         .enabled(false)
         .build(app)?;
-    let open_item = MenuItemBuilder::with_id("tray_open", "打开 KuKu 远程主界面").build(app)?;
-    let disconnect_item = MenuItemBuilder::with_id("tray_disconnect", "立即断开当前远控连接")
-        .enabled(active_count > 0 || pending_peer.is_some())
-        .build(app)?;
+    let open_item =
+        MenuItemBuilder::with_id("tray_open", crate::tray_i18n::open_main(locale)).build(app)?;
+    let disconnect_item =
+        MenuItemBuilder::with_id("tray_disconnect", crate::tray_i18n::disconnect(locale))
+            .enabled(active_count > 0 || pending_peer.is_some())
+            .build(app)?;
     let mic_status = app
         .try_state::<crate::RemoteAppState>()
         .map(|st| {
@@ -488,63 +497,58 @@ fn build_tray_menu(
             .controller_name
             .as_deref()
             .filter(|s| !s.is_empty())
-            .unwrap_or("控制端");
-        format!("立即切断远程麦克风 · {who}")
+            .unwrap_or_else(|| crate::tray_i18n::default_controller(locale));
+        crate::tray_i18n::mic_cut(locale, who)
     } else {
-        "远程麦克风未启用".to_owned()
+        crate::tray_i18n::mic_idle(locale).to_owned()
     };
     let mic_cut_item = MenuItemBuilder::with_id(MENU_ID_CUT_MIC_UPLINK, mic_cut_label)
         .enabled(mic_status.active)
         .build(app)?;
     let toggle_host_label = if listening {
-        "关闭本机被控"
+        crate::tray_i18n::host_disable(locale)
     } else {
-        "开启本机被控"
+        crate::tray_i18n::host_enable(locale)
     };
     let toggle_host_item =
         MenuItemBuilder::with_id("tray_toggle_host", toggle_host_label).build(app)?;
-    let settings_item = MenuItemBuilder::with_id("tray_settings", "安全与后台自启设置...").build(app)?;
+    let settings_item =
+        MenuItemBuilder::with_id("tray_settings", crate::tray_i18n::settings(locale)).build(app)?;
 
-    let autostart_item = CheckMenuItemBuilder::with_id("tray_autostart", "开机自动启动")
-        .checked(autostart_on)
-        .build(app)?;
+    let autostart_item =
+        CheckMenuItemBuilder::with_id("tray_autostart", crate::tray_i18n::autostart(locale))
+            .checked(autostart_on)
+            .build(app)?;
     let boss_label = if crate::boss_key::is_boss_hidden() {
-        "老板键恢复所有窗口"
+        crate::tray_i18n::boss_restore(locale)
     } else {
-        "老板键一键隐藏窗口"
+        crate::tray_i18n::boss_hide(locale)
     };
     let boss_toggle_item = MenuItemBuilder::with_id("tray_boss_toggle", boss_label).build(app)?;
-    let close_tray_item =
-        CheckMenuItemBuilder::with_id("tray_close_to_tray", "关闭窗口时驻留后台托盘")
-            .checked(close_to_tray)
-            .build(app)?;
+    let close_tray_item = CheckMenuItemBuilder::with_id(
+        "tray_close_to_tray",
+        crate::tray_i18n::close_to_tray(locale),
+    )
+    .checked(close_to_tray)
+    .build(app)?;
     #[cfg(target_os = "macos")]
     let hide_dock_item = {
-        let (hide_dock_on, is_en) = app
-            .try_state::<crate::RemoteAppState>()
-            .map(|st| {
-                let p = kuku_remote_backend::ops::get_ui_preferences(&st);
-                let en = p
-                    .language
-                    .as_deref()
-                    .is_some_and(|l| l.trim().to_ascii_lowercase().starts_with("en"));
-                (p.hide_dock_when_in_tray, en)
-            })
-            .unwrap_or((false, false));
-        let hide_dock_label = if is_en {
-            "Hide Dock Icon When in Tray"
-        } else {
-            "驻留托盘时隐藏程序坞图标"
-        };
-        let item = CheckMenuItemBuilder::with_id(MENU_ID_HIDE_DOCK_WHEN_IN_TRAY, hide_dock_label)
-            .checked(hide_dock_on)
-            .build(app)?;
+        let hide_dock_on = ui_prefs
+            .as_ref()
+            .is_some_and(|p| p.hide_dock_when_in_tray);
+        let item = CheckMenuItemBuilder::with_id(
+            MENU_ID_HIDE_DOCK_WHEN_IN_TRAY,
+            crate::tray_i18n::hide_dock(locale),
+        )
+        .checked(hide_dock_on)
+        .build(app)?;
         if let Ok(mut guard) = HIDE_DOCK_MENU_ITEM.lock() {
             *guard = Some(item.clone());
         }
         item
     };
-    let quit_item = MenuItemBuilder::with_id("tray_quit", "完全退出 KuKu 远程").build(app)?;
+    let quit_item =
+        MenuItemBuilder::with_id("tray_quit", crate::tray_i18n::quit(locale)).build(app)?;
 
     let menu_builder = MenuBuilder::new(app)
         .item(&status_item)
@@ -875,18 +879,16 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
 
             let autostart_on = crate::autostart::is_autostart_enabled();
             let boss_hidden = crate::boss_key::is_boss_hidden();
-            #[cfg(target_os = "macos")]
-            let (hide_dock_on, lang_is_en) = app_clone
+            let ui_prefs = app_clone
                 .try_state::<crate::RemoteAppState>()
-                .map(|st| {
-                    let p = kuku_remote_backend::ops::get_ui_preferences(&st);
-                    let en = p
-                        .language
-                        .as_deref()
-                        .is_some_and(|l| l.trim().to_ascii_lowercase().starts_with("en"));
-                    (p.hide_dock_when_in_tray, en)
-                })
-                .unwrap_or((false, false));
+                .map(|st| kuku_remote_backend::ops::get_ui_preferences(&st));
+            let locale = crate::tray_i18n::AppLocale::from_tag(
+                ui_prefs.as_ref().and_then(|p| p.language.as_deref()),
+            );
+            #[cfg(target_os = "macos")]
+            let hide_dock_on = ui_prefs
+                .as_ref()
+                .is_some_and(|p| p.hide_dock_when_in_tray);
 
             let tray_hash = {
                 use std::hash::{Hash, Hasher};
@@ -901,10 +903,10 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                 boss_hidden.hash(&mut h);
                 mic_uplink_active.hash(&mut h);
                 mic_uplink_controller_name.hash(&mut h);
+                locale.code().hash(&mut h);
                 #[cfg(target_os = "macos")]
                 {
                     hide_dock_on.hash(&mut h);
-                    lang_is_en.hash(&mut h);
                 }
                 h.finish().max(1)
             };
@@ -918,9 +920,9 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                 #[cfg(target_os = "macos")]
                 {
                     let title = if active_count > 0 {
-                        " ● 远控中"
+                        crate::tray_i18n::badge_controlling(locale)
                     } else if has_pending_approval {
-                        " ● 待确认"
+                        crate::tray_i18n::badge_pending(locale)
                     } else {
                         ""
                     };
@@ -929,6 +931,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
             }
 
             crate::desktop_host::sync_host_power_keepawake(listening, active_count);
+            crate::boss_key::set_host_disconnect_hotkey_armed(active_count > 0);
             let _ = app_clone.emit("agent-host-guard-updated", ());
 
             let should_show_guard = !boss_hidden
@@ -1014,7 +1017,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                                 HOST_GUARD_WINDOW_LABEL,
                                 WebviewUrl::App("index.html?view=host-guard".into()),
                             )
-                            .title("KuKu 远程安全提示")
+                            .title(crate::tray_i18n::host_guard_title(crate::tray_i18n::AppLocale::from_tag(spawn_app.try_state::<crate::RemoteAppState>().and_then(|st| kuku_remote_backend::ops::get_ui_preferences(&st).language).as_deref())))
                             .inner_size(target_w, target_h)
                             .visible(false)
                             .decorations(false)
@@ -1188,7 +1191,7 @@ fn position_guard_window(
             .ok()
             .filter(|s| s.width >= 80)
             .map(|s| s.width as i32)
-            .unwrap_or_else(|| (476.0 * scale).round() as i32)
+            .unwrap_or_else(|| (540.0 * scale).round() as i32)
     };
     let win_h = if target_logical_h >= 24.0 {
         (target_logical_h * scale).round() as i32
@@ -1480,7 +1483,7 @@ mod tests {
 
     #[test]
     fn guard_banner_layout_resolves_expanded_collapsed_and_pending_dimensions() {
-        assert_eq!(resolve_host_guard_layout(false, false), (false, 476.0, 58.0));
+        assert_eq!(resolve_host_guard_layout(false, false), (false, 540.0, 58.0));
         assert_eq!(resolve_host_guard_layout(false, true), (true, 172.0, 36.0));
         assert_eq!(resolve_host_guard_layout(true, false), (false, 476.0, 96.0));
         assert_eq!(resolve_host_guard_layout(true, true), (false, 476.0, 96.0));

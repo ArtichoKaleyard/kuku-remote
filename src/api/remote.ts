@@ -2846,9 +2846,16 @@ export const remoteApi = {
   },
 
   requestDesktopPermission(
-    kind: "screen" | "accessibility" | "firewall" | "admin"
+    kind: "screen" | "accessibility" | "firewall" | "admin" | "macos_tcc_reset"
   ): Promise<DesktopPermissionStatus> {
     return invoke<DesktopPermissionStatus>("request_desktop_permission", { kind });
+  },
+
+  relaunchApp(): Promise<void> {
+    if (isWebControllerRuntime()) {
+      return Promise.reject(new Error("Relaunch is only available in the native app"));
+    }
+    return invoke<void>("relaunch_app");
   },
 
   async openMacosFilesPrivacySettings(): Promise<boolean> {

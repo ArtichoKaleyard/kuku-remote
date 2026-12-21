@@ -1,5 +1,19 @@
 import { Button } from "@/components/ui/button";
 import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { normalizeLocaleCode } from "../i18n/localeUtils";
+
+const TURNSTILE_LANG_MAP: Record<string, string> = {
+  en: "en",
+  "zh-CN": "zh-cn",
+  ja: "ja",
+  es: "es",
+  de: "de",
+  "pt-BR": "pt-br",
+  ru: "ru",
+  ko: "ko",
+  "zh-TW": "zh-tw",
+  fr: "fr",
+};
 
 export type TurnstileEmbedAction = "login" | "login_code" | "register" | "email_code" | "auth";
 
@@ -65,7 +79,7 @@ export const TurnstileEmbedWidget = forwardRef<
 
   const expectedOrigin = useMemo(() => parseSafeEmbedOrigin(embedUrl), [embedUrl]);
 
-  const turnstileLang = language.toLowerCase().startsWith("zh") ? "zh-cn" : "en";
+  const turnstileLang = TURNSTILE_LANG_MAP[normalizeLocaleCode(language)] ?? "en";
 
   const iframeSrc = useMemo(() => {
     if (!expectedOrigin) return "";

@@ -149,9 +149,9 @@ void describe("buildDesktopSettingsOutline", () => {
     assert.deepEqual(
       full.map((i) => i.id),
       [
+        "sec-sec-host-shield",
         "sec-sec-privacy",
         "sec-sec-encryption",
-        "sec-sec-host-shield",
         "sec-sec-auth-policy",
         "sec-sec-terminal-mcp",
         "sec-sec-persistence",
@@ -159,7 +159,7 @@ void describe("buildDesktopSettingsOutline", () => {
         "sec-sec-mcp-gateway",
       ]
     );
-    assert.equal(full[2]?.badgeTone, "online");
+    assert.equal(full[0]?.badgeTone, "online");
     assert.equal(full[6]?.badgeTone, "online");
     assert.equal(full[7]?.badgeTone, "online");
   });
