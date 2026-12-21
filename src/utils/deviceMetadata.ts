@@ -15,8 +15,14 @@ import {
   mergeSelfHostedRelayLists,
   normalizeRelayWsEndpoint,
 } from "./relayNodeCode";
+import {
+  pruneSessionPrefsEnvelopeToFit,
+  sanitizeSyncedSessionPrefsEnvelope,
+  type SyncedSessionPrefsEnvelope,
+} from "./sessionPrefsCloudSync";
 
 export { mergeSelfHostedRelayLists };
+export type { SyncedSessionPrefsEnvelope };
 
 /**
  * Per-device user metadata (`remark` alias, `favorite` pin, `lastConnectedAtMs`) stored locally
@@ -66,6 +72,7 @@ export interface CloudClientPreferencesPayload {
   devices?: DeviceUserMetaMap;
   selfHostedRelays?: SyncedSelfHostedRelaysEnvelope;
   portMapping?: SyncedPortMappingEnvelope;
+  sessionPrefs?: SyncedSessionPrefsEnvelope;
 }
 
 export const DEVICE_META_STORAGE_KEY = "kuku-remote-device-meta-v1";
@@ -315,7 +322,8 @@ export function serializeCloudClientPreferences(
   theme: ThemePreferencesV2,
   devices: DeviceUserMetaMap,
   selfHostedRelays?: SyncedSelfHostedRelaysEnvelope,
-  portMapping?: SyncedPortMappingEnvelope
+  portMapping?: SyncedPortMappingEnvelope,
+  sessionPrefs?: SyncedSessionPrefsEnvelope
 ): string {
   // Prune empty tombstones older than active entries to keep payload compact (< 16 KiB)
   const compactDevices: DeviceUserMetaMap = {};
@@ -344,8 +352,15 @@ export function serializeCloudClientPreferences(
       deletedIds: portMapping.deletedIds ? { ...portMapping.deletedIds } : undefined,
     };
   }
+  if (sessionPrefs) {
+    payload.sessionPrefs = sessionPrefs;
+  }
 
-  let serialized = JSON.stringify(payload);
+  let serialized = pruneSessionPrefsEnvelopeToFit(
+    payload,
+    MAX_CLOUD_CLIENT_PREFS_BYTES,
+    measureUtf8Bytes
+  );
   if (payload.portMapping && measureUtf8Bytes(serialized) > MAX_CLOUD_CLIENT_PREFS_BYTES) {
     const deletedIdsMap = payload.portMapping.deletedIds;
     if (deletedIdsMap) {
@@ -565,6 +580,7 @@ export function parseCloudClientPreferences(
         parsed.devices && typeof parsed.devices === "object" ? parsed.devices : undefined,
       selfHostedRelays: sanitizeSyncedRelaysEnvelope(parsed.selfHostedRelays),
       portMapping: sanitizeSyncedPortMappingEnvelope(parsed.portMapping),
+      sessionPrefs: sanitizeSyncedSessionPrefsEnvelope(parsed.sessionPrefs),
     };
   } catch {
     return null;

@@ -44,7 +44,8 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
         if let Some(ref perm) = state.permissions {
             let needs_screen = !perm.screen_capture_granted;
             let needs_input = !perm.input_control_granted;
-            let needs_admin = cfg!(target_os = "windows") && !perm.is_elevated;
+            let needs_admin =
+                cfg!(target_os = "windows") && !perm.is_elevated && !perm.service_bridge_ready;
             let is_linux_wayland =
                 perm.platform == "linux" && perm.session_type.as_deref() == Some("wayland");
             let linux_prelogin_snap = state.linux_prelogin.clone();
@@ -129,26 +130,6 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                         )
                                     });
                                 }
-                                if let Some(ref ls) = linux_prelogin_snap
-                                    && ls.supported
-                                    && !ls.service_installed
-                                    && !ls.is_appimage
-                                    && ui
-                                        .button(lang.pick(
-                                            "安装隔离 Root 守护服务（锁屏/无人值守）",
-                                            "Install Isolated Root Service (Lockscreen)",
-                                        ))
-                                        .outline()
-                                        .small()
-                                        .clicked()
-                                {
-                                    let b = Arc::clone(&backend);
-                                    state.spawn_backend(async move {
-                                        LiteMsg::LinuxPrelogin(
-                                            ops::install_linux_prelogin_service(&b).await,
-                                        )
-                                    });
-                                }
                             } else {
                                 if needs_screen
                                     && ui
@@ -183,6 +164,28 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                                         )
                                     });
                                 }
+                            }
+                            if perm.platform == "linux"
+                                && (needs_screen || needs_input)
+                                && let Some(ref ls) = linux_prelogin_snap
+                                && ls.supported
+                                && (!ls.service_installed || !ls.service_running)
+                                && !ls.is_appimage
+                                && ui
+                                    .button(lang.pick(
+                                        "安装隔离 Root 守护服务（锁屏/无人值守）",
+                                        "Install Isolated Root Service (Lockscreen)",
+                                    ))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                            {
+                                let b = Arc::clone(&backend);
+                                state.spawn_backend(async move {
+                                    LiteMsg::LinuxPrelogin(
+                                        ops::install_linux_prelogin_service(&b).await,
+                                    )
+                                });
                             }
                             if needs_admin
                                 && ui
@@ -645,7 +648,10 @@ pub fn render_host_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         .clicked()
                     {
                         let win_needs_admin = cfg!(target_os = "windows")
-                            && state.permissions.as_ref().is_some_and(|p| !p.is_elevated);
+                            && state
+                                .permissions
+                                .as_ref()
+                                .is_some_and(|p| !p.is_elevated && !p.service_bridge_ready);
                         if win_needs_admin {
                             state.win_host_elevate_prompt_open = true;
                         } else {

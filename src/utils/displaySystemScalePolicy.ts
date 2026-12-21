@@ -14,8 +14,69 @@ export interface SavedDisplaySystemScalePolicy {
 }
 
 export const DISPLAY_SYSTEM_SCALE_STORAGE_KEY = "kuku-remote-display-system-scale-v1";
+export const DISPLAY_SYSTEM_SCALE_TOMBSTONES_STORAGE_KEY = "kuku-remote-display-scale-tombstones-v1";
 const SCALE_CHANGED_EVENT = "kuku-display-system-scale-changed";
 const VIRTUAL_FALLBACK_TARGET = "__virtual__";
+const MAX_DISPLAY_SCALE_ENTRIES = 96;
+
+function getScaleStorageSafe(): Storage | null {
+  if (typeof window !== "undefined") {
+    try {
+      return window.localStorage ?? null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof globalThis !== "undefined") {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    if (desc && "value" in desc && desc.value) {
+      return desc.value as Storage;
+    }
+  }
+  return null;
+}
+
+export function loadDisplaySystemScaleTombstones(): Record<string, number> {
+  const storage = getScaleStorageSafe();
+  if (!storage) return {};
+  try {
+    const raw = storage.getItem(DISPLAY_SYSTEM_SCALE_TOMBSTONES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (k && typeof v === "number" && Number.isFinite(v) && v > 0) {
+        out[k] = Math.trunc(v);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeDisplaySystemScaleTombstones(map: Record<string, number>): void {
+  const storage = getScaleStorageSafe();
+  if (!storage) return;
+  try {
+    const entries = Object.entries(map)
+      .filter(([k, ts]) => Boolean(k) && Number.isFinite(ts) && ts > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, MAX_DISPLAY_SCALE_ENTRIES);
+    if (entries.length === 0) {
+      storage.removeItem(DISPLAY_SYSTEM_SCALE_TOMBSTONES_STORAGE_KEY);
+      return;
+    }
+    const compact: Record<string, number> = {};
+    for (const [k, ts] of entries) {
+      compact[k] = Math.trunc(ts);
+    }
+    storage.setItem(DISPLAY_SYSTEM_SCALE_TOMBSTONES_STORAGE_KEY, JSON.stringify(compact));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 export function buildDisplaySystemScaleKey(hostId: string, targetId: string): string {
   const hid = String(hostId || "").trim();
@@ -123,17 +184,30 @@ export function saveDisplaySystemScale(
     updatedAtMs: Date.now(),
   };
   const map = loadAllDisplaySystemScales();
+  const tombstones = loadDisplaySystemScaleTombstones();
+  let tombstonesChanged = false;
   if (tid || !isVirtual) {
     const exactKey = buildDisplaySystemScaleKey(hid, tid || "display-0");
     if (exactKey) {
       map[exactKey] = entry;
+      if (exactKey in tombstones) {
+        delete tombstones[exactKey];
+        tombstonesChanged = true;
+      }
     }
   }
   if (isVirtual) {
     const virtKey = buildVirtualDisplaySystemScaleKey(hid);
     if (virtKey) {
       map[virtKey] = entry;
+      if (virtKey in tombstones) {
+        delete tombstones[virtKey];
+        tombstonesChanged = true;
+      }
     }
+  }
+  if (tombstonesChanged) {
+    writeDisplaySystemScaleTombstones(tombstones);
   }
   writeAllDisplaySystemScales(map);
   return entry;
@@ -148,11 +222,14 @@ export function clearSavedDisplaySystemScale(
   if (!hid) return;
   const tid = String(targetId || "").trim();
   const map = loadAllDisplaySystemScales();
+  const tombstones = loadDisplaySystemScaleTombstones();
+  const nowMs = Date.now();
   let changed = false;
   if (tid || !isVirtual) {
     const exactKey = buildDisplaySystemScaleKey(hid, tid || "display-0");
     if (exactKey && exactKey in map) {
       delete map[exactKey];
+      tombstones[exactKey] = nowMs;
       changed = true;
     }
   }
@@ -160,12 +237,65 @@ export function clearSavedDisplaySystemScale(
     const virtKey = buildVirtualDisplaySystemScaleKey(hid);
     if (virtKey && virtKey in map) {
       delete map[virtKey];
+      tombstones[virtKey] = nowMs;
       changed = true;
     }
   }
   if (changed) {
+    writeDisplaySystemScaleTombstones(tombstones);
     writeAllDisplaySystemScales(map);
   }
+}
+
+export function mergeDisplaySystemScalePoliciesFromCloud(
+  remoteByKey: Record<string, { scalePercent: number; updatedAtMs: number }>,
+  remoteDeletedKeys?: Record<string, number>
+): boolean {
+  let changed = false;
+  const localMap = loadAllDisplaySystemScales();
+  const nextTombstones: Record<string, number> = { ...loadDisplaySystemScaleTombstones() };
+  if (remoteDeletedKeys && typeof remoteDeletedKeys === "object") {
+    for (const [k, rawTs] of Object.entries(remoteDeletedKeys)) {
+      const key = k.trim();
+      if (!key || typeof rawTs !== "number" || !Number.isFinite(rawTs) || rawTs <= 0) continue;
+      const delTs = Math.trunc(rawTs);
+      if (delTs > (nextTombstones[key] ?? 0)) {
+        nextTombstones[key] = delTs;
+        changed = true;
+      }
+      if (localMap[key] && delTs >= localMap[key].updatedAtMs) {
+        delete localMap[key];
+        changed = true;
+      }
+    }
+  }
+  if (remoteByKey && typeof remoteByKey === "object") {
+    for (const [rawKey, entry] of Object.entries(remoteByKey)) {
+      const key = rawKey.trim();
+      if (!key || !entry || typeof entry !== "object") continue;
+      if (!isValidScalePercent(entry.scalePercent)) continue;
+      const remTs =
+        typeof entry.updatedAtMs === "number" && Number.isFinite(entry.updatedAtMs)
+          ? Math.trunc(entry.updatedAtMs)
+          : 0;
+      const delTs = nextTombstones[key] ?? 0;
+      if (delTs > 0 && delTs >= remTs) continue;
+      const local = localMap[key];
+      if (local && local.updatedAtMs >= remTs) continue;
+      localMap[key] = {
+        scalePercent: Math.round(entry.scalePercent),
+        applyOnConnect: true,
+        updatedAtMs: remTs,
+      };
+      delete nextTombstones[key];
+      changed = true;
+    }
+  }
+  if (changed) {
+    writeDisplaySystemScaleTombstones(nextTombstones);
+    writeAllDisplaySystemScales(localMap);
+  }
+  return changed;
 }
 
 export function subscribeDisplaySystemScaleChanges(listener: () => void): () => void {

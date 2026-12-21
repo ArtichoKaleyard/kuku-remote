@@ -1192,7 +1192,15 @@ impl LocalAgentHostBackend {
             .unwrap_or_default();
         let mut had_any_held = !keys_to_release.is_empty();
         if let Ok(mut st) = self.desktop_input_state.lock() {
-            if st.last_buttons != 0 || st.multitouch_down || st.held_modifier_mask != 0 {
+            #[cfg(target_os = "windows")]
+            let was_routed_via_uac = st.routed_via_uac_bridge;
+            #[cfg(not(target_os = "windows"))]
+            let was_routed_via_uac = false;
+            if st.last_buttons != 0
+                || st.multitouch_down
+                || st.held_modifier_mask != 0
+                || was_routed_via_uac
+            {
                 had_any_held = true;
             }
             st.multitouch_down = false;
@@ -1221,8 +1229,19 @@ impl LocalAgentHostBackend {
                         },
                     );
                 }
+                #[cfg(target_os = "windows")]
+                if st.routed_via_uac_bridge {
+                    let _ =
+                        desktop_host::dispatch_input(&mon, &mut st, &KrpInputPacket::ReleaseAll);
+                }
             } else {
                 st.last_buttons = 0;
+                #[cfg(target_os = "windows")]
+                {
+                    st.routed_via_uac_bridge = false;
+                    st.uac_bridge_buttons = 0;
+                    st.uac_bridge_mods = 0;
+                }
             }
             st.held_modifier_mask = 0;
         }
@@ -1659,6 +1678,15 @@ impl LocalAgentHostBackend {
         };
         if let Ok(json) = serde_json::to_string_pretty(&cfg) {
             let _ = crate::pin_vault::atomic_write_string(&self.security_config_file, &json);
+            #[cfg(target_os = "windows")]
+            if !crate::desktop_host::is_process_elevated() {
+                let dir = self.host_data_dir.clone();
+                let _ = std::thread::Builder::new()
+                    .name("kuku-win-svc-sync-sec".into())
+                    .spawn(move || {
+                        let _ = crate::win_service::request_sync_user_host_profile_via_service(&dir);
+                    });
+            }
         }
     }
 

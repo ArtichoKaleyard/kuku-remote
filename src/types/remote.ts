@@ -77,6 +77,9 @@ export function resolveStreamQualityWire(
       if (options?.forceNative1To1) {
         return { wirePreset: "original", maxHeightPx: null };
       }
+      if (options?.isLan === true) {
+        return { wirePreset: "auto", maxHeightPx: null };
+      }
       const tw = options?.targetWidthPx ?? 0;
       const th = options?.targetHeightPx ?? 0;
       const hostShort = tw > 0 && th > 0 ? Math.min(tw, th) : 0;
@@ -413,6 +416,36 @@ export interface OAuthBindStatusResult {
   error?: string | null;
 }
 
+export interface CloudAuthContextView {
+  allowMemberLogin: boolean;
+  allowMemberRegister: boolean;
+  allowOauthRegister?: boolean;
+  requireEmailCodeForRegister: boolean;
+  enableEmailCodeLogin: boolean;
+  requireCaptchaForEmailCode: boolean;
+  allowedRegistrationEmailDomains: string[];
+  smtpConfigured: boolean;
+  turnstileEnabled: boolean;
+  turnstileSiteKey: string;
+  turnstileRequireOnRegister: boolean;
+  turnstileRequireOnLogin: boolean;
+  turnstileRequireOnEmailCode: boolean;
+  turnstileEmbedUrl: string;
+}
+
+export interface CloudAuthCaptchaView {
+  captchaId: string;
+  svgDataUri: string;
+  expiresInSecs: number;
+}
+
+export interface SendAuthEmailCodeResult {
+  sent: boolean;
+  targetEmail: string;
+  cooldownSecs: number;
+  expiresInSecs: number;
+}
+
 export interface AppSsoChallengeView {
   ticket_id: string;
   verification_code: string;
@@ -716,6 +749,7 @@ export interface DesktopPermissionStatus {
   screen_capture_granted: boolean;
   input_control_granted: boolean;
   is_elevated?: boolean;
+  service_bridge_ready?: boolean;
   firewall_ready?: boolean;
   virtual_display_ready?: boolean;
   session_type?: string | null;
@@ -1406,6 +1440,13 @@ export interface DiagnosticLogSnapshot {
   warn_error_count: number;
   log_file_path: string;
   adb_pull_hint?: string | null;
+}
+
+export interface ExportedDiagnosticZip {
+  zip_path: string;
+  file_name: string;
+  size_bytes: number;
+  entries_count: number;
 }
 
 export interface CloudFeedbackSubmitRequest {

@@ -470,8 +470,10 @@ export function EndpointSwitchPopover({
       <PopoverContent
         align={align}
         sideOffset={6}
+        collisionPadding={12}
+        onPointerDown={(ev) => ev.stopPropagation()}
         className={cn(
-          "w-[310px] max-w-[calc(100vw-24px)] p-3",
+          "z-[140] w-[310px] max-w-[calc(100vw-24px)] max-h-[min(420px,var(--radix-popover-content-available-height,420px))] overflow-y-auto p-3",
           isDarkHud &&
             "border-white/15 bg-zinc-950/95 text-zinc-100 backdrop-blur-xl shadow-2xl"
         )}

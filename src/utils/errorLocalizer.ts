@@ -162,6 +162,18 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (/invalid reset code|reset code expired|invalid or expired verification code|invalid verification code|invalid_reset_code/i.test(raw)) {
     return t("errors.invalidOrExpiredCode");
   }
+  if (/\u8bf7\u5148\u5b8c\u6210.*(?:\u4eba\u673a\u5b89\u5168\u9a8c\u8bc1|Cloudflare Turnstile)/i.test(raw)) {
+    return t("app.turnstileRequired");
+  }
+  if (/Cloudflare Turnstile|\u4eba\u673a\u5b89\u5168\u9a8c\u8bc1|\u4eba\u673a\u9a8c\u8bc1/i.test(raw)) {
+    return raw;
+  }
+  if (/\u56fe\u5f62\u9a8c\u8bc1\u7801/i.test(raw)) {
+    return raw;
+  }
+  if (/\u90ae\u7bb1\u9a8c\u8bc1\u7801/i.test(raw)) {
+    return raw;
+  }
   if (/password too short|password_too_short|weak password/i.test(raw)) {
     return t("errors.weakPassword");
   }

@@ -2780,6 +2780,17 @@ canvas[data-crisp-webkit="1"] {
   box-shadow: 0 6px 24px rgba(0, 0, 0, 0.32);
 }
 
+.kr-pro-stage-bar-wrap.is-floating-overlay.is-visible::after,
+.kr-pro-stage-bar-wrap.is-fullscreen:not(.is-pinned).is-visible::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 12px;
+  pointer-events: auto;
+}
+
 .kr-pro-topbar-pull-tab {
   position: fixed;
   top: 0;
@@ -2799,7 +2810,7 @@ canvas[data-crisp-webkit="1"] {
   justify-content: center;
   gap: 5px;
   opacity: 0.46;
-  cursor: pointer;
+  cursor: grab;
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;

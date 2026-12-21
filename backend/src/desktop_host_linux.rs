@@ -2573,6 +2573,7 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
             screen_capture_granted: screen_ok,
             input_control_granted: input_ok,
             is_elevated: unsafe { libc::geteuid() == 0 },
+            service_bridge_ready: false,
             firewall_ready: true,
             virtual_display_ready: is_virtual_display_ready(),
             session_type: Some("drm_prelogin".to_owned()),
@@ -2717,6 +2718,7 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
         screen_capture_granted: screen_ok,
         input_control_granted: input_ok,
         is_elevated: elevated,
+        service_bridge_ready: false,
         firewall_ready: true,
         virtual_display_ready: is_virtual_display_ready(),
         session_type,
@@ -2747,6 +2749,12 @@ fn invalidate_permission_status_cache() {
 pub fn invalidate_linux_capture_caches() {
     #[cfg(target_os = "linux")]
     {
+        if let Some(cell) = HELPER_DRM_SCREEN_CACHE.get()
+            && let Ok(mut g) = cell.lock()
+        {
+            g.0 = Instant::now() - Duration::from_secs(60);
+        }
+        crate::linux::helper_ipc::invalidate_helper_avail_cache();
         invalidate_permission_status_cache();
         invalidate_monitor_cache();
     }
@@ -2790,6 +2798,7 @@ pub fn permission_status() -> DesktopPermissionStatus {
             screen_capture_granted,
             input_control_granted,
             is_elevated: false,
+            service_bridge_ready: false,
             firewall_ready: false,
             virtual_display_ready: false,
             session_type: None,

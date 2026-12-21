@@ -2555,7 +2555,7 @@ fn notify_windows_webview_position_changed(window: &tauri::Window) {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 static PRELOGIN_TAKEOVER_ON_BOOT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -2677,10 +2677,13 @@ pub fn run() {
     {
         #[cfg(target_os = "linux")]
         {
-            if !is_crash_dialog && !kuku_remote::portable::is_portable_mode() {
-                kuku_remote_backend::linux_service::notify_prelogin_service_user_gui_ready(
+            if !is_crash_dialog
+                && !kuku_remote::portable::is_portable_mode()
+                && kuku_remote_backend::linux_service::notify_prelogin_service_user_gui_ready(
                     &boot_data_dir,
-                );
+                )
+            {
+                PRELOGIN_TAKEOVER_ON_BOOT.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             if kuku_remote::portable::is_portable_mode() {
                 let ts = kuku_remote::now_epoch_ms();
@@ -3284,7 +3287,7 @@ pub fn run() {
             }
 
             let state = RemoteAppState::with_data_dir(data_dir);
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             if PRELOGIN_TAKEOVER_ON_BOOT.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 state
                     .startup_handoff_armed
@@ -3711,6 +3714,9 @@ pub fn run() {
             commands::get_build_flavor_info,
             commands::set_local_device_name,
             commands::get_account_session,
+            cloud_commands::get_cloud_auth_context,
+            cloud_commands::get_cloud_auth_captcha,
+            cloud_commands::send_cloud_auth_email_code,
             cloud_commands::sign_in_pioneer_account,
             cloud_commands::totp_2fa_status,
             cloud_commands::totp_2fa_setup,
@@ -3751,6 +3757,7 @@ pub fn run() {
             commands::get_diagnostic_log_snapshot,
             commands::record_diagnostic_event,
             commands::clear_diagnostic_logs,
+            commands::export_diagnostic_logs_zip,
             commands::get_ui_preferences,
             commands::sync_ui_preferences,
             commands::get_boss_key_status,
@@ -3775,6 +3782,8 @@ pub fn run() {
             commands::import_self_hosted_relay_code,
             commands::get_relay_sync_passphrase,
             commands::set_relay_sync_passphrase,
+            commands::get_session_prefs_sync_passphrase,
+            commands::set_session_prefs_sync_passphrase,
             commands::remove_self_hosted_relay,
             commands::probe_self_hosted_relay,
             commands::connect_self_hosted_room_node,

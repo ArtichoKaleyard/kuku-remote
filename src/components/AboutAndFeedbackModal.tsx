@@ -12,6 +12,7 @@ import { CLOUD_COMPILED_IN, isCloudEnabled } from "../config/cloudFeature";
 import { AppUpdateCard } from "./UpdateAndAnnouncementCenter";
 import { useBackdropClose } from "./RemoteModals";
 import { KrSelect } from "./KrSelect";
+import { attachGithubIssueToFeedbackDescription } from "../utils/githubIssueRef";
 import type {
   BuildFlavorInfo,
   CloudFeedbackLookupTicket,
@@ -199,7 +200,9 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
   const [historyLoading, setHistoryLoading] = useState(false);
 
   const [category, setCategory] = useState("bug");
+  const [githubIssueRef, setGithubIssueRef] = useState("");
   const [description, setDescription] = useState("");
+  const [exportingZip, setExportingZip] = useState(false);
   const [screenshots, setScreenshots] = useState<FeedbackScreenshotUpload[]>([]);
   const [consentVersion, setConsentVersion] = useState(true);
   const [consentSystem, setConsentSystem] = useState(false);
@@ -384,6 +387,19 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     }
   };
 
+  const handleExportDiagLogsZip = async () => {
+    if (exportingZip) return;
+    setExportingZip(true);
+    try {
+      const res = await remoteApi.exportDiagnosticLogsZip(JSON.stringify(sysPreview));
+      onShowToast(t("app.fbLogsExportedToast", { path: res.zip_path }));
+    } catch (err) {
+      onShowToast(String(err));
+    } finally {
+      setExportingZip(false);
+    }
+  };
+
   const handleClearDiagLogs = async () => {
     try {
       await remoteApi.clearDiagnosticLogs();
@@ -431,11 +447,15 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
       if (screenshots.length > 0) consented.push("screenshots");
       if (isSignedIn && consentAccount) consented.push("account_identity");
 
+      const finalDescription = attachGithubIssueToFeedbackDescription(
+        description,
+        githubIssueRef
+      );
       const res = await remoteApi.submitAppFeedback({
         product: "kuku-remote",
         category,
         title: "",
-        description: description.trim(),
+        description: finalDescription,
         // Strictly omit any field the user did not consent to share
         app_version: consentVersion ? appVersion : null,
         system_info: consentSystem ? sysPreview : null,
@@ -453,6 +473,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
       });
       setTickets(updatedTickets);
       setDescription("");
+      setGithubIssueRef("");
       setScreenshots([]);
       setEmailNotify(false);
       setConsentEmail(false);
@@ -697,6 +718,15 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                     type="button"
                     variant="outline" size="sm"
                     style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 9px" }}
+                    disabled={exportingZip}
+                    onClick={() => void handleExportDiagLogsZip()}
+                  >
+                    {t("app.fbExportLogsZipBtn")}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline" size="sm"
+                    style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 9px" }}
                     onClick={() => void handleClearDiagLogs()}
                   >
                     {t("app.fbClearLogsBtn")}
@@ -816,6 +846,20 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                 placeholder={t("app.fbDescPlaceholder")}
                 style={{ resize: "vertical", minHeight: 92, padding: "8px 10px", lineHeight: 1.5 }}
               />
+
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span style={{ fontSize: 11.5, color: "var(--text-secondary)", flexShrink: 0 }}>
+                  {t("app.fbGithubIssueLabel")}
+                </span>
+                <Input
+                  type="text"
+                  aria-label={t("app.fbGithubIssueLabel")}
+                  value={githubIssueRef}
+                  onChange={(e) => setGithubIssueRef(e.target.value)}
+                  placeholder={t("app.fbGithubIssuePlaceholder")}
+                  style={{ flex: 1, height: 28, fontSize: 12 }}
+                />
+              </div>
 
               {/* Optional Screenshots */}
               <div
@@ -1023,6 +1067,15 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                       onClick={() => void handleCopyDiagLogs()}
                     >
                       {t("app.fbCopyLogsBtn")}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline" size="sm"
+                      style={{ height: 22, minHeight: 22, fontSize: 10.5, padding: "0 7px" }}
+                      disabled={exportingZip}
+                      onClick={() => void handleExportDiagLogsZip()}
+                    >
+                      {t("app.fbExportLogsZipBtn")}
                     </Button>
                     {showLogPreview && (
                       <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 10.5, color: "var(--text-secondary)", cursor: "pointer" }}>

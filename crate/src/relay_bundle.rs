@@ -30,11 +30,21 @@ pub const RELAY_BUNDLE_PBKDF2_ITERATIONS: u32 = 210_000;
 pub const RELAY_BUNDLE_MIN_PBKDF2_ITERATIONS: u32 = 10_000;
 pub const RELAY_BUNDLE_MAX_PBKDF2_ITERATIONS: u32 = 2_000_000;
 pub const RELAY_BUNDLE_AAD: &[u8] = b"kuku-relay-bundle-enc1";
+pub const SESSION_PREFS_ENC_PREFIX: &str = "kuku-prefs://enc1/";
+pub const SESSION_PREFS_ENC_AAD: &[u8] = b"kuku-session-prefs-enc1";
 pub const RELAY_CODE_PASSPHRASE_REQUIRED: &str = "RELAY_CODE_PASSPHRASE_REQUIRED";
 pub const RELAY_CODE_DECRYPT_FAILED_MSG: &str =
     "RELAY_CODE_DECRYPT_FAILED: 加密编码口令错误或数据已损坏";
+pub const SESSION_PREFS_PASSPHRASE_REQUIRED: &str = "SESSION_PREFS_PASSPHRASE_REQUIRED";
+pub const SESSION_PREFS_PASSPHRASE_TOO_SHORT: &str = "SESSION_PREFS_PASSPHRASE_TOO_SHORT";
+pub const SESSION_PREFS_DECRYPT_FAILED_MSG: &str =
+    "SESSION_PREFS_DECRYPT_FAILED: 同步密码错误或云端偏好数据已损坏";
 
 const RELAY_SYNC_VAULT_FILE: &str = "relay_sync_vault.json";
+const SESSION_PREFS_SYNC_VAULT_FILE: &str = "session_prefs_sync_vault.json";
+static PORTABLE_RAM_SESSION_PREFS_PASSPHRASE: std::sync::OnceLock<
+    std::sync::Mutex<Option<String>>,
+> = std::sync::OnceLock::new();
 const B64URL_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
@@ -255,9 +265,10 @@ fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
     }
 }
 
-pub(crate) fn encrypt_relay_bundle_envelope_with_params(
+pub(crate) fn encrypt_aes256gcm_envelope_with_params(
     plain_json: &[u8],
     passphrase_trimmed: &str,
+    aad: &[u8],
     iterations: u32,
     salt: [u8; 16],
     nonce: [u8; 12],
@@ -288,13 +299,13 @@ pub(crate) fn encrypt_relay_bundle_envelope_with_params(
     if aead_key
         .seal_in_place_append_tag(
             Nonce::assume_unique_for_key(nonce),
-            Aad::from(RELAY_BUNDLE_AAD),
+            Aad::from(aad),
             &mut ct_and_tag,
         )
         .is_err()
     {
         zeroize_bytes(&mut ct_and_tag);
-        return Err("failed to seal encrypted relay bundle".into());
+        return Err("failed to seal encrypted bundle".into());
     }
 
     let mut envelope = Vec::with_capacity(1 + 4 + 16 + 12 + ct_and_tag.len());
@@ -304,6 +315,78 @@ pub(crate) fn encrypt_relay_bundle_envelope_with_params(
     envelope.extend_from_slice(&nonce);
     envelope.extend_from_slice(&ct_and_tag);
     Ok(envelope)
+}
+
+fn decrypt_aes256gcm_envelope_with_aad(
+    envelope: &[u8],
+    passphrase_trimmed: &str,
+    aad: &[u8],
+    decrypt_err: &str,
+) -> Result<Vec<u8>, String> {
+    // 1 (version) + 4 (iterations) + 16 (salt) + 12 (nonce) + 16 (AES-GCM tag) = 49 bytes min.
+    if envelope.len() < 49 || envelope[0] != RELAY_BUNDLE_VERSION_V1 {
+        return Err(decrypt_err.to_owned());
+    }
+    let iterations = u32::from_be_bytes([envelope[1], envelope[2], envelope[3], envelope[4]]);
+    if !(RELAY_BUNDLE_MIN_PBKDF2_ITERATIONS..=RELAY_BUNDLE_MAX_PBKDF2_ITERATIONS)
+        .contains(&iterations)
+    {
+        return Err(decrypt_err.to_owned());
+    }
+    let Some(iter_nz) = NonZeroU32::new(iterations) else {
+        return Err(decrypt_err.to_owned());
+    };
+    let salt = &envelope[5..21];
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&envelope[21..33]);
+    let mut ct_and_tag = envelope[33..].to_vec();
+
+    let mut key_bytes = [0u8; 32];
+    pbkdf2_derive(
+        PBKDF2_HMAC_SHA256,
+        iter_nz,
+        salt,
+        passphrase_trimmed.as_bytes(),
+        &mut key_bytes,
+    );
+    let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes).map_err(|_| {
+        zeroize_bytes(&mut key_bytes);
+        zeroize_bytes(&mut ct_and_tag);
+        decrypt_err.to_owned()
+    })?;
+    zeroize_bytes(&mut key_bytes);
+    let aead_key = LessSafeKey::new(unbound);
+
+    let Ok(plain_len) = aead_key
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(aad),
+            &mut ct_and_tag,
+        )
+        .map(|plain_slice| plain_slice.len())
+    else {
+        zeroize_bytes(&mut ct_and_tag);
+        return Err(decrypt_err.to_owned());
+    };
+    ct_and_tag.truncate(plain_len);
+    Ok(ct_and_tag)
+}
+
+pub(crate) fn encrypt_relay_bundle_envelope_with_params(
+    plain_json: &[u8],
+    passphrase_trimmed: &str,
+    iterations: u32,
+    salt: [u8; 16],
+    nonce: [u8; 12],
+) -> Result<Vec<u8>, String> {
+    encrypt_aes256gcm_envelope_with_params(
+        plain_json,
+        passphrase_trimmed,
+        RELAY_BUNDLE_AAD,
+        iterations,
+        salt,
+        nonce,
+    )
 }
 
 /// Encodes one or more [`SelfHostedRelayNode`] entries into either:
@@ -414,54 +497,14 @@ pub fn decode_relay_bundle_code(
 
         let envelope = base64url_nopad_decode(b64_body)
             .map_err(|_| RELAY_CODE_DECRYPT_FAILED_MSG.to_owned())?;
-        // 1 (version) + 4 (iterations) + 16 (salt) + 12 (nonce) + 16 (AES-GCM tag) = 49 bytes min.
-        if envelope.len() < 49 || envelope[0] != RELAY_BUNDLE_VERSION_V1 {
-            return Err(RELAY_CODE_DECRYPT_FAILED_MSG.into());
-        }
-        let iterations =
-            u32::from_be_bytes([envelope[1], envelope[2], envelope[3], envelope[4]]);
-        if !(RELAY_BUNDLE_MIN_PBKDF2_ITERATIONS..=RELAY_BUNDLE_MAX_PBKDF2_ITERATIONS)
-            .contains(&iterations)
-        {
-            return Err(RELAY_CODE_DECRYPT_FAILED_MSG.into());
-        }
-        let Some(iter_nz) = NonZeroU32::new(iterations) else {
-            return Err(RELAY_CODE_DECRYPT_FAILED_MSG.into());
-        };
-        let salt = &envelope[5..21];
-        let mut nonce = [0u8; 12];
-        nonce.copy_from_slice(&envelope[21..33]);
-        let mut ct_and_tag = envelope[33..].to_vec();
-
-        let mut key_bytes = [0u8; 32];
-        pbkdf2_derive(
-            PBKDF2_HMAC_SHA256,
-            iter_nz,
-            salt,
-            pass.as_bytes(),
-            &mut key_bytes,
-        );
-        let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes).map_err(|_| {
-            zeroize_bytes(&mut key_bytes);
-            zeroize_bytes(&mut ct_and_tag);
-            RELAY_CODE_DECRYPT_FAILED_MSG.to_owned()
-        })?;
-        zeroize_bytes(&mut key_bytes);
-        let aead_key = LessSafeKey::new(unbound);
-
-        let Ok(plain_len) = aead_key
-            .open_in_place(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(RELAY_BUNDLE_AAD),
-                &mut ct_and_tag,
-            )
-            .map(|plain_slice| plain_slice.len())
-        else {
-            zeroize_bytes(&mut ct_and_tag);
-            return Err(RELAY_CODE_DECRYPT_FAILED_MSG.into());
-        };
-        let res = parse_and_normalize_bundle_json(&ct_and_tag[..plain_len]);
-        zeroize_bytes(&mut ct_and_tag);
+        let mut plain = decrypt_aes256gcm_envelope_with_aad(
+            &envelope,
+            pass,
+            RELAY_BUNDLE_AAD,
+            RELAY_CODE_DECRYPT_FAILED_MSG,
+        )?;
+        let res = parse_and_normalize_bundle_json(&plain);
+        zeroize_bytes(&mut plain);
         return res;
     }
 
@@ -534,6 +577,151 @@ pub fn save_relay_sync_passphrase(
     };
     let json = serde_json::to_string_pretty(&doc)
         .map_err(|e| format!("failed to serialize relay_sync_vault.json: {e}"))?;
+    crate::vault::atomic_write_string(&path, &json)
+}
+
+/// Encrypts a UTF-8 JSON session-preferences bundle with `PBKDF2-HMAC-SHA256 (210,000)`
+/// + `AES-256-GCM` using domain-separated `AAD = "kuku-session-prefs-enc1"`, returning
+///   `kuku-prefs://enc1/<base64url_nopad(envelope)>`.
+pub fn encrypt_session_prefs_bundle(json_utf8: &str, passphrase: &str) -> Result<String, String> {
+    let pass = passphrase.trim();
+    if pass.is_empty() {
+        return Err(SESSION_PREFS_PASSPHRASE_REQUIRED.into());
+    }
+    if pass.chars().count() < 6 {
+        return Err(SESSION_PREFS_PASSPHRASE_TOO_SHORT.into());
+    }
+    let rng = SystemRandom::new();
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 12];
+    if rng.fill(&mut salt).is_err() || rng.fill(&mut nonce).is_err() {
+        return Err("failed to generate cryptographic random salt/nonce".into());
+    }
+    let envelope = encrypt_aes256gcm_envelope_with_params(
+        json_utf8.as_bytes(),
+        pass,
+        SESSION_PREFS_ENC_AAD,
+        RELAY_BUNDLE_PBKDF2_ITERATIONS,
+        salt,
+        nonce,
+    )?;
+    Ok(format!(
+        "{SESSION_PREFS_ENC_PREFIX}{}",
+        base64url_nopad_encode(&envelope)
+    ))
+}
+
+/// Decrypts a `kuku-prefs://enc1/...` session-preferences bundle into its UTF-8 JSON payload.
+pub fn decrypt_session_prefs_bundle(code: &str, passphrase: &str) -> Result<String, String> {
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return Err(SESSION_PREFS_DECRYPT_FAILED_MSG.into());
+    }
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    let Some(b64_body) = strip_ascii_prefix_ignore_case(&compact, SESSION_PREFS_ENC_PREFIX) else {
+        return Err(SESSION_PREFS_DECRYPT_FAILED_MSG.into());
+    };
+    let pass = passphrase.trim();
+    if pass.is_empty() {
+        return Err(SESSION_PREFS_PASSPHRASE_REQUIRED.into());
+    }
+    let envelope =
+        base64url_nopad_decode(b64_body).map_err(|_| SESSION_PREFS_DECRYPT_FAILED_MSG.to_owned())?;
+    let mut plain = decrypt_aes256gcm_envelope_with_aad(
+        &envelope,
+        pass,
+        SESSION_PREFS_ENC_AAD,
+        SESSION_PREFS_DECRYPT_FAILED_MSG,
+    )?;
+    let out = String::from_utf8(plain.clone())
+        .map_err(|_| SESSION_PREFS_DECRYPT_FAILED_MSG.to_owned());
+    zeroize_bytes(&mut plain);
+    out
+}
+
+fn session_prefs_ram_slot() -> &'static std::sync::Mutex<Option<String>> {
+    PORTABLE_RAM_SESSION_PREFS_PASSPHRASE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn use_ram_only_session_prefs_vault() -> bool {
+    crate::portable::is_portable_mode() || crate::portable::is_read_only_portable()
+}
+
+/// Zeroizes and clears any in-RAM portable session-preferences sync passphrase.
+pub fn clear_portable_ram_session_prefs_passphrase() {
+    if let Ok(mut g) = session_prefs_ram_slot().lock()
+        && let Some(ref mut s) = *g
+    {
+        zeroize_string(s);
+        *g = None;
+    }
+}
+
+/// Loads and unseals the local E2EE session-preferences sync passphrase from
+/// `<data_dir>/session_prefs_sync_vault.json`, or strictly from process RAM in portable mode.
+pub fn load_session_prefs_sync_passphrase(data_dir: &Path) -> Option<String> {
+    if use_ram_only_session_prefs_vault() {
+        return session_prefs_ram_slot().lock().ok().and_then(|g| g.clone());
+    }
+    if data_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let path = data_dir.join(SESSION_PREFS_SYNC_VAULT_FILE);
+    let raw = fs::read_to_string(&path).ok()?;
+    let parsed: PersistedRelaySyncVault = serde_json::from_str(&raw).ok()?;
+    let trimmed = parsed.sealed_passphrase.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (mut plain, was_cleartext) = crate::vault::open_pin(data_dir, trimmed).ok()?;
+    if plain.trim().is_empty() {
+        zeroize_string(&mut plain);
+        return None;
+    }
+    if was_cleartext {
+        let snap = plain.clone();
+        crate::vault::with_migrate_lock(data_dir, || {
+            let _ = save_session_prefs_sync_passphrase(data_dir, Some(&snap));
+        });
+    }
+    Some(plain)
+}
+
+/// Stores or clears (`None` / blank) the local E2EE session-preferences sync passphrase.
+/// Strictly RAM-only when running in portable or read-only portable mode (`docs/22`).
+pub fn save_session_prefs_sync_passphrase(
+    data_dir: &Path,
+    passphrase: Option<&str>,
+) -> Result<(), String> {
+    let clean_opt = passphrase.map(str::trim).filter(|s| !s.is_empty());
+    if use_ram_only_session_prefs_vault() {
+        if let Ok(mut g) = session_prefs_ram_slot().lock() {
+            if let Some(ref mut old) = *g {
+                zeroize_string(old);
+            }
+            *g = clean_opt.map(ToOwned::to_owned);
+        }
+        return Ok(());
+    }
+    if data_dir.as_os_str().is_empty() {
+        return Err("data_dir is unavailable".into());
+    }
+    let path = data_dir.join(SESSION_PREFS_SYNC_VAULT_FILE);
+    let Some(clean) = clean_opt else {
+        if let Err(err) = fs::remove_file(&path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("failed to remove {}: {err}", path.display()));
+        }
+        return Ok(());
+    };
+    let sealed = crate::vault::seal_pin(data_dir, clean)?;
+    let doc = PersistedRelaySyncVault {
+        sealed_passphrase: sealed,
+        updated_at_ms: crate::cloud::now_epoch_ms(),
+    };
+    let json = serde_json::to_string_pretty(&doc)
+        .map_err(|e| format!("failed to serialize {SESSION_PREFS_SYNC_VAULT_FILE}: {e}"))?;
     crate::vault::atomic_write_string(&path, &json)
 }
 
@@ -760,5 +948,57 @@ mod tests {
         assert_eq!(decoded[0].connection_mode.as_deref(), Some("relay_only"));
         assert_eq!(decoded[0].link_mode.as_deref(), Some("https_stream"));
         assert_eq!(decoded[0].updated_at_ms, 1_765_500_123_456);
+    }
+
+    #[test]
+    fn session_prefs_bundle_roundtrip_wrong_pass_and_cross_domain_rejection() {
+        let sample = r#"{"v":1,"stageByHost":{"h1":{"qualityPreset":"ultra","preferredCodec":"auto","hybridGfxEnabled":false,"fps":60,"yuv444":true,"dataSaver":false,"viewMode":"fit","renderSharpen":true,"selectedTargetId":"mon-2","updatedAtMs":1700000001000}},"resolutionByKey":{},"scaleByKey":{}}"#;
+        let enc = encrypt_session_prefs_bundle(sample, "Prefs-Pass-2026").expect("encrypt prefs");
+        assert!(enc.starts_with(SESSION_PREFS_ENC_PREFIX));
+        assert!(!enc.contains("mon-2"));
+
+        assert_eq!(
+            encrypt_session_prefs_bundle(sample, "short").unwrap_err(),
+            SESSION_PREFS_PASSPHRASE_TOO_SHORT
+        );
+        assert_eq!(
+            decrypt_session_prefs_bundle(&enc, "").unwrap_err(),
+            SESSION_PREFS_PASSPHRASE_REQUIRED
+        );
+        assert!(
+            decrypt_session_prefs_bundle(&enc, "Wrong-Pass-2026")
+                .unwrap_err()
+                .starts_with("SESSION_PREFS_DECRYPT_FAILED:")
+        );
+        assert_eq!(
+            decrypt_session_prefs_bundle(&enc, "  Prefs-Pass-2026 ").expect("decrypt prefs"),
+            sample
+        );
+
+        // Cross-domain rejection: re-labeling a kuku-relay://enc1/ payload must fail AAD check.
+        let nodes = sample_nodes();
+        let relay_enc = encode_relay_bundle_code(&nodes, Some("Prefs-Pass-2026")).unwrap();
+        let forged = relay_enc.replacen(RELAY_BUNDLE_ENC_PREFIX, SESSION_PREFS_ENC_PREFIX, 1);
+        assert!(decrypt_session_prefs_bundle(&forged, "Prefs-Pass-2026").is_err());
+    }
+
+    #[test]
+    fn session_prefs_sync_passphrase_vault_seals_and_clears() {
+        let dir =
+            std::env::temp_dir().join(format!("kuku-prefs-sync-vault-{}", uuid::Uuid::new_v4()));
+        assert_eq!(load_session_prefs_sync_passphrase(&dir), None);
+        save_session_prefs_sync_passphrase(&dir, Some("  Prefs-Vault-8899  "))
+            .expect("save prefs vault");
+        let on_disk = fs::read_to_string(dir.join(SESSION_PREFS_SYNC_VAULT_FILE)).unwrap();
+        assert!(!on_disk.contains("Prefs-Vault-8899"));
+        assert!(on_disk.contains("enc:v1:"));
+        assert_eq!(
+            load_session_prefs_sync_passphrase(&dir).as_deref(),
+            Some("Prefs-Vault-8899")
+        );
+        save_session_prefs_sync_passphrase(&dir, None).expect("clear prefs vault");
+        assert_eq!(load_session_prefs_sync_passphrase(&dir), None);
+        assert!(!dir.join(SESSION_PREFS_SYNC_VAULT_FILE).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

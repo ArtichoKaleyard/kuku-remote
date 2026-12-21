@@ -1018,13 +1018,15 @@ pub(crate) fn configure_low_latency_tcp_for_mode(stream: &TcpStream, is_relay: b
     let sock_ref = socket2::SockRef::from(stream);
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
-        let buf_bytes = if is_relay {
-            512 * 1024
+        let (snd_bytes, rcv_bytes) = if is_relay {
+            (512 * 1024, 512 * 1024)
         } else {
-            4 * 1024 * 1024
+            // Keep Direct TCP send buffer bounded so Wi-Fi/Windows (where TCP_NOTSENT_LOWAT
+            // is unsupported) cannot queue 1s+ of video ahead of control/cursor/ping frames.
+            (512 * 1024, 2 * 1024 * 1024)
         };
-        let _ = sock_ref.set_send_buffer_size(buf_bytes);
-        let _ = sock_ref.set_recv_buffer_size(buf_bytes);
+        let _ = sock_ref.set_send_buffer_size(snd_bytes);
+        let _ = sock_ref.set_recv_buffer_size(rcv_bytes);
     }
     apply_tcp_notsent_lowat(stream, if is_relay { 64 * 1024 } else { 128 * 1024 });
     if !crate::p2p_config::is_relay_dscp_disabled() {

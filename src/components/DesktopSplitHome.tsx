@@ -1589,6 +1589,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
           {desktopPermissions?.platform === "windows" &&
             desktopPermissions.supported &&
             !desktopPermissions.is_elevated &&
+            !desktopPermissions.service_bridge_ready &&
             Boolean(agentHostStatus?.listening) &&
             !winAdminBannerDismissed &&
             activeSection !== "transfer" &&

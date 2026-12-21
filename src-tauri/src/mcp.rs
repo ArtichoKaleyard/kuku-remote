@@ -1718,13 +1718,30 @@ pub fn get_mcp_gateway_status(state: State<'_, RemoteAppState>) -> RemoteMcpGate
     }
 }
 
+pub(crate) fn filter_mcp_control_states_for_gateway(
+    gateway_enabled: bool,
+    states: Vec<Value>,
+) -> Vec<Value> {
+    if !gateway_enabled {
+        return Vec::new();
+    }
+    states
+}
+
 #[tauri::command]
 pub fn get_mcp_control_states(state: State<'_, RemoteAppState>) -> Vec<Value> {
-    if let Ok(guard) = state.mcp_engine.lock()
-        && let Some(ref eng) = *guard {
-            return eng.ui_list_control_states();
-        }
-    Vec::new()
+    if !MCP_GATEWAY_POLICY_LOADED.load(std::sync::atomic::Ordering::SeqCst) {
+        sync_mcp_gateway_enabled_from_disk(&state.data_dir);
+    }
+    let gateway_enabled = MCP_GATEWAY_ENABLED.load(std::sync::atomic::Ordering::SeqCst);
+    let states = if let Ok(guard) = state.mcp_engine.lock()
+        && let Some(ref eng) = *guard
+    {
+        eng.ui_list_control_states()
+    } else {
+        Vec::new()
+    };
+    filter_mcp_control_states_for_gateway(gateway_enabled, states)
 }
 
 #[tauri::command]
@@ -1734,6 +1751,12 @@ pub fn set_mcp_gateway_enabled(
 ) -> RemoteMcpGatewayStatus {
     MCP_GATEWAY_ENABLED.store(enabled, std::sync::atomic::Ordering::SeqCst);
     MCP_GATEWAY_POLICY_LOADED.store(true, std::sync::atomic::Ordering::SeqCst);
+    if !enabled
+        && let Ok(guard) = state.mcp_engine.lock()
+        && let Some(ref eng) = *guard
+    {
+        eng.ui_set_human_pause("__global__", false);
+    }
     if !kuku_remote::portable::is_portable_mode() && !kuku_remote::portable::is_read_only_portable() {
         kuku_remote::vault::with_migrate_lock(&state.data_dir, || {
             let mut pol = kuku_remote::vault::load_mcp_local_policy(&state.data_dir);
@@ -1769,5 +1792,26 @@ pub fn set_mcp_human_pause(
     McpSessionTriad {
         paused,
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_mcp_control_states_hides_entries_when_gateway_disabled() {
+        let states = vec![json!({
+            "host_id": "__global__",
+            "mode": "view",
+            "paused": true,
+            "holder": "human",
+            "epoch": 1,
+        })];
+        assert!(filter_mcp_control_states_for_gateway(false, states.clone()).is_empty());
+        assert_eq!(
+            filter_mcp_control_states_for_gateway(true, states).len(),
+            1
+        );
     }
 }

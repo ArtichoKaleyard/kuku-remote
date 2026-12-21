@@ -324,6 +324,40 @@ pub fn get_linux_prelogin_status() -> LinuxPreloginStatus {
     }
 }
 
+/// Resolves the non-root desktop user UID allowed to access `/run/kuku-remote/helper.sock` via
+/// `SO_PEERCRED`. Prefers `SUDO_UID` / `PKEXEC_UID`, then falls back to `data_dir`'s owner UID and
+/// `/run/user/<uid>` parsed from `XDG_RUNTIME_DIR` when executed from a `su` root shell.
+#[cfg(any(target_os = "linux", test))]
+fn resolve_service_owner_uid(
+    sudo_uid: Option<&str>,
+    pkexec_uid: Option<&str>,
+    xdg_runtime_dir: Option<&str>,
+    data_dir_uid: Option<u32>,
+    euid: u32,
+) -> u32 {
+    if let Some(uid) = sudo_uid
+        .or(pkexec_uid)
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&uid| uid != 0)
+    {
+        return uid;
+    }
+    if euid != 0 {
+        return euid;
+    }
+    if let Some(uid) = data_dir_uid.filter(|&uid| uid != 0) {
+        return uid;
+    }
+    if let Some(uid) = xdg_runtime_dir
+        .and_then(|raw| raw.trim().trim_end_matches('/').strip_prefix("/run/user/"))
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&uid| uid != 0)
+    {
+        return uid;
+    }
+    0
+}
+
 pub fn install_linux_prelogin_service(user_data_dir: &Path) -> Result<LinuxPreloginStatus, String> {
     if kuku_remote::portable::is_portable_mode() {
         return Err("便携模式下禁止安装宿主机系统服务".into());
@@ -354,12 +388,20 @@ pub fn install_linux_prelogin_service(user_data_dir: &Path) -> Result<LinuxPrelo
             stage_data.join(SOURCE_USER_DIR_FILE),
             user_data_dir.to_string_lossy().as_bytes(),
         );
-        let owner_uid: u32 = std::env::var("SUDO_UID")
-            .ok()
-            .or_else(|| std::env::var("PKEXEC_UID").ok())
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .filter(|&uid| uid != 0)
-            .unwrap_or_else(|| unsafe { libc::geteuid() });
+        let data_dir_uid = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(user_data_dir).ok().map(|m| m.uid())
+        };
+        let sudo_uid = std::env::var("SUDO_UID").ok();
+        let pkexec_uid = std::env::var("PKEXEC_UID").ok();
+        let xdg_runtime = std::env::var("XDG_RUNTIME_DIR").ok();
+        let owner_uid = resolve_service_owner_uid(
+            sudo_uid.as_deref(),
+            pkexec_uid.as_deref(),
+            xdg_runtime.as_deref(),
+            data_dir_uid,
+            unsafe { libc::geteuid() },
+        );
         let _ = fs::write(stage_data.join(OWNER_UID_FILE), owner_uid.to_string().as_bytes());
 
         // Ensure hosting_remembered + silent_autostart are active in SystemHost
@@ -392,7 +434,18 @@ pub fn install_linux_prelogin_service(user_data_dir: &Path) -> Result<LinuxPrelo
         let res = run_root_shell_script(&script);
         let _ = fs::remove_dir_all(&stage_dir);
         res?;
-        ensure_linux_prelogin_yield_keeper();
+        for _ in 0..18 {
+            if Path::new(LINUX_HELPER_SOCK_PATH).exists() {
+                super::linux::helper_ipc::invalidate_helper_avail_cache();
+                if super::linux::helper_ipc::is_helper_connected_or_available() {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let (ipc_ok, _) = super::linux::helper_ipc::helper_yield_prelogin_host_detailed();
+        ensure_linux_prelogin_yield_keeper_with_initial(ipc_ok);
+        crate::desktop_host::platform::invalidate_linux_capture_caches();
         Ok(get_linux_prelogin_status())
     }
     #[cfg(not(target_os = "linux"))]
@@ -426,7 +479,7 @@ pub fn uninstall_linux_prelogin_service() -> Result<LinuxPreloginStatus, String>
 }
 
 #[cfg(target_os = "linux")]
-pub fn ensure_linux_prelogin_yield_keeper() {
+fn ensure_linux_prelogin_yield_keeper_with_initial(initial_yielded: bool) {
     static YIELD_KEEPER_STARTED: AtomicBool = AtomicBool::new(false);
     if is_linux_prelogin_service_mode() || kuku_remote::portable::is_portable_mode() {
         return;
@@ -436,8 +489,8 @@ pub fn ensure_linux_prelogin_yield_keeper() {
     }
     let _ = std::thread::Builder::new()
         .name("kuku-linux-yield-keeper".into())
-        .spawn(|| {
-            let mut yielded_on_conn = false;
+        .spawn(move || {
+            let mut yielded_on_conn = initial_yielded;
             loop {
                 if Path::new(LINUX_HELPER_SOCK_PATH).exists() {
                     if !yielded_on_conn {
@@ -457,16 +510,34 @@ pub fn ensure_linux_prelogin_yield_keeper() {
         });
 }
 
+#[cfg(target_os = "linux")]
+pub fn ensure_linux_prelogin_yield_keeper() {
+    ensure_linux_prelogin_yield_keeper_with_initial(false);
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn ensure_linux_prelogin_yield_keeper() {}
 
 #[cfg(target_os = "linux")]
-pub fn notify_prelogin_service_user_gui_ready(_user_data_dir: &Path) {
-    ensure_linux_prelogin_yield_keeper();
+pub fn notify_prelogin_service_user_gui_ready(_user_data_dir: &Path) -> bool {
+    if !is_linux_prelogin_service_mode()
+        && !kuku_remote::portable::is_portable_mode()
+        && Path::new(LINUX_HELPER_SOCK_PATH).exists()
+    {
+        let (ipc_ok, prelogin_was_active) =
+            super::linux::helper_ipc::helper_yield_prelogin_host_detailed();
+        crate::desktop_host::platform::invalidate_linux_capture_caches();
+        ensure_linux_prelogin_yield_keeper_with_initial(ipc_ok);
+        return prelogin_was_active;
+    }
+    ensure_linux_prelogin_yield_keeper_with_initial(false);
+    false
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn notify_prelogin_service_user_gui_ready(_user_data_dir: &Path) {}
+pub fn notify_prelogin_service_user_gui_ready(_user_data_dir: &Path) -> bool {
+    false
+}
 
 #[cfg(target_os = "linux")]
 fn clear_system_dir_cloud_session_direct(sys_dir: &Path) -> bool {
@@ -854,21 +925,23 @@ pub fn install_linux_gui_privacy_signal_handlers() {
 
 #[cfg(target_os = "linux")]
 impl super::linux::helper_ipc::HelperServiceHandler for LinuxServiceIpcState {
-    fn on_user_gui_yield_request(&self) -> bool {
+    fn on_user_gui_yield_request(&self) -> (bool, bool) {
+        let was_active = self.prelogin_hosting_active.load(Ordering::Acquire);
         self.active_yield_clients.fetch_add(1, Ordering::AcqRel);
         self.last_gui_seen_ms
             .store(self.now_ms(), Ordering::Release);
         self.disconnected_at_ms.store(0, Ordering::Release);
         self.gui_yielded.store(true, Ordering::Release);
 
-        // Wait up to 400ms for the pre-login KRP/LAN host loop to finish yielding
+        // Wait up to 1500ms for the pre-login KRP/LAN host loop to finish yielding (including
+        // slower ARM hosts completing `shutdown_cloud()` + `sync_cloud_session_back_to_user_dir()`).
         let start = Instant::now();
         while self.prelogin_hosting_active.load(Ordering::Acquire)
-            && start.elapsed() < Duration::from_millis(400)
+            && start.elapsed() < Duration::from_millis(1500)
         {
             std::thread::sleep(Duration::from_millis(20));
         }
-        true
+        (true, was_active)
     }
 
     fn on_user_gui_heartbeat(&self) {
@@ -1191,6 +1264,37 @@ mod tests {
     }
 
     #[test]
+    fn resolve_service_owner_uid_falls_back_from_root_shell() {
+        // Explicit SUDO_UID / PKEXEC_UID win when non-zero
+        assert_eq!(
+            resolve_service_owner_uid(Some("1001"), Some("1002"), Some("/run/user/1003"), Some(1004), 0),
+            1001
+        );
+        assert_eq!(
+            resolve_service_owner_uid(None, Some("1002"), Some("/run/user/1003"), Some(1004), 0),
+            1002
+        );
+        // Non-root caller keeps its own UID when SUDO_UID/PKEXEC_UID unset
+        assert_eq!(
+            resolve_service_owner_uid(None, None, Some("/run/user/1003"), Some(1004), 1005),
+            1005
+        );
+        // Root shell (`su`) without SUDO_UID/PKEXEC_UID falls back to data_dir owner UID, then XDG_RUNTIME_DIR
+        assert_eq!(
+            resolve_service_owner_uid(None, None, Some("/run/user/1003"), Some(1004), 0),
+            1004
+        );
+        assert_eq!(
+            resolve_service_owner_uid(None, None, Some("/run/user/1003/"), Some(0), 0),
+            1003
+        );
+        assert_eq!(
+            resolve_service_owner_uid(Some("0"), Some("0"), None, None, 0),
+            0
+        );
+    }
+
+    #[test]
     fn display_manager_target_parses_sddm_and_gdm() {
         assert_eq!(
             parse_display_manager_from_target("/usr/lib/systemd/system/sddm.service").as_deref(),
@@ -1304,5 +1408,16 @@ mod tests {
         assert_eq!(sec.get("silent_autostart").and_then(|v| v.as_bool()), Some(true));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn yield_message_marker_and_non_linux_notify_stub_contract() {
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            crate::linux::helper_ipc::YIELD_MSG_PRELOGIN_WAS_ACTIVE,
+            "prelogin_was_active"
+        );
+        #[cfg(not(target_os = "linux"))]
+        assert!(!notify_prelogin_service_user_gui_ready(Path::new("/tmp")));
     }
 }

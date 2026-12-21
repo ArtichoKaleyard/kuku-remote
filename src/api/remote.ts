@@ -10,6 +10,8 @@ import type {
   BossKeyStatusView,
   BuildFlavorInfo,
   BuiltinKeymapSummary,
+  CloudAuthCaptchaView,
+  CloudAuthContextView,
   CloudFeedbackFollowUpRequest,
   CloudFeedbackFollowUpResponse,
   CloudFeedbackLookupTicket,
@@ -68,6 +70,7 @@ import type {
   ResolvedRemoteDropTarget,
   SavedHostBookmark,
   SelfHostedRelayNode,
+  SendAuthEmailCodeResult,
   StageTabDropActionResult,
   StageTabDropProbeResult,
   StageWindowSummary,
@@ -457,12 +460,59 @@ export const remoteApi = {
     return invoke<AccountSessionView>("get_account_session");
   },
 
+  getCloudAuthContext(cloudUrl?: string | null): Promise<CloudAuthContextView> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
+    return invoke<CloudAuthContextView>("get_cloud_auth_context", {
+      cloudUrl: cloudUrl && cloudUrl.trim() ? cloudUrl.trim() : null,
+    });
+  },
+
+  getCloudAuthCaptcha(cloudUrl?: string | null): Promise<CloudAuthCaptchaView> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
+    return invoke<CloudAuthCaptchaView>("get_cloud_auth_captcha", {
+      cloudUrl: cloudUrl && cloudUrl.trim() ? cloudUrl.trim() : null,
+    });
+  },
+
+  sendCloudAuthEmailCode(opts: {
+    purpose: "login" | "register";
+    email: string;
+    captchaId?: string | null;
+    captchaCode?: string | null;
+    turnstileToken?: string | null;
+    locale?: string | null;
+    cloudUrl?: string | null;
+  }): Promise<SendAuthEmailCodeResult> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
+    return invoke<SendAuthEmailCodeResult>("send_cloud_auth_email_code", {
+      purpose: opts.purpose,
+      email: opts.email,
+      captchaId: opts.captchaId && opts.captchaId.trim() ? opts.captchaId.trim() : null,
+      captchaCode: opts.captchaCode && opts.captchaCode.trim() ? opts.captchaCode.trim() : null,
+      turnstileToken:
+        opts.turnstileToken && opts.turnstileToken.trim() ? opts.turnstileToken.trim() : null,
+      locale: opts.locale && opts.locale.trim() ? opts.locale.trim() : null,
+      cloudUrl: opts.cloudUrl && opts.cloudUrl.trim() ? opts.cloudUrl.trim() : null,
+    });
+  },
+
   signInPioneerAccount(
     email: string,
     password?: string | null,
     displayName?: string | null,
     mode?: "login" | "register" | "lan",
-    cloudUrl?: string | null
+    cloudUrl?: string | null,
+    opts?: {
+      emailCode?: string | null;
+      turnstileToken?: string | null;
+      loginMethod?: "password" | "email_code" | null;
+    }
   ): Promise<AccountSessionView> {
     if (!CLOUD_COMPILED_IN) {
       return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
@@ -473,6 +523,10 @@ export const remoteApi = {
       displayName: displayName ?? null,
       mode: mode ?? "login",
       cloudUrl: cloudUrl && cloudUrl.trim() ? cloudUrl.trim() : null,
+      emailCode: opts?.emailCode && opts.emailCode.trim() ? opts.emailCode.trim() : null,
+      turnstileToken:
+        opts?.turnstileToken && opts.turnstileToken.trim() ? opts.turnstileToken.trim() : null,
+      loginMethod: opts?.loginMethod ?? null,
     });
   },
 
@@ -591,6 +645,19 @@ export const remoteApi = {
 
   clearDiagnosticLogs(): Promise<void> {
     return invoke<void>("clear_diagnostic_logs");
+  },
+
+  exportDiagnosticLogsZip(
+    extraEnvJson?: string
+  ): Promise<import("../types/remote").ExportedDiagnosticZip> {
+    if (isWebControllerRuntime()) {
+      return Promise.reject(
+        new Error("ZIP log export is only available in the desktop/mobile native app")
+      );
+    }
+    return invoke<import("../types/remote").ExportedDiagnosticZip>("export_diagnostic_logs_zip", {
+      extraEnvJson: extraEnvJson ?? null,
+    });
   },
 
   getPendingCrashReport(): Promise<LocalCrashPendingReport | null> {
@@ -1143,6 +1210,54 @@ export const remoteApi = {
             window.sessionStorage.setItem("kuku.web.v1.relay_sync_passphrase", clean);
           } else {
             window.sessionStorage.removeItem("kuku.web.v1.relay_sync_passphrase");
+          }
+        } catch {
+          // ignore sessionStorage error
+        }
+      }
+    }
+  },
+
+  async getSessionPrefsSyncPassphrase(): Promise<string | null> {
+    try {
+      return await invoke<string | null>("get_session_prefs_sync_passphrase");
+    } catch (err) {
+      if (
+        !/get_session_prefs_sync_passphrase|not found|unknown command|unsupported/i.test(
+          String(err)
+        )
+      ) {
+        throw err;
+      }
+      if (typeof window !== "undefined") {
+        try {
+          return window.sessionStorage.getItem("kuku.web.v1.session_prefs_sync_passphrase");
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    }
+  },
+
+  async setSessionPrefsSyncPassphrase(passphrase: string | null): Promise<void> {
+    const clean = passphrase && passphrase.trim() ? passphrase.trim() : null;
+    try {
+      await invoke<void>("set_session_prefs_sync_passphrase", { passphrase: clean });
+    } catch (err) {
+      if (
+        !/set_session_prefs_sync_passphrase|not found|unknown command|unsupported/i.test(
+          String(err)
+        )
+      ) {
+        throw err;
+      }
+      if (typeof window !== "undefined") {
+        try {
+          if (clean) {
+            window.sessionStorage.setItem("kuku.web.v1.session_prefs_sync_passphrase", clean);
+          } else {
+            window.sessionStorage.removeItem("kuku.web.v1.session_prefs_sync_passphrase");
           }
         } catch {
           // ignore sessionStorage error
@@ -2999,6 +3114,20 @@ export const remoteApi = {
 
   totp2faConfirm(code: string): Promise<{ totp_enabled: boolean; recovery_codes: string[] }> {
     return invoke("totp_2fa_confirm", { code });
+  },
+
+  totp2faVerifyStepUp(opts: {
+    code?: string;
+    recoveryCode?: string;
+  }): Promise<{
+    verified: boolean;
+    method: string;
+    recovery_codes_remaining?: number;
+  }> {
+    return invoke("totp_2fa_verify_step_up", {
+      code: opts.code ?? null,
+      recoveryCode: opts.recoveryCode ?? null,
+    });
   },
 
   totp2faVerifyLogin(opts: {

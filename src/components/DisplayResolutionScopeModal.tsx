@@ -3,10 +3,12 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { DecisionDialog } from "./DecisionDialog";
 import React, { useEffect } from "react";
-import type {
-  DisplayResolutionRequestSpec,
-  DisplayResolutionScope,
-  SavedDisplayResolutionPolicy,
+import {
+  loadPreferredDisplayResolutionScope,
+  type DisplayResolutionRequestSpec,
+  type DisplayResolutionScope,
+  type PreferredDisplayResolutionScope,
+  type SavedDisplayResolutionPolicy,
 } from "../utils/displayResolutionPolicy";
 
 export interface DisplayResolutionScopeModalProps {
@@ -14,6 +16,7 @@ export interface DisplayResolutionScopeModalProps {
   open: boolean;
   spec: DisplayResolutionRequestSpec | null;
   currentSavedPolicy: SavedDisplayResolutionPolicy | null;
+  preferredScope?: PreferredDisplayResolutionScope;
   busy?: boolean;
   onSelectScope: (scope: DisplayResolutionScope) => void;
   onCancel: () => void;
@@ -22,7 +25,18 @@ export interface DisplayResolutionScopeModalProps {
 export function DisplayResolutionScopeModal(
   props: DisplayResolutionScopeModalProps
 ): React.ReactElement | null {
-  const { t, open, spec, currentSavedPolicy, busy = false, onSelectScope, onCancel } = props;
+  const {
+    t,
+    open,
+    spec,
+    currentSavedPolicy,
+    preferredScope,
+    busy = false,
+    onSelectScope,
+    onCancel,
+  } = props;
+  const resolvedPreferredScope: PreferredDisplayResolutionScope =
+    preferredScope ?? loadPreferredDisplayResolutionScope();
 
   useEffect(() => {
     if (!open) return;
@@ -55,6 +69,7 @@ export function DisplayResolutionScopeModal(
     badge: string;
     desc: string;
     isCurrent: boolean;
+    isLastUsed: boolean;
   }> = [
     {
       scope: "temporary",
@@ -62,6 +77,7 @@ export function DisplayResolutionScopeModal(
       badge: t("stage.resScopeTempBadge"),
       desc: isRestore ? t("stage.resScopeRestoreTempDesc") : t("stage.resScopeTempDesc"),
       isCurrent: false,
+      isLastUsed: !isRestore && resolvedPreferredScope === "temporary",
     },
     {
       scope: "on_connect",
@@ -69,6 +85,7 @@ export function DisplayResolutionScopeModal(
       badge: t("stage.resScopeOnConnectBadge"),
       desc: isRestore ? t("stage.resScopeRestoreClearDesc") : t("stage.resScopeOnConnectDesc"),
       isCurrent: !isRestore && currentSavedPolicy?.scope === "on_connect",
+      isLastUsed: !isRestore && resolvedPreferredScope === "on_connect",
     },
     {
       scope: "permanent",
@@ -76,6 +93,7 @@ export function DisplayResolutionScopeModal(
       badge: t("stage.resScopePermanentBadge"),
       desc: isRestore ? t("stage.resScopeRestorePermDesc") : t("stage.resScopePermanentDesc"),
       isCurrent: !isRestore && currentSavedPolicy?.scope === "permanent",
+      isLastUsed: false,
     },
   ];
 
@@ -87,7 +105,7 @@ export function DisplayResolutionScopeModal(
       busy={busy}
       onCancel={onCancel}
       actions={
-        <Button type="button" variant="outline" disabled={busy} data-initial-focus="" onClick={onCancel}>
+        <Button type="button" variant="outline" disabled={busy} onClick={onCancel}>
           {t("common.cancel")}
         </Button>
       }
@@ -99,13 +117,23 @@ export function DisplayResolutionScopeModal(
       <div className="grid min-w-0 grid-cols-1 gap-2">
         {options.map(opt => (
           <Button key={opt.scope} type="button" variant={opt.isCurrent ? "secondary" : "outline"}
-            className="h-auto w-full min-w-0 flex-col items-stretch gap-1.5 whitespace-normal p-3 text-left"
+            data-initial-focus={opt.isLastUsed ? "" : undefined}
+            className={`h-auto w-full min-w-0 flex-col items-stretch gap-1.5 whitespace-normal p-3 text-left ${
+              opt.isLastUsed && !opt.isCurrent ? "border-primary/60 ring-1 ring-primary/30" : ""
+            }`}
             data-testid={"res-scope-" + opt.scope} disabled={busy} onClick={() => onSelectScope(opt.scope)}>
             <span className="flex flex-wrap items-center justify-between gap-2 font-semibold">
               {opt.title}
-              <Badge variant={opt.isCurrent ? "default" : "secondary"}>
-                {opt.isCurrent ? t("stage.resScopeActiveTag") : opt.badge}
-              </Badge>
+              <span className="flex items-center gap-1.5">
+                {opt.isLastUsed && (
+                  <Badge variant="outline" className="border-primary/40 text-primary">
+                    {t("stage.resScopeLastUsedBadge")}
+                  </Badge>
+                )}
+                <Badge variant={opt.isCurrent ? "default" : "secondary"}>
+                  {opt.isCurrent ? t("stage.resScopeActiveTag") : opt.badge}
+                </Badge>
+              </span>
             </span>
             <span className="text-xs font-normal leading-relaxed text-muted-foreground">{opt.desc}</span>
           </Button>

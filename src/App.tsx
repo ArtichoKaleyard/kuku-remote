@@ -228,6 +228,13 @@ import {
   type DeviceUserMetaMap,
 } from "./utils/deviceMetadata";
 import {
+  applySyncedSessionPrefsBundleToLocal,
+  buildSyncedSessionPrefsEnvelope,
+  decryptSyncedSessionPrefsEnvelope,
+  type SessionPrefsSyncAuthMode,
+  type SyncedSessionPrefsEnvelope,
+} from "./utils/sessionPrefsCloudSync";
+import {
   decodeRelayBundleCode,
   parseFallbackConsentError,
 } from "./utils/relayNodeCode";
@@ -252,6 +259,16 @@ import {
 import {
   ControlCenterSsoSection,
 } from "./components/ControlCenterSsoSection";
+import { EmailOtpCaptchaField } from "./components/EmailOtpCaptchaField";
+import {
+  TurnstileEmbedWidget,
+  type TurnstileEmbedWidgetHandle,
+} from "./components/TurnstileEmbedWidget";
+import {
+  formatAllowedDomainsHint,
+  formatAllowedDomainsLabel,
+  isAllowedRegistrationEmail,
+} from "./utils/emailPolicy";
 import { CLOUD_COMPILED_IN, isCloudEnabled } from "./config/cloudFeature";
 import {
   HostAntiFraudConfirmModal,
@@ -777,6 +794,28 @@ export default function App() {
   const [relaySyncPassphrase, setRelaySyncPassphraseState] = useState<string | null>(null);
   const [cloudE2eeNeedsUnlock, setCloudE2eeNeedsUnlock] = useState<boolean>(false);
   const [hasCloudRelaySyncEnvelope, setHasCloudRelaySyncEnvelope] = useState<boolean>(false);
+  const [sessionPrefsSyncEnabled, setSessionPrefsSyncEnabled] = useState<boolean>(false);
+  const [sessionPrefsSyncAuthMode, setSessionPrefsSyncAuthMode] =
+    useState<SessionPrefsSyncAuthMode>("passphrase");
+  const [sessionPrefsSyncPassphrase, setSessionPrefsSyncPassphraseState] = useState<string | null>(
+    null
+  );
+  const [sessionPrefsSyncNeedsUnlock, setSessionPrefsSyncNeedsUnlock] = useState<boolean>(false);
+  const [hasCloudSessionPrefsEnvelope, setHasCloudSessionPrefsEnvelope] = useState<boolean>(false);
+  const sessionPrefsSyncEnabledRef = useRef<boolean>(false);
+  sessionPrefsSyncEnabledRef.current = sessionPrefsSyncEnabled;
+  const sessionPrefsSyncAuthModeRef = useRef<SessionPrefsSyncAuthMode>("passphrase");
+  sessionPrefsSyncAuthModeRef.current = sessionPrefsSyncAuthMode;
+  const sessionPrefsSyncPassphraseRef = useRef<string | null>(null);
+  sessionPrefsSyncPassphraseRef.current = sessionPrefsSyncPassphrase;
+  const sessionPrefsSyncNeedsUnlockRef = useRef<boolean>(false);
+  sessionPrefsSyncNeedsUnlockRef.current = sessionPrefsSyncNeedsUnlock;
+  const applyingRemoteSessionPrefsRef = useRef<boolean>(false);
+  const lastMergedSessionPrefsTsRef = useRef<number>(0);
+  const localSessionPrefsOptOutRef = useRef<boolean>(
+    typeof window !== "undefined" &&
+      window.localStorage.getItem("kuku-remote-session-prefs-sync-optout") === "1"
+  );
   const [fallbackConsentPrompt, setFallbackConsentPrompt] =
     useState<SelfHostedFallbackPromptState | null>(null);
   const [fallbackConsentBusy, setFallbackConsentBusy] = useState<boolean>(false);
@@ -858,6 +897,7 @@ export default function App() {
       syncEnabled?: boolean;
       includeKeys?: boolean;
       passphrase?: string | null;
+      sessionPrefsEnvelopeOverride?: SyncedSessionPrefsEnvelope | null;
     }) => {
       if (!account?.signed_in || account.trust_mode === "temporary") return;
       const wantSync = overrides?.syncEnabled ?? relaySyncEnabledRef.current;
@@ -885,11 +925,40 @@ export default function App() {
             deletedIds: pmSnap.deleted_ids,
           }
         : undefined;
+      let sessionPrefsEnvelope: SyncedSessionPrefsEnvelope | undefined;
+      if (overrides && "sessionPrefsEnvelopeOverride" in overrides) {
+        sessionPrefsEnvelope = overrides.sessionPrefsEnvelopeOverride ?? undefined;
+      } else {
+        const existingSessionEnv = parseCloudClientPreferences(
+          accountLatestRef.current?.client_prefs_json
+        )?.sessionPrefs;
+        if (sessionPrefsSyncEnabledRef.current && !sessionPrefsSyncNeedsUnlockRef.current) {
+          const authMode = sessionPrefsSyncAuthModeRef.current;
+          if (authMode === "totp") {
+            sessionPrefsEnvelope = await buildSyncedSessionPrefsEnvelope({
+              enabled: true,
+              authMode: "totp",
+            });
+          } else if (sessionPrefsSyncPassphraseRef.current) {
+            sessionPrefsEnvelope = await buildSyncedSessionPrefsEnvelope({
+              enabled: true,
+              authMode: "passphrase",
+              passphrase: sessionPrefsSyncPassphraseRef.current,
+            });
+          } else {
+            sessionPrefsEnvelope = existingSessionEnv;
+          }
+        } else {
+          // Never wipe another device's cloud sessionPrefs when this device is paused or locked.
+          sessionPrefsEnvelope = existingSessionEnv;
+        }
+      }
       const json = serializeCloudClientPreferences(
         overrides?.theme ?? themePrefsLatestRef.current,
         overrides?.devices ?? deviceMetaLatestRef.current,
         relayEnvelope,
-        portMappingEnvelope
+        portMappingEnvelope,
+        sessionPrefsEnvelope
       );
       lastAppliedCloudPrefsRef.current = json;
       const nextAcc = await remoteApi.updateAccountProfile({ clientPrefsJson: json });
@@ -974,6 +1043,12 @@ export default function App() {
   const [emailInput, setEmailInput] = useState("");
   const [passwordInput, setPasswordInput] = useState("");
   const [displayNameInput, setDisplayNameInput] = useState("");
+  const [authContext, setAuthContext] = useState<import("./types/remote").CloudAuthContextView | null>(null);
+  const [authContextLoading, setAuthContextLoading] = useState(false);
+  const [loginMethod, setLoginMethod] = useState<"password" | "email_code">("password");
+  const [authEmailCodeInput, setAuthEmailCodeInput] = useState("");
+  const [turnstileToken, setTurnstileToken] = useState("");
+  const turnstileWidgetRef = useRef<TurnstileEmbedWidgetHandle | null>(null);
   const [privateCloud, setPrivateCloud] = useState<PrivateCloudStatusView | null>(null);
   const [peerIdInput, setPeerIdInput] = useState("");
   const [currentPwdInput, setCurrentPwdInput] = useState("");
@@ -2078,6 +2153,8 @@ export default function App() {
         ev.stopPropagation();
         void (async () => {
           try {
+            const gw = await remoteApi.getMcpGatewayStatus().catch(() => null);
+            if (gw && !gw.running) return;
             const states = await remoteApi.getMcpControlStates().catch(() => []);
             const nextPaused = !states.some((s) => s.paused);
             await remoteApi.setMcpHumanPause("__global__", nextPaused).catch(() => null);
@@ -2245,6 +2322,11 @@ export default function App() {
       if (!account?.signed_in) {
         setCloudE2eeNeedsUnlock(false);
         setHasCloudRelaySyncEnvelope(false);
+        setSessionPrefsSyncNeedsUnlock(false);
+        setHasCloudSessionPrefsEnvelope(false);
+        setSessionPrefsSyncEnabled(false);
+        setSessionPrefsSyncPassphraseState(null);
+        lastMergedSessionPrefsTsRef.current = 0;
       }
       return;
     }
@@ -2285,6 +2367,67 @@ export default function App() {
           }
         })
         .catch(() => {});
+    }
+
+    const remoteSessionEnv = remotePrefs.sessionPrefs;
+    setHasCloudSessionPrefsEnvelope(Boolean(remoteSessionEnv?.enabled));
+    if (remoteSessionEnv?.enabled) {
+      setSessionPrefsSyncAuthMode(remoteSessionEnv.authMode);
+      sessionPrefsSyncAuthModeRef.current = remoteSessionEnv.authMode;
+      const isNewer = remoteSessionEnv.updatedAtMs > lastMergedSessionPrefsTsRef.current;
+      if (remoteSessionEnv.authMode === "totp" && remoteSessionEnv.bundle) {
+        setSessionPrefsSyncNeedsUnlock(false);
+        if (!localSessionPrefsOptOutRef.current) {
+          setSessionPrefsSyncEnabled(true);
+          sessionPrefsSyncEnabledRef.current = true;
+          if (isNewer) {
+            lastMergedSessionPrefsTsRef.current = remoteSessionEnv.updatedAtMs;
+            applyingRemoteSessionPrefsRef.current = true;
+            try {
+              applySyncedSessionPrefsBundleToLocal(remoteSessionEnv.bundle);
+            } finally {
+              applyingRemoteSessionPrefsRef.current = false;
+            }
+          }
+        }
+      } else if (remoteSessionEnv.authMode === "passphrase" && remoteSessionEnv.encryptedBundle) {
+        void (async () => {
+          const pass =
+            sessionPrefsSyncPassphraseRef.current ??
+            (await remoteApi.getSessionPrefsSyncPassphrase().catch(() => null));
+          if (!pass || !pass.trim()) {
+            setSessionPrefsSyncNeedsUnlock(true);
+            return;
+          }
+          if (!sessionPrefsSyncPassphraseRef.current) {
+            setSessionPrefsSyncPassphraseState(pass);
+            sessionPrefsSyncPassphraseRef.current = pass;
+          }
+          try {
+            const decodedBundle = await decryptSyncedSessionPrefsEnvelope(remoteSessionEnv, pass);
+            setSessionPrefsSyncNeedsUnlock(false);
+            if (!localSessionPrefsOptOutRef.current) {
+              setSessionPrefsSyncEnabled(true);
+              sessionPrefsSyncEnabledRef.current = true;
+              if (isNewer) {
+                lastMergedSessionPrefsTsRef.current = remoteSessionEnv.updatedAtMs;
+                applyingRemoteSessionPrefsRef.current = true;
+                try {
+                  applySyncedSessionPrefsBundleToLocal(decodedBundle);
+                } finally {
+                  applyingRemoteSessionPrefsRef.current = false;
+                }
+              }
+            }
+          } catch {
+            setSessionPrefsSyncNeedsUnlock(true);
+          }
+        })();
+      }
+    } else if (remoteSessionEnv && !remoteSessionEnv.enabled) {
+      setSessionPrefsSyncNeedsUnlock(false);
+      setSessionPrefsSyncEnabled(false);
+      sessionPrefsSyncEnabledRef.current = false;
     }
 
     const remoteRelayEnv = remotePrefs.selfHostedRelays;
@@ -2479,15 +2622,30 @@ export default function App() {
       setHostPrivacyPrefsMap(loadHostPrivacyPreferencesMap());
     };
     window.addEventListener("storage", onStorage);
+    const onSessionPrefsDirty = () => {
+      if (
+        !applyingRemoteSessionPrefsRef.current &&
+        sessionPrefsSyncEnabledRef.current &&
+        !sessionPrefsSyncNeedsUnlockRef.current
+      ) {
+        scheduleCloudPrefsUpload();
+      }
+    };
     window.addEventListener(THEME_V2_SYNC_EVENT, onThemeV2Sync);
     window.addEventListener(STAGE_PREFS_SYNC_EVENT, onStagePrefsSync);
     window.addEventListener(STAGE_DISPLAY_PREFS_SYNC_EVENT, onStageDisplayPrefsSync);
+    window.addEventListener(STAGE_DISPLAY_PREFS_SYNC_EVENT, onSessionPrefsDirty);
+    window.addEventListener("kuku-display-res-policy-changed", onSessionPrefsDirty);
+    window.addEventListener("kuku-display-system-scale-changed", onSessionPrefsDirty);
     window.addEventListener(STAGE_PRIVACY_PREFS_SYNC_EVENT, onHostPrivacyPrefsSync);
     return () => {
       window.removeEventListener("storage", onStorage);
       window.removeEventListener(THEME_V2_SYNC_EVENT, onThemeV2Sync);
       window.removeEventListener(STAGE_PREFS_SYNC_EVENT, onStagePrefsSync);
       window.removeEventListener(STAGE_DISPLAY_PREFS_SYNC_EVENT, onStageDisplayPrefsSync);
+      window.removeEventListener(STAGE_DISPLAY_PREFS_SYNC_EVENT, onSessionPrefsDirty);
+      window.removeEventListener("kuku-display-res-policy-changed", onSessionPrefsDirty);
+      window.removeEventListener("kuku-display-system-scale-changed", onSessionPrefsDirty);
       window.removeEventListener(STAGE_PRIVACY_PREFS_SYNC_EVENT, onHostPrivacyPrefsSync);
     };
   }, []);
@@ -3495,7 +3653,11 @@ export default function App() {
         selectedHostIdRef.current = list[0].host_id;
         setSelectedHostId(list[0].host_id);
         if (list[0].targets.length > 0) {
-          setSelectedTargetId(list[0].targets[0].id);
+          const savedTid = resolveInitialStageDisplayPrefs(list[0].host_id).selectedTargetId;
+          const matchTid = savedTid
+            ? list[0].targets.find((tg) => tg.id === savedTid)?.id
+            : undefined;
+          setSelectedTargetId(matchTid ?? list[0].targets[0].id);
         }
       }
     } catch {
@@ -4039,11 +4201,13 @@ export default function App() {
         setSelectedHostId(view.host_id);
       }
       const hostTargets = Array.isArray(view.targets) ? view.targets : [];
+      const savedTid = resolveInitialStageDisplayPrefs(view.host_id).selectedTargetId;
       const chosen =
         hostTargets.length > 0
           ? (preferredTargetId
               ? hostTargets.find((tg) => tg.id === preferredTargetId)
               : undefined) ??
+            (savedTid ? hostTargets.find((tg) => tg.id === savedTid) : undefined) ??
             hostTargets.find((tg) => tg.status === "running" || tg.status === "online") ??
             hostTargets[0]
           : null;
@@ -4671,6 +4835,10 @@ export default function App() {
         .getRelaySyncPassphrase()
         .then((pass) => setRelaySyncPassphraseState(pass))
         .catch(() => {});
+      void remoteApi
+        .getSessionPrefsSyncPassphrase()
+        .then((pass) => setSessionPrefsSyncPassphraseState(pass))
+        .catch(() => {});
       void remoteApi.listSelfHostedRelays().then(setSelfHostedNodes).catch(() => {});
       if (CLOUD_COMPILED_IN) {
         void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
@@ -4790,6 +4958,10 @@ export default function App() {
     void remoteApi
       .getRelaySyncPassphrase()
       .then((pass) => setRelaySyncPassphraseState(pass))
+      .catch(() => {});
+    void remoteApi
+      .getSessionPrefsSyncPassphrase()
+      .then((pass) => setSessionPrefsSyncPassphraseState(pass))
       .catch(() => {});
     void remoteApi.listSelfHostedRelays().then(setSelfHostedNodes).catch(() => {});
     void refreshSavedBookmarks();
@@ -7855,7 +8027,9 @@ export default function App() {
       (activeTarget.capabilities.desktop ||
         activeTarget.capabilities.node_kind === "windows_desktop" ||
         activeTarget.capabilities.node_kind === "mac_os_desktop" ||
-        activeTarget.capabilities.node_kind === "linux_desktop")
+        activeTarget.capabilities.node_kind === "linux_desktop" ||
+        activeTarget.capabilities.node_kind === "harmony_os_desktop" ||
+        activeTarget.capabilities.node_kind === "linux_server")
   );
 
   const exitRelativeMouseLock = useCallback(
@@ -8327,7 +8501,8 @@ export default function App() {
         !isDedicatedSlotWindowRef.current &&
         e.ctrlKey &&
         e.altKey &&
-        !e.metaKey
+        !e.metaKey &&
+        !e.getModifierState?.("AltGraph")
       ) {
         const tabs = stageWindowPayloadRef.current?.tabs ?? [];
         if (tabs.length > 1) {
@@ -8556,6 +8731,10 @@ export default function App() {
       const rawUsage = fullHidKeyboard
         ? resolvedKey?.usage
         : ANDROID_HID_MAP[effCode];
+      if (e.code === "Tab" || e.key === "Tab") {
+        // Always prevent browser/WKWebView focus traversal from jumping onto Display i toolbar buttons.
+        e.preventDefault();
+      }
       if (rawUsage !== undefined) {
         e.preventDefault();
         lastStageUserInputAtRef.current = performance.now();
@@ -10246,6 +10425,7 @@ export default function App() {
         setCustomBitrateMbps(savedDisplayPrefs.customBitrateMbps);
         setPreferYuv444(savedDisplayPrefs.preferYuv444);
         setDataSaver(savedDisplayPrefs.dataSaver);
+        preferredCodecRef.current = savedDisplayPrefs.preferredCodec;
         setPreferredCodec(savedDisplayPrefs.preferredCodec);
         setLiveYuv444(false);
       }
@@ -14405,6 +14585,9 @@ export default function App() {
       selectedTargetIdRef.current = target.id;
       setSelectedHostId(host.host_id);
       setSelectedTargetId(target.id);
+      if (host.host_id && target.id) {
+        saveStageDisplayPreferences(host.host_id, { selectedTargetId: target.id });
+      }
       if (
         windowView.kind === "vm" &&
         !isDedicatedSlotWindowRef.current &&
@@ -15353,6 +15536,8 @@ export default function App() {
     setAccountModalOpen(false);
     setSelfAccountAck(false);
     setPasswordInput("");
+    setAuthEmailCodeInput("");
+    setTurnstileToken("");
     if (sess.cloud_url) {
       void remoteApi
         .listCloudMeshNodes()
@@ -15363,19 +15548,163 @@ export default function App() {
     void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
   };
 
+  useEffect(() => {
+    if (!accountModalOpen) {
+      setTurnstileToken("");
+      setAuthEmailCodeInput("");
+      setAuthContextLoading(false);
+      return;
+    }
+    if (!CLOUD_COMPILED_IN || !cloudEnabled) return;
+    let cancelled = false;
+    setAuthContextLoading(true);
+    void remoteApi
+      .getCloudAuthContext(null)
+      .then((ctx) => {
+        if (cancelled) return;
+        setAuthContext(ctx);
+        if (!ctx.enableEmailCodeLogin) {
+          setLoginMethod("password");
+        }
+      })
+      .catch(() => {
+        // Older cloud servers without /v1/auth/context fall back to password login.
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setAuthContextLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [accountModalOpen, cloudEnabled]);
+
+  useEffect(() => {
+    setAuthEmailCodeInput("");
+    setTurnstileToken("");
+    if (
+      accountModalOpen &&
+      CLOUD_COMPILED_IN &&
+      cloudEnabled &&
+      authContext === null &&
+      !authContextLoading &&
+      (authMode === "login" || authMode === "register")
+    ) {
+      let cancelled = false;
+      setAuthContextLoading(true);
+      void remoteApi
+        .getCloudAuthContext(null)
+        .then((ctx) => {
+          if (cancelled) return;
+          setAuthContext(ctx);
+          if (!ctx.enableEmailCodeLogin) {
+            setLoginMethod("password");
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!cancelled) {
+            setAuthContextLoading(false);
+          }
+        });
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [authMode, loginMethod, forgotPasswordOpen]);
+
+  const registrationOpen = authContext?.allowMemberRegister !== false;
+  const emailCodeLoginEnabled = authContext?.enableEmailCodeLogin === true;
+  const registerEmailCodeRequired = authContext?.requireEmailCodeForRegister === true;
+  const requireCaptchaForEmailCode = authContext?.requireCaptchaForEmailCode !== false;
+  const allowedRegisterDomains = authContext?.allowedRegistrationEmailDomains;
+  const registerEmailHint = formatAllowedDomainsHint(
+    allowedRegisterDomains,
+    t("app.emailPlaceholder")
+  );
+  const registerDomainsLabel = formatAllowedDomainsLabel(allowedRegisterDomains);
+  const turnstileEmbedUrl = authContext?.turnstileEnabled
+    ? (authContext.turnstileEmbedUrl || "").trim()
+    : "";
+  const isEmailCodeLoginActive =
+    authMode === "login" && emailCodeLoginEnabled && loginMethod === "email_code";
+  const showEmailOtpBlock =
+    isEmailCodeLoginActive || (authMode === "register" && registerEmailCodeRequired);
+  const turnstileActiveForEmailCode =
+    Boolean(turnstileEmbedUrl) && authContext?.turnstileRequireOnEmailCode === true;
+  const turnstileActiveForSubmit =
+    Boolean(turnstileEmbedUrl) &&
+    (authMode === "register"
+      ? authContext?.turnstileRequireOnRegister === true
+      : authContext?.turnstileRequireOnLogin === true);
+  const showTurnstileWidget =
+    turnstileActiveForSubmit || (showEmailOtpBlock && turnstileActiveForEmailCode);
+  const turnstileAction =
+    authMode === "register"
+      ? "register"
+      : isEmailCodeLoginActive
+        ? "login_code"
+        : "login";
+
+  const resetAuthTurnstile = () => {
+    setTurnstileToken("");
+    turnstileWidgetRef.current?.reset();
+  };
+
   const handleSubmitAccount = async () => {
     if (authMode === "qr") return;
+    const cleanEmail = emailInput.trim();
+    if (!cleanEmail || !cleanEmail.includes("@")) {
+      showToast(t("app.invalidMemberEmail"));
+      return;
+    }
+    if (authMode === "register") {
+      if (!registrationOpen) {
+        showToast(t("app.registrationPaused"));
+        return;
+      }
+      if (!isAllowedRegistrationEmail(cleanEmail, allowedRegisterDomains)) {
+        showToast(
+          registerDomainsLabel
+            ? t("app.invalidRegisterEmailDomains", { domains: registerDomainsLabel })
+            : t("app.invalidMemberEmail")
+        );
+        return;
+      }
+      if (passwordInput.length < 6) {
+        showToast(t("errors.weakPassword"));
+        return;
+      }
+    } else if (!isEmailCodeLoginActive && !passwordInput) {
+      showToast(t("errors.invalidCredentials"));
+      return;
+    }
+    if (showEmailOtpBlock && authEmailCodeInput.trim().length !== 6) {
+      showToast(t("app.emailCodeRequired"));
+      return;
+    }
+    if (turnstileActiveForSubmit && !turnstileToken.trim()) {
+      showToast(t("app.turnstileRequired"));
+      return;
+    }
     setAuthBusy(true);
     try {
       const sess = await remoteApi.signInPioneerAccount(
-        emailInput,
-        passwordInput,
+        cleanEmail,
+        isEmailCodeLoginActive ? null : passwordInput,
         authMode === "register" ? displayNameInput : null,
         authMode,
-        null
+        null,
+        {
+          emailCode: showEmailOtpBlock ? authEmailCodeInput.trim() : null,
+          turnstileToken: turnstileActiveForSubmit ? turnstileToken.trim() : null,
+          loginMethod: authMode === "login" ? (emailCodeLoginEnabled ? loginMethod : "password") : null,
+        }
       );
       applySignedInSession(sess);
     } catch (e) {
+      resetAuthTurnstile();
       const rawMsg = e instanceof Error ? e.message : String(e);
       const markerIdx = rawMsg.indexOf("MFA_REQUIRED:");
       if (markerIdx >= 0) {
@@ -15390,7 +15719,7 @@ export default function App() {
             setMfaError(null);
             setMfaChallenge({
               token: parsed.mfa_challenge_token,
-              emailHint: parsed.user_email_hint || parsed.email || emailInput,
+              emailHint: parsed.user_email_hint || parsed.email || cleanEmail,
               cloudUrl: parsed.cloud_url || account?.cloud_url || null,
             });
             return;
@@ -15735,6 +16064,231 @@ export default function App() {
     [scheduleCloudPrefsUpload, showToast, t]
   );
 
+  const handleEnableSessionPrefsSyncWithTotp = useCallback(
+    async (opts: { code?: string; recoveryCode?: string }): Promise<boolean> => {
+      try {
+        const res = await remoteApi.totp2faVerifyStepUp(opts);
+        if (!res?.verified) return false;
+        const existingEnv = parseCloudClientPreferences(
+          accountLatestRef.current?.client_prefs_json
+        )?.sessionPrefs;
+        if (existingEnv?.enabled && existingEnv.authMode === "totp" && existingEnv.bundle) {
+          applyingRemoteSessionPrefsRef.current = true;
+          try {
+            applySyncedSessionPrefsBundleToLocal(existingEnv.bundle);
+          } finally {
+            applyingRemoteSessionPrefsRef.current = false;
+          }
+        } else if (
+          existingEnv?.enabled &&
+          existingEnv.authMode === "passphrase" &&
+          existingEnv.encryptedBundle &&
+          sessionPrefsSyncPassphraseRef.current
+        ) {
+          try {
+            const decoded = await decryptSyncedSessionPrefsEnvelope(
+              existingEnv,
+              sessionPrefsSyncPassphraseRef.current
+            );
+            applyingRemoteSessionPrefsRef.current = true;
+            try {
+              applySyncedSessionPrefsBundleToLocal(decoded);
+            } finally {
+              applyingRemoteSessionPrefsRef.current = false;
+            }
+          } catch {
+            // proceed with current local preferences if old passphrase no longer matches
+          }
+        }
+        await remoteApi.setSessionPrefsSyncPassphrase(null).catch(() => {});
+        setSessionPrefsSyncPassphraseState(null);
+        sessionPrefsSyncPassphraseRef.current = null;
+        localSessionPrefsOptOutRef.current = false;
+        try {
+          window.localStorage.removeItem("kuku-remote-session-prefs-sync-optout");
+        } catch {
+          // ignore
+        }
+        setSessionPrefsSyncAuthMode("totp");
+        sessionPrefsSyncAuthModeRef.current = "totp";
+        setSessionPrefsSyncEnabled(true);
+        sessionPrefsSyncEnabledRef.current = true;
+        setSessionPrefsSyncNeedsUnlock(false);
+        sessionPrefsSyncNeedsUnlockRef.current = false;
+        const env = await buildSyncedSessionPrefsEnvelope({ enabled: true, authMode: "totp" });
+        await pushCloudPrefsNow({ sessionPrefsEnvelopeOverride: env });
+        setHasCloudSessionPrefsEnvelope(true);
+        lastMergedSessionPrefsTsRef.current = env.updatedAtMs;
+        showToast(t("prefsSync.enabledToast"));
+        return true;
+      } catch (err) {
+        showToast(localizeRemoteError(err, t));
+        return false;
+      }
+    },
+    [pushCloudPrefsNow, showToast, t]
+  );
+
+  const handleUpdateSessionPrefsSyncWithPassphrase = useCallback(
+    async (opts: {
+      enabled: boolean;
+      passphrase?: string | null;
+      wipeCloudCopy?: boolean;
+      rekey?: boolean;
+    }): Promise<boolean> => {
+      try {
+        if (!opts.enabled) {
+          setSessionPrefsSyncEnabled(false);
+          sessionPrefsSyncEnabledRef.current = false;
+          localSessionPrefsOptOutRef.current = true;
+          try {
+            window.localStorage.setItem("kuku-remote-session-prefs-sync-optout", "1");
+          } catch {
+            // ignore
+          }
+          if (opts.wipeCloudCopy) {
+            await remoteApi.setSessionPrefsSyncPassphrase(null).catch(() => {});
+            setSessionPrefsSyncPassphraseState(null);
+            sessionPrefsSyncPassphraseRef.current = null;
+            const wiped = await buildSyncedSessionPrefsEnvelope({
+              enabled: false,
+              authMode: sessionPrefsSyncAuthModeRef.current,
+              wipeCloudCopy: true,
+            });
+            await pushCloudPrefsNow({ sessionPrefsEnvelopeOverride: wiped });
+            setHasCloudSessionPrefsEnvelope(false);
+            setSessionPrefsSyncNeedsUnlock(false);
+            showToast(t("prefsSync.wipedToast"));
+          } else {
+            showToast(t("prefsSync.disabledToast"));
+          }
+          return true;
+        }
+        const cleanPass =
+          (opts.passphrase !== undefined
+            ? opts.passphrase
+            : sessionPrefsSyncPassphraseRef.current) ?? "";
+        const trimmedPass = cleanPass.trim();
+        if ([...trimmedPass].length < 6) {
+          showToast(t("prefsSync.errPassShort"));
+          return false;
+        }
+        const existingEnv = parseCloudClientPreferences(
+          accountLatestRef.current?.client_prefs_json
+        )?.sessionPrefs;
+        if (
+          existingEnv?.enabled &&
+          existingEnv.authMode === "passphrase" &&
+          existingEnv.encryptedBundle
+        ) {
+          const decryptPass =
+            opts.rekey && sessionPrefsSyncPassphraseRef.current
+              ? sessionPrefsSyncPassphraseRef.current
+              : trimmedPass;
+          try {
+            const decoded = await decryptSyncedSessionPrefsEnvelope(existingEnv, decryptPass);
+            applyingRemoteSessionPrefsRef.current = true;
+            try {
+              applySyncedSessionPrefsBundleToLocal(decoded);
+            } finally {
+              applyingRemoteSessionPrefsRef.current = false;
+            }
+          } catch {
+            showToast(t("prefsSync.errDecryptFailed"));
+            return false;
+          }
+        }
+        await remoteApi.setSessionPrefsSyncPassphrase(trimmedPass);
+        setSessionPrefsSyncPassphraseState(trimmedPass);
+        sessionPrefsSyncPassphraseRef.current = trimmedPass;
+        localSessionPrefsOptOutRef.current = false;
+        try {
+          window.localStorage.removeItem("kuku-remote-session-prefs-sync-optout");
+        } catch {
+          // ignore
+        }
+        setSessionPrefsSyncAuthMode("passphrase");
+        sessionPrefsSyncAuthModeRef.current = "passphrase";
+        setSessionPrefsSyncEnabled(true);
+        sessionPrefsSyncEnabledRef.current = true;
+        setSessionPrefsSyncNeedsUnlock(false);
+        sessionPrefsSyncNeedsUnlockRef.current = false;
+        const env = await buildSyncedSessionPrefsEnvelope({
+          enabled: true,
+          authMode: "passphrase",
+          passphrase: trimmedPass,
+        });
+        await pushCloudPrefsNow({ sessionPrefsEnvelopeOverride: env });
+        setHasCloudSessionPrefsEnvelope(true);
+        lastMergedSessionPrefsTsRef.current = env.updatedAtMs;
+        showToast(t("prefsSync.enabledToast"));
+        return true;
+      } catch (err) {
+        showToast(localizeRemoteError(err, t));
+        return false;
+      }
+    },
+    [pushCloudPrefsNow, showToast, t]
+  );
+
+  const handleUnlockSessionPrefsSync = useCallback(
+    async (passphrase: string): Promise<boolean> => {
+      const cleanPass = passphrase.trim();
+      if (!cleanPass) return false;
+      const existingEnv = parseCloudClientPreferences(
+        accountLatestRef.current?.client_prefs_json
+      )?.sessionPrefs;
+      if (!existingEnv?.enabled || !existingEnv.encryptedBundle) {
+        await remoteApi.setSessionPrefsSyncPassphrase(cleanPass);
+        setSessionPrefsSyncPassphraseState(cleanPass);
+        sessionPrefsSyncPassphraseRef.current = cleanPass;
+        setSessionPrefsSyncNeedsUnlock(false);
+        return true;
+      }
+      try {
+        const decoded = await decryptSyncedSessionPrefsEnvelope(existingEnv, cleanPass);
+        await remoteApi.setSessionPrefsSyncPassphrase(cleanPass);
+        setSessionPrefsSyncPassphraseState(cleanPass);
+        sessionPrefsSyncPassphraseRef.current = cleanPass;
+        localSessionPrefsOptOutRef.current = false;
+        try {
+          window.localStorage.removeItem("kuku-remote-session-prefs-sync-optout");
+        } catch {
+          // ignore
+        }
+        applyingRemoteSessionPrefsRef.current = true;
+        try {
+          applySyncedSessionPrefsBundleToLocal(decoded);
+        } finally {
+          applyingRemoteSessionPrefsRef.current = false;
+        }
+        setSessionPrefsSyncAuthMode("passphrase");
+        sessionPrefsSyncAuthModeRef.current = "passphrase";
+        setSessionPrefsSyncEnabled(true);
+        sessionPrefsSyncEnabledRef.current = true;
+        setSessionPrefsSyncNeedsUnlock(false);
+        sessionPrefsSyncNeedsUnlockRef.current = false;
+        lastMergedSessionPrefsTsRef.current = existingEnv.updatedAtMs;
+        scheduleCloudPrefsUpload();
+        showToast(t("prefsSync.unlockedToast"));
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [scheduleCloudPrefsUpload, showToast, t]
+  );
+
+  const handleDisableSessionPrefsSync = useCallback(
+    async (opts?: { wipeCloudCopy?: boolean }): Promise<void> => {
+      await handleUpdateSessionPrefsSyncWithPassphrase({
+        enabled: false,
+        wipeCloudCopy: opts?.wipeCloudCopy,
+      });
+    },
+    [handleUpdateSessionPrefsSyncWithPassphrase]
+  );
+
   const handleToggleWallPin = useCallback(
     (item: {
       hostId: string;
@@ -15870,6 +16424,9 @@ export default function App() {
     markHostSessionChannel(hostId, isHeadlessTarget(target) ? "terminal" : "desktop");
     setSelectedHostId(hostId);
     setSelectedTargetId(target.id);
+    if (hostId && target.id) {
+      saveStageDisplayPreferences(hostId, { selectedTargetId: target.id });
+    }
     setMiniPipOpen(false);
     setViewOnlyMode(viewOnly);
     try {
@@ -16059,6 +16616,9 @@ export default function App() {
           setTargetStreamFps(hostDisplayPrefs.userStreamFps);
           setCustomBitrateMbps(hostDisplayPrefs.customBitrateMbps);
           setPreferYuv444(hostDisplayPrefs.preferYuv444);
+          setDataSaver(hostDisplayPrefs.dataSaver);
+          preferredCodecRef.current = hostDisplayPrefs.preferredCodec;
+          setPreferredCodec(hostDisplayPrefs.preferredCodec);
           setLiveYuv444(false);
           void refreshHostsRef.current?.();
         } else {
@@ -16575,6 +17135,9 @@ export default function App() {
   ) => {
     setSelectedHostId(host.host_id);
     setSelectedTargetId(target.id);
+    if (host.host_id && target.id) {
+      saveStageDisplayPreferences(host.host_id, { selectedTargetId: target.id });
+    }
     if (dest === "stage") {
       if (isHeadlessTarget(target)) {
         setSshTerminalContext(null);
@@ -19123,14 +19686,20 @@ export default function App() {
   const isWindowsLimitedPrivilege = Boolean(
     desktopPermissions?.platform === "windows" &&
       desktopPermissions.supported &&
-      !desktopPermissions.is_elevated
+      !desktopPermissions.is_elevated &&
+      !desktopPermissions.service_bridge_ready
   );
 
   const handleAgentHostingResumed = useCallback(
     (st: AgentHostStatusView) => {
       setAgentHostStatus(st);
       const dp = desktopPermissionsRef.current;
-      if (dp?.platform === "windows" && dp.supported && !dp.is_elevated) {
+      if (
+        dp?.platform === "windows" &&
+        dp.supported &&
+        !dp.is_elevated &&
+        !dp.service_bridge_ready
+      ) {
         showToast(t("agentShield.winLimitedEnabledToast"));
       } else {
         showToast(t("agentShield.resumedToast", { port: st.krp_port }));
@@ -19637,6 +20206,17 @@ export default function App() {
       hasCloudRelaySyncEnvelope={hasCloudRelaySyncEnvelope}
       onUpdateRelaySyncSettings={handleUpdateRelaySyncSettings}
       onUnlockCloudRelaySync={handleUnlockCloudRelaySync}
+      sessionPrefsSyncEnabled={sessionPrefsSyncEnabled}
+      sessionPrefsSyncAuthMode={sessionPrefsSyncAuthMode}
+      sessionPrefsSyncNeedsUnlock={sessionPrefsSyncNeedsUnlock}
+      hasCloudSessionPrefsEnvelope={hasCloudSessionPrefsEnvelope}
+      hasSessionPrefsSyncPassphrase={Boolean(
+        sessionPrefsSyncPassphrase && sessionPrefsSyncPassphrase.trim()
+      )}
+      onEnableSessionPrefsSyncWithTotp={handleEnableSessionPrefsSyncWithTotp}
+      onUpdateSessionPrefsSyncWithPassphrase={handleUpdateSessionPrefsSyncWithPassphrase}
+      onUnlockSessionPrefsSync={handleUnlockSessionPrefsSync}
+      onDisableSessionPrefsSync={handleDisableSessionPrefsSync}
       onShowToast={showToast}
       onOpenAddModal={() => {
         setAddDeviceInitialTab("lan");
@@ -19668,6 +20248,9 @@ export default function App() {
         setThumbnails({});
         setSelectedHostId(null);
         setSelectedTargetId(null);
+        setSessionPrefsSyncPassphraseState(null);
+        sessionPrefsSyncPassphraseRef.current = null;
+        void remoteApi.setSessionPrefsSyncPassphrase(null).catch(() => {});
         void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
       })
       .catch((e) => showToast(localizeRemoteError(e, t)));
@@ -20023,6 +20606,41 @@ export default function App() {
                         }
                       }}
                     />
+                    {authMode === "register" && !registrationOpen && (
+                      <Alert className="border-amber-500/40 bg-amber-500/10">
+                        <ShieldAlert className="text-amber-500" />
+                        <AlertDescription className="text-xs leading-relaxed">
+                          {t("app.registrationPaused")}
+                        </AlertDescription>
+                      </Alert>
+                    )}
+                    {authMode === "login" && emailCodeLoginEnabled && (
+                      <div
+                        className="ku-auth-methods"
+                        role="group"
+                        aria-label={t("app.loginMethodPassword")}
+                        style={{ marginTop: 2 }}
+                      >
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          aria-pressed={loginMethod === "password"}
+                          onClick={() => setLoginMethod("password")}
+                        >
+                          {t("app.loginMethodPassword")}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          aria-pressed={loginMethod === "email_code"}
+                          onClick={() => setLoginMethod("email_code")}
+                        >
+                          {t("app.loginMethodEmailCode")}
+                        </Button>
+                      </div>
+                    )}
                     <div className="grid min-w-0 gap-1.5">
                       <Label htmlFor="ku-auth-emailInput" className="text-[13px]">{t("desk.accountEmail")}</Label>
                       <Input id="ku-auth-emailInput"
@@ -20030,9 +20648,15 @@ export default function App() {
                       required
                       value={emailInput}
                       onChange={(e) => setEmailInput(e.target.value)}
-                      placeholder={t("app.emailPlaceholder")}
+                      placeholder={authMode === "register" ? registerEmailHint : t("app.emailPlaceholder")}
                     />
+                    {authMode === "register" && registerDomainsLabel && (
+                      <div style={{ fontSize: 11.5, color: "var(--muted-foreground)" }}>
+                        {t("app.registerAllowedDomainsHint", { domains: registerDomainsLabel })}
+                      </div>
+                    )}
                     </div>
+                    {!isEmailCodeLoginActive && (
                     <div className="grid min-w-0 gap-1.5">
                       <Label htmlFor="ku-auth-passwordInput" className="text-[13px]">{t("desk.accountPassword")}</Label>
                       <Input id="ku-auth-passwordInput"
@@ -20043,7 +20667,8 @@ export default function App() {
                       placeholder={t("app.passwordPlaceholder")}
                     />
                     </div>
-                    {authMode === "login" && (
+                    )}
+                    {authMode === "login" && !isEmailCodeLoginActive && (
                       <div style={{ display: "flex", justifyContent: "flex-end", marginTop: -4 }}>
                         <Button type="button" variant="link" size="sm" className="h-auto px-0" onClick={() => setForgotPasswordOpen(true)}>{t("app.forgotPasswordLink")}</Button>
                       </div>
@@ -20057,6 +20682,42 @@ export default function App() {
                         placeholder={t("app.displayNamePlaceholder")}
                       />
                     </div>
+                    )}
+                    {showTurnstileWidget && (
+                      <TurnstileEmbedWidget
+                        ref={turnstileWidgetRef}
+                        embedUrl={turnstileEmbedUrl}
+                        action={turnstileAction}
+                        theme={theme}
+                        language={language}
+                        token={turnstileToken}
+                        disabled={authBusy}
+                        t={t}
+                        onTokenChange={setTurnstileToken}
+                      />
+                    )}
+                    {showEmailOtpBlock && (
+                      <EmailOtpCaptchaField
+                        purpose={authMode === "register" ? "register" : "login"}
+                        email={emailInput}
+                        emailCode={authEmailCodeInput}
+                        onEmailCodeChange={setAuthEmailCodeInput}
+                        requireCaptcha={requireCaptchaForEmailCode}
+                        requireTurnstile={turnstileActiveForEmailCode}
+                        turnstileToken={turnstileToken}
+                        allowedDomains={allowedRegisterDomains}
+                        smtpConfigured={authContext?.smtpConfigured}
+                        disabled={authBusy}
+                        language={language}
+                        t={t}
+                        onShowToast={showToast}
+                        onConsumeTurnstile={resetAuthTurnstile}
+                        onSubmitEnter={() => {
+                          if (selfAccountAck && !authBusy) {
+                            void handleSubmitAccount();
+                          }
+                        }}
+                      />
                     )}
                     <Alert variant="destructive" className="border-destructive/30">
                       <ShieldAlert />
@@ -20079,7 +20740,15 @@ export default function App() {
                       >
                         {t("app.cancel")}
                       </Button>
-                      <Button type="submit" disabled={!selfAccountAck || authBusy}>
+                      <Button
+                        type="submit"
+                        disabled={
+                          !selfAccountAck ||
+                          authBusy ||
+                          (authContextLoading && authContext === null) ||
+                          (authMode === "register" && !registrationOpen)
+                        }
+                      >
                         {authMode === "register" ? t("app.confirmRegister") : t("app.confirmSignIn")}
                       </Button>
                     </div>
@@ -21042,7 +21711,7 @@ export default function App() {
               setAgentHostStatus(st);
               const perms = await remoteApi.requestDesktopPermission("admin");
               setDesktopPermissions(perms);
-              if (!perms.is_elevated) {
+              if (!perms.is_elevated && !perms.service_bridge_ready) {
                 showToast(t("agentShield.winElevateCancelledLimitedToast"));
               }
             } catch (e) {

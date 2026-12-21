@@ -433,6 +433,89 @@ pub struct DesktopInputState {
     pub pending_caps_sync: Option<(bool, u64)>,
     #[cfg(target_os = "windows")]
     pub pending_num_sync: Option<(bool, u64)>,
+    #[cfg(target_os = "windows")]
+    pub routed_via_uac_bridge: bool,
+    #[cfg(target_os = "windows")]
+    pub uac_bridge_buttons: u8,
+    #[cfg(target_os = "windows")]
+    pub uac_bridge_mods: u8,
+}
+
+/// Returns `true` when Windows UIPI requires a `SYSTEM` + `TokenUIAccess = 1` bridge process
+/// to deliver `SendInput` from `(own_il_rid, own_uiaccess)` to `(target_il_rid, target_uiaccess)`.
+///
+/// Windows `win32k` permits direct injection iff `caller_il >= target_il` AND
+/// `(caller_uiaccess >= target_uiaccess || caller_il >= SECURITY_MANDATORY_SYSTEM_RID)`.
+/// Elevated Admin hosts run at `High` (`0x3000`, `UIAccess = 0`), which CANNOT inject into
+/// `consent.exe` (`System` `0x4000`, `UIAccess = 1`) even on `WinSta0\Default`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn uipi_requires_system_bridge(
+    own_il_rid: u32,
+    own_uiaccess: bool,
+    target_il_rid: u32,
+    target_uiaccess: bool,
+) -> bool {
+    const SECURITY_MANDATORY_SYSTEM_RID: u32 = 0x4000;
+    target_il_rid > own_il_rid
+        || (target_uiaccess && !own_uiaccess && own_il_rid < SECURITY_MANDATORY_SYSTEM_RID)
+}
+
+/// Returns `true` when a `HidKey` press represents a Windows 10/11 system task-switching chord
+/// (`Alt+Tab`, `Alt+Shift+Tab`, `Alt+Esc`, `Win+Tab`) that `explorer.exe` ignores unless injected
+/// from a process token with `TokenUIAccess = 1`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_windows_uiaccess_task_switch_hid(
+    own_uiaccess: bool,
+    usb_hid_usage: u16,
+    pressed: bool,
+    packet_modifiers: u8,
+    held_modifier_mask: u8,
+) -> bool {
+    if own_uiaccess || !pressed {
+        return false;
+    }
+    let eff_mods = packet_modifiers | held_modifier_mask;
+    let alt_or_win_held = (eff_mods & (0x04 | 0x40 | 0x08 | 0x80)) != 0;
+    alt_or_win_held && matches!(usb_hid_usage, 0x2B | 0x29)
+}
+
+/// Returns `true` when a named key-combo string targets the Windows 10/11 task switcher
+/// (`alt+tab`, `alt+shift+tab`, `alt+esc`, `win+tab`, etc.) and the caller lacks `TokenUIAccess`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn is_windows_uiaccess_task_switch_combo(own_uiaccess: bool, combo: &str) -> bool {
+    if own_uiaccess {
+        return false;
+    }
+    let mut has_alt_or_win = false;
+    let mut has_tab_or_esc = false;
+    for raw in combo.split(['+', '-']) {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "alt" | "lalt" | "ralt" | "option" | "win" | "lwin" | "rwin" | "meta" | "super"
+            | "cmd" => has_alt_or_win = true,
+            "tab" | "esc" | "escape" => has_tab_or_esc = true,
+            _ => {}
+        }
+    }
+    has_alt_or_win && has_tab_or_esc
+}
+
+/// Expands a `held_modifier_mask` bitfield (`0x01..=0x80`) into USB HID modifier usages (`0xE0..=0xE7`)
+/// so modifiers held locally can be asserted cleanly on `--uac-desktop-worker` on bridge entry.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn held_modifier_hid_usages_from_mask(mask: u8) -> Vec<u16> {
+    const MAP: [(u8, u16); 8] = [
+        (0x01, 0xE0),
+        (0x02, 0xE1),
+        (0x04, 0xE2),
+        (0x08, 0xE3),
+        (0x10, 0xE4),
+        (0x20, 0xE5),
+        (0x40, 0xE6),
+        (0x80, 0xE7),
+    ];
+    MAP.into_iter()
+        .filter_map(|(bit, usage)| ((mask & bit) != 0).then_some(usage))
+        .collect()
 }
 
 /// Reconciles `held_modifier_mask` against an incoming `KrpInputPacket::HidKey` packet so that a
@@ -1173,6 +1256,8 @@ pub struct DesktopPermissionStatus {
     pub input_control_granted: bool,
     #[serde(default)]
     pub is_elevated: bool,
+    #[serde(default)]
+    pub service_bridge_ready: bool,
     #[serde(default)]
     pub firewall_ready: bool,
     #[serde(default)]
@@ -2710,7 +2795,9 @@ pub use platform::sync_controller_app_nap_keepawake;
 pub use platform::{
     UacBoundCaptureState, UacHelperCaptureOutcome, bind_fresh_thread_to_active_input_desktop,
     capture_monitor_rgba_now, capture_rebind_epoch, dispatch_input_on_bound_desktop,
-    ensure_windows_firewall_rules_if_elevated, exclude_hwnd_from_capture,
+    dispatch_key_combo_on_bound_desktop,
+    apply_firewall_rules_elevated_direct, ensure_windows_firewall_rules_if_elevated,
+    exclude_hwnd_from_capture,
     has_active_remote_session_flag, init_worker_dpi_and_timer, is_process_elevated,
     is_screen_off_virtual_takeover_active, last_capture_tenths_ms_for, latest_capture_seq_for,
     latest_captured_rgba_arc, latest_gpu_move_hint_for, mark_system_desktop_worker_mode,
@@ -4497,5 +4584,92 @@ mod tests {
             "Winlogon",
             None
         ));
+    }
+
+    #[test]
+    fn uipi_requires_system_bridge_covers_admin_vs_system_consent_and_uiaccess() {
+        const MEDIUM_IL: u32 = 0x2000;
+        const HIGH_IL: u32 = 0x3000;
+        const SYSTEM_IL: u32 = 0x4000;
+
+        // Medium -> Medium / High / System
+        assert!(!super::uipi_requires_system_bridge(
+            MEDIUM_IL, false, MEDIUM_IL, false
+        ));
+        assert!(super::uipi_requires_system_bridge(
+            MEDIUM_IL, false, HIGH_IL, false
+        ));
+        assert!(super::uipi_requires_system_bridge(
+            MEDIUM_IL, false, MEDIUM_IL, true
+        ));
+        // Elevated Admin host (`High`, UIAccess=0) -> normal Admin window
+        assert!(!super::uipi_requires_system_bridge(
+            HIGH_IL, false, HIGH_IL, false
+        ));
+        // Elevated Admin host -> UIAccess window (`osk.exe`, Windows Security)
+        assert!(super::uipi_requires_system_bridge(
+            HIGH_IL, false, HIGH_IL, true
+        ));
+        // Elevated Admin host -> `consent.exe` on `WinSta0\Default` (`System`, UIAccess=1)
+        assert!(super::uipi_requires_system_bridge(
+            HIGH_IL, false, SYSTEM_IL, true
+        ));
+        // SYSTEM + UIAccess worker -> anything on desktop
+        assert!(!super::uipi_requires_system_bridge(
+            SYSTEM_IL, true, SYSTEM_IL, true
+        ));
+    }
+
+    #[test]
+    fn windows_uiaccess_task_switch_detection_covers_alt_tab_and_win_tab() {
+        // Alt+Tab / Alt+Shift+Tab / Alt+Esc / Win+Tab without UIAccess
+        assert!(super::is_windows_uiaccess_task_switch_hid(
+            false, 0x2B, true, 0x04, 0x00
+        ));
+        assert!(super::is_windows_uiaccess_task_switch_hid(
+            false, 0x2B, true, 0x00, 0x40
+        ));
+        assert!(super::is_windows_uiaccess_task_switch_hid(
+            false, 0x29, true, 0x04, 0x00
+        ));
+        assert!(super::is_windows_uiaccess_task_switch_hid(
+            false, 0x2B, true, 0x08, 0x00
+        ));
+        // Key-up, plain Tab, or caller already possessing UIAccess
+        assert!(!super::is_windows_uiaccess_task_switch_hid(
+            false, 0x2B, false, 0x04, 0x00
+        ));
+        assert!(!super::is_windows_uiaccess_task_switch_hid(
+            false, 0x2B, true, 0x00, 0x00
+        ));
+        assert!(!super::is_windows_uiaccess_task_switch_hid(
+            true, 0x2B, true, 0x04, 0x00
+        ));
+
+        assert!(super::is_windows_uiaccess_task_switch_combo(
+            false, "Alt+Tab"
+        ));
+        assert!(super::is_windows_uiaccess_task_switch_combo(
+            false,
+            "alt+shift+tab"
+        ));
+        assert!(super::is_windows_uiaccess_task_switch_combo(
+            false, "Win+Tab"
+        ));
+        assert!(super::is_windows_uiaccess_task_switch_combo(
+            false, "Alt-Esc"
+        ));
+        assert!(!super::is_windows_uiaccess_task_switch_combo(
+            true, "Alt+Tab"
+        ));
+        assert!(!super::is_windows_uiaccess_task_switch_combo(
+            false, "Ctrl+Shift+Esc"
+        ));
+
+        assert_eq!(
+            super::held_modifier_hid_usages_from_mask(0x04 | 0x02),
+            vec![0xE1, 0xE2]
+        );
+        assert!(super::held_modifier_hid_usages_from_mask(0).is_empty());
     }
 }

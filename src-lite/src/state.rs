@@ -203,6 +203,16 @@ pub enum LiteMsg {
     #[cfg(feature = "cloud")]
     AppSsoChallenge(Result<AppSsoChallengeView, String>),
     #[cfg(feature = "cloud")]
+    AuthContextLoaded(Result<kuku_proto::CloudAuthContextResponse, String>),
+    #[cfg(feature = "cloud")]
+    EmailCodeSent(Result<kuku_proto::CloudSendAuthEmailCodeResponse, String>),
+    #[cfg(feature = "cloud")]
+    TotpStatusLoaded(Result<kuku_proto::cloud::TotpStatusResponse, String>),
+    #[cfg(feature = "cloud")]
+    SessionPrefsDecryptDone { updated_at_ms: u64, unlocked: bool },
+    #[cfg(feature = "cloud")]
+    SessionPrefsCloudSynced(Result<(AccountSessionView, String), String>),
+    #[cfg(feature = "cloud")]
     OfficialRelays(Result<Vec<OfficialRelayNodeCert>, String>),
     RelayRtts(Vec<(String, Option<u32>)>),
     RelayProbed(String, Result<kuku_remote::SelfHostedRelayProbeResult, String>),
@@ -601,6 +611,16 @@ pub struct LiteAppState {
     #[cfg(feature = "cloud")]
     pub display_name_input: String,
     #[cfg(feature = "cloud")]
+    pub auth_context: Option<kuku_proto::CloudAuthContextResponse>,
+    #[cfg(feature = "cloud")]
+    pub auth_context_loaded: bool,
+    #[cfg(feature = "cloud")]
+    pub email_code_input: String,
+    #[cfg(feature = "cloud")]
+    pub login_with_email_code: bool,
+    #[cfg(feature = "cloud")]
+    pub email_code_cooldown_until_ms: u64,
+    #[cfg(feature = "cloud")]
     pub mfa_challenge_token: Option<String>,
     #[cfg(feature = "cloud")]
     pub mfa_email_hint: String,
@@ -618,6 +638,22 @@ pub struct LiteAppState {
     pub app_sso_challenge: Option<AppSsoChallengeView>,
     #[cfg(feature = "cloud")]
     pub qr_poll_shutdown: Option<tokio::sync::watch::Sender<bool>>,
+    #[cfg(feature = "cloud")]
+    pub account_totp_enabled: Option<bool>,
+    #[cfg(feature = "cloud")]
+    pub account_totp_loading: bool,
+    #[cfg(feature = "cloud")]
+    pub session_prefs_sync_totp_code_input: String,
+    #[cfg(feature = "cloud")]
+    pub session_prefs_sync_totp_use_recovery: bool,
+    #[cfg(feature = "cloud")]
+    pub session_prefs_sync_passphrase_input: String,
+    #[cfg(feature = "cloud")]
+    pub session_prefs_sync_needs_unlock: bool,
+    #[cfg(feature = "cloud")]
+    pub last_merged_session_prefs_ts: u64,
+    #[cfg(feature = "cloud")]
+    pub session_prefs_decrypt_inflight_ts: u64,
     #[cfg(feature = "cloud")]
     pub qr_poll_active_id: Option<String>,
 
@@ -675,10 +711,12 @@ pub struct LiteAppState {
     pub endpoint_probing: HashSet<String>,
     pub last_mesh_connect_attempt: Option<(MeshNodeSummary, Option<String>)>,
     pub failed_connect_ctx: Option<FailedConnectContext>,
+    pub connecting_target_key: Option<String>,
     pub custom_endpoint_draft: String,
     pub prev_mouse_buttons: u8,
     pub prev_mouse_norm: Option<(i32, i32)>,
     pub remote_fullscreen: bool,
+    pub remote_view_show_hub: bool,
     pub remote_hud_hidden: bool,
     pub remote_hud_hover_revealed: bool,
     pub remote_hud_popover_open: bool,
@@ -786,6 +824,16 @@ impl LiteAppState {
             #[cfg(feature = "cloud")]
             display_name_input: account.display_name.clone().unwrap_or_default(),
             #[cfg(feature = "cloud")]
+            auth_context: None,
+            #[cfg(feature = "cloud")]
+            auth_context_loaded: false,
+            #[cfg(feature = "cloud")]
+            email_code_input: String::new(),
+            #[cfg(feature = "cloud")]
+            login_with_email_code: false,
+            #[cfg(feature = "cloud")]
+            email_code_cooldown_until_ms: 0,
+            #[cfg(feature = "cloud")]
             mfa_challenge_token: None,
             #[cfg(feature = "cloud")]
             mfa_email_hint: String::new(),
@@ -805,6 +853,23 @@ impl LiteAppState {
             qr_poll_shutdown: None,
             #[cfg(feature = "cloud")]
             qr_poll_active_id: None,
+            #[cfg(feature = "cloud")]
+            account_totp_enabled: None,
+            #[cfg(feature = "cloud")]
+            account_totp_loading: false,
+            #[cfg(feature = "cloud")]
+            session_prefs_sync_totp_code_input: String::new(),
+            #[cfg(feature = "cloud")]
+            session_prefs_sync_totp_use_recovery: false,
+            #[cfg(feature = "cloud")]
+            session_prefs_sync_passphrase_input: ops::get_session_prefs_sync_passphrase(&backend)
+                .unwrap_or_default(),
+            #[cfg(feature = "cloud")]
+            session_prefs_sync_needs_unlock: false,
+            #[cfg(feature = "cloud")]
+            last_merged_session_prefs_ts: 0,
+            #[cfg(feature = "cloud")]
+            session_prefs_decrypt_inflight_ts: 0,
 
             editing_relay_id: None,
             new_relay_name: String::new(),
@@ -881,10 +946,12 @@ impl LiteAppState {
             endpoint_probing: HashSet::new(),
             last_mesh_connect_attempt: None,
             failed_connect_ctx: None,
+            connecting_target_key: None,
             custom_endpoint_draft: String::new(),
             prev_mouse_buttons: 0,
             prev_mouse_norm: None,
             remote_fullscreen: false,
+            remote_view_show_hub: false,
             remote_hud_hidden: false,
             remote_hud_hover_revealed: false,
             remote_hud_popover_open: false,
@@ -943,6 +1010,8 @@ impl LiteAppState {
         };
         self.diag_snapshot = None;
         self.relay_rtts.clear();
+        self.connecting_target_key = None;
+        self.remote_view_show_hub = false;
         self.preferred_self_hosted_relay_id.clear();
         self.preferred_official_relay_id.clear();
         kuku_remote::zeroize_string(&mut self.direct_pin_input);
@@ -955,6 +1024,14 @@ impl LiteAppState {
         kuku_remote::zeroize_string(&mut self.new_relay_token);
         kuku_remote::zeroize_string(&mut self.relay_passphrase_input);
         kuku_remote::zeroize_string(&mut self.proxy_custom_url_input);
+        #[cfg(feature = "cloud")]
+        {
+            kuku_remote::zeroize_string(&mut self.session_prefs_sync_passphrase_input);
+            kuku_remote::zeroize_string(&mut self.session_prefs_sync_totp_code_input);
+            self.session_prefs_decrypt_inflight_ts = 0;
+        }
+        kuku_remote::clear_portable_ram_session_prefs_passphrase();
+        crate::host_display_prefs::clear_portable_ram_host_display_prefs();
     }
 
     pub fn is_busy(&self, key: &str) -> bool {
@@ -963,6 +1040,20 @@ impl LiteAppState {
 
     pub fn set_busy(&mut self, key: &'static str, busy: bool) {
         self.busy_flags.insert(key, busy);
+    }
+
+    pub fn begin_remote_connect(&mut self, target_key: impl Into<String>) {
+        self.busy_flags.insert("remote_connect", true);
+        self.connecting_target_key = Some(target_key.into());
+    }
+
+    pub fn clear_remote_connect_busy(&mut self) {
+        self.busy_flags.insert("remote_connect", false);
+        self.connecting_target_key = None;
+    }
+
+    pub fn is_connecting_target(&self, key: &str) -> bool {
+        self.is_busy("remote_connect") && self.connecting_target_key.as_deref() == Some(key)
     }
 
     pub fn toast(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -1054,6 +1145,145 @@ impl LiteAppState {
             let msg = task.await;
             let _ = tx.send(msg);
             ui_port.wake();
+        });
+    }
+
+    #[cfg(feature = "cloud")]
+    pub fn handle_account_session_prefs_sync_updated(&mut self) {
+        if !self.account.signed_in || self.account.trust_mode == "temporary" {
+            self.account_totp_enabled = None;
+            self.account_totp_loading = false;
+            self.session_prefs_sync_needs_unlock = false;
+            self.last_merged_session_prefs_ts = 0;
+            self.session_prefs_decrypt_inflight_ts = 0;
+            return;
+        }
+        if self.account_totp_enabled.is_none() && !self.account_totp_loading {
+            self.account_totp_loading = true;
+            let b = Arc::clone(&self.backend);
+            self.spawn_backend(async move {
+                LiteMsg::TotpStatusLoaded(ops::get_account_totp_2fa_status(&b).await)
+            });
+        }
+        if crate::host_display_prefs::load_lite_cloud_sync_opt_out(&self.backend.data_dir) {
+            return;
+        }
+        let Some(env) = crate::host_display_prefs::inspect_cloud_session_prefs_envelope(
+            self.account.client_prefs_json.as_deref(),
+        ) else {
+            self.session_prefs_sync_needs_unlock = false;
+            return;
+        };
+        if !env.enabled {
+            self.session_prefs_sync_needs_unlock = false;
+            return;
+        }
+        if env.auth_mode == "totp" {
+            self.session_prefs_sync_needs_unlock = false;
+            if let Some(ref bundle) = env.bundle
+                && env.updated_at_ms > self.last_merged_session_prefs_ts
+            {
+                self.last_merged_session_prefs_ts = env.updated_at_ms;
+                let _ = crate::host_display_prefs::merge_cloud_session_prefs_into_lite(
+                    &self.backend.data_dir,
+                    bundle,
+                );
+            }
+            return;
+        }
+        if env.auth_mode == "passphrase"
+            && let Some(enc) = env.encrypted_bundle
+        {
+            if env.updated_at_ms <= self.last_merged_session_prefs_ts
+                && !self.session_prefs_sync_needs_unlock
+            {
+                return;
+            }
+            if self.session_prefs_decrypt_inflight_ts == env.updated_at_ms {
+                return;
+            }
+            let Some(pass) = ops::get_session_prefs_sync_passphrase(&self.backend) else {
+                self.session_prefs_sync_needs_unlock = true;
+                return;
+            };
+            let updated_at_ms = env.updated_at_ms;
+            let data_dir = self.backend.data_dir.clone();
+            self.session_prefs_decrypt_inflight_ts = updated_at_ms;
+            self.spawn_backend(async move {
+                let unlocked = tokio::task::spawn_blocking(move || {
+                    let Ok(json) = kuku_remote::decrypt_session_prefs_bundle(&enc, &pass) else {
+                        return false;
+                    };
+                    let Ok(bundle) = serde_json::from_str::<
+                        crate::host_display_prefs::SyncedSessionPrefsBundleV1,
+                    >(&json) else {
+                        return false;
+                    };
+                    let _ = crate::host_display_prefs::merge_cloud_session_prefs_into_lite(
+                        &data_dir, &bundle,
+                    );
+                    true
+                })
+                .await
+                .unwrap_or(false);
+                LiteMsg::SessionPrefsDecryptDone {
+                    updated_at_ms,
+                    unlocked,
+                }
+            });
+        }
+    }
+
+    #[cfg(feature = "cloud")]
+    pub fn schedule_lite_session_prefs_cloud_push(&mut self) {
+        if !self.account.signed_in
+            || self.account.trust_mode == "temporary"
+            || self.session_prefs_sync_needs_unlock
+            || crate::host_display_prefs::load_lite_cloud_sync_opt_out(&self.backend.data_dir)
+        {
+            return;
+        }
+        let Some(env) = crate::host_display_prefs::inspect_cloud_session_prefs_envelope(
+            self.account.client_prefs_json.as_deref(),
+        ) else {
+            return;
+        };
+        if !env.enabled {
+            return;
+        }
+        let pass_opt = if env.auth_mode == "passphrase" {
+            ops::get_session_prefs_sync_passphrase(&self.backend)
+        } else {
+            None
+        };
+        if env.auth_mode == "passphrase" && pass_opt.is_none() {
+            return;
+        }
+        let prev_json = self.account.client_prefs_json.clone();
+        let auth_mode = env.auth_mode;
+        let b = Arc::clone(&self.backend);
+        self.spawn_backend(async move {
+            let data_dir = b.data_dir.clone();
+            let built = tokio::task::spawn_blocking(move || {
+                crate::host_display_prefs::build_updated_client_prefs_json_with_session_sync(
+                    prev_json.as_deref(),
+                    &data_dir,
+                    true,
+                    &auth_mode,
+                    pass_opt.as_deref(),
+                    false,
+                )
+            })
+            .await;
+            let next_json = match built {
+                Ok(Ok(j)) => j,
+                _ => return LiteMsg::SessionPrefsCloudSynced(Err("偏好打包失败".to_owned())),
+            };
+            LiteMsg::SessionPrefsCloudSynced(
+                ops::update_account_client_prefs_json(next_json, &b)
+                    .await
+                    .map(|acc| (acc, String::new())),
+            )
         });
     }
 
@@ -1362,7 +1592,11 @@ impl LiteAppState {
         if self.demo_active
             && let Some(port) = self.demo_krp_port
         {
-            self.connect_direct_addr(format!("127.0.0.1:{port}"), None);
+            self.connect_direct_addr_with_key(
+                format!("127.0.0.1:{port}"),
+                None,
+                format!("mesh:{}", node.device_id),
+            );
             return;
         }
         let eff_route = route_override.unwrap_or_else(|| {
@@ -1389,6 +1623,7 @@ impl LiteAppState {
                 self.preferred_official_relay_id
             ),
         );
+        let target_key = format!("mesh:{}", node.device_id);
         self.last_mesh_connect_attempt = Some((node.clone(), eff_pinned.clone()));
         let pin = (!self.direct_pin_input.trim().is_empty())
             .then(|| self.direct_pin_input.trim().to_owned());
@@ -1397,7 +1632,7 @@ impl LiteAppState {
         let b = Arc::clone(&self.backend);
         let ui_port = Arc::clone(&self.ui_port);
         let tx = self.tx.clone();
-        self.busy_flags.insert("remote_connect", true);
+        self.begin_remote_connect(target_key);
         self.spawn_backend(async move {
             LiteMsg::RemoteConnected(
                 crate::remote_session::connect_mesh_node(
@@ -1415,7 +1650,12 @@ impl LiteAppState {
         });
     }
 
-    pub fn connect_direct_addr(&mut self, addr: String, pin_override: Option<String>) {
+    pub fn connect_direct_addr_with_key(
+        &mut self,
+        addr: String,
+        pin_override: Option<String>,
+        target_key: String,
+    ) {
         if self.is_busy("remote_connect") {
             return;
         }
@@ -1439,7 +1679,7 @@ impl LiteAppState {
         let b = Arc::clone(&self.backend);
         let ui_port = Arc::clone(&self.ui_port);
         let tx = self.tx.clone();
-        self.busy_flags.insert("remote_connect", true);
+        self.begin_remote_connect(target_key);
         self.spawn_backend(async move {
             LiteMsg::RemoteConnected(
                 crate::remote_session::connect_direct(addr, pin, b, ui_port, tx).await,

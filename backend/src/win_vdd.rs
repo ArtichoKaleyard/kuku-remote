@@ -2477,6 +2477,25 @@ mod imp {
         )
     }
 
+    /// Safe SYSTEM-service VDD provision path for verified non-elevated `Program Files` callers:
+    /// ignores any caller-supplied user-writable directory and extracts strictly from the
+    /// pinned-SHA-256 archive embedded inside the trusted service binary itself.
+    pub fn handle_service_bundled_vdd_provision(
+        width: u32,
+        height: u32,
+        refresh_rate: u32,
+        desired_count: u32,
+    ) -> Result<(), String> {
+        let arch = detect_windows_native_driver_arch();
+        let spec = vdd_archive_spec(arch);
+        let stage_dir = PathBuf::from(KUKU_VDD_ROOT_DIR)
+            .join("service_stage")
+            .join(spec.arch_slug);
+        let bundled = bundled_vdd_archive_bytes(arch);
+        extract_vdd_driver_zip_verified(bundled, Some(spec.sha256_hex), &stage_dir)?;
+        apply_extracted_vdd_install_elevated(&stage_dir, width, height, refresh_rate, desired_count)
+    }
+
     /// Disables KuKu-managed `Root\MttVDD` (`DICS_DISABLE`) so `MttVDD.dll` unloads with 0 ghost
     /// monitors without triggering a UAC prompt during unattended disconnect.
     pub fn disable_mtt_vdd_driver() -> bool {
@@ -2555,7 +2574,7 @@ mod imp {
 pub use imp::{
     WindowsVddEnvProbe, detect_preferred_windows_gpu_friendly_name, disable_mtt_vdd_driver,
     ensure_windows_vdd_provisioned_and_active, handle_elevated_vdd_cli_provision,
-    is_kuku_managed_mtt_vdd, is_mtt_vdd_pipe_reachable, is_mtt_vdd_wudf_registered,
+    handle_service_bundled_vdd_provision, is_kuku_managed_mtt_vdd, is_mtt_vdd_pipe_reachable, is_mtt_vdd_wudf_registered,
     probe_windows_vdd_environment, read_headless_vdd_flag, set_mtt_vdd_display_count,
     write_headless_vdd_flag,
 };

@@ -88,6 +88,10 @@ pub fn sync_from_registered_user_dir_to_system() {
 
 #[cfg(target_os = "windows")]
 pub fn clear_system_host_cloud_session(user_data_dir: &Path) {
+    if !crate::desktop_host::is_process_elevated() {
+        let _ = request_clear_system_cloud_session_via_service();
+        return;
+    }
     let sys_dir = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
     if !sys_dir.is_dir() || sys_dir == user_data_dir {
         return;
@@ -103,6 +107,16 @@ pub fn clear_system_host_cloud_session(user_data_dir: &Path) {
         _ => false,
     };
     if !src_matches && !dev_matches {
+        return;
+    }
+    let _ = fs::remove_file(sys_dir.join("cloud_session.json"));
+    let _ = fs::write(sys_dir.join("account.json"), b"{\"signed_in\":false}");
+}
+
+#[cfg(target_os = "windows")]
+fn clear_system_host_cloud_session_as_system() {
+    let sys_dir = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
+    if !sys_dir.is_dir() {
         return;
     }
     let _ = fs::remove_file(sys_dir.join("cloud_session.json"));
@@ -518,6 +532,9 @@ pub fn ensure_windows_uac_service_installed_and_running(user_data_dir: Option<&P
         return;
     }
     if !crate::desktop_host::is_process_elevated() {
+        if let Some(dir) = user_data_dir {
+            let _ = request_sync_user_host_profile_via_service(dir);
+        }
         return;
     }
     crate::desktop_host::ensure_windows_firewall_rules_if_elevated();
@@ -553,7 +570,28 @@ pub fn ensure_windows_uac_service_installed_and_running(user_data_dir: Option<&P
         }
     }
 
-    let _ = apply_windows_service_install_elevated_opt(user_data_dir);
+    if let Err(e) = apply_windows_service_install_elevated_opt(user_data_dir) {
+        static LAST_UAC_INSTALL_ERR_DIAG_MS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let now_ms = uac_monotonic_ms().max(1);
+        let prev = LAST_UAC_INSTALL_ERR_DIAG_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if (prev == 0 || now_ms.saturating_sub(prev) >= 15_000)
+            && LAST_UAC_INSTALL_ERR_DIAG_MS
+                .compare_exchange(
+                    prev,
+                    now_ms,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "host.uac",
+                &format!("ensure_windows_uac_service_installed_and_running failed: {e}"),
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -2091,6 +2129,53 @@ pub(crate) fn is_path_under_win_root(normalized_path: &str, normalized_root: &st
     }
 }
 
+/// Normalizes a known KuKu Remote Windows executable file name back to its canonical base name
+/// when it carries an in-place Core OTA rename suffix (`.old.exe` or `.old.<digits>.exe`).
+#[cfg(any(target_os = "windows", test))]
+fn canonical_kuku_ota_exe_name(file_name: &str) -> &str {
+    for base in ["kuku-remote-app", "kuku-remote-lite"] {
+        if let Some(rest) = file_name.strip_prefix(base) {
+            if rest == ".exe" || rest == ".old.exe" {
+                return match base {
+                    "kuku-remote-app" => "kuku-remote-app.exe",
+                    _ => "kuku-remote-lite.exe",
+                };
+            }
+            if let Some(mid) = rest.strip_prefix(".old.").and_then(|s| s.strip_suffix(".exe"))
+                && !mid.is_empty()
+                && mid.bytes().all(|b| b.is_ascii_digit())
+            {
+                return match base {
+                    "kuku-remote-app" => "kuku-remote-app.exe",
+                    _ => "kuku-remote-lite.exe",
+                };
+            }
+        }
+    }
+    file_name
+}
+
+/// Returns `true` when two already-normalized lowercase Windows executable paths match verbatim OR
+/// sit in the exact same directory as a known KuKu Remote OTA `.old` sibling pair.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_same_exe_or_ota_old_sibling(norm_caller: &str, norm_srv: &str) -> bool {
+    if norm_caller.is_empty() || norm_srv.is_empty() {
+        return false;
+    }
+    if norm_caller == norm_srv {
+        return true;
+    }
+    let (Some((caller_dir, caller_name)), Some((srv_dir, srv_name))) =
+        (norm_caller.rsplit_once('\\'), norm_srv.rsplit_once('\\'))
+    else {
+        return false;
+    };
+    if caller_dir.is_empty() || caller_dir != srv_dir {
+        return false;
+    }
+    canonical_kuku_ota_exe_name(caller_name) == canonical_kuku_ota_exe_name(srv_name)
+}
+
 #[cfg(any(target_os = "windows", test))]
 fn is_trusted_pipe_exe_and_privilege(
     caller_exe: &str,
@@ -2100,7 +2185,7 @@ fn is_trusted_pipe_exe_and_privilege(
 ) -> bool {
     let norm_caller = normalize_win_image_path_for_match(caller_exe);
     let norm_srv = normalize_win_image_path_for_match(service_exe);
-    if norm_caller.is_empty() || norm_srv.is_empty() || norm_caller != norm_srv {
+    if !is_same_exe_or_ota_old_sibling(&norm_caller, &norm_srv) {
         return false;
     }
     if caller_elevated {
@@ -2108,7 +2193,8 @@ fn is_trusted_pipe_exe_and_privilege(
     }
     protected_roots.iter().any(|root| {
         let norm_root = normalize_win_image_path_for_match(root);
-        is_path_under_win_root(&norm_srv, &norm_root)
+        is_path_under_win_root(&norm_caller, &norm_root)
+            && is_path_under_win_root(&norm_srv, &norm_root)
     })
 }
 
@@ -2139,6 +2225,50 @@ const SERVICE_CTL_PIPE_NAME: &str = r"\\.\pipe\KuKuRemoteServiceCtlV1";
 const SVC_CTL_MAGIC: [u8; 4] = *b"KKSC";
 #[cfg(any(target_os = "windows", test))]
 const SVC_OP_REATTACH_SESSION_TO_CONSOLE: u8 = 0x01;
+#[cfg(any(target_os = "windows", test))]
+const SVC_OP_ENSURE_FIREWALL: u8 = 0x02;
+#[cfg(any(target_os = "windows", test))]
+const SVC_OP_SYNC_USER_HOST_PROFILE: u8 = 0x03;
+#[cfg(any(target_os = "windows", test))]
+const SVC_OP_CLEAR_SYSTEM_CLOUD_SESSION: u8 = 0x04;
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_safe_service_sync_user_data_dir(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.contains('\0') {
+        return false;
+    }
+    let norm = normalize_win_image_path_for_match(trimmed);
+    // Reject UNC paths and parent-traversal segments.
+    if norm.starts_with(r"\\") || norm.split('\\').any(|seg| seg == "..") {
+        return false;
+    }
+    // Must be a drive-qualified absolute path ending in a KuKuRemote data folder.
+    let bytes = norm.as_bytes();
+    if bytes.len() < 4
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || bytes[2] != b'\\'
+    {
+        return false;
+    }
+    // Require standard per-user AppData KuKuRemote location or ProgramData\KuKuRemote
+    // so arbitrary directories cannot be copied into SystemHost.
+    norm.contains(r"\appdata\") && norm.contains("kuku")
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn encode_service_ctl_sync_profile_request(user_data_dir: &str) -> Result<Vec<u8>, &'static str> {
+    let raw = user_data_dir.as_bytes();
+    if raw.is_empty() || raw.len() > 1024 {
+        return Err("invalid_user_data_dir_len");
+    }
+    let mut out = Vec::with_capacity(7 + raw.len());
+    out.extend_from_slice(&encode_service_ctl_request(SVC_OP_SYNC_USER_HOST_PROFILE));
+    out.extend_from_slice(&(raw.len() as u16).to_le_bytes());
+    out.extend_from_slice(raw);
+    Ok(out)
+}
 
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn encode_service_ctl_request(op: u8) -> [u8; 5] {
@@ -2907,6 +3037,57 @@ fn spawn_service_control_pipe_server() {
                                 Err(err) => encode_service_ctl_response(false, &err),
                             }
                         }
+                        Ok(SVC_OP_ENSURE_FIREWALL) => {
+                            let exe = crate::autostart::normalize_windows_exe_path(
+                                &verified.exe_path,
+                            );
+                            if exe.is_empty() {
+                                encode_service_ctl_response(false, "caller_exe_unavailable")
+                            } else {
+                                crate::desktop_host::apply_firewall_rules_elevated_direct(&exe);
+                                encode_service_ctl_response(true, "")
+                            }
+                        }
+                        Ok(SVC_OP_SYNC_USER_HOST_PROFILE) => {
+                            let mut len_buf = [0u8; 2];
+                            if stream.read_exact(&mut len_buf).is_err() {
+                                return;
+                            }
+                            let plen = u16::from_le_bytes(len_buf) as usize;
+                            if plen == 0 || plen > 1024 {
+                                encode_service_ctl_response(false, "invalid_user_data_dir_len")
+                            } else {
+                                let mut pbuf = vec![0u8; plen];
+                                if stream.read_exact(&mut pbuf).is_err() {
+                                    return;
+                                }
+                                match std::str::from_utf8(&pbuf) {
+                                    Ok(raw_dir) if is_safe_service_sync_user_data_dir(raw_dir) => {
+                                        let dir_path = PathBuf::from(raw_dir.trim());
+                                        let norm_sys = normalize_win_image_path_for_match(
+                                            WINDOWS_SYSTEM_HOST_DATA_DIR,
+                                        );
+                                        let norm_dir = normalize_win_image_path_for_match(raw_dir);
+                                        if norm_dir == norm_sys || !dir_path.is_dir() {
+                                            encode_service_ctl_response(false, "user_data_dir_invalid")
+                                        } else {
+                                            match stage_windows_system_host_dir(&dir_path) {
+                                                Ok(_) => {
+                                                    lock_down_system_host_dir_acl();
+                                                    encode_service_ctl_response(true, "")
+                                                }
+                                                Err(err) => encode_service_ctl_response(false, &err),
+                                            }
+                                        }
+                                    }
+                                    _ => encode_service_ctl_response(false, "user_data_dir_rejected"),
+                                }
+                            }
+                        }
+                        Ok(SVC_OP_CLEAR_SYSTEM_CLOUD_SESSION) => {
+                            clear_system_host_cloud_session_as_system();
+                            encode_service_ctl_response(true, "")
+                        }
                         Ok(other) => {
                             encode_service_ctl_response(false, &format!("unsupported_op_{other}"))
                         }
@@ -2924,14 +3105,33 @@ pub fn request_reattach_disconnected_session_to_console() -> Result<(), String> 
     Err("Windows service console reattach is only supported on Windows".to_owned())
 }
 
+#[cfg(not(target_os = "windows"))]
+pub fn is_windows_service_privilege_bridge_ready() -> bool {
+    false
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn request_ensure_firewall_rules_via_service() -> Result<(), String> {
+    Err("Windows service firewall repair is only supported on Windows".to_owned())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn request_sync_user_host_profile_via_service(_user_data_dir: &Path) -> Result<(), String> {
+    Err("Windows service profile sync is only supported on Windows".to_owned())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn request_clear_system_cloud_session_via_service() -> Result<(), String> {
+    Err("Windows service cloud session clear is only supported on Windows".to_owned())
+}
+
 #[cfg(target_os = "windows")]
-pub fn request_reattach_disconnected_session_to_console() -> Result<(), String> {
+fn send_service_ctl_raw(payload: &[u8]) -> Result<(), String> {
     use std::io::{Read, Write};
 
     let mut pipe = open_uac_client_named_pipe(SERVICE_CTL_PIPE_NAME, 400)
         .map_err(|err| format!("service_ctl_pipe_unavailable (win32_err={err})"))?;
-    let req = encode_service_ctl_request(SVC_OP_REATTACH_SESSION_TO_CONSOLE);
-    pipe.write_all(&req)
+    pipe.write_all(payload)
         .map_err(|e| format!("service_ctl_write_failed: {e}"))?;
     let mut hdr = [0u8; 3];
     pipe.read_exact(&mut hdr)
@@ -2946,6 +3146,29 @@ pub fn request_reattach_disconnected_session_to_console() -> Result<(), String> 
             .map_err(|e| format!("service_ctl_read_body_failed: {e}"))?;
     }
     decode_service_ctl_response(&hdr, &body)
+}
+
+#[cfg(target_os = "windows")]
+pub fn request_reattach_disconnected_session_to_console() -> Result<(), String> {
+    send_service_ctl_raw(&encode_service_ctl_request(SVC_OP_REATTACH_SESSION_TO_CONSOLE))
+}
+
+#[cfg(target_os = "windows")]
+pub fn request_ensure_firewall_rules_via_service() -> Result<(), String> {
+    send_service_ctl_raw(&encode_service_ctl_request(SVC_OP_ENSURE_FIREWALL))
+}
+
+#[cfg(target_os = "windows")]
+pub fn request_sync_user_host_profile_via_service(user_data_dir: &Path) -> Result<(), String> {
+    let dir_str = user_data_dir.to_string_lossy();
+    let payload = encode_service_ctl_sync_profile_request(&dir_str)
+        .map_err(|e| e.to_owned())?;
+    send_service_ctl_raw(&payload)
+}
+
+#[cfg(target_os = "windows")]
+pub fn request_clear_system_cloud_session_via_service() -> Result<(), String> {
+    send_service_ctl_raw(&encode_service_ctl_request(SVC_OP_CLEAR_SYSTEM_CLOUD_SESSION))
 }
 
 #[cfg(target_os = "windows")]
@@ -2999,9 +3222,9 @@ fn current_process_session_id_win32() -> Option<u32> {
 }
 
 #[cfg(target_os = "windows")]
-fn is_uac_worker_pipe_available_fast(session_id: u32) -> bool {
+fn is_named_pipe_available_fast(pipe_name: &str) -> bool {
     const ERROR_SEM_TIMEOUT: u32 = 121;
-    let wide: Vec<u16> = uac_worker_pipe_name(session_id)
+    let wide: Vec<u16> = pipe_name
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -3010,6 +3233,59 @@ fn is_uac_worker_pipe_available_fast(session_id: u32) -> bool {
         return true;
     }
     unsafe { GetLastError() == ERROR_SEM_TIMEOUT }
+}
+
+#[cfg(target_os = "windows")]
+fn is_uac_worker_pipe_available_fast(session_id: u32) -> bool {
+    is_named_pipe_available_fast(&uac_worker_pipe_name(session_id))
+}
+
+#[cfg(target_os = "windows")]
+fn is_uac_control_pipe_available_fast(session_id: u32) -> bool {
+    is_named_pipe_available_fast(&uac_control_pipe_name(session_id))
+}
+
+#[cfg(target_os = "windows")]
+fn is_service_ctl_pipe_available_fast() -> bool {
+    is_named_pipe_available_fast(SERVICE_CTL_PIPE_NAME)
+}
+
+#[cfg(target_os = "windows")]
+static SVC_PRIV_BRIDGE_PROBE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "windows")]
+static SVC_PRIV_BRIDGE_PROBE_VAL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Returns `true` when this non-elevated Windows process resides in a protected install root
+/// (`Program Files` / `Program Files (x86)` / `SystemRoot`) and `KuKuRemoteService` /
+/// `--uac-helper` Named Pipes are live and ready to execute privileged actions with zero UAC.
+#[cfg(target_os = "windows")]
+pub fn is_windows_service_privilege_bridge_ready() -> bool {
+    use std::sync::atomic::Ordering;
+    if kuku_remote::portable::is_portable_mode() {
+        return false;
+    }
+    let now_ms = uac_monotonic_ms().max(1);
+    let prev_ms = SVC_PRIV_BRIDGE_PROBE_MS.load(Ordering::Relaxed);
+    if prev_ms > 0 && now_ms.saturating_sub(prev_ms) < 500 {
+        return SVC_PRIV_BRIDGE_PROBE_VAL.load(Ordering::Relaxed);
+    }
+    let in_protected_root = std::env::current_exe()
+        .ok()
+        .map(|p| normalize_win_image_path_for_match(&p.to_string_lossy()))
+        .is_some_and(|norm_exe| {
+            win_protected_install_roots().iter().any(|root| {
+                let norm_root = normalize_win_image_path_for_match(root);
+                is_path_under_win_root(&norm_exe, &norm_root)
+            })
+        });
+    let ready = in_protected_root
+        && (current_process_session_id_win32().is_some_and(is_uac_control_pipe_available_fast)
+            || is_service_ctl_pipe_available_fast());
+    SVC_PRIV_BRIDGE_PROBE_VAL.store(ready, Ordering::Relaxed);
+    SVC_PRIV_BRIDGE_PROBE_MS.store(now_ms, Ordering::Relaxed);
+    ready
 }
 
 #[cfg(target_os = "windows")]
@@ -3276,7 +3552,8 @@ impl UacDesktopInputManager {
                                 let _ = reply.send(ok);
                             }
                             UacInputJob::Combo { combo, reply } => {
-                                let res = crate::desktop_host::send_key_combo(&combo);
+                                let res =
+                                    crate::desktop_host::dispatch_key_combo_on_bound_desktop(&combo);
                                 let _ = reply.send(res);
                             }
                         }
@@ -3728,21 +4005,30 @@ fn serve_uac_bridge_stream<S: std::io::Read + std::io::Write>(
                 }
             }
             UAC_OP_VDD_PROVISION => {
-                let res = if !caller_elevated {
-                    Err("uac_vdd_provision_requires_elevated_caller".to_owned())
-                } else {
-                    serde_json::from_slice::<UacVddProvisionReqPayload>(&payload)
-                        .map_err(|e| format!("invalid vdd payload: {e}"))
-                        .and_then(|req| {
+                let res = serde_json::from_slice::<UacVddProvisionReqPayload>(&payload)
+                    .map_err(|e| format!("invalid vdd payload: {e}"))
+                    .and_then(|req| {
+                        let trimmed = req.extracted_dir.trim();
+                        if caller_elevated || trimmed.is_empty() {
                             crate::win_vdd::handle_elevated_vdd_cli_provision(
-                                &req.extracted_dir,
+                                trimmed,
                                 req.width,
                                 req.height,
                                 req.refresh_rate,
                                 req.desired_count,
                             )
-                        })
-                };
+                        } else {
+                            // Standard-user callers inside `Program Files` never supply untrusted
+                            // driver directories; SYSTEM re-extracts strictly from the pinned
+                            // SHA-256 archive embedded in the trusted service binary.
+                            crate::win_vdd::handle_service_bundled_vdd_provision(
+                                req.width,
+                                req.height,
+                                req.refresh_rate,
+                                req.desired_count,
+                            )
+                        }
+                    });
                 let (tag, msg) = match res {
                     Ok(()) => (0x01u8, String::new()),
                     Err(e) => (0x00u8, e),
@@ -4002,12 +4288,7 @@ fn send_uac_helper_control_op(active: Option<bool>) {
 }
 
 #[cfg(target_os = "windows")]
-static WIN_UAC_SESSION_ACTIVE_LOCAL: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(target_os = "windows")]
 pub fn notify_uac_helper_active_session(active: bool) {
-    WIN_UAC_SESSION_ACTIVE_LOCAL.store(active, std::sync::atomic::Ordering::Release);
     if kuku_remote::portable::is_portable_mode() {
         return;
     }
@@ -4019,7 +4300,7 @@ pub fn notify_uac_helper_active_session(active: bool) {
 }
 
 #[cfg(target_os = "windows")]
-fn notify_uac_helper_active_session_if_needed(active: bool) {
+pub(crate) fn notify_uac_helper_active_session_if_needed(active: bool) {
     use std::sync::atomic::Ordering;
     if kuku_remote::portable::is_portable_mode() {
         return;
@@ -4066,7 +4347,7 @@ fn uac_monotonic_ms() -> u64 {
 pub fn is_uac_bridge_available_fast() -> bool {
     use std::sync::atomic::Ordering;
     if let Some(lk) = UAC_CAPTURE_CLIENT_CONN.get()
-        && let Ok(g) = lk.lock()
+        && let Ok(g) = lk.try_lock()
         && g.is_some()
     {
         return true;
@@ -4077,45 +4358,66 @@ pub fn is_uac_bridge_available_fast() -> bool {
         return UAC_AVAIL_PROBE_VAL.load(Ordering::Relaxed);
     }
     let avail = load_uac_bridge_endpoint().is_some()
-        || current_process_session_id_win32().is_some_and(is_uac_worker_pipe_available_fast);
+        || current_process_session_id_win32().is_some_and(|sid| {
+            is_uac_worker_pipe_available_fast(sid) || is_uac_control_pipe_available_fast(sid)
+        });
     UAC_AVAIL_PROBE_VAL.store(avail, Ordering::Relaxed);
     UAC_AVAIL_PROBE_MS.store(now_ms, Ordering::Relaxed);
     avail
 }
 
 #[cfg(target_os = "windows")]
-fn open_uac_bridge_stream(read_timeout_ms: u64) -> Option<UacBridgeStream> {
+fn try_connect_uac_bridge_stream_once(
+    sid: u32,
+    read_timeout_ms: u64,
+    connect_timeout_ms: u64,
+) -> Result<UacBridgeStream, u32> {
     use std::io::Write;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-    const ERROR_FILE_NOT_FOUND: u32 = 2;
 
     if let Some((port, token, _)) = load_uac_bridge_endpoint() {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
         if let Ok(mut stream) =
-            TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(80))
+            TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(connect_timeout_ms))
         {
             let _ = stream.set_nodelay(true);
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(read_timeout_ms)));
-            let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(80)));
+            let _ =
+                stream.set_write_timeout(Some(std::time::Duration::from_millis(connect_timeout_ms)));
             if stream.write_all(&token).is_ok() {
-                return Some(UacBridgeStream::Tcp(stream));
+                return Ok(UacBridgeStream::Tcp(stream));
             }
         }
     }
 
+    open_uac_client_named_pipe(&uac_worker_pipe_name(sid), connect_timeout_ms as u32)
+        .map(UacBridgeStream::Pipe)
+}
+
+#[cfg(target_os = "windows")]
+fn open_uac_bridge_stream(read_timeout_ms: u64) -> Option<UacBridgeStream> {
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
+
     let sid = current_process_session_id_win32()?;
-    match open_uac_client_named_pipe(&uac_worker_pipe_name(sid), 80) {
-        Ok(pipe) => Some(UacBridgeStream::Pipe(pipe)),
-        Err(err) => {
-            if err == ERROR_FILE_NOT_FOUND
-                && WIN_UAC_SESSION_ACTIVE_LOCAL.load(std::sync::atomic::Ordering::Acquire)
+    match try_connect_uac_bridge_stream_once(sid, read_timeout_ms, 80) {
+        Ok(stream) => Some(stream),
+        Err(ERROR_FILE_NOT_FOUND) => {
+            // Only wait/retry for standby `--uac-desktop-worker` when `--uac-helper` control pipe
+            // is actually reachable (0ms delay on portable mode or hosts without the service).
+            if kuku_remote::portable::is_portable_mode() || !is_uac_control_pipe_available_fast(sid)
             {
-                let _ = std::thread::Builder::new()
-                    .name("kuku-uac-wake".into())
-                    .spawn(|| notify_uac_helper_active_session_if_needed(true));
+                return None;
+            }
+            notify_uac_helper_active_session_if_needed(true);
+            for _ in 0..10 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                if let Ok(stream) = try_connect_uac_bridge_stream_once(sid, read_timeout_ms, 40) {
+                    return Some(stream);
+                }
             }
             None
         }
+        Err(_) => None,
     }
 }
 
@@ -4157,14 +4459,16 @@ where
     }
 
     let Some(mut stream) = open_uac_bridge_stream(read_timeout_ms) else {
-        UAC_LAST_CONNECT_FAIL_MS.store(now_ms, Ordering::Relaxed);
+        let fail_ms = uac_monotonic_ms().max(1);
+        UAC_LAST_CONNECT_FAIL_MS.store(fail_ms, Ordering::Relaxed);
         UAC_AVAIL_PROBE_VAL.store(false, Ordering::Relaxed);
-        UAC_AVAIL_PROBE_MS.store(now_ms, Ordering::Relaxed);
+        UAC_AVAIL_PROBE_MS.store(fail_ms, Ordering::Relaxed);
         return None;
     };
+    let ok_ms = uac_monotonic_ms().max(1);
     UAC_LAST_CONNECT_FAIL_MS.store(0, Ordering::Relaxed);
     UAC_AVAIL_PROBE_VAL.store(true, Ordering::Relaxed);
-    UAC_AVAIL_PROBE_MS.store(now_ms, Ordering::Relaxed);
+    UAC_AVAIL_PROBE_MS.store(ok_ms, Ordering::Relaxed);
 
     match op_fn(&mut stream) {
         Ok(val) => {
@@ -4298,9 +4602,7 @@ pub fn uac_bridge_provision_vdd(
     desired_count: u32,
 ) -> Option<Result<(), String>> {
     use std::io::{Read, Write};
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 
-    let (port, token, _) = load_uac_bridge_endpoint()?;
     let payload = serde_json::to_vec(&UacVddProvisionReqPayload {
         extracted_dir: extracted_dir.to_owned(),
         width,
@@ -4310,17 +4612,11 @@ pub fn uac_bridge_provision_vdd(
     })
     .ok()?;
 
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-    let mut stream = TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)).ok()?;
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(95)));
-    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
-
+    let mut stream = open_uac_bridge_stream(95_000)?;
     let mut req_hdr = [0u8; 5];
     req_hdr[0] = UAC_OP_VDD_PROVISION;
     req_hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
 
-    stream.write_all(&token).ok()?;
     stream.write_all(&req_hdr).ok()?;
     stream.write_all(&payload).ok()?;
 
@@ -4864,6 +5160,91 @@ mod tests {
         assert_eq!(
             select_prelogin_worker_desktop_order(true),
             ["default", "Winlogon"]
+        );
+    }
+
+    #[test]
+    fn uac_pipe_auth_allows_ota_old_sibling_and_rejects_untrusted_names() {
+        let roots = [r"C:\Program Files", r"C:\Program Files (x86)", r"C:\Windows"];
+        let cur = r"C:\Program Files\KuKu Remote\kuku-remote-app.exe";
+        let old = r"C:\Program Files\KuKu Remote\kuku-remote-app.old.exe";
+        let old_ts = r"C:\Program Files\KuKu Remote\kuku-remote-app.old.1797000000.exe";
+        let evil = r"C:\Program Files\KuKu Remote\evil.exe";
+        let bad_old = r"C:\Program Files\KuKu Remote\kuku-remote-app.old.foo.exe";
+        let other_dir = r"C:\Program Files\Other\kuku-remote-app.old.exe";
+        let desktop_cur = r"C:\Users\alice\Desktop\kuku-remote-app.exe";
+        let desktop_old = r"C:\Users\alice\Desktop\kuku-remote-app.old.exe";
+
+        assert!(is_same_exe_or_ota_old_sibling(
+            &normalize_win_image_path_for_match(cur),
+            &normalize_win_image_path_for_match(old),
+        ));
+        assert!(is_same_exe_or_ota_old_sibling(
+            &normalize_win_image_path_for_match(cur),
+            &normalize_win_image_path_for_match(old_ts),
+        ));
+        assert!(!is_same_exe_or_ota_old_sibling(
+            &normalize_win_image_path_for_match(cur),
+            &normalize_win_image_path_for_match(evil),
+        ));
+        assert!(!is_same_exe_or_ota_old_sibling(
+            &normalize_win_image_path_for_match(cur),
+            &normalize_win_image_path_for_match(bad_old),
+        ));
+        assert!(!is_same_exe_or_ota_old_sibling(
+            &normalize_win_image_path_for_match(cur),
+            &normalize_win_image_path_for_match(other_dir),
+        ));
+
+        assert!(is_uac_pipe_caller_authorized(cur, old, 1, 1, false, &roots));
+        assert!(is_uac_pipe_caller_authorized(cur, old_ts, 1, 1, false, &roots));
+        assert!(!is_uac_pipe_caller_authorized(evil, old, 1, 1, true, &roots));
+        assert!(!is_uac_pipe_caller_authorized(bad_old, cur, 1, 1, true, &roots));
+        assert!(!is_uac_pipe_caller_authorized(other_dir, cur, 1, 1, true, &roots));
+        assert!(!is_uac_pipe_caller_authorized(desktop_cur, desktop_old, 1, 1, false, &roots));
+    }
+
+    #[test]
+    fn service_ctl_sync_profile_path_validation_and_framing() {
+        assert!(is_safe_service_sync_user_data_dir(
+            r"C:\Users\alice\AppData\Roaming\KuKuRemote"
+        ));
+        assert!(is_safe_service_sync_user_data_dir(
+            r"C:\Users\bob\AppData\Local\com.kukuvm.remote"
+        ));
+        assert!(!is_safe_service_sync_user_data_dir(
+            r"C:\Users\alice\Desktop\evil"
+        ));
+        assert!(!is_safe_service_sync_user_data_dir(
+            r"C:\Users\alice\AppData\Roaming\..\Desktop\KuKuRemote"
+        ));
+        assert!(!is_safe_service_sync_user_data_dir(
+            r"\\server\share\AppData\KuKuRemote"
+        ));
+        assert!(!is_safe_service_sync_user_data_dir(""));
+
+        let pkt = encode_service_ctl_sync_profile_request(
+            r"C:\Users\alice\AppData\Roaming\KuKuRemote",
+        )
+        .expect("encode sync req");
+        assert_eq!(
+            decode_service_ctl_request(&pkt[0..5].try_into().unwrap()),
+            Ok(SVC_OP_SYNC_USER_HOST_PROFILE)
+        );
+        let len = u16::from_le_bytes([pkt[5], pkt[6]]) as usize;
+        assert_eq!(
+            std::str::from_utf8(&pkt[7..7 + len]).unwrap(),
+            r"C:\Users\alice\AppData\Roaming\KuKuRemote"
+        );
+        assert_eq!(
+            decode_service_ctl_request(&encode_service_ctl_request(SVC_OP_ENSURE_FIREWALL)),
+            Ok(SVC_OP_ENSURE_FIREWALL)
+        );
+        assert_eq!(
+            decode_service_ctl_request(&encode_service_ctl_request(
+                SVC_OP_CLEAR_SYSTEM_CLOUD_SESSION
+            )),
+            Ok(SVC_OP_CLEAR_SYSTEM_CLOUD_SESSION)
         );
     }
 }

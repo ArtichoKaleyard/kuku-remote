@@ -2339,6 +2339,94 @@ impl OhosRemoteRuntime {
                 }
                 serde_json::to_value(updated).map_err(|e| e.to_string())
             }
+            "get_cloud_auth_context" => {
+                #[cfg(not(feature = "cloud"))]
+                return Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned());
+                #[cfg(feature = "cloud")]
+                {
+                    let cloud_url = args
+                        .get("cloudUrl")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().trim_end_matches('/'))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(DEFAULT_OFFICIAL_CLOUD_URL)
+                        .to_owned();
+                    let ctx = CloudClient::new(&cloud_url).get_auth_context().await?;
+                    serde_json::to_value(ctx).map_err(|e| e.to_string())
+                }
+            }
+            "get_cloud_auth_captcha" => {
+                #[cfg(not(feature = "cloud"))]
+                return Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned());
+                #[cfg(feature = "cloud")]
+                {
+                    let cloud_url = args
+                        .get("cloudUrl")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().trim_end_matches('/'))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(DEFAULT_OFFICIAL_CLOUD_URL)
+                        .to_owned();
+                    let cap = CloudClient::new(&cloud_url).get_auth_captcha().await?;
+                    serde_json::to_value(cap).map_err(|e| e.to_string())
+                }
+            }
+            "send_cloud_auth_email_code" => {
+                #[cfg(not(feature = "cloud"))]
+                return Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned());
+                #[cfg(feature = "cloud")]
+                {
+                    let cloud_url = args
+                        .get("cloudUrl")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().trim_end_matches('/'))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(DEFAULT_OFFICIAL_CLOUD_URL)
+                        .to_owned();
+                    let req = kuku_proto::CloudSendAuthEmailCodeRequest {
+                        purpose: args
+                            .get("purpose")
+                            .and_then(Value::as_str)
+                            .unwrap_or("register")
+                            .trim()
+                            .to_owned(),
+                        email: args
+                            .get("email")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned(),
+                        captcha_id: args
+                            .get("captchaId")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        captcha_code: args
+                            .get("captchaCode")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        turnstile_token: args
+                            .get("turnstileToken")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        locale: args
+                            .get("locale")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                    };
+                    let res = CloudClient::new(&cloud_url)
+                        .send_auth_email_code(&req)
+                        .await?;
+                    serde_json::to_value(res).map_err(|e| e.to_string())
+                }
+            }
             "sign_in_pioneer_account" => {
                 let mode = args
                     .get("mode")
@@ -2404,10 +2492,33 @@ impl OhosRemoteRuntime {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
+                let email_code = args
+                    .get("emailCode")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let turnstile_token = args
+                    .get("turnstileToken")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let login_method = args
+                    .get("loginMethod")
+                    .and_then(Value::as_str)
+                    .unwrap_or("password")
+                    .trim()
+                    .to_ascii_lowercase();
+                let is_email_code_login = mode != "register" && login_method == "email_code";
                 if mode == "register" && password.chars().count() < 6 {
                     return Err("password must be at least 6 characters".into());
                 }
-                if password.is_empty() {
+                if is_email_code_login {
+                    if email_code.is_none() {
+                        return Err("请输入发送至您邮箱的 6 位数字验证码".into());
+                    }
+                } else if password.is_empty() {
                     return Err("password is required to sign in to KuKu Cloud".into());
                 }
 
@@ -2427,31 +2538,76 @@ impl OhosRemoteRuntime {
 
                 let resp = if mode == "register" {
                     client
-                        .register(&CloudRegisterRequest {
-                            email,
-                            password,
-                            display_name: display_name.unwrap_or_default(),
-                            device_id: dev_id,
-                            device_name: dev_name,
-                            os_platform,
-                            node_kind: self.node_kind(),
-                            apk_flavor: None,
-                            public_key_hex: pubkey,
-                        })
+                        .register_with_verification(
+                            &CloudRegisterRequest {
+                                email,
+                                password,
+                                display_name: display_name.unwrap_or_default(),
+                                device_id: dev_id,
+                                device_name: dev_name,
+                                os_platform,
+                                node_kind: self.node_kind(),
+                                apk_flavor: None,
+                                public_key_hex: pubkey,
+                            },
+                            email_code.as_deref(),
+                            turnstile_token.as_deref(),
+                        )
                         .await?
+                } else if is_email_code_login {
+                    match client
+                        .login_with_email_code_mfa(
+                            &kuku_proto::CloudEmailCodeLoginRequest {
+                                email,
+                                email_code: email_code.unwrap_or_default(),
+                                device_id: dev_id,
+                                device_name: dev_name,
+                                os_platform,
+                                node_kind: self.node_kind(),
+                                apk_flavor: None,
+                                public_key_hex: pubkey,
+                            },
+                            turnstile_token.as_deref(),
+                        )
+                        .await?
+                    {
+                        kuku_proto::cloud::CloudLoginOrMfaResponse::Authenticated(login_res) => {
+                            *login_res
+                        }
+                        kuku_proto::cloud::CloudLoginOrMfaResponse::MfaRequired(challenge) => {
+                            return Err(format!(
+                                "MFA_REQUIRED:{}",
+                                serde_json::to_string(&challenge).unwrap_or_default()
+                            ));
+                        }
+                    }
                 } else {
-                    client
-                        .login(&CloudLoginRequest {
-                            email,
-                            password,
-                            device_id: dev_id,
-                            device_name: dev_name,
-                            os_platform,
-                            node_kind: self.node_kind(),
-                            apk_flavor: None,
-                            public_key_hex: pubkey,
-                        })
+                    match client
+                        .login_mfa_with_turnstile(
+                            &CloudLoginRequest {
+                                email,
+                                password,
+                                device_id: dev_id,
+                                device_name: dev_name,
+                                os_platform,
+                                node_kind: self.node_kind(),
+                                apk_flavor: None,
+                                public_key_hex: pubkey,
+                            },
+                            turnstile_token.as_deref(),
+                        )
                         .await?
+                    {
+                        kuku_proto::cloud::CloudLoginOrMfaResponse::Authenticated(login_res) => {
+                            *login_res
+                        }
+                        kuku_proto::cloud::CloudLoginOrMfaResponse::MfaRequired(challenge) => {
+                            return Err(format!(
+                                "MFA_REQUIRED:{}",
+                                serde_json::to_string(&challenge).unwrap_or_default()
+                            ));
+                        }
+                    }
                 };
 
                 let view = self.activate_login_response(

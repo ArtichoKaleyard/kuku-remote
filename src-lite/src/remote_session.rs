@@ -1,7 +1,7 @@
 //! Active remote control session management, video stream pumping, and input forwarding.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cpui::{Key, KeyCode, Mods, Rect, Response, Shortcut, Ui};
@@ -205,7 +205,7 @@ pub struct ActiveRemoteSession {
     pub display_modes_target_id: String,
     pub display_modes_loading: bool,
     pub display_modes_applying: bool,
-    pub display_modes_permanent: bool,
+    pub display_resolution_scope: crate::host_display_prefs::LiteDisplayScope,
     pub virtual_display_busy: bool,
     pub virtual_display_hidpi: bool,
     pub first_click_logged: bool,
@@ -214,6 +214,13 @@ pub struct ActiveRemoteSession {
     pub prev_command_held: bool,
     pub prev_shift_held: bool,
     pub use_local_ime: bool,
+    pub auto_clipboard: bool,
+    pub auto_clipboard_flag: Arc<AtomicBool>,
+    pub last_synced_local_clip_seq: Arc<AtomicU64>,
+    pub last_remote_written_clip_seq: Arc<AtomicU64>,
+    pub clip_sync_lock: Arc<tokio::sync::Mutex<()>>,
+    pub prev_window_focused: bool,
+    pub capture_system_shortcuts: bool,
     pub last_click_local_pos: Option<(f32, f32)>,
     pub last_input_ack_gen: u64,
     pub last_input_reject_note: Option<String>,
@@ -249,6 +256,8 @@ impl ActiveRemoteSession {
     }
 
     pub fn shutdown(&self) {
+        crate::win_key_hook::update_capture_state(false, None);
+        self.client.set_clipboard_bundle_callback(None);
         let _ = self.stop_tx.send(true);
         self.client.release_held_inputs_now();
         self.client.disconnect();
@@ -948,19 +957,47 @@ async fn setup_session_after_connect(
         client: Arc::clone(&client),
     });
 
+    let saved_prefs =
+        crate::host_display_prefs::load_lite_host_display_prefs(&backend.data_dir, &client.host_id);
     let targets = client
         .targets
         .read()
         .map(|g| g.clone())
         .unwrap_or_default();
-    let selected_target_id = targets
-        .first()
-        .map(|t| t.id.clone())
+    let selected_target_id = saved_prefs
+        .as_ref()
+        .and_then(|p| p.selected_target_id.as_deref())
+        .filter(|saved_id| targets.iter().any(|t| t.id == *saved_id))
+        .map(ToOwned::to_owned)
+        .or_else(|| targets.first().map(|t| t.id.clone()))
         .unwrap_or_else(|| "host-desktop".to_owned());
+    let display_resolution_scope =
+        if crate::host_display_prefs::load_lite_preferred_display_scope_on_connect(&backend.data_dir)
+        {
+            crate::host_display_prefs::LiteDisplayScope::OnConnect
+        } else {
+            crate::host_display_prefs::LiteDisplayScope::SessionOnly
+        };
+    let quality_preset = saved_prefs
+        .as_ref()
+        .map(|p| crate::host_display_prefs::quality_preset_from_key(&p.quality_preset))
+        .unwrap_or(StreamQualityPreset::Auto);
+    let codec_pref = saved_prefs
+        .as_ref()
+        .map(|p| crate::host_display_prefs::codec_pref_from_key(&p.codec_pref))
+        .unwrap_or(CodecPref::AutoH264);
+    let max_fps = saved_prefs
+        .as_ref()
+        .map(|p| p.max_fps.clamp(15, 240))
+        .unwrap_or(60u32);
+    let scale_mode = saved_prefs
+        .as_ref()
+        .map(|p| crate::host_display_prefs::scale_mode_from_key(&p.scale_mode))
+        .unwrap_or(ScaleMode::Fit);
+    let yuv444_enabled = saved_prefs.as_ref().is_some_and(|p| p.yuv444_enabled);
+    let data_saver = saved_prefs.as_ref().is_some_and(|p| p.data_saver);
+    let max_height_px = crate::ui_remote::stream_quality_max_height_px(quality_preset, data_saver);
 
-    let quality_preset = StreamQualityPreset::Auto;
-    let codec_pref = CodecPref::AutoH264;
-    let max_fps = 60u32;
     client
         .subscribe_stream_with_codecs(&selected_target_id, max_fps, codec_pref.codecs())
         .await?;
@@ -973,19 +1010,38 @@ async fn setup_session_after_connect(
             &selected_target_id,
             quality_preset,
             Some(max_fps),
-            Some(1440),
+            max_height_px,
             None,
             Some(true),
-            Some(false),
-            Some(false),
+            Some(yuv444_enabled && !data_saver),
+            Some(data_saver),
         )
         .await;
+    if let Some(ref p) = saved_prefs
+        && let (Some(w), Some(h)) = (p.display_res_width, p.display_res_height)
+        && w > 0
+        && h > 0
+    {
+        let _ = client
+            .set_display_resolution_with_options(
+                &selected_target_id,
+                w,
+                h,
+                p.display_res_hi_dpi,
+                false,
+                p.display_res_scale_percent,
+            )
+            .await;
+    }
     kuku_proto::record_diag(
         kuku_proto::DiagLevel::Info,
         "lite.video",
         &format!(
-            "stream subscribed host={} target={} quality={:?} fps={max_fps}",
-            client.host_id, selected_target_id, quality_preset
+            "stream subscribed host={} target={} quality={:?} fps={max_fps} restored={}",
+            client.host_id,
+            selected_target_id,
+            quality_preset,
+            saved_prefs.is_some()
         ),
     );
 
@@ -1035,6 +1091,50 @@ async fn setup_session_after_connect(
     video_buf.set_hybrid_active(live_hybrid_mode != kuku_proto::HybridGfxPipelineMode::ClassicVideo);
 
     let use_local_ime = default_use_local_ime_for_host_platform(&client.host_platform);
+    let auto_clipboard_flag = Arc::new(AtomicBool::new(true));
+    let initial_clip_seq = kuku_remote_backend::desktop_host::poll_clipboard_seq_probe();
+    let last_synced_local_clip_seq = Arc::new(AtomicU64::new(initial_clip_seq));
+    let last_remote_written_clip_seq = Arc::new(AtomicU64::new(0));
+    let clip_sync_lock = Arc::new(tokio::sync::Mutex::new(()));
+    {
+        let cb_enabled = Arc::clone(&auto_clipboard_flag);
+        let cb_last_remote = Arc::clone(&last_remote_written_clip_seq);
+        let cb_last_synced = Arc::clone(&last_synced_local_clip_seq);
+        let cb_clip_lock = Arc::clone(&clip_sync_lock);
+        client.set_clipboard_bundle_callback(Some(Arc::new(move |bundle| {
+            if !cb_enabled.load(Ordering::Relaxed) {
+                return;
+            }
+            let lr = Arc::clone(&cb_last_remote);
+            let ls = Arc::clone(&cb_last_synced);
+            let cl = Arc::clone(&cb_clip_lock);
+            drop(kuku_remote_backend::spawn_bg(async move {
+                let _clip_guard = cl.lock().await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    let wrote = if let Some(ref b64) = bundle.image_png_base64
+                        && !b64.trim().is_empty()
+                        && let Some(png) = kuku_remote::ws::base64_decode(b64.trim())
+                        && png.len() <= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES
+                    {
+                        kuku_remote_backend::desktop_host::write_local_clipboard_image(&png).is_ok()
+                    } else if !bundle.text.is_empty() {
+                        kuku_remote_backend::desktop_host::set_clipboard(&bundle.text).is_ok()
+                    } else {
+                        false
+                    };
+                    if wrote {
+                        let new_seq = kuku_remote_backend::desktop_host::poll_clipboard_seq_probe();
+                        if new_seq > 0 {
+                            lr.store(new_seq, Ordering::Release);
+                            ls.store(new_seq, Ordering::Release);
+                        }
+                    }
+                })
+                .await;
+            }));
+        })));
+        let _ = client.set_auto_clipboard(true).await;
+    }
     let host_plat_lower = client.host_platform.to_ascii_lowercase();
     let virtual_display_hidpi =
         host_plat_lower.contains("mac") || host_plat_lower.contains("darwin");
@@ -1058,10 +1158,10 @@ async fn setup_session_after_connect(
         codec_pref,
         quality_preset,
         max_fps,
-        scale_mode: ScaleMode::Fit,
-        yuv444_enabled: false,
+        scale_mode,
+        yuv444_enabled,
         live_yuv444: false,
-        data_saver: false,
+        data_saver,
         hybrid_gfx_enabled,
         live_hybrid_mode,
         hybrid_max_patch_kbps,
@@ -1069,7 +1169,7 @@ async fn setup_session_after_connect(
         display_modes_target_id: String::new(),
         display_modes_loading: false,
         display_modes_applying: false,
-        display_modes_permanent: false,
+        display_resolution_scope,
         virtual_display_busy: false,
         virtual_display_hidpi,
         first_click_logged: false,
@@ -1078,6 +1178,13 @@ async fn setup_session_after_connect(
         prev_command_held: false,
         prev_shift_held: false,
         use_local_ime,
+        auto_clipboard: true,
+        auto_clipboard_flag,
+        last_synced_local_clip_seq,
+        last_remote_written_clip_seq,
+        clip_sync_lock,
+        prev_window_focused: false,
+        capture_system_shortcuts: true,
         last_click_local_pos: None,
         last_input_ack_gen: 0,
         last_input_reject_note: None,
@@ -1160,6 +1267,11 @@ fn spawn_video_pump(
     let dec_host_id = host_id.clone();
     let dec_target_id = session.selected_target_id.clone();
     let pump_target_id = session.selected_target_id.clone();
+    let pump_auto_clip = Arc::clone(&session.auto_clipboard_flag);
+    let pump_last_synced_clip = Arc::clone(&session.last_synced_local_clip_seq);
+    let pump_last_remote_clip = Arc::clone(&session.last_remote_written_clip_seq);
+    let pump_clip_lock = Arc::clone(&session.clip_sync_lock);
+    let mut last_clip_poll = Instant::now();
     std::thread::Builder::new()
         .name("kuku-lite-vdec".to_owned())
         .spawn(move || {
@@ -1577,6 +1689,28 @@ fn spawn_video_pump(
                 }
             }
 
+            if last_clip_poll.elapsed() >= Duration::from_millis(600) {
+                last_clip_poll = Instant::now();
+                if pump_auto_clip.load(Ordering::Relaxed)
+                    && kuku_remote_backend::desktop_host::supports_passive_clipboard_poll()
+                {
+                    let seq = kuku_remote_backend::desktop_host::poll_clipboard_seq_probe();
+                    if seq > 0
+                        && seq != pump_last_synced_clip.load(Ordering::Acquire)
+                        && seq != pump_last_remote_clip.load(Ordering::Acquire)
+                    {
+                        let cli = Arc::clone(&client);
+                        let tid = pump_target_id.clone();
+                        let ls = Arc::clone(&pump_last_synced_clip);
+                        let lr = Arc::clone(&pump_last_remote_clip);
+                        let cl = Arc::clone(&pump_clip_lock);
+                        kuku_remote_backend::spawn_bg(async move {
+                            sync_local_clipboard_if_changed(cli, tid, ls, lr, cl).await;
+                        });
+                    }
+                }
+            }
+
             tokio::select! {
                 biased;
                 _ = stop_rx.changed() => {
@@ -1776,11 +1910,34 @@ pub fn handle_remote_input(
         .ensure_input_target_bound(Some(&session.selected_target_id));
 
     let input = ui.input();
+    let win_focused = ui.window_focused();
+    let focus_just_gained = win_focused && !session.prev_window_focused;
+    session.prev_window_focused = win_focused;
+    if session.auto_clipboard && focus_just_gained {
+        let cli = Arc::clone(&session.client);
+        let tid = session.selected_target_id.clone();
+        let ls = Arc::clone(&session.last_synced_local_clip_seq);
+        let lr = Arc::clone(&session.last_remote_written_clip_seq);
+        let cl = Arc::clone(&session.clip_sync_lock);
+        kuku_remote_backend::spawn_bg(async move {
+            sync_local_clipboard_if_changed(cli, tid, ls, lr, cl).await;
+        });
+    }
     let pointer_active = area.hovered()
         || area.pressed()
         || area.clicked()
         || area.secondary_clicked()
         || area.middle_clicked();
+    if session.auto_clipboard && pointer_active && input.secondary {
+        let cli = Arc::clone(&session.client);
+        let tid = session.selected_target_id.clone();
+        let ls = Arc::clone(&session.last_synced_local_clip_seq);
+        let lr = Arc::clone(&session.last_remote_written_clip_seq);
+        let cl = Arc::clone(&session.clip_sync_lock);
+        kuku_remote_backend::spawn_bg(async move {
+            sync_local_clipboard_if_changed(cli, tid, ls, lr, cl).await;
+        });
+    }
     if pointer_active
         && (input.pressed || input.secondary)
         && let Some((px, py)) = input.pointer
@@ -1838,6 +1995,7 @@ pub fn handle_remote_input(
     }
 
     if !area.focused() {
+        crate::win_key_hook::update_capture_state(false, None);
         if session.prev_command_held {
             session.prev_command_held = false;
             let _ = session.client.send_hid_key(0xE0, false);
@@ -1848,8 +2006,13 @@ pub fn handle_remote_input(
         }
         return;
     }
+    crate::win_key_hook::update_capture_state(
+        session.capture_system_shortcuts && win_focused && !session.use_local_ime,
+        Some(Arc::clone(&session.client)),
+    );
 
     let shortcuts = input.shortcuts.clone();
+    let input_text = input.text.clone();
     let input_command = input.command;
     let input_shift = input.shift;
     let remote_is_macos = {
@@ -1857,6 +2020,7 @@ pub fn handle_remote_input(
         p.contains("mac") || p.contains("darwin")
     };
     let space_key_pressed = ui.key_pressed_on(area, Key::Space);
+    let paste_shortcut_seen = shortcuts.iter().any(|&sc| is_local_paste_shortcut(sc));
     let mut ime_committed = false;
 
     if let Some(ime) = ui.ime_on(area) {
@@ -1886,6 +2050,33 @@ pub fn handle_remote_input(
     let mut shortcut_used_ctrl = ime_committed || shortcuts.iter().any(|sc| sc.mods.ctrl);
     let mut shortcut_used_shift = ime_committed || shortcuts.iter().any(|sc| sc.mods.shift);
     for sc in &shortcuts {
+        if session.auto_clipboard && !session.use_local_ime && is_local_paste_shortcut(*sc) {
+            let cli = Arc::clone(&session.client);
+            let tid = session.selected_target_id.clone();
+            let ls = Arc::clone(&session.last_synced_local_clip_seq);
+            let lr = Arc::clone(&session.last_remote_written_clip_seq);
+            let cl = Arc::clone(&session.clip_sync_lock);
+            let (usage, mask) = resolve_remote_paste_hid_chord(*sc, remote_is_macos);
+            shortcut_used_ctrl = shortcut_used_ctrl || (mask & 0x01) != 0;
+            shortcut_used_shift = shortcut_used_shift || (mask & 0x02) != 0;
+            kuku_remote_backend::spawn_bg(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(600),
+                    sync_local_clipboard_if_changed(Arc::clone(&cli), tid, ls, lr, cl),
+                )
+                .await;
+                if let Err(err) = cli.send_hid_key_with_modifiers(usage, true, mask) {
+                    record_input_send_error_throttled("send_hid_paste_down", &err);
+                }
+                if let Err(err) = cli.send_hid_key_with_modifiers(usage, false, 0) {
+                    record_input_send_error_throttled("send_hid_paste_up", &err);
+                }
+            });
+            if let KeyCode::Named(k) = sc.key {
+                handled_named_with_mods.push(k);
+            }
+            continue;
+        }
         if let Some((handled_key, usage, mask)) =
             dispatch_cpui_shortcut(&session.client, *sc, !session.use_local_ime, remote_is_macos)
         {
@@ -1908,6 +2099,54 @@ pub fn handle_remote_input(
             }
             if let Some(k) = handled_key {
                 handled_named_with_mods.push(k);
+            }
+        }
+    }
+
+    // Win7/Win10/Win11 `winit 0.30.13` computes `key_without_modifiers()` with `num_lock_on=false`,
+    // causing `cpui` to drop `VK_NUMPAD0..9` / `VK_DECIMAL` from `input.shortcuts` and place them
+    // solely in `input.text`. Recover un-dispatched chars here and emit genuine USB HID Numpad
+    // usages with `HID_LOCK_FLAG_NUM_SYNC | HID_LOCK_FLAG_NUM_ON`.
+    if !session.use_local_ime && !ime_committed {
+        let leftovers = extract_unhandled_remote_text_chars(
+            &input_text,
+            &shortcuts,
+            space_key_pressed,
+            paste_shortcut_seen,
+        );
+        for ch in leftovers {
+            if let Some(usage) = numpad_char_to_hid_usage(ch) {
+                let lock_flags =
+                    kuku_proto::HID_LOCK_FLAG_NUM_SYNC | kuku_proto::HID_LOCK_FLAG_NUM_ON;
+                if let Err(err) = session
+                    .client
+                    .send_hid_key_with_locks(usage, true, 0, lock_flags)
+                {
+                    record_input_send_error_throttled("send_hid_numpad_down", &err);
+                }
+                if let Err(err) = session
+                    .client
+                    .send_hid_key_with_locks(usage, false, 0, lock_flags)
+                {
+                    record_input_send_error_throttled("send_hid_numpad_up", &err);
+                }
+                if !session.first_key_logged {
+                    session.first_key_logged = true;
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "lite.input",
+                        &format!(
+                            "first numpad key sent host={} target={} hid=0x{:02x}",
+                            session.host_id, session.selected_target_id, usage,
+                        ),
+                    );
+                }
+            } else if let Some((usage, needs_shift)) = char_to_hid_usage_with_shift(ch) {
+                let mods = if needs_shift { 0x02 } else { 0 };
+                let _ = session.client.send_hid_key_with_modifiers(usage, true, mods);
+                let _ = session.client.send_hid_key_with_modifiers(usage, false, 0);
+            } else {
+                let _ = session.client.send_text_commit(&ch.to_string());
             }
         }
     }
@@ -2076,6 +2315,152 @@ pub fn char_to_hid_usage(ch: char) -> Option<u16> {
     char_to_hid_usage_with_shift(ch).map(|(usage, _)| usage)
 }
 
+pub fn numpad_char_to_hid_usage(ch: char) -> Option<u16> {
+    match ch {
+        '0' => Some(0x62),
+        '1'..='9' => Some(0x59 + (ch as u16 - b'1' as u16)),
+        '.' => Some(0x63),
+        '/' => Some(0x54),
+        '*' => Some(0x55),
+        '-' => Some(0x56),
+        '+' => Some(0x57),
+        _ => None,
+    }
+}
+
+pub fn is_local_paste_shortcut(sc: Shortcut) -> bool {
+    let local_cmd = if cfg!(target_os = "macos") {
+        sc.mods.cmd
+    } else {
+        sc.mods.ctrl
+    };
+    (matches!(sc.key, KeyCode::Char('v' | 'V')) && local_cmd && !sc.mods.alt)
+        || (!cfg!(target_os = "macos")
+            && matches!(sc.key, KeyCode::Named(Key::Insert))
+            && sc.mods.shift
+            && !sc.mods.ctrl
+            && !sc.mods.alt)
+}
+
+fn resolve_remote_paste_hid_chord(sc: Shortcut, remote_is_macos: bool) -> (u16, u8) {
+    let remote_mod = if remote_is_macos { 0x08 } else { 0x01 };
+    if matches!(sc.key, KeyCode::Named(Key::Insert)) {
+        (0x19, remote_mod)
+    } else {
+        let shift_mod = if sc.mods.shift { 0x02 } else { 0 };
+        (0x19, remote_mod | shift_mod)
+    }
+}
+
+fn char_matches_shortcut_key(text_ch: char, sc_ch: char) -> bool {
+    if text_ch.eq_ignore_ascii_case(&sc_ch) {
+        return true;
+    }
+    matches!(
+        (sc_ch, text_ch),
+        ('1', '!')
+            | ('2', '@')
+            | ('3', '#')
+            | ('4', '$')
+            | ('5', '%')
+            | ('6', '^')
+            | ('7', '&')
+            | ('8', '*')
+            | ('9', '(')
+            | ('0', ')')
+            | ('-', '_')
+            | ('=', '+')
+            | ('[', '{')
+            | (']', '}')
+            | ('\\', '|')
+            | (';', ':')
+            | ('\'', '"')
+            | ('`', '~')
+            | (',', '<')
+            | ('.', '>')
+            | ('/', '?')
+    )
+}
+
+/// Filters `input.text` against text-producing `shortcuts` already dispatched in the same frame,
+/// returning only chars whose `Shortcut` was dropped by `winit`/`cpui` (e.g. Windows Numpad digits).
+pub fn extract_unhandled_remote_text_chars(
+    input_text: &str,
+    shortcuts: &[Shortcut],
+    space_pressed: bool,
+    paste_shortcut_seen: bool,
+) -> Vec<char> {
+    if paste_shortcut_seen || input_text.is_empty() {
+        return Vec::new();
+    }
+    let mut remaining: Vec<char> = input_text.chars().collect();
+    if space_pressed
+        && let Some(pos) = remaining.iter().position(|&c| c == ' ')
+    {
+        remaining.remove(pos);
+    }
+    for sc in shortcuts {
+        if sc.mods.ctrl || sc.mods.cmd || sc.mods.alt {
+            continue;
+        }
+        if let KeyCode::Char(sc_ch) = sc.key {
+            if let Some(pos) = remaining
+                .iter()
+                .position(|&c| char_matches_shortcut_key(c, sc_ch))
+            {
+                remaining.remove(pos);
+            } else if !remaining.is_empty() {
+                // Non-US keyboard layout produced a different glyph for the same shortcut key;
+                // consume one char so main-keyboard keys are never double-typed.
+                remaining.remove(0);
+            }
+        }
+    }
+    remaining
+}
+
+async fn sync_local_clipboard_if_changed(
+    client: Arc<KrpRemoteClient>,
+    target_id: String,
+    last_synced: Arc<AtomicU64>,
+    last_remote_written: Arc<AtomicU64>,
+    sync_lock: Arc<tokio::sync::Mutex<()>>,
+) {
+    let _guard = sync_lock.lock().await;
+    let seq = kuku_remote_backend::desktop_host::poll_clipboard_seq_probe();
+    if seq == 0
+        || seq == last_synced.load(Ordering::Acquire)
+        || seq == last_remote_written.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let Ok(Ok(bundle)) = tokio::task::spawn_blocking(|| {
+        kuku_remote_backend::desktop_host::read_local_clipboard_bundle_ex(false)
+    })
+    .await
+    else {
+        return;
+    };
+    let eff_seq = if bundle.seq > 0 { bundle.seq } else { seq };
+    if eff_seq == last_remote_written.load(Ordering::Acquire) {
+        last_synced.store(eff_seq, Ordering::Release);
+        return;
+    }
+    let ok = if let Some(ref b64) = bundle.image_png_base64
+        && !b64.trim().is_empty()
+        && b64.len() <= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BASE64_LEN
+    {
+        client.set_clipboard_image(&target_id, b64).await.is_ok()
+    } else if !bundle.text.is_empty() {
+        client.set_clipboard(&target_id, &bundle.text).await.is_ok()
+    } else {
+        true
+    };
+    if ok {
+        last_synced.store(eff_seq, Ordering::Release);
+    }
+}
+
 fn is_builtin_editing_or_paste_shortcut(sc: Shortcut) -> bool {
     let command = if cfg!(target_os = "macos") {
         sc.mods.cmd
@@ -2115,6 +2500,14 @@ pub fn resolve_cpui_shortcut_hid_for_mode(
             let remote_mod = if remote_is_macos { 0x08 } else { 0x01 };
             let shift_mod = if sc.mods.shift { 0x02 } else { 0 };
             return Some((0x19, remote_mod | shift_mod, None));
+        }
+        if !cfg!(target_os = "macos")
+            && matches!(sc.key, KeyCode::Named(Key::Insert))
+            && sc.mods.shift
+            && !sc.mods.ctrl
+            && !sc.mods.alt
+        {
+            return Some((0x49, 0x02, Some(Key::Insert)));
         }
         if is_builtin_editing_or_paste_shortcut(sc) {
             return None;
@@ -3164,5 +3557,63 @@ mod tests {
         drop(session);
         let _ = stop_tx.send(true);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn numpad_text_recovery_avoids_double_typing_and_paste_injection() {
+        let no_mods = Mods::default();
+        let shift_mods = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+
+        // Main-row digit `1` -> already dispatched via shortcut -> empty leftovers.
+        assert!(extract_unhandled_remote_text_chars(
+            "1",
+            &[Shortcut { mods: no_mods, key: KeyCode::Char('1') }],
+            false,
+            false,
+        )
+        .is_empty());
+
+        // Shifted `Shift+1` -> `!` matches `'1'` -> empty leftovers.
+        assert!(extract_unhandled_remote_text_chars(
+            "!",
+            &[Shortcut { mods: shift_mods, key: KeyCode::Char('1') }],
+            false,
+            false,
+        )
+        .is_empty());
+
+        // Windows Numpad `0..9` and `.` (no shortcut emitted by cpui/winit) -> recovered cleanly.
+        let got = extract_unhandled_remote_text_chars("123.45", &[], false, false);
+        assert_eq!(got, vec!['1', '2', '3', '.', '4', '5']);
+        let usages: Vec<Option<u16>> = got.into_iter().map(numpad_char_to_hid_usage).collect();
+        assert_eq!(
+            usages,
+            vec![
+                Some(0x59),
+                Some(0x5A),
+                Some(0x5B),
+                Some(0x63),
+                Some(0x5C),
+                Some(0x5D),
+            ]
+        );
+        assert_eq!(numpad_char_to_hid_usage('0'), Some(0x62));
+
+        // Mixed main `'a'` + Numpad `'5'` in same frame -> only `'5'` remains.
+        assert_eq!(
+            extract_unhandled_remote_text_chars(
+                "a5",
+                &[Shortcut { mods: no_mods, key: KeyCode::Char('a') }],
+                false,
+                false,
+            ),
+            vec!['5']
+        );
+
+        // Paste frame (`Ctrl+V` with clipboard text in `input.text`) -> never typed as digits.
+        assert!(extract_unhandled_remote_text_chars("12345", &[], false, true).is_empty());
     }
 }

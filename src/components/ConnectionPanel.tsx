@@ -249,7 +249,8 @@ export function ConnectionPanel({ model, peers, form, side, changeSide, editRema
         })()}
         {desktopPermissions?.platform === "windows" &&
           desktopPermissions.supported &&
-          !desktopPermissions.is_elevated && (
+          !desktopPermissions.is_elevated &&
+          !desktopPermissions.service_bridge_ready && (
           <div
             role="alert"
             className="mt-4 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3"

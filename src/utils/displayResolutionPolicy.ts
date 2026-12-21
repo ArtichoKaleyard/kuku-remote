@@ -8,6 +8,7 @@
  */
 
 export type DisplayResolutionScope = "temporary" | "on_connect" | "permanent";
+export type PreferredDisplayResolutionScope = "temporary" | "on_connect";
 
 export type DisplayResolutionTargetKind = "fixed" | "fit_window" | "match_mobile" | "restore";
 
@@ -34,7 +35,10 @@ export interface SavedDisplayResolutionPolicy {
 }
 
 export const DISPLAY_RES_POLICIES_STORAGE_KEY = "kuku-remote-display-res-policies-v1";
+export const DISPLAY_RES_TOMBSTONES_STORAGE_KEY = "kuku-remote-display-res-tombstones-v1";
+export const DISPLAY_RES_PREFERRED_SCOPE_STORAGE_KEY = "kuku-remote-display-res-preferred-scope-v1";
 const POLICY_CHANGED_EVENT = "kuku-display-res-policy-changed";
+const MAX_DISPLAY_RES_ENTRIES = 96;
 
 export function buildDisplayResolutionPolicyKey(hostId: string, targetId: string): string {
   const hid = String(hostId || "").trim();
@@ -114,7 +118,216 @@ export function clearSavedDisplayResolutionPolicy(hostId: string, targetId: stri
   const map = loadAllDisplayResolutionPolicies();
   if (!(key in map)) return;
   delete map[key];
+  recordDisplayResolutionTombstone(key, Date.now());
   writeAllDisplayResolutionPolicies(map);
+}
+
+function getLocalStorageSafe(): Storage | null {
+  if (typeof window !== "undefined") {
+    try {
+      return window.localStorage ?? null;
+    } catch {
+      return null;
+    }
+  }
+  if (typeof globalThis !== "undefined") {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    if (desc && "value" in desc && desc.value) {
+      return desc.value as Storage;
+    }
+  }
+  return null;
+}
+
+export function loadDisplayResolutionTombstones(): Record<string, number> {
+  const storage = getLocalStorageSafe();
+  if (!storage) return {};
+  try {
+    const raw = storage.getItem(DISPLAY_RES_TOMBSTONES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (k && typeof v === "number" && Number.isFinite(v) && v > 0) {
+        out[k] = Math.trunc(v);
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeDisplayResolutionTombstones(map: Record<string, number>): void {
+  const storage = getLocalStorageSafe();
+  if (!storage) return;
+  try {
+    const entries = Object.entries(map)
+      .filter(([k, ts]) => Boolean(k) && Number.isFinite(ts) && ts > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, MAX_DISPLAY_RES_ENTRIES);
+    if (entries.length === 0) {
+      storage.removeItem(DISPLAY_RES_TOMBSTONES_STORAGE_KEY);
+      return;
+    }
+    const compact: Record<string, number> = {};
+    for (const [k, ts] of entries) {
+      compact[k] = Math.trunc(ts);
+    }
+    storage.setItem(DISPLAY_RES_TOMBSTONES_STORAGE_KEY, JSON.stringify(compact));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function recordDisplayResolutionTombstone(key: string, tsMs: number): void {
+  const map = loadDisplayResolutionTombstones();
+  map[key] = Math.max(Math.trunc(tsMs), map[key] ?? 0);
+  writeDisplayResolutionTombstones(map);
+}
+
+function removeDisplayResolutionTombstone(key: string): void {
+  const map = loadDisplayResolutionTombstones();
+  if (!(key in map)) return;
+  delete map[key];
+  writeDisplayResolutionTombstones(map);
+}
+
+export function loadPreferredDisplayResolutionScopeRecord(): {
+  scope: PreferredDisplayResolutionScope;
+  updatedAtMs: number;
+} {
+  const storage = getLocalStorageSafe();
+  if (!storage) return { scope: "temporary", updatedAtMs: 0 };
+  try {
+    const raw = storage.getItem(DISPLAY_RES_PREFERRED_SCOPE_STORAGE_KEY);
+    if (!raw) return { scope: "temporary", updatedAtMs: 0 };
+    const parsed = JSON.parse(raw) as { scope?: unknown; updatedAtMs?: unknown } | null;
+    const scope: PreferredDisplayResolutionScope =
+      parsed?.scope === "on_connect" ? "on_connect" : "temporary";
+    const updatedAtMs =
+      typeof parsed?.updatedAtMs === "number" && Number.isFinite(parsed.updatedAtMs) && parsed.updatedAtMs > 0
+        ? Math.trunc(parsed.updatedAtMs)
+        : 0;
+    return { scope, updatedAtMs };
+  } catch {
+    return { scope: "temporary", updatedAtMs: 0 };
+  }
+}
+
+export function loadPreferredDisplayResolutionScope(): PreferredDisplayResolutionScope {
+  return loadPreferredDisplayResolutionScopeRecord().scope;
+}
+
+/**
+ * Remembers only non-destructive scopes (`"temporary"` vs `"on_connect"`).
+ * `"permanent"` is intentionally never made the sticky default.
+ */
+export function savePreferredDisplayResolutionScope(
+  scope: DisplayResolutionScope,
+  nowMs: number = Date.now()
+): void {
+  if (scope !== "temporary" && scope !== "on_connect") return;
+  const storage = getLocalStorageSafe();
+  if (!storage) return;
+  try {
+    storage.setItem(
+      DISPLAY_RES_PREFERRED_SCOPE_STORAGE_KEY,
+      JSON.stringify({
+        scope,
+        updatedAtMs: Number.isFinite(nowMs) ? Math.trunc(nowMs) : Date.now(),
+      })
+    );
+    if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+      window.dispatchEvent(new CustomEvent(POLICY_CHANGED_EVENT));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function mergeDisplayResolutionPoliciesFromCloud(
+  remoteByKey: Record<
+    string,
+    {
+      mode?: string;
+      width: number;
+      height: number;
+      hiDpi?: boolean | null;
+      scalePercent?: number | null;
+      updatedAtMs: number;
+    }
+  >,
+  remoteDeletedKeys?: Record<string, number>,
+  remotePreferredScope?: PreferredDisplayResolutionScope,
+  remotePreferredScopeUpdatedAtMs?: number
+): boolean {
+  let changed = false;
+  const localMap = loadAllDisplayResolutionPolicies();
+  const nextTombstones: Record<string, number> = { ...loadDisplayResolutionTombstones() };
+
+  if (remoteDeletedKeys && typeof remoteDeletedKeys === "object") {
+    for (const [k, rawTs] of Object.entries(remoteDeletedKeys)) {
+      const key = k.trim();
+      if (!key || typeof rawTs !== "number" || !Number.isFinite(rawTs) || rawTs <= 0) continue;
+      const delTs = Math.trunc(rawTs);
+      if (delTs > (nextTombstones[key] ?? 0)) {
+        nextTombstones[key] = delTs;
+        changed = true;
+      }
+      if (localMap[key] && delTs >= localMap[key].updatedAtMs) {
+        delete localMap[key];
+        changed = true;
+      }
+    }
+  }
+
+  if (remoteByKey && typeof remoteByKey === "object") {
+    for (const [rawKey, entry] of Object.entries(remoteByKey)) {
+      const key = rawKey.trim();
+      if (!key || !entry || typeof entry !== "object") continue;
+      const width = Math.round(Number(entry.width));
+      const height = Math.round(Number(entry.height));
+      if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+        continue;
+      }
+      const remTs =
+        typeof entry.updatedAtMs === "number" && Number.isFinite(entry.updatedAtMs)
+          ? Math.trunc(entry.updatedAtMs)
+          : 0;
+      const delTs = nextTombstones[key] ?? 0;
+      if (delTs > 0 && delTs >= remTs) continue;
+      const local = localMap[key];
+      if (local && local.updatedAtMs >= remTs) continue;
+      localMap[key] = {
+        scope: "on_connect",
+        kind: "fixed",
+        width,
+        height,
+        hiDpi: typeof entry.hiDpi === "boolean" ? entry.hiDpi : null,
+        updatedAtMs: remTs,
+      };
+      delete nextTombstones[key];
+      changed = true;
+    }
+  }
+
+  if (
+    (remotePreferredScope === "temporary" || remotePreferredScope === "on_connect") &&
+    typeof remotePreferredScopeUpdatedAtMs === "number" &&
+    Number.isFinite(remotePreferredScopeUpdatedAtMs) &&
+    remotePreferredScopeUpdatedAtMs > loadPreferredDisplayResolutionScopeRecord().updatedAtMs
+  ) {
+    savePreferredDisplayResolutionScope(remotePreferredScope, remotePreferredScopeUpdatedAtMs);
+    changed = true;
+  }
+
+  if (changed) {
+    writeDisplayResolutionTombstones(nextTombstones);
+    writeAllDisplayResolutionPolicies(localMap);
+  }
+  return changed;
 }
 
 /**
@@ -168,11 +381,13 @@ export function commitDisplayResolutionPolicyChoice(params: {
   if (params.spec.kind === "restore") {
     if (key in map) {
       delete map[key];
+      recordDisplayResolutionTombstone(key, Date.now());
       writeAllDisplayResolutionPolicies(map);
     }
     return null;
   }
 
+  const nowMs = Date.now();
   const entry: SavedDisplayResolutionPolicy = {
     scope: params.scope,
     kind: params.spec.kind,
@@ -182,9 +397,14 @@ export function commitDisplayResolutionPolicyChoice(params: {
     ...(params.scope === "permanent"
       ? { legacyHostFallback: params.hostAckPermanent === false }
       : {}),
-    updatedAtMs: Date.now(),
+    updatedAtMs: nowMs,
   };
   map[key] = entry;
+  if (params.scope === "on_connect") {
+    removeDisplayResolutionTombstone(key);
+  } else {
+    recordDisplayResolutionTombstone(key, nowMs);
+  }
   writeAllDisplayResolutionPolicies(map);
   return entry;
 }

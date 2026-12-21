@@ -1063,6 +1063,7 @@ export interface StageDisplayPreferences {
   preferYuv444: boolean;
   dataSaver: boolean;
   preferredCodec: PreferredVideoCodec;
+  selectedTargetId?: string | null;
 }
 
 export interface StageHostDisplayPreferencesEntry extends StageDisplayPreferences {
@@ -1087,6 +1088,7 @@ export const DEFAULT_STAGE_DISPLAY_PREFS: StageDisplayPreferences = {
   preferYuv444: false,
   dataSaver: false,
   preferredCodec: "auto",
+  selectedTargetId: null,
 };
 
 const VALID_STREAM_QUALITY_PRESETS: ReadonlySet<StreamQualityPreset> = new Set<StreamQualityPreset>([
@@ -1157,6 +1159,13 @@ export function normalizePreferredVideoCodec(
   return fallback;
 }
 
+export function normalizeSelectedTargetId(val: unknown): string | null {
+  if (typeof val !== "string") return null;
+  const trimmed = val.trim();
+  if (!trimmed) return null;
+  return trimmed.slice(0, 96);
+}
+
 function normalizeStageDisplayPrefsRecord(
   raw: Partial<StageDisplayPreferences> | null | undefined,
   fallback: StageDisplayPreferences = DEFAULT_STAGE_DISPLAY_PREFS
@@ -1184,6 +1193,10 @@ function normalizeStageDisplayPrefsRecord(
     dataSaver:
       typeof raw.dataSaver === "boolean" ? raw.dataSaver : fallback.dataSaver,
     preferredCodec: normalizePreferredVideoCodec(raw.preferredCodec, fallback.preferredCodec),
+    selectedTargetId:
+      "selectedTargetId" in raw
+        ? normalizeSelectedTargetId(raw.selectedTargetId)
+        : normalizeSelectedTargetId(fallback.selectedTargetId),
   };
 }
 
@@ -1252,6 +1265,7 @@ export function resolveInitialStageDisplayPrefs(
       preferYuv444: entry.preferYuv444,
       dataSaver: entry.dataSaver,
       preferredCodec: entry.preferredCodec,
+      selectedTargetId: normalizeSelectedTargetId(entry.selectedTargetId),
     };
   }
   return { ...store.globalDefault };
@@ -1343,6 +1357,65 @@ export function saveStageDisplayPreferences(
     );
   }
   return resolved;
+}
+
+export function mergeStageDisplayPreferencesFromCloud(
+  remoteByHost: Record<string, Partial<StageHostDisplayPreferencesEntry>>
+): boolean {
+  if (!remoteByHost || typeof remoteByHost !== "object") return false;
+  const store = loadStageDisplayPreferencesStore();
+  const nextByHost: Record<string, StageHostDisplayPreferencesEntry> = { ...store.byHost };
+  let changed = false;
+  for (const [rawHostId, rawEntry] of Object.entries(remoteByHost)) {
+    const hid = rawHostId.trim();
+    if (!hid || !rawEntry || typeof rawEntry !== "object") continue;
+    const remoteTs =
+      typeof rawEntry.updatedAtMs === "number" && Number.isFinite(rawEntry.updatedAtMs)
+        ? Math.round(rawEntry.updatedAtMs)
+        : 0;
+    const localEntry = nextByHost[hid];
+    if (localEntry && localEntry.updatedAtMs >= remoteTs && remoteTs > 0) {
+      continue;
+    }
+    if (localEntry && remoteTs === 0) {
+      continue;
+    }
+    const base = localEntry ?? store.globalDefault;
+    const mergedPrefs = normalizeStageDisplayPrefsRecord(rawEntry, base);
+    nextByHost[hid] = {
+      ...mergedPrefs,
+      updatedAtMs: remoteTs,
+    };
+    changed = true;
+  }
+  if (!changed) return false;
+  const hostEntries = Object.entries(nextByHost)
+    .sort((a, b) => b[1].updatedAtMs - a[1].updatedAtMs)
+    .slice(0, MAX_STAGE_DISPLAY_HOST_ENTRIES);
+  const prunedByHost: Record<string, StageHostDisplayPreferencesEntry> = {};
+  for (const [k, v] of hostEntries) {
+    prunedByHost[k] = v;
+  }
+  const nextStore: StageDisplayPreferencesStore = {
+    globalDefault: store.globalDefault,
+    byHost: prunedByHost,
+  };
+  const storage = getStorageSafe();
+  if (storage) {
+    try {
+      storage.setItem(STAGE_DISPLAY_PREFS_STORAGE_KEY, JSON.stringify(nextStore));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+    window.dispatchEvent(
+      new CustomEvent(STAGE_DISPLAY_PREFS_SYNC_EVENT, {
+        detail: { hostId: null, fromCloud: true },
+      })
+    );
+  }
+  return true;
 }
 
 // ---- Per-Host Remembered Privacy Blackout & Auto-Lock Preferences ----

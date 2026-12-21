@@ -20155,7 +20155,9 @@ impl VideoQosController {
         let is_fast_lan = is_lan_direct
             && !self.in_active_congestion
             && self.last_render_bloat_ms < 45.0
-            && (!self.h264_active || self.srtt_ms < 15.0);
+            && self.last_queue_delay_ms < 15.0
+            && (!self.h264_active || self.srtt_ms < 12.0)
+            && (!self.has_saturated_btl_bw || self.btl_bw_bps >= 45_000_000.0);
         let is_fast_private_cloud = !is_lan_direct
             && self.link_profile == QosLinkProfile::PrivateCloudRelay
             && self.peer_supports_ack
@@ -20524,10 +20526,13 @@ impl VideoQosController {
                 }
             }
             StreamQualityPreset::Auto => match eff_profile {
-                QosLinkProfile::LanDirect => self
-                    .manual_max_height_px
-                    .map(|h| h.clamp(720, 4320))
-                    .unwrap_or(0),
+                QosLinkProfile::LanDirect => {
+                    if self.data_saver {
+                        1080
+                    } else {
+                        0
+                    }
+                }
                 QosLinkProfile::PrivateCloudRelay => {
                     let ladder_cap = if self.auto_res_cap_px == 0 || self.auto_res_cap_px >= 4320 {
                         0
@@ -20754,8 +20759,10 @@ impl VideoQosController {
                 let unthrottled_fast_link = !self.data_saver
                     && !self.in_active_congestion
                     && self.last_render_bloat_ms < 35.0
-                    && self.last_queue_delay_ms < 25.0
-                    && ((eff_profile == QosLinkProfile::LanDirect && self.srtt_ms < 15.0)
+                    && self.last_queue_delay_ms < 15.0
+                    && ((eff_profile == QosLinkProfile::LanDirect
+                        && self.srtt_ms < 12.0
+                        && (!self.has_saturated_btl_bw || self.btl_bw_bps >= 45_000_000.0))
                         || (eff_profile == QosLinkProfile::PrivateCloudRelay
                             && self.peer_supports_ack
                             && !self.in_slow_start
@@ -23022,7 +23029,7 @@ mod tests {
         let auto_1080_lan = auto_qos.target_h264_bitrate_bps(false, true, false);
         auto_qos.apply_quality_preset(StreamQualityPreset::Auto, Some(2160), None);
         assert_eq!(auto_qos.target_max_height(0, false, true, true), 2160);
-        assert_eq!(auto_qos.target_max_height(0, false, false, true), 2160);
+        assert_eq!(auto_qos.target_max_height(0, false, false, true), 0);
         assert!(auto_qos.target_h264_bitrate_bps(false, true, false) > auto_1080_lan);
         auto_qos.apply_quality_preset(StreamQualityPreset::Balanced, Some(1440), None);
         assert_eq!(auto_qos.target_max_height(0, false, true, true), 1440);
@@ -26667,7 +26674,7 @@ mod tests {
             qos.take_force_keyframe(),
             "upgrading max_height 1080 -> 1440 must set force_keyframe = true"
         );
-        assert_eq!(qos.target_max_height(0, false, false, true), 1440);
+        assert_eq!(qos.target_max_height(0, false, false, true), 0);
         assert_eq!(qos.target_max_height(0, false, true, true), 1440);
         qos.apply_quality_preset(StreamQualityPreset::Auto, Some(2160), None);
         assert_eq!(qos.target_max_height(0, false, true, true), 2160);
@@ -27540,6 +27547,35 @@ mod tests {
         assert!(
             qos.target_h264_bitrate_bps(false, true, false) <= 35_000_000,
             "LAN direct with srtt>=15ms must cap Auto bitrate cleanly instead of 45-60 Mbps"
+        );
+    }
+
+    #[test]
+    fn lan_direct_auto_stays_native_and_wifi_saturation_keeps_bbr_active() {
+        let mut qos = VideoQosController::new_for_link(false);
+        qos.set_h264_mode(true);
+        qos.set_native_source_resolution(3024, 1964);
+        qos.apply_quality_preset(StreamQualityPreset::Auto, Some(982), None);
+        assert_eq!(
+            qos.target_max_height_for_link(0, false, false, true, true),
+            0,
+            "LanDirect Auto must remain native 1:1 instead of clamping to logical viewport hint"
+        );
+
+        // Once Wi-Fi LAN proves saturated BtlBw < 45 Mbps, exiting active congestion must NOT
+        // jump straight back to unthrottled 50-100 Mbps bursts.
+        qos.has_live_rate_control = true;
+        qos.link_profile = QosLinkProfile::LanDirect;
+        qos.has_saturated_btl_bw = true;
+        qos.btl_bw_bps = 25_000_000.0;
+        qos.target_bps = 22_000_000.0;
+        qos.srtt_ms = 6.0;
+        qos.in_active_congestion = false;
+        qos.last_queue_delay_ms = 4.0;
+        let bps = qos.target_h264_bitrate_bps(false, true, false);
+        assert!(
+            (18_000_000..=26_000_000).contains(&bps),
+            "expected BBR-governed bitrate ~22 Mbps on saturated Wi-Fi LAN, got {bps}"
         );
     }
 

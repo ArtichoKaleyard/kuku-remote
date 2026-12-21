@@ -2239,6 +2239,7 @@ pub fn permission_status() -> DesktopPermissionStatus {
         screen_capture_granted,
         input_control_granted,
         is_elevated: true,
+        service_bridge_ready: false,
         firewall_ready: true,
         virtual_display_ready: true,
         session_type: None,

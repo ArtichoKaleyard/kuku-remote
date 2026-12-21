@@ -34,6 +34,12 @@ import {
   shouldDetachDraggedTab,
 } from "../utils/stageTabDrag";
 import {
+  OPEN_NESTED_PORTAL_SELECTOR,
+  OVERLAY_BAR_MOUSE_LEAVE_DELAY_MS,
+  RADIX_PORTAL_SELECTOR,
+  shouldDismissStageOverlayOnPointerDown,
+} from "../utils/stageOverlayDismiss";
+import {
   formatRemoteHostOtaBytes,
   getRemoteHostOtaStageLabel,
   getRemoteHostOtaTierLabel,
@@ -651,6 +657,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   }));
   const hoverDwellTimerRef = useRef<number>(0);
   const hoverLeaveTimerRef = useRef<number>(0);
+  const manualExpandGraceUntilRef = useRef<number>(0);
   const pullTabRef = useRef<HTMLButtonElement | null>(null);
   const fbAnchorRef = useRef<HTMLDivElement | null>(null);
   const pullDragRef = useRef<{
@@ -1321,6 +1328,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       window.clearTimeout(hoverLeaveTimerRef.current);
       hoverLeaveTimerRef.current = 0;
     }
+    manualExpandGraceUntilRef.current = 0;
   };
 
   const notifyStageHud = (msg: string, durationMs = 2200) => {
@@ -1425,21 +1433,29 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     const onPointerDown = (ev: PointerEvent) => {
       const target = ev.target as Node | null;
       if (!target) return;
-      const insideBar = Boolean(rootRef.current?.contains(target));
-      const insidePullTab = Boolean(pullTabRef.current?.contains(target));
-      const insideFb = Boolean(fbAnchorRef.current?.contains(target));
-      const insideSelectMenu = target instanceof Element && Boolean(target.closest(".kr-select-menu"));
-      if (!insideBar && !insidePullTab && !insideFb && !insideSelectMenu) {
+      const shouldDismiss = shouldDismissStageOverlayOnPointerDown({
+        insideBar: Boolean(rootRef.current?.contains(target)),
+        insidePullTab: Boolean(pullTabRef.current?.contains(target)),
+        insideFb: Boolean(fbAnchorRef.current?.contains(target)),
+        insideSelectMenu: target instanceof Element && Boolean(target.closest(".kr-select-menu")),
+        insideRadixPortal: target instanceof Element && Boolean(target.closest(RADIX_PORTAL_SELECTOR)),
+        hasOpenNestedPortal: Boolean(document.querySelector(OPEN_NESTED_PORTAL_SELECTOR)),
+      });
+      if (shouldDismiss) {
         if (openMenu !== "none") {
           setOpenMenu("none");
         }
         if (isOverlayMode) {
+          manualExpandGraceUntilRef.current = 0;
           setHoverTopOverlay(false);
         }
       }
     };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === "Escape" && !relativeMouseLocked && openMenu !== "none") {
+        if (document.querySelector(OPEN_NESTED_PORTAL_SELECTOR)) {
+          return;
+        }
         setOpenMenu("none");
       }
     };
@@ -1871,7 +1887,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
               if (!pullDragRef.current.active) {
                 setHoverTopOverlay(true);
               }
-            }, 250);
+            }, 850);
           }}
           onPointerLeave={() => {
             if (hoverDwellTimerRef.current) {
@@ -1930,6 +1946,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
               setStagePrefs(saved);
             } else {
               clearHoverTimers();
+              manualExpandGraceUntilRef.current = Date.now() + 1800;
               setHoverTopOverlay(true);
             }
           }}
@@ -1997,10 +2014,18 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
             if (hoverLeaveTimerRef.current) {
               window.clearTimeout(hoverLeaveTimerRef.current);
             }
+            const leaveDelayMs = Math.max(
+              OVERLAY_BAR_MOUSE_LEAVE_DELAY_MS,
+              manualExpandGraceUntilRef.current - Date.now()
+            );
             hoverLeaveTimerRef.current = window.setTimeout(() => {
               hoverLeaveTimerRef.current = 0;
+              if (document.querySelector(OPEN_NESTED_PORTAL_SELECTOR)) {
+                return;
+              }
+              manualExpandGraceUntilRef.current = 0;
               setHoverTopOverlay(false);
-            }, 180);
+            }, leaveDelayMs);
           }
         }}
       >
@@ -3240,6 +3265,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                 } else {
                                   onShowToast?.(t("bento.routeModeSavedReconnectToast"));
                                 }
+                                setOpenMenu("none");
                               }}
                             />
                           </div>

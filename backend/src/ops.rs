@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 #[cfg(feature = "cloud")]
 use kuku_proto::{
-    CloudLoginRequest, CloudRegisterRequest, EntitlementPolicy, MeshDeviceRegistration,
+    CloudAuthCaptchaResponse, CloudAuthContextResponse, CloudEmailCodeLoginRequest,
+    CloudLoginRequest, CloudRegisterRequest, CloudSendAuthEmailCodeRequest,
+    CloudSendAuthEmailCodeResponse, EntitlementPolicy, MeshDeviceRegistration,
     OfficialRelayNodeCert,
 };
 use kuku_proto::{
@@ -23,8 +25,9 @@ use kuku_remote::{
 use kuku_remote::{
     OFFICIAL_RELAY_OVERRIDE_ID, SelfHostedRelayProbeResult, StandbySelfHostedConfig,
     decode_relay_bundle_code, encode_relay_bundle_code, load_relay_sync_passphrase,
-    normalize_relay_connection_mode, normalize_relay_link_mode, normalize_self_hosted_relay_node,
-    probe_self_hosted_node, save_relay_sync_passphrase, save_self_hosted_relays,
+    load_session_prefs_sync_passphrase, normalize_relay_connection_mode, normalize_relay_link_mode,
+    normalize_self_hosted_relay_node, probe_self_hosted_node, save_relay_sync_passphrase,
+    save_self_hosted_relays, save_session_prefs_sync_passphrase,
 };
 
 #[cfg(any(feature = "cloud", feature = "role-agent"))]
@@ -189,6 +192,85 @@ pub fn current_node_kind() -> RemoteNodeKind {
 }
 
 #[cfg(feature = "cloud")]
+pub async fn get_cloud_auth_context(
+    cloud_url: Option<String>,
+    state: &RemoteAppState,
+) -> Result<CloudAuthContextResponse, String> {
+    let url = cloud_url
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            state
+                .account
+                .read()
+                .ok()
+                .and_then(|a| a.cloud_url.clone())
+                .map(|s| s.trim().trim_end_matches('/').to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+    CloudClient::new(&url).get_auth_context().await
+}
+
+#[cfg(feature = "cloud")]
+pub async fn get_cloud_auth_captcha(
+    cloud_url: Option<String>,
+    state: &RemoteAppState,
+) -> Result<CloudAuthCaptchaResponse, String> {
+    let url = cloud_url
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            state
+                .account
+                .read()
+                .ok()
+                .and_then(|a| a.cloud_url.clone())
+                .map(|s| s.trim().trim_end_matches('/').to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+    CloudClient::new(&url).get_auth_captcha().await
+}
+
+#[cfg(feature = "cloud")]
+#[allow(clippy::too_many_arguments)]
+pub async fn send_cloud_auth_email_code(
+    purpose: String,
+    email: String,
+    captcha_id: Option<String>,
+    captcha_code: Option<String>,
+    turnstile_token: Option<String>,
+    locale: Option<String>,
+    cloud_url: Option<String>,
+    state: &RemoteAppState,
+) -> Result<CloudSendAuthEmailCodeResponse, String> {
+    let url = cloud_url
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            state
+                .account
+                .read()
+                .ok()
+                .and_then(|a| a.cloud_url.clone())
+                .map(|s| s.trim().trim_end_matches('/').to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+    CloudClient::new(&url)
+        .send_auth_email_code(&CloudSendAuthEmailCodeRequest {
+            purpose,
+            email,
+            captcha_id,
+            captcha_code,
+            turnstile_token,
+            locale,
+        })
+        .await
+}
+
+#[cfg(feature = "cloud")]
 pub async fn sign_in_pioneer_account(
     email: String,
     password: Option<String>,
@@ -203,18 +285,52 @@ pub async fn sign_in_pioneer_account(
         display_name,
         mode,
         cloud_url,
+        None,
+        None,
+        None,
         state,
     ))
     .await
 }
 
 #[cfg(feature = "cloud")]
+#[allow(clippy::too_many_arguments)]
+pub async fn sign_in_pioneer_account_with_verification(
+    email: String,
+    password: Option<String>,
+    display_name: Option<String>,
+    mode: Option<String>,
+    cloud_url: Option<String>,
+    email_code: Option<String>,
+    turnstile_token: Option<String>,
+    login_method: Option<String>,
+    state: &RemoteAppState,
+) -> Result<AccountSessionView, String> {
+    Box::pin(sign_in_pioneer_account_inner(
+        email,
+        password,
+        display_name,
+        mode,
+        cloud_url,
+        email_code,
+        turnstile_token,
+        login_method,
+        state,
+    ))
+    .await
+}
+
+#[cfg(feature = "cloud")]
+#[allow(clippy::too_many_arguments)]
 async fn sign_in_pioneer_account_inner(
     email: String,
     password: Option<String>,
     display_name: Option<String>,
     mode: Option<String>,
     cloud_url: Option<String>,
+    email_code: Option<String>,
+    turnstile_token: Option<String>,
+    login_method: Option<String>,
     state: &RemoteAppState,
 ) -> Result<AccountSessionView, String> {
     let clean = email.trim().to_owned();
@@ -226,7 +342,18 @@ async fn sign_in_pioneer_account_inner(
         .unwrap_or("login")
         .trim()
         .to_ascii_lowercase();
+    let clean_login_method = login_method
+        .as_deref()
+        .unwrap_or("password")
+        .trim()
+        .to_ascii_lowercase();
     let clean_password = password.unwrap_or_default();
+    let clean_email_code = email_code
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let clean_turnstile = turnstile_token
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     let clean_display_name = display_name
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
@@ -245,10 +372,15 @@ async fn sign_in_pioneer_account_inner(
     let node_kind = current_node_kind();
 
     let session = if let Some(ref url) = clean_cloud {
+        let is_email_code_login = clean_mode != "register" && clean_login_method == "email_code";
         if clean_mode == "register" && clean_password.chars().count() < 6 {
             return Err("password must be at least 6 characters".into());
         }
-        if clean_password.is_empty() {
+        if is_email_code_login {
+            if clean_email_code.is_none() {
+                return Err("请输入发送至您邮箱的 6 位数字验证码".into());
+            }
+        } else if clean_password.is_empty() {
             return Err("password is required to sign in to KuKu Cloud".into());
         }
 
@@ -256,30 +388,62 @@ async fn sign_in_pioneer_account_inner(
         let device_name = crate::resolve_local_device_name(&state.data_dir);
         let pk_hex = state.device_pubkey_hex.clone();
         let res = if clean_mode == "register" {
-            cli.register(&CloudRegisterRequest {
-                email: clean.clone(),
-                password: clean_password,
-                display_name: clean_display_name.unwrap_or_default(),
-                device_id: state.device_id.clone(),
-                device_name,
-                os_platform: current_os_label().to_owned(),
-                node_kind,
-                apk_flavor: Some(active_apk_flavor()),
-                public_key_hex: pk_hex,
-            })
-            .await?
-        } else {
-            match cli
-                .login_mfa(&CloudLoginRequest {
+            cli.register_with_verification(
+                &CloudRegisterRequest {
                     email: clean.clone(),
                     password: clean_password,
+                    display_name: clean_display_name.unwrap_or_default(),
                     device_id: state.device_id.clone(),
                     device_name,
                     os_platform: current_os_label().to_owned(),
                     node_kind,
                     apk_flavor: Some(active_apk_flavor()),
                     public_key_hex: pk_hex,
-                })
+                },
+                clean_email_code.as_deref(),
+                clean_turnstile.as_deref(),
+            )
+            .await?
+        } else if is_email_code_login {
+            match cli
+                .login_with_email_code_mfa(
+                    &CloudEmailCodeLoginRequest {
+                        email: clean.clone(),
+                        email_code: clean_email_code.unwrap_or_default(),
+                        device_id: state.device_id.clone(),
+                        device_name,
+                        os_platform: current_os_label().to_owned(),
+                        node_kind,
+                        apk_flavor: Some(active_apk_flavor()),
+                        public_key_hex: pk_hex,
+                    },
+                    clean_turnstile.as_deref(),
+                )
+                .await?
+            {
+                kuku_proto::cloud::CloudLoginOrMfaResponse::Authenticated(login_res) => *login_res,
+                kuku_proto::cloud::CloudLoginOrMfaResponse::MfaRequired(challenge) => {
+                    return Err(format!(
+                        "MFA_REQUIRED:{}",
+                        serde_json::to_string(&challenge).unwrap_or_default()
+                    ));
+                }
+            }
+        } else {
+            match cli
+                .login_mfa_with_turnstile(
+                    &CloudLoginRequest {
+                        email: clean.clone(),
+                        password: clean_password,
+                        device_id: state.device_id.clone(),
+                        device_name,
+                        os_platform: current_os_label().to_owned(),
+                        node_kind,
+                        apk_flavor: Some(active_apk_flavor()),
+                        public_key_hex: pk_hex,
+                    },
+                    clean_turnstile.as_deref(),
+                )
                 .await?
             {
                 kuku_proto::cloud::CloudLoginOrMfaResponse::Authenticated(login_res) => *login_res,
@@ -2866,6 +3030,81 @@ pub fn set_relay_sync_passphrase(
     save_relay_sync_passphrase(&state.data_dir, passphrase.as_deref())
 }
 
+pub fn get_session_prefs_sync_passphrase(state: &RemoteAppState) -> Option<String> {
+    load_session_prefs_sync_passphrase(&state.data_dir)
+}
+
+pub fn set_session_prefs_sync_passphrase(
+    passphrase: Option<String>,
+    state: &RemoteAppState,
+) -> Result<(), String> {
+    save_session_prefs_sync_passphrase(&state.data_dir, passphrase.as_deref())
+}
+
+#[cfg(feature = "cloud")]
+fn active_account_cloud_credentials(state: &RemoteAppState) -> Result<(String, String), String> {
+    let (url_opt, token_opt) = state
+        .account
+        .read()
+        .map(|a| (a.cloud_url.clone(), a.access_token.clone()))
+        .unwrap_or((None, None));
+    match (url_opt, token_opt) {
+        (Some(url), Some(tok)) if !url.trim().is_empty() && !tok.trim().is_empty() => Ok((url, tok)),
+        _ => Err("请先登录 KuKu 云端账号".into()),
+    }
+}
+
+#[cfg(feature = "cloud")]
+pub async fn get_account_totp_2fa_status(
+    state: &RemoteAppState,
+) -> Result<kuku_proto::cloud::TotpStatusResponse, String> {
+    let (url, tok) = active_account_cloud_credentials(state)?;
+    CloudClient::new(&url).totp_status(&tok).await
+}
+
+#[cfg(feature = "cloud")]
+pub async fn verify_account_totp_2fa_step_up(
+    code: Option<String>,
+    recovery_code: Option<String>,
+    state: &RemoteAppState,
+) -> Result<kuku_proto::cloud::TotpStepUpVerifyResponse, String> {
+    let (url, tok) = active_account_cloud_credentials(state)?;
+    CloudClient::new(&url)
+        .totp_verify_step_up(
+            &tok,
+            &kuku_proto::cloud::TotpVerifyRequest {
+                mfa_challenge_token: None,
+                code,
+                recovery_code,
+            },
+        )
+        .await
+}
+
+#[cfg(feature = "cloud")]
+pub async fn update_account_client_prefs_json(
+    client_prefs_json: String,
+    state: &RemoteAppState,
+) -> Result<AccountSessionView, String> {
+    let (url, tok) = active_account_cloud_credentials(state)?;
+    let req = kuku_proto::CloudUpdateProfileRequest {
+        display_name: None,
+        avatar: None,
+        client_prefs_json: Some(client_prefs_json.clone()),
+    };
+    let profile = CloudClient::new(&url).update_profile(&tok, &req).await?;
+    let mut updated = state.account.read().map(|g| g.clone()).unwrap_or_default();
+    updated.display_name = Some(profile.display_name);
+    if let Some(cp) = profile.client_prefs_json.or(Some(client_prefs_json)) {
+        updated.client_prefs_json = if cp.trim().is_empty() { None } else { Some(cp) };
+    }
+    if let Ok(mut g) = state.account.write() {
+        *g = updated.clone();
+    }
+    persist_account_respecting_trust_mode(&state.data_dir, &updated);
+    Ok(get_account_session(state))
+}
+
 pub fn remove_self_hosted_relay(
     id: String,
     state: &RemoteAppState,
@@ -4066,8 +4305,13 @@ pub fn try_auto_restore_agent_hosting(state: &RemoteAppState) {
         let should_restore = handoff_armed || state.agent_backend.should_auto_restore_hosting();
         if should_restore
             && (state.agent_backend.is_shield_paused() || state.agent_backend.krp_port() == 0)
+            && let Err(err) = resume_agent_hosting_inner(state)
         {
-            let _ = resume_agent_hosting_inner(state);
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "host.restore",
+                &format!("auto-restore hosting skipped/failed: {err}"),
+            );
         }
     }
     #[cfg(feature = "cloud")]
@@ -4808,10 +5052,35 @@ pub async fn get_linux_prelogin_status() -> Result<crate::linux_service::LinuxPr
 pub async fn install_linux_prelogin_service(
     state: &RemoteAppState,
 ) -> Result<crate::linux_service::LinuxPreloginStatus, String> {
+    #[cfg(target_os = "linux")]
+    let should_auto_prefer_drm = {
+        let perm = crate::desktop_host::permission_status();
+        let native_missing = !perm.screen_capture_granted || !perm.input_control_granted;
+        let wayland_no_token = perm.session_type.as_deref() == Some("wayland")
+            && perm.wayland_restore_token_saved != Some(true);
+        native_missing || wayland_no_token
+    };
     let data_dir = state.data_dir.clone();
-    tokio::task::spawn_blocking(move || crate::linux_service::install_linux_prelogin_service(&data_dir))
-        .await
-        .map_err(|e| e.to_string())?
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut status = tokio::task::spawn_blocking(move || {
+        crate::linux_service::install_linux_prelogin_service(&data_dir)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    #[cfg(target_os = "linux")]
+    if should_auto_prefer_drm && (status.service_running || status.helper_connected) {
+        #[cfg(feature = "role-agent")]
+        {
+            state.agent_backend.set_linux_prefer_drm_capture(true);
+        }
+        #[cfg(not(feature = "role-agent"))]
+        {
+            crate::desktop_host::set_linux_prefer_drm_capture(true);
+        }
+        crate::desktop_host::platform::invalidate_linux_capture_caches();
+        status.prefer_drm_capture = true;
+    }
+    Ok(status)
 }
 
 pub async fn uninstall_linux_prelogin_service() -> Result<crate::linux_service::LinuxPreloginStatus, String> {
@@ -6807,6 +7076,234 @@ pub fn clear_diagnostic_logs() {
     kuku_proto::clear_diagnostic_logs();
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ExportedDiagnosticZip {
+    pub zip_path: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub entries_count: usize,
+}
+
+/// Builds a standard PKZIP (Deflate, method 8, CRC-32) archive in memory with zero external zip crates.
+pub(crate) fn build_deflate_zip_bytes(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+
+    let mut out = Vec::with_capacity(4096);
+    struct CentralEntry {
+        name: Vec<u8>,
+        crc32: u32,
+        comp_size: u32,
+        uncomp_size: u32,
+        local_offset: u32,
+    }
+    let mut central = Vec::with_capacity(entries.len());
+
+    for &(raw_name, data) in entries {
+        let name = raw_name.as_bytes();
+        let name_len = u16::try_from(name.len()).map_err(|_| "zip entry name too long")?;
+        let uncomp_size = u32::try_from(data.len()).map_err(|_| "zip entry exceeds 4 GiB")?;
+        let local_offset = u32::try_from(out.len()).map_err(|_| "zip archive exceeds 4 GiB")?;
+
+        let mut crc = flate2::Crc::new();
+        crc.update(data);
+        let crc32 = crc.sum();
+
+        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(data)
+            .map_err(|e| format!("deflate write failed: {e}"))?;
+        let compressed = encoder
+            .finish()
+            .map_err(|e| format!("deflate finish failed: {e}"))?;
+        let comp_size = u32::try_from(compressed.len()).map_err(|_| "compressed entry exceeds 4 GiB")?;
+
+        // Local file header (30 bytes + name)
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes()); // signature
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed (2.0)
+        out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
+        out.extend_from_slice(&8u16.to_le_bytes()); // method: Deflate
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0x5421u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc32.to_le_bytes());
+        out.extend_from_slice(&comp_size.to_le_bytes());
+        out.extend_from_slice(&uncomp_size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name);
+        out.extend_from_slice(&compressed);
+
+        central.push(CentralEntry {
+            name: name.to_vec(),
+            crc32,
+            comp_size,
+            uncomp_size,
+            local_offset,
+        });
+    }
+
+    let cd_offset = u32::try_from(out.len()).map_err(|_| "zip central dir exceeds 4 GiB")?;
+    for entry in &central {
+        let name_len = entry.name.len() as u16;
+        out.extend_from_slice(&0x0201_4B50u32.to_le_bytes()); // CD signature
+        out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 filename flag
+        out.extend_from_slice(&8u16.to_le_bytes()); // method: Deflate
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0x5421u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&entry.crc32.to_le_bytes());
+        out.extend_from_slice(&entry.comp_size.to_le_bytes());
+        out.extend_from_slice(&entry.uncomp_size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        out.extend_from_slice(&entry.local_offset.to_le_bytes());
+        out.extend_from_slice(&entry.name);
+    }
+    let cd_size = u32::try_from(out.len() - cd_offset as usize).map_err(|_| "zip CD size overflow")?;
+    let total_entries = u16::try_from(central.len()).map_err(|_| "too many zip entries")?;
+
+    // End of Central Directory (22 bytes)
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // disk #
+    out.extend_from_slice(&0u16.to_le_bytes()); // CD start disk
+    out.extend_from_slice(&total_entries.to_le_bytes());
+    out.extend_from_slice(&total_entries.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+    Ok(out)
+}
+
+fn resolve_diagnostic_export_dir(data_dir: &Path) -> std::path::PathBuf {
+    // Portable edition must remain zero-host-trace (docs/22).
+    if kuku_remote::portable::is_portable_mode() {
+        return data_dir.join("exports");
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let dl = std::path::PathBuf::from(profile).join("Downloads");
+        if dl.is_dir() {
+            return dl;
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    if let Ok(home) = std::env::var("HOME") {
+        let dl = std::path::PathBuf::from(home).join("Downloads");
+        if dl.is_dir() {
+            return dl;
+        }
+    }
+    data_dir.join("exports")
+}
+
+/// Exports a redacted `.zip` bundle containing recent diagnostic logs, warnings/errors,
+/// environment metadata, and up to 3 latest crash reports (Issue `#74`).
+pub fn export_diagnostic_logs_zip(
+    state: &RemoteAppState,
+    extra_env_json: Option<&str>,
+) -> Result<ExportedDiagnosticZip, String> {
+    let diag_snap = kuku_proto::get_diagnostic_log_snapshot(2500, false, true);
+    let warn_snap = kuku_proto::get_diagnostic_log_snapshot(1000, true, true);
+    let diag_text = kuku_proto::scrub_diagnostic_upload_text(&diag_snap.log_text);
+    let warn_text = kuku_proto::scrub_diagnostic_upload_text(&warn_snap.log_text);
+
+    let now_ms = kuku_remote::now_epoch_ms();
+    let version = kuku_proto::native_build_version();
+    let extra_env_val = extra_env_json
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(kuku_proto::scrub_diagnostic_upload_text)
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+    let env_json = serde_json::to_vec_pretty(&serde_json::json!({
+        "product": "kuku-remote",
+        "version": version,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "exported_at_ms": now_ms,
+        "total_lines": diag_snap.total_lines,
+        "warn_error_count": diag_snap.warn_error_count,
+        "client_env": extra_env_val,
+    }))
+    .map_err(|e| format!("serialize environment.json failed: {e}"))?;
+
+    let mut owned_entries: Vec<(String, Vec<u8>)> = vec![
+        ("diagnostic.log".to_owned(), diag_text.into_bytes()),
+        ("warnings-errors.log".to_owned(), warn_text.into_bytes()),
+        ("environment.json".to_owned(), env_json),
+    ];
+
+    let crash_dir = state.data_dir.join("crash_reports");
+    if crash_dir.is_dir()
+        && let Ok(rd) = std::fs::read_dir(&crash_dir)
+    {
+        let mut files: Vec<(std::time::SystemTime, String, std::path::PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if !p.is_file() {
+                    return None;
+                }
+                let name = p.file_name()?.to_str()?.to_owned();
+                if name.ends_with(".tmp") {
+                    return None;
+                }
+                let mtime = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                Some((mtime, name, p))
+            })
+            .collect();
+        files.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, name, path) in files.into_iter().take(3) {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                let scrubbed = kuku_proto::scrub_diagnostic_upload_text(&raw);
+                let capped: String = scrubbed.chars().take(64_000).collect();
+                owned_entries.push((format!("crash-reports/{name}"), capped.into_bytes()));
+            }
+        }
+    }
+
+    let entry_refs: Vec<(&str, &[u8])> = owned_entries
+        .iter()
+        .map(|(n, b)| (n.as_str(), b.as_slice()))
+        .collect();
+    let zip_bytes = build_deflate_zip_bytes(&entry_refs)?;
+
+    let out_dir = resolve_diagnostic_export_dir(&state.data_dir);
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("create export dir failed ({}): {e}", out_dir.display()))?;
+    let file_name = format!("kuku-remote-logs-v{version}-{now_ms}.zip");
+    let final_path = out_dir.join(&file_name);
+    let tmp_path = out_dir.join(format!("{file_name}.tmp"));
+    std::fs::write(&tmp_path, &zip_bytes)
+        .map_err(|e| format!("write diagnostic zip failed: {e}"))?;
+    if let Err(_first_err) = std::fs::rename(&tmp_path, &final_path) {
+        #[cfg(target_os = "windows")]
+        let retry_res = {
+            let _ = std::fs::remove_file(&final_path);
+            std::fs::rename(&tmp_path, &final_path)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let retry_res: std::io::Result<()> = Err(_first_err);
+        if let Err(e) = retry_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("finalize diagnostic zip failed: {e}"));
+        }
+    }
+
+    Ok(ExportedDiagnosticZip {
+        zip_path: final_path.to_string_lossy().into_owned(),
+        file_name,
+        size_bytes: zip_bytes.len() as u64,
+        entries_count: entry_refs.len(),
+    })
+}
+
 pub fn get_ui_preferences(state: &RemoteAppState) -> crate::UiPreferencesView {
     state
         .ui_preferences
@@ -8617,5 +9114,62 @@ mod tests {
             super::hash_normalized_lan_ips(&base),
             super::hash_normalized_lan_ips(&with_tailscale_v6)
         );
+    }
+
+    #[test]
+    fn build_deflate_zip_bytes_roundtrips_multiple_entries() {
+        use std::io::Read;
+
+        let alpha = b"hello kuku diagnostic log line 1\nline 2\n";
+        let beta = br#"{"product":"kuku-remote","ok":true}"#;
+        let zip = super::build_deflate_zip_bytes(&[
+            ("diagnostic.log", alpha.as_slice()),
+            ("environment.json", beta.as_slice()),
+        ])
+        .expect("zip build should succeed");
+
+        assert!(zip.len() > 52);
+        assert_eq!(&zip[0..4], &0x0403_4B50u32.to_le_bytes());
+
+        // Walk local file headers and decompress each entry with DeflateDecoder.
+        let mut cursor = 0usize;
+        let mut decoded = Vec::new();
+        while cursor + 30 <= zip.len() && zip[cursor..cursor + 4] == 0x0403_4B50u32.to_le_bytes()
+        {
+            let comp_len =
+                u32::from_le_bytes(zip[cursor + 18..cursor + 22].try_into().unwrap()) as usize;
+            let uncomp_len =
+                u32::from_le_bytes(zip[cursor + 22..cursor + 26].try_into().unwrap()) as usize;
+            let name_len =
+                u16::from_le_bytes(zip[cursor + 26..cursor + 28].try_into().unwrap()) as usize;
+            let extra_len =
+                u16::from_le_bytes(zip[cursor + 28..cursor + 30].try_into().unwrap()) as usize;
+            let name_start = cursor + 30;
+            let data_start = name_start + name_len + extra_len;
+            let name = std::str::from_utf8(&zip[name_start..name_start + name_len])
+                .unwrap()
+                .to_owned();
+            let comp = &zip[data_start..data_start + comp_len];
+            let mut dec = flate2::read::DeflateDecoder::new(comp);
+            let mut raw = Vec::new();
+            dec.read_to_end(&mut raw).expect("deflate decode");
+            assert_eq!(raw.len(), uncomp_len);
+            decoded.push((name, raw));
+            cursor = data_start + comp_len;
+        }
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].0, "diagnostic.log");
+        assert_eq!(decoded[0].1.as_slice(), alpha.as_slice());
+        assert_eq!(decoded[1].0, "environment.json");
+        assert_eq!(decoded[1].1.as_slice(), beta.as_slice());
+
+        // Central directory followed by EOCD
+        assert_eq!(&zip[cursor..cursor + 4], &0x0201_4B50u32.to_le_bytes());
+        assert_eq!(
+            &zip[zip.len() - 22..zip.len() - 18],
+            &0x0605_4B50u32.to_le_bytes()
+        );
+        let entry_count = u16::from_le_bytes(zip[zip.len() - 12..zip.len() - 10].try_into().unwrap());
+        assert_eq!(entry_count, 2);
     }
 }

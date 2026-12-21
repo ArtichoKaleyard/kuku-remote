@@ -155,7 +155,13 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         ui.badge(format!(
                             "{}: {}",
                             lang.pick("管理员提权", "Admin"),
-                            if perm.is_elevated { "Yes" } else { "No" }
+                            if perm.is_elevated {
+                                lang.pick("已提权", "Elevated")
+                            } else if perm.service_bridge_ready {
+                                lang.pick("服务托管", "Service")
+                            } else {
+                                lang.pick("未提权", "No")
+                            }
                         ));
                         if let Some(ref stype) = perm.session_type {
                             ui.badge(format!("Session: {stype}"));
@@ -211,6 +217,7 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                             });
                         }
                         if !perm.is_elevated
+                            && !perm.service_bridge_ready
                             && cfg!(target_os = "windows")
                             && ui
                                 .button(lang.pick("以管理员权限重启", "Restart as Admin"))
@@ -680,6 +687,24 @@ pub fn render_service_tab(state: &mut LiteAppState, ui: &mut Ui<'_>) {
                         });
                         ui.copy_text(&snap.log_text);
                         state.toast(lang.pick("诊断日志已复制", "Diagnostics copied"), false);
+                    }
+                    if ui
+                        .button(lang.pick("导出日志 (.zip)", "Export (.zip)"))
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        match ops::export_diagnostic_logs_zip(&state.backend, None) {
+                            Ok(exported) => state.toast(
+                                format!(
+                                    "{}: {}",
+                                    lang.pick("日志包已导出", "Logs exported"),
+                                    exported.zip_path
+                                ),
+                                false,
+                            ),
+                            Err(err) => state.toast(err, true),
+                        }
                     }
                     if ui
                         .button(lang.pick("清空", "Clear"))

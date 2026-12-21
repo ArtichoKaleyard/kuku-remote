@@ -311,19 +311,68 @@ fn purge_device_from_local_caches(state: &RemoteAppState, target_device_id: &str
 
 #[cfg(feature = "cloud")]
 #[tauri::command]
-pub async fn sign_in_pioneer_account(
-    email: String,
-    password: Option<String>,
-    display_name: Option<String>,
-    mode: Option<String>,
+pub async fn get_cloud_auth_context(
     cloud_url: Option<String>,
     state: State<'_, RemoteAppState>,
-) -> Result<AccountSessionView, String> {
-    Box::pin(kuku_remote_backend::ops::sign_in_pioneer_account(
+) -> Result<kuku_proto::CloudAuthContextResponse, String> {
+    Box::pin(kuku_remote_backend::ops::get_cloud_auth_context(
+        cloud_url, &state,
+    ))
+    .await
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn get_cloud_auth_context(
+    cloud_url: Option<String>,
+    _state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    let _ = cloud_url;
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
+pub async fn get_cloud_auth_captcha(
+    cloud_url: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_proto::CloudAuthCaptchaResponse, String> {
+    Box::pin(kuku_remote_backend::ops::get_cloud_auth_captcha(
+        cloud_url, &state,
+    ))
+    .await
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn get_cloud_auth_captcha(
+    cloud_url: Option<String>,
+    _state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    let _ = cloud_url;
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn send_cloud_auth_email_code(
+    purpose: String,
+    email: String,
+    captcha_id: Option<String>,
+    captcha_code: Option<String>,
+    turnstile_token: Option<String>,
+    locale: Option<String>,
+    cloud_url: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_proto::CloudSendAuthEmailCodeResponse, String> {
+    Box::pin(kuku_remote_backend::ops::send_cloud_auth_email_code(
+        purpose,
         email,
-        password,
-        display_name,
-        mode,
+        captcha_id,
+        captcha_code,
+        turnstile_token,
+        locale,
         cloud_url,
         &state,
     ))
@@ -331,6 +380,32 @@ pub async fn sign_in_pioneer_account(
 }
 
 #[cfg(not(feature = "cloud"))]
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn send_cloud_auth_email_code(
+    purpose: String,
+    email: String,
+    captcha_id: Option<String>,
+    captcha_code: Option<String>,
+    turnstile_token: Option<String>,
+    locale: Option<String>,
+    cloud_url: Option<String>,
+    _state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    let _ = (
+        purpose,
+        email,
+        captcha_id,
+        captcha_code,
+        turnstile_token,
+        locale,
+        cloud_url,
+    );
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn sign_in_pioneer_account(
     email: String,
@@ -338,9 +413,51 @@ pub async fn sign_in_pioneer_account(
     display_name: Option<String>,
     mode: Option<String>,
     cloud_url: Option<String>,
+    email_code: Option<String>,
+    turnstile_token: Option<String>,
+    login_method: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<AccountSessionView, String> {
+    Box::pin(
+        kuku_remote_backend::ops::sign_in_pioneer_account_with_verification(
+            email,
+            password,
+            display_name,
+            mode,
+            cloud_url,
+            email_code,
+            turnstile_token,
+            login_method,
+            &state,
+        ),
+    )
+    .await
+}
+
+#[cfg(not(feature = "cloud"))]
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn sign_in_pioneer_account(
+    email: String,
+    password: Option<String>,
+    display_name: Option<String>,
+    mode: Option<String>,
+    cloud_url: Option<String>,
+    email_code: Option<String>,
+    turnstile_token: Option<String>,
+    login_method: Option<String>,
     _state: State<'_, RemoteAppState>,
 ) -> Result<serde_json::Value, String> {
-    let _ = (email, password, display_name, mode, cloud_url);
+    let _ = (
+        email,
+        password,
+        display_name,
+        mode,
+        cloud_url,
+        email_code,
+        turnstile_token,
+        login_method,
+    );
     Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
 }
 

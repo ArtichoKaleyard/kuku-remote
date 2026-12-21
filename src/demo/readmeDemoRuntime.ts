@@ -1165,7 +1165,11 @@ export async function demoInvoke<T>(
     }
 
     case "get_relay_sync_passphrase":
+    case "get_session_prefs_sync_passphrase":
       return null as unknown as T;
+
+    case "set_session_prefs_sync_passphrase":
+      return undefined as unknown as T;
 
     case "list_self_hosted_relays":
       return [...selfHostedRelaysState] as unknown as T;

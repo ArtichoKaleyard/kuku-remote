@@ -100,6 +100,7 @@ import {
   loadWebAuthSession,
   loadWebBookmarks,
   loadWebRelaySyncPassphrase,
+  loadWebSessionPrefsSyncPassphrase,
   loadWebUiPreferences,
   type PersistedWebAuthSession,
   PIONEER_FREE_POLICY,
@@ -110,6 +111,7 @@ import {
   saveSelfHostedRelays,
   saveWebAuthSession,
   saveWebRelaySyncPassphrase,
+  saveWebSessionPrefsSyncPassphrase,
   saveWebUiPreferences,
   updateWebDeviceName,
   upsertWebBookmark,
@@ -1654,10 +1656,56 @@ async function tryInvokeCloudCommand<T>(
   args: Record<string, unknown>
 ): Promise<{ handled: true; value: T } | { handled: false }> {
   switch (cmd) {
+    case "get_cloud_auth_context": {
+      const base = normalizeCloudOrigin(args.cloudUrl as string | null | undefined);
+      const res = await cloudFetchJson(`${base}/v1/auth/context`, { method: "GET" });
+      return { handled: true, value: res as unknown as T };
+    }
+
+    case "get_cloud_auth_captcha": {
+      const base = normalizeCloudOrigin(args.cloudUrl as string | null | undefined);
+      const res = await cloudFetchJson(`${base}/v1/auth/captcha`, { method: "GET" });
+      return { handled: true, value: res as unknown as T };
+    }
+
+    case "send_cloud_auth_email_code": {
+      const base = normalizeCloudOrigin(args.cloudUrl as string | null | undefined);
+      const body: Record<string, unknown> = {
+        purpose: String(args.purpose ?? "register"),
+        email: String(args.email ?? "").trim(),
+      };
+      if (typeof args.captchaId === "string" && args.captchaId.trim()) {
+        body.captchaId = args.captchaId.trim();
+      }
+      if (typeof args.captchaCode === "string" && args.captchaCode.trim()) {
+        body.captchaCode = args.captchaCode.trim();
+      }
+      if (typeof args.turnstileToken === "string" && args.turnstileToken.trim()) {
+        body.turnstileToken = args.turnstileToken.trim();
+      }
+      if (typeof args.locale === "string" && args.locale.trim()) {
+        body.locale = args.locale.trim();
+      }
+      const res = await cloudFetchJson(`${base}/v1/auth/email-code/send`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      return { handled: true, value: res as unknown as T };
+    }
+
     case "sign_in_pioneer_account": {
       const mode = String(args.mode ?? "login");
+      const loginMethod = String(args.loginMethod ?? "password").toLowerCase();
       const email = String(args.email ?? "").trim();
       const password = String(args.password ?? "");
+      const emailCode =
+        typeof args.emailCode === "string" && args.emailCode.trim()
+          ? args.emailCode.trim()
+          : undefined;
+      const turnstileToken =
+        typeof args.turnstileToken === "string" && args.turnstileToken.trim()
+          ? args.turnstileToken.trim()
+          : undefined;
       const displayName =
         typeof args.displayName === "string" && args.displayName.trim()
           ? args.displayName.trim()
@@ -1673,8 +1721,14 @@ async function tryInvokeCloudCommand<T>(
         };
       }
 
-      const endpoint = mode === "register" ? "/v1/auth/register" : "/v1/auth/login";
-      const body =
+      const isEmailCodeLogin = mode !== "register" && loginMethod === "email_code";
+      const endpoint =
+        mode === "register"
+          ? "/v1/auth/register"
+          : isEmailCodeLogin
+            ? "/v1/auth/login-code"
+            : "/v1/auth/login";
+      const body: Record<string, unknown> =
         mode === "register"
           ? {
               email,
@@ -1686,22 +1740,44 @@ async function tryInvokeCloudCommand<T>(
               node_kind: "mac_os_desktop",
               apk_flavor: "controller",
               public_key_hex: pubkeyHex,
+              supports_turnstile: true,
+              ...(emailCode ? { email_code: emailCode } : {}),
+              ...(turnstileToken ? { turnstile_token: turnstileToken } : {}),
             }
-          : {
-              email,
-              password,
-              device_id: dev.device_id,
-              device_name: dev.device_name,
-              os_platform: "web",
-              node_kind: "mac_os_desktop",
-              apk_flavor: "controller",
-              public_key_hex: pubkeyHex,
-              supports_mfa: true,
-            };
+          : isEmailCodeLogin
+            ? {
+                email,
+                email_code: emailCode ?? "",
+                device_id: dev.device_id,
+                device_name: dev.device_name,
+                os_platform: "web",
+                node_kind: "mac_os_desktop",
+                apk_flavor: "controller",
+                public_key_hex: pubkeyHex,
+                supports_mfa: true,
+                supports_turnstile: true,
+                ...(turnstileToken ? { turnstile_token: turnstileToken } : {}),
+              }
+            : {
+                email,
+                password,
+                device_id: dev.device_id,
+                device_name: dev.device_name,
+                os_platform: "web",
+                node_kind: "mac_os_desktop",
+                apk_flavor: "controller",
+                public_key_hex: pubkeyHex,
+                supports_mfa: true,
+                supports_turnstile: true,
+                ...(turnstileToken ? { turnstile_token: turnstileToken } : {}),
+              };
 
       const login = await cloudFetchJson<CloudLoginApiResponse>(`${base}${endpoint}`, {
         method: "POST",
-        headers: { "x-kuku-mfa-supported": "1" },
+        headers: {
+          "x-kuku-mfa-supported": "1",
+          "x-kuku-turnstile-supported": "1",
+        },
         body: JSON.stringify(body),
       });
       if (login?.mfa_required && login?.mfa_challenge_token) {
@@ -3083,6 +3159,19 @@ export async function webInvoke<T>(
           ? args.passphrase.trim()
           : null;
       saveWebRelaySyncPassphrase(passphrase);
+      return undefined as unknown as T;
+    }
+
+    case "get_session_prefs_sync_passphrase": {
+      return loadWebSessionPrefsSyncPassphrase() as unknown as T;
+    }
+
+    case "set_session_prefs_sync_passphrase": {
+      const passphrase =
+        typeof args.passphrase === "string" && args.passphrase.trim()
+          ? args.passphrase.trim()
+          : null;
+      saveWebSessionPrefsSyncPassphrase(passphrase);
       return undefined as unknown as T;
     }
 

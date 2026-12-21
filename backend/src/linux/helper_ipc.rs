@@ -38,6 +38,8 @@ pub const OP_HELLO: u8 = 0x01;
 #[cfg(target_os = "linux")]
 pub const OP_YIELD_PRELOGIN_HOST: u8 = 0x02;
 #[cfg(target_os = "linux")]
+pub const YIELD_MSG_PRELOGIN_WAS_ACTIVE: &str = "prelogin_was_active";
+#[cfg(target_os = "linux")]
 pub const OP_LIST_DRM_MONITORS: u8 = 0x03;
 pub const OP_CAPTURE_DRM_FRAME: u8 = 0x04;
 #[cfg(target_os = "linux")]
@@ -414,7 +416,7 @@ fn create_memfd_sized(size: usize) -> Option<OwnedFd> {
 
 #[cfg(target_os = "linux")]
 pub trait HelperServiceHandler: Send + Sync + 'static {
-    fn on_user_gui_yield_request(&self) -> bool;
+    fn on_user_gui_yield_request(&self) -> (bool, bool);
     fn on_user_gui_heartbeat(&self);
     fn on_user_gui_disconnected(&self);
     fn on_inject_uinput(
@@ -537,14 +539,18 @@ fn handle_helper_client(
                 }
             }
             OP_YIELD_PRELOGIN_HOST => {
-                let ok = if !registered_gui {
+                let (ok, prelogin_was_active) = if !registered_gui {
                     registered_gui = true;
                     handler.on_user_gui_yield_request()
                 } else {
                     handler.on_user_gui_heartbeat();
-                    true
+                    (true, false)
                 };
-                let resp = BoolResp { ok, message: None };
+                let resp = BoolResp {
+                    ok,
+                    message: prelogin_was_active
+                        .then(|| YIELD_MSG_PRELOGIN_WAS_ACTIVE.to_owned()),
+                };
                 if let Ok(bytes) = serde_json::to_vec(&resp)
                     && write_exact_frame(&mut stream, OP_YIELD_PRELOGIN_HOST, &bytes).is_err()
                 {
@@ -956,10 +962,19 @@ fn set_helper_avail_cache(avail: bool) {
 }
 
 #[cfg(target_os = "linux")]
-fn invalidate_helper_avail_cache() {
+pub fn invalidate_helper_avail_cache() {
     let cell = HELPER_AVAIL_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(mut g) = cell.lock() {
         *g = None;
+    }
+    for slot_cell in [
+        &HELPER_CONTROL_CLIENT,
+        &HELPER_CAPTURE_CLIENT,
+        &HELPER_PRIVACY_CLIENT,
+    ] {
+        if let Some(slot) = slot_cell.get() {
+            slot.last_fail_ms.store(0, Ordering::Release);
+        }
     }
 }
 
@@ -1083,14 +1098,22 @@ pub fn is_helper_connected_or_available() -> bool {
 }
 
 #[cfg(target_os = "linux")]
-pub fn helper_yield_prelogin_host() -> bool {
+pub fn helper_yield_prelogin_host_detailed() -> (bool, bool) {
     with_control_helper_client(|conn| {
         write_exact_frame(&mut conn.stream, OP_YIELD_PRELOGIN_HOST, b"{}")?;
         let (_, payload) = read_exact_frame(&mut conn.stream)?;
         let resp: BoolResp = serde_json::from_slice(&payload).map_err(|e| e.to_string())?;
-        Ok(resp.ok)
+        Ok((
+            resp.ok,
+            resp.message.as_deref() == Some(YIELD_MSG_PRELOGIN_WAS_ACTIVE),
+        ))
     })
-    .unwrap_or(false)
+    .unwrap_or((false, false))
+}
+
+#[cfg(target_os = "linux")]
+pub fn helper_yield_prelogin_host() -> bool {
+    helper_yield_prelogin_host_detailed().0
 }
 
 #[cfg(target_os = "linux")]

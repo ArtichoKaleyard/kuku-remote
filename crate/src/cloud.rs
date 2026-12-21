@@ -10,15 +10,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(feature = "cloud")]
 use kuku_proto::{
     CloudAppSsoPollRequest, CloudAppSsoPollResponse, CloudAppSsoStartRequest,
-    CloudAppSsoStartResponse, CloudChangePasswordRequest, CloudDeleteAccountRequest,
+    CloudAppSsoStartResponse, CloudAuthCaptchaResponse, CloudAuthContextResponse,
+    CloudChangePasswordRequest, CloudDeleteAccountRequest,
     CloudDeviceEnrollCreateRequest, CloudDeviceEnrollCreateResponse,
     CloudDeviceEnrollRedeemRequest, CloudDeviceEnrollRedeemResponse,
+    CloudEmailCodeLoginRequest,
     CloudFeedbackFollowUpRequest, CloudFeedbackFollowUpResponse, CloudFeedbackLookupRequest,
     CloudFeedbackLookupTicket, CloudFeedbackStatusItem, CloudFeedbackSubmitRequest,
     CloudFeedbackSubmitResponse, CloudForgotPasswordRequest, CloudForgotPasswordResponse,
     CloudLoginRequest, CloudLoginResponse, CloudPolicyRefreshResponse, CloudQrConfirmRequest,
     CloudQrCreateRequest, CloudQrCreateResponse, CloudQrStatusResponse, CloudRefreshRequest,
     CloudRegisterRequest, CloudRemoteDeviceSignOutRequest, CloudResetPasswordRequest,
+    CloudSendAuthEmailCodeRequest, CloudSendAuthEmailCodeResponse,
     EncryptedVaultSyncConflict, EncryptedVaultSyncPayload, EntitlementPolicy,
     MeshDeviceRegistration, PivChallengeRequest, PivChallengeResponse, PivCredentialSummary,
     PivEnrollFinishRequest, PivEnrollFinishResponse, PivEnrollStartRequest,
@@ -4150,11 +4153,115 @@ impl CloudClient {
         extract_http_err_message(status, text)
     }
 
+    pub async fn get_auth_context(&self) -> Result<CloudAuthContextResponse, String> {
+        let resp = self
+            .send_resilient_with_base(|c, base| c.get(format!("{base}/v1/auth/context")))
+            .await
+            .map_err(|e| {
+                format!(
+                    "cloud auth context request failed: {}",
+                    format_reqwest_error(&e)
+                )
+            })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<CloudAuthContextResponse>().await.map_err(|e| {
+            format!(
+                "invalid cloud auth context response: {}",
+                format_reqwest_error(&e)
+            )
+        })
+    }
+
+    pub async fn get_auth_captcha(&self) -> Result<CloudAuthCaptchaResponse, String> {
+        let resp = self
+            .send_resilient_with_base(|c, base| c.get(format!("{base}/v1/auth/captcha")))
+            .await
+            .map_err(|e| {
+                format!(
+                    "cloud auth captcha request failed: {}",
+                    format_reqwest_error(&e)
+                )
+            })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<CloudAuthCaptchaResponse>().await.map_err(|e| {
+            format!(
+                "invalid cloud auth captcha response: {}",
+                format_reqwest_error(&e)
+            )
+        })
+    }
+
+    pub async fn send_auth_email_code(
+        &self,
+        req: &CloudSendAuthEmailCodeRequest,
+    ) -> Result<CloudSendAuthEmailCodeResponse, String> {
+        let resp = self
+            .send_resilient_with_base(|c, base| {
+                c.post(format!("{base}/v1/auth/email-code/send")).json(req)
+            })
+            .await
+            .map_err(|e| {
+                format!(
+                    "send auth email code request failed: {}",
+                    format_reqwest_error(&e)
+                )
+            })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<CloudSendAuthEmailCodeResponse>()
+            .await
+            .map_err(|e| {
+                format!(
+                    "invalid send auth email code response: {}",
+                    format_reqwest_error(&e)
+                )
+            })
+    }
+
     pub async fn register(&self, req: &CloudRegisterRequest) -> Result<CloudLoginResponse, String> {
+        self.register_with_verification(req, None, None).await
+    }
+
+    pub async fn register_with_verification(
+        &self,
+        req: &CloudRegisterRequest,
+        email_code: Option<&str>,
+        turnstile_token: Option<&str>,
+    ) -> Result<CloudLoginResponse, String> {
+        let mut payload = serde_json::to_value(req)
+            .map_err(|e| format!("serialize register request failed: {e}"))?;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("supports_turnstile".into(), serde_json::Value::Bool(true));
+            if let Some(code) = email_code.map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert(
+                    "email_code".into(),
+                    serde_json::Value::String(code.to_owned()),
+                );
+            }
+            if let Some(tok) = turnstile_token.map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert(
+                    "turnstile_token".into(),
+                    serde_json::Value::String(tok.to_owned()),
+                );
+            }
+        }
         let resp = self
             .send_resilient_with_base(|c, base| {
                 Self::attach_session_security_headers(
-                    c.post(format!("{base}/v1/auth/register")).json(req),
+                    c.post(format!("{base}/v1/auth/register"))
+                        .header("x-kuku-turnstile-supported", "1")
+                        .json(&payload),
                     "POST",
                     "/v1/auth/register",
                     None,
@@ -4384,16 +4491,32 @@ impl CloudClient {
         &self,
         req: &CloudLoginRequest,
     ) -> Result<CloudLoginOrMfaResponse, String> {
+        self.login_mfa_with_turnstile(req, None).await
+    }
+
+    pub async fn login_mfa_with_turnstile(
+        &self,
+        req: &CloudLoginRequest,
+        turnstile_token: Option<&str>,
+    ) -> Result<CloudLoginOrMfaResponse, String> {
         let mut payload = serde_json::to_value(req)
             .map_err(|e| format!("serialize login request failed: {e}"))?;
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("supports_mfa".into(), serde_json::Value::Bool(true));
+            obj.insert("supports_turnstile".into(), serde_json::Value::Bool(true));
+            if let Some(tok) = turnstile_token.map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert(
+                    "turnstile_token".into(),
+                    serde_json::Value::String(tok.to_owned()),
+                );
+            }
         }
         let resp = self
             .send_resilient_with_base(|c, base| {
                 Self::attach_session_security_headers(
                     c.post(format!("{base}/v1/auth/login"))
                         .header("x-kuku-mfa-supported", "1")
+                        .header("x-kuku-turnstile-supported", "1")
                         .json(&payload),
                     "POST",
                     "/v1/auth/login",
@@ -4403,6 +4526,60 @@ impl CloudClient {
             })
             .await
             .map_err(|e| format!("cloud login request failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("invalid cloud login body: {}", format_reqwest_error(&e)))?;
+        if let Ok(mfa) = serde_json::from_str::<MfaChallengeResponse>(&text)
+            && mfa.mfa_required
+        {
+            return Ok(CloudLoginOrMfaResponse::MfaRequired(mfa));
+        }
+        serde_json::from_str::<CloudLoginResponse>(&text)
+            .map(|r| CloudLoginOrMfaResponse::Authenticated(Box::new(r)))
+            .map_err(|e| format!("invalid cloud login response: {e}"))
+    }
+
+    pub async fn login_with_email_code_mfa(
+        &self,
+        req: &CloudEmailCodeLoginRequest,
+        turnstile_token: Option<&str>,
+    ) -> Result<CloudLoginOrMfaResponse, String> {
+        let mut payload = serde_json::to_value(req)
+            .map_err(|e| format!("serialize email-code login request failed: {e}"))?;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("supports_mfa".into(), serde_json::Value::Bool(true));
+            if let Some(tok) = turnstile_token.map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert(
+                    "turnstile_token".into(),
+                    serde_json::Value::String(tok.to_owned()),
+                );
+            }
+        }
+        let resp = self
+            .send_resilient_with_base(|c, base| {
+                Self::attach_session_security_headers(
+                    c.post(format!("{base}/v1/auth/login-code"))
+                        .header("x-kuku-mfa-supported", "1")
+                        .json(&payload),
+                    "POST",
+                    "/v1/auth/login-code",
+                    None,
+                    Some(&req.device_id),
+                )
+            })
+            .await
+            .map_err(|e| {
+                format!(
+                    "cloud email-code login request failed: {}",
+                    format_reqwest_error(&e)
+                )
+            })?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -10106,7 +10283,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
         tokio::pin!(lan_beacon_fut);
 
         let initial_tier1_hold_ms = if has_same_subnet_v4 && !lan_only_direct.is_empty() {
-            320u64
+            160u64
         } else if has_routed_campus_v4 && !lan_only_direct.is_empty() {
             150u64
         } else if lan_beacon_pending
@@ -10389,9 +10566,14 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 };
 
                 let stun_t0 = Instant::now();
-                let punch_stun_timeout = stun_timeout_dur
-                    .max(Duration::from_millis(320))
-                    .min(Duration::from_millis(500));
+                let punch_stun_timeout =
+                    if has_same_subnet_v4 && !ctrl_lan_punch_udps.is_empty() {
+                        Duration::from_millis(100)
+                    } else {
+                        stun_timeout_dur
+                            .max(Duration::from_millis(320))
+                            .min(Duration::from_millis(500))
+                    };
                 let mut ctrl_nat_report = if let Some(ref psock) = ctrl_punch_udp {
                     crate::preflight::discover_stun_report_on_udp_socket_with_extra(
                         psock,
@@ -11455,8 +11637,11 @@ async fn smart_connect_mesh_node_internal_unboxed(
     // Fast 3-Tier `LAN -> P2P -> Relay` Escalation Policy (`docs/33` §4):
     // Give LAN / P2P a tight, realistic head-start (450ms LAN, 550ms WAN/IPv6) so P2P still wins
     // healthy direct networks while Relay connects in <600ms instead of stalling 1,800ms!
-    let p2p_exclusive_ms = if same_lan_subnet || has_same_subnet_v4 || has_lan_only_direct {
-        (net_prof.lan_head_start_ms as u64).clamp(260, 550)
+    let is_same_lan = same_lan_subnet || has_same_subnet_v4;
+    let p2p_exclusive_ms = if is_same_lan {
+        (net_prof.lan_head_start_ms as u64).clamp(450, 600)
+    } else if has_lan_only_direct {
+        (net_prof.lan_head_start_ms as u64).clamp(320, 550)
     } else if has_ipv6_or_cgnat_candidate {
         (net_prof.ipv6_head_start_ms as u64).clamp(320, 550)
     } else if has_any_direct_cands || (udp_punch_ok && (has_cloud_token || preferred_self_hosted.is_some())) {
@@ -11465,7 +11650,9 @@ async fn smart_connect_mesh_node_internal_unboxed(
         80
     };
     let head_start = Duration::from_millis(p2p_exclusive_ms);
-    let relay_tiebreak_ms = if udp_punch_ok && (has_cloud_token || preferred_self_hosted.is_some()) {
+    let relay_tiebreak_ms = if is_same_lan {
+        (net_prof.relay_p2p_tiebreak_ms as u64).clamp(160, 220)
+    } else if udp_punch_ok && (has_cloud_token || preferred_self_hosted.is_some()) {
         (net_prof.relay_p2p_tiebreak_ms as u64).clamp(80, 120)
     } else {
         (net_prof.relay_p2p_tiebreak_ms as u64).min(120)

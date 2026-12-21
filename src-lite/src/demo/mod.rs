@@ -469,7 +469,11 @@ pub fn run_headless_demo() -> Result<(), String> {
     // Stage & Fullscreen static screenshots via live loopback KRP connection
     app.state.tab = Tab::Remote;
     settle_frames(&mut ctx, &mut target, &mut app, &mut now, 4);
-    app.state.connect_direct_addr(format!("127.0.0.1:{krp_port}"), None);
+    app.state.connect_direct_addr_with_key(
+        format!("127.0.0.1:{krp_port}"),
+        None,
+        format!("demo:127.0.0.1:{krp_port}"),
+    );
     wait_for_streaming_session(
         &mut ctx,
         &mut target,

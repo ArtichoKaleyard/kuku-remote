@@ -25,6 +25,7 @@ const KEY_PRIVATE_CLOUD = `${WEB_KEY_PREFIX}private_cloud`;
 const KEY_TRANSPORT_MODE = `${WEB_KEY_PREFIX}transport_mode`;
 const KEY_FALLBACK_VAULT_KEY = `${WEB_KEY_PREFIX}vault_fallback_k`;
 const KEY_RELAY_SYNC_PASSPHRASE = `${WEB_KEY_PREFIX}relay_sync_passphrase`;
+const KEY_SESSION_PREFS_SYNC_PASSPHRASE = `${WEB_KEY_PREFIX}session_prefs_sync_passphrase`;
 
 export type WebTransportMode = "auto" | "https_stream" | "https_poll";
 
@@ -436,6 +437,31 @@ export function saveWebRelaySyncPassphrase(passphrase: string | null): void {
       ss.setItem(KEY_RELAY_SYNC_PASSPHRASE, clean);
     } else {
       ss.removeItem(KEY_RELAY_SYNC_PASSPHRASE);
+    }
+  } catch {
+    // ignore sessionStorage error
+  }
+}
+
+export function loadWebSessionPrefsSyncPassphrase(): string | null {
+  const ss = safeGetStorage("session");
+  try {
+    const raw = ss?.getItem(KEY_SESSION_PREFS_SYNC_PASSPHRASE);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveWebSessionPrefsSyncPassphrase(passphrase: string | null): void {
+  const ss = safeGetStorage("session");
+  if (!ss) return;
+  try {
+    const clean = passphrase && passphrase.trim() ? passphrase.trim() : null;
+    if (clean) {
+      ss.setItem(KEY_SESSION_PREFS_SYNC_PASSPHRASE, clean);
+    } else {
+      ss.removeItem(KEY_SESSION_PREFS_SYNC_PASSPHRASE);
     }
   } catch {
     // ignore sessionStorage error

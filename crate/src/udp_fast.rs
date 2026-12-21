@@ -1977,7 +1977,7 @@ impl HostUdpSessionHandle {
         let cur_bps_for_fec = self.slot.target_bps.load(Ordering::Relaxed);
         let narrowband_link = !is_lan_peer && cur_bps_for_fec > 0 && cur_bps_for_fec <= 6_000_000;
         let srtt_ms = self.slot.srtt_ms.load(Ordering::Relaxed);
-        let clean_low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && fec_group_size == 0;
+        let clean_low_rtt_lan = is_lan_peer && srtt_ms < 25 && fec_group_size == 0;
         // Proactively attach Parity FEC on WAN (>= 6 Mbps) and lossy/higher-RTT LAN multi-chunk
         // frames, while disabling speculative +25% parity bloat on narrowband <= 6 Mbps links
         // so 3M–5M relays/policers are never flooded (`docs/33` §4).
@@ -2060,9 +2060,9 @@ impl HostUdpSessionHandle {
         let low_rtt_lan = is_lan_peer && srtt_ms < 30 && !exceeds_sndbuf_half;
         let cur_bps_for_burst = self.slot.target_bps.load(Ordering::Relaxed);
         let fast_burst_cap = if is_lan_peer && srtt_ms > 0 && srtt_ms < 15 && !exceeds_sndbuf_half {
-            192
+            32
         } else if low_rtt_lan {
-            64
+            16
         } else if cur_bps_for_burst > 0 && cur_bps_for_burst <= 10_000_000 {
             4
         } else {

@@ -2843,7 +2843,7 @@ export class HardwareH264StreamDecoder {
     // Cap in-flight hardware `VideoDecoder` depth (2 on Desktop for lowest latency; 4 on Android
     // so MediaCodec 2-frame DPB pools can run without starving) while preventing stacked
     // multi-lane Relay / UDP burst waits from overwhelming GPU surface pools.
-    const MAX_PENDING_JS_CHUNKS = 18;
+    const MAX_PENDING_JS_CHUNKS = maxInFlightHwDecodes <= 2 ? 6 : 14;
     if (
       !isKey &&
       (this.pendingChunks.length > 0 || qSize >= maxInFlightHwDecodes)

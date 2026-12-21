@@ -2495,6 +2495,15 @@ pub fn load_account(data_dir: &Path) -> AccountSessionView {
 
 pub fn save_account(data_dir: &Path, acc: &AccountSessionView) {
     cloud_account::save_persisted_account(data_dir, acc);
+    #[cfg(target_os = "windows")]
+    if acc.signed_in && !desktop_host::is_process_elevated() {
+        let dir = data_dir.to_path_buf();
+        let _ = std::thread::Builder::new()
+            .name("kuku-win-svc-sync-acct".into())
+            .spawn(move || {
+                let _ = win_service::request_sync_user_host_profile_via_service(&dir);
+            });
+    }
 }
 
 fn ui_pref_default_true() -> bool {

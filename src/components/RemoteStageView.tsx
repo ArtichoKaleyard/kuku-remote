@@ -96,6 +96,7 @@ import {
   commitDisplayResolutionPolicyChoice,
   didHostAckPermanentResolution,
   loadAllDisplayResolutionPolicies,
+  savePreferredDisplayResolutionScope,
   shouldAutoApplyPolicyOnConnect,
   subscribeDisplayResolutionPolicyChanges,
   type DisplayResolutionRequestSpec,
@@ -3824,8 +3825,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     const wirePermanent = scope === "permanent";
     if (scope === "temporary") {
       manualSessionResOverrideRef.current.add(targetKey);
+      savePreferredDisplayResolutionScope("temporary");
     } else {
       manualSessionResOverrideRef.current.delete(targetKey);
+      if (scope === "on_connect") {
+        savePreferredDisplayResolutionScope("on_connect");
+      }
     }
 
     if (spec.kind === "fit_window") {

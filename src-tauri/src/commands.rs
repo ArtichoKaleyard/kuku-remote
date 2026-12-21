@@ -537,6 +537,19 @@ pub fn set_relay_sync_passphrase(
 }
 
 #[tauri::command]
+pub fn get_session_prefs_sync_passphrase(state: State<'_, RemoteAppState>) -> Option<String> {
+    kuku_remote_backend::ops::get_session_prefs_sync_passphrase(&state)
+}
+
+#[tauri::command]
+pub fn set_session_prefs_sync_passphrase(
+    passphrase: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    kuku_remote_backend::ops::set_session_prefs_sync_passphrase(passphrase, &state)
+}
+
+#[tauri::command]
 pub fn replace_self_hosted_relays(
     nodes: Vec<SelfHostedRelayNode>,
     state: State<'_, RemoteAppState>,
@@ -12104,6 +12117,14 @@ pub fn clear_diagnostic_logs() {
 }
 
 #[tauri::command]
+pub fn export_diagnostic_logs_zip(
+    extra_env_json: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote_backend::ops::ExportedDiagnosticZip, String> {
+    kuku_remote_backend::ops::export_diagnostic_logs_zip(&state, extra_env_json.as_deref())
+}
+
+#[tauri::command]
 pub fn get_ui_preferences(state: State<'_, RemoteAppState>) -> crate::UiPreferencesView {
     kuku_remote_backend::ops::get_ui_preferences(&state)
 }
@@ -12978,8 +12999,24 @@ mod ipc_stack_budget_tests {
                 ret_sz_5::<_, _, _, _, St, _>(test_network_proxy),
             ),
             (
+                "get_cloud_auth_context",
+                ret_sz_2::<_, St, _>(crate::cloud_commands::get_cloud_auth_context),
+            ),
+            (
+                "get_cloud_auth_captcha",
+                ret_sz_2::<_, St, _>(crate::cloud_commands::get_cloud_auth_captcha),
+            ),
+            (
+                "send_cloud_auth_email_code",
+                ret_sz_8::<_, _, _, _, _, _, _, St, _>(
+                    crate::cloud_commands::send_cloud_auth_email_code,
+                ),
+            ),
+            (
                 "sign_in_pioneer_account",
-                ret_sz_6::<_, _, _, _, _, St, _>(crate::cloud_commands::sign_in_pioneer_account),
+                ret_sz_9::<_, _, _, _, _, _, _, _, St, _>(
+                    crate::cloud_commands::sign_in_pioneer_account,
+                ),
             ),
             (
                 "confirm_qr_login_uri",

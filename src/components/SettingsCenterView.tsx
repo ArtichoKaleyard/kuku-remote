@@ -1,4 +1,6 @@
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import { SessionPrefsCloudSyncCard } from "./SessionPrefsCloudSyncCard";
+import type { SessionPrefsSyncAuthMode } from "../utils/sessionPrefsCloudSync";
 import { Slider } from "@/components/ui/slider";
 import {
   Activity,
@@ -329,6 +331,23 @@ interface SettingsCenterViewProps {
     wipeCloudCopy?: boolean;
   }) => Promise<void> | void;
   onUnlockCloudRelaySync?: (passphrase: string) => Promise<boolean>;
+  sessionPrefsSyncEnabled?: boolean;
+  sessionPrefsSyncAuthMode?: SessionPrefsSyncAuthMode;
+  sessionPrefsSyncNeedsUnlock?: boolean;
+  hasCloudSessionPrefsEnvelope?: boolean;
+  hasSessionPrefsSyncPassphrase?: boolean;
+  onEnableSessionPrefsSyncWithTotp?: (opts: {
+    code?: string;
+    recoveryCode?: string;
+  }) => Promise<boolean>;
+  onUpdateSessionPrefsSyncWithPassphrase?: (opts: {
+    enabled: boolean;
+    passphrase?: string | null;
+    wipeCloudCopy?: boolean;
+    rekey?: boolean;
+  }) => Promise<boolean>;
+  onUnlockSessionPrefsSync?: (passphrase: string) => Promise<boolean>;
+  onDisableSessionPrefsSync?: (opts?: { wipeCloudCopy?: boolean }) => Promise<void>;
   onShowToast?: (msg: string) => void;
   onOpenAddModal: () => void;
   onOpenAboutFeedback?: (tab: "about" | "feedback" | "history") => void;
@@ -645,6 +664,15 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     hasCloudRelaySyncEnvelope = false,
     onUpdateRelaySyncSettings,
     onUnlockCloudRelaySync,
+    sessionPrefsSyncEnabled = false,
+    sessionPrefsSyncAuthMode = "passphrase",
+    sessionPrefsSyncNeedsUnlock = false,
+    hasCloudSessionPrefsEnvelope = false,
+    hasSessionPrefsSyncPassphrase = false,
+    onEnableSessionPrefsSyncWithTotp,
+    onUpdateSessionPrefsSyncWithPassphrase,
+    onUnlockSessionPrefsSync,
+    onDisableSessionPrefsSync,
     onShowToast,
     onOpenAddModal,
     onOpenAboutFeedback,
@@ -3597,6 +3625,27 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         />
                       </div>
                     )}
+                    {cloudEnabled &&
+                      account.cloud_url &&
+                      account.trust_mode !== "temporary" &&
+                      onEnableSessionPrefsSyncWithTotp &&
+                      onUpdateSessionPrefsSyncWithPassphrase &&
+                      onUnlockSessionPrefsSync &&
+                      onDisableSessionPrefsSync && (
+                        <SessionPrefsCloudSyncCard
+                          t={t}
+                          totpEnabled={Boolean(totpStatus?.totp_enabled)}
+                          enabled={sessionPrefsSyncEnabled}
+                          authMode={sessionPrefsSyncAuthMode}
+                          needsUnlock={sessionPrefsSyncNeedsUnlock}
+                          hasCloudEnvelope={hasCloudSessionPrefsEnvelope}
+                          hasLocalPassphrase={hasSessionPrefsSyncPassphrase}
+                          onEnableWithTotp={onEnableSessionPrefsSyncWithTotp}
+                          onUpdateWithPassphrase={onUpdateSessionPrefsSyncWithPassphrase}
+                          onUnlockWithPassphrase={onUnlockSessionPrefsSync}
+                          onDisable={onDisableSessionPrefsSync}
+                        />
+                      )}
                   </>
                 ) : (
                   <>
@@ -6641,32 +6690,51 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 {t("kuku.winAdminTitle")}
                               </div>
                               <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.4 }}>
-                                {t("kuku.winAdminDesc")}
+                                {!desktopPermissions.is_elevated && desktopPermissions.service_bridge_ready
+                                  ? t("kuku.winAdminServiceDesc")
+                                  : t("kuku.winAdminDesc")}
                               </div>
                             </div>
                             <Button
                               type="button"
-                              variant={desktopPermissions.is_elevated ? "outline" : "default"} size="sm"
-                              disabled={Boolean(desktopPermissions.is_elevated)}
+                              variant={
+                                desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
+                                  ? "outline"
+                                  : "default"
+                              }
+                              size="sm"
+                              disabled={Boolean(
+                                desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
+                              )}
                               style={{
                                 flexShrink: 0,
-                                borderColor: desktopPermissions.is_elevated
-                                  ? "var(--online-border)"
-                                  : undefined,
-                                color: desktopPermissions.is_elevated
-                                  ? "var(--online-text)"
-                                  : undefined,
-                                cursor: desktopPermissions.is_elevated ? "default" : "pointer",
+                                borderColor:
+                                  desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
+                                    ? "var(--online-border)"
+                                    : undefined,
+                                color:
+                                  desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
+                                    ? "var(--online-text)"
+                                    : undefined,
+                                cursor:
+                                  desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
+                                    ? "default"
+                                    : "pointer",
                               }}
                               onClick={() => {
-                                if (!desktopPermissions.is_elevated) {
+                                if (
+                                  !desktopPermissions.is_elevated &&
+                                  !desktopPermissions.service_bridge_ready
+                                ) {
                                   onRequestWindowsAdmin?.();
                                 }
                               }}
                             >
                               {desktopPermissions.is_elevated
                                 ? t("kuku.winAdminReady")
-                                : t("kuku.winAdminBtn")}
+                                : desktopPermissions.service_bridge_ready
+                                  ? t("kuku.winAdminServiceReady")
+                                  : t("kuku.winAdminBtn")}
                             </Button>
                           </div>
                         </div>
@@ -8986,7 +9054,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         onCheckedChange={(checked) => {
                           void remoteApi
                             .setMcpGatewayEnabled(checked)
-                            .then((next) => setMcpGateway(next))
+                            .then((next) => {
+                              setMcpGateway(next);
+                              window.dispatchEvent(new CustomEvent("kuku-mcp-pause-changed"));
+                            })
                             .catch(() => {});
                         }}
                       />
@@ -9317,12 +9388,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       flexWrap: "wrap",
                       padding: "10px 12px",
                       borderRadius: 9,
-                      background: desktopPermissions.is_elevated
-                        ? "var(--bg-elevated)"
-                        : "rgba(245, 158, 11, 0.11)",
-                      border: desktopPermissions.is_elevated
-                        ? "1px solid var(--border-subtle)"
-                        : "1px solid rgba(245, 158, 11, 0.38)",
+                      background:
+                        desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
+                          ? "var(--bg-elevated)"
+                          : "rgba(245, 158, 11, 0.11)",
+                      border:
+                        desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
+                          ? "1px solid var(--border-subtle)"
+                          : "1px solid rgba(245, 158, 11, 0.38)",
                     }}
                   >
                     <div style={{ flex: "1 1 220px", minWidth: 0 }}>
@@ -9330,33 +9403,51 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         {t("kuku.winAdminTitle")}
                       </div>
                       <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                        {t("kuku.winAdminDesc")}
+                        {!desktopPermissions.is_elevated && desktopPermissions.service_bridge_ready
+                          ? t("kuku.winAdminServiceDesc")
+                          : t("kuku.winAdminDesc")}
                       </div>
                     </div>
                     <Button
                       type="button"
-                      variant={desktopPermissions.is_elevated ? "outline" : "default"}
+                      variant={
+                        desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
+                          ? "outline"
+                          : "default"
+                      }
                       size="sm"
-                      disabled={Boolean(desktopPermissions.is_elevated)}
+                      disabled={Boolean(
+                        desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
+                      )}
                       style={{
                         flexShrink: 0,
-                        borderColor: desktopPermissions.is_elevated
-                          ? "var(--online-border)"
-                          : undefined,
-                        color: desktopPermissions.is_elevated
-                          ? "var(--online-text)"
-                          : undefined,
-                        cursor: desktopPermissions.is_elevated ? "default" : "pointer",
+                        borderColor:
+                          desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
+                            ? "var(--online-border)"
+                            : undefined,
+                        color:
+                          desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
+                            ? "var(--online-text)"
+                            : undefined,
+                        cursor:
+                          desktopPermissions.is_elevated || desktopPermissions.service_bridge_ready
+                            ? "default"
+                            : "pointer",
                       }}
                       onClick={() => {
-                        if (!desktopPermissions.is_elevated) {
+                        if (
+                          !desktopPermissions.is_elevated &&
+                          !desktopPermissions.service_bridge_ready
+                        ) {
                           onRequestWindowsAdmin?.();
                         }
                       }}
                     >
                       {desktopPermissions.is_elevated
                         ? t("kuku.winAdminReady")
-                        : t("kuku.winAdminBtn")}
+                        : desktopPermissions.service_bridge_ready
+                          ? t("kuku.winAdminServiceReady")
+                          : t("kuku.winAdminBtn")}
                     </Button>
                   </div>
                 )}

@@ -621,6 +621,8 @@ unsafe extern "system" {
         token_information_length: u32,
         return_length: *mut u32,
     ) -> i32;
+    fn GetSidSubAuthorityCount(psid: *mut c_void) -> *mut u8;
+    fn GetSidSubAuthority(psid: *mut c_void, n_sub_authority: u32) -> *mut u32;
     fn RegOpenKeyExW(
         hkey: *mut c_void,
         sub_key: *const u16,
@@ -8886,6 +8888,24 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
             let _ = std::fs::remove_file(flag_path);
         }
         crate::win_service::notify_uac_helper_active_session(has_ctrl);
+    } else if has_ctrl && !cfg!(test) {
+        // Keep `--uac-helper` informed if `KuKuRemoteService` started or restarted mid-session
+        // (including when the host runs non-elevated and cannot write `active_session.flag`).
+        static LAST_UAC_KEEPALIVE_MS: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let now_ka_ms = win_monotonic_ms().max(1);
+        let prev_ka = LAST_UAC_KEEPALIVE_MS.load(Ordering::Relaxed);
+        if (prev_ka == 0 || now_ka_ms.saturating_sub(prev_ka) >= 5_000)
+            && LAST_UAC_KEEPALIVE_MS
+                .compare_exchange(prev_ka, now_ka_ms, Ordering::SeqCst, Ordering::Relaxed)
+                .is_ok()
+        {
+            let _ = std::thread::Builder::new()
+                .name("kuku-uac-ka".into())
+                .spawn(|| {
+                    crate::win_service::notify_uac_helper_active_session_if_needed(true);
+                });
+        }
     }
     if active_controllers == 0 && WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
         std::thread::spawn(|| {
@@ -9461,68 +9481,258 @@ fn is_process_elevated_win32() -> bool {
     })
 }
 
-static WIN_FG_ELEVATED_CACHE_MS: std::sync::atomic::AtomicU64 =
+static WIN_FG_UIPI_CACHE_HWND: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static WIN_FG_UIPI_CACHE_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
-static WIN_FG_ELEVATED_CACHE_VAL: std::sync::atomic::AtomicBool =
+static WIN_FG_UIPI_CACHE_VAL: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Detects whether the current foreground window belongs to an elevated / higher-IL process
-/// while the host runs non-elevated (`asInvoker`), so Windows UIPI will silently drop `SendInput`.
-fn is_foreground_window_elevated_for_uipi_cached() -> bool {
-    if cfg!(test) || is_process_elevated_win32() || IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed)
-    {
+static WIN_PT_UIPI_CACHE_HWND: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static WIN_PT_UIPI_CACHE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WIN_PT_UIPI_CACHE_VAL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[repr(C)]
+struct WinSidAndAttributes {
+    sid: *mut c_void,
+    attributes: u32,
+}
+
+/// Queries `(integrity_level_rid, has_uiaccess)` for an open process token handle.
+unsafe fn query_token_il_and_uiaccess(token: *mut c_void) -> Option<(u32, bool)> {
+    const TOKEN_INTEGRITY_LEVEL_CLASS: u32 = 25;
+    const TOKEN_UIACCESS_CLASS: u32 = 26;
+
+    let mut il_buf = [0usize; 16];
+    let mut ret_len: u32 = 0;
+    let il_ok = unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_INTEGRITY_LEVEL_CLASS,
+            il_buf.as_mut_ptr() as *mut c_void,
+            std::mem::size_of_val(&il_buf) as u32,
+            &mut ret_len,
+        )
+    };
+    if il_ok == 0 || (ret_len as usize) < size_of::<WinSidAndAttributes>() {
+        return None;
+    }
+    let label = unsafe { &*(il_buf.as_ptr() as *const WinSidAndAttributes) };
+    if label.sid.is_null() {
+        return None;
+    }
+    let count_ptr = unsafe { GetSidSubAuthorityCount(label.sid) };
+    if count_ptr.is_null() {
+        return None;
+    }
+    let count = unsafe { *count_ptr };
+    if count == 0 {
+        return None;
+    }
+    let rid_ptr = unsafe { GetSidSubAuthority(label.sid, u32::from(count - 1)) };
+    if rid_ptr.is_null() {
+        return None;
+    }
+    let il_rid = unsafe { *rid_ptr };
+
+    let mut uia: u32 = 0;
+    let mut uia_len: u32 = 0;
+    let uia_ok = unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_UIACCESS_CLASS,
+            (&mut uia as *mut u32) as *mut c_void,
+            size_of::<u32>() as u32,
+            &mut uia_len,
+        )
+    };
+    Some((il_rid, uia_ok != 0 && uia != 0))
+}
+
+/// Returns and caches this process's `(integrity_level_rid, has_uiaccess)` UIPI profile.
+fn own_process_uipi_profile() -> (u32, bool) {
+    static PROFILE: std::sync::OnceLock<(u32, bool)> = std::sync::OnceLock::new();
+    *PROFILE.get_or_init(|| {
+        let fallback = (if is_process_elevated_win32() { 0x3000 } else { 0x2000 }, false);
+        if cfg!(test) {
+            return fallback;
+        }
+        unsafe {
+            const TOKEN_QUERY: u32 = 0x0008;
+            let mut token: *mut c_void = ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0
+                || token.is_null()
+            {
+                return fallback;
+            }
+            let res = query_token_il_and_uiaccess(token).unwrap_or(fallback);
+            let _ = CloseHandle(token);
+            res
+        }
+    })
+}
+
+fn hwnd_exceeds_own_uipi_cached(
+    hwnd: *mut c_void,
+    cache_hwnd: &std::sync::atomic::AtomicUsize,
+    cache_ms: &std::sync::atomic::AtomicU64,
+    cache_val: &std::sync::atomic::AtomicBool,
+) -> bool {
+    if cfg!(test) || hwnd.is_null() || IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
         return false;
     }
+    const GA_ROOT: u32 = 2;
+    let root = unsafe {
+        let r = GetAncestor(hwnd, GA_ROOT);
+        if r.is_null() { hwnd } else { r }
+    };
+    let root_key = root as usize;
     let now_ms = win_monotonic_ms();
-    let prev_ms = WIN_FG_ELEVATED_CACHE_MS.load(Ordering::Acquire);
-    if prev_ms > 0 && now_ms.saturating_sub(prev_ms) < 120 {
-        return WIN_FG_ELEVATED_CACHE_VAL.load(Ordering::Acquire);
+    let prev_ms = cache_ms.load(Ordering::Acquire);
+    if prev_ms > 0
+        && now_ms.saturating_sub(prev_ms) < 80
+        && cache_hwnd.load(Ordering::Acquire) == root_key
+    {
+        return cache_val.load(Ordering::Acquire);
     }
-    let elevated = unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_null() {
+    let (own_il, own_uia) = own_process_uipi_profile();
+    let exceeds = unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(root, &mut pid);
+        if pid == 0 || pid == std::process::id() {
             false
         } else {
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(fg, &mut pid);
-            if pid == 0 || pid == std::process::id() {
-                false
+            const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+            const TOKEN_QUERY: u32 = 0x0008;
+            let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if hproc.is_null() {
+                // Protected / SYSTEM / higher-IL processes deny limited query access.
+                true
             } else {
-                const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-                const TOKEN_QUERY: u32 = 0x0008;
-                const TOKEN_ELEVATION_CLASS: u32 = 20;
-                let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-                if hproc.is_null() {
-                    // Medium-IL `OpenProcess` is denied for protected/SYSTEM/higher-IL processes.
+                let mut token: *mut c_void = ptr::null_mut();
+                let res = if OpenProcessToken(hproc, TOKEN_QUERY, &mut token) == 0
+                    || token.is_null()
+                {
                     true
                 } else {
-                    let mut token: *mut c_void = ptr::null_mut();
-                    let res = if OpenProcessToken(hproc, TOKEN_QUERY, &mut token) == 0
-                        || token.is_null()
-                    {
-                        true
-                    } else {
-                        let mut elevation: u32 = 0;
-                        let mut ret_len: u32 = 0;
-                        let ok = GetTokenInformation(
-                            token,
-                            TOKEN_ELEVATION_CLASS,
-                            (&mut elevation as *mut u32) as *mut c_void,
-                            size_of::<u32>() as u32,
-                            &mut ret_len,
-                        );
-                        let _ = CloseHandle(token);
-                        ok != 0 && elevation != 0
-                    };
-                    let _ = CloseHandle(hproc);
-                    res
-                }
+                    let parsed = query_token_il_and_uiaccess(token);
+                    let _ = CloseHandle(token);
+                    match parsed {
+                        Some((target_il, target_uia)) => super::uipi_requires_system_bridge(
+                            own_il,
+                            own_uia,
+                            target_il,
+                            target_uia,
+                        ),
+                        None => true,
+                    }
+                };
+                let _ = CloseHandle(hproc);
+                res
             }
         }
     };
-    WIN_FG_ELEVATED_CACHE_VAL.store(elevated, Ordering::Release);
-    WIN_FG_ELEVATED_CACHE_MS.store(now_ms.max(1), Ordering::Release);
-    elevated
+    cache_hwnd.store(root_key, Ordering::Release);
+    cache_val.store(exceeds, Ordering::Release);
+    cache_ms.store(now_ms.max(1), Ordering::Release);
+    exceeds
+}
+
+fn foreground_window_exceeds_own_uipi_cached() -> bool {
+    if cfg!(test) || IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
+        return false;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    hwnd_exceeds_own_uipi_cached(
+        fg,
+        &WIN_FG_UIPI_CACHE_HWND,
+        &WIN_FG_UIPI_CACHE_MS,
+        &WIN_FG_UIPI_CACHE_VAL,
+    )
+}
+
+fn packet_target_requires_uac_bridge(
+    monitor: &DesktopMonitorInfo,
+    state: &DesktopInputState,
+    packet: &KrpInputPacket,
+) -> bool {
+    if cfg!(test) || IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
+        return false;
+    }
+    let (_, own_uia) = own_process_uipi_profile();
+    if let KrpInputPacket::HidKey {
+        usb_hid_usage,
+        pressed,
+        modifiers,
+        ..
+    } = packet
+        && super::is_windows_uiaccess_task_switch_hid(
+            own_uia,
+            *usb_hid_usage,
+            *pressed,
+            *modifiers,
+            state.held_modifier_mask,
+        )
+    {
+        return true;
+    }
+    if foreground_window_exceeds_own_uipi_cached() {
+        return true;
+    }
+    let target_pt: Option<POINT> = match packet {
+        KrpInputPacket::PointerMouse {
+            relative: false,
+            x_or_dx,
+            y_or_dy,
+            ..
+        } => {
+            let (mx, my) = super::map_pointer_to_monitor(monitor, *x_or_dx, *y_or_dy);
+            Some(POINT {
+                x: mx.round() as i32,
+                y: my.round() as i32,
+            })
+        }
+        KrpInputPacket::Multitouch { normalized, slots } => slots
+            .iter()
+            .find(|s| s.tracking_id >= 0 && s.pressure > 0)
+            .map(|s| {
+                if *normalized {
+                    let (mx, my) =
+                        super::map_pointer_to_monitor(monitor, s.x as i32, s.y as i32);
+                    POINT {
+                        x: mx.round() as i32,
+                        y: my.round() as i32,
+                    }
+                } else {
+                    POINT {
+                        x: monitor.origin_x.saturating_add(s.x as i32),
+                        y: monitor.origin_y.saturating_add(s.y as i32),
+                    }
+                }
+            }),
+        KrpInputPacket::PointerMouse { relative: true, .. }
+        | KrpInputPacket::WheelScroll { .. }
+        | KrpInputPacket::TrackpadGesture { .. } => {
+            let mut pt = POINT { x: 0, y: 0 };
+            unsafe { (GetCursorPos(&mut pt) != 0).then_some(pt) }
+        }
+        _ => None,
+    };
+    if let Some(pt) = target_pt {
+        let hit = unsafe { WindowFromPoint(pt) };
+        if hwnd_exceeds_own_uipi_cached(
+            hit,
+            &WIN_PT_UIPI_CACHE_HWND,
+            &WIN_PT_UIPI_CACHE_MS,
+            &WIN_PT_UIPI_CACHE_VAL,
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 static WIN_LAST_DESKTOP_NAME: std::sync::OnceLock<std::sync::Mutex<String>> =
@@ -9626,6 +9836,32 @@ pub enum UacHelperCaptureOutcome {
 
 static UAC_DWM_ANCHOR_STARTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static UAC_DWM_ANCHOR_HWND: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static UAC_DWM_ANCHOR_ALPHA_TOGGLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Nudges the `1x1` layered anchor window's alpha (`1 <-> 2`) so DWM immediately composites and
+/// delivers Frame 1 to `IDXGIOutputDuplication` on static Win11 XAML `consent.exe` prompts.
+fn nudge_uac_dwm_composition_anchor_window() {
+    if cfg!(test) {
+        return;
+    }
+    let hwnd = UAC_DWM_ANCHOR_HWND.load(Ordering::Acquire) as *mut c_void;
+    if hwnd.is_null() {
+        return;
+    }
+    const LWA_ALPHA: u32 = 0x0000_0002;
+    let next_alpha = if UAC_DWM_ANCHOR_ALPHA_TOGGLE.fetch_xor(true, Ordering::Relaxed) {
+        1u8
+    } else {
+        2u8
+    };
+    unsafe {
+        let _ = SetLayeredWindowAttributes(hwnd, 0, next_alpha, LWA_ALPHA);
+        let _ = InvalidateRect(hwnd, ptr::null(), 0);
+    }
+}
 
 extern "system" fn uac_dwm_anchor_wnd_proc(
     hwnd: *mut c_void,
@@ -9714,11 +9950,13 @@ fn ensure_uac_dwm_composition_anchor_window() {
                 }
                 let _ = SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                UAC_DWM_ANCHOR_HWND.store(hwnd as usize, Ordering::Release);
                 let mut msg: WINMSG = zeroed();
                 while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
                     let _ = TranslateMessage(&msg);
                     let _ = DispatchMessageW(&msg);
                 }
+                UAC_DWM_ANCHOR_HWND.store(0, Ordering::Release);
                 let _ = DestroyWindow(hwnd);
             }
         });
@@ -9808,11 +10046,15 @@ impl UacBoundCaptureState {
                         Some(now + std::time::Duration::from_millis(220));
                 } else {
                     self.next_dxgi_retry_at = None;
+                    nudge_uac_dwm_composition_anchor_window();
                 }
             }
             if let Some(ref mut dup) = self.dxgi {
+                if !self.dxgi_emitted_any {
+                    nudge_uac_dwm_composition_anchor_window();
+                }
                 let wait_ms = if !self.dxgi_emitted_any || force_full {
-                    14
+                    24
                 } else {
                     6
                 };
@@ -10403,7 +10645,7 @@ fn check_firewall_ready(force: bool) -> bool {
     val
 }
 
-fn apply_firewall_rules_elevated_direct(exe: &str) {
+pub fn apply_firewall_rules_elevated_direct(exe: &str) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     for (name, proto) in [("KuKuRemote-In-TCP", "TCP"), ("KuKuRemote-In-UDP", "UDP")] {
@@ -10471,7 +10713,8 @@ fn shell_execute_w(
 /// enumeration or firewall registry scans.
 pub fn core_capture_input_permissions() -> (bool, bool) {
     let elevated = is_process_elevated_win32();
-    let secure_with_svc = elevated
+    let svc_ready = crate::win_service::is_windows_service_privilege_bridge_ready();
+    let secure_with_svc = (elevated || svc_ready)
         && !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed)
         && is_secure_desktop_active_cached()
         && crate::win_service::get_windows_prelogin_status().service_running;
@@ -10484,6 +10727,7 @@ pub fn core_capture_input_permissions() -> (bool, bool) {
 
 pub fn permission_status() -> DesktopPermissionStatus {
     let elevated = is_process_elevated_win32();
+    let service_bridge_ready = crate::win_service::is_windows_service_privilege_bridge_ready();
     let fw_ready = check_firewall_ready(false);
     if elevated
         && !fw_ready
@@ -10499,6 +10743,20 @@ pub fn permission_status() -> DesktopPermissionStatus {
                 }
             })
             .ok();
+    } else if !elevated
+        && service_bridge_ready
+        && !fw_ready
+        && !WIN_FIREWALL_AUTO_APPLIED.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        std::thread::Builder::new()
+            .name("kuku-win-fw-svc-apply".into())
+            .spawn(|| {
+                let _ = crate::win_service::request_ensure_firewall_rules_via_service();
+                if !check_firewall_ready(true) {
+                    WIN_FIREWALL_AUTO_APPLIED.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            })
+            .ok();
     }
     let (screen_capture_granted, input_control_granted) = core_capture_input_permissions();
     DesktopPermissionStatus {
@@ -10507,6 +10765,7 @@ pub fn permission_status() -> DesktopPermissionStatus {
         screen_capture_granted,
         input_control_granted,
         is_elevated: elevated,
+        service_bridge_ready,
         firewall_ready: fw_ready,
         virtual_display_ready: has_windows_virtual_display_driver(),
         session_type: None,
@@ -13336,15 +13595,12 @@ fn send_inputs(inputs: &[INPUT]) -> bool {
             inputs.as_ptr(),
             size_of::<INPUT>() as i32,
         );
+        let expected = inputs.len() as u32;
         if sent == 0 && IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
             let _ = sync_calling_thread_to_input_desktop();
-            return SendInput(
-                inputs.len() as u32,
-                inputs.as_ptr(),
-                size_of::<INPUT>() as i32,
-            ) > 0;
+            return SendInput(expected, inputs.as_ptr(), size_of::<INPUT>() as i32) == expected;
         }
-        sent > 0
+        sent == expected
     }
 }
 
@@ -13472,30 +13728,186 @@ fn dispatch_input_inner(
             state.held_modifier_mask = 0;
         }
     }
-    if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed)
-        && !is_process_elevated_win32()
-        && !matches!(packet, KrpInputPacket::ReleaseAll)
-        && is_foreground_window_elevated_for_uipi_cached()
-    {
-        if crate::win_service::uac_bridge_dispatch_input(monitor, packet) {
-            return Ok(());
+    if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
+        if matches!(packet, KrpInputPacket::ReleaseAll) {
+            if state.routed_via_uac_bridge {
+                state.routed_via_uac_bridge = false;
+                state.uac_bridge_buttons = 0;
+                state.uac_bridge_mods = 0;
+                let _ = crate::win_service::uac_bridge_dispatch_input(monitor, packet);
+            }
+        } else {
+            let target_requires_bridge = packet_target_requires_uac_bridge(monitor, state, packet);
+            let next_bridge_mods = match packet {
+                KrpInputPacket::HidKey {
+                    usb_hid_usage,
+                    pressed,
+                    modifiers,
+                    ..
+                } => {
+                    let mod_bit: u8 = match *usb_hid_usage {
+                        0xE0 => 0x01,
+                        0xE1 => 0x02,
+                        0xE2 => 0x04,
+                        0xE3 => 0x08,
+                        0xE4 => 0x10,
+                        0xE5 => 0x20,
+                        0xE6 => 0x40,
+                        0xE7 => 0x80,
+                        _ => 0,
+                    };
+                    let mut next = if state.routed_via_uac_bridge {
+                        state.uac_bridge_mods
+                    } else {
+                        state.held_modifier_mask
+                    };
+                    if mod_bit != 0 {
+                        if *pressed {
+                            next |= mod_bit;
+                        } else {
+                            next &= !mod_bit;
+                        }
+                    }
+                    // Combine caller-reported modifier bits without clearing held Right-side bits
+                    // unless both sides are released.
+                    if (*modifiers & 0x01) == 0 && (*modifiers & 0x10) == 0 && mod_bit != 0x01 && mod_bit != 0x10 && !*pressed {
+                        next &= !(0x01 | 0x10);
+                    }
+                    if (*modifiers & 0x04) == 0 && (*modifiers & 0x40) == 0 && mod_bit != 0x04 && mod_bit != 0x40 && !*pressed {
+                        next &= !(0x04 | 0x40);
+                    }
+                    if (*modifiers & 0x08) == 0 && (*modifiers & 0x80) == 0 && mod_bit != 0x08 && mod_bit != 0x80 && !*pressed {
+                        next &= !(0x08 | 0x80);
+                    }
+                    if *pressed {
+                        next |= *modifiers;
+                    }
+                    next
+                }
+                _ => state.uac_bridge_mods,
+            };
+            let next_bridge_buttons = match packet {
+                KrpInputPacket::PointerMouse { buttons, .. } => *buttons,
+                _ => state.uac_bridge_buttons,
+            };
+            let bridge_interaction_still_held = state.routed_via_uac_bridge
+                && match packet {
+                    KrpInputPacket::PointerMouse { buttons, .. } => {
+                        *buttons != 0 || state.uac_bridge_mods != 0
+                    }
+                    KrpInputPacket::Multitouch { slots, .. } => {
+                        slots.iter().any(|s| s.tracking_id >= 0 && s.pressure > 0)
+                    }
+                    KrpInputPacket::HidKey { .. } => {
+                        next_bridge_mods != 0 || state.uac_bridge_buttons != 0
+                    }
+                    _ => false,
+                };
+            let completing_bridge_release = state.routed_via_uac_bridge
+                && match packet {
+                    KrpInputPacket::PointerMouse { buttons, .. } => {
+                        *buttons == 0
+                            && state.uac_bridge_buttons != 0
+                            && state.uac_bridge_mods == 0
+                    }
+                    KrpInputPacket::Multitouch { slots, .. } => {
+                        slots.iter().all(|s| s.tracking_id < 0 || s.pressure == 0)
+                            && state.uac_bridge_mods == 0
+                    }
+                    KrpInputPacket::HidKey { pressed, .. } => {
+                        !*pressed && next_bridge_mods == 0 && state.uac_bridge_buttons == 0
+                    }
+                    _ => false,
+                };
+            let want_uac_bridge =
+                target_requires_bridge || bridge_interaction_still_held || completing_bridge_release;
+
+            if want_uac_bridge {
+                let bridge_ready = state.routed_via_uac_bridge
+                    || crate::win_service::is_uac_bridge_available_fast();
+                let mut bridge_ok = false;
+                if bridge_ready {
+                    let mut entry_ok = true;
+                    if !state.routed_via_uac_bridge {
+                        let carried_mods = state.held_modifier_mask;
+                        if state.last_buttons != 0
+                            || state.multitouch_down
+                            || state.held_modifier_mask != 0
+                        {
+                            let _ = release_all_modifiers_with_state(Some(state));
+                            state.last_buttons = 0;
+                            state.multitouch_down = false;
+                        }
+                        if matches!(packet, KrpInputPacket::HidKey { .. }) && carried_mods != 0 {
+                            for mod_hid in super::held_modifier_hid_usages_from_mask(carried_mods) {
+                                if !crate::win_service::uac_bridge_dispatch_input(
+                                    monitor,
+                                    &KrpInputPacket::HidKey {
+                                        usb_hid_usage: mod_hid,
+                                        pressed: true,
+                                        modifiers: carried_mods,
+                                        lock_flags: 0,
+                                    },
+                                ) {
+                                    entry_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if entry_ok {
+                        bridge_ok = crate::win_service::uac_bridge_dispatch_input(monitor, packet);
+                    }
+                }
+                if bridge_ok {
+                    if completing_bridge_release
+                        && !target_requires_bridge
+                        && !bridge_interaction_still_held
+                    {
+                        let _ = crate::win_service::uac_bridge_dispatch_input(
+                            monitor,
+                            &KrpInputPacket::ReleaseAll,
+                        );
+                        state.routed_via_uac_bridge = false;
+                        state.uac_bridge_buttons = 0;
+                        state.uac_bridge_mods = 0;
+                    } else {
+                        state.routed_via_uac_bridge = true;
+                        state.uac_bridge_buttons = next_bridge_buttons;
+                        state.uac_bridge_mods = next_bridge_mods;
+                    }
+                    return Ok(());
+                }
+                state.routed_via_uac_bridge = false;
+                state.uac_bridge_buttons = 0;
+                state.uac_bridge_mods = 0;
+                static LAST_WIN_UIPI_FG_DIAG_MS: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let now_ms = win_monotonic_ms();
+                let prev = LAST_WIN_UIPI_FG_DIAG_MS.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(prev) >= 5_000
+                    && LAST_WIN_UIPI_FG_DIAG_MS
+                        .compare_exchange(prev, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "host.input",
+                        &format!(
+                            "Target window/chord exceeds process UIPI (is_elevated={} uac_bridge=false) — falling back to direct SendInput",
+                            is_process_elevated_win32()
+                        ),
+                    );
+                }
+                crate::win_service::nudge_ensure_uac_service_async();
+            } else if state.routed_via_uac_bridge {
+                state.routed_via_uac_bridge = false;
+                let _ = crate::win_service::uac_bridge_dispatch_input(
+                    monitor,
+                    &KrpInputPacket::ReleaseAll,
+                );
+            }
         }
-        static LAST_WIN_UIPI_FG_DIAG_MS: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
-        let now_ms = win_monotonic_ms();
-        let prev = LAST_WIN_UIPI_FG_DIAG_MS.load(Ordering::Relaxed);
-        if now_ms.saturating_sub(prev) >= 5_000
-            && LAST_WIN_UIPI_FG_DIAG_MS
-                .compare_exchange(prev, now_ms, Ordering::SeqCst, Ordering::Relaxed)
-                .is_ok()
-        {
-            kuku_proto::record_diag(
-                kuku_proto::DiagLevel::Warn,
-                "host.input",
-                "Foreground window is elevated; Windows UIPI drops non-elevated SendInput (is_elevated=false uac_bridge=false) — click 'Restart as Admin' on Local Host tab",
-            );
-        }
-        crate::win_service::nudge_ensure_uac_service_async();
     }
     let mut send_blocked = false;
     match packet {
@@ -16063,16 +16475,27 @@ fn schedule_windows_power_suspend(hibernate: bool) -> Result<String, String> {
     ))
 }
 
+pub fn dispatch_key_combo_on_bound_desktop(combo: &str) -> Result<String, String> {
+    let _ = sync_calling_thread_to_input_desktop();
+    let _guard = BoundDesktopInputThreadGuard::enter();
+    send_key_combo(combo)
+}
+
 pub fn send_key_combo(combo: &str) -> Result<String, String> {
     use kuku_proto::ParsedKeyAction;
 
     let parsed = kuku_proto::parse_key_chord(combo, &[])
         .map_err(|e| format!("INVALID_ARGUMENT: {e}"))?;
 
+    let (_, own_uia) = own_process_uipi_profile();
     if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed)
         && !matches!(parsed, ParsedKeyAction::SystemMacro("sleep" | "hibernate"))
-        && (matches!(parsed, ParsedKeyAction::SystemMacro("ctrl_alt_del"))
-            || is_secure_desktop_active())
+        && (matches!(
+            parsed,
+            ParsedKeyAction::SystemMacro("ctrl_alt_del" | "mission_control" | "app_expose")
+        ) || is_secure_desktop_active()
+            || foreground_window_exceeds_own_uipi_cached()
+            || super::is_windows_uiaccess_task_switch_combo(own_uia, combo))
         && let Some(res) = crate::win_service::uac_bridge_send_key_combo(combo)
     {
         return res;

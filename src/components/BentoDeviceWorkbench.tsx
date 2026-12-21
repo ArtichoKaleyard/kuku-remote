@@ -1756,7 +1756,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                   defaultPort={endpointDefaultPort}
                   selectedAddr={preferredEndpoint}
                   isForceRelay={routeModeOverride === "force_relay"}
-                  align="start"
+                  align="end"
                   showAddCustom={Boolean(onUpdateHostEndpoints)}
                   onShowToast={onShowToast}
                   onAddCustomEndpoint={

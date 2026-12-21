@@ -5135,7 +5135,17 @@ impl KrpRemoteClient {
                             if udp_inactive_or_demoted
                                 && let Some(rtt_ms) = decode_ws_pong_rtt_ms(&payload, now_ms)
                             {
-                                client_reader.live_rtt_ms.store(rtt_ms, Ordering::Relaxed);
+                                let prev = client_reader.live_rtt_ms.load(Ordering::Relaxed);
+                                let smoothed = if prev == 0 {
+                                    rtt_ms
+                                } else if rtt_ms < prev {
+                                    (prev + rtt_ms) / 2
+                                } else {
+                                    (prev * 3 + rtt_ms) / 4
+                                };
+                                client_reader
+                                    .live_rtt_ms
+                                    .store(smoothed.max(1), Ordering::Relaxed);
                             }
                             continue;
                         }

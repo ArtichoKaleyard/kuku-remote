@@ -179,9 +179,13 @@ pub use preflight::{
 pub use relay_bundle::{
     RELAY_BUNDLE_AAD, RELAY_BUNDLE_ENC_PREFIX, RELAY_BUNDLE_PBKDF2_ITERATIONS,
     RELAY_BUNDLE_QUICK_PREFIX, RELAY_CODE_DECRYPT_FAILED_MSG, RELAY_CODE_PASSPHRASE_REQUIRED,
-    base64url_nopad_decode, base64url_nopad_encode, decode_relay_bundle_code,
-    encode_relay_bundle_code, load_relay_sync_passphrase, normalize_relay_connection_mode,
-    normalize_relay_link_mode, normalize_self_hosted_relay_node, save_relay_sync_passphrase,
+    SESSION_PREFS_DECRYPT_FAILED_MSG, SESSION_PREFS_ENC_AAD, SESSION_PREFS_ENC_PREFIX,
+    SESSION_PREFS_PASSPHRASE_REQUIRED, SESSION_PREFS_PASSPHRASE_TOO_SHORT,
+    base64url_nopad_decode, base64url_nopad_encode, clear_portable_ram_session_prefs_passphrase,
+    decode_relay_bundle_code, decrypt_session_prefs_bundle, encode_relay_bundle_code,
+    encrypt_session_prefs_bundle, load_relay_sync_passphrase, load_session_prefs_sync_passphrase,
+    normalize_relay_connection_mode, normalize_relay_link_mode, normalize_self_hosted_relay_node,
+    save_relay_sync_passphrase, save_session_prefs_sync_passphrase,
 };
 pub use server::{
     AuthBruteForceGuard, HostClipboardSnapshot, RemoteHostBackend,

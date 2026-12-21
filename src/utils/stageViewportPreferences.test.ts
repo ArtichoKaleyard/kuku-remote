@@ -732,6 +732,23 @@ void describe("stageViewportPreferences per-host & global stage display persiste
     });
     assert.deepEqual(
       resolveStreamQualityWire("auto", {
+        isLan: true,
+        dataSaver: false,
+        targetWidthPx: 1512,
+        targetHeightPx: 982,
+        stageViewportShortPx: 720,
+      }),
+      {
+        wirePreset: "auto",
+        maxHeightPx: null,
+      }
+    );
+    assert.deepEqual(resolveStreamQualityWire("auto", { isLan: true, dataSaver: true }), {
+      wirePreset: "auto",
+      maxHeightPx: 1080,
+    });
+    assert.deepEqual(
+      resolveStreamQualityWire("auto", {
         dataSaver: false,
         viewerPhysicalShortPx: 1440,
         viewerPhysicalLongPx: 2560,

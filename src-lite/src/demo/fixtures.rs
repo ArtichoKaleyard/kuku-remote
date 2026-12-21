@@ -406,6 +406,7 @@ pub fn demo_permissions() -> DesktopPermissionStatus {
         screen_capture_granted: true,
         input_control_granted: true,
         is_elevated: true,
+        service_bridge_ready: false,
         firewall_ready: true,
         virtual_display_ready: true,
         session_type: None,
