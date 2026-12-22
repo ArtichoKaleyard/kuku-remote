@@ -41,6 +41,7 @@ import {
   pasteTextSafe,
   persistRollbackFeedbackTicketReceipt,
   remoteApi,
+  tryWebKeyboardLockForFullscreen,
   triggerHapticSafe,
 } from "./api/remote";
 import { CrispFrameRenderer } from "./utils/crispCanvas";
@@ -55,6 +56,12 @@ import {
   type StageTransferProgressState,
 } from "./utils/stageTransferQueue";
 import { isHostOnLan } from "./utils/lanTransport";
+import {
+  canAutoLockSmartCursor,
+  SMART_AUTO_LOCK_DEBOUNCE_MS,
+  SMART_AUTO_LOCK_ESCAPE_COOLDOWN_MS,
+  SMART_AUTO_LOCK_HINT_CLEAR_MS,
+} from "./utils/smartAutoLockGuard";
 import {
   isRemoteHostOtaActive,
   isRemoteHostOtaDone,
@@ -325,6 +332,11 @@ import {
   type StageViewportMetrics,
   type StageViewportState,
 } from "./utils/stageViewportEngine";
+import {
+  nextSectionAfterHostCleared,
+  resolveReconnectCompletionAction,
+  shouldAutoExitOrphanStage,
+} from "./utils/stageReconnectGuard";
 import {
   AppLockSetupModal,
   DEFAULT_APP_LOCK_CONFIG,
@@ -1542,6 +1554,90 @@ export default function App() {
   const hostRelativeHintRef = useRef<boolean>(false);
   const smartAutoLockPausedRef = useRef<boolean>(false);
   const smartPendingGestureLockRef = useRef<boolean>(false);
+  const pointerInsideCanvasRef = useRef<boolean>(false);
+  const smartAutoLockTimerRef = useRef<number | null>(null);
+  const smartAutoLockClearTimerRef = useRef<number | null>(null);
+  const smartAutoLockCooldownUntilRef = useRef<number>(0);
+  const [winKeyHookBlockedInfo, setWinKeyHookBlockedInfo] = useState<{
+    blocked: boolean;
+    isElevated: boolean;
+  } | null>(null);
+  const [winKeyHookBannerDismissed, setWinKeyHookBannerDismissed] = useState(false);
+
+  const cancelSmartAutoLockTimers = useCallback(() => {
+    if (smartAutoLockTimerRef.current !== null) {
+      window.clearTimeout(smartAutoLockTimerRef.current);
+      smartAutoLockTimerRef.current = null;
+    }
+    if (smartAutoLockClearTimerRef.current !== null) {
+      window.clearTimeout(smartAutoLockClearTimerRef.current);
+      smartAutoLockClearTimerRef.current = null;
+    }
+  }, []);
+
+  const pauseSmartAutoLockWithCooldown = useCallback(() => {
+    smartAutoLockPausedRef.current = true;
+    smartPendingGestureLockRef.current = false;
+    smartAutoLockCooldownUntilRef.current =
+      performance.now() + SMART_AUTO_LOCK_ESCAPE_COOLDOWN_MS;
+    if (smartAutoLockTimerRef.current !== null) {
+      window.clearTimeout(smartAutoLockTimerRef.current);
+      smartAutoLockTimerRef.current = null;
+    }
+  }, []);
+
+  const hasStageOpenOverlay = useCallback((): boolean => {
+    if (typeof document === "undefined") return false;
+    return Boolean(
+      document.querySelector(
+        '.kr-pro-popover, .kr-modal-backdrop, .kr-pro-dropdown, .kr-kuku-sheet, [role="dialog"], [aria-modal="true"], [role="menu"], [role="listbox"]'
+      )
+    );
+  }, []);
+
+  const isLocalWindowsDesktopClient =
+    !isMobileClient() &&
+    (flavorInfo?.os_platform === "windows" ||
+      desktopPermissions?.platform === "windows" ||
+      (typeof navigator !== "undefined" &&
+        /win/i.test(`${navigator.platform || ""} ${navigator.userAgent || ""}`)));
+
+  useEffect(() => {
+    if (!isLocalWindowsDesktopClient || !isTauriRuntime()) {
+      return;
+    }
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<{
+      blocked?: boolean;
+      isElevated?: boolean;
+      cbCount?: number;
+      fgCbCount?: number;
+    }>("native-system-key-hook-status", (event) => {
+      const payload = event.payload;
+      if (!payload) return;
+      if (payload.blocked === true) {
+        setWinKeyHookBlockedInfo({
+          blocked: true,
+          isElevated: Boolean(payload.isElevated),
+        });
+      } else if (payload.blocked === false) {
+        setWinKeyHookBlockedInfo(null);
+      }
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [isLocalWindowsDesktopClient]);
   const [desktopRelativeSpeed, setDesktopRelativeSpeed] = useState<number>(() => {
     if (typeof window === "undefined") return 1.0;
     try {
@@ -1676,6 +1772,7 @@ export default function App() {
   const pendingNicUpgradeRef = useRef<boolean>(false);
   const [silentUpgradeEpoch, setSilentUpgradeEpoch] = useState<number>(0);
   const stageReconnectingBusyRef = useRef<boolean>(false);
+  const stageReconnectPendingRerunRef = useRef<boolean>(false);
   const [gamepadConnected, setGamepadConnected] = useState(false);
 
   const [discovered, setDiscovered] = useState<DiscoveredPeer[]>([]);
@@ -1803,6 +1900,7 @@ export default function App() {
   const canvasWebglRemountStreakRef = useRef<number>(0);
   const lastCanvasRemountAtRef = useRef<number>(0);
   const lastSeqRef = useRef<number>(0);
+  const lastRxH264SeqRef = useRef<number>(0);
   const latestBackendFrameSeqRef = useRef<number>(0);
   const checkWedgedFrameWsRef = useRef<(() => void) | null>(null);
   const zeroFrameRelayFailoverHostRef = useRef<{
@@ -2895,6 +2993,15 @@ export default function App() {
       setHasPendingReconnect(pendingReconnectRef.current.size > 0);
       setRetainedStage((prev) => (prev?.host.host_id === cancelHostId ? null : prev));
       setStageReconnectStatus(null);
+      if (
+        windowView.kind === "main" &&
+        !cur?.livePending &&
+        (selectedHostIdRef.current === cancelHostId ||
+          activeHostIdRef.current === cancelHostId ||
+          retainedStageLatestRef.current?.host.host_id === cancelHostId)
+      ) {
+        setActiveSection((sec) => nextSectionAfterHostCleared(sec));
+      }
     }
     if (cur?.livePending) {
       void remoteApi.cancelPendingConnectAuth({
@@ -3438,6 +3545,7 @@ export default function App() {
       setStageReconnectStatus(null);
       setSelectedHostId(null);
       setSelectedTargetId(null);
+      setActiveSection((sec) => nextSectionAfterHostCleared(sec));
       void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
       showToast(
         ev.payload?.by === "local_user"
@@ -3601,7 +3709,9 @@ export default function App() {
       agentHostStatus.listening ||
       !agentHostStatus.hosting_remembered ||
       agentHostStatus.remember_hosting_state === false ||
-      (agentHostStatus.mobile_self_account_only !== false && !account?.signed_in)
+      (agentHostStatus.mobile_self_account_only !== false &&
+        !account?.signed_in &&
+        !agentHostStatus.mobile_antifraud_acked)
     ) {
       return;
     }
@@ -3631,6 +3741,7 @@ export default function App() {
     agentHostStatus?.screen_capture_granted,
     agentHostStatus?.input_control_granted,
     agentHostStatus?.mobile_self_account_only,
+    agentHostStatus?.mobile_antifraud_acked,
     account?.signed_in,
     isNativeMobilePlatform,
     windowView.kind,
@@ -3876,8 +3987,13 @@ export default function App() {
       setHasPendingReconnect(pendingReconnectRef.current.size > 0);
       setHosts((prev) => prev.filter((h) => h.host_id !== hid));
       setHostSessionScopes((prev) => removeHostSessionScope(prev, hid));
-      if (cur.windowView.kind === "main" && selectedHostIdRef.current === hid) {
-        setActiveSection((sec) => (sec === "terminal" ? "devices" : sec));
+      if (
+        cur.windowView.kind === "main" &&
+        (selectedHostIdRef.current === hid ||
+          activeHostIdRef.current === hid ||
+          retainedStageLatestRef.current?.host.host_id === hid)
+      ) {
+        setActiveSection((sec) => nextSectionAfterHostCleared(sec));
       }
       setRetainedStage((prev) => (prev?.host.host_id === hid ? null : prev));
       setStageReconnectStatus(null);
@@ -3924,8 +4040,13 @@ export default function App() {
       setHasPendingReconnect(pendingReconnectRef.current.size > 0);
       setHosts((prev) => prev.filter((h) => h.host_id !== hid));
       setHostSessionScopes((prev) => removeHostSessionScope(prev, hid));
-      if (cur.windowView.kind === "main" && selectedHostIdRef.current === hid) {
-        setActiveSection((sec) => (sec === "terminal" ? "devices" : sec));
+      if (
+        cur.windowView.kind === "main" &&
+        (selectedHostIdRef.current === hid ||
+          activeHostIdRef.current === hid ||
+          retainedStageLatestRef.current?.host.host_id === hid)
+      ) {
+        setActiveSection((sec) => nextSectionAfterHostCleared(sec));
       }
       setRetainedStage((prev) => (prev?.host.host_id === hid ? null : prev));
       setStageReconnectStatus(null);
@@ -4392,7 +4513,7 @@ export default function App() {
         } else if (dest === "window") {
           if (chosen.resolution[0] === 0 && chosen.capabilities.media.codecs.length === 0) {
             showToast(t("bento.desktopDisplayUnavailableToast"));
-            setActiveSection((cur) => (cur === "terminal" ? "devices" : cur));
+            setActiveSection((cur) => nextSectionAfterHostCleared(cur));
           } else if (isNativeMobilePlatform()) {
             setActiveSection("stage");
           } else {
@@ -5715,7 +5836,10 @@ export default function App() {
     }
 
     const runReconnectLoop = async () => {
-      if (stageReconnectingBusyRef.current) return;
+      if (stageReconnectingBusyRef.current) {
+        stageReconnectPendingRerunRef.current = true;
+        return;
+      }
       stageReconnectingBusyRef.current = true;
       try {
       const snap = retainedStageLatestRef.current;
@@ -5804,11 +5928,87 @@ export default function App() {
           };
 
           // Fast path for LAN / direct IP hosts (silent Core OTA restart or Windows login handoff):
-          // Probe known `IP:port` first (<20ms on LAN) only on the initial 2 attempts so dead LAN IPs
-          // never stall attempts 3..15 instead of falling back to fresh LAN scan + Cloud/Private peers.
+          // When `!lanOnlyMode` and a cached `meshNode` already exists on attempt 1, skip the
+          // serial `connectRemoteHost(targetHost.addr)` probe and race straight into
+          // `smartConnectMeshNode` (LAN TCP t=0 + 150ms LAN UDP + beacon + WAN in parallel)
+          // without blocking on `scanLanHosts` or `listCloudMeshNodes`.
+          // Keep `connectRemoteHost(targetHost.addr)` on attempt 1 when `lanOnlyMode` is active
+          // or no `meshNode` is cached, and on attempt 2 as a fallback probe.
           const forceRelayForHost = isForceRelayEnforcedForHost(hostId);
           const routeOverride = resolveDeviceRouteModeOverrideForConnect(hostId);
-          if (
+          const lanOnlyMode = Boolean(agentHostStatusRef.current?.lan_only_mode);
+          const targetPeerCode =
+            bookmarksLatestRef.current
+              .find((b) => b.host_id === hostId || (targetHost.addr && b.addr === targetHost.addr))
+              ?.peer_code?.trim() || "";
+          const findCachedMeshNode = (): MeshNodeSummary | undefined =>
+            cloudNodesLatestRef.current.find(
+              (n) =>
+                n.device_id === hostId ||
+                (Boolean(targetPeerCode) && n.device_id === targetPeerCode)
+            );
+          const cachedMeshNode = findCachedMeshNode();
+          const refreshCloudNodesInBackground = () => {
+            if (!accountLatestRef.current?.signed_in || !accountLatestRef.current?.cloud_url) {
+              return;
+            }
+            void remoteApi
+              .listCloudMeshNodes()
+              .then((nodes) => {
+                if (!cancelled && accountLatestRef.current?.signed_in) {
+                  applyCloudNodeSources({ official: nodes });
+                }
+              })
+              .catch(() => {});
+          };
+          const fetchCloudMeshNodesBounded = async (
+            timeoutMs: number
+          ): Promise<MeshNodeSummary[] | null> => {
+            let timer: number | undefined;
+            try {
+              return await Promise.race([
+                remoteApi.listCloudMeshNodes().catch(() => null),
+                new Promise<null>((resolve) => {
+                  timer = window.setTimeout(() => resolve(null), timeoutMs);
+                }),
+              ]);
+            } finally {
+              if (timer !== undefined) {
+                window.clearTimeout(timer);
+              }
+            }
+          };
+          const useDirectMeshAttempt1 =
+            attempt === 1 && !lanOnlyMode && Boolean(cachedMeshNode);
+          if (useDirectMeshAttempt1 && cachedMeshNode) {
+            refreshCloudNodesInBackground();
+            reconnectedView = await remoteApi
+              .smartConnectMeshNode(
+                cachedMeshNode,
+                savedPin,
+                selectedSelfHostedLatestRef.current || null,
+                selectedOfficialLatestRef.current || null,
+                true,
+                true,
+                false,
+                routeOverride
+              )
+              .catch(checkHostRejected);
+            const postDirectMeshAction = resolveReconnectCompletionAction({
+              cancelled,
+              manuallyDisconnected: manualDisconnectIdsRef.current.has(hostId),
+              reconnectedConnected: Boolean(reconnectedView?.connected),
+            });
+            if (postDirectMeshAction === "disconnect_stale") {
+              if (reconnectedView) {
+                void remoteApi.disconnectRemoteHost(reconnectedView.host_id).catch(() => {});
+              }
+              return;
+            }
+            if (postDirectMeshAction === "abort_retry") {
+              return;
+            }
+          } else if (
             !forceRelayForHost &&
             attempt <= 2 &&
             targetHost.addr &&
@@ -5819,21 +6019,37 @@ export default function App() {
             reconnectedView = await remoteApi
               .connectRemoteHost(targetHost.addr, savedPin, false, true)
               .catch(checkHostRejected);
-            if (cancelled || manualDisconnectIdsRef.current.has(hostId)) {
+            const postDirectAction = resolveReconnectCompletionAction({
+              cancelled,
+              manuallyDisconnected: manualDisconnectIdsRef.current.has(hostId),
+              reconnectedConnected: Boolean(reconnectedView?.connected),
+            });
+            if (postDirectAction === "disconnect_stale") {
               if (reconnectedView) {
                 void remoteApi.disconnectRemoteHost(reconnectedView.host_id).catch(() => {});
               }
               return;
             }
+            if (postDirectAction === "abort_retry") {
+              return;
+            }
           }
 
-          if (!reconnectedView && !kickedOrPausedByHost) {
+          if (!reconnectedView && !kickedOrPausedByHost && !useDirectMeshAttempt1) {
+            const canRefreshCloud =
+              Boolean(accountLatestRef.current?.signed_in) &&
+              Boolean(accountLatestRef.current?.cloud_url);
+            const shouldBackgroundCloudRefresh =
+              canRefreshCloud && attempt === 1 && Boolean(cachedMeshNode);
+            if (shouldBackgroundCloudRefresh) {
+              refreshCloudNodesInBackground();
+            }
             const [lanPeers, freshOfficial] = await Promise.all([
               forceRelayForHost
                 ? Promise.resolve([] as DiscoveredPeer[])
                 : remoteApi.scanLanHosts(350).catch(() => [] as DiscoveredPeer[]),
-              accountLatestRef.current?.signed_in && accountLatestRef.current?.cloud_url
-                ? remoteApi.listCloudMeshNodes().catch(() => null)
+              canRefreshCloud && !shouldBackgroundCloudRefresh
+                ? fetchCloudMeshNodesBounded(500)
                 : Promise.resolve(null),
             ]);
             if (cancelled || manualDisconnectIdsRef.current.has(hostId)) return;
@@ -5850,18 +6066,29 @@ export default function App() {
               reconnectedView = await remoteApi
                 .connectRemoteHost(lanHit.addr, savedPin, false, true)
                 .catch(checkHostRejected);
-              if (cancelled || manualDisconnectIdsRef.current.has(hostId)) {
+              const postLanAction = resolveReconnectCompletionAction({
+                cancelled,
+                manuallyDisconnected: manualDisconnectIdsRef.current.has(hostId),
+                reconnectedConnected: Boolean(reconnectedView?.connected),
+              });
+              if (postLanAction === "disconnect_stale") {
                 if (reconnectedView) {
                   void remoteApi.disconnectRemoteHost(reconnectedView.host_id).catch(() => {});
                 }
+                return;
+              }
+              if (postLanAction === "abort_retry") {
                 return;
               }
             }
 
             if (!reconnectedView && !kickedOrPausedByHost) {
               const meshNode =
-                freshMeshNodes.find((n) => n.device_id === hostId) ??
-                cloudNodesLatestRef.current.find((n) => n.device_id === hostId);
+                freshMeshNodes.find(
+                  (n) =>
+                    n.device_id === hostId ||
+                    (Boolean(targetPeerCode) && n.device_id === targetPeerCode)
+                ) ?? findCachedMeshNode();
               const rebootGraceActive =
                 (rebootExpectedUntilRef.current.get(hostId) ?? 0) > Date.now();
               const cloudConfirmsOffline = Boolean(
@@ -5901,10 +6128,18 @@ export default function App() {
                     routeOverride
                   )
                   .catch(checkHostRejected);
-                if (cancelled || manualDisconnectIdsRef.current.has(hostId)) {
+                const postMeshAction = resolveReconnectCompletionAction({
+                  cancelled,
+                  manuallyDisconnected: manualDisconnectIdsRef.current.has(hostId),
+                  reconnectedConnected: Boolean(reconnectedView?.connected),
+                });
+                if (postMeshAction === "disconnect_stale") {
                   if (reconnectedView) {
                     void remoteApi.disconnectRemoteHost(reconnectedView.host_id).catch(() => {});
                   }
+                  return;
+                }
+                if (postMeshAction === "abort_retry") {
                   return;
                 }
               }
@@ -5952,10 +6187,18 @@ export default function App() {
           }
 
           if (reconnectedView && reconnectedView.connected) {
+            if (manualDisconnectIdsRef.current.has(hostId)) {
+              void remoteApi.disconnectRemoteHost(reconnectedView.host_id).catch(() => {});
+              return;
+            }
             pendingReconnectRef.current.delete(hostId);
             setHasPendingReconnect(pendingReconnectRef.current.size > 0);
             await refreshHosts();
-            if (!cancelled) {
+            const stillInStageForHost =
+              !manualDisconnectIdsRef.current.has(hostId) &&
+              stageContextActiveRef.current &&
+              retainedStageLatestRef.current?.host.host_id === hostId;
+            if (!cancelled || stillInStageForHost) {
               setSelectedHostId(reconnectedView.host_id);
               const nextTarget =
                 reconnectedView.targets.find((tg) => tg.id === targetId) ??
@@ -6005,6 +6248,19 @@ export default function App() {
       }
       } finally {
         stageReconnectingBusyRef.current = false;
+        if (stageReconnectPendingRerunRef.current) {
+          stageReconnectPendingRerunRef.current = false;
+          const pendingStage = retainedStageLatestRef.current;
+          const pendingHostId = pendingStage?.host.host_id ?? null;
+          if (
+            stageContextActiveRef.current &&
+            pendingHostId &&
+            !manualDisconnectIdsRef.current.has(pendingHostId) &&
+            !hostsLatestRef.current.some((h) => h.host_id === pendingHostId && h.connected)
+          ) {
+            setStageReconnectTrigger((n) => n + 1);
+          }
+        }
       }
     };
 
@@ -6017,6 +6273,32 @@ export default function App() {
     retainedHostIdForReconnect,
     stageReconnectTrigger,
     refreshHosts,
+  ]);
+
+  // Belt-and-suspenders guard: main window must never stay stranded on the empty `"stage"` card
+  // when there is no active host/target, pending connect, or handoff hold.
+  useEffect(() => {
+    if (
+      shouldAutoExitOrphanStage({
+        isMainWindow: windowView.kind === "main",
+        isStandalone: Boolean(standaloneReq),
+        activeSection,
+        hasActiveHost: Boolean(activeHost),
+        hasActiveTarget: Boolean(activeTarget),
+        hasPendingStageConnect: Boolean(pendingStageConnect),
+        hasHandoffHold: Boolean(handoffHoldState),
+      })
+    ) {
+      setActiveSection("devices");
+    }
+  }, [
+    windowView.kind,
+    standaloneReq,
+    activeSection,
+    activeHost,
+    activeTarget,
+    pendingStageConnect,
+    handoffHoldState,
   ]);
 
   const activeHostId = activeHost?.host_id ?? null;
@@ -8258,6 +8540,14 @@ export default function App() {
         activeTarget.capabilities.node_kind === "harmony_os_desktop" ||
         activeTarget.capabilities.node_kind === "linux_server")
   );
+  const supportsDesktopMultitouch =
+    activeIsDesktop && (activeTarget?.capabilities.input.multitouch_slots ?? 0) > 0;
+  const effectiveDesktopTouchMode: DesktopTouchMode =
+    desktopTouchMode === "multitouch" && !supportsDesktopMultitouch
+      ? "touch"
+      : desktopTouchMode;
+  const effectiveDesktopTouchModeRef = useRef<DesktopTouchMode>(effectiveDesktopTouchMode);
+  effectiveDesktopTouchModeRef.current = effectiveDesktopTouchMode;
 
   const exitRelativeMouseLock = useCallback(
     (hostIdOverride?: string | null, targetIdOverride?: string | null) => {
@@ -8385,13 +8675,37 @@ export default function App() {
       hostRelativeHintRef.current = false;
       smartAutoLockPausedRef.current = false;
       smartPendingGestureLockRef.current = false;
+      smartAutoLockCooldownUntilRef.current = 0;
+      cancelSmartAutoLockTimers();
     }
     if (viewOnlyMode || !activeHostConnected || !stageContextActive) {
       if (relativeMouseLockedRef.current || nativePointerLockActiveRef.current) {
         exitRelativeMouseLock();
       }
     }
-  }, [viewOnlyMode, activeHostConnected, stageContextActive, exitRelativeMouseLock]);
+  }, [viewOnlyMode, activeHostConnected, stageContextActive, exitRelativeMouseLock, cancelSmartAutoLockTimers]);
+
+  useEffect(() => {
+    if (!stageContextActive) {
+      pointerInsideCanvasRef.current = false;
+      return;
+    }
+    const el = stageWrapRef.current;
+    if (!el) return;
+    const onEnter = () => {
+      pointerInsideCanvasRef.current = true;
+    };
+    const onLeave = () => {
+      pointerInsideCanvasRef.current = false;
+    };
+    el.addEventListener("pointerenter", onEnter);
+    el.addEventListener("pointerleave", onLeave);
+    return () => {
+      el.removeEventListener("pointerenter", onEnter);
+      el.removeEventListener("pointerleave", onLeave);
+      pointerInsideCanvasRef.current = false;
+    };
+  }, [stageContextActive, activeHostId, activeTargetId]);
 
   useEffect(() => {
     const prevHostId = activeHostId;
@@ -8400,12 +8714,14 @@ export default function App() {
       hostRelativeHintRef.current = false;
       smartAutoLockPausedRef.current = false;
       smartPendingGestureLockRef.current = false;
+      smartAutoLockCooldownUntilRef.current = 0;
+      cancelSmartAutoLockTimers();
       exitRelativeMouseLock(prevHostId, prevTargetId);
       if (prevHostId && prevTargetId) {
         void remoteApi.releaseRemoteModifiers(prevHostId, prevTargetId).catch(() => {});
       }
     };
-  }, [activeHostId, activeTargetId, exitRelativeMouseLock]);
+  }, [activeHostId, activeTargetId, exitRelativeMouseLock, cancelSmartAutoLockTimers]);
 
   // General HID keyboard dispatch when viewing a remote screen without an active game keymap HUD.
   // For Windows/macOS desktop targets, forward full USB HID Page 0x07 keyboard + modifier state.
@@ -8667,7 +8983,7 @@ export default function App() {
         case "exitStage": {
           releaseAllHeldKeys(true);
           if (desktopCursorModeRef.current === "smart") {
-            smartAutoLockPausedRef.current = true;
+            pauseSmartAutoLockWithCooldown();
           }
           exitRelativeMouseLock(hostNow.host_id, targetNow.id);
           setForceExitFullscreenNonce((n) => n + 1);
@@ -8788,7 +9104,7 @@ export default function App() {
           e.stopPropagation();
           releaseAllHeldKeys(true);
           if (desktopCursorModeRef.current === "smart") {
-            smartAutoLockPausedRef.current = true;
+            pauseSmartAutoLockWithCooldown();
           }
           exitRelativeMouseLock(hostNow.host_id, targetNow.id);
           showStageHudToast(tNow("stage.hudMouseUnlocked"), 650);
@@ -8799,7 +9115,7 @@ export default function App() {
           e.stopPropagation();
           releaseAllHeldKeys(true);
           if (desktopCursorModeRef.current === "smart") {
-            smartAutoLockPausedRef.current = true;
+            pauseSmartAutoLockWithCooldown();
           }
           exitRelativeMouseLock(hostNow.host_id, targetNow.id);
           revealStageToolbarTemporarily(3200);
@@ -8811,7 +9127,7 @@ export default function App() {
           e.stopPropagation();
           releaseAllHeldKeys(true);
           if (desktopCursorModeRef.current === "smart") {
-            smartAutoLockPausedRef.current = true;
+            pauseSmartAutoLockWithCooldown();
           }
           exitRelativeMouseLock(hostNow.host_id, targetNow.id);
           setForceExitFullscreenNonce((n) => n + 1);
@@ -9265,7 +9581,7 @@ export default function App() {
       releaseAllHeldKeys();
       if (relativeMouseLockedRef.current || nativePointerLockActiveRef.current) {
         if (desktopCursorModeRef.current === "smart") {
-          smartAutoLockPausedRef.current = true;
+          pauseSmartAutoLockWithCooldown();
         }
         exitRelativeMouseLock(activeHostId, activeTargetId);
       }
@@ -10180,6 +10496,9 @@ export default function App() {
       }, 160);
     };
     const onFullscreenChangedForGrab = () => {
+      if (typeof document !== "undefined" && !document.fullscreenElement) {
+        void tryWebKeyboardLockForFullscreen(false);
+      }
       refreshSystemKeyHookAfterFullscreen();
     };
     const onResizeForGrab = () => {
@@ -10192,6 +10511,9 @@ export default function App() {
         void remoteApi
           .getWindowFullscreen()
           .then((fs) => {
+            if (!fs) {
+              void tryWebKeyboardLockForFullscreen(false);
+            }
             if (lastKnownFullscreen !== null && lastKnownFullscreen !== fs) {
               lastKnownFullscreen = fs;
               refreshSystemKeyHookAfterFullscreen();
@@ -10590,6 +10912,7 @@ export default function App() {
     prevStreamHostIdRef.current = activeHostId;
 
     lastSeqRef.current = 0;
+    lastRxH264SeqRef.current = 0;
     latestBackendFrameSeqRef.current = 0;
     activePointersRef.current.clear();
     if (switchedHost) {
@@ -10840,7 +11163,6 @@ export default function App() {
         cancelled ||
         hasFirstFrameRef.current ||
         renderedFramesInSessionRef.current > 0 ||
-        lastSeqRef.current > 0 ||
         nowPerf - startedAt < 5500
       ) {
         return false;
@@ -11808,27 +12130,43 @@ export default function App() {
           const nextRelativeHint = (u8[4] & 0x80) !== 0;
           if (nextRelativeHint !== hostRelativeHintRef.current) {
             hostRelativeHintRef.current = nextRelativeHint;
-            if (!nextRelativeHint) {
-              smartAutoLockPausedRef.current = false;
-              smartPendingGestureLockRef.current = false;
-            }
-            const curTarget = activeTargetObjRef.current;
-            const isDesktopTargetNow = Boolean(
-              curTarget &&
-                (curTarget.capabilities.desktop ||
-                  curTarget.capabilities.node_kind === "windows_desktop" ||
-                  curTarget.capabilities.node_kind === "mac_os_desktop" ||
-                  curTarget.capabilities.node_kind === "linux_desktop")
-            );
-            if (
-              !isMobileClient() &&
-              desktopCursorModeRef.current === "smart" &&
-              isDesktopTargetNow &&
-              !viewOnlyModeRef.current &&
-              (typeof document === "undefined" || document.hasFocus()) &&
-              !smartAutoLockPausedRef.current
-            ) {
-              if (nextRelativeHint) {
+            if (nextRelativeHint) {
+              if (smartAutoLockClearTimerRef.current !== null) {
+                window.clearTimeout(smartAutoLockClearTimerRef.current);
+                smartAutoLockClearTimerRef.current = null;
+              }
+              if (smartAutoLockTimerRef.current !== null) {
+                window.clearTimeout(smartAutoLockTimerRef.current);
+                smartAutoLockTimerRef.current = null;
+              }
+              smartAutoLockTimerRef.current = window.setTimeout(() => {
+                smartAutoLockTimerRef.current = null;
+                if (!hostRelativeHintRef.current || relativeMouseLockedRef.current) {
+                  return;
+                }
+                const curTargetNow = activeTargetObjRef.current;
+                const isDesktopTargetNow = Boolean(
+                  curTargetNow &&
+                    (curTargetNow.capabilities.desktop ||
+                      curTargetNow.capabilities.node_kind === "windows_desktop" ||
+                      curTargetNow.capabilities.node_kind === "mac_os_desktop" ||
+                      curTargetNow.capabilities.node_kind === "linux_desktop")
+                );
+                const allowed = canAutoLockSmartCursor({
+                  isMobile: isMobileClient(),
+                  desktopCursorMode: desktopCursorModeRef.current,
+                  isDesktopTarget: isDesktopTargetNow,
+                  viewOnly: viewOnlyModeRef.current,
+                  hasFocus: typeof document === "undefined" || document.hasFocus(),
+                  pointerInsideCanvas: pointerInsideCanvasRef.current,
+                  hasOpenOverlay: hasStageOpenOverlay(),
+                  paused: smartAutoLockPausedRef.current,
+                  nowMs: performance.now(),
+                  cooldownUntilMs: smartAutoLockCooldownUntilRef.current,
+                });
+                if (!allowed) {
+                  return;
+                }
                 const hasUserActivation =
                   isLocalMacClient() ||
                   (typeof navigator !== "undefined" &&
@@ -11841,13 +12179,46 @@ export default function App() {
                     ));
                 if (hasUserActivation) {
                   smartPendingGestureLockRef.current = false;
-                  void enterRelativeMouseLockRef.current();
-                  showToast(tFuncRef.current("stage.smartCursorAutoLockedToast"));
+                  void enterRelativeMouseLockRef.current().then(() => {
+                    if (relativeMouseLockedRef.current) {
+                      showToast(tFuncRef.current("stage.smartCursorAutoLockedToast"));
+                    }
+                  });
                 } else {
                   smartPendingGestureLockRef.current = true;
                 }
-              } else {
-                smartPendingGestureLockRef.current = false;
+              }, SMART_AUTO_LOCK_DEBOUNCE_MS);
+            } else {
+              if (smartAutoLockTimerRef.current !== null) {
+                window.clearTimeout(smartAutoLockTimerRef.current);
+                smartAutoLockTimerRef.current = null;
+              }
+              smartPendingGestureLockRef.current = false;
+              if (smartAutoLockClearTimerRef.current !== null) {
+                window.clearTimeout(smartAutoLockClearTimerRef.current);
+              }
+              smartAutoLockClearTimerRef.current = window.setTimeout(() => {
+                smartAutoLockClearTimerRef.current = null;
+                if (!hostRelativeHintRef.current) {
+                  smartAutoLockPausedRef.current = false;
+                }
+              }, SMART_AUTO_LOCK_HINT_CLEAR_MS);
+              const curTargetNow = activeTargetObjRef.current;
+              const isDesktopTargetNow = Boolean(
+                curTargetNow &&
+                  (curTargetNow.capabilities.desktop ||
+                    curTargetNow.capabilities.node_kind === "windows_desktop" ||
+                    curTargetNow.capabilities.node_kind === "mac_os_desktop" ||
+                    curTargetNow.capabilities.node_kind === "linux_desktop")
+              );
+              if (
+                !isMobileClient() &&
+                desktopCursorModeRef.current === "smart" &&
+                isDesktopTargetNow &&
+                !viewOnlyModeRef.current &&
+                (typeof document === "undefined" || document.hasFocus()) &&
+                !smartAutoLockPausedRef.current
+              ) {
                 exitRelativeMouseLockRef.current();
               }
             }
@@ -11931,8 +12302,11 @@ export default function App() {
         if (support && !h264RuntimeFailedRef.current) {
           lastVideoPacketAt = nowPerf;
           const h264Seq = dv.getUint32(12, true);
-          if (h264Seq > lastSeqRef.current || (h264Seq <= 4 && lastSeqRef.current > 16)) {
-            lastSeqRef.current = h264Seq;
+          if (
+            h264Seq > lastRxH264SeqRef.current ||
+            (h264Seq <= 4 && lastRxH264SeqRef.current > 16)
+          ) {
+            lastRxH264SeqRef.current = h264Seq;
           }
           ensureH264Decoder(support).decodePacket(buf);
         } else if (codecProbePending && !h264RuntimeFailedRef.current) {
@@ -12281,11 +12655,15 @@ export default function App() {
                 subscribedHostInWindowRef.current = activeHostId;
                 activeStreamTargetIdInSessionRef.current = curTid;
                 lastSeqRef.current = 0;
+                lastRxH264SeqRef.current = 0;
                 wsLaggingSinceMs = 0;
                 lastWsBinaryAtMs = 0;
                 if (wsLaggingCheckTimer !== null) {
                   window.clearTimeout(wsLaggingCheckTimer);
                   wsLaggingCheckTimer = null;
+                }
+                if (recentPacketsWithoutRender && h264Decoder?.forceStepDownOnExternalStall()) {
+                  return;
                 }
                 h264Decoder?.resetForResubscribe();
                 void remoteApi
@@ -12428,6 +12806,7 @@ export default function App() {
         subscribedHostInWindowRef.current = activeHostId;
         activeStreamTargetIdInSessionRef.current = curTid;
         lastSeqRef.current = 0;
+        lastRxH264SeqRef.current = 0;
         h264Decoder?.resetForResubscribe();
         void remoteApi
           .subscribeRemoteStream(
@@ -12690,6 +13069,19 @@ export default function App() {
   // Keep delayed presses scoped to the old host even during a hot monitor switch.
   const resetMobileMouse = useCallback((hostId?: string | null) => {
     gestures.cancel();
+    if (activePointersRef.current.size > 0) {
+      if (hostId) {
+        const releaseSlots = Array.from(activePointersRef.current.values()).map((p) => ({
+          slot: p.slot,
+          tracking_id: -1,
+          x: p.x,
+          y: p.y,
+          pressure: 0,
+        }));
+        void remoteApi.sendRemoteMultitouch(hostId, releaseSlots, true);
+      }
+      activePointersRef.current.clear();
+    }
     for (const bit of [1, 2, 8]) {
       if ((heldEdgeModifiersRef.current & bit) && hostId) {
         heldEdgeModifiersRef.current &= ~bit;
@@ -12727,8 +13119,8 @@ export default function App() {
       cancel();
     };
   }, [activeHostId, activeTargetId, activeIsDesktop, activeSection, viewOnlyMode, desktopTouchMode,
-    activeHostConnected, activeTargetStatus, cssRotated90, miniPipOpen, streamShouldRun,
-    hasFirstFrame, streamReconnectNonce, resetMobileMouse]);
+    effectiveDesktopTouchMode, activeHostConnected, activeTargetStatus, cssRotated90, miniPipOpen,
+    streamShouldRun, hasFirstFrame, streamReconnectNonce, resetMobileMouse]);
 
   const handleCanvasPointer = useCallback(
     (
@@ -12737,6 +13129,9 @@ export default function App() {
     ) => {
       if (phase === "down") {
         blurFocusedStageControlElement();
+      }
+      if (phase === "down" || phase === "move") {
+        pointerInsideCanvasRef.current = true;
       }
       const canvas = canvasRef.current;
       if (!canvas || !activeHost || !activeTarget) {
@@ -12887,11 +13282,84 @@ export default function App() {
         }
 
         if (e.pointerType === "touch" && !isExternalTrackpadTouchClick) {
+          const curDesktopTouchMode = effectiveDesktopTouchModeRef.current;
+          if (curDesktopTouchMode === "multitouch") {
+            if (viewOnlyModeRef.current) return;
+            if (phase === "down") {
+              if (!activeHost.connected || !hasFirstFrame) return;
+              if (rawNx < -0.02 || rawNx > 1.02 || rawNy < -0.02 || rawNy > 1.02) {
+                return;
+              }
+              promoteHybridMetaForPointerRef.current?.();
+              capturePointerSafe(e.currentTarget, e.pointerId);
+            }
+            const maxSlots = Math.max(
+              1,
+              Math.min(10, activeTarget.capabilities.input.multitouch_slots || 10)
+            );
+            const x = Math.round(nx * 65535);
+            const y = Math.round(ny * 65535);
+            const map = activePointersRef.current;
+            const isCancel =
+              e.type === "pointercancel" || e.type === "lostpointercapture";
+            if (phase === "down") {
+              const stale = map.get(e.pointerId);
+              if (stale) {
+                void remoteApi.sendRemoteMultitouch(
+                  activeHost.host_id,
+                  [
+                    {
+                      slot: stale.slot,
+                      tracking_id: -1,
+                      x: stale.x,
+                      y: stale.y,
+                      pressure: 0,
+                    },
+                  ],
+                  true
+                );
+                map.delete(e.pointerId);
+              }
+              let slot = 0;
+              const used = new Set(Array.from(map.values()).map((p) => p.slot));
+              while (used.has(slot) && slot < maxSlots) slot++;
+              if (slot >= maxSlots) return;
+              const trackingId = nextTrackingIdRef.current++;
+              map.set(e.pointerId, { slot, trackingId, x, y });
+            } else if (phase === "move") {
+              const entry = map.get(e.pointerId);
+              if (!entry) return;
+              if (entry.x === x && entry.y === y) return;
+              entry.x = x;
+              entry.y = y;
+            } else if (phase === "up") {
+              if (!map.has(e.pointerId)) return;
+            }
+            const slots = Array.from(map.entries()).map(([pid, p]) => {
+              const lifting = (phase === "up" || isCancel) && pid === e.pointerId;
+              return {
+                slot: p.slot,
+                tracking_id: lifting ? -1 : p.trackingId,
+                x: lifting ? (isCancel ? p.x : x) : p.x,
+                y: lifting ? (isCancel ? p.y : y) : p.y,
+                pressure: lifting ? 0 : 1000,
+              };
+            });
+            if (phase === "up" || isCancel) {
+              map.delete(e.pointerId);
+            }
+            if (slots.length > 0) {
+              void remoteApi.sendRemoteMultitouch(activeHost.host_id, slots, true);
+            }
+            return;
+          }
+          const gestureTouchMode: "trackpad" | "touch" =
+            curDesktopTouchMode === "trackpad" ? "trackpad" : "touch";
           if (phase === "down") {
             if (!activeHost.connected || !hasFirstFrame) return;
             capturePointerSafe(e.currentTarget, e.pointerId);
             if (!viewOnlyModeRef.current) promoteHybridMetaForPointerRef.current?.();
-            if (desktopTouchMode === "trackpad" && !virtualCursorRef.current.visible) {
+            if (gestureTouchMode === "trackpad" && !virtualCursorRef.current.visible) {
               const current = virtualCursorRef.current;
               updateVirtualCursor(current.x, current.y, true, Boolean(heldFloatingButtonsRef.current));
             }
@@ -12932,7 +13400,7 @@ export default function App() {
             mouseInsetsRef.current = readMouseInsets(wrapEl);
           }
           const surface: MouseSurface = {
-            mode: desktopTouchMode,
+            mode: gestureTouchMode,
             longPressAction: stageShortcutPrefs.mobileLongPressAction,
             mainButton: rightClickModeHeldRef.current ? 2 : 1,
             shortSide: Math.min(effWrapW, effWrapH),
@@ -12941,7 +13409,7 @@ export default function App() {
             canPan: isViewportPannable(viewportRef.current, ...box, ...obstacles) || wrapPadBottom > 0 ||
               wrapPadLeft > 0 || wrapPadRight > 0,
             project,
-            cursor: () => desktopTouchMode === "trackpad" ? virtualCursorRef.current : lastDesktopFocusNormRef.current,
+            cursor: () => gestureTouchMode === "trackpad" ? virtualCursorRef.current : lastDesktopFocusNormRef.current,
             offset: (dx, dy, dt, velocityPxPerMs) => {
               const cur = virtualCursorRef.current;
               const vp = viewportRef.current;
@@ -12972,7 +13440,7 @@ export default function App() {
             },
             pointer: ({ x, y }, buttons, dragging) => {
               if (viewOnlyModeRef.current && buttons) return;
-              updateVirtualCursor(x, y, desktopTouchMode === "trackpad", dragging);
+              updateVirtualCursor(x, y, gestureTouchMode === "trackpad", dragging);
               const pos = lastDesktopPosRef.current;
               void remoteApi.sendRemotePointer(activeHost.host_id, false, buttons, pos.x, pos.y).catch(() => {});
             },
@@ -13003,7 +13471,7 @@ export default function App() {
               if (settle && !hasOverlayImeObs && !wrapPadBottom && !wrapPadLeft && !wrapPadRight) {
                 vp = settleTouchViewport(vp, ...box, stageLeft + width / 2, stageTop + height / 2,
                   mouseInsetsRef.current);
-                if (desktopTouchMode === "trackpad" && !viewOnlyModeRef.current) {
+                if (gestureTouchMode === "trackpad" && !viewOnlyModeRef.current) {
                   const cur = virtualCursorRef.current;
                   const inset = mouseInsetsRef.current;
                   const insetAxis = (pos: number, pan: number, size: number, start: number, low: number, high: number) => {
@@ -13075,17 +13543,19 @@ export default function App() {
           if (
             !isMobileClient() &&
             desktopCursorModeRef.current === "smart" &&
-            (smartPendingGestureLockRef.current || smartAutoLockPausedRef.current) &&
+            smartPendingGestureLockRef.current &&
+            !smartAutoLockPausedRef.current &&
+            performance.now() >= smartAutoLockCooldownUntilRef.current &&
+            !hasStageOpenOverlay() &&
             hostRelativeHintRef.current &&
             !relativeMouseLockedRef.current
           ) {
-            const wasPendingGesture = smartPendingGestureLockRef.current;
             smartPendingGestureLockRef.current = false;
-            smartAutoLockPausedRef.current = false;
-            void enterRelativeMouseLock();
-            if (wasPendingGesture) {
-              showToast(tFuncRef.current("stage.smartCursorAutoLockedToast"));
-            }
+            void enterRelativeMouseLock().then(() => {
+              if (relativeMouseLockedRef.current) {
+                showToast(tFuncRef.current("stage.smartCursorAutoLockedToast"));
+              }
+            });
           }
         }
 
@@ -13602,7 +14072,7 @@ export default function App() {
         hadDomPointerLockRef.current = false;
         const wasIntentional = intentionalUnlockRef.current;
         if (!wasIntentional && desktopCursorModeRef.current === "smart") {
-          smartAutoLockPausedRef.current = true;
+          pauseSmartAutoLockWithCooldown();
         }
         exitRelativeMouseLock();
         if (!wasIntentional) {
@@ -13632,7 +14102,7 @@ export default function App() {
           setStickyModifiers(0);
         }
         if (desktopCursorModeRef.current === "smart") {
-          smartAutoLockPausedRef.current = true;
+          pauseSmartAutoLockWithCooldown();
         }
         exitRelativeMouseLock();
       })
@@ -14585,6 +15055,7 @@ export default function App() {
   // or static-screen frame gaps for congestion. Keep client `manual_max_height_px` / `manual_bitrate`
   // cleared (`null`) in `Auto` mode so the host never gets locked down to 360p/540p on mouse motion!
   const lastDisplayResAppliedAtRef = useRef<number>(0);
+  const prevAutoMaxHeightRef = useRef<{ hostId: string; maxHeightPx: number | null } | null>(null);
   const prevAutoQualityTriggerRef = useRef<{
     streamShouldRun: boolean;
     activeHostId: string | null;
@@ -14730,7 +15201,16 @@ export default function App() {
     ) {
       return;
     }
+    const prevMaxHeightPx =
+      prevAutoMaxHeightRef.current?.hostId === activeHostId
+        ? prevAutoMaxHeightRef.current.maxHeightPx
+        : undefined;
+    const isUpgradingMaxHeight =
+      prevMaxHeightPx !== undefined &&
+      prevMaxHeightPx !== null &&
+      (maxHeightPx === null || maxHeightPx > prevMaxHeightPx);
     const sendQuality = () => {
+      prevAutoMaxHeightRef.current = { hostId: activeHostId, maxHeightPx };
       lastAppliedStreamQualityRef.current = {
         hostId: activeHostId,
         sig: nextQualitySig,
@@ -14761,7 +15241,7 @@ export default function App() {
           }
         });
     };
-    if (onlyViewportChanged) {
+    if (onlyViewportChanged && !isUpgradingMaxHeight) {
       const timer = window.setTimeout(sendQuality, 320);
       return () => window.clearTimeout(timer);
     }
@@ -14999,6 +15479,9 @@ export default function App() {
         heldMouseButtonsRef.current = 0;
         hostRelativeHintRef.current = false;
         smartAutoLockPausedRef.current = false;
+        smartPendingGestureLockRef.current = false;
+        smartAutoLockCooldownUntilRef.current = 0;
+        cancelSmartAutoLockTimers();
         exitRelativeMouseLock(prevHostId, prevTargetId);
         if (prevHostId && prevTargetId) {
           void remoteApi.releaseRemoteModifiers(prevHostId, prevTargetId).catch(() => {});
@@ -15799,6 +16282,9 @@ export default function App() {
       desktopCursorModeRef.current = mode;
       setDesktopCursorMode(mode);
       smartAutoLockPausedRef.current = false;
+      smartPendingGestureLockRef.current = false;
+      smartAutoLockCooldownUntilRef.current = 0;
+      cancelSmartAutoLockTimers();
       try {
         window.localStorage.setItem("kuku.remote.desktopCursorMode.v1", mode);
       } catch {
@@ -15828,12 +16314,15 @@ export default function App() {
     if (!activeIsDesktop) return;
     if (relativeMouseLockedRef.current || nativePointerLockActiveRef.current) {
       if (desktopCursorModeRef.current === "smart") {
-        smartAutoLockPausedRef.current = true;
+        pauseSmartAutoLockWithCooldown();
       }
       exitRelativeMouseLock();
     } else {
       if (desktopCursorModeRef.current === "smart") {
         smartAutoLockPausedRef.current = false;
+        smartPendingGestureLockRef.current = false;
+        smartAutoLockCooldownUntilRef.current = 0;
+        cancelSmartAutoLockTimers();
       }
       void enterRelativeMouseLock();
     }
@@ -17203,7 +17692,10 @@ export default function App() {
       if (hostId === activeHostIdRef.current || hostId === selectedHostIdRef.current) {
         hostRelativeHintRef.current = false;
         smartAutoLockPausedRef.current = false;
-        setActiveSection((cur) => (cur === "terminal" ? "devices" : cur));
+        smartPendingGestureLockRef.current = false;
+        smartAutoLockCooldownUntilRef.current = 0;
+        cancelSmartAutoLockTimers();
+        setActiveSection((cur) => nextSectionAfterHostCleared(cur));
       }
       const createdVirtualIds = Array.from(activeVirtualDisplayTargetsRef.current.get(hostId) ?? []);
       activeVirtualDisplayTargetsRef.current.delete(hostId);
@@ -17245,6 +17737,8 @@ export default function App() {
       hostRelativeHintRef.current = false;
       smartAutoLockPausedRef.current = false;
       smartPendingGestureLockRef.current = false;
+      smartAutoLockCooldownUntilRef.current = 0;
+      cancelSmartAutoLockTimers();
       exitRelativeMouseLock(prevHostId, prevTargetId);
       if (prevHostId && prevTargetId) {
         void remoteApi.releaseRemoteModifiers(prevHostId, prevTargetId).catch(() => {});
@@ -19225,6 +19719,68 @@ export default function App() {
 
   const renderStageView = (singleWindow: boolean) => (
     <>
+      {winKeyHookBlockedInfo?.blocked &&
+        !winKeyHookBannerDismissed &&
+        activeIsDesktop &&
+        stageContextActive && (
+          <div
+            role="status"
+            aria-live="polite"
+            style={{
+              position: "fixed",
+              top: 52,
+              left: "50%",
+              transform: "translateX(-50%)",
+              zIndex: 52,
+              maxWidth: "min(680px, calc(100vw - 24px))",
+              display: "flex",
+              alignItems: "center",
+              gap: 10,
+              flexWrap: "wrap",
+              padding: "8px 12px",
+              borderRadius: 10,
+              background: "var(--panel)",
+              border: "1px solid var(--border)",
+              color: "var(--text)",
+              boxShadow: "0 8px 24px rgba(0, 0, 0, 0.28)",
+              fontSize: 12,
+              lineHeight: 1.4,
+            }}
+          >
+            <ShieldAlert
+              size={15}
+              aria-hidden="true"
+              style={{ color: "var(--accent)", flexShrink: 0 }}
+            />
+            <div style={{ flex: "1 1 240px", minWidth: 0 }}>
+              <div style={{ fontWeight: 600 }}>{t("stage.winKeyHookBlockedTitle")}</div>
+              <div style={{ opacity: 0.85, fontSize: 11.5 }}>
+                {t("stage.winKeyHookBlockedBody")}
+              </div>
+            </div>
+            {!winKeyHookBlockedInfo.isElevated && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                style={{ flexShrink: 0 }}
+                onClick={handleRequestWindowsAdminAction}
+              >
+                {t("stage.winKeyHookBlockedAdminBtn")}
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label={t("stage.winKeyHookBlockedDismiss")}
+              style={{ flexShrink: 0, width: 26, height: 26 }}
+              onClick={() => setWinKeyHookBannerDismissed(true)}
+            >
+              <X size={14} aria-hidden="true" />
+            </Button>
+          </div>
+        )}
       <RemoteStageView
       t={t}
       isMobile={isStageMobile}
@@ -19474,12 +20030,13 @@ export default function App() {
       onToggleAutoClipboard={handleToggleAutoClipboard}
       onSendKeyCombo={handleSendKeyCombo}
       gamepadConnected={gamepadConnected}
-      desktopTouchMode={desktopTouchMode}
+      desktopTouchMode={effectiveDesktopTouchMode}
+      supportsDesktopMultitouch={supportsDesktopMultitouch}
       onChangeDesktopTouchMode={(m) => {
         setDesktopTouchMode(m);
         saveDesktopTouchMode(m);
         if (
-          m !== desktopTouchMode &&
+          m !== effectiveDesktopTouchMode &&
           viewportRef.current.zoom <= 1.005 &&
           (Math.abs(viewportRef.current.panX) > 0.001 ||
             Math.abs(viewportRef.current.panY) > 0.001)
@@ -19492,7 +20049,7 @@ export default function App() {
           }
           setViewport(resetVp);
         }
-        if (m === "touch" && virtualCursorRef.current.visible) {
+        if (m !== "trackpad" && virtualCursorRef.current.visible) {
           virtualCursorRef.current = { ...virtualCursorRef.current, visible: false, dragging: false };
           setVirtualCursor(virtualCursorRef.current);
         } else if (m === "trackpad") {
@@ -20169,7 +20726,7 @@ export default function App() {
       onToggleHandTool={() => {
         if (relativeMouseLockedRef.current) {
           if (desktopCursorModeRef.current === "smart") {
-            smartAutoLockPausedRef.current = true;
+            pauseSmartAutoLockWithCooldown();
           }
           exitRelativeMouseLock();
         }
@@ -20402,16 +20959,6 @@ export default function App() {
     }) => {
       const isNativeMob = isNativeMobilePlatform();
       const curStatus = agentHostStatusRef.current;
-      if (
-        isNativeMob &&
-        curStatus?.mobile_self_account_only !== false &&
-        !accountLatestRef.current?.signed_in
-      ) {
-        showToast(t("agentShield.mobileHostLoginRequiredToast"));
-        setAuthMode("login");
-        setAccountModalOpen(true);
-        return;
-      }
 
       const executeResume = async (proof?: MobileAntiFraudConfirmProof) => {
         try {
@@ -20963,8 +21510,11 @@ export default function App() {
         setHosts([]);
         setHostSessionScopes({});
         setThumbnails({});
+        setRetainedStage(null);
+        setStageReconnectStatus(null);
         setSelectedHostId(null);
         setSelectedTargetId(null);
+        setActiveSection((sec) => nextSectionAfterHostCleared(sec));
         setSessionPrefsSyncPassphraseState(null);
         sessionPrefsSyncPassphraseRef.current = null;
         void remoteApi.setSessionPrefsSyncPassphrase(null).catch(() => {});
@@ -21895,8 +22445,11 @@ export default function App() {
             setAppLocked(false);
           }}
           onForgotReset={() => {
+            setRetainedStage(null);
+            setStageReconnectStatus(null);
             setSelectedHostId(null);
             setSelectedTargetId(null);
+            setActiveSection((sec) => nextSectionAfterHostCleared(sec));
             void remoteApi
               .listConnectedHosts()
               .then((list) =>
@@ -22724,6 +23277,25 @@ export default function App() {
       }}
       onDisableKeymap={() => setActiveKeymap(null)}
       onShowToast={showToast}
+      allFilesAccessGranted={
+        isAndroidMobile && flavorInfo?.supports_agent_target !== false
+          ? agentHostStatus?.all_files_access_granted
+          : undefined
+      }
+      isAndroidControllerOnly={
+        isNativeMobilePlatform() &&
+        !isIosMobile &&
+        flavorInfo?.supports_agent_target === false
+      }
+      onOpenAllFilesPermission={() => {
+        void remoteApi
+          .openAndroidPermissionWizard("all_files")
+          .then(() => remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {}))
+          .catch((err) => showToast(localizeRemoteError(err, t)));
+      }}
+      onRefreshAgentStatus={() => {
+        void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+      }}
     />
   );
 
@@ -22970,9 +23542,46 @@ export default function App() {
                 {t(agentHostStatus.listening ? "desk.allowState" : "desk.pauseState")}
               </p>
             )}
-            {agentHostStatus?.mobile_self_account_only ? (
+            {agentHostStatus?.mobile_self_account_only && account?.signed_in ? (
               <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-xs leading-5 text-foreground">
                 {t("agentShield.mobileSelfAccountOnlyNotice")}
+              </div>
+            ) : agentHostStatus?.mobile_self_account_only && !account?.signed_in ? (
+              <div className="grid gap-2.5">
+                <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-xs leading-5 text-foreground">
+                  {t("agentShield.mobileUnsignedLanOnlyNotice")}
+                </div>
+                {(() => {
+                  const firstLanIp = agentHostStatus.local_lan_ips?.[0];
+                  const lanPort = agentHostStatus.krp_port || 17582;
+                  const lanAddr = firstLanIp ? `${firstLanIp}:${lanPort}` : "";
+                  return (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-muted/60 p-3">
+                      <div className="min-w-0">
+                        <p className="text-xs text-muted-foreground">{t("agentShield.mobileUnsignedLanAddrLabel")}</p>
+                        <p className="mt-1 break-all text-base font-semibold tracking-wide tabular-nums">
+                          {lanAddr || "—"}
+                        </p>
+                      </div>
+                      {lanAddr && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          className="h-10"
+                          onClick={() => {
+                            const codeTxt = agentHostStatus.dynamic_token
+                              ? ` | ${t("proHome.assistDynCodeLabel")}: ${agentHostStatus.dynamic_token}`
+                              : "";
+                            void copyTextSafe(`${lanAddr}${codeTxt}`);
+                            showToast(t("agentShield.mobileUnsignedLanCopiedToast"));
+                          }}
+                        >
+                          <Copy />{t("desk.copyInvite")}
+                        </Button>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             ) : (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-muted/60 p-3">
@@ -23003,7 +23612,7 @@ export default function App() {
             )}
             {agentHostStatus?.supported && (
               <>
-                {!agentHostStatus.mobile_self_account_only && (
+                {(!agentHostStatus.mobile_self_account_only || !account?.signed_in) && (
                   <div className="flex items-center justify-between gap-3">
                     <div className="min-w-0">
                       <p className="text-xs text-muted-foreground">{t("proHome.assistDynCodeLabel")}</p>

@@ -1275,7 +1275,13 @@
     "pinTopHudAria": "Fixar barra de status superior",
     "unpinTopHudAria": "Desafixar barra de status superior",
     "edgeDisplaySwitchAria": "Deslize para cima ou baixo para trocar monitor",
-    "edgeDisplaySwitchedToast": "Alterado para {name} ({cur}/{total})"
+    "edgeDisplaySwitchedToast": "Alterado para {name} ({cur}/{total})",
+    "winKeyHookBlockedTitle": "Os atalhos do sistema (Alt+Tab / Win) estão bloqueados",
+    "winKeyHookBlockedBody": "Um software de segurança de terceiros parece estar bloqueando o hook de teclado do KuKu Remote. Adicione kuku-remote-app.exe à lista de permissões ou reinicie como administrador.",
+    "winKeyHookBlockedAdminBtn": "Executar como administrador",
+    "winKeyHookBlockedDismiss": "Dispensar aviso",
+    "resOrientationLandscape": "Paisagem",
+    "resOrientationPortrait": "Retrato"
   },
   "drawer": {
     "targetDeviceLabel": "Dispositivo / VM alvo",
@@ -1359,7 +1365,14 @@
     "activateKeymapBtn": "Ativar",
     "activeKeymapBtn": "HUD ATIVO",
     "disableKeymapBtn": "Desativar HUD de teclas",
-    "keymapActivated": "Mapeamento ativado: {name}"
+    "keymapActivated": "Mapeamento ativado: {name}",
+    "fmAndroidAllFilesBannerTitle": "Acesso a todos os arquivos desativado",
+    "fmAndroidAllFilesBannerDesc": "No Android 11+, arquivos fora do app ficam ocultos até que esta permissão seja concedida.",
+    "fmAndroidAllFilesBannerBtn": "Permitir acesso",
+    "fmAndroidControllerScopedTitle": "Listagem direta de pastas limitada",
+    "fmAndroidControllerScopedDesc": "O armazenamento com escopo do Android restringe a listagem direta na edição Controlador. Use o seletor de arquivos para enviar.",
+    "fmAndroidControllerScopedBtn": "Escolher arquivos",
+    "fmRemoteAndroidDirsOnlyHint": "Apenas pastas estão visíveis. Se faltarem arquivos, conceda acesso a todos os arquivos no celular Android remoto."
   },
   "agentShield": {
     "listeningBadge": "Escudo antiespionagem ATIVO",
@@ -1473,7 +1486,12 @@
     "linuxClosePortalOnIdleTitle": "Fechar sessão Wayland quando ocioso (recomendado)",
     "linuxClosePortalOnIdleDesc": "Libera PipeWire/Portal automaticamente sem sessão ativa para evitar conflito com outras ferramentas (como RustDesk).",
     "linuxClosePortalOnIdleOnToast": "Fechamento automático Wayland ao ficar ocioso ativado",
-    "linuxClosePortalOnIdleOffToast": "Fechamento automático Wayland ao ficar ocioso desativado"
+    "linuxClosePortalOnIdleOffToast": "Fechamento automático Wayland ao ficar ocioso desativado",
+    "mobileUnsignedLanOnlyNotice": "Modo direto apenas LAN: sem login, apenas conexões diretas na mesma LAN física com verificação local (código de 5 min, senha, aprovação ou TOTP) são permitidas. Internet, relays e redes overlay exigem conta oficial.",
+    "mobileUnsignedLanAddrLabel": "Endereço direto LAN",
+    "mobileUnsignedLanCopiedToast": "Endereço LAN copiado",
+    "mobileUnsignedLanSettingsTitle": "Modo LAN física sem login (autenticação obrigatória)",
+    "mobileUnsignedLanSettingsDesc": "Sem login, este celular aceita apenas conexões na mesma LAN física com pelo menos um método abaixo. Entrar em uma conta oficial restaura automaticamente a proteção de mesma conta."
   },
   "mobile": {
     "tabDevices": "Dispositivos",
@@ -1589,6 +1607,8 @@
     "enableKeymap": "Ativar mapeamento de teclas",
     "modeDirectTouch": "Toque na tela",
     "modeMousePtr": "Cursor mouse",
+    "modeMultiTouch": "Multitoque",
+    "modeMultiTouchHint": "Envia até 10 pontos de toque nativos diretamente para o PC Windows remoto para pinça, desenho e gestos.",
     "showMouseBtns": "Mostrar botões mouse",
     "virtualMouse": "Mouse virtual",
     "vmouseSilentExpandAria": "Mouse virtual (toque p/ expandir, segure p/ arrastar)",
@@ -2184,7 +2204,9 @@
     "appLockIdleOff": "Desativado",
     "appLockIdleMins": "{mins} min",
     "appLockTopbarTooltip": "Bloquear cliente (Ctrl/⌘+Shift+L)",
-    "appLockCardDescDesktop": "Bloqueia a interface quando você se afasta e exige PIN ou senha para voltar (desativado por padrão; o host continua ativo)."
+    "appLockCardDescDesktop": "Bloqueia a interface quando você se afasta e exige PIN ou senha para voltar (desativado por padrão; o host continua ativo).",
+    "winAdminServiceReadyElevate": "Serviço ativo · Elevar janela",
+    "winAdminServiceElevateDesc": "O KuKuRemoteService (SYSTEM) está pronto para UAC, Gerenciador de Tarefas e tela de bloqueio. Reinicie a janela de controle como administrador se os atalhos do sistema (Alt+Tab / Win) forem bloqueados."
   },
   "proHome": {
     "toolbarBack": "Voltar",

@@ -474,7 +474,7 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .ku-stage-toolbar .kr-pro-transport-chip { background:var(--muted); border-color:var(--border); color:var(--foreground); font-weight:500; }
 .ku-stage-toolbar .kr-pro-control-btn, .ku-stage-toolbar .kr-pro-control-btn.active { background:var(--primary); border-color:transparent; color:var(--primary-foreground); height:28px; padding-inline:9px; }
 .ku-stage-toolbar .kr-pro-control-btn:hover { opacity:.85; }
-:root .ku-stage-toolbar .kr-pro-popover { background:var(--popover); color:var(--popover-foreground); border:1px solid var(--border); border-radius:var(--radius-lg); padding:14px; max-height:calc(100dvh - 50px); box-shadow:var(--shadow-lg); overflow:auto; }
+:root .ku-stage-toolbar .kr-pro-popover { background:var(--popover); color:var(--popover-foreground); border:1px solid var(--border); border-radius:var(--radius-lg); padding:14px; max-height:calc(100dvh - 50px); box-shadow:var(--shadow-lg); overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain; touch-action:pan-y; -webkit-overflow-scrolling:touch; scrollbar-width:thin; }
 .ku-stage-toolbar .ku-stage-panel { width:min(408px,calc(100vw - 28px)); overflow:hidden; padding:14px; gap:14px; }
 .ku-stage-panel > [role=tablist] { flex-shrink:0; }
 .ku-stage-panel > [role=tablist] > [role=tab] { font-size:12px; padding-inline:7px; }

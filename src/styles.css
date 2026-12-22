@@ -3563,6 +3563,13 @@ canvas[data-crisp-webkit="1"] {
 .kr-pro-popover {
   position: absolute;
   z-index: 90;
+  max-height: calc(100dvh - 56px);
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
   border-radius: 12px;
   padding: 12px;
   background: rgba(24, 27, 36, 0.97);

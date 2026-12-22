@@ -3010,9 +3010,14 @@ mod macos_vt {
         }
 
         unsafe fn set_data_rate_limits(&self, bitrate_bps: u32) {
-            // 3.6x 1-second peak burst allowance (`45 / 100` bytes/sec, floor 192 KB/s) so IDR keyframes
-            // and UI motion never starve trailing P-frames into high-QP macroblock blur.
-            let bytes_per_sec = ((u64::from(bitrate_bps) * 45) / 100).max(192 * 1024) as i32;
+            // Tighten peak burst allowance to 1.4x (`175 / 1000` bytes/sec) on WAN / capped streams
+            // (`<= 25 Mbps`) so keyframes/motion don't stall 20 Mbps pipes; keep 3.6x (`45 / 100`)
+            // headroom on high-bitrate LAN streams so trailing P-frames never starve into blur.
+            let bytes_per_sec = if bitrate_bps <= 25_000_000 {
+                ((u64::from(bitrate_bps) * 175) / 1000).max(192 * 1024) as i32
+            } else {
+                ((u64::from(bitrate_bps) * 45) / 100).max(192 * 1024) as i32
+            };
             let period_secs: f64 = 1.0;
             let n_bytes = unsafe {
                 CFNumberCreate(
@@ -4107,6 +4112,10 @@ mod win_mf {
                     if bps_clamped <= 3_500_000 {
                         // Ultra-narrowband relay peak clamp: prevent huge IDR/drag spikes from starving 256KB/s relays.
                         ((u64::from(bps_clamped) * 5) / 4).clamp(300_000, 4_375_000) as u32
+                    } else if bps_clamped <= 25_000_000 {
+                        // WAN / capped streams (`<= 25 Mbps`): keep peak bitrate tightly bounded at 1.15x
+                        // so sudden motion bursts don't stall 10–25 Mbps pipes.
+                        ((u64::from(bps_clamped) * 115) / 100).clamp(500_000, 28_750_000) as u32
                     } else {
                         ((u64::from(bps_clamped) * 3) / 2)
                             .max(u64::from(min_idr_bytes) * 4)
@@ -4131,6 +4140,11 @@ mod win_mf {
                     } else if bps_clamped <= 8_000_000 {
                         // Narrowband 3M–8M relay VBV: tighten burst buffer to keep Frame-0 IDR compact.
                         (bps_clamped / 8).clamp(96 * 1024, 1_200_000)
+                    } else if bps_clamped <= 25_000_000 {
+                        // WAN / capped streams (8M–25M): bound VBV to target bitrate window (max 1.0s
+                        // at `bps_clamped`) without letting `min_idr_bytes` inflate CPB to 2.1 MB at 3.6K.
+                        let hi = (bps_clamped / 4).max(262_144);
+                        (bps_clamped / 8).clamp(262_144, hi)
                     } else {
                         (bps_clamped / 6)
                             .max(min_idr_bytes)
@@ -4138,6 +4152,9 @@ mod win_mf {
                     }
                 } else if bps_clamped <= 3_000_000 {
                     (bps_clamped / 12).clamp(40 * 1024, 220 * 1024)
+                } else if bps_clamped <= 25_000_000 {
+                    let hi = (bps_clamped / 4).max(262_144);
+                    (bps_clamped / 8).clamp(262_144, hi)
                 } else {
                     (bps_clamped / 16).clamp(128 * 1024, 2_500_000)
                 };
@@ -4151,13 +4168,21 @@ mod win_mf {
                     super::calc_h264_q_values(w_px, h_px, bps_clamped);
                 let (raw_qmin, raw_qmax) = explicit_qp.unwrap_or((auto_qmin, auto_qmax));
                 let qp_min = super::effective_win_cpu_qp_min(raw_qmin, is_hw_mft, explicit_qp);
-                if is_hw_mft && raw_qmax <= 25 {
+                if is_hw_mft && raw_qmax <= 25 && bps_clamped > 25_000_000 {
                     quality_pct = quality_pct.max(92);
-                } else if !is_hw_mft && raw_qmin <= 14 {
+                } else if !is_hw_mft && raw_qmin <= 14 && bps_clamped > 25_000_000 {
                     quality_pct = quality_pct.max(if raw_qmin <= 10 { 88 } else { 82 });
                 }
-                let qp_max =
-                    super::effective_win_hw_qp_max(raw_qmax, auto_qmax, is_hw_mft, qp_min);
+                let qp_max = if is_hw_mft && bps_clamped <= 25_000_000 {
+                    let safe_auto_qmax = if auto_qmax >= 34 {
+                        auto_qmax.max(42)
+                    } else {
+                        auto_qmax
+                    };
+                    super::effective_win_hw_qp_max(raw_qmax, safe_auto_qmax, true, qp_min)
+                } else {
+                    super::effective_win_hw_qp_max(raw_qmax, auto_qmax, is_hw_mft, qp_min)
+                };
                 if *prev_quality_pct != quality_pct {
                     let v_qual = make_variant_u32(quality_pct);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
@@ -5952,8 +5977,17 @@ mod win_mf {
             );
             let (_, auto_qmax, _) =
                 super::calc_h264_q_values(self.width, self.height, self.bitrate_bps);
-            let qmax =
-                super::effective_win_hw_qp_max(raw_qmax, auto_qmax, !self.is_sw_cpu_mft, qmin);
+            let is_hw_mft = !self.is_sw_cpu_mft;
+            let qmax = if is_hw_mft && self.bitrate_bps <= 25_000_000 {
+                let safe_auto_qmax = if auto_qmax >= 34 {
+                    auto_qmax.max(42)
+                } else {
+                    auto_qmax
+                };
+                super::effective_win_hw_qp_max(raw_qmax, safe_auto_qmax, true, qmin)
+            } else {
+                super::effective_win_hw_qp_max(raw_qmax, auto_qmax, is_hw_mft, qmin)
+            };
             if self.is_sw_cpu_mft {
                 let want_original_sw = raw_qmin <= 14;
                 if want_original_sw != self.initialized_original_sw {

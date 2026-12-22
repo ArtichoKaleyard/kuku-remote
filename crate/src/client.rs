@@ -7443,6 +7443,30 @@ impl KrpRemoteClient {
         .await
     }
 
+    fn effective_controller_bitrate_cap_kbps(&self, requested_kbps: Option<u32>) -> Option<u32> {
+        let ov = crate::net_profile::get_local_network_profile_override();
+        let local_ctrl_cap = match self.transport_kind {
+            TransportPathKind::OfficialRelay => ov.relay_auto_bitrate_kbps,
+            TransportPathKind::SelfHostedRelay => ov.lan_auto_bitrate_kbps,
+            TransportPathKind::DirectP2p => {
+                if self.is_local_lan_session() {
+                    ov.lan_auto_bitrate_kbps
+                } else {
+                    ov.wan_p2p_auto_bitrate_kbps
+                }
+            }
+        };
+        match (
+            requested_kbps.filter(|&k| k > 0),
+            local_ctrl_cap.filter(|&k| k > 0),
+        ) {
+            (Some(req), Some(cap)) => Some(req.min(cap)),
+            (Some(req), None) => Some(req),
+            (None, Some(cap)) => Some(cap),
+            (None, None) => None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn set_stream_quality_with_codec(
         &self,
@@ -7474,6 +7498,7 @@ impl KrpRemoteClient {
         }
         let is_lan_or_private =
             self.is_local_lan_session() || self.transport_kind == TransportPathKind::SelfHostedRelay;
+        let eff_bitrate_kbps = self.effective_controller_bitrate_cap_kbps(bitrate_kbps);
         let clamped_fps = max_fps
             .filter(|&f| f > 0)
             .map(|f| self.cached_policy().effective_fps(f, is_lan_or_private));
@@ -7490,7 +7515,7 @@ impl KrpRemoteClient {
                     preset,
                     max_fps: clamped_fps,
                     max_height_px: clean_height,
-                    bitrate_kbps,
+                    bitrate_kbps: eff_bitrate_kbps,
                     dynamic_fps,
                     yuv444,
                     data_saver: wire_saver,
@@ -7512,7 +7537,7 @@ impl KrpRemoteClient {
                         preset,
                         max_fps: clamped_fps,
                         max_height_px: clean_height,
-                        bitrate_kbps,
+                        bitrate_kbps: eff_bitrate_kbps,
                         dynamic_fps,
                         yuv444,
                         data_saver: wire_saver,
@@ -7536,7 +7561,7 @@ impl KrpRemoteClient {
                         || err.contains("original")) =>
             {
                 let fallback_h = clean_height.or(Some(2160));
-                let fallback_br = bitrate_kbps.or(Some(45_000));
+                let fallback_br = eff_bitrate_kbps.or(Some(45_000));
                 if let Ok(mut q) = self.active_quality.lock() {
                     let eff_yuv = yuv444.or_else(|| q.as_ref().and_then(|prev| prev.6));
                     let prev_saver = eff_saver.or_else(|| q.as_ref().and_then(|prev| prev.7));
@@ -7545,7 +7570,7 @@ impl KrpRemoteClient {
                         StreamQualityPreset::Ultra,
                         max_fps,
                         fallback_h,
-                        fallback_br,
+                        bitrate_kbps,
                         dynamic_fps,
                         eff_yuv,
                         prev_saver,
@@ -7611,11 +7636,11 @@ impl KrpRemoteClient {
                         },
                         Some(clamped_fps.unwrap_or(30).min(30)),
                         Some(clean_height.unwrap_or(1080).min(1080)),
-                        Some(bitrate_kbps.unwrap_or(2_200).min(3_500)),
+                        Some(eff_bitrate_kbps.unwrap_or(2_200).min(3_500)),
                         None,
                     )
                 } else {
-                    (preset, clamped_fps, clean_height, bitrate_kbps, None)
+                    (preset, clamped_fps, clean_height, eff_bitrate_kbps, None)
                 };
                 self.call_rpc(
                     KrpRpcRequest::SetStreamQuality {

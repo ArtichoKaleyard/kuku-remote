@@ -79,8 +79,21 @@ struct KuKuLiteApp {
     boot_host_restore_in_flight: bool,
     boot_host_restore_attempts: u8,
     boot_host_restore_user_paused: bool,
+    boot_wayland_portal_prompted: bool,
+    pending_resume_hosting_after_perm: bool,
+    last_logged_perm_sig: Option<PermLogSig>,
     scaled_video_cache: video_decoder::ScaledVideoCache,
 }
+
+type PermLogSig = (
+    String,
+    bool,
+    bool,
+    bool,
+    Option<String>,
+    Option<bool>,
+    Option<bool>,
+);
 
 /// Clockwise RGBA8 rotation helper used by `App::paint` for manual display rotation.
 /// (`video_decoder::rotate_rgba` is private and outside this wave's file ownership.)
@@ -250,6 +263,9 @@ impl KuKuLiteApp {
             boot_host_restore_in_flight: false,
             boot_host_restore_attempts: 0,
             boot_host_restore_user_paused: false,
+            boot_wayland_portal_prompted: false,
+            pending_resume_hosting_after_perm: false,
+            last_logged_perm_sig: None,
             scaled_video_cache: video_decoder::ScaledVideoCache::default(),
         }
     }
@@ -695,17 +711,37 @@ impl KuKuLiteApp {
             LiteMsg::ProxyTest(Ok(res)) => self.state.proxy_test_result = Some(res),
             LiteMsg::ProxyTest(Err(err)) => self.state.toast(err, true),
             LiteMsg::DesktopPermissions(Ok(p)) => {
-                kuku_proto::record_diag(
-                    kuku_proto::DiagLevel::Info,
-                    "lite.perm",
-                    &format!(
-                        "platform={} screen={} input={} elevated={}",
-                        p.platform,
-                        p.screen_capture_granted,
-                        p.input_control_granted,
-                        p.is_elevated
-                    ),
+                if ui_host::take_pending_resume_hosting_after_perm() {
+                    self.pending_resume_hosting_after_perm = true;
+                }
+                let sig = (
+                    p.platform.clone(),
+                    p.screen_capture_granted,
+                    p.input_control_granted,
+                    p.is_elevated,
+                    p.session_type.clone(),
+                    p.wayland_restore_token_saved,
+                    p.portal_session_active,
                 );
+                if self.last_logged_perm_sig.as_ref() != Some(&sig) {
+                    self.last_logged_perm_sig = Some(sig);
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "lite.perm",
+                        &format!(
+                            "platform={} screen={} input={} elevated={} session={:?} cap={:?} inp={:?} tok_saved={:?} portal_active={:?}",
+                            p.platform,
+                            p.screen_capture_granted,
+                            p.input_control_granted,
+                            p.is_elevated,
+                            p.session_type,
+                            p.capture_backend,
+                            p.input_backend,
+                            p.wayland_restore_token_saved,
+                            p.portal_session_active
+                        ),
+                    );
+                }
                 let perm_req = ui_service::take_pending_perm_feedback();
                 let lang = self.state.lang;
                 match perm_req {
@@ -757,13 +793,27 @@ impl KuKuLiteApp {
                     }
                     ui_service::PermRequestKind::All => {
                         if p.screen_capture_granted && p.input_control_granted {
-                            self.state.toast(
-                                lang.pick(
-                                    "Wayland Portal 录屏与输入权限已授权",
-                                    "Wayland Portal screen & input permissions granted",
-                                ),
-                                false,
-                            );
+                            let missing_restore_token = p.platform == "linux"
+                                && p.session_type.as_deref() == Some("wayland")
+                                && p.portal_session_active == Some(true)
+                                && p.wayland_restore_token_saved == Some(false);
+                            if missing_restore_token {
+                                self.state.toast(
+                                    lang.pick(
+                                        "Wayland Portal 权限已授权，但当前桌面未签发持久化 RestoreToken；如需重启后免弹窗与锁屏被控，请安装隔离 Root 守护服务",
+                                        "Wayland Portal permissions granted, but this desktop did not issue a persistent RestoreToken; install the isolated Root DRM/KMS service for restart & lockscreen hosting",
+                                    ),
+                                    false,
+                                );
+                            } else {
+                                self.state.toast(
+                                    lang.pick(
+                                        "Wayland Portal 录屏与输入权限已授权",
+                                        "Wayland Portal screen & input permissions granted",
+                                    ),
+                                    false,
+                                );
+                            }
                         } else if p.screen_capture_granted {
                             self.state.toast(
                                 lang.pick(
@@ -784,13 +834,60 @@ impl KuKuLiteApp {
                     }
                 }
                 let perms_ready = p.screen_capture_granted && p.input_control_granted;
+                let should_prompt_wayland_portal = !self.started_hidden
+                    && !self.boot_wayland_portal_prompted
+                    && !self.boot_host_restore_user_paused
+                    && kuku_remote::portable::portable_allow_host_mode()
+                    && (self
+                        .state
+                        .backend
+                        .startup_handoff_armed
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        || self
+                            .state
+                            .backend
+                            .agent_backend
+                            .should_auto_restore_hosting())
+                    && p.platform == "linux"
+                    && p.session_type.as_deref() == Some("wayland")
+                    && p.wayland_restore_token_saved == Some(false)
+                    && !perms_ready;
                 self.state.permissions = Some(p);
                 if perms_ready {
-                    self.maybe_retry_boot_host_restore();
+                    if self.pending_resume_hosting_after_perm {
+                        self.pending_resume_hosting_after_perm = false;
+                        self.boot_host_restore_user_paused = false;
+                        self.boot_host_restore_attempts = 0;
+                        let b = Arc::clone(&self.state.backend);
+                        self.state.spawn_backend(async move {
+                            LiteMsg::HostStatus(ops::resume_agent_hosting(&b).await)
+                        });
+                    } else {
+                        self.maybe_retry_boot_host_restore();
+                    }
+                } else if should_prompt_wayland_portal {
+                    self.boot_wayland_portal_prompted = true;
+                    self.pending_resume_hosting_after_perm = true;
+                    ui_service::mark_pending_perm_feedback(ui_service::PermRequestKind::All);
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "lite.perm",
+                        "auto-prompting Wayland Portal permission once on foreground relaunch",
+                    );
+                    let b = Arc::clone(&self.state.backend);
+                    self.state.spawn_backend(async move {
+                        LiteMsg::DesktopPermissions(
+                            ops::request_desktop_permission("all".to_owned(), &b).await,
+                        )
+                    });
+                } else {
+                    self.pending_resume_hosting_after_perm = false;
                 }
             }
             LiteMsg::DesktopPermissions(Err(err)) => {
                 let _ = ui_service::take_pending_perm_feedback();
+                let _ = ui_host::take_pending_resume_hosting_after_perm();
+                self.pending_resume_hosting_after_perm = false;
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Warn,
                     "lite.perm",
@@ -1421,17 +1518,21 @@ impl KuKuLiteApp {
         }
 
         let events: Vec<TrayEvent> = tray.events().collect();
+        let mut tray_clicked = false;
         for ev in events {
             match ev {
                 TrayEvent::Clicked => {
-                    if self.state.active_remote.is_some() {
-                        kuku_proto::record_diag(
-                            kuku_proto::DiagLevel::Info,
-                            "lite.tray",
-                            "tray clicked while active_remote is connected; preserving remote viewer",
-                        );
+                    if !tray_clicked {
+                        tray_clicked = true;
+                        if self.state.active_remote.is_some() {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Info,
+                                "lite.tray",
+                                "tray clicked while active_remote is connected; showing main UI without disconnecting",
+                            );
+                        }
+                        self.reveal_main_window(app, true);
                     }
-                    self.reveal_main_window(app, false);
                 }
                 TrayEvent::Menu(id) => match id.as_str() {
                     "show" => self.reveal_main_window(app, true),
@@ -1457,9 +1558,28 @@ impl KuKuLiteApp {
                         } else {
                             self.boot_host_restore_user_paused = false;
                             self.boot_host_restore_attempts = 0;
-                            self.state.spawn_backend(async move {
-                                LiteMsg::HostStatus(ops::resume_agent_hosting(&b).await)
-                            });
+                            let linux_wayland_needs_perm = cfg!(target_os = "linux")
+                                && self.state.permissions.as_ref().is_some_and(|p| {
+                                    p.platform == "linux"
+                                        && p.session_type.as_deref() == Some("wayland")
+                                        && (!p.screen_capture_granted || !p.input_control_granted)
+                                });
+                            if linux_wayland_needs_perm {
+                                self.pending_resume_hosting_after_perm = true;
+                                ui_service::mark_pending_perm_feedback(
+                                    ui_service::PermRequestKind::All,
+                                );
+                                self.state.spawn_backend(async move {
+                                    LiteMsg::DesktopPermissions(
+                                        ops::request_desktop_permission("all".to_owned(), &b)
+                                            .await,
+                                    )
+                                });
+                            } else {
+                                self.state.spawn_backend(async move {
+                                    LiteMsg::HostStatus(ops::resume_agent_hosting(&b).await)
+                                });
+                            }
                         }
                     }
                     "disconnect_all" => {
@@ -1941,8 +2061,28 @@ impl KuKuLiteApp {
                                     .permissions
                                     .as_ref()
                                     .is_some_and(|p| !p.is_elevated && !p.service_bridge_ready);
+                            let linux_wayland_needs_perm = cfg!(target_os = "linux")
+                                && self.state.permissions.as_ref().is_some_and(|p| {
+                                    p.platform == "linux"
+                                        && p.session_type.as_deref() == Some("wayland")
+                                        && (!p.screen_capture_granted || !p.input_control_granted)
+                                });
                             if win_needs_admin {
                                 self.state.win_host_elevate_prompt_open = true;
+                            } else if linux_wayland_needs_perm {
+                                self.boot_host_restore_user_paused = false;
+                                self.boot_host_restore_attempts = 0;
+                                self.pending_resume_hosting_after_perm = true;
+                                ui_service::mark_pending_perm_feedback(
+                                    ui_service::PermRequestKind::All,
+                                );
+                                let b = Arc::clone(&self.state.backend);
+                                self.state.spawn_backend(async move {
+                                    LiteMsg::DesktopPermissions(
+                                        ops::request_desktop_permission("all".to_owned(), &b)
+                                            .await,
+                                    )
+                                });
                             } else {
                                 self.boot_host_restore_user_paused = false;
                                 self.boot_host_restore_attempts = 0;
@@ -2331,7 +2471,8 @@ impl App for KuKuLiteApp {
             .as_ref()
             .is_some_and(|inst| inst.activations().count() > 0);
         if app.reopened() || instance_activated || self.pending_reveal_main {
-            let prefer_hub = self.pending_reveal_prefer_hub;
+            let prefer_hub =
+                self.pending_reveal_prefer_hub || app.reopened() || instance_activated;
             self.pending_reveal_main = false;
             self.pending_reveal_prefer_hub = false;
             self.reveal_main_window(app, prefer_hub);
@@ -2534,7 +2675,6 @@ impl KuKuLiteApp {
                 }
             }
             RevealNavAction::ShowRemoteHub => {
-                self.state.tab = Tab::Remote;
                 self.state.remote_view_show_hub = true;
                 if self.state.remote_fullscreen {
                     self.state.remote_fullscreen = false;
@@ -2689,8 +2829,53 @@ fn probe_x11_socket(display_num: u32) -> bool {
     false
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn parse_uid_from_proc_status(status: &str) -> Option<u32> {
+    status.lines().find_map(|line| {
+        let rest = line.strip_prefix("Uid:")?;
+        rest.split_whitespace().next()?.parse::<u32>().ok()
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn configure_linux_desktop_env() {
+    // Recover missing session runtime dir / D-Bus address (e.g. stripped desktop launcher /
+    // sudo/pkexec) so Wayland Portal & tray remain reachable.
+    let uid_opt = non_empty_env("SUDO_UID")
+        .and_then(|s| s.parse::<u32>().ok())
+        .or_else(|| non_empty_env("PKEXEC_UID").and_then(|s| s.parse::<u32>().ok()))
+        .or_else(|| {
+            std::fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|s| parse_uid_from_proc_status(&s))
+        });
+    if let Some(uid) = uid_opt {
+        let candidate_runtime_dir = format!("/run/user/{uid}");
+        let runtime_dir_exists = std::path::Path::new(&candidate_runtime_dir).is_dir();
+        let cur_xdg_runtime = non_empty_env("XDG_RUNTIME_DIR");
+        let eff_runtime_dir = cur_xdg_runtime
+            .clone()
+            .unwrap_or_else(|| candidate_runtime_dir.clone());
+        if cur_xdg_runtime.is_none() && runtime_dir_exists {
+            // SAFETY: Called once in single-threaded `main()` before Tokio/cpui spawn any threads.
+            unsafe {
+                std::env::set_var("XDG_RUNTIME_DIR", &candidate_runtime_dir);
+            }
+        }
+        let bus_socket_path = format!("{eff_runtime_dir}/bus");
+        if non_empty_env("DBUS_SESSION_BUS_ADDRESS").is_none()
+            && std::path::Path::new(&bus_socket_path).exists()
+        {
+            // SAFETY: Called once in single-threaded `main()` before Tokio/cpui spawn any threads.
+            unsafe {
+                std::env::set_var(
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    format!("unix:path={bus_socket_path}"),
+                );
+            }
+        }
+    }
+
     let force_wayland = non_empty_env("KUKU_LITE_BACKEND")
         .is_some_and(|v| v.eq_ignore_ascii_case("wayland"));
 
@@ -3300,8 +3485,8 @@ mod tests {
     use super::{
         MAX_BOOT_HOST_RESTORE_ATTEMPTS, RevealNavAction, compute_main_scroll_boost,
         decide_reveal_nav_action, infer_xmodifiers_value, is_wayland_compositor_session_from_env,
-        parse_crash_dialog_arg, parse_x11_display_number, should_attempt_boot_host_restore,
-        should_quit_when_windowless,
+        parse_crash_dialog_arg, parse_uid_from_proc_status, parse_x11_display_number,
+        should_attempt_boot_host_restore, should_quit_when_windowless,
     };
     use kuku_remote_backend::ops;
 
@@ -3537,20 +3722,24 @@ mod tests {
 
     #[test]
     fn reveal_nav_action_preserves_remote_viewer_on_tray_click() {
-        // Tray click (prefer_main_hub = false) with active remote viewer restores focus without flipping to Hub.
+        // Tray / taskbar click (prefer_main_hub = true) with active remote viewer shows main UI / Hub without disconnecting.
+        assert_eq!(
+            decide_reveal_nav_action(true, false, true, false),
+            RevealNavAction::ShowRemoteHub
+        );
+        assert_eq!(
+            decide_reveal_nav_action(true, false, true, true),
+            RevealNavAction::ShowRemoteHub
+        );
+        // Explicit "resume_remote" menu item (prefer_main_hub = false) focuses active remote viewer.
         assert_eq!(
             decide_reveal_nav_action(false, false, true, false),
             RevealNavAction::FocusActiveRemote
         );
-        // Tray click while already on Remote Hub leaves Hub alone.
+        // Explicit focus request while already on Remote Hub leaves Hub alone.
         assert_eq!(
             decide_reveal_nav_action(false, false, true, true),
             RevealNavAction::KeepCurrent
-        );
-        // Explicit "Show Main" menu item (prefer_main_hub = true) switches to Remote Hub.
-        assert_eq!(
-            decide_reveal_nav_action(true, false, true, false),
-            RevealNavAction::ShowRemoteHub
         );
         // Pending approval always jumps to Host tab regardless of prefer_main_hub.
         assert_eq!(
@@ -3566,6 +3755,17 @@ mod tests {
             decide_reveal_nav_action(false, false, false, false),
             RevealNavAction::KeepCurrent
         );
+        assert_eq!(
+            decide_reveal_nav_action(true, false, false, false),
+            RevealNavAction::KeepCurrent
+        );
+    }
+
+    #[test]
+    fn parse_uid_from_proc_status_extracts_real_uid() {
+        let sample = "Name:\tkuku-remote-lite\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n";
+        assert_eq!(parse_uid_from_proc_status(sample), Some(1000));
+        assert_eq!(parse_uid_from_proc_status("Name:\ttest\n"), None);
     }
 
     #[test]

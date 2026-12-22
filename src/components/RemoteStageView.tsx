@@ -1,4 +1,8 @@
 import {
+  clampDisplayDimsByEdge,
+  shouldAutoResizeForOrientation,
+} from "../utils/mobileDisplayResolution";
+import {
   resolveFloatingWheelStripTapDy,
   touchMetrics,
   type GestureFeedback,
@@ -254,6 +258,7 @@ interface RemoteStageViewProps {
   onSendKeyCombo?: (combo: string) => void;
   gamepadConnected?: boolean;
   desktopTouchMode?: DesktopTouchMode;
+  supportsDesktopMultitouch?: boolean;
   onChangeDesktopTouchMode?: (mode: DesktopTouchMode) => void;
   viewport?: ViewportTransform;
   viewportLiveRef?: RefObject<ViewportTransform>;
@@ -932,6 +937,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onSendKeyCombo,
     gamepadConnected = false,
     desktopTouchMode = "trackpad",
+    supportsDesktopMultitouch,
     onChangeDesktopTouchMode,
     viewport = { zoom: 1, panX: 0, panY: 0 },
     viewportLiveRef,
@@ -1074,6 +1080,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   targetFpsRef.current = targetFps;
   const customBitrateMbpsRef = useRef(customBitrateMbps);
   customBitrateMbpsRef.current = customBitrateMbps;
+  const qualityPresetRef = useRef<StreamQualityPreset>(qualityPreset);
+  qualityPresetRef.current = qualityPreset;
   const hostSupportsHiDpiMapRef = useRef<Record<string, boolean>>({});
   const onDisplayResolutionAppliedRef = useRef(onDisplayResolutionApplied);
   onDisplayResolutionAppliedRef.current = onDisplayResolutionApplied;
@@ -1141,7 +1149,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     if (toggleFullscreenNonce <= 0) return;
     void remoteApi
       .getWindowFullscreen()
-      .then((cur) => remoteApi.setWindowFullscreen(!cur))
+      .then((cur) => {
+        const nextFs = !cur;
+        if (nextFs) {
+          collapsePinnedTopBarOnFullscreenEntry();
+        }
+        return remoteApi.setWindowFullscreen(nextFs);
+      })
       .then(setIsFullscreen)
       .catch(() => {});
   }, [toggleFullscreenNonce]);
@@ -1191,6 +1205,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const [stagePrefs, setStagePrefs] = useState<StageShortcutPreferences>(() =>
     loadStageShortcutPreferences()
   );
+  const stageTopBarModeRef = useRef(stagePrefs.stageTopBarMode);
+  stageTopBarModeRef.current = stagePrefs.stageTopBarMode;
+  const collapsePinnedTopBarOnFullscreenEntry = () => {
+    if (stageTopBarModeRef.current === "pinned") {
+      const saved = saveStageShortcutPreferences({ stageTopBarMode: "auto" });
+      setStagePrefs(saved);
+    }
+  };
   const wasMobileKeyboardOccludingRef = useRef(false);
 
   useEffect(() => {
@@ -1245,6 +1267,15 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       }
     };
     measure();
+    // Re-measure after tao's async SWP_ASYNCWINDOWPOS settle when fullscreen toggles on desktop.
+    let fsSettleRaf = 0;
+    let fsSettleTimer120: number | null = null;
+    let fsSettleTimer280: number | null = null;
+    if (!isMobile) {
+      fsSettleRaf = window.requestAnimationFrame(measure);
+      fsSettleTimer120 = window.setTimeout(measure, 120);
+      fsSettleTimer280 = window.setTimeout(measure, 280);
+    }
     let ro: ResizeObserver | null = null;
     let measureRaf = 0;
     if (typeof ResizeObserver !== "undefined") {
@@ -1266,6 +1297,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     window.screen?.orientation?.addEventListener?.("change", onOrientChange);
     window.visualViewport?.addEventListener("resize", measure, { passive: true });
     return () => {
+      if (fsSettleRaf) window.cancelAnimationFrame(fsSettleRaf);
+      if (fsSettleTimer120 !== null) window.clearTimeout(fsSettleTimer120);
+      if (fsSettleTimer280 !== null) window.clearTimeout(fsSettleTimer280);
       if (measureRaf) window.cancelAnimationFrame(measureRaf);
       ro?.disconnect();
       window.removeEventListener("resize", measure);
@@ -1279,6 +1313,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     activeHost?.host_id,
     activeTarget?.id,
     isFullscreen,
+    stagePrefs.stageTopBarMode,
     cssRotated90,
     keyboardInsetPx,
     softKeyboardVisible,
@@ -1496,6 +1531,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const [displayModesRefreshNonce, setDisplayModesRefreshNonce] = useState(0);
   const appliedConnEpochRef = useRef<string>("");
   const manualSessionResOverrideRef = useRef<Set<string>>(new Set());
+  const scaleSettleVerifyTimerRef = useRef<number | null>(null);
+  const orientationResizeTimerRef = useRef<number | null>(null);
+  const lastOrientationResizeKeyRef = useRef<string>("");
   const lastFitReqRef = useRef<{ key: string; w: number; h: number }>({ key: "", w: 0, h: 0 });
   const [oneToOneFullscreenActive, setOneToOneFullscreenActive] = useState(false);
   const oneToOneFullscreenActiveRef = useRef(false);
@@ -1896,6 +1934,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   activeTargetResolutionRef.current = activeTarget?.resolution ?? null;
   const isCssRotatedRef = useRef(isCssRotated90);
   isCssRotatedRef.current = isCssRotated90;
+  const sessionMatchedMobileRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    sessionMatchedMobileRef.current = false;
+  }, [activeHost?.host_id, activeTarget?.id]);
 
   const syncAppliedDisplayStateForKey = useCallback(
     (
@@ -2106,7 +2149,6 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     );
 
     let cancelled = false;
-    let settleVerifyTimer: number | null = null;
 
     const scheduleScaleSettleVerify = (
       desiredScalePct: number,
@@ -2115,11 +2157,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       permWire: boolean
     ) => {
       if (cancelled) return;
-      if (settleVerifyTimer !== null) {
-        window.clearTimeout(settleVerifyTimer);
+      if (scaleSettleVerifyTimerRef.current !== null) {
+        window.clearTimeout(scaleSettleVerifyTimerRef.current);
       }
-      settleVerifyTimer = window.setTimeout(() => {
-        settleVerifyTimer = null;
+      scaleSettleVerifyTimerRef.current = window.setTimeout(() => {
+        scaleSettleVerifyTimerRef.current = null;
         if (cancelled) return;
         void remoteApi
           .listRemoteDisplayModes(hostId, targetId)
@@ -2264,8 +2306,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         });
       return () => {
         cancelled = true;
-        if (settleVerifyTimer !== null) {
-          window.clearTimeout(settleVerifyTimer);
+        if (scaleSettleVerifyTimerRef.current !== null) {
+          window.clearTimeout(scaleSettleVerifyTimerRef.current);
+          scaleSettleVerifyTimerRef.current = null;
         }
       };
     }
@@ -2353,8 +2396,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       });
     return () => {
       cancelled = true;
-      if (settleVerifyTimer !== null) {
-        window.clearTimeout(settleVerifyTimer);
+      if (scaleSettleVerifyTimerRef.current !== null) {
+        window.clearTimeout(scaleSettleVerifyTimerRef.current);
+        scaleSettleVerifyTimerRef.current = null;
       }
     };
   }, [
@@ -2501,6 +2545,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     if (!activeDesktopSessionKey) return;
     const guardKey = activeDesktopTargetKey || activeDesktopSessionKey;
     if (!opts?.fromPolicyScope && activeDesktopTargetKey) {
+      sessionMatchedMobileRef.current = false;
       manualSessionResOverrideRef.current.add(activeDesktopTargetKey);
     }
     fitWindowEdidHintShownRef.current.delete(activeDesktopSessionKey);
@@ -2960,7 +3005,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           )(
             hostId,
             targetId,
-            "original",
+            qualityPresetRef.current === "auto" ? "auto" : "original",
             targetFpsRef.current,
             shortEdge,
             customBitrateMbpsRef.current != null
@@ -3251,7 +3296,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   };
 
   const toggleFullscreen = () => {
-    void remoteApi.setWindowFullscreen(!isFullscreen).then(setIsFullscreen);
+    const nextFs = !isFullscreen;
+    if (nextFs) {
+      collapsePinnedTopBarOnFullscreenEntry();
+    }
+    void remoteApi.setWindowFullscreen(nextFs).then(setIsFullscreen);
   };
 
   const activeFrameW = Math.max(
@@ -3282,6 +3331,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           displayHeight: effDisplayH,
           frameWidth: activeFrameW,
           frameHeight: activeFrameH,
+          logicalFrameWidth: activeTarget.resolution?.[0],
+          logicalFrameHeight: activeTarget.resolution?.[1],
           dpr: liveDpr,
           state: stageViewportState,
           fitWindowResolution,
@@ -3718,8 +3769,22 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     if (remoteW <= 0 || remoteH <= 0) return;
 
     const dims = resolveMobileMatchedPhysDims(realDpr, isCssRotatedRef.current);
-    const rawW = Math.max(1, dims.physLong);
-    const rawH = Math.max(1, dims.physShort);
+    const isViewportLandscapeNow =
+      isNativeLandscape ||
+      isCssRotated90 ||
+      (displayFrameSize.width > 0 && displayFrameSize.height > 0
+        ? displayFrameSize.width >= displayFrameSize.height
+        : typeof window !== "undefined"
+          ? window.innerWidth >= window.innerHeight
+          : true);
+    const rawW = Math.max(
+      1,
+      dims.largeUnrotated || isViewportLandscapeNow ? dims.physLong : dims.physShort
+    );
+    const rawH = Math.max(
+      1,
+      dims.largeUnrotated || isViewportLandscapeNow ? dims.physShort : dims.physLong
+    );
     const mobileAR = rawW / rawH;
     const remoteAR = remoteW / remoteH;
     if (Math.abs(remoteAR - mobileAR) / mobileAR <= 0.04) {
@@ -3732,37 +3797,42 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     }
     autoVddAttemptedEpochRef.current = epochKey;
 
-    const existingVirt = activeHost.targets.find((tg) => tg.capabilities.desktop?.is_virtual);
-    if (existingVirt) {
-      autoVddSessionRef.current = {
-        hostId: activeHost.host_id,
-        vddId: existingVirt.id,
-        origTargetId: activeTarget.id,
-      };
-      onTrackVirtualDisplay?.(activeHost.host_id, existingVirt.id);
-      onSelectTarget(activeHost, existingVirt);
-      return;
-    }
-
-    const scaleDown = Math.min(1, 3840 / rawW, 2160 / rawH);
-    let targetW = Math.round(rawW * scaleDown) & ~1;
-    let targetH = Math.round(rawH * scaleDown) & ~1;
-    if (targetW < 800 || targetH < 600) {
-      const scaleUp = Math.max(800 / Math.max(1, targetW), 600 / Math.max(1, targetH));
-      const maxScale = Math.min(3840 / Math.max(1, targetW), 2160 / Math.max(1, targetH));
-      const effUp = Math.min(scaleUp, maxScale);
-      targetW = Math.min(3840, Math.max(800, Math.round(targetW * effUp) & ~1));
-      targetH = Math.min(2160, Math.max(600, Math.round(targetH * effUp) & ~1));
-    }
-
+    const [targetW, targetH] = clampDisplayDimsByEdge(rawW, rawH);
     const hostId = activeHost.host_id;
-    const origTargetId = activeTarget.id;
-    const hostSnap = activeHost;
-    const beforeIds = new Set(activeHost.targets.map((tg) => tg.id));
     const savedVirtScale =
       getSavedDisplaySystemScale(hostId, "", true)?.scalePercent ?? null;
     const effHiDpi =
       savedVirtScale != null ? savedVirtScale > 100 : shouldAutoEnableHiDpi(isMacTarget);
+
+    const existingVirt = activeHost.targets.find((tg) => tg.capabilities.desktop?.is_virtual);
+    if (existingVirt) {
+      // Do NOT adopt a pre-existing virtual display into `autoVddSessionRef` / `onTrackVirtualDisplay`
+      // so disconnect or toggling `autoVdd` off never tears down a user-created virtual display.
+      onSelectTarget(activeHost, existingVirt);
+      if (shouldAutoResizeForOrientation(existingVirt.resolution, [targetW, targetH])) {
+        void remoteApi
+          .setRemoteDisplayResolution(
+            hostId,
+            existingVirt.id,
+            targetW,
+            targetH,
+            effHiDpi,
+            false,
+            savedVirtScale
+          )
+          .then(() => {
+            setDisplayModesRefreshNonce((n) => n + 1);
+            void remoteApi.refreshHostTargets(hostId).then(() => onRefreshHosts?.()).catch(() => {});
+            void remoteApi.requestRemoteKeyframe(hostId).catch(() => {});
+          })
+          .catch(() => {});
+      }
+      return;
+    }
+
+    const origTargetId = activeTarget.id;
+    const hostSnap = activeHost;
+    const beforeIds = new Set(activeHost.targets.map((tg) => tg.id));
     const desiredRefresh =
       targetFpsRef.current > 60
         ? Math.min(144, Math.max(60, Math.round(targetFpsRef.current)))
@@ -3819,12 +3889,164 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onUntrackVirtualDisplay,
     onRefreshHosts,
     onSelectTarget,
+    isNativeLandscape,
+    isCssRotated90,
+    displayFrameSize.width,
+    displayFrameSize.height,
+  ]);
+
+  const isDisplayFrameLandscape =
+    displayFrameSize.width > 0 && displayFrameSize.height > 0
+      ? displayFrameSize.width >= displayFrameSize.height
+      : isNativeLandscape;
+  useEffect(() => {
+    if (
+      !isMobile ||
+      !isDesktopTarget ||
+      !activeHost?.connected ||
+      !activeTarget?.id ||
+      !isTargetRunning ||
+      viewOnlyMode ||
+      reconnectStatus?.active ||
+      handoffHold
+    ) {
+      return;
+    }
+    const targetKey = activeDesktopTargetKey || `${activeHost.host_id}::${activeTarget.id}`;
+    const policy = savedResPoliciesRef.current[targetKey] ?? null;
+    const isMatchMobilePolicy = policy?.kind === "match_mobile";
+    const isSessionMatchedMobile = sessionMatchedMobileRef.current;
+    if (manualSessionResOverrideRef.current.has(targetKey) && !isSessionMatchedMobile) {
+      return;
+    }
+    const isAutoVddVirtual = Boolean(
+      stagePrefs.mobileAutoVddOnAspectMismatch && activeTarget.capabilities.desktop?.is_virtual
+    );
+    if (!isMatchMobilePolicy && !isSessionMatchedMobile && !isAutoVddVirtual) {
+      return;
+    }
+
+    const hostId = activeHost.host_id;
+    const targetId = activeTarget.id;
+    const curRes = activeTarget.resolution;
+    const isVirtual = Boolean(activeTarget.capabilities.desktop?.is_virtual);
+    if (orientationResizeTimerRef.current !== null) {
+      window.clearTimeout(orientationResizeTimerRef.current);
+    }
+    orientationResizeTimerRef.current = window.setTimeout(() => {
+      orientationResizeTimerRef.current = null;
+      if (manualSessionResOverrideRef.current.has(targetKey) && !sessionMatchedMobileRef.current) {
+        return;
+      }
+      const dims = resolveMobileMatchedPhysDims(realDpr, isCssRotatedRef.current);
+      const isViewportLandscapeNow =
+        isNativeLandscape || isCssRotated90 || isDisplayFrameLandscape;
+      const rawW = Math.max(
+        1,
+        dims.largeUnrotated || isViewportLandscapeNow ? dims.physLong : dims.physShort
+      );
+      const rawH = Math.max(
+        1,
+        dims.largeUnrotated || isViewportLandscapeNow ? dims.physShort : dims.physLong
+      );
+      const [reqW, reqH] = clampDisplayDimsByEdge(rawW, rawH);
+      if (!shouldAutoResizeForOrientation(curRes, [reqW, reqH])) {
+        return;
+      }
+      const dedupeKey = `${targetKey}::${reqW}x${reqH}`;
+      if (lastOrientationResizeKeyRef.current === dedupeKey) {
+        return;
+      }
+      lastOrientationResizeKeyRef.current = dedupeKey;
+      const savedScale = getSavedDisplaySystemScale(hostId, targetId, isVirtual);
+      const reqWinScale =
+        !isMacTarget && savedScale?.applyOnConnect ? savedScale.scalePercent : null;
+      const effHiDpi =
+        reqWinScale != null
+          ? reqWinScale > 100
+          : policy?.kind === "match_mobile" && typeof policy.hiDpi === "boolean"
+          ? policy.hiDpi
+          : shouldAutoEnableHiDpi(isMacTarget);
+      void remoteApi
+        .setRemoteDisplayResolution(
+          hostId,
+          targetId,
+          reqW,
+          reqH,
+          effHiDpi,
+          false,
+          reqWinScale
+        )
+        .then((detail) =>
+          remoteApi
+            .listRemoteDisplayModes(hostId, targetId)
+            .catch(() => null)
+            .then((fresh) => ({ detail, fresh }))
+        )
+        .then(({ detail, fresh }) => {
+          const applied = fresh?.current ?? [reqW, reqH];
+          const hiApplied =
+            fresh?.current_hi_dpi !== undefined
+              ? Boolean(fresh.current_hi_dpi)
+              : typeof detail === "string" && detail.includes("(HiDPI)");
+          syncAppliedDisplayStateForKeyRef.current(
+            targetKey,
+            {
+              width: applied[0],
+              height: applied[1],
+              hiDpi: hiApplied,
+              supportsHiDpi: fresh ? fresh.supports_hi_dpi !== false : undefined,
+            },
+            true
+          );
+          setDisplayModesRefreshNonce((n) => n + 1);
+          void remoteApi.refreshHostTargets(hostId).then(() => onRefreshHosts?.()).catch(() => {});
+          void remoteApi.requestRemoteKeyframe(hostId).catch(() => {});
+        })
+        .catch(() => {
+          if (lastOrientationResizeKeyRef.current === dedupeKey) {
+            lastOrientationResizeKeyRef.current = "";
+          }
+        });
+    }, 350);
+
+    return () => {
+      if (orientationResizeTimerRef.current !== null) {
+        window.clearTimeout(orientationResizeTimerRef.current);
+        orientationResizeTimerRef.current = null;
+      }
+    };
+  }, [
+    isMobile,
+    isDesktopTarget,
+    activeHost?.host_id,
+    activeHost?.connected,
+    activeTarget?.id,
+    activeTarget?.resolution[0],
+    activeTarget?.resolution[1],
+    activeTarget?.capabilities.desktop?.is_virtual,
+    activeDesktopTargetKey,
+    isTargetRunning,
+    viewOnlyMode,
+    reconnectStatus?.active,
+    handoffHold,
+    stagePrefs.mobileAutoVddOnAspectMismatch,
+    isNativeLandscape,
+    isCssRotated90,
+    isDisplayFrameLandscape,
+    realDpr,
+    isMacTarget,
+    onRefreshHosts,
   ]);
 
   const executeDisplayResolutionWithScope = async (
     spec: DisplayResolutionRequestSpec,
     scope: DisplayResolutionScope
   ) => {
+    if (scaleSettleVerifyTimerRef.current !== null) {
+      window.clearTimeout(scaleSettleVerifyTimerRef.current);
+      scaleSettleVerifyTimerRef.current = null;
+    }
     if (!isDesktopTarget || !activeHost?.connected || !activeTarget) {
       setPendingResScopeSpec(null);
       return;
@@ -3833,7 +4055,17 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     const targetId = activeTarget.id;
     const targetKey = activeDesktopTargetKey || `${hostId}::${targetId}`;
     const wirePermanent = scope === "permanent";
-    if (scope === "temporary") {
+    if (spec.kind === "match_mobile") {
+      sessionMatchedMobileRef.current = true;
+    } else {
+      sessionMatchedMobileRef.current = false;
+    }
+    if (spec.kind === "fixed") {
+      manualSessionResOverrideRef.current.add(targetKey);
+      if (scope === "temporary" || scope === "on_connect") {
+        savePreferredDisplayResolutionScope(scope);
+      }
+    } else if (scope === "temporary") {
       manualSessionResOverrideRef.current.add(targetKey);
       savePreferredDisplayResolutionScope("temporary");
     } else {
@@ -4078,6 +4310,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
 
   const handleClearDisplayResolutionPolicy = () => {
     if (!activeHost || !activeTarget) return;
+    sessionMatchedMobileRef.current = false;
     if (activeDesktopTargetKey) {
       manualSessionResOverrideRef.current.delete(activeDesktopTargetKey);
     }
@@ -4766,7 +4999,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     e.preventDefault();
                   }
                 }}
-                onWheel={(e) => onCanvasWheel?.(e)}
+                onWheel={(e) => {
+                  const targetEl = e.target as HTMLElement | null;
+                  if (!desktopLockedPointerActive && targetEl?.closest(".kr-kuku-floating-ctl")) {
+                    return;
+                  }
+                  onCanvasWheel?.(e);
+                }}
                 onContextMenu={(e) => {
                   e.preventDefault();
                 }}
@@ -5337,6 +5576,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           <div
                             className="kr-kuku-floating-ctl"
                             onPointerDown={(e) => e.stopPropagation()}
+                            onWheel={(e) => e.stopPropagation()}
+                            onTouchMove={(e) => e.stopPropagation()}
                             style={{
                               pointerEvents: "auto",
                               position: "absolute",
@@ -5344,8 +5585,16 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               left: 0,
                               width: "min(308px, calc(100vw - 24px))",
                               maxWidth: "calc(100vw - 24px)",
+                              maxHeight: isCssRotated90
+                                ? "calc(100vw - 96px)"
+                                : "calc(100dvh - 108px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))",
                               boxSizing: "border-box",
-                              overflow: "hidden",
+                              overflowY: "auto",
+                              overflowX: "hidden",
+                              overscrollBehavior: "contain",
+                              touchAction: "pan-y",
+                              WebkitOverflowScrolling: "touch",
+                              scrollbarWidth: "thin",
                               padding: "13px 15px 11px",
                               borderRadius: 14,
                               background: "rgba(22, 24, 34, 0.96)",
@@ -5354,12 +5603,16 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               border: "1px solid rgba(255, 255, 255, 0.14)",
                               boxShadow: "0 16px 38px rgba(0, 0, 0, 0.62)",
                               color: "#f4f4f5",
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: 7,
                               zIndex: 32,
                             }}
                           >
+                            <div
+                              style={{
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 7,
+                              }}
+                            >
                             <div
                               style={{
                                 display: "flex",
@@ -5656,6 +5909,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                 {t("kuku.gotItBtn")}
                               </Button>
                             </div>
+                            </div>
                           </div>
                         )}
 
@@ -5664,6 +5918,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           <div
                             className="kr-kuku-floating-ctl"
                             onPointerDown={(e) => e.stopPropagation()}
+                            onWheel={(e) => e.stopPropagation()}
+                            onTouchMove={(e) => e.stopPropagation()}
                             style={{
                               pointerEvents: "auto",
                               position: "absolute",
@@ -5671,6 +5927,16 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               left: 0,
                               width: 268,
                               maxWidth: "calc(100vw - 40px)",
+                              maxHeight: isCssRotated90
+                                ? "calc(100vw - 96px)"
+                                : "calc(100dvh - 108px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px))",
+                              boxSizing: "border-box",
+                              overflowY: "auto",
+                              overflowX: "hidden",
+                              overscrollBehavior: "contain",
+                              touchAction: "pan-y",
+                              WebkitOverflowScrolling: "touch",
+                              scrollbarWidth: "thin",
                               padding: "14px 16px 12px",
                               borderRadius: 14,
                               background: "rgba(34, 36, 46, 0.95)",
@@ -5679,12 +5945,16 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               border: "1px solid rgba(255, 255, 255, 0.12)",
                               boxShadow: "0 16px 38px rgba(0, 0, 0, 0.62)",
                               color: "#f4f4f5",
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: 10,
                               zIndex: 32,
                             }}
                           >
+                            <div
+                              style={{
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 10,
+                              }}
+                            >
                             <div style={{ fontSize: 13.5, fontWeight: 500, lineHeight: 1.52 }}>
                               {t("kuku.netHighLatencyTip")}
                             </div>
@@ -5706,6 +5976,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               >
                                 {t("kuku.gotItBtn")}
                               </Button>
+                            </div>
                             </div>
                           </div>
                         )}
@@ -7842,6 +8113,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       isDesktopTarget ? handleMatchMobileScreenResolution : undefined
                     }
                     desktopTouchMode={desktopTouchMode}
+                    supportsDesktopMultitouch={
+                      supportsDesktopMultitouch ??
+                      (isDesktopTarget && (activeTarget?.capabilities.input.multitouch_slots ?? 0) > 0)
+                    }
                     onChangeDesktopTouchMode={(m) => onChangeDesktopTouchMode?.(m)}
                     floatingMouseVisible={floatingMouseVisible}
                     onToggleFloatingMouse={() => setFloatingMouseVisible((v) => !v)}

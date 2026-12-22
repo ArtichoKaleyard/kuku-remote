@@ -863,6 +863,47 @@ pub async fn connect_by_peer_id(
         cloud_url.filter(|s| !s.trim().is_empty()),
         tok.filter(|s| !s.trim().is_empty()),
     ) {
+        let cached_live_match = kuku_remote_backend::ops::live_cloud_mesh_nodes_snapshot(&backend)
+            .and_then(|nodes| {
+                nodes.into_iter().find(|n| {
+                    (n.online || !n.lan_addrs.is_empty())
+                        && (n.device_id.eq_ignore_ascii_case(&cloud_lookup_id)
+                            || (!relay_lookup_code.is_empty()
+                                && kuku_proto::derive_peer_code(&n.device_id) == relay_lookup_code))
+                })
+            });
+        if let Some(matched) = cached_live_match {
+            match connect_mesh_node(
+                matched,
+                pin.clone(),
+                preferred_official_node_id.clone(),
+                None,
+                None,
+                Arc::clone(&backend),
+                Arc::clone(&ui_port),
+                tx.clone(),
+            )
+            .await
+            {
+                Ok(ok) => return Ok(ok),
+                Err(cache_err) => {
+                    let low = cache_err.to_ascii_lowercase();
+                    let is_auth_or_cancel = low.contains("pin")
+                        || low.contains("password")
+                        || low.contains("auth")
+                        || low.contains("totp")
+                        || low.contains("rejected")
+                        || low.contains("cancel")
+                        || low.contains("host_key_changed")
+                        || low.contains("密码")
+                        || low.contains("安全码")
+                        || low.contains("拒绝");
+                    if is_auth_or_cancel {
+                        return Err(cache_err);
+                    }
+                }
+            }
+        }
         let cloud_client = CloudClient::new(&c_url);
         match cloud_client.resolve_mesh_peer(&c_tok, &cloud_lookup_id).await {
             Ok(matched) => {

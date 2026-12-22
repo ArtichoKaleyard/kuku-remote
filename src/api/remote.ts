@@ -420,6 +420,51 @@ export async function emitHostEvent<T = unknown>(
 /**
  * Sole IPC boundary for `apps/kuku-remote` (`docs/04-AI-VIBE-CODING-RULES.md` §2.2).
  */
+const FULLSCREEN_KEYBOARD_LOCK_KEYS = [
+  "Tab",
+  "AltLeft",
+  "AltRight",
+  "MetaLeft",
+  "MetaRight",
+];
+
+type NavigatorWithKeyboardLock = {
+  keyboard?: {
+    lock?: (keys?: string[]) => Promise<void>;
+    unlock?: () => void;
+  };
+};
+
+export async function tryWebKeyboardLockForFullscreen(enable: boolean): Promise<boolean> {
+  if (typeof navigator === "undefined") {
+    return false;
+  }
+  const kb = (navigator as unknown as NavigatorWithKeyboardLock).keyboard;
+  if (!kb) {
+    return false;
+  }
+  if (enable) {
+    if (typeof kb.lock !== "function") {
+      return false;
+    }
+    try {
+      await kb.lock(FULLSCREEN_KEYBOARD_LOCK_KEYS);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (typeof kb.unlock === "function") {
+    try {
+      kb.unlock();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export const remoteApi = {
   async openWebFrameSocket(hostId: string): Promise<WebSocket> {
     if (README_DEMO_MODE) {
@@ -1592,21 +1637,23 @@ export const remoteApi = {
         } catch {
           await getCurrentWindow().setFullscreen(fullscreen);
         }
-        return await this.getWindowFullscreen();
+        const isFs = await this.getWindowFullscreen();
+        const isWinUa =
+          typeof navigator !== "undefined" && /windows/i.test(navigator.userAgent || "");
+        if (!isFs || isWinUa) {
+          void tryWebKeyboardLockForFullscreen(isFs);
+        }
+        return isFs;
       } catch {
         // fall back to DOM fullscreen API
       }
     }
     if (typeof document !== "undefined") {
       try {
-        const kb = (
-          navigator as unknown as {
-            keyboard?: { lock?: (keys?: string[]) => Promise<void>; unlock?: () => void };
-          }
-        ).keyboard;
+        const kb = (navigator as unknown as NavigatorWithKeyboardLock).keyboard;
         if (fullscreen && !document.fullscreenElement) {
           await document.documentElement.requestFullscreen?.();
-          await kb?.lock?.(["Escape", "Tab", "MetaLeft", "MetaRight"]).catch(() => {});
+          await kb?.lock?.(FULLSCREEN_KEYBOARD_LOCK_KEYS).catch(() => {});
         } else if (!fullscreen && document.fullscreenElement) {
           kb?.unlock?.();
           await document.exitFullscreen?.();

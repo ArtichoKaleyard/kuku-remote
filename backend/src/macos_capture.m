@@ -315,12 +315,13 @@ static void kuku_vt_apply_bitrate(VTCompressionSessionRef session, uint32_t bps)
         CFRelease(avgNum);
     }
     // Apple `kVTCompressionPropertyKey_DataRateLimits` takes `[bytes_per_window, window_seconds]`
-    // in BYTES (never bits!): tighten burst allowance on narrowband <= 6 Mbps links (`1.6x`)
-    // so 3M–5M relays never choke on giant IDR spikes, while keeping `2.8x` headroom on fast links.
+    // in BYTES (never bits!): tighten burst allowance on narrowband <= 3 Mbps (`1.25x`) and
+    // capped/WAN <= 25 Mbps (`1.4x`) streams so relays and user caps never choke on sudden-motion
+    // or IDR spikes, while keeping `2.8x` headroom on high-bitrate LAN links (> 25 Mbps).
     double periodSecs = 1.0;
-    double burstMult = (clampedBps <= 3000000u) ? 1.25 : ((clampedBps <= 6000000u) ? 1.6 : 2.8);
+    double burstMult = (clampedBps <= 3000000u) ? 1.25 : ((clampedBps <= 25000000u) ? 1.4 : 2.8);
     int64_t rawWindowBytes = (int64_t)llround(((double)clampedBps / 8.0) * burstMult);
-    int64_t minWindowBytes = (clampedBps <= 3000000u) ? (56 * 1024) : ((clampedBps <= 6000000u) ? (128 * 1024) : (384 * 1024));
+    int64_t minWindowBytes = (clampedBps <= 3000000u) ? (56 * 1024) : ((clampedBps <= 25000000u) ? (128 * 1024) : (384 * 1024));
     if (rawWindowBytes < minWindowBytes) rawWindowBytes = minWindowBytes;
     if (rawWindowBytes > 48000000) rawWindowBytes = 48000000;
     int32_t burstBytes = (int32_t)rawWindowBytes;

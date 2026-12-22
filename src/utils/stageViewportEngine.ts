@@ -123,6 +123,8 @@ export function computeStageViewportMetrics(params: {
   displayHeight: number;
   frameWidth: number;
   frameHeight: number;
+  logicalFrameWidth?: number;
+  logicalFrameHeight?: number;
   dpr: number;
   state: StageViewportState;
   fitWindowResolution?: boolean;
@@ -154,8 +156,18 @@ export function computeStageViewportMetrics(params: {
     let rawCssHeight: number;
     if (state.scaleMode === "actual_1_1") {
       logicalScale = 1 / dpr;
-      rawCssWidth = frameWidth / dpr;
-      rawCssHeight = frameHeight / dpr;
+      const lw = params.logicalFrameWidth ?? 0;
+      const lh = params.logicalFrameHeight ?? 0;
+      const frameAspect = frameWidth / frameHeight;
+      const useLogical =
+        lw > 0 &&
+        lh > 0 &&
+        lw > frameWidth &&
+        Number.isFinite(frameAspect) &&
+        frameAspect > 0 &&
+        Math.abs(lw / lh - frameAspect) / frameAspect <= 0.03;
+      rawCssWidth = (useLogical ? lw : frameWidth) / dpr;
+      rawCssHeight = (useLogical ? lh : frameHeight) / dpr;
     } else if (state.scaleMode === "custom") {
       const phys = clampPhysicalScale(state.customPhysicalScale);
       logicalScale = phys / dpr;

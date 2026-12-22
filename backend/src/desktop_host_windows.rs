@@ -1677,10 +1677,10 @@ fn query_win32_cursor_on_monitor(monitor: &DesktopMonitorInfo) -> (bool, i32, i3
         }
         let rx = i64::from(ci.pt_screen_pos.x) - i64::from(monitor.origin_x);
         let ry = i64::from(ci.pt_screen_pos.y) - i64::from(monitor.origin_y);
-        let on_mon = rx >= -128
-            && ry >= -128
-            && rx <= i64::from(monitor.width) + 128
-            && ry <= i64::from(monitor.height) + 128;
+        let on_mon = rx >= 0
+            && ry >= 0
+            && rx < i64::from(monitor.width)
+            && ry < i64::from(monitor.height);
         (on_mon, ci.pt_screen_pos.x, ci.pt_screen_pos.y)
     }
 }
@@ -2841,6 +2841,7 @@ impl WinDxgiDuplicator {
             let last_switch_ms = WIN_LAST_MODE_SWITCH_MS.load(Ordering::Acquire);
             let in_mode_switch_grace =
                 last_switch_ms > 0 && now_frame_ms.saturating_sub(last_switch_ms) < 1_500;
+            let host_cloaked = WIN_CURSOR_CLOAKED_FLAG.load(Ordering::Acquire);
             let (cursor_showing, _cur_x, _cur_y) = query_win32_cursor_on_monitor(monitor);
             let (mut hw_vis, mut cursor_baked_in_tex) = update_dxgi_cursor_visibility(
                 &mut self.saw_hw_pointer,
@@ -2848,7 +2849,7 @@ impl WinDxgiDuplicator {
                 &mut self.sw_cursor_hidden_streak,
                 frame_info.LastMouseUpdateTime,
                 frame_info.PointerPosition.Visible.as_bool(),
-                cursor_showing,
+                cursor_showing && !host_cloaked,
                 sw_likely,
                 !no_desktop_present,
                 in_mode_switch_grace,
@@ -4651,7 +4652,33 @@ struct WinSavedDisplayMode {
     width: u32,
     height: u32,
     frequency: u32,
+    orientation: u32,
 }
+
+const EDS_ROTATEDMODE_FLAG: u32 = 0x0000_0004;
+const DM_DISPLAYORIENTATION_FLAG: u32 = 0x0000_0080;
+const CURATED_VDD_LANDSCAPE_PRESETS: &[(u32, u32)] = &[
+    (1280, 720),
+    (1280, 800),
+    (1366, 768),
+    (1440, 900),
+    (1600, 900),
+    (1680, 1050),
+    (1920, 1080),
+    (1920, 1200),
+    (2048, 1152),
+    (2048, 1280),
+    (2160, 1440),
+    (2240, 1400),
+    (2304, 1440),
+    (2560, 1080),
+    (2560, 1440),
+    (2560, 1600),
+    (2880, 1800),
+    (3000, 2000),
+    (3440, 1440),
+    (3840, 2160),
+];
 
 static WIN_SAVED_MODES: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, WinSavedDisplayMode>>,
@@ -4967,7 +4994,11 @@ fn apply_mode_to_windows_display_device(
     target_hz: u32,
     pos_x: i32,
 ) -> bool {
-    use windows::Win32::Graphics::Gdi::{DEVMODEW, DEVMODE_FIELD_FLAGS};
+    use windows::Win32::Graphics::Gdi::{
+        DEVMODE_DISPLAY_ORIENTATION, DEVMODE_FIELD_FLAGS, DEVMODEW, ENUM_CURRENT_SETTINGS,
+        ENUM_DISPLAY_SETTINGS_FLAGS, ENUM_DISPLAY_SETTINGS_MODE, EnumDisplaySettingsExW,
+        EnumDisplaySettingsW,
+    };
     const CDS_UPDATEREGISTRY: u32 = 0x0000_0001;
     const CDS_NORESET: u32 = 0x1000_0000;
     const DM_POSITION: u32 = 0x0000_0020;
@@ -4976,43 +5007,112 @@ fn apply_mode_to_windows_display_device(
     const DM_BITSPERPEL: u32 = 0x0004_0000;
     const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
 
-    for candidate_hz in [Some(target_hz), Some(60), None] {
-        let mut fields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
-        let mut dm = DEVMODEW {
+    let cur_orient = unsafe {
+        let mut cur_dm = DEVMODEW {
             dmSize: size_of::<DEVMODEW>() as u16,
-            dmBitsPerPel: 32,
-            dmPelsWidth: target_w,
-            dmPelsHeight: target_h,
             ..Default::default()
         };
-        if let Some(hz) = candidate_hz {
-            dm.dmDisplayFrequency = hz;
-            fields |= DM_DISPLAYFREQUENCY;
+        if EnumDisplaySettingsW(
+            windows::core::PCWSTR(dev_name_w),
+            ENUM_CURRENT_SETTINGS,
+            &mut cur_dm,
+        )
+        .as_bool()
+        {
+            cur_dm.Anonymous1.Anonymous2.dmDisplayOrientation.0
+        } else {
+            0
         }
-        dm.dmFields = DEVMODE_FIELD_FLAGS(fields);
-        dm.Anonymous1.Anonymous2.dmPosition.x = pos_x;
-        dm.Anonymous1.Anonymous2.dmPosition.y = 0;
-
-        unsafe {
-            let staged = ChangeDisplaySettingsExW(
-                dev_name_w,
-                &dm,
-                ptr::null_mut(),
-                CDS_UPDATEREGISTRY | CDS_NORESET,
-                ptr::null_mut(),
-            );
-            if staged == 0 {
-                let applied = ChangeDisplaySettingsExW(
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null_mut(),
-                    0,
-                    ptr::null_mut(),
-                );
-                if applied == 0 {
-                    return true;
+    };
+    let mut target_orient: Option<u32> = None;
+    let mut best_hz: u32 = 0;
+    unsafe {
+        for idx in 0..2048u32 {
+            let mut enum_dm = DEVMODEW {
+                dmSize: size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if !EnumDisplaySettingsExW(
+                windows::core::PCWSTR(dev_name_w),
+                ENUM_DISPLAY_SETTINGS_MODE(idx),
+                &mut enum_dm,
+                ENUM_DISPLAY_SETTINGS_FLAGS(EDS_ROTATEDMODE_FLAG),
+            )
+            .as_bool()
+            {
+                break;
+            }
+            if enum_dm.dmBitsPerPel >= 24
+                && enum_dm.dmPelsWidth == target_w
+                && enum_dm.dmPelsHeight == target_h
+            {
+                let orient = enum_dm.Anonymous1.Anonymous2.dmDisplayOrientation.0;
+                let better = target_orient.is_none()
+                    || (orient == cur_orient && target_orient != Some(cur_orient))
+                    || (orient == 0 && target_orient != Some(cur_orient) && target_orient != Some(0))
+                    || (target_orient == Some(orient) && enum_dm.dmDisplayFrequency > best_hz);
+                if better {
+                    target_orient = Some(orient);
+                    best_hz = enum_dm.dmDisplayFrequency;
                 }
             }
+        }
+    }
+    let orient_to_apply = target_orient.or(
+        if target_w > target_h && (cur_orient == 1 || cur_orient == 3) {
+            Some(0)
+        } else {
+            None
+        },
+    );
+
+    for orient_opt in [orient_to_apply, None] {
+        for candidate_hz in [Some(target_hz), Some(60), None] {
+            let mut fields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+            let mut dm = DEVMODEW {
+                dmSize: size_of::<DEVMODEW>() as u16,
+                dmBitsPerPel: 32,
+                dmPelsWidth: target_w,
+                dmPelsHeight: target_h,
+                ..Default::default()
+            };
+            if let Some(orient) = orient_opt {
+                dm.Anonymous1.Anonymous2.dmDisplayOrientation =
+                    DEVMODE_DISPLAY_ORIENTATION(orient);
+                fields |= DM_DISPLAYORIENTATION_FLAG;
+            }
+            if let Some(hz) = candidate_hz {
+                dm.dmDisplayFrequency = hz;
+                fields |= DM_DISPLAYFREQUENCY;
+            }
+            dm.dmFields = DEVMODE_FIELD_FLAGS(fields);
+            dm.Anonymous1.Anonymous2.dmPosition.x = pos_x;
+            dm.Anonymous1.Anonymous2.dmPosition.y = 0;
+
+            unsafe {
+                let staged = ChangeDisplaySettingsExW(
+                    dev_name_w,
+                    &dm,
+                    ptr::null_mut(),
+                    CDS_UPDATEREGISTRY | CDS_NORESET,
+                    ptr::null_mut(),
+                );
+                if staged == 0 {
+                    let applied = ChangeDisplaySettingsExW(
+                        ptr::null(),
+                        ptr::null(),
+                        ptr::null_mut(),
+                        0,
+                        ptr::null_mut(),
+                    );
+                    if applied == 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        if orient_to_apply.is_none() {
+            break;
         }
     }
     false
@@ -7337,20 +7437,34 @@ pub fn list_monitor_display_modes(
                 dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
                 ..Default::default()
             };
-            if !windows::Win32::Graphics::Gdi::EnumDisplaySettingsW(
+            if !windows::Win32::Graphics::Gdi::EnumDisplaySettingsExW(
                 windows::core::PCWSTR(sz_dev.as_ptr()),
                 windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(idx),
                 &mut dm,
+                windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_FLAGS(EDS_ROTATEDMODE_FLAG),
             )
             .as_bool()
             {
                 break;
             }
-            if dm.dmBitsPerPel >= 24 && dm.dmPelsWidth >= 800 && dm.dmPelsHeight >= 600 {
+            if dm.dmBitsPerPel >= 24 && dm.dmPelsWidth >= 600 && dm.dmPelsHeight >= 600 {
                 let pair = (dm.dmPelsWidth, dm.dmPelsHeight);
                 if !unique.contains(&pair) {
                     unique.push(pair);
                 }
+            }
+        }
+    }
+    if monitor.is_virtual && crate::win_vdd::is_mtt_vdd_wudf_registered() {
+        for &preset in CURATED_VDD_LANDSCAPE_PRESETS {
+            if !unique.contains(&preset) {
+                unique.push(preset);
+            }
+        }
+        if cur.0 < cur.1 {
+            let landscape_swap = (cur.1, cur.0);
+            if !unique.contains(&landscape_swap) {
+                unique.push(landscape_swap);
             }
         }
     }
@@ -7392,9 +7506,29 @@ pub fn list_monitor_display_modes(
         && (dpi_info.as_ref().is_some_and(|d| {
             d.max_rel > d.min_rel || (has_hd_mode && (cur.0 < 1280 || cur.1 < 720))
         }) || current_hi_dpi);
-    let modes = unique
+    let is_curated_vdd = monitor.is_virtual && crate::win_vdd::is_mtt_vdd_wudf_registered();
+    let landscape_swap = if cur.0 < cur.1 {
+        Some((cur.1, cur.0))
+    } else {
+        None
+    };
+    let mut prioritized = unique.clone();
+    prioritized.sort_by_key(|m| {
+        let tier = if *m == cur || *m == orig {
+            0u8
+        } else if is_curated_vdd
+            && (CURATED_VDD_LANDSCAPE_PRESETS.contains(m) || landscape_swap == Some(*m))
+        {
+            1u8
+        } else {
+            2u8
+        };
+        (tier, std::cmp::Reverse(m.0 as u64 * m.1 as u64))
+    });
+    prioritized.truncate(40);
+    prioritized.sort_by_key(|a| std::cmp::Reverse(a.0 as u64 * a.1 as u64));
+    let modes = prioritized
         .into_iter()
-        .take(40)
         .map(|(w, h)| kuku_proto::DisplayResolutionOption {
             width: w,
             height: h,
@@ -7603,6 +7737,7 @@ pub fn recover_crashed_display_overrides_from_marker(data_dir: &std::path::Path)
                 width: entry.width,
                 height: entry.height,
                 frequency: entry.frequency,
+                orientation: 0,
             };
             unsafe {
                 restore_single_saved_display_mode(&saved);
@@ -7680,10 +7815,11 @@ unsafe fn restore_single_saved_display_mode(saved: &WinSavedDisplayMode) {
     const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
 
     unsafe {
+        let orient_fields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYORIENTATION_FLAG;
         let initial_fields = if saved.frequency > 0 {
-            DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY
+            orient_fields | DM_DISPLAYFREQUENCY
         } else {
-            DM_PELSWIDTH | DM_PELSHEIGHT
+            orient_fields
         };
         let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW {
             dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
@@ -7693,6 +7829,8 @@ unsafe fn restore_single_saved_display_mode(saved: &WinSavedDisplayMode) {
             dmFields: windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(initial_fields),
             ..Default::default()
         };
+        dm.Anonymous1.Anonymous2.dmDisplayOrientation =
+            windows::Win32::Graphics::Gdi::DEVMODE_DISPLAY_ORIENTATION(saved.orientation);
         // Dynamic non-registry mode (`dwFlags = 0`, NEVER `CDS_UPDATEREGISTRY`) so power loss,
         // hard kill, or reboot never alters the user's permanent Windows Registry display mode.
         let mut rc = ChangeDisplaySettingsExW(
@@ -7703,8 +7841,7 @@ unsafe fn restore_single_saved_display_mode(saved: &WinSavedDisplayMode) {
             ptr::null_mut(),
         );
         if rc != 0 && saved.frequency > 0 {
-            dm.dmFields =
-                windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(DM_PELSWIDTH | DM_PELSHEIGHT);
+            dm.dmFields = windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(orient_fields);
             rc = ChangeDisplaySettingsExW(
                 saved.device_w.as_ptr(),
                 &dm,
@@ -7712,6 +7849,34 @@ unsafe fn restore_single_saved_display_mode(saved: &WinSavedDisplayMode) {
                 0,
                 ptr::null_mut(),
             );
+        }
+        if rc != 0 {
+            // Fallback without forcing orientation (e.g., legacy crash marker without orientation)
+            let no_orient_fields = if saved.frequency > 0 {
+                DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY
+            } else {
+                DM_PELSWIDTH | DM_PELSHEIGHT
+            };
+            dm.dmFields = windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(no_orient_fields);
+            rc = ChangeDisplaySettingsExW(
+                saved.device_w.as_ptr(),
+                &dm,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+            );
+            if rc != 0 && saved.frequency > 0 {
+                dm.dmFields = windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(
+                    DM_PELSWIDTH | DM_PELSHEIGHT,
+                );
+                rc = ChangeDisplaySettingsExW(
+                    saved.device_w.as_ptr(),
+                    &dm,
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                );
+            }
         }
         if rc != 0 {
             let _ = ChangeDisplaySettingsExW(
@@ -7791,37 +7956,53 @@ fn should_inject_mtt_vdd_custom_mode(
     exact_hz == 0 && is_virtual && wudf_registered
 }
 
+type WinEnumeratedMode = (u32, u32, u32, u32);
+
 fn enumerate_win_display_modes(
     sz_dev: &[u16; 32],
     match_w: u32,
     match_h: u32,
-) -> (u32, Vec<(u32, u32, u32)>) {
+) -> (u32, u32, Vec<WinEnumeratedMode>) {
     let mut exact_hz: u32 = 0;
-    let mut candidates: Vec<(u32, u32, u32)> = Vec::new();
+    let mut exact_orient: u32 = 0;
+    let mut candidates: Vec<WinEnumeratedMode> = Vec::new();
     for idx in 0..2048u32 {
         let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW {
             dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
             ..Default::default()
         };
         let ok = unsafe {
-            windows::Win32::Graphics::Gdi::EnumDisplaySettingsW(
+            windows::Win32::Graphics::Gdi::EnumDisplaySettingsExW(
                 windows::core::PCWSTR(sz_dev.as_ptr()),
                 windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(idx),
                 &mut dm,
+                windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_FLAGS(EDS_ROTATEDMODE_FLAG),
             )
             .as_bool()
         };
         if !ok {
             break;
         }
-        if dm.dmBitsPerPel >= 24 && dm.dmPelsWidth >= 800 && dm.dmPelsHeight >= 600 {
+        if dm.dmBitsPerPel >= 24 && dm.dmPelsWidth >= 600 && dm.dmPelsHeight >= 600 {
+            let dm_orient = unsafe { dm.Anonymous1.Anonymous2.dmDisplayOrientation.0 };
             if dm.dmPelsWidth == match_w && dm.dmPelsHeight == match_h {
-                exact_hz = exact_hz.max(dm.dmDisplayFrequency);
+                let better = exact_hz == 0
+                    || (dm_orient == 0 && exact_orient != 0)
+                    || (dm_orient == exact_orient && dm.dmDisplayFrequency > exact_hz);
+                if better {
+                    exact_hz = dm.dmDisplayFrequency;
+                    exact_orient = dm_orient;
+                }
             }
-            candidates.push((dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency));
+            candidates.push((
+                dm.dmPelsWidth,
+                dm.dmPelsHeight,
+                dm.dmDisplayFrequency,
+                dm_orient,
+            ));
         }
     }
-    (exact_hz, candidates)
+    (exact_hz, exact_orient, candidates)
 }
 
 pub fn set_monitor_display_resolution(
@@ -7878,16 +8059,22 @@ pub fn set_monitor_display_resolution(
         unsafe {
             if let Some(saved) = saved_opt {
                 if persist_os {
+                    let orient_fields =
+                        DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYORIENTATION_FLAG;
                     let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW {
                         dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
                         dmPelsWidth: saved.width,
                         dmPelsHeight: saved.height,
                         dmDisplayFrequency: saved.frequency,
                         dmFields: windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(
-                            DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY,
+                            orient_fields | DM_DISPLAYFREQUENCY,
                         ),
                         ..Default::default()
                     };
+                    dm.Anonymous1.Anonymous2.dmDisplayOrientation =
+                        windows::Win32::Graphics::Gdi::DEVMODE_DISPLAY_ORIENTATION(
+                            saved.orientation,
+                        );
                     if ChangeDisplaySettingsExW(
                         saved.device_w.as_ptr(),
                         &dm,
@@ -7896,9 +8083,8 @@ pub fn set_monitor_display_resolution(
                         ptr::null_mut(),
                     ) != 0
                     {
-                        dm.dmFields = windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(
-                            DM_PELSWIDTH | DM_PELSHEIGHT,
-                        );
+                        dm.dmFields =
+                            windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(orient_fields);
                         if ChangeDisplaySettingsExW(
                             saved.device_w.as_ptr(),
                             &dm,
@@ -8134,6 +8320,7 @@ pub fn set_monitor_display_resolution(
                         width: dm.dmPelsWidth,
                         height: dm.dmPelsHeight,
                         frequency: dm.dmDisplayFrequency.max(60),
+                        orientation: dm.Anonymous1.Anonymous2.dmDisplayOrientation.0,
                     },
                 );
                 sync_display_override_crash_marker(&guard);
@@ -8150,7 +8337,25 @@ pub fn set_monitor_display_resolution(
     let mut chosen_w = req_w;
     let mut chosen_h = req_h;
     unsafe {
-        let (mut exact_hz, mut candidates) = enumerate_win_display_modes(&sz_dev, req_w, req_h);
+        let cur_orient = {
+            let mut cur_dm = windows::Win32::Graphics::Gdi::DEVMODEW {
+                dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if windows::Win32::Graphics::Gdi::EnumDisplaySettingsW(
+                windows::core::PCWSTR(sz_dev.as_ptr()),
+                windows::Win32::Graphics::Gdi::ENUM_CURRENT_SETTINGS,
+                &mut cur_dm,
+            )
+            .as_bool()
+            {
+                cur_dm.Anonymous1.Anonymous2.dmDisplayOrientation.0
+            } else {
+                0
+            }
+        };
+        let (mut exact_hz, mut exact_orient, mut candidates) =
+            enumerate_win_display_modes(&sz_dev, req_w, req_h);
 
         if should_inject_mtt_vdd_custom_mode(
             exact_hz,
@@ -8159,7 +8364,7 @@ pub fn set_monitor_display_resolution(
         ) {
             let fallback_hz = candidates
                 .iter()
-                .map(|&(_, _, hz)| hz)
+                .map(|&(_, _, hz, _)| hz)
                 .max()
                 .unwrap_or(monitor.refresh_rate);
             let (inj_w, inj_h, inj_hz) =
@@ -8192,13 +8397,14 @@ pub fn set_monitor_display_resolution(
                     if attempt > 0 {
                         std::thread::sleep(std::time::Duration::from_millis(150));
                     }
-                    let (refreshed_exact_hz, refreshed_candidates) =
+                    let (refreshed_exact_hz, refreshed_exact_orient, refreshed_candidates) =
                         enumerate_win_display_modes(&sz_dev, inj_w, inj_h);
                     if !refreshed_candidates.is_empty() {
                         candidates = refreshed_candidates;
                     }
                     if refreshed_exact_hz > 0 {
                         exact_hz = refreshed_exact_hz;
+                        exact_orient = refreshed_exact_orient;
                         chosen_w = inj_w;
                         chosen_h = inj_h;
                         break;
@@ -8208,24 +8414,42 @@ pub fn set_monitor_display_resolution(
         }
 
         let mut best_hz: u32 = exact_hz;
+        let mut best_orient: u32 = exact_orient;
         if exact_hz == 0 && !candidates.is_empty() {
             let mut best_pen = f64::INFINITY;
-            for (mw, mh, mhz) in candidates {
+            for (mw, mh, mhz, morient) in candidates {
+                let orient_pen = if morient == 0 { 0.0 } else { 0.00001 };
                 let pen = super::score_display_mode_fit(req_w, req_h, mw, mh)
-                    - ((mhz.min(144) as f64) * 0.0001);
+                    - ((mhz.min(144) as f64) * 0.0001)
+                    + orient_pen;
                 if pen < best_pen {
                     best_pen = pen;
                     chosen_w = mw;
                     chosen_h = mh;
                     best_hz = mhz;
+                    best_orient = morient;
                 }
             }
         }
 
-        let (freq, fields) = if best_hz >= 50 {
-            (best_hz, DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY)
+        let target_orient = if exact_hz > 0 || best_hz > 0 {
+            best_orient
+        } else if chosen_w > chosen_h && (cur_orient == 1 || cur_orient == 3) {
+            0
         } else {
-            (0, DM_PELSWIDTH | DM_PELSHEIGHT)
+            cur_orient
+        };
+        let set_orient = target_orient != cur_orient;
+        let orient_flag = if set_orient {
+            DM_DISPLAYORIENTATION_FLAG
+        } else {
+            0
+        };
+        let base_fields = DM_PELSWIDTH | DM_PELSHEIGHT | orient_flag;
+        let (freq, fields) = if best_hz >= 50 {
+            (best_hz, base_fields | DM_DISPLAYFREQUENCY)
+        } else {
+            (0, base_fields)
         };
         let mut target_dm = windows::Win32::Graphics::Gdi::DEVMODEW {
             dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
@@ -8235,11 +8459,21 @@ pub fn set_monitor_display_resolution(
             dmFields: windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(fields),
             ..Default::default()
         };
+        if set_orient {
+            target_dm.Anonymous1.Anonymous2.dmDisplayOrientation =
+                windows::Win32::Graphics::Gdi::DEVMODE_DISPLAY_ORIENTATION(target_orient);
+        }
 
-        // Temporary changes use `dwflags = 0` (session-only, never touching Windows Registry);
-        // explicit permanent changes (`persist_os == true`) use `CDS_UPDATEREGISTRY` (with `0`
-        // fallback) and clear `WIN_SAVED_MODES` so disconnecting will NOT revert the resolution.
-        let primary_flags = if persist_os { CDS_UPDATEREGISTRY } else { 0 };
+        // Physical temporary changes use `dwflags = 0` (session-only, never touching Registry);
+        // permanent physical changes AND virtual (`MttVDD`) displays use `CDS_UPDATEREGISTRY`
+        // (with `0` fallback) so IddCx/DWM won't snap a virtual display back after ~469ms.
+        // (`WIN_SAVED_MODES` remains skipped for `monitor.is_virtual` so disconnect tears down VDD cleanly.)
+        let update_registry = persist_os || monitor.is_virtual;
+        let primary_flags = if update_registry {
+            CDS_UPDATEREGISTRY
+        } else {
+            0
+        };
         let mut rc = ChangeDisplaySettingsExW(
             sz_dev.as_ptr(),
             &target_dm,
@@ -8250,7 +8484,7 @@ pub fn set_monitor_display_resolution(
         if rc != 0 && best_hz >= 50 {
             // Retry without forcing refresh rate if monitor prefers 60Hz at this resolution
             target_dm.dmFields =
-                windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(DM_PELSWIDTH | DM_PELSHEIGHT);
+                windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(base_fields);
             rc = ChangeDisplaySettingsExW(
                 sz_dev.as_ptr(),
                 &target_dm,
@@ -8259,7 +8493,7 @@ pub fn set_monitor_display_resolution(
                 ptr::null_mut(),
             );
         }
-        if rc != 0 && persist_os {
+        if rc != 0 && update_registry {
             // Fallback to live mode switch if Registry write is restricted in the current session
             target_dm.dmFields = windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(fields);
             rc = ChangeDisplaySettingsExW(
@@ -8270,9 +8504,8 @@ pub fn set_monitor_display_resolution(
                 ptr::null_mut(),
             );
             if rc != 0 && best_hz >= 50 {
-                target_dm.dmFields = windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(
-                    DM_PELSWIDTH | DM_PELSHEIGHT,
-                );
+                target_dm.dmFields =
+                    windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(base_fields);
                 rc = ChangeDisplaySettingsExW(
                     sz_dev.as_ptr(),
                     &target_dm,
@@ -10369,7 +10602,7 @@ fn sync_calling_thread_to_input_desktop() -> (bool, bool) {
         let cur_name = query_desktop_name_win32(cur_desk).unwrap_or_default();
         let switched_thread_ok =
             if !input_name.is_empty() && !input_name.eq_ignore_ascii_case(&cur_name) {
-                release_all_modifiers_with_state(None);
+                release_all_modifiers_with_state_ex(None, true);
                 SetThreadDesktop(h_input) != 0
             } else {
                 true
@@ -13655,6 +13888,14 @@ fn send_inputs(inputs: &[INPUT]) -> bool {
 }
 
 fn is_visual_mutating_input_packet(packet: &KrpInputPacket, prev_buttons: u8) -> bool {
+    is_visual_mutating_input_packet_with_touch(packet, prev_buttons, false)
+}
+
+fn is_visual_mutating_input_packet_with_touch(
+    packet: &KrpInputPacket,
+    prev_buttons: u8,
+    multitouch_down: bool,
+) -> bool {
     match packet {
         KrpInputPacket::PointerMouse { buttons, .. } => {
             *buttons != 0 || *buttons != prev_buttons
@@ -13666,13 +13907,133 @@ fn is_visual_mutating_input_packet(packet: &KrpInputPacket, prev_buttons: u8) ->
             v_opt.is_some() || h_opt.is_some()
         }
         KrpInputPacket::Multitouch { slots, .. } => {
-            slots.iter().any(|s| s.tracking_id >= 0 && s.pressure > 0) || prev_buttons != 0
+            slots.iter().any(|s| s.tracking_id >= 0 && s.pressure > 0)
+                || prev_buttons != 0
+                || multitouch_down
         }
         KrpInputPacket::HidKey { .. } => true,
         KrpInputPacket::TextCommit(text) => !text.is_empty(),
         KrpInputPacket::TrackpadGesture { .. } => true,
         KrpInputPacket::NavAction(_) => true,
         _ => false,
+    }
+}
+
+type InitializeTouchInjectionFn = unsafe extern "system" fn(u32, u32) -> i32;
+type InjectTouchInputFn =
+    unsafe extern "system" fn(u32, *const super::WinPointerTouchInfo) -> i32;
+
+#[derive(Clone, Copy)]
+struct WinTouchApi {
+    init: InitializeTouchInjectionFn,
+    inject: InjectTouchInputFn,
+}
+
+static WIN_TOUCH_STATE: std::sync::OnceLock<std::sync::Mutex<super::WinTouchState>> =
+    std::sync::OnceLock::new();
+
+fn resolve_win_touch_api() -> Option<WinTouchApi> {
+    static API: std::sync::OnceLock<Option<WinTouchApi>> = std::sync::OnceLock::new();
+    *API.get_or_init(|| unsafe {
+        let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        let mut hmod = GetModuleHandleW(user32.as_ptr());
+        if hmod.is_null() {
+            hmod = LoadLibraryW(user32.as_ptr());
+        }
+        if hmod.is_null() {
+            return None;
+        }
+        let p_init = GetProcAddress(hmod, c"InitializeTouchInjection".as_ptr());
+        let p_inject = GetProcAddress(hmod, c"InjectTouchInput".as_ptr());
+        if p_init.is_null() || p_inject.is_null() {
+            return None;
+        }
+        Some(WinTouchApi {
+            init: std::mem::transmute::<*const c_void, InitializeTouchInjectionFn>(p_init),
+            inject: std::mem::transmute::<*const c_void, InjectTouchInputFn>(p_inject),
+        })
+    })
+}
+
+pub fn supports_native_multitouch() -> bool {
+    resolve_win_touch_api().is_some()
+}
+
+fn cancel_all_active_win_touches(reset_init: bool) {
+    if cfg!(test) {
+        if let Some(lock) = WIN_TOUCH_STATE.get()
+            && let Ok(mut st) = lock.lock()
+        {
+            st.clear_active();
+            if reset_init {
+                st.initialized = false;
+            }
+        }
+        return;
+    }
+    if let Some(lock) = WIN_TOUCH_STATE.get() {
+        let mut st = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let frame = st.build_cancel_all_frame();
+        if reset_init {
+            st.initialized = false;
+        }
+        if !frame.is_empty()
+            && let Some(api) = resolve_win_touch_api()
+        {
+            let _ = unsafe { (api.inject)(frame.len() as u32, frame.as_ptr()) };
+        }
+    }
+}
+
+fn resolve_target_monitor_rect(monitor: &DesktopMonitorInfo) -> RECT {
+    let resolve_rect = |mon: &DesktopMonitorInfo| -> Option<RECT> {
+        if mon.native_id == 0 {
+            return None;
+        }
+        let mut mi: MONITORINFOEXW = unsafe { zeroed() };
+        mi.cb_size = size_of::<MONITORINFOEXW>() as u32;
+        let hmon = mon.native_id as usize as *mut c_void;
+        (unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0).then_some(mi.rc_monitor)
+    };
+    if monitor.id == super::ALL_MONITORS_TARGET_ID {
+        let vb = super::compute_virtual_desktop_bounds(&list_monitors())
+            .unwrap_or_else(|| monitor.clone());
+        RECT {
+            left: vb.origin_x,
+            top: vb.origin_y,
+            right: vb.origin_x + (vb.width as i32),
+            bottom: vb.origin_y + (vb.height as i32),
+        }
+    } else {
+        resolve_rect(monitor)
+            .or_else(|| {
+                // Stale HMONITOR after hotplug / DPI / mode switch: refresh immediately
+                if let Some(mc) = WIN_MONITOR_CACHE.get()
+                    && let Ok(mut g) = mc.lock()
+                {
+                    *g = None;
+                }
+                let refreshed = list_monitors();
+                refreshed
+                    .iter()
+                    .find(|m| m.id == monitor.id)
+                    .or_else(|| refreshed.first())
+                    .map(|m| RECT {
+                        left: m.origin_x,
+                        top: m.origin_y,
+                        right: m.origin_x + (m.width as i32),
+                        bottom: m.origin_y + (m.height as i32),
+                    })
+            })
+            .unwrap_or(RECT {
+                left: monitor.origin_x,
+                top: monitor.origin_y,
+                right: monitor.origin_x + (monitor.width as i32),
+                bottom: monitor.origin_y + (monitor.height as i32),
+            })
     }
 }
 
@@ -13712,7 +14073,11 @@ pub fn dispatch_input(
     if !matches!(packet, KrpInputPacket::ReleaseAll) {
         let now_in_ms = win_monotonic_ms();
         WIN_LAST_INPUT_AT_MS.store(now_in_ms, Ordering::Relaxed);
-        if is_visual_mutating_input_packet(packet, state.last_buttons) {
+        if is_visual_mutating_input_packet_with_touch(
+            packet,
+            state.last_buttons,
+            state.multitouch_down,
+        ) {
             WIN_LAST_VISUAL_INPUT_AT_MS.store(now_in_ms, Ordering::Relaxed);
         }
     }
@@ -13975,19 +14340,10 @@ fn dispatch_input_inner(
                 ensure_headless_virtual_mouse_present(true);
             }
             LAST_REMOTE_POINTER_INJECT_MS.store(kuku_remote::now_epoch_ms(), Ordering::Release);
-            let is_move = if *relative {
-                *x_or_dx != 0 || *y_or_dy != 0
-            } else {
-                let moved = !state.seeded_abs
-                    || (f64::from(*x_or_dx) - state.last_abs_x).abs() > 0.5
-                    || (f64::from(*y_or_dy) - state.last_abs_y).abs() > 0.5;
+            if !*relative {
                 state.last_abs_x = f64::from(*x_or_dx);
                 state.last_abs_y = f64::from(*y_or_dy);
                 state.seeded_abs = true;
-                moved
-            };
-            if is_move {
-                WIN_LAST_REMOTE_MOUSE_MOVE_MS.store(win_monotonic_ms(), Ordering::Relaxed);
             }
             let mut flags = 0u32;
             let ((dx, dy), (inject_sx, inject_sy)) = if *relative {
@@ -14006,52 +14362,7 @@ fn dispatch_input_inner(
                     ),
                 )
             } else {
-                let resolve_rect = |mon: &DesktopMonitorInfo| -> Option<RECT> {
-                    if mon.native_id == 0 {
-                        return None;
-                    }
-                    let mut mi: MONITORINFOEXW = unsafe { zeroed() };
-                    mi.cb_size = size_of::<MONITORINFOEXW>() as u32;
-                    let hmon = mon.native_id as usize as *mut c_void;
-                    (unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0).then_some(mi.rc_monitor)
-                };
-                let rc = if monitor.id == super::ALL_MONITORS_TARGET_ID {
-                    let vb = super::compute_virtual_desktop_bounds(&list_monitors())
-                        .unwrap_or_else(|| monitor.clone());
-                    RECT {
-                        left: vb.origin_x,
-                        top: vb.origin_y,
-                        right: vb.origin_x + (vb.width as i32),
-                        bottom: vb.origin_y + (vb.height as i32),
-                    }
-                } else {
-                    resolve_rect(monitor)
-                        .or_else(|| {
-                            // Stale HMONITOR after hotplug / DPI / mode switch: refresh immediately
-                            if let Some(mc) = WIN_MONITOR_CACHE.get()
-                                && let Ok(mut g) = mc.lock()
-                            {
-                                *g = None;
-                            }
-                            let refreshed = list_monitors();
-                            refreshed
-                                .iter()
-                                .find(|m| m.id == monitor.id)
-                                .or_else(|| refreshed.first())
-                                .map(|m| RECT {
-                                    left: m.origin_x,
-                                    top: m.origin_y,
-                                    right: m.origin_x + (m.width as i32),
-                                    bottom: m.origin_y + (m.height as i32),
-                                })
-                        })
-                        .unwrap_or(RECT {
-                            left: monitor.origin_x,
-                            top: monitor.origin_y,
-                            right: monitor.origin_x + (monitor.width as i32),
-                            bottom: monitor.origin_y + (monitor.height as i32),
-                        })
-                };
+                let rc = resolve_target_monitor_rect(monitor);
                 let mw = (rc.right - rc.left).max(1) as f64;
                 let mh = (rc.bottom - rc.top).max(1) as f64;
                 let nx = (*x_or_dx).clamp(0, 65_535) as f64 / 65_535.0;
@@ -14070,6 +14381,31 @@ fn dispatch_input_inner(
                 let ay = (((rel_y * 65_536) + 32_768 + (vh - 1)) / vh).clamp(0, 65_535) as i32;
                 flags |= MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
                 ((ax, ay), (target_x as i32, target_y as i32))
+            };
+            let moved_px = if *relative {
+                let rdx = i64::from(*x_or_dx);
+                let rdy = i64::from(*y_or_dy);
+                ((rdx.saturating_mul(rdx).saturating_add(rdy.saturating_mul(rdy))) as f64)
+                    .sqrt()
+                    .round() as u64
+            } else {
+                let mut dist = 0u64;
+                if let Ok(mut prev) = WIN_LAST_REMOTE_MOUSE_ABS_PX.lock() {
+                    if let Some((px, py)) = *prev {
+                        let adx = i64::from(inject_sx) - i64::from(px);
+                        let ady = i64::from(inject_sy) - i64::from(py);
+                        dist = ((adx.saturating_mul(adx).saturating_add(ady.saturating_mul(ady)))
+                            as f64)
+                            .sqrt()
+                            .round() as u64;
+                        if dist >= 2 {
+                            *prev = Some((inject_sx, inject_sy));
+                        }
+                    } else {
+                        *prev = Some((inject_sx, inject_sy));
+                    }
+                }
+                dist
             };
             maybe_dodge_host_guard_from_remote_pointer(inject_sx, inject_sy);
             let prev = state.last_buttons;
@@ -14216,9 +14552,137 @@ fn dispatch_input_inner(
             }
             if !send_inputs(&batch) {
                 send_blocked = true;
+            } else if moved_px >= if *relative { 1 } else { 2 } {
+                WIN_REMOTE_MOUSE_DIST_PX.fetch_add(moved_px, Ordering::Relaxed);
+                WIN_LAST_REMOTE_MOUSE_MOVE_MS.store(win_monotonic_ms(), Ordering::Relaxed);
             }
         }
         KrpInputPacket::Multitouch { normalized, slots } => {
+            if !cfg!(test)
+                && let Some(api) = resolve_win_touch_api()
+            {
+                let rc = resolve_target_monitor_rect(monitor);
+                let mw = (rc.right - rc.left).max(1) as f64;
+                let mh = (rc.bottom - rc.top).max(1) as f64;
+                let max_dx = (rc.right - rc.left - 1).max(0);
+                let max_dy = (rc.bottom - rc.top - 1).max(0);
+                let mut mapped = Vec::with_capacity(slots.len());
+                let mut primary_pt: Option<(i32, i32)> = None;
+                for s in slots {
+                    let is_active = s.tracking_id >= 0 && s.pressure > 0;
+                    let (px, py) = if !is_active && s.x == 0 && s.y == 0 {
+                        (0, 0)
+                    } else if *normalized {
+                        let nx = f64::from(s.x.min(65_535)) / 65_535.0;
+                        let ny = f64::from(s.y.min(65_535)) / 65_535.0;
+                        let tx = ((rc.left as f64) + nx * (mw - 1.0).max(0.0)).round() as i32;
+                        let ty = ((rc.top as f64) + ny * (mh - 1.0).max(0.0)).round() as i32;
+                        (tx, ty)
+                    } else {
+                        let tx = rc.left.saturating_add((s.x as i32).clamp(0, max_dx));
+                        let ty = rc.top.saturating_add((s.y as i32).clamp(0, max_dy));
+                        (tx, ty)
+                    };
+                    if is_active && primary_pt.is_none() {
+                        primary_pt = Some((px, py));
+                    }
+                    mapped.push(super::WinTouchContactInput {
+                        slot: s.slot,
+                        tracking_id: s.tracking_id,
+                        px,
+                        py,
+                        pressure: s.pressure,
+                    });
+                }
+
+                let touch_lock = WIN_TOUCH_STATE
+                    .get_or_init(|| std::sync::Mutex::new(super::WinTouchState::default()));
+                let (ok, has_active) = {
+                    let mut guard = match touch_lock.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    let (pre_frame, primary_frame) = guard.build_frames(&mapped);
+                    if pre_frame.is_none() && primary_frame.is_empty() {
+                        state.multitouch_down = guard.has_active();
+                        return Ok(());
+                    }
+                    let mut init_ok = true;
+                    if !guard.initialized {
+                        let initialized = unsafe {
+                            (api.init)(
+                                super::WIN_MAX_TOUCH_CONTACTS as u32,
+                                super::WIN_TOUCH_FEEDBACK_DEFAULT,
+                            )
+                        } != 0;
+                        if initialized {
+                            guard.initialized = true;
+                        } else {
+                            guard.clear_active();
+                            init_ok = false;
+                        }
+                    }
+                    let mut injected_ok = false;
+                    if init_ok {
+                        let mut ok = true;
+                        if let Some(ref pre) = pre_frame
+                            && !pre.is_empty()
+                        {
+                            ok = unsafe { (api.inject)(pre.len() as u32, pre.as_ptr()) } != 0;
+                        }
+                        if ok && !primary_frame.is_empty() {
+                            ok = unsafe {
+                                (api.inject)(primary_frame.len() as u32, primary_frame.as_ptr())
+                            } != 0;
+                        }
+                        if !ok {
+                            let pure_downs = pre_frame.is_none()
+                                && !primary_frame.is_empty()
+                                && primary_frame.iter().all(|c| {
+                                    (c.pointer_info.pointer_flags & super::WIN_POINTER_FLAG_DOWN)
+                                        != 0
+                                });
+                            guard.initialized = false;
+                            let reinit = unsafe {
+                                (api.init)(
+                                    super::WIN_MAX_TOUCH_CONTACTS as u32,
+                                    super::WIN_TOUCH_FEEDBACK_DEFAULT,
+                                )
+                            } != 0;
+                            if reinit {
+                                guard.initialized = true;
+                                if pure_downs {
+                                    ok = unsafe {
+                                        (api.inject)(
+                                            primary_frame.len() as u32,
+                                            primary_frame.as_ptr(),
+                                        )
+                                    } != 0;
+                                    if !ok {
+                                        guard.clear_active();
+                                    }
+                                } else {
+                                    guard.clear_active();
+                                }
+                            } else {
+                                guard.clear_active();
+                            }
+                        }
+                        injected_ok = ok;
+                    }
+                    (injected_ok, guard.has_active())
+                };
+                if ok {
+                    state.multitouch_down = has_active;
+                    LAST_REMOTE_POINTER_INJECT_MS
+                        .store(kuku_remote::now_epoch_ms(), Ordering::Release);
+                    if let Some((px, py)) = primary_pt {
+                        maybe_dodge_host_guard_from_remote_pointer(px, py);
+                    }
+                    return Ok(());
+                }
+            }
+            state.multitouch_down = false;
             if let Some(synthetic) =
                 super::translate_desktop_multitouch_packet(monitor, state, *normalized, slots)
             {
@@ -14452,8 +14916,14 @@ fn dispatch_input_inner(
                 if let Some(vk) = hid_usage_to_windows_vk(*usb_hid_usage) {
                     batch.push(make_vk_input(vk, *usb_hid_usage, *pressed));
                 }
-                if !batch.is_empty() && !send_inputs(&batch) {
-                    send_blocked = true;
+                if !batch.is_empty() {
+                    if send_inputs(&batch) {
+                        if *pressed {
+                            WIN_LAST_REMOTE_KEY_MS.store(win_monotonic_ms(), Ordering::Relaxed);
+                        }
+                    } else {
+                        send_blocked = true;
+                    }
                 }
             } else if let Some(vk) = hid_usage_to_windows_vk(*usb_hid_usage) {
                 let (stale_mods, effective_mods) = super::reconcile_held_modifier_mask(
@@ -14529,7 +14999,11 @@ fn dispatch_input_inner(
                 } else {
                     send_inputs(&[make_vk_input(vk, *usb_hid_usage, *pressed)])
                 };
-                if !ok {
+                if ok {
+                    if *pressed {
+                        WIN_LAST_REMOTE_KEY_MS.store(win_monotonic_ms(), Ordering::Relaxed);
+                    }
+                } else {
                     send_blocked = true;
                 }
             }
@@ -14607,6 +15081,7 @@ fn dispatch_input_inner(
                         }
                         break;
                     }
+                    WIN_LAST_REMOTE_KEY_MS.store(win_monotonic_ms(), Ordering::Relaxed);
                 }
 
                 // 4. Restore intentionally held modifiers in `state.held_modifier_mask`, if any.
@@ -14671,6 +15146,13 @@ fn dispatch_input_inner(
 }
 
 fn release_all_modifiers_with_state(state: Option<&mut DesktopInputState>) -> bool {
+    release_all_modifiers_with_state_ex(state, false)
+}
+
+fn release_all_modifiers_with_state_ex(
+    state: Option<&mut DesktopInputState>,
+    reset_touch_init: bool,
+) -> bool {
     if cfg!(test) {
         if let Some(st) = state {
             st.last_buttons = 0;
@@ -14679,8 +15161,10 @@ fn release_all_modifiers_with_state(state: Option<&mut DesktopInputState>) -> bo
             st.fn_globe_held = false;
             st.pinch_zoom_accum = 0.0;
         }
+        cancel_all_active_win_touches(reset_touch_init);
         return true;
     }
+    cancel_all_active_win_touches(reset_touch_init);
     const SPECIFIC_MOD_VKS: [(u16, u16); 8] = [
         (0xA2, 0xE0), // VK_LCONTROL
         (0xA3, 0xE4), // VK_RCONTROL
@@ -15162,6 +15646,12 @@ static WIN_BUSY_CURSOR_STATE: std::sync::OnceLock<std::sync::Mutex<(u64, CursorS
     std::sync::OnceLock::new();
 static WIN_LAST_REMOTE_MOUSE_MOVE_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+static WIN_REMOTE_MOUSE_DIST_PX: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WIN_LAST_REMOTE_KEY_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WIN_LAST_REMOTE_MOUSE_ABS_PX: std::sync::Mutex<Option<(i32, i32)>> =
+    std::sync::Mutex::new(None);
 static WIN_SMART_RELATIVE_DETECTOR: std::sync::OnceLock<
     std::sync::Mutex<super::WinSmartRelativeCursorDetector>,
 > = std::sync::OnceLock::new();
@@ -16135,7 +16625,15 @@ unsafe fn infer_cursor_shape_from_point_uncached_win32(pt: POINT) -> Option<Curs
     None
 }
 
-fn detect_win_smart_relative_cursor(ci: &CURSORINFO) -> bool {
+fn detect_win_smart_relative_cursor(ci: &CURSORINFO, target_monitor_rect: Option<RECT>) -> bool {
+    if WIN_CURSOR_CLOAKED_FLAG.load(Ordering::Acquire) {
+        if let Some(det) = WIN_SMART_RELATIVE_DETECTOR.get()
+            && let Ok(mut guard) = det.lock()
+        {
+            *guard = super::WinSmartRelativeCursorDetector::default();
+        }
+        return false;
+    }
     let now_ms = win_monotonic_ms();
     let last_switch_ms = WIN_LAST_MODE_SWITCH_MS.load(Ordering::Acquire);
     if last_switch_ms > 0 && now_ms.saturating_sub(last_switch_ms) < 1_500 {
@@ -16146,42 +16644,80 @@ fn detect_win_smart_relative_cursor(ci: &CURSORINFO) -> bool {
         }
         return false;
     }
+    if let Some(rc) = target_monitor_rect
+        && (ci.pt_screen_pos.x < rc.left
+            || ci.pt_screen_pos.x >= rc.right
+            || ci.pt_screen_pos.y < rc.top
+            || ci.pt_screen_pos.y >= rc.bottom)
+    {
+        return false;
+    }
     unsafe {
         let mouse_present = GetSystemMetrics(SM_MOUSEPRESENT) != 0;
         let cursor_suppressed = (ci.flags & 0x0000_0002) != 0;
         let cursor_showing = (ci.flags & 0x0000_0001) != 0;
         let has_hcursor = !ci.h_cursor.is_null();
 
-        let mut clip_rc: RECT = zeroed();
-        let (is_tight_clip, is_sub_monitor_clip) = if GetClipCursor(&mut clip_rc) != 0 {
-            let clip_w = (clip_rc.right - clip_rc.left).max(0);
-            let clip_h = (clip_rc.bottom - clip_rc.top).max(0);
-            let tight = clip_w > 0 && clip_h > 0 && clip_w <= 64 && clip_h <= 64;
-
-            const MONITOR_DEFAULTTONEAREST: u32 = 0x0000_0002;
-            let hmon = MonitorFromPoint(ci.pt_screen_pos, MONITOR_DEFAULTTONEAREST);
-            let mut mi: MONITORINFOEXW = zeroed();
-            mi.cb_size = size_of::<MONITORINFOEXW>() as u32;
-            let (mon_w, mon_h) = if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
-                (
-                    (mi.rc_monitor.right - mi.rc_monitor.left).max(0),
-                    (mi.rc_monitor.bottom - mi.rc_monitor.top).max(0),
+        let fg = GetForegroundWindow();
+        let is_shell_foreground = if !fg.is_null() {
+            let mut cls_buf = [0u16; 64];
+            let cls_len = GetClassNameW(fg, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+            if cls_len > 0 {
+                let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
+                matches!(
+                    cls.as_str(),
+                    "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
                 )
             } else {
-                (
-                    GetSystemMetrics(SM_CXVIRTUALSCREEN).max(0),
-                    GetSystemMetrics(SM_CYVIRTUALSCREEN).max(0),
-                )
-            };
-            let sub_mon = clip_w > 0
-                && clip_h > 0
-                && mon_w > 0
-                && mon_h > 0
-                && (clip_w + 4 < mon_w || clip_h + 4 < mon_h);
-            (tight, sub_mon)
+                false
+            }
         } else {
-            (false, false)
+            false
         };
+
+        let mut clip_rc: RECT = zeroed();
+        let (is_tight_clip, is_sub_monitor_clip, cursor_in_clip_rect) =
+            if GetClipCursor(&mut clip_rc) != 0 {
+                let clip_w = (clip_rc.right - clip_rc.left).max(0);
+                let clip_h = (clip_rc.bottom - clip_rc.top).max(0);
+                let tight = clip_w > 0 && clip_h > 0 && clip_w <= 64 && clip_h <= 64;
+                let in_clip = ci.pt_screen_pos.x >= clip_rc.left.saturating_sub(2)
+                    && ci.pt_screen_pos.x <= clip_rc.right.saturating_add(2)
+                    && ci.pt_screen_pos.y >= clip_rc.top.saturating_sub(2)
+                    && ci.pt_screen_pos.y <= clip_rc.bottom.saturating_add(2);
+
+                const MONITOR_DEFAULTTONEAREST: u32 = 0x0000_0002;
+                let hmon = MonitorFromPoint(ci.pt_screen_pos, MONITOR_DEFAULTTONEAREST);
+                let mut mi: MONITORINFOEXW = zeroed();
+                mi.cb_size = size_of::<MONITORINFOEXW>() as u32;
+                let (mon_w, mon_h, work_w, work_h) =
+                    if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+                        (
+                            (mi.rc_monitor.right - mi.rc_monitor.left).max(0),
+                            (mi.rc_monitor.bottom - mi.rc_monitor.top).max(0),
+                            (mi.rc_work.right - mi.rc_work.left).max(0),
+                            (mi.rc_work.bottom - mi.rc_work.top).max(0),
+                        )
+                    } else {
+                        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(0);
+                        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(0);
+                        (vw, vh, vw, vh)
+                    };
+                let smaller_than_mon = (clip_w + 16 < mon_w) || (clip_h + 96 < mon_h);
+                let smaller_than_work = work_w <= 0
+                    || work_h <= 0
+                    || (clip_w + 16 < work_w)
+                    || (clip_h + 16 < work_h);
+                let sub_mon = clip_w > 0
+                    && clip_h > 0
+                    && mon_w > 0
+                    && mon_h > 0
+                    && smaller_than_mon
+                    && smaller_than_work;
+                (tight, sub_mon, in_clip)
+            } else {
+                (false, false, false)
+            };
 
         let sample = super::WinSmartRelativeCursorSample {
             now_ms: win_monotonic_ms(),
@@ -16191,7 +16727,12 @@ fn detect_win_smart_relative_cursor(ci: &CURSORINFO) -> bool {
             has_hcursor,
             is_tight_clip,
             is_sub_monitor_clip,
+            cursor_in_clip_rect,
+            is_shell_foreground,
+            cursor_pos: (ci.pt_screen_pos.x, ci.pt_screen_pos.y),
+            remote_move_dist_px: WIN_REMOTE_MOUSE_DIST_PX.load(Ordering::Relaxed),
             last_remote_move_ms: WIN_LAST_REMOTE_MOUSE_MOVE_MS.load(Ordering::Relaxed),
+            last_remote_key_ms: WIN_LAST_REMOTE_KEY_MS.load(Ordering::Relaxed),
         };
         let detector = WIN_SMART_RELATIVE_DETECTOR
             .get_or_init(|| std::sync::Mutex::new(super::WinSmartRelativeCursorDetector::default()));
@@ -16203,6 +16744,26 @@ fn detect_win_smart_relative_cursor(ci: &CURSORINFO) -> bool {
 }
 
 pub fn current_cursor_shape() -> CursorShapeSync {
+    current_cursor_shape_for_target("")
+}
+
+pub fn current_cursor_shape_for_target(target_id: &str) -> CursorShapeSync {
+    let target_monitor_rect = {
+        let tid = target_id.trim();
+        if tid.is_empty() || tid == "all" || tid == super::ALL_MONITORS_TARGET_ID {
+            None
+        } else {
+            list_monitors()
+                .into_iter()
+                .find(|m| m.id == tid)
+                .map(|m| RECT {
+                    left: m.origin_x,
+                    top: m.origin_y,
+                    right: m.origin_x.saturating_add(m.width as i32),
+                    bottom: m.origin_y.saturating_add(m.height as i32),
+                })
+        }
+    };
     let want_video_cursor = super::is_cursor_capture_enabled();
     if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) && is_secure_desktop_active_cached() {
         return if want_video_cursor {
@@ -16288,7 +16849,7 @@ pub fn current_cursor_shape() -> CursorShapeSync {
                 return CursorShapeSync::default();
             }
         }
-        let relative_hint = detect_win_smart_relative_cursor(&ci);
+        let relative_hint = detect_win_smart_relative_cursor(&ci, target_monitor_rect);
         if want_video_cursor {
             return CursorShapeSync {
                 shape: CursorShapeKind::EmbeddedInVideo,
@@ -20181,6 +20742,7 @@ mod win_unit_tests {
                 width: 2560,
                 height: 1440,
                 frequency: 144,
+                orientation: 0,
             },
         );
         saved_map.insert(
@@ -20190,6 +20752,7 @@ mod win_unit_tests {
                 width: 1920,
                 height: 1080,
                 frequency: 60,
+                orientation: 0,
             },
         );
         let mut dpi_map = std::collections::HashMap::new();

@@ -82,6 +82,7 @@ pub struct PortalStreamInfo {
 pub struct PortalProbeInfo {
     pub dbus_reachable: bool,
     pub screencast_available: bool,
+    pub screencast_version: u32,
     pub remote_desktop_available: bool,
     pub remote_desktop_version: u32,
     pub available_cursor_modes: u32,
@@ -351,6 +352,7 @@ async fn run_portal_probe_async() -> PortalProbeInfo {
     PortalProbeInfo {
         dbus_reachable: true,
         screencast_available: sc_ver > 0,
+        screencast_version: sc_ver,
         remote_desktop_available: rd_ver > 0,
         remote_desktop_version: rd_ver,
         available_cursor_modes: sc_cursor,
@@ -639,9 +641,11 @@ async fn negotiate_combined_session_once(
                     "types",
                     Value::U32(PORTAL_DEVICE_KEYBOARD | PORTAL_DEVICE_POINTER),
                 );
-                opts.insert("persist_mode", Value::U32(PORTAL_PERSIST_PERSISTENT));
-                if let Some(tok) = restore_token {
-                    opts.insert("restore_token", Value::from(tok));
+                if remote_desktop_version >= 2 {
+                    opts.insert("persist_mode", Value::U32(PORTAL_PERSIST_PERSISTENT));
+                    if let Some(tok) = restore_token {
+                        opts.insert("restore_token", Value::from(tok));
+                    }
                 }
                 (sess_obj_path.clone(), opts)
             },
@@ -770,6 +774,7 @@ async fn negotiate_combined_session_once(
 async fn negotiate_screencast_only_once(
     conn: &zbus::Connection,
     cursor_mode: u32,
+    screencast_version: u32,
     restore_token: Option<&str>,
     interactive: bool,
 ) -> Result<(PortalNegotiatedSession, Option<String>), String> {
@@ -831,9 +836,11 @@ async fn negotiate_screencast_only_once(
                 if cursor_mode != 0 {
                     opts.insert("cursor_mode", Value::U32(cursor_mode));
                 }
-                opts.insert("persist_mode", Value::U32(PORTAL_PERSIST_PERSISTENT));
-                if let Some(tok) = restore_token {
-                    opts.insert("restore_token", Value::from(tok));
+                if screencast_version >= 4 {
+                    opts.insert("persist_mode", Value::U32(PORTAL_PERSIST_PERSISTENT));
+                    if let Some(tok) = restore_token {
+                        opts.insert("restore_token", Value::from(tok));
+                    }
                 }
                 (sess_obj_path.clone(), opts)
             },
@@ -966,12 +973,26 @@ pub fn open_portal_session_blocking(
                 Ok((sess, new_tok)) => {
                     CONSECUTIVE_SILENT_RESTORE_FAILS.store(0, Ordering::Release);
                     if let Some(nt) = new_tok {
-                        let _ = portal_token_store::save_restore_token(
+                        if let Err(e) = portal_token_store::save_restore_token(
                             &data_dir,
                             &tok_key,
                             "combined",
                             &nt,
+                        ) {
+                            let msg = format!(
+                                "failed to persist Wayland portal restore_token (combined, rd_ver={}, sc_ver={}): {e}",
+                                probe.remote_desktop_version, probe.screencast_version
+                            );
+                            tracing::warn!("{msg}");
+                            kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "host.perm", &msg);
+                        }
+                    } else {
+                        let msg = format!(
+                            "Wayland portal Start succeeded without restore_token (kind=combined, rd_ver={}, sc_ver={})",
+                            probe.remote_desktop_version, probe.screencast_version
                         );
+                        tracing::warn!("{msg}");
+                        kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "host.perm", &msg);
                     }
                     return Ok(sess);
                 }
@@ -1016,11 +1037,33 @@ pub fn open_portal_session_blocking(
                             .await?;
                             CONSECUTIVE_SILENT_RESTORE_FAILS.store(0, Ordering::Release);
                             if let Some(nt) = new_tok {
-                                let _ = portal_token_store::save_restore_token(
+                                if let Err(e) = portal_token_store::save_restore_token(
                                     &data_dir,
                                     &tok_key,
                                     "combined",
                                     &nt,
+                                ) {
+                                    let msg = format!(
+                                        "failed to persist Wayland portal restore_token (combined-reauth, rd_ver={}, sc_ver={}): {e}",
+                                        probe.remote_desktop_version, probe.screencast_version
+                                    );
+                                    tracing::warn!("{msg}");
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Warn,
+                                        "host.perm",
+                                        &msg,
+                                    );
+                                }
+                            } else {
+                                let msg = format!(
+                                    "Wayland portal Start succeeded without restore_token (kind=combined-reauth, rd_ver={}, sc_ver={})",
+                                    probe.remote_desktop_version, probe.screencast_version
+                                );
+                                tracing::warn!("{msg}");
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Warn,
+                                    "host.perm",
+                                    &msg,
                                 );
                             }
                             return Ok(sess);
@@ -1059,16 +1102,38 @@ pub fn open_portal_session_blocking(
         }
 
         // ScreenCast-only fallback (e.g. Hyprland / Sway or saved ScreenCast-only token)
-        match negotiate_screencast_only_once(&conn, cursor_mode, saved_tok.as_deref(), interactive).await {
+        match negotiate_screencast_only_once(
+            &conn,
+            cursor_mode,
+            probe.screencast_version,
+            saved_tok.as_deref(),
+            interactive,
+        )
+        .await
+        {
             Ok((sess, new_tok)) => {
                 CONSECUTIVE_SILENT_RESTORE_FAILS.store(0, Ordering::Release);
                 if let Some(nt) = new_tok {
-                    let _ = portal_token_store::save_restore_token(
+                    if let Err(e) = portal_token_store::save_restore_token(
                         &data_dir,
                         &tok_key,
                         "screencast_only",
                         &nt,
+                    ) {
+                        let msg = format!(
+                            "failed to persist Wayland portal restore_token (screencast_only, rd_ver={}, sc_ver={}): {e}",
+                            probe.remote_desktop_version, probe.screencast_version
+                        );
+                        tracing::warn!("{msg}");
+                        kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "host.perm", &msg);
+                    }
+                } else {
+                    let msg = format!(
+                        "Wayland portal Start succeeded without restore_token (kind=screencast_only, rd_ver={}, sc_ver={})",
+                        probe.remote_desktop_version, probe.screencast_version
                     );
+                    tracing::warn!("{msg}");
+                    kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "host.perm", &msg);
                 }
                 Ok(sess)
             }
@@ -1099,15 +1164,43 @@ pub fn open_portal_session_blocking(
                             return Err(err);
                         }
                         let _ = portal_token_store::clear_restore_token(&data_dir, &tok_key);
-                        let (sess, new_tok) =
-                            negotiate_screencast_only_once(&conn, cursor_mode, None, true).await?;
+                        let (sess, new_tok) = negotiate_screencast_only_once(
+                            &conn,
+                            cursor_mode,
+                            probe.screencast_version,
+                            None,
+                            true,
+                        )
+                        .await?;
                         CONSECUTIVE_SILENT_RESTORE_FAILS.store(0, Ordering::Release);
                         if let Some(nt) = new_tok {
-                            let _ = portal_token_store::save_restore_token(
+                            if let Err(e) = portal_token_store::save_restore_token(
                                 &data_dir,
                                 &tok_key,
                                 "screencast_only",
                                 &nt,
+                            ) {
+                                let msg = format!(
+                                    "failed to persist Wayland portal restore_token (screencast_only-reauth, rd_ver={}, sc_ver={}): {e}",
+                                    probe.remote_desktop_version, probe.screencast_version
+                                );
+                                tracing::warn!("{msg}");
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Warn,
+                                    "host.perm",
+                                    &msg,
+                                );
+                            }
+                        } else {
+                            let msg = format!(
+                                "Wayland portal Start succeeded without restore_token (kind=screencast_only-reauth, rd_ver={}, sc_ver={})",
+                                probe.remote_desktop_version, probe.screencast_version
+                            );
+                            tracing::warn!("{msg}");
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "host.perm",
+                                &msg,
                             );
                         }
                         return Ok(sess);

@@ -761,7 +761,7 @@ void describe("stageViewportPreferences per-host & global stage display persiste
         maxHeightPx: 1440,
       }
     );
-    // forceNative1To1 promotes to "original" across LAN/P2P, Private Cloud, and Official Relay (legacy relay cap removed)
+    // forceNative1To1 keeps "auto" with maxHeightPx=null so native 1:1 resolution preserves BBR & bitrate caps (fb_2bd0fcb7)
     assert.deepEqual(
       resolveStreamQualityWire("auto", {
         forceNative1To1: true,
@@ -769,7 +769,7 @@ void describe("stageViewportPreferences per-host & global stage display persiste
         isSelfHostedRelay: true,
       }),
       {
-        wirePreset: "original",
+        wirePreset: "auto",
         maxHeightPx: null,
       }
     );
@@ -781,7 +781,7 @@ void describe("stageViewportPreferences per-host & global stage display persiste
         yuv444: false,
       }),
       {
-        wirePreset: "original",
+        wirePreset: "auto",
         maxHeightPx: null,
       }
     );

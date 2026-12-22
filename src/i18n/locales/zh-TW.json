@@ -1275,7 +1275,13 @@
     "pinTopHudAria": "固定頂部狀態列",
     "unpinTopHudAria": "取消固定頂部狀態列",
     "edgeDisplaySwitchAria": "上向下滑動動切換顯示器",
-    "edgeDisplaySwitchedToast": "已切換至 {name}（{cur}/{total}）"
+    "edgeDisplaySwitchedToast": "已切換至 {name}（{cur}/{total}）",
+    "winKeyHookBlockedTitle": "系統快速鍵攔截已被安全軟體阻擋（Alt+Tab / Win）",
+    "winKeyHookBlockedBody": "偵測到第三方安全軟體可能攔截了 KuKu 遠端的底層鍵盤掛鉤，請將 kuku-remote-app.exe 加入白名單，或嘗試以管理員身分重新啟動以恢復系統快速鍵轉發。",
+    "winKeyHookBlockedAdminBtn": "以管理員身分重啟",
+    "winKeyHookBlockedDismiss": "關閉提示",
+    "resOrientationLandscape": "橫向",
+    "resOrientationPortrait": "直向"
   },
   "drawer": {
     "targetDeviceLabel": "目標裝置 / 虛擬機",
@@ -1359,7 +1365,14 @@
     "activateKeymapBtn": "啟用對應",
     "activeKeymapBtn": "對應已開",
     "disableKeymapBtn": "關閉遊戲鍵位 HUD",
-    "keymapActivated": "已啟用鍵位方案：{name}"
+    "keymapActivated": "已啟用鍵位方案：{name}",
+    "fmAndroidAllFilesBannerTitle": "尚未開啟「所有檔案存取權」",
+    "fmAndroidAllFilesBannerDesc": "Android 11 及以上系統在未授權時，本機目錄可能隱藏非本應用程式檔案。",
+    "fmAndroidAllFilesBannerBtn": "一鍵開啟",
+    "fmAndroidControllerScopedTitle": "本機目錄瀏覽受系統限制",
+    "fmAndroidControllerScopedDesc": "受 Android 分區儲存限制，純控制端無法直接列出本機目錄檔案，請使用系統檔案選擇器選取並傳送。",
+    "fmAndroidControllerScopedBtn": "選擇檔案",
+    "fmRemoteAndroidDirsOnlyHint": "目前目錄僅顯示資料夾；若缺少檔案，請先在被控手機端授予「所有檔案存取權」。"
   },
   "agentShield": {
     "listeningBadge": "防窺護盾監聽中",
@@ -1473,7 +1486,12 @@
     "linuxClosePortalOnIdleTitle": "空閒時自動關閉 Wayland 螢幕共用工作階段（建議）",
     "linuxClosePortalOnIdleDesc": "無遠控連線且空閒時自動釋放 PipeWire / Portal 工作階段，避免與 RustDesk 等其他遠端工具衝突。",
     "linuxClosePortalOnIdleOnToast": "已開啟空閒時自動關閉 Wayland 螢幕共用工作階段",
-    "linuxClosePortalOnIdleOffToast": "已關閉空閒時自動關閉 Wayland 螢幕共用工作階段（工作階段將保持常駐）"
+    "linuxClosePortalOnIdleOffToast": "已關閉空閒時自動關閉 Wayland 螢幕共用工作階段（工作階段將保持常駐）",
+    "mobileUnsignedLanOnlyNotice": "純區域網路直連模式：未登入狀態下僅允許同一實體區域網路裝置透過本機驗證（5 分鐘動態碼、密碼、手動同意或 TOTP）直連；外網、官方/自建中繼及虛擬組網仍需登入官方帳號。",
+    "mobileUnsignedLanAddrLabel": "區域網路直連位址",
+    "mobileUnsignedLanCopiedToast": "已複製區域網路直連位址",
+    "mobileUnsignedLanSettingsTitle": "未登入實體區域網路直連模式（禁止無密直連）",
+    "mobileUnsignedLanSettingsDesc": "未登入時本手機僅接受同一實體區域網路直連，且至少需啟用下方一種驗證方式。登入官方帳號後將自動切回外網/中繼同帳號本人自控模式。"
   },
   "mobile": {
     "tabDevices": "裝置",
@@ -1589,6 +1607,8 @@
     "enableKeymap": "啟用按鍵對應",
     "modeDirectTouch": "螢幕觸控",
     "modeMousePtr": "滑鼠游標",
+    "modeMultiTouch": "多點觸控",
+    "modeMultiTouchHint": "將最多 10 個原生觸控點直傳給遠端 Windows 電腦，支援雙指縮放、繪圖與原生手勢。",
     "showMouseBtns": "顯示滑鼠按鍵",
     "virtualMouse": "虛擬滑鼠",
     "vmouseSilentExpandAria": "虛擬滑鼠（按一下展開，長按拖曳）",
@@ -2184,7 +2204,9 @@
     "appLockIdleOff": "關閉",
     "appLockIdleMins": "{mins} 分鐘",
     "appLockTopbarTooltip": "鎖定用戶端 (Ctrl/⌘+Shift+L)",
-    "appLockCardDescDesktop": "開啟後平時不用可將用戶端鎖起來，輸入 PIN 或密碼解鎖才能進入主畫面（預設關閉；鎖定時背景被控仍正常運作）。"
+    "appLockCardDescDesktop": "開啟後平時不用可將用戶端鎖起來，輸入 PIN 或密碼解鎖才能進入主畫面（預設關閉；鎖定時背景被控仍正常運作）。",
+    "winAdminServiceReadyElevate": "服務已就緒 · 提權視窗",
+    "winAdminServiceElevateDesc": "KuKuRemoteService 系統服務已就緒（支援 UAC、工作管理員與鎖定畫面控制）。如需讓主控視窗更穩定擷取系統快速鍵（Alt+Tab / Win），可點選右側以管理員身分重啟。"
   },
   "proHome": {
     "toolbarBack": "後退",

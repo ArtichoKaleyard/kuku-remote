@@ -5025,6 +5025,21 @@ pub fn dispatch_input(
                 "macOS Accessibility permission not granted (AXIsProcessTrusted=false); remote mouse/keyboard events will be ignored by macOS until granted",
             );
         }
+        let should_reject = !matches!(
+            packet,
+            KrpInputPacket::PointerMouse {
+                relative: false,
+                buttons: 0,
+                ..
+            } | KrpInputPacket::ReleaseAll
+                | KrpInputPacket::TargetBind { .. }
+        );
+        if should_reject {
+            return Err(
+                "macOS Accessibility permission not granted — please re-authorize KuKu Remote in System Settings -> Privacy & Security -> Accessibility"
+                    .to_owned(),
+            );
+        }
     }
     match packet {
         KrpInputPacket::PointerMouse {

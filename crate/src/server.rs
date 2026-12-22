@@ -58,8 +58,9 @@ fn saturating_inc_atomic_u8(cell: &std::sync::atomic::AtomicU8) -> u8 {
 }
 
 /// Returns `true` when `ip` belongs to a host-local loopback, RFC1918 private LAN, link-local,
-/// or IPv6 ULA subnet (after unwrapping IPv4-mapped IPv6 `::ffff:a.b.c.d` addresses).
-/// Returns `false` for public WAN IPs, unspecified `0.0.0.0`/`::`, and Carrier-Grade NAT (`100.64.0.0/10`).
+/// or non-Tailscale IPv6 ULA subnet (after unwrapping IPv4-mapped IPv6 `::ffff:a.b.c.d` addresses).
+/// Returns `false` for public WAN IPs, unspecified `0.0.0.0`/`::`, Carrier-Grade NAT
+/// (`100.64.0.0/10`), and Tailscale ULA (`fd7a:115c::/32`).
 pub fn is_lan_or_private_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -75,9 +76,10 @@ pub fn is_lan_or_private_ip(ip: std::net::IpAddr) -> bool {
             if let Some(mapped_v4) = v6.to_ipv4_mapped() {
                 return is_lan_or_private_ip(IpAddr::V4(mapped_v4));
             }
-            let seg0 = v6.segments()[0];
-            let is_ula = (seg0 & 0xfe00) == 0xfc00;
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let segs = v6.segments();
+            let is_tailscale_ula = segs[0] == 0xfd7a && segs[1] == 0x115c;
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00 && !is_tailscale_ula;
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
             v6.is_loopback() || is_ula || is_link_local
         }
     }
@@ -188,8 +190,8 @@ pub fn is_lan_only_allowed_ip_with_policy(ip: std::net::IpAddr, allow_overlay: b
             if segs[0] == 0xfdfe && segs[1] == 0xdcba {
                 return false;
             }
-            if !allow_overlay && segs[0] == 0xfd7a && segs[1] == 0x115c {
-                return false;
+            if segs[0] == 0xfd7a && segs[1] == 0x115c {
+                return allow_overlay;
             }
             is_lan_or_private_ip(IpAddr::V6(v6))
         }
@@ -1276,6 +1278,13 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     /// `DeviceMeshLease` or active OTA handoff) and disables cross-account assistance / self-hosted
     /// direct relay hosting.
     fn enforces_same_account_controller_only(&self) -> bool {
+        false
+    }
+    /// True ONLY when an official mobile host is unsigned (`bound_account_user_id().is_none()`)
+    /// and permits direct physical-LAN connections authenticated via local verification
+    /// (dynamic token, static PIN, Host TOTP, or manual approval). WAN, relays, and overlay
+    /// meshes remain strictly blocked by `enforces_same_account_controller_only`.
+    fn allows_unsigned_lan_mobile_hosting(&self) -> bool {
         false
     }
     /// Optional pre-connection gate (e.g. host paused via shield switch).
@@ -3934,17 +3943,10 @@ pub(crate) fn select_dynamic_stream_codec(
             VideoFrameCodec::Vp9,
             VideoFrameCodec::H264AnnexB,
         ]
-    } else if client_decode_overload {
+    } else if client_decode_overload || high_fps_lan {
         [
             VideoFrameCodec::H264AnnexB,
             VideoFrameCodec::HevcAnnexB,
-            VideoFrameCodec::Av1,
-            VideoFrameCodec::Vp9,
-        ]
-    } else if high_fps_lan {
-        [
-            VideoFrameCodec::HevcAnnexB,
-            VideoFrameCodec::H264AnnexB,
             VideoFrameCodec::Av1,
             VideoFrameCodec::Vp9,
         ]
@@ -9999,7 +10001,7 @@ async fn serve_krp_ws_stream(
                             h264_qp_min: qp_min,
                             h264_qp_max: qp_max,
                             target_bps,
-                            is_auto_bitrate: qos.is_auto_bitrate(),
+                            is_auto_bitrate: qos.is_auto_preset(),
                             dynamic_fps: qos.dynamic_fps(),
                             max_height: hw_max_h,
                             accepts_h264: client_accepts_h264,
@@ -10275,7 +10277,7 @@ async fn serve_krp_ws_stream(
                             h264_qp_min: qp_min,
                             h264_qp_max: qp_max,
                             target_bps: 0,
-                            is_auto_bitrate: qos.is_auto_bitrate(),
+                            is_auto_bitrate: qos.is_auto_preset(),
                             dynamic_fps: qos.dynamic_fps(),
                             max_height: base_max_h,
                             accepts_h264: false,
@@ -10753,7 +10755,7 @@ async fn serve_krp_ws_stream(
                                 h264_qp_min: qp_min,
                                 h264_qp_max: qp_max,
                                 target_bps,
-                                is_auto_bitrate: qos.is_auto_bitrate(),
+                                is_auto_bitrate: qos.is_auto_preset(),
                                 dynamic_fps: qos.dynamic_fps(),
                                 max_height: hw_max_h,
                                 accepts_h264: slot_accepts_h264,
@@ -10832,7 +10834,7 @@ async fn serve_krp_ws_stream(
                                 h264_qp_min: qp_min,
                                 h264_qp_max: qp_max,
                                 target_bps: 0,
-                                is_auto_bitrate: qos.is_auto_bitrate(),
+                                is_auto_bitrate: qos.is_auto_preset(),
                                 dynamic_fps: qos.dynamic_fps(),
                                 max_height: base_max_h,
                                 accepts_h264: false,
@@ -12135,7 +12137,7 @@ fn sync_qos_to_stream_hub_and_backend(
         .effective_bitrate_kbps((raw_bps / 1000).max(100), via_official_relay)
         .saturating_mul(1000)
         .clamp(100_000, 100_000_000);
-    let is_auto_bps = qos.is_auto_bitrate();
+    let is_auto_bps = qos.is_auto_preset();
     let (qp_min, qp_max) = qos.h264_qp_bounds();
     let force_kf = force_keyframe_always || qos.has_pending_keyframe_request();
     stream_hub.set_subscriber_codec_runtime(
@@ -12544,7 +12546,15 @@ async fn handle_rpc_text(
                     true,
                 );
             }
-            if !same_bound_account && !verified_by_handoff {
+            let is_direct_physical_lan = !is_relay
+                && !effective_self_hosted
+                && is_lan
+                && peer_ip.is_some_and(|ip| {
+                    is_lan_only_allowed_ip_with_policy(ip, false) && !crate::is_overlay_ip(ip)
+                });
+            let allowed_unsigned_mobile_lan =
+                is_direct_physical_lan && backend.allows_unsigned_lan_mobile_hosting();
+            if !same_bound_account && !verified_by_handoff && !allowed_unsigned_mobile_lan {
                 *authenticated = false;
                 backend.on_security_event(
                     "auth_mobile_self_account_only_rejected",
@@ -18717,8 +18727,13 @@ impl VideoQosController {
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_auto_bitrate(&self) -> bool {
         self.preset == StreamQualityPreset::Auto && self.manual_bitrate_bps.is_none()
+    }
+
+    pub fn is_auto_preset(&self) -> bool {
+        self.preset == StreamQualityPreset::Auto
     }
 
     pub fn h264_qp_bounds(&self) -> (u8, u8) {
@@ -18843,48 +18858,111 @@ impl VideoQosController {
         self.sync_ratio_from_target_bps();
     }
 
-    fn initial_auto_bps_for_profile(&self, profile: QosLinkProfile) -> f64 {
+    #[inline]
+    fn local_override_cap_bps_from(
+        ov: &crate::net_profile::LocalNetworkProfileOverride,
+        profile: QosLinkProfile,
+    ) -> Option<u32> {
+        match profile {
+            QosLinkProfile::LanDirect | QosLinkProfile::PrivateCloudRelay => {
+                ov.lan_auto_bitrate_kbps.map(|k| k.saturating_mul(1_000))
+            }
+            QosLinkProfile::WanP2pDirect => {
+                ov.wan_p2p_auto_bitrate_kbps.map(|k| k.saturating_mul(1_000))
+            }
+            QosLinkProfile::OfficialRelay => {
+                ov.relay_auto_bitrate_kbps.map(|k| k.saturating_mul(1_000))
+            }
+        }
+    }
+
+    fn effective_user_bitrate_cap_bps_for_profile_with_override(
+        &self,
+        profile: QosLinkProfile,
+        ov: &crate::net_profile::LocalNetworkProfileOverride,
+    ) -> Option<u32> {
+        let ov_cap = Self::local_override_cap_bps_from(ov, profile);
+        match (self.manual_bitrate_bps, ov_cap) {
+            (Some(m), Some(o)) => Some(m.min(o)),
+            (Some(m), None) => Some(m),
+            (None, Some(o)) => Some(o),
+            (None, None) => None,
+        }
+    }
+
+    pub fn effective_user_bitrate_cap_bps_for_profile(
+        &self,
+        profile: QosLinkProfile,
+    ) -> Option<u32> {
+        let ov = crate::net_profile::get_local_network_profile_override();
+        self.effective_user_bitrate_cap_bps_for_profile_with_override(profile, &ov)
+    }
+
+    pub fn effective_user_bitrate_cap_bps(&self) -> Option<u32> {
+        self.effective_user_bitrate_cap_bps_for_profile(self.link_profile)
+    }
+
+    fn initial_auto_bps_for_profile_with_override(
+        &self,
+        profile: QosLinkProfile,
+        ov: &crate::net_profile::LocalNetworkProfileOverride,
+    ) -> f64 {
+        let user_cap = self.effective_user_bitrate_cap_bps_for_profile_with_override(profile, ov);
         if self.data_saver {
-            return match profile {
+            let base: f64 = match profile {
                 QosLinkProfile::LanDirect | QosLinkProfile::PrivateCloudRelay => 3_200_000.0,
                 QosLinkProfile::WanP2pDirect | QosLinkProfile::OfficialRelay => 1_800_000.0,
             };
+            return match user_cap {
+                Some(cap) => base.min(f64::from(cap).max(220_000.0)),
+                None => base,
+            };
         }
         let prof = crate::net_profile::active_network_profile();
-        let ceil = self.auto_link_ceil_bps_for_profile(profile);
+        let ceil = self.auto_link_ceil_bps_for_profile_with_override(profile, ov);
         let raw = match profile {
             QosLinkProfile::LanDirect => f64::from(
                 prof.lan_auto_bitrate_kbps
                     .saturating_mul(1000)
-                    .clamp(8_000_000, 100_000_000),
+                    .clamp(1_500_000, 100_000_000),
             ),
             QosLinkProfile::PrivateCloudRelay => f64::from(
                 prof.lan_auto_bitrate_kbps
                     .min(45_000)
                     .max(prof.wan_p2p_auto_bitrate_kbps)
                     .saturating_mul(1000)
-                    .clamp(12_000_000, 100_000_000),
+                    .clamp(1_500_000, 100_000_000),
             ),
             QosLinkProfile::WanP2pDirect => f64::from(
                 prof.wan_p2p_auto_bitrate_kbps
                     .saturating_mul(1000)
-                    .clamp(3_000_000, 80_000_000),
+                    .clamp(1_000_000, 80_000_000),
             ),
             QosLinkProfile::OfficialRelay => f64::from(
                 prof.relay_auto_bitrate_kbps
                     .saturating_mul(1000)
-                    .clamp(2_000_000, 50_000_000),
+                    .clamp(800_000, 50_000_000),
             ),
         };
         raw.min(ceil)
+    }
+
+    fn initial_auto_bps_for_profile(&self, profile: QosLinkProfile) -> f64 {
+        let ov = crate::net_profile::get_local_network_profile_override();
+        self.initial_auto_bps_for_profile_with_override(profile, &ov)
     }
 
     fn initial_auto_bps(&self) -> f64 {
         self.initial_auto_bps_for_profile(self.link_profile)
     }
 
-    fn auto_link_ceil_bps_for_profile(&self, profile: QosLinkProfile) -> f64 {
-        if self.data_saver {
+    fn auto_link_ceil_bps_for_profile_with_override(
+        &self,
+        profile: QosLinkProfile,
+        ov: &crate::net_profile::LocalNetworkProfileOverride,
+    ) -> f64 {
+        let user_cap = self.effective_user_bitrate_cap_bps_for_profile_with_override(profile, ov);
+        let mut ceil: f64 = if self.data_saver {
             let ds_ceil: f64 = match profile {
                 QosLinkProfile::LanDirect | QosLinkProfile::PrivateCloudRelay => 3_500_000.0,
                 QosLinkProfile::WanP2pDirect | QosLinkProfile::OfficialRelay => 2_000_000.0,
@@ -18894,28 +18972,39 @@ impl VideoQosController {
                 QosLinkProfile::OfficialRelay | QosLinkProfile::PrivateCloudRelay
             ) && let Some(cap_kbps) = self.relay_session_cap_kbps
             {
-                return ds_ceil.min(f64::from(cap_kbps.saturating_mul(1000)).max(220_000.0));
+                ds_ceil.min(f64::from(cap_kbps.saturating_mul(1000)).max(220_000.0))
+            } else {
+                ds_ceil
             }
-            return ds_ceil;
-        }
-        match profile {
-            QosLinkProfile::LanDirect => 100_000_000.0,
-            QosLinkProfile::PrivateCloudRelay => {
-                let mut ceil: f64 = 100_000_000.0;
-                if let Some(cap_kbps) = self.relay_session_cap_kbps {
-                    ceil = ceil.min(f64::from(cap_kbps.saturating_mul(1000)).max(220_000.0));
+        } else {
+            match profile {
+                QosLinkProfile::LanDirect => 100_000_000.0,
+                QosLinkProfile::PrivateCloudRelay => {
+                    let mut c: f64 = 100_000_000.0;
+                    if let Some(cap_kbps) = self.relay_session_cap_kbps {
+                        c = c.min(f64::from(cap_kbps.saturating_mul(1000)).max(220_000.0));
+                    }
+                    c
                 }
-                ceil
-            }
-            QosLinkProfile::WanP2pDirect => 60_000_000.0,
-            QosLinkProfile::OfficialRelay => {
-                let mut ceil: f64 = 50_000_000.0;
-                if let Some(cap_kbps) = self.relay_session_cap_kbps {
-                    ceil = ceil.min(f64::from(cap_kbps.saturating_mul(1000)).max(220_000.0));
+                QosLinkProfile::WanP2pDirect => 60_000_000.0,
+                QosLinkProfile::OfficialRelay => {
+                    let mut c: f64 = 50_000_000.0;
+                    if let Some(cap_kbps) = self.relay_session_cap_kbps {
+                        c = c.min(f64::from(cap_kbps.saturating_mul(1000)).max(220_000.0));
+                    }
+                    c
                 }
-                ceil
             }
+        };
+        if let Some(cap) = user_cap {
+            ceil = ceil.min(f64::from(cap).max(220_000.0));
         }
+        ceil
+    }
+
+    fn auto_link_ceil_bps_for_profile(&self, profile: QosLinkProfile) -> f64 {
+        let ov = crate::net_profile::get_local_network_profile_override();
+        self.auto_link_ceil_bps_for_profile_with_override(profile, &ov)
     }
 
     fn auto_link_ceil_bps(&self) -> f64 {
@@ -19345,7 +19434,9 @@ impl VideoQosController {
                 && short_edge > 1080
                 && !was_active_congestion
                 && self.quality_tier < 3
-                && !self.data_saver;
+                && !self.data_saver
+                && self.link_profile == QosLinkProfile::LanDirect
+                && self.effective_user_bitrate_cap_bps().is_none();
             let next_preset = if promote_auto_to_ultra {
                 StreamQualityPreset::Ultra
             } else {
@@ -20641,7 +20732,7 @@ impl VideoQosController {
             && !self.in_active_congestion
             && self.last_render_bloat_ms < 45.0
             && self.last_queue_delay_ms < 15.0
-            && (!self.h264_active || (self.srtt_ms > 0.0 && self.srtt_ms < 12.0))
+            && (!self.h264_active || (self.srtt_ms > 0.0 && self.srtt_ms < 16.0))
             && (!self.has_saturated_btl_bw || self.btl_bw_bps >= 45_000_000.0);
         let is_fast_private_cloud = !is_lan_direct
             && self.link_profile == QosLinkProfile::PrivateCloudRelay
@@ -21137,10 +21228,26 @@ impl VideoQosController {
         is_hevc: bool,
         effective_yuv444: bool,
     ) -> u32 {
-        if let Some(manual) = self.manual_bitrate_bps {
-            return manual;
-        }
+        let ov = crate::net_profile::get_local_network_profile_override();
+        self.target_h264_bitrate_bps_for_mode_with_override(
+            is_relay,
+            is_lan,
+            is_hevc,
+            effective_yuv444,
+            &ov,
+        )
+    }
+
+    fn target_h264_bitrate_bps_for_mode_with_override(
+        &self,
+        is_relay: bool,
+        is_lan: bool,
+        is_hevc: bool,
+        effective_yuv444: bool,
+        ov: &crate::net_profile::LocalNetworkProfileOverride,
+    ) -> u32 {
         let eff_profile = self.resolve_profile_for_args(is_relay, is_lan);
+        let user_cap = self.effective_user_bitrate_cap_bps_for_profile_with_override(eff_profile, ov);
         let eff_yuv444 = effective_yuv444 && !self.data_saver;
         let eff_hevc = is_hevc && !eff_yuv444;
         let prof = crate::net_profile::active_network_profile();
@@ -21230,24 +21337,28 @@ impl VideoQosController {
             StreamQualityPreset::Auto => {
                 let high_srtt_pseudo_lan = !self.data_saver
                     && eff_profile == QosLinkProfile::LanDirect
-                    && self.srtt_ms >= 15.0;
-                let link_ceil = if high_srtt_pseudo_lan {
-                    // Overlay / VPN / SD-WAN RFC1918 tunnel with >= 15ms SRTT: cap unprobed ceiling
+                    && self.srtt_ms >= 16.0;
+                let mut link_ceil = if high_srtt_pseudo_lan {
+                    // Overlay / VPN / SD-WAN RFC1918 tunnel with >= 16ms SRTT: cap unprobed ceiling
                     // at 35 Mbps (or proven BtlBw up to 60 Mbps) so 50-100 Mbps LAN bursts don't bloat VPN queues.
                     (35_000_000.0_f64).max(self.btl_bw_bps.min(60_000_000.0))
                 } else {
-                    self.auto_link_ceil_bps_for_profile(eff_profile)
+                    self.auto_link_ceil_bps_for_profile_with_override(eff_profile, ov)
                 };
+                if let Some(cap) = user_cap {
+                    link_ceil = link_ceil.min(f64::from(cap).max(220_000.0));
+                }
                 // Keep uncongested low-RTT LAN / Private Cloud unthrottled at full high clarity,
                 // while immediately engaging live BBR rate control if Wi-Fi queue delay, active
-                // congestion, or slow CPU decoder `render_bloat_ms` appears!
+                // congestion, slow CPU decoder `render_bloat_ms`, or any user bitrate cap appears!
                 let unthrottled_fast_link = !self.data_saver
+                    && user_cap.is_none()
                     && !self.in_active_congestion
                     && self.last_render_bloat_ms < 35.0
                     && self.last_queue_delay_ms < 15.0
                     && ((eff_profile == QosLinkProfile::LanDirect
                         && self.srtt_ms > 0.0
-                        && self.srtt_ms < 12.0
+                        && self.srtt_ms < 16.0
                         && (!self.has_saturated_btl_bw || self.btl_bw_bps >= 45_000_000.0))
                         || (eff_profile == QosLinkProfile::PrivateCloudRelay
                             && self.peer_supports_ack
@@ -21268,7 +21379,8 @@ impl VideoQosController {
                     } else {
                         eff_profile
                     };
-                    let unscaled_base_bps = self.initial_auto_bps_for_profile(seed_profile) as u32;
+                    let unscaled_base_bps =
+                        self.initial_auto_bps_for_profile_with_override(seed_profile, ov) as u32;
                     let base_bps = if self.data_saver {
                         unscaled_base_bps
                     } else {
@@ -21385,11 +21497,17 @@ impl VideoQosController {
                 raw_bps = raw_bps.min(gp_cap);
             }
         }
+        if user_cap.is_some() && !is_auto && self.in_active_congestion && self.congestion_scale < 0.999 {
+            raw_bps = (f64::from(raw_bps) * self.congestion_scale).round() as u32;
+        }
+        if let Some(cap) = user_cap {
+            raw_bps = raw_bps.min(cap);
+        }
         let max_encoder_bps: u64 = 100_000_000;
         let allow_low_floor =
             is_auto || self.data_saver || (is_smooth && self.in_active_congestion);
         let min_floor = if allow_low_floor { 220_000 } else { 3_000_000 };
-        if eff_hevc {
+        let mut out = if eff_hevc {
             let hevc_floor = if allow_low_floor { 180_000 } else { 2_400_000 };
             ((u64::from(raw_bps) * 80) / 100).clamp(hevc_floor, 80_000_000) as u32
         } else if eff_yuv444 {
@@ -21405,7 +21523,11 @@ impl VideoQosController {
             }
         } else {
             raw_bps.clamp(min_floor, max_encoder_bps as u32)
+        };
+        if let Some(cap) = user_cap {
+            out = out.min(cap);
         }
+        out
     }
 }
 
@@ -26714,6 +26836,7 @@ mod tests {
             "2606:4700:4700::1111",
             "::ffff:8.8.4.4",
             "::ffff:100.64.10.20",
+            "fd7a:115c:a1e0::1",
         ] {
             let parsed: IpAddr = non_lan_ip.parse().expect(non_lan_ip);
             assert!(
@@ -27161,11 +27284,9 @@ mod tests {
     fn display_resolution_qos_preserves_5k_short_edge_custom_bitrate_original_and_unlocks_ultra_on_hidpi_off()
     {
         let mut qos = VideoQosController::new_for_link(false);
-        qos.apply_quality_preset(StreamQualityPreset::Auto, None, Some(24_000));
-        assert_eq!(qos.manual_bitrate_bps, Some(24_000_000));
 
-        // 1. 5K 2x Retina (`5120x2880` backing pixels): `short_edge = 2880` (not clamped to 2160)
-        //    and custom `24_000` kbps bitrate is preserved while promoting `Auto -> Ultra`.
+        // 1. 5K 2x Retina (`5120x2880` backing pixels) on uncapped LanDirect promotes `Auto -> Ultra`
+        //    with `short_edge = 2880` (not clamped to 2160).
         let applied_5k_hi = kuku_proto::AppliedDisplayResolution {
             logical: (2560, 1440),
             pixel: (5120, 2880),
@@ -27175,11 +27296,10 @@ mod tests {
         qos.apply_display_resolution_qos(2560, 1440, Some(true), &applied_5k_hi);
         assert_eq!(qos.preset, StreamQualityPreset::Ultra);
         assert_eq!(qos.manual_max_height_px, Some(2880));
-        assert_eq!(qos.manual_bitrate_bps, Some(24_000_000));
         assert_eq!(qos.target_max_height(0, false, false, true), 2880);
 
         // 2. Toggling `hi_dpi: Some(false)` explicitly (`2560x1440` 1x) must NOT lock `Ultra`;
-        //    it restores `Auto` with `None` max-height while preserving custom bitrate.
+        //    it restores `Auto` with `None` max-height.
         let applied_2k_lo = kuku_proto::AppliedDisplayResolution {
             logical: (2560, 1440),
             pixel: (2560, 1440),
@@ -27189,6 +27309,17 @@ mod tests {
         qos.apply_display_resolution_qos(2560, 1440, Some(false), &applied_2k_lo);
         assert_eq!(qos.preset, StreamQualityPreset::Auto);
         assert_eq!(qos.manual_max_height_px, None);
+
+        // 2b. Setting a bitrate cap (`24_000` kbps) MUST prevent silent `Auto -> Ultra` promotion
+        //     on HiDPI switches while preserving both `manual_max_height_px` and `manual_bitrate_bps`.
+        qos.apply_quality_preset(StreamQualityPreset::Auto, None, Some(24_000));
+        assert_eq!(qos.manual_bitrate_bps, Some(24_000_000));
+        qos.apply_display_resolution_qos(2560, 1440, Some(true), &applied_5k_hi);
+        assert_eq!(qos.preset, StreamQualityPreset::Auto);
+        assert_eq!(qos.manual_max_height_px, Some(2880));
+        assert_eq!(qos.manual_bitrate_bps, Some(24_000_000));
+        qos.apply_display_resolution_qos(2560, 1440, Some(false), &applied_2k_lo);
+        assert_eq!(qos.preset, StreamQualityPreset::Auto);
         assert_eq!(qos.manual_bitrate_bps, Some(24_000_000));
 
         // 3. Explicit user preset (`Balanced` / `Original`) + custom bitrate are preserved across
@@ -30235,7 +30366,7 @@ mod tests {
 
         // 3. Dynamic Codec Balancer:
         //    - 2K Relay prefers AV1 -> HEVC -> VP9 -> H.264
-        //    - 144Hz LAN prefers HEVC -> H.264 -> AV1
+        //    - High-FPS LAN prefers H.264 -> HEVC -> AV1 -> VP9 (avoids AMD WebView2 4K+ HEVC hangs)
         //    - Decode bloat steps down immediately to lightweight H.264
         //    - Cloud preferred codec applies when client is Auto; explicit client overrides Cloud
         let host = [
@@ -30274,7 +30405,7 @@ mod tests {
                 true,
                 false,
             ),
-            VideoFrameCodec::HevcAnnexB
+            VideoFrameCodec::H264AnnexB
         );
         assert_eq!(
             select_dynamic_stream_codec(
@@ -30320,6 +30451,118 @@ mod tests {
                 &host,
                 true,
                 false,
+                false,
+            ),
+            VideoFrameCodec::HevcAnnexB
+        );
+    }
+
+    #[test]
+    fn select_dynamic_stream_codec_lan_prefers_h264_while_wan_keeps_efficiency_and_explicit_hevc() {
+        use kuku_proto::PreferredVideoCodec;
+        let host = [
+            VideoFrameCodec::Av1,
+            VideoFrameCodec::HevcAnnexB,
+            VideoFrameCodec::Vp9,
+            VideoFrameCodec::H264AnnexB,
+        ];
+        // LAN direct (high_fps_lan == true) prefers universal H.264 over HEVC/AV1/VP9.
+        assert_eq!(
+            select_dynamic_stream_codec(
+                PreferredVideoCodec::Auto,
+                PreferredVideoCodec::Auto,
+                true,
+                true,
+                true,
+                true,
+                true,
+                &host,
+                false,
+                true,
+                false,
+            ),
+            VideoFrameCodec::H264AnnexB
+        );
+        // Falls back to HEVC on LAN when client doesn't accept H.264.
+        assert_eq!(
+            select_dynamic_stream_codec(
+                PreferredVideoCodec::Auto,
+                PreferredVideoCodec::Auto,
+                true,
+                true,
+                true,
+                true,
+                false,
+                &host,
+                false,
+                true,
+                false,
+            ),
+            VideoFrameCodec::HevcAnnexB
+        );
+        // WAN/Relay (prefer_efficiency == true) keeps AV1 -> HEVC efficiency order.
+        assert_eq!(
+            select_dynamic_stream_codec(
+                PreferredVideoCodec::Auto,
+                PreferredVideoCodec::Auto,
+                true,
+                true,
+                true,
+                true,
+                true,
+                &host,
+                true,
+                false,
+                false,
+            ),
+            VideoFrameCodec::Av1
+        );
+        assert_eq!(
+            select_dynamic_stream_codec(
+                PreferredVideoCodec::Auto,
+                PreferredVideoCodec::Auto,
+                true,
+                false,
+                true,
+                true,
+                true,
+                &host,
+                true,
+                false,
+                false,
+            ),
+            VideoFrameCodec::HevcAnnexB
+        );
+        // Non-efficiency non-high-fps WAN still prefers HEVC over H.264.
+        assert_eq!(
+            select_dynamic_stream_codec(
+                PreferredVideoCodec::Auto,
+                PreferredVideoCodec::Auto,
+                true,
+                true,
+                true,
+                true,
+                true,
+                &host,
+                false,
+                false,
+                false,
+            ),
+            VideoFrameCodec::HevcAnnexB
+        );
+        // Explicit PreferredVideoCodec::Hevc still honors HEVC even on high_fps_lan.
+        assert_eq!(
+            select_dynamic_stream_codec(
+                PreferredVideoCodec::Hevc,
+                PreferredVideoCodec::Auto,
+                true,
+                true,
+                true,
+                true,
+                true,
+                &host,
+                false,
+                true,
                 false,
             ),
             VideoFrameCodec::HevcAnnexB
@@ -31465,5 +31708,100 @@ mod tests {
             }),
             Some("desktop_control")
         );
+    }
+
+    #[test]
+    fn manual_bitrate_cap_keeps_bbr_active_and_caps_yuv444_and_high_res() {
+        let mut qos = VideoQosController::new_for_link(false);
+        qos.set_link_profile(QosLinkProfile::LanDirect);
+        qos.update_source_resolution(3600, 2338);
+        qos.srtt_ms = 6.0;
+        qos.apply_quality_preset(StreamQualityPreset::Auto, None, Some(12_000));
+        qos.has_live_rate_control = true;
+        qos.target_bps = 45_000_000.0;
+
+        let empty_ov = crate::net_profile::LocalNetworkProfileOverride::default();
+        // Uncongested 3600x2338 + 4:4:4 MUST stay strictly <= 12 Mbps cap (no unthrottled_fast_link
+        // or 1.4x yuv444 escape).
+        let lan_444_bps =
+            qos.target_h264_bitrate_bps_for_mode_with_override(false, true, false, true, &empty_ov);
+        assert!(
+            lan_444_bps <= 12_000_000,
+            "3600x2338 4:4:4 Auto with 12M manual cap must stay <= 12M, got {lan_444_bps}"
+        );
+
+        // Under congestion, BBR MUST still back off well below the 12 Mbps cap!
+        qos.in_active_congestion = true;
+        qos.congestion_scale = 0.55;
+        qos.target_bps = 6_000_000.0;
+        let backed_off_bps =
+            qos.target_h264_bitrate_bps_for_mode_with_override(false, true, false, false, &empty_ov);
+        assert!(
+            backed_off_bps <= 6_000_000,
+            "manual_bitrate_bps cap on Auto must keep BBR congestion backoff active, got {backed_off_bps}"
+        );
+    }
+
+    #[test]
+    fn local_wan_override_caps_auto_initial_ceiling_and_original_preset() {
+        let wan_ov = crate::net_profile::LocalNetworkProfileOverride {
+            lan_auto_bitrate_kbps: None,
+            wan_p2p_auto_bitrate_kbps: Some(12_000),
+            relay_auto_bitrate_kbps: None,
+        };
+        let mut auto_qos = VideoQosController::new_for_link(false);
+        auto_qos.set_link_profile(QosLinkProfile::WanP2pDirect);
+        auto_qos.update_source_resolution(3840, 2160);
+        assert_eq!(
+            auto_qos.auto_link_ceil_bps_for_profile_with_override(
+                QosLinkProfile::WanP2pDirect,
+                &wan_ov
+            ),
+            12_000_000.0
+        );
+        assert!(
+            auto_qos.initial_auto_bps_for_profile_with_override(
+                QosLinkProfile::WanP2pDirect,
+                &wan_ov
+            ) <= 12_000_000.0
+        );
+        let auto_wan_bps = auto_qos
+            .target_h264_bitrate_bps_for_mode_with_override(false, false, false, false, &wan_ov);
+        assert!(
+            auto_wan_bps <= 12_000_000,
+            "Auto WAN with 12M local override must stay <= 12M, got {auto_wan_bps}"
+        );
+        let auto_wan_444_bps = auto_qos
+            .target_h264_bitrate_bps_for_mode_with_override(false, false, false, true, &wan_ov);
+        assert!(
+            auto_wan_444_bps <= 12_000_000,
+            "Auto WAN 4:4:4 with 12M local override must stay <= 12M, got {auto_wan_444_bps}"
+        );
+
+        let mut orig_qos = VideoQosController::new_for_link(false);
+        orig_qos.set_link_profile(QosLinkProfile::WanP2pDirect);
+        orig_qos.apply_quality_preset(StreamQualityPreset::Original, None, None);
+        let orig_wan_bps = orig_qos
+            .target_h264_bitrate_bps_for_mode_with_override(false, false, false, false, &wan_ov);
+        assert!(
+            orig_wan_bps <= 12_000_000,
+            "Original WAN with 12M local override must stay <= 12M, got {orig_wan_bps}"
+        );
+        let orig_wan_444_bps = orig_qos
+            .target_h264_bitrate_bps_for_mode_with_override(false, false, false, true, &wan_ov);
+        assert!(
+            orig_wan_444_bps <= 12_000_000,
+            "Original WAN 4:4:4 with 12M local override must stay <= 12M, got {orig_wan_444_bps}"
+        );
+
+        // HiDPI 2K/5K promotion must stay in Auto on WanP2pDirect (never silently promote to Ultra).
+        let applied_5k_hi = kuku_proto::AppliedDisplayResolution {
+            logical: (2560, 1440),
+            pixel: (5120, 2880),
+            hi_dpi: true,
+            scale_percent: None,
+        };
+        auto_qos.apply_display_resolution_qos(2560, 1440, Some(true), &applied_5k_hi);
+        assert_eq!(auto_qos.preset, StreamQualityPreset::Auto);
     }
 }

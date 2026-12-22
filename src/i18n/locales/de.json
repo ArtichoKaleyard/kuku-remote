@@ -1275,7 +1275,13 @@
     "pinTopHudAria": "Obere Leiste anpinnen",
     "unpinTopHudAria": "Obere Leiste lösen",
     "edgeDisplaySwitchAria": "Hoch/runter wischen zum Display-Wechsel",
-    "edgeDisplaySwitchedToast": "Gewechselt zu {name} ({cur}/{total})"
+    "edgeDisplaySwitchedToast": "Gewechselt zu {name} ({cur}/{total})",
+    "winKeyHookBlockedTitle": "Systemtastenkürzel (Alt+Tab / Win) werden blockiert",
+    "winKeyHookBlockedBody": "Sicherheitssoftware von Drittanbietern scheint den Tastatur-Hook von KuKu Remote zu blockieren. Fügen Sie kuku-remote-app.exe zur Ausnahmeliste hinzu oder starten Sie als Administrator neu.",
+    "winKeyHookBlockedAdminBtn": "Als Administrator starten",
+    "winKeyHookBlockedDismiss": "Hinweis schließen",
+    "resOrientationLandscape": "Querformat",
+    "resOrientationPortrait": "Hochformat"
   },
   "drawer": {
     "targetDeviceLabel": "Zielgerät / VM",
@@ -1359,7 +1365,14 @@
     "activateKeymapBtn": "Aktivieren",
     "activeKeymapBtn": "HUD EIN",
     "disableKeymapBtn": "HUD aus",
-    "keymapActivated": "Keymap aktiv: {name}"
+    "keymapActivated": "Keymap aktiv: {name}",
+    "fmAndroidAllFilesBannerTitle": "Zugriff auf alle Dateien nicht aktiviert",
+    "fmAndroidAllFilesBannerDesc": "Ab Android 11 blendet das System fremde Dateien in Ordnern aus, bis der Zugriff auf alle Dateien erlaubt wird.",
+    "fmAndroidAllFilesBannerBtn": "Zugriff erlauben",
+    "fmAndroidControllerScopedTitle": "Direkte Ordneransicht eingeschränkt",
+    "fmAndroidControllerScopedDesc": "Durch Android Scoped Storage kann die Controller-Edition lokale Ordner nicht direkt auflisten. Nutze die Dateiauswahl zum Senden.",
+    "fmAndroidControllerScopedBtn": "Dateien wählen",
+    "fmRemoteAndroidDirsOnlyHint": "Es sind nur Ordner sichtbar. Falls Dateien fehlen, aktiviere auf dem Android-Host den Zugriff auf alle Dateien."
   },
   "agentShield": {
     "listeningBadge": "Schutzschild EIN",
@@ -1473,7 +1486,12 @@
     "linuxClosePortalOnIdleTitle": "Wayland-Freigabe im Leerlauf schließen (Empf.)",
     "linuxClosePortalOnIdleDesc": "Gibt PipeWire/Portal im Leerlauf automatisch frei.",
     "linuxClosePortalOnIdleOnToast": "Auto-Schließen im Leerlauf aktiviert",
-    "linuxClosePortalOnIdleOffToast": "Auto-Schließen im Leerlauf deaktiviert"
+    "linuxClosePortalOnIdleOffToast": "Auto-Schließen im Leerlauf deaktiviert",
+    "mobileUnsignedLanOnlyNotice": "Nur-LAN-Direktmodus: Ohne Anmeldung sind nur direkte Verbindungen im selben physischen LAN mit lokaler Verifizierung (5-Min.-Code, Passwort, Bestätigung oder TOTP) erlaubt. Internet, Relays und Overlay-Netze erfordern ein Konto.",
+    "mobileUnsignedLanAddrLabel": "LAN-Direktadresse",
+    "mobileUnsignedLanCopiedToast": "LAN-Adresse kopiert",
+    "mobileUnsignedLanSettingsTitle": "Physischer LAN-Modus ohne Anmeldung (Authentifizierung erforderlich)",
+    "mobileUnsignedLanSettingsDesc": "Ohne Anmeldung akzeptiert dieses Smartphone nur direkte Verbindungen im selben physischen LAN mit mindestens einer der folgenden Schutzmethoden. Nach der Anmeldung gilt wieder der strikte Gleiches-Konto-Schutz."
   },
   "mobile": {
     "tabDevices": "Geräte",
@@ -1589,6 +1607,8 @@
     "enableKeymap": "Keymap aktiv",
     "modeDirectTouch": "Touch",
     "modeMousePtr": "Mauszeiger",
+    "modeMultiTouch": "Multi-Touch",
+    "modeMultiTouchHint": "Sendet bis zu 10 native Berührungspunkte direkt an den entfernten Windows-PC (Zoomen, Zeichnen, Gesten).",
     "showMouseBtns": "Maustasten zeigen",
     "virtualMouse": "Virt. Maus",
     "vmouseSilentExpandAria": "Virtuelle Maus (tippen: öffnen, lang: ziehen)",
@@ -2184,7 +2204,9 @@
     "appLockIdleOff": "Aus",
     "appLockIdleMins": "{mins} Min.",
     "appLockTopbarTooltip": "Client sperren (Ctrl/⌘+Shift+L)",
-    "appLockCardDescDesktop": "Sperrt die Client-Oberfläche bei Abwesenheit und verlangt PIN oder Passwort zum Entsperren (standardmäßig aus; Hostdienst läuft weiter)."
+    "appLockCardDescDesktop": "Sperrt die Client-Oberfläche bei Abwesenheit und verlangt PIN oder Passwort zum Entsperren (standardmäßig aus; Hostdienst läuft weiter).",
+    "winAdminServiceReadyElevate": "Dienst aktiv · Fenster erhöhen",
+    "winAdminServiceElevateDesc": "KuKuRemoteService (SYSTEM) ist für UAC, Task-Manager und Sperrbildschirm bereit. Starten Sie das Steuerfenster als Administrator neu, falls Systemtastenkürzel (Alt+Tab / Win) blockiert werden."
   },
   "proHome": {
     "toolbarBack": "Zurück",

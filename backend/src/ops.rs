@@ -3894,7 +3894,7 @@ pub async fn set_agent_security_pin(
         }
         state.agent_backend.set_security_pin(cleaned);
         if state.agent_backend.bound_account_user_id().is_none()
-            && !state.agent_backend.has_any_active_verification()
+            && !state.agent_backend.has_explicit_local_verification()
         {
             state.agent_backend.stop_lan_listener();
         } else if cfg!(target_os = "android")
@@ -3999,6 +3999,11 @@ pub async fn set_agent_security_options(
                     prev_overlay,
                     next_overlay,
                 );
+            }
+            if state.agent_backend.bound_account_user_id().is_none()
+                && !state.agent_backend.has_explicit_local_verification()
+            {
+                state.agent_backend.stop_lan_listener();
             }
             Ok(state.agent_backend.status_view())
         }
@@ -4615,12 +4620,6 @@ pub fn begin_mobile_host_antifraud_challenge(
 ) -> Result<crate::MobileHostAntiFraudChallengeView, String> {
     let mobile_self_only =
         crate::mobile_policy::is_mobile_self_account_only_for_platform(current_os_label(), &state.data_dir);
-    if mobile_self_only && signed_in_official_account_uid(state).is_none() {
-        return Err(
-            "MOBILE_HOST_ACCOUNT_REQUIRED: 为防范诈骗，手机端被控仅允许登录官方账号后本人自控，请先登录您的账号"
-                .into(),
-        );
-    }
     let (challenge_state, view) = kuku_remote::mobile_antifraud::create_challenge(
         current_os_label(),
         locale.as_deref(),
@@ -4744,13 +4743,17 @@ fn resume_agent_hosting_core(
 
         let official_uid = signed_in_official_account_uid(state);
         if mobile_self_only {
-            let Some(uid) = official_uid else {
-                return Err(
-                    "MOBILE_HOST_ACCOUNT_REQUIRED: 手机端被控仅允许登录官方账号后本人自控（不支持未登录或自建直连），请先登录您的账号"
-                        .into(),
-                );
-            };
-            state.agent_backend.set_bound_user_id(Some(uid));
+            if let Some(uid) = official_uid {
+                state.agent_backend.set_bound_user_id(Some(uid));
+            } else {
+                state.agent_backend.set_bound_user_id(None);
+                if !state.agent_backend.has_explicit_local_verification() {
+                    return Err(
+                        "请先开启 5分钟安全令牌、自定义连接密码、手动接收申请或单机动态口令（TOTP），或登录官方账号"
+                            .into(),
+                    );
+                }
+            }
         } else {
             let has_sh_relay = resolve_preferred_self_hosted_relay(state, None).is_some();
             if sync_transports {
@@ -4859,7 +4862,9 @@ pub async fn resume_agent_hosting_with_proof(
                 .has_valid_mobile_antifraud_ack(official_uid.as_deref(), self_only);
             let auto_allowed = auto_restore
                 && state.agent_backend.should_auto_restore_hosting()
-                && (!self_only || official_uid.is_some());
+                && (!self_only
+                    || official_uid.is_some()
+                    || (already_acked && state.agent_backend.has_explicit_local_verification()));
             if !already_active && !auto_allowed && !already_acked {
                 let effective_locale = locale
                     .as_deref()

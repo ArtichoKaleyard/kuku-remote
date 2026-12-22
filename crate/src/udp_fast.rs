@@ -2118,6 +2118,8 @@ impl HostUdpSessionHandle {
             );
             let pace_stride = if is_lan_peer && srtt_ms > 0 && srtt_ms < 15 && exceeds_sndbuf_half {
                 32
+            } else if !is_lan_peer {
+                6
             } else {
                 16
             };
@@ -2193,13 +2195,23 @@ fn compute_udp_pacing_params_for_sndbuf(
         let base_bps = u64::from(cur_bps.max(1_200_000));
         ((base_bps.saturating_mul(5)) / 4).clamp(1_500_000, 96_000_000)
     };
-    let stride = if lan_sndbuf_fast { 32u64 } else { 16u64 };
+    let stride = if lan_sndbuf_fast {
+        32u64
+    } else if !is_lan_peer {
+        6u64
+    } else {
+        16u64
+    };
     let burst_bits: u64 = stride * (UDP_PROBE_WIRE_LEN as u64) * 8;
-    let pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(200, 900);
+    let max_pace_us = if !is_lan_peer { 8_000 } else { 900 };
+    let pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(200, max_pace_us);
     let max_pace_budget = if low_rtt_lan {
         Duration::from_millis(5)
     } else if lan_sndbuf_fast {
         Duration::from_millis(10)
+    } else if !is_lan_peer {
+        let extra_ms = (total_dgrams.saturating_sub(80) / 6).min(40) as u64;
+        Duration::from_millis(25 + extra_ms)
     } else {
         let extra_ms = (total_dgrams.saturating_sub(100) / 10).min(20) as u64;
         Duration::from_millis(25 + extra_ms)
@@ -4445,6 +4457,20 @@ mod tests {
         let (_, budget_wan_sndbuf) =
             compute_udp_pacing_params_for_sndbuf(false, 2, 24_000_000, 200, 220 * 1024, 212_992);
         assert!(budget_wan_sndbuf >= Duration::from_millis(25));
+
+        // 12 Mbps WAN/Tailscale stream must pace near 1.25x target (15 Mbps -> ~3.2ms per 6-dgram burst)
+        // instead of clamping at 900us and blasting at >140 Mbps.
+        let (pace_wan_12m, budget_wan_12m) =
+            compute_udp_pacing_params_for_sndbuf(false, 35, 12_000_000, 260, 260 * 1024, 212_992);
+        assert!(
+            (2_800..=3_600).contains(&pace_wan_12m),
+            "expected ~3225us pacing interval for 12 Mbps WAN stream, got {pace_wan_12m}us"
+        );
+        assert!(
+            budget_wan_12m >= Duration::from_millis(45)
+                && budget_wan_12m <= Duration::from_millis(65),
+            "expected WAN pacing budget scaled up to <=65ms, got {budget_wan_12m:?}"
+        );
     }
 
     #[test]

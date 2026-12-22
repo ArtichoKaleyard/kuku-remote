@@ -46,6 +46,9 @@ fn copy_host_profile_files(src_dir: &Path, dst_dir: &Path) {
     if !src_dir.join("cloud_session.json").is_file() {
         let _ = fs::remove_file(dst_dir.join("cloud_session.json"));
     }
+    if !src_dir.join("dynamic_net_profile_override.json").is_file() {
+        let _ = fs::remove_file(dst_dir.join("dynamic_net_profile_override.json"));
+    }
 }
 
 pub fn stage_windows_system_host_dir(user_data_dir: &Path) -> Result<PathBuf, String> {
