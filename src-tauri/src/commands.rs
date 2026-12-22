@@ -4548,7 +4548,7 @@ async fn try_silent_upgrade_connection_inner(
     let _ = (&url_opt, &token_opt);
 
     if fresh_node_opt.is_none() {
-        fresh_node_opt = live_cloud_mesh_nodes_snapshot(&state)
+        fresh_node_opt = kuku_remote_backend::ops::live_cloud_mesh_nodes_snapshot(&state)
             .and_then(|nodes| nodes.into_iter().find(|n| n.device_id == clean_hid));
     }
 
