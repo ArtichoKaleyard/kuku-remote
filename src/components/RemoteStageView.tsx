@@ -51,10 +51,12 @@ import {
   clampNormalizedRatio,
   loadMobileAutoHideToolbar,
   loadMobileEdgeShortcutsVisible,
+  loadMobileFloatingMouseVisible,
   loadMobileShowMicInQuickBar,
   loadStageShortcutPreferences,
   saveMobileAutoHideToolbar,
   saveMobileEdgeShortcutsVisible,
+  saveMobileFloatingMouseVisible,
   saveMobileShowMicInQuickBar,
   saveStageShortcutPreferences,
   STAGE_PREFS_SYNC_EVENT,
@@ -1224,6 +1226,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       setShowMicInQuickBar(resolved.mobileShowMicInQuickBar);
       setAutoHideToolbar(resolved.mobileAutoHideToolbar);
       setEdgeShortcutsVisible(resolved.mobileEdgeShortcutsVisible);
+      setFloatingMouseVisible(resolved.mobileFloatingMouseVisible);
     };
     const onStorage = () => {
       const resolved = loadStageShortcutPreferences();
@@ -1231,6 +1234,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       setShowMicInQuickBar(resolved.mobileShowMicInQuickBar);
       setAutoHideToolbar(resolved.mobileAutoHideToolbar);
       setEdgeShortcutsVisible(resolved.mobileEdgeShortcutsVisible);
+      setFloatingMouseVisible(resolved.mobileFloatingMouseVisible);
     };
     window.addEventListener(STAGE_PREFS_SYNC_EVENT, onSync);
     window.addEventListener("storage", onStorage);
@@ -1323,7 +1327,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const [mobileActionsOpen, setMobileActionsOpen] = useState(false);
   const [mobileControlCenterInitialPage, setMobileControlCenterInitialPage] =
     useState<ControlCenterPage>("main");
-  const [floatingMouseVisible, setFloatingMouseVisible] = useState(true);
+  const [floatingMouseVisible, setFloatingMouseVisible] = useState<boolean>(() =>
+    loadMobileFloatingMouseVisible()
+  );
   const [touchVirtualMouseEnabled, setTouchVirtualMouseEnabled] = useState<boolean>(() =>
     loadTouchVirtualMouseEnabled()
   );
@@ -8119,7 +8125,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     }
                     onChangeDesktopTouchMode={(m) => onChangeDesktopTouchMode?.(m)}
                     floatingMouseVisible={floatingMouseVisible}
-                    onToggleFloatingMouse={() => setFloatingMouseVisible((v) => !v)}
+                    onToggleFloatingMouse={() => {
+                      setFloatingMouseVisible((prev) => {
+                        const next = !prev;
+                        saveMobileFloatingMouseVisible(next);
+                        return next;
+                      });
+                    }}
                     touchVirtualMouseEnabled={touchVirtualMouseEnabled}
                     onToggleTouchVirtualMouse={() => {
                       setTouchVirtualMouseEnabled((prev) => {

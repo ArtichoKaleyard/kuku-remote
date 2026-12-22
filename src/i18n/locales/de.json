@@ -1773,6 +1773,7 @@
     "guideNext": "Weiter",
     "guideStart": "Start",
     "edgeRightClick": "Rechtsklick",
+    "edgeRightClickShort": "Rechts",
     "relaySwitchedToast": "Auf verschlüsseltes Relay gewechselt",
     "p2pUpgradedToast": "Auf direktes P2P gewechselt",
     "lanUpgradedToast": "Auf direktes LAN gewechselt",

@@ -3220,6 +3220,9 @@ static void kuku_reap_idle_secondary_captures(void) {
                 }
             }
         }
+        if (toStop.count > 0 && gCapturesByDisplay.count == 0) {
+            gDefaultMaxShortEdge = 0;
+        }
     }
     os_unfair_lock_unlock(&gInitLock);
 
@@ -4686,6 +4689,7 @@ void kuku_macos_capture_stop(void) {
         NSArray<KukuMacCaptureOutput *> *allCaps = gCapturesByDisplay ? [gCapturesByDisplay allValues] : @[];
         [gCapturesByDisplay removeAllObjects];
         gPrimaryDisplayId = 0;
+        gDefaultMaxShortEdge = 0;
         os_unfair_lock_unlock(&gInitLock);
 
         for (KukuMacCaptureOutput *cap in allCaps) {
@@ -4832,8 +4836,10 @@ void kuku_macos_capture_set_max_height(uint32_t max_h) {
     @autoreleasepool {
         if (max_h > 0 && max_h < 720) max_h = 720;
         os_unfair_lock_lock(&gInitLock);
-        gDefaultMaxShortEdge = max_h;
         NSArray<KukuMacCaptureOutput *> *allCaps = gCapturesByDisplay ? [gCapturesByDisplay allValues] : @[];
+        if (allCaps.count == 0 || max_h == 0) {
+            gDefaultMaxShortEdge = max_h;
+        }
         os_unfair_lock_unlock(&gInitLock);
 
         for (KukuMacCaptureOutput *cap in allCaps) {

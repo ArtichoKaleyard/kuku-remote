@@ -1773,6 +1773,7 @@
     "guideNext": "下一步",
     "guideStart": "開始操控",
     "edgeRightClick": "右鍵模式",
+    "edgeRightClickShort": "右鍵",
     "relaySwitchedToast": "已切換至加密轉送連線",
     "p2pUpgradedToast": "已自動升級為 P2P 點對點直連",
     "lanUpgradedToast": "已自動升級為區域網路直連",

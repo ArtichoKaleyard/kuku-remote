@@ -1773,6 +1773,7 @@
     "guideNext": "Далее",
     "guideStart": "Начать",
     "edgeRightClick": "ПКМ",
+    "edgeRightClickShort": "ПКМ",
     "relaySwitchedToast": "Переключено на шифрованный узел",
     "p2pUpgradedToast": "Прямое P2P-соединение активно",
     "lanUpgradedToast": "Прямое LAN-соединение активно",

@@ -1772,6 +1772,7 @@
     "guideNext": "Next",
     "guideStart": "Start",
     "edgeRightClick": "Right-Click",
+    "edgeRightClickShort": "Right",
     "relaySwitchedToast": "Switched to encrypted relay connection",
     "p2pUpgradedToast": "Upgraded to direct P2P connection",
     "lanUpgradedToast": "Upgraded to direct LAN connection",

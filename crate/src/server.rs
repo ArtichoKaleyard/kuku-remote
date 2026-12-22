@@ -3894,6 +3894,41 @@ struct SharedEncodedVideoUnit {
     encode_tenths_ms: u16,
 }
 
+const AUTO_CODEC_SWITCH_COOLDOWN: Duration = Duration::from_secs(25);
+const PREFER_EFFICIENCY_ENTER_BPS: u32 = 14_000_000;
+const PREFER_EFFICIENCY_EXIT_BPS: u32 = 20_000_000;
+
+#[inline]
+pub(crate) fn compute_prefer_efficiency_with_hysteresis(
+    any_data_saver: bool,
+    any_relay_sub: bool,
+    eff_coded_h: u32,
+    raw_target_bps: u32,
+    prev_prefer_efficiency: bool,
+) -> bool {
+    if any_data_saver || any_relay_sub || eff_coded_h >= 1360 {
+        return true;
+    }
+    if prev_prefer_efficiency {
+        raw_target_bps < PREFER_EFFICIENCY_EXIT_BPS
+    } else {
+        raw_target_bps <= PREFER_EFFICIENCY_ENTER_BPS
+    }
+}
+
+#[inline]
+pub(crate) fn should_hold_autonomous_codec_switch(
+    is_autonomous_switch: bool,
+    any_decode_overload: bool,
+    last_auto_codec_switch_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    is_autonomous_switch
+        && !any_decode_overload
+        && last_auto_codec_switch_at
+            .is_some_and(|t| now.saturating_duration_since(t) < AUTO_CODEC_SWITCH_COOLDOWN)
+}
+
 /// Negotiates the optimal compressed wire codec from `(client_accepts_av1, client_accepts_hevc,
 /// client_accepts_vp9, client_accepts_h264)`, host-supported codecs, explicit `PreferredVideoCodec`,
 /// and link conditions (`prefer_efficiency`: narrowband relay / Data Saver / `<= 10 Mbps`).
@@ -5063,6 +5098,7 @@ impl SharedStreamHub {
             let mut encoder_yuv444 = false;
             let mut prev_pref_codec = kuku_proto::PreferredVideoCodec::Auto;
             let mut prev_cloud_pref_codec = kuku_proto::PreferredVideoCodec::Auto;
+            let mut prev_prefer_efficiency = false;
             let mut last_auto_codec_switch_at: Option<Instant> = None;
             let probed_host_codecs = VideoToolboxH264Encoder::probe_supported_wire_codecs();
             let mut host_supported_codecs = probed_host_codecs.clone();
@@ -5384,11 +5420,14 @@ impl SharedStreamHub {
                 let desired_codec = if want_yuv444 {
                     VideoFrameCodec::H264Yuv444Dual
                 } else {
-                    let eff_coded_h = if eff_max_h > 0 { eff_max_h } else { 1440 };
-                    let prefer_efficiency = any_data_saver
-                        || any_relay_sub
-                        || eff_coded_h >= 1360
-                        || raw_target_bps <= 16_000_000;
+                    let eff_coded_h = eff_max_h;
+                    let prefer_efficiency = compute_prefer_efficiency_with_hysteresis(
+                        any_data_saver,
+                        any_relay_sub,
+                        eff_coded_h,
+                        raw_target_bps,
+                        prev_prefer_efficiency,
+                    );
                     let high_fps_lan = !any_data_saver
                         && !any_relay_sub
                         && raw_encoder_fps > 60
@@ -5413,13 +5452,15 @@ impl SharedStreamHub {
                         && encoder.is_some()
                         && !encoder_yuv444
                         && encoder_codec != raw_desired;
-                    if is_autonomous_switch
-                        && !any_decode_overload
-                        && last_auto_codec_switch_at
-                            .is_some_and(|t| t.elapsed() < Duration::from_secs(8))
-                    {
+                    if should_hold_autonomous_codec_switch(
+                        is_autonomous_switch,
+                        any_decode_overload,
+                        last_auto_codec_switch_at,
+                        Instant::now(),
+                    ) {
                         encoder_codec
                     } else {
+                        prev_prefer_efficiency = prefer_efficiency;
                         raw_desired
                     }
                 };
@@ -5825,11 +5866,15 @@ impl SharedStreamHub {
                         encode_dur,
                         did_static_refinement,
                     }) => {
+                        let had_encoder = encoder.is_some();
                         encoder = ret_enc;
                         encoder_codec = encoder
                             .as_ref()
                             .map(|e| e.wire_codec())
                             .unwrap_or(VideoFrameCodec::H264AnnexB);
+                        if !had_encoder && encoder.is_some() && last_auto_codec_switch_at.is_none() {
+                            last_auto_codec_switch_at = Some(Instant::now());
+                        }
                         if encoder.is_some()
                             && let Ok(mut guard) = hub.targets.lock()
                             && let Some(st) = guard.get_mut(&target_id)
@@ -9699,7 +9744,7 @@ async fn serve_krp_ws_stream(
                         }
                         let cap_tenths = duration_to_tenths_ms(t_ring.elapsed());
                         qos.record_stage_timings(cap_tenths, 12);
-                        qos.update_source_resolution(ew, eh);
+                        qos.update_source_resolution_if_native(ew, eh, hw_max_h);
                         cadence.on_frame_activity(true, Instant::now());
                         if is_key {
                             let _ = qos.take_force_keyframe();
@@ -13880,6 +13925,7 @@ async fn handle_rpc_text(
                     *explicit_input_target = None;
                     let is_same_session_target_switch = subscribed_target.is_some();
                     let saved_profile = qos.link_profile();
+                    let saved_origin_lan = qos.origin_is_lan_direct;
                     let saved_relay_cap = qos.relay_session_cap_kbps();
                     let saved_data_saver = qos.is_data_saver();
                     if is_same_session_target_switch {
@@ -13890,6 +13936,9 @@ async fn handle_rpc_text(
                             QosLinkProfile::WanP2pDirect | QosLinkProfile::OfficialRelay
                         ));
                         qos.set_link_profile(saved_profile);
+                        if saved_origin_lan {
+                            qos.origin_is_lan_direct = true;
+                        }
                         qos.set_relay_session_cap_kbps(saved_relay_cap);
                         qos.set_data_saver(Some(saved_data_saver));
                     }
@@ -18046,6 +18095,8 @@ pub(crate) struct VideoQosController {
     hevc_active: bool,
     active_codec_efficiency: f64,
     link_profile: QosLinkProfile,
+    origin_is_lan_direct: bool,
+    lan_recovery_since: Option<Instant>,
     relay_session_cap_kbps: Option<u32>,
     data_saver: bool,
     is_wan_default: bool,
@@ -18220,6 +18271,8 @@ impl VideoQosController {
             hevc_active: false,
             active_codec_efficiency: 1.0,
             link_profile: profile,
+            origin_is_lan_direct: profile == QosLinkProfile::LanDirect,
+            lan_recovery_since: None,
             relay_session_cap_kbps: None,
             data_saver: false,
             is_wan_default: is_wan_or_relay,
@@ -18316,7 +18369,7 @@ impl VideoQosController {
         self.srtt_fast_ms = sample;
         self.baseline_rtt_ms = Some(sample);
         self.min_rtt.observe(sample, Instant::now());
-        if self.link_profile == QosLinkProfile::LanDirect && rtt_ms >= 20 {
+        if self.link_profile == QosLinkProfile::LanDirect && rtt_ms >= 50 {
             self.reclassify_high_rtt_lan_to_wan(sample, "handshake_rtt");
         }
     }
@@ -18325,7 +18378,8 @@ impl VideoQosController {
         if self.link_profile != QosLinkProfile::LanDirect {
             return;
         }
-        self.set_link_profile(QosLinkProfile::WanP2pDirect);
+        self.set_link_profile_inner(QosLinkProfile::WanP2pDirect, false);
+        self.lan_recovery_since = None;
         let ceil = self.auto_link_ceil_bps_for_profile(QosLinkProfile::WanP2pDirect);
         if self.target_bps > 0.0 {
             self.target_bps = self.target_bps.min(ceil);
@@ -18339,9 +18393,65 @@ impl VideoQosController {
         );
     }
 
+    fn restore_lan_direct_from_wan(&mut self, min_rtt_ms: f64) {
+        if !self.origin_is_lan_direct || self.link_profile != QosLinkProfile::WanP2pDirect {
+            return;
+        }
+        let prev_cap = self.auto_res_cap_px;
+        self.set_link_profile_inner(QosLinkProfile::LanDirect, false);
+        self.auto_res_cap_px = 0;
+        self.res_failed_promotions = 0;
+        self.res_demote_cond_since = None;
+        self.res_promote_eligible_since = None;
+        self.res_promoted_above_1080 = false;
+        self.lan_recovery_since = None;
+        if prev_cap > 0 && prev_cap < 4320 {
+            self.force_keyframe = true;
+        }
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "qos.link",
+            &format!(
+                "restored LanDirect from WanP2pDirect after sustained low min_rtt ({min_rtt_ms:.1}ms)"
+            ),
+        );
+    }
+
+    #[inline]
+    fn is_fast_snap_eligible(&self, eff_queue_ms: f64) -> bool {
+        if self.origin_is_lan_direct && !self.tcp_demoted && eff_queue_ms < 120.0 {
+            let lan_like_rtt = self
+                .min_rtt
+                .min_rtt_ms()
+                .is_some_and(|r| r > 0.0 && r < 20.0);
+            if lan_like_rtt {
+                return false;
+            }
+            if self
+                .ewma_goodput_bps
+                .is_some_and(|gp| gp < 8_000_000.0)
+            {
+                return false;
+            }
+        }
+        self.is_relay_link
+            || ((self.link_profile == QosLinkProfile::WanP2pDirect || self.srtt_ms >= 20.0)
+                && (eff_queue_ms >= 90.0 || self.tcp_demoted))
+    }
+
     pub fn set_link_profile(&mut self, profile: QosLinkProfile) {
+        self.set_link_profile_inner(profile, true);
+    }
+
+    fn set_link_profile_inner(&mut self, profile: QosLinkProfile, update_origin: bool) {
         let prev = self.link_profile;
         self.link_profile = profile;
+        if update_origin {
+            self.origin_is_lan_direct = matches!(profile, QosLinkProfile::LanDirect);
+            if !self.origin_is_lan_direct {
+                self.lan_recovery_since = None;
+            }
+        }
         self.is_relay_link = matches!(
             profile,
             QosLinkProfile::OfficialRelay | QosLinkProfile::PrivateCloudRelay
@@ -18503,6 +18613,8 @@ impl VideoQosController {
         self.h264_active = false;
         self.hevc_active = false;
         self.link_profile = profile;
+        self.origin_is_lan_direct = profile == QosLinkProfile::LanDirect;
+        self.lan_recovery_since = None;
         self.in_slow_start = false;
         self.is_wan_default = is_wan_or_relay;
         self.is_relay_link = is_wan_or_relay;
@@ -18712,6 +18824,12 @@ impl VideoQosController {
         if width > 0 && height > 0 {
             self.source_width = width;
             self.source_height = height;
+        }
+    }
+
+    pub fn update_source_resolution_if_native(&mut self, width: u32, height: u32, hw_max_h: u32) {
+        if hw_max_h == 0 {
+            self.update_source_resolution(width, height);
         }
     }
 
@@ -19872,13 +19990,32 @@ impl VideoQosController {
         self.baseline_rtt_ms = Some(base_rtt_ms);
         self.ack_count = self.ack_count.saturating_add(1);
         if self.link_profile == QosLinkProfile::LanDirect
-            && self.ack_count >= 5
+            && self.ack_count >= 15
             && self
                 .min_rtt
                 .min_rtt_ms()
-                .is_some_and(|min_r| min_r >= 20.0)
+                .is_some_and(|min_r| min_r >= 45.0)
         {
             self.reclassify_high_rtt_lan_to_wan(base_rtt_ms, "ack_min_rtt");
+        } else if self.origin_is_lan_direct && self.link_profile == QosLinkProfile::WanP2pDirect {
+            let clean_low_rtt = self
+                .min_rtt
+                .min_rtt_ms()
+                .is_some_and(|min_r| min_r > 0.0 && min_r < 15.0)
+                && !is_live_udp_loss
+                && !ack.has_fec_recovered()
+                && !self.in_active_congestion;
+            if clean_low_rtt {
+                let since = *self.lan_recovery_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= Duration::from_secs(3) {
+                    let min_r = self.min_rtt.min_rtt_ms().unwrap_or(0.0);
+                    self.restore_lan_direct_from_wan(min_r);
+                }
+            } else {
+                self.lan_recovery_since = None;
+            }
+        } else {
+            self.lan_recovery_since = None;
         }
         let queue_delay_ms = (self.srtt_fast_ms - base_rtt_ms).max(0.0);
         let inst_queue_delay_ms = (rtt_ms - base_rtt_ms).max(0.0);
@@ -20126,10 +20263,7 @@ impl VideoQosController {
                     // One-step goodput snap (`docs/33` §4): on 3M–5M relays (and severely queued
                     // or TCP-demoted WAN/high-RTT pseudo-LAN links), jump straight to
                     // `0.92 * ewma_goodput_bps` instead of taking 14 multiplicative cuts (~9s)!
-                    let fast_snap_eligible = self.is_relay_link
-                        || ((self.link_profile == QosLinkProfile::WanP2pDirect
-                            || self.srtt_ms >= 20.0)
-                            && (eff_queue_ms >= 90.0 || self.tcp_demoted));
+                    let fast_snap_eligible = self.is_fast_snap_eligible(eff_queue_ms);
                     if fast_snap_eligible
                         && let Some(gp) = self.ewma_goodput_bps
                         && gp >= 1_200_000.0
@@ -20159,10 +20293,7 @@ impl VideoQosController {
                 if cut_cooldown_ok {
                     self.ensure_live_rate_control();
                     let mut next_bps = 0.85 * self.target_bps;
-                    let fast_snap_eligible = self.is_relay_link
-                        || ((self.link_profile == QosLinkProfile::WanP2pDirect
-                            || self.srtt_ms >= 20.0)
-                            && (eff_queue_ms >= 90.0 || self.tcp_demoted));
+                    let fast_snap_eligible = self.is_fast_snap_eligible(eff_queue_ms);
                     if fast_snap_eligible
                         && eff_queue_ms >= 45.0
                         && let Some(gp) = self.ewma_goodput_bps
@@ -31585,6 +31716,116 @@ mod tests {
         assert!(vpn_qos.target_bps <= 60_000_000.0);
         assert!(!vpn_qos.can_send(now, false));
         assert!(!vpn_qos.can_send(now, true));
+    }
+
+    #[test]
+    fn codec_switch_hysteresis_and_startup_grace_period() {
+        // Hysteresis around 16 Mbps: enter efficiency mode only at <= 14 Mbps, exit only at >= 20 Mbps.
+        assert!(!compute_prefer_efficiency_with_hysteresis(false, false, 1080, 15_000_000, false));
+        assert!(compute_prefer_efficiency_with_hysteresis(false, false, 1080, 14_000_000, false));
+        assert!(compute_prefer_efficiency_with_hysteresis(false, false, 1080, 16_000_000, true));
+        assert!(compute_prefer_efficiency_with_hysteresis(false, false, 1080, 19_999_999, true));
+        assert!(!compute_prefer_efficiency_with_hysteresis(false, false, 1080, 20_000_000, true));
+        // Data saver, relay, and >= 1360p stay authoritative regardless of bitrate.
+        assert!(compute_prefer_efficiency_with_hysteresis(true, false, 1080, 50_000_000, false));
+        assert!(compute_prefer_efficiency_with_hysteresis(false, true, 1080, 50_000_000, false));
+        assert!(compute_prefer_efficiency_with_hysteresis(false, false, 1440, 50_000_000, false));
+
+        // Autonomous codec-switch cooldown / startup grace period is 25s; decode overload bypasses it.
+        let t0 = Instant::now();
+        assert!(should_hold_autonomous_codec_switch(true, false, Some(t0), t0 + Duration::from_secs(1)));
+        assert!(should_hold_autonomous_codec_switch(true, false, Some(t0), t0 + Duration::from_secs(24)));
+        assert!(!should_hold_autonomous_codec_switch(true, false, Some(t0), t0 + Duration::from_secs(25)));
+        assert!(!should_hold_autonomous_codec_switch(true, true, Some(t0), t0 + Duration::from_secs(1)));
+        assert!(!should_hold_autonomous_codec_switch(false, false, Some(t0), t0 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn lan_direct_wifi_jitter_guard_reverse_recovery_fast_snap_and_native_dims() {
+        let t0 = Instant::now();
+        // (a) Wi-Fi handshake RTT 28-47ms does NOT flip LanDirect to WanP2pDirect.
+        for rtt in [28u32, 35, 47] {
+            let mut q = VideoQosController::new_for_link(false);
+            q.set_link_profile(QosLinkProfile::LanDirect);
+            assert!(q.origin_is_lan_direct);
+            q.seed_initial_rtt_ms(rtt);
+            assert_eq!(q.link_profile(), QosLinkProfile::LanDirect, "rtt={rtt}ms must stay LanDirect");
+        }
+
+        // (b) Sustained >= 45ms pseudo-LAN ACKs (>= 15 ACKs) still reclassify LanDirect -> WanP2pDirect.
+        let mut pseudo_lan = VideoQosController::new_for_link(false);
+        pseudo_lan.set_link_profile(QosLinkProfile::LanDirect);
+        pseudo_lan.set_h264_mode(true);
+        pseudo_lan.target_bps = 80_000_000.0;
+        for i in 1..=14u32 {
+            let sent = t0 + Duration::from_millis(u64::from(i) * 10);
+            pseudo_lan.record_frame_enqueued(i, 20_000, true, sent);
+            pseudo_lan.on_ack(
+                VideoFrameAck { acked_seq: i, flags: 0, render_delay_ms: 4, rx_kbps_div8: 0, jitter_ms: 2 },
+                sent + Duration::from_millis(48),
+            );
+            assert_eq!(pseudo_lan.link_profile(), QosLinkProfile::LanDirect);
+        }
+        let sent15 = t0 + Duration::from_millis(150);
+        pseudo_lan.record_frame_enqueued(15, 20_000, true, sent15);
+        pseudo_lan.on_ack(
+            VideoFrameAck { acked_seq: 15, flags: 0, render_delay_ms: 4, rx_kbps_div8: 0, jitter_ms: 2 },
+            sent15 + Duration::from_millis(48),
+        );
+        assert_eq!(pseudo_lan.link_profile(), QosLinkProfile::WanP2pDirect);
+        assert!(pseudo_lan.origin_is_lan_direct);
+
+        // (c) Reverse hysteresis restores LanDirect and clears auto_res_cap_px once min_rtt < 15ms for >= 3s.
+        pseudo_lan.auto_res_cap_px = 1080;
+        pseudo_lan.res_failed_promotions = 2;
+        pseudo_lan.res_demote_cond_since = Some(t0);
+        pseudo_lan.in_active_congestion = false;
+        let rec_start = t0 + Duration::from_secs(1);
+        pseudo_lan.record_frame_enqueued(16, 20_000, true, rec_start);
+        pseudo_lan.on_ack(
+            VideoFrameAck { acked_seq: 16, flags: 0, render_delay_ms: 4, rx_kbps_div8: 0, jitter_ms: 1 },
+            rec_start + Duration::from_millis(5),
+        );
+        assert_eq!(pseudo_lan.link_profile(), QosLinkProfile::WanP2pDirect);
+        let rec_early = rec_start + Duration::from_millis(2900);
+        pseudo_lan.record_frame_enqueued(17, 20_000, true, rec_early);
+        pseudo_lan.on_ack(
+            VideoFrameAck { acked_seq: 17, flags: 0, render_delay_ms: 4, rx_kbps_div8: 0, jitter_ms: 1 },
+            rec_early + Duration::from_millis(5),
+        );
+        assert_eq!(pseudo_lan.link_profile(), QosLinkProfile::WanP2pDirect);
+        let rec_done = rec_start + Duration::from_millis(3100);
+        pseudo_lan.record_frame_enqueued(18, 20_000, true, rec_done);
+        pseudo_lan.on_ack(
+            VideoFrameAck { acked_seq: 18, flags: 0, render_delay_ms: 4, rx_kbps_div8: 0, jitter_ms: 1 },
+            rec_done + Duration::from_millis(5),
+        );
+        assert_eq!(pseudo_lan.link_profile(), QosLinkProfile::LanDirect);
+        assert_eq!(pseudo_lan.auto_res_cap_px, 0);
+        assert_eq!(pseudo_lan.res_failed_promotions, 0);
+        assert!(pseudo_lan.res_demote_cond_since.is_none());
+
+        // (d) fast_snap_eligible guards origin_is_lan_direct on moderate queue (< 120ms, non-demoted)
+        //     when min_rtt < 20ms or goodput < 8 Mbps, while still allowing severe congestion (>= 120ms).
+        let mut snap_q = VideoQosController::new_for_link(false);
+        snap_q.set_link_profile(QosLinkProfile::LanDirect);
+        snap_q.seed_initial_rtt_ms(55); // reclassified to WanP2pDirect, origin_is_lan_direct=true
+        assert_eq!(snap_q.link_profile(), QosLinkProfile::WanP2pDirect);
+        snap_q.ewma_goodput_bps = Some(1_500_000.0); // idle desktop 1.5 Mbps
+        assert!(!snap_q.is_fast_snap_eligible(100.0));
+        assert!(snap_q.is_fast_snap_eligible(120.0));
+        snap_q.ewma_goodput_bps = Some(12_000_000.0);
+        assert!(snap_q.is_fast_snap_eligible(100.0));
+        snap_q.min_rtt.observe(6.0, t0);
+        assert!(!snap_q.is_fast_snap_eligible(100.0));
+        assert!(snap_q.is_fast_snap_eligible(120.0));
+
+        // (e) hw_max_h > 0 must NOT overwrite native source dimensions.
+        let mut dim_q = VideoQosController::new_for_link(false);
+        dim_q.update_source_resolution_if_native(2560, 1440, 0);
+        assert_eq!((dim_q.source_width, dim_q.source_height), (2560, 1440));
+        dim_q.update_source_resolution_if_native(1920, 1080, 1080);
+        assert_eq!((dim_q.source_width, dim_q.source_height), (2560, 1440));
     }
 
     #[test]

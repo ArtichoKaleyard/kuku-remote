@@ -14595,18 +14595,48 @@ fn dispatch_input_inner(
                     });
                 }
 
+                let warn_win_touch_error = |stage: &str, err: u32, len: usize, flags: u32| {
+                    static LAST_WIN_TOUCH_DIAG_MS: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let now_ms = win_monotonic_ms();
+                    let prev = LAST_WIN_TOUCH_DIAG_MS.load(Ordering::Relaxed);
+                    if (prev == 0 || now_ms.saturating_sub(prev) >= 3_000)
+                        && LAST_WIN_TOUCH_DIAG_MS
+                            .compare_exchange(
+                                prev,
+                                now_ms.max(1),
+                                Ordering::SeqCst,
+                                Ordering::Relaxed,
+                            )
+                            .is_ok()
+                    {
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "host.input",
+                            &format!(
+                                "Win32 touch {stage} failed (err={err} primary_len={len} flags=0x{flags:x})"
+                            ),
+                        );
+                    }
+                };
                 let touch_lock = WIN_TOUCH_STATE
                     .get_or_init(|| std::sync::Mutex::new(super::WinTouchState::default()));
-                let (ok, has_active) = {
+                let (ok, has_active, was_active) = 'native_touch: {
                     let mut guard = match touch_lock.lock() {
                         Ok(g) => g,
                         Err(e) => e.into_inner(),
                     };
+                    let was_active = state.multitouch_down || guard.has_active();
                     let (pre_frame, primary_frame) = guard.build_frames(&mapped);
                     if pre_frame.is_none() && primary_frame.is_empty() {
-                        state.multitouch_down = guard.has_active();
-                        return Ok(());
+                        if !state.multitouch_down {
+                            return Ok(());
+                        }
+                        break 'native_touch (false, false, was_active);
                     }
+                    let primary_flags = primary_frame
+                        .first()
+                        .map_or(0, |c| c.pointer_info.pointer_flags);
                     let mut init_ok = true;
                     if !guard.initialized {
                         let initialized = unsafe {
@@ -14618,6 +14648,13 @@ fn dispatch_input_inner(
                         if initialized {
                             guard.initialized = true;
                         } else {
+                            let err = unsafe { GetLastError() };
+                            warn_win_touch_error(
+                                "init",
+                                err,
+                                primary_frame.len(),
+                                super::WIN_TOUCH_FEEDBACK_DEFAULT,
+                            );
                             guard.clear_active();
                             init_ok = false;
                         }
@@ -14629,11 +14666,26 @@ fn dispatch_input_inner(
                             && !pre.is_empty()
                         {
                             ok = unsafe { (api.inject)(pre.len() as u32, pre.as_ptr()) } != 0;
+                            if !ok {
+                                let err = unsafe { GetLastError() };
+                                let pre_flags =
+                                    pre.first().map_or(0, |c| c.pointer_info.pointer_flags);
+                                warn_win_touch_error("pre", err, pre.len(), pre_flags);
+                            }
                         }
                         if ok && !primary_frame.is_empty() {
                             ok = unsafe {
                                 (api.inject)(primary_frame.len() as u32, primary_frame.as_ptr())
                             } != 0;
+                            if !ok {
+                                let err = unsafe { GetLastError() };
+                                warn_win_touch_error(
+                                    "primary",
+                                    err,
+                                    primary_frame.len(),
+                                    primary_flags,
+                                );
+                            }
                         }
                         if !ok {
                             let pure_downs = pre_frame.is_none()
@@ -14659,18 +14711,38 @@ fn dispatch_input_inner(
                                         )
                                     } != 0;
                                     if !ok {
+                                        let err = unsafe { GetLastError() };
+                                        warn_win_touch_error(
+                                            "reinit_primary",
+                                            err,
+                                            primary_frame.len(),
+                                            primary_flags,
+                                        );
                                         guard.clear_active();
                                     }
                                 } else {
+                                    let cancel = guard.build_cancel_all_frame();
+                                    if !cancel.is_empty() {
+                                        let _ = unsafe {
+                                            (api.inject)(cancel.len() as u32, cancel.as_ptr())
+                                        };
+                                    }
                                     guard.clear_active();
                                 }
                             } else {
+                                let err = unsafe { GetLastError() };
+                                warn_win_touch_error(
+                                    "reinit",
+                                    err,
+                                    primary_frame.len(),
+                                    super::WIN_TOUCH_FEEDBACK_DEFAULT,
+                                );
                                 guard.clear_active();
                             }
                         }
                         injected_ok = ok;
                     }
-                    (injected_ok, guard.has_active())
+                    (injected_ok, guard.has_active(), was_active)
                 };
                 if ok {
                     state.multitouch_down = has_active;
@@ -14681,8 +14753,8 @@ fn dispatch_input_inner(
                     }
                     return Ok(());
                 }
+                state.multitouch_down = was_active;
             }
-            state.multitouch_down = false;
             if let Some(synthetic) =
                 super::translate_desktop_multitouch_packet(monitor, state, *normalized, slots)
             {

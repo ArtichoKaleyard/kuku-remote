@@ -720,6 +720,10 @@ pub const WIN_POINTER_FLAG_INRANGE: u32 = 0x2;
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub const WIN_POINTER_FLAG_INCONTACT: u32 = 0x4;
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_POINTER_FLAG_PRIMARY: u32 = 0x2000;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const WIN_POINTER_FLAG_CONFIDENCE: u32 = 0x4000;
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub const WIN_POINTER_FLAG_CANCELED: u32 = 0x8000;
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub const WIN_POINTER_FLAG_DOWN: u32 = 0x10000;
@@ -863,6 +867,7 @@ fn make_win_pointer_touch_info(
 #[derive(Debug, Default)]
 pub struct WinTouchState {
     active: [Option<ActiveWinTouch>; WIN_MAX_TOUCH_CONTACTS],
+    primary_slot: Option<usize>,
     pub initialized: bool,
 }
 
@@ -874,6 +879,7 @@ impl WinTouchState {
 
     pub fn clear_active(&mut self) {
         self.active = [None; WIN_MAX_TOUCH_CONTACTS];
+        self.primary_slot = None;
     }
 
     /// Builds an optional rollover-cancel pre-frame and the primary `InjectTouchInput` frame.
@@ -882,9 +888,11 @@ impl WinTouchState {
     /// - Idle lift sweeps (`!self.has_active()` and no incoming active contact) return `(None, vec![])`.
     /// - Duplicate slot entries in one batch collapse with last-entry-wins semantics.
     /// - `tracking_id` changes on an active slot emit a pre-frame lifting the old contact with
-    ///   `UP | CANCELED` while keeping other active fingers as `UPDATE | INRANGE | INCONTACT`.
+    ///   `UP | CANCELED` while keeping other active fingers as `UPDATE | INRANGE | INCONTACT | CONFIDENCE`.
     /// - Every currently active finger is included in the primary frame so Windows never drops
     ///   untouched contacts during multi-finger gestures.
+    /// - At most one contact per frame carries `WIN_POINTER_FLAG_PRIMARY`, locked to the initial
+    ///   contact slot until it lifts/cancels; remaining contacts are never promoted mid-gesture.
     pub fn build_frames(
         &mut self,
         incoming: &[WinTouchContactInput],
@@ -905,6 +913,11 @@ impl WinTouchState {
         if !self.has_active() && !any_incoming_active {
             return (None, Vec::new());
         }
+        if let Some(p) = self.primary_slot
+            && self.active.get(p).copied().flatten().is_none()
+        {
+            self.primary_slot = None;
+        }
 
         let mut rollover_slots = [false; WIN_MAX_TOUCH_CONTACTS];
         let mut has_rollover = false;
@@ -920,6 +933,7 @@ impl WinTouchState {
         }
 
         let pre_frame = if has_rollover {
+            let pre_primary = self.primary_slot;
             let mut frame = Vec::new();
             for (i, (&is_rollover, active_slot)) in rollover_slots
                 .iter()
@@ -927,10 +941,15 @@ impl WinTouchState {
                 .enumerate()
             {
                 if let Some(prev) = *active_slot {
+                    let primary_flag = if pre_primary == Some(i) {
+                        WIN_POINTER_FLAG_PRIMARY
+                    } else {
+                        0
+                    };
                     if is_rollover {
                         frame.push(make_win_pointer_touch_info(
                             i as u32,
-                            WIN_POINTER_FLAG_UP | WIN_POINTER_FLAG_CANCELED,
+                            WIN_POINTER_FLAG_UP | WIN_POINTER_FLAG_CANCELED | primary_flag,
                             prev.px,
                             prev.py,
                             0,
@@ -941,7 +960,9 @@ impl WinTouchState {
                             i as u32,
                             WIN_POINTER_FLAG_UPDATE
                                 | WIN_POINTER_FLAG_INRANGE
-                                | WIN_POINTER_FLAG_INCONTACT,
+                                | WIN_POINTER_FLAG_INCONTACT
+                                | WIN_POINTER_FLAG_CONFIDENCE
+                                | primary_flag,
                             prev.px,
                             prev.py,
                             prev.pressure,
@@ -950,11 +971,16 @@ impl WinTouchState {
                     }
                 }
             }
-            for (&is_rollover, active_slot) in
-                rollover_slots.iter().zip(self.active.iter_mut())
+            for (i, (&is_rollover, active_slot)) in rollover_slots
+                .iter()
+                .zip(self.active.iter_mut())
+                .enumerate()
             {
                 if is_rollover {
                     *active_slot = None;
+                    if self.primary_slot == Some(i) {
+                        self.primary_slot = None;
+                    }
                 }
             }
             Some(frame)
@@ -962,19 +988,33 @@ impl WinTouchState {
             None
         };
 
+        if self.primary_slot.is_none() && !self.has_active() {
+            self.primary_slot = dedup.iter().enumerate().find_map(|(i, entry)| match *entry {
+                Some(inp) if inp.tracking_id >= 0 && inp.pressure > 0 => Some(i),
+                _ => None,
+            });
+        }
+        let frame_primary = self.primary_slot;
+
         let mut primary_frame = Vec::new();
         for (i, entry) in dedup.iter().enumerate() {
+            let primary_flag = if frame_primary == Some(i) {
+                WIN_POINTER_FLAG_PRIMARY
+            } else {
+                0
+            };
             match *entry {
                 Some(inp) if inp.tracking_id >= 0 && inp.pressure > 0 => {
-                    let flags = if self.active[i].is_some() {
+                    let base = if self.active[i].is_some() {
                         WIN_POINTER_FLAG_UPDATE
-                            | WIN_POINTER_FLAG_INRANGE
-                            | WIN_POINTER_FLAG_INCONTACT
                     } else {
                         WIN_POINTER_FLAG_DOWN
-                            | WIN_POINTER_FLAG_INRANGE
-                            | WIN_POINTER_FLAG_INCONTACT
                     };
+                    let flags = base
+                        | WIN_POINTER_FLAG_INRANGE
+                        | WIN_POINTER_FLAG_INCONTACT
+                        | WIN_POINTER_FLAG_CONFIDENCE
+                        | primary_flag;
                     self.active[i] = Some(ActiveWinTouch {
                         tracking_id: inp.tracking_id,
                         px: inp.px,
@@ -992,11 +1032,14 @@ impl WinTouchState {
                 }
                 Some(_) => {
                     if let Some(prev) = self.active[i].take() {
+                        if self.primary_slot == Some(i) {
+                            self.primary_slot = None;
+                        }
                         // Win32 InjectTouchInput requires POINTER_FLAG_UP ptPixelLocation to
                         // exactly match the previous active frame or it returns ERROR_INVALID_PARAMETER.
                         primary_frame.push(make_win_pointer_touch_info(
                             i as u32,
-                            WIN_POINTER_FLAG_UP,
+                            WIN_POINTER_FLAG_UP | WIN_POINTER_FLAG_CONFIDENCE | primary_flag,
                             prev.px,
                             prev.py,
                             0,
@@ -1010,7 +1053,9 @@ impl WinTouchState {
                             i as u32,
                             WIN_POINTER_FLAG_UPDATE
                                 | WIN_POINTER_FLAG_INRANGE
-                                | WIN_POINTER_FLAG_INCONTACT,
+                                | WIN_POINTER_FLAG_INCONTACT
+                                | WIN_POINTER_FLAG_CONFIDENCE
+                                | primary_flag,
                             prev.px,
                             prev.py,
                             prev.pressure,
@@ -1025,12 +1070,18 @@ impl WinTouchState {
     }
 
     pub fn build_cancel_all_frame(&mut self) -> Vec<WinPointerTouchInfo> {
+        let frame_primary = self.primary_slot.take();
         let mut frame = Vec::new();
         for (i, slot) in self.active.iter_mut().enumerate() {
             if let Some(prev) = slot.take() {
+                let primary_flag = if frame_primary == Some(i) {
+                    WIN_POINTER_FLAG_PRIMARY
+                } else {
+                    0
+                };
                 frame.push(make_win_pointer_touch_info(
                     i as u32,
-                    WIN_POINTER_FLAG_UP | WIN_POINTER_FLAG_CANCELED,
+                    WIN_POINTER_FLAG_UP | WIN_POINTER_FLAG_CANCELED | primary_flag,
                     prev.px,
                     prev.py,
                     0,
@@ -5989,6 +6040,8 @@ mod tests {
             super::WIN_POINTER_FLAG_DOWN
                 | super::WIN_POINTER_FLAG_INRANGE
                 | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+                | super::WIN_POINTER_FLAG_PRIMARY
         );
         assert_eq!(pri[0].pressure, (500 * 1024) / 1000);
         assert_eq!(pri[0].orientation, 90);
@@ -6009,7 +6062,7 @@ mod tests {
         );
         assert!(st.has_active());
 
-        // Lift with (0, 0) reuses last known coordinates (400, 300).
+        // Lift with (0, 0) reuses last known coordinates (400, 300) and retains PRIMARY | CONFIDENCE.
         let (pre, pri) = st.build_frames(&[super::WinTouchContactInput {
             slot: 0,
             tracking_id: -1,
@@ -6019,13 +6072,37 @@ mod tests {
         }]);
         assert!(pre.is_none());
         assert_eq!(pri.len(), 1);
-        assert_eq!(pri[0].pointer_info.pointer_flags, super::WIN_POINTER_FLAG_UP);
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UP
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
         assert_eq!(
             pri[0].pointer_info.pt_pixel_location,
             super::WinPoint { x: 400, y: 300 }
         );
         assert_eq!(pri[0].pressure, 0);
         assert!(!st.has_active());
+
+        // Second tap on a different slot acquires PRIMARY cleanly after full lift.
+        let (_, pri) = st.build_frames(&[super::WinTouchContactInput {
+            slot: 2,
+            tracking_id: 8,
+            px: 200,
+            py: 150,
+            pressure: 400,
+        }]);
+        assert_eq!(pri.len(), 1);
+        assert_eq!(pri[0].pointer_info.pointer_id, 2);
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_DOWN
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
     }
 
     #[test]
@@ -6063,9 +6140,30 @@ mod tests {
             },
         ]);
         assert_eq!(pri.len(), 2);
+        assert_eq!(
+            pri.iter()
+                .filter(|c| (c.pointer_info.pointer_flags & super::WIN_POINTER_FLAG_PRIMARY) != 0)
+                .count(),
+            1
+        );
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_DOWN
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
+        assert_eq!(
+            pri[1].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_DOWN
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+        );
         assert_eq!(pri[1].pointer_info.pt_pixel_location, super::WinPoint { x: 320, y: 420 });
 
-        // Update only slot 1; slot 0 must still be emitted as UPDATE | INRANGE | INCONTACT.
+        // Update only slot 1; slot 0 must still be emitted as UPDATE | INRANGE | INCONTACT | CONFIDENCE | PRIMARY.
         let (pre, pri) = st.build_frames(&[super::WinTouchContactInput {
             slot: 1,
             tracking_id: 2,
@@ -6081,10 +6179,55 @@ mod tests {
             super::WIN_POINTER_FLAG_UPDATE
                 | super::WIN_POINTER_FLAG_INRANGE
                 | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+                | super::WIN_POINTER_FLAG_PRIMARY
         );
         assert_eq!(pri[0].pointer_info.pt_pixel_location, super::WinPoint { x: 100, y: 200 });
         assert_eq!(pri[1].pointer_info.pointer_id, 1);
+        assert_eq!(
+            pri[1].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UPDATE
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+        );
         assert_eq!(pri[1].pointer_info.pt_pixel_location, super::WinPoint { x: 360, y: 460 });
+
+        // Primary slot 0 lifts while slot 1 stays down: slot 0 keeps PRIMARY on UP,
+        // and slot 1 is NOT promoted mid-gesture.
+        let (_, pri) = st.build_frames(&[super::WinTouchContactInput {
+            slot: 0,
+            tracking_id: -1,
+            px: 0,
+            py: 0,
+            pressure: 0,
+        }]);
+        assert_eq!(pri.len(), 2);
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UP
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
+        assert_eq!(
+            pri[1].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UPDATE
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+        );
+        let (_, pri) = st.build_frames(&[super::WinTouchContactInput {
+            slot: 1,
+            tracking_id: 2,
+            px: 380,
+            py: 480,
+            pressure: 700,
+        }]);
+        assert_eq!(pri.len(), 1);
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags & super::WIN_POINTER_FLAG_PRIMARY,
+            0
+        );
     }
 
     #[test]
@@ -6120,7 +6263,9 @@ mod tests {
         assert_eq!(pre[0].pointer_info.pointer_id, 0);
         assert_eq!(
             pre[0].pointer_info.pointer_flags,
-            super::WIN_POINTER_FLAG_UP | super::WIN_POINTER_FLAG_CANCELED
+            super::WIN_POINTER_FLAG_UP
+                | super::WIN_POINTER_FLAG_CANCELED
+                | super::WIN_POINTER_FLAG_PRIMARY
         );
         assert_eq!(pre[0].pointer_info.pt_pixel_location, super::WinPoint { x: 10, y: 20 });
         assert_eq!(pre[1].pointer_info.pointer_id, 1);
@@ -6129,9 +6274,16 @@ mod tests {
             super::WIN_POINTER_FLAG_UPDATE
                 | super::WIN_POINTER_FLAG_INRANGE
                 | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+        );
+        assert!(
+            pre.iter()
+                .filter(|c| (c.pointer_info.pointer_flags & super::WIN_POINTER_FLAG_PRIMARY) != 0)
+                .count()
+                <= 1
         );
 
-        // Primary frame starts new DOWN on slot 0 and keeps slot 1 updated.
+        // Primary frame starts new DOWN on slot 0 and keeps slot 1 updated without promoting mid-gesture.
         assert_eq!(pri.len(), 2);
         assert_eq!(pri[0].pointer_info.pointer_id, 0);
         assert_eq!(
@@ -6139,6 +6291,7 @@ mod tests {
             super::WIN_POINTER_FLAG_DOWN
                 | super::WIN_POINTER_FLAG_INRANGE
                 | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
         );
         assert_eq!(pri[0].pointer_info.pt_pixel_location, super::WinPoint { x: 15, y: 25 });
         assert_eq!(pri[1].pointer_info.pointer_id, 1);
@@ -6147,6 +6300,7 @@ mod tests {
             super::WIN_POINTER_FLAG_UPDATE
                 | super::WIN_POINTER_FLAG_INRANGE
                 | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
         );
     }
 
@@ -6171,14 +6325,38 @@ mod tests {
         ]);
         let cancel = st.build_cancel_all_frame();
         assert_eq!(cancel.len(), 2);
+        assert_eq!(
+            cancel[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UP
+                | super::WIN_POINTER_FLAG_CANCELED
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
+        assert_eq!(
+            cancel[1].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_UP | super::WIN_POINTER_FLAG_CANCELED
+        );
         for c in &cancel {
-            assert_eq!(
-                c.pointer_info.pointer_flags,
-                super::WIN_POINTER_FLAG_UP | super::WIN_POINTER_FLAG_CANCELED
-            );
             assert_eq!(c.pressure, 0);
         }
         assert!(!st.has_active());
         assert!(st.build_cancel_all_frame().is_empty());
+
+        // Subsequent touch after cancel-all acquires PRIMARY cleanly on the new lowest slot.
+        let (_, pri) = st.build_frames(&[super::WinTouchContactInput {
+            slot: 3,
+            tracking_id: 10,
+            px: 90,
+            py: 100,
+            pressure: 500,
+        }]);
+        assert_eq!(pri.len(), 1);
+        assert_eq!(
+            pri[0].pointer_info.pointer_flags,
+            super::WIN_POINTER_FLAG_DOWN
+                | super::WIN_POINTER_FLAG_INRANGE
+                | super::WIN_POINTER_FLAG_INCONTACT
+                | super::WIN_POINTER_FLAG_CONFIDENCE
+                | super::WIN_POINTER_FLAG_PRIMARY
+        );
     }
 }

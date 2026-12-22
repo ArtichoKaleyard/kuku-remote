@@ -1773,6 +1773,7 @@
     "guideNext": "다음",
     "guideStart": "시작",
     "edgeRightClick": "우클릭",
+    "edgeRightClickShort": "우클릭",
     "relaySwitchedToast": "암호화 릴레이 연결로 전환되었습니다",
     "p2pUpgradedToast": "P2P 직접 연결로 업그레이드되었습니다",
     "lanUpgradedToast": "LAN 직접 연결로 업그레이드되었습니다",

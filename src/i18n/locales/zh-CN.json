@@ -1772,6 +1772,7 @@
     "guideNext": "下一步",
     "guideStart": "开始操控",
     "edgeRightClick": "右键模式",
+    "edgeRightClickShort": "右键",
     "relaySwitchedToast": "已切换至加密中转连接",
     "p2pUpgradedToast": "已自动升级为 P2P 点对点直连",
     "lanUpgradedToast": "已自动升级为局域网直连",

@@ -1773,6 +1773,7 @@
     "guideNext": "次へ",
     "guideStart": "開始",
     "edgeRightClick": "右クリック",
+    "edgeRightClickShort": "右クリ",
     "relaySwitchedToast": "暗号化中継に切り替えました",
     "p2pUpgradedToast": "P2P直接接続にアップグレードしました",
     "lanUpgradedToast": "LAN直接接続にアップグレードしました",

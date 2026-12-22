@@ -416,6 +416,71 @@ void describe("stageViewportEngine physical device pixel snapping & stretch mode
       }),
       true
     );
+    assert.equal(
+      isVisualMutatingDesktopPointerInput({
+        activeIsDesktop: true,
+        phase: "move",
+        pointerType: "touch",
+        buttons: 0,
+        heldButtons: 0,
+        relativeMouseLocked: false,
+        remoteCursorEmbedded: false,
+        desktopTouchMode: "trackpad",
+      }),
+      false
+    );
+    assert.equal(
+      isVisualMutatingDesktopPointerInput({
+        activeIsDesktop: true,
+        phase: "move",
+        pointerType: "touch",
+        buttons: 0,
+        heldButtons: 0,
+        relativeMouseLocked: false,
+        remoteCursorEmbedded: false,
+        desktopTouchMode: "touch",
+      }),
+      false
+    );
+    assert.equal(
+      isVisualMutatingDesktopPointerInput({
+        activeIsDesktop: true,
+        phase: "move",
+        pointerType: "touch",
+        buttons: 0,
+        heldButtons: 1,
+        relativeMouseLocked: false,
+        remoteCursorEmbedded: false,
+        desktopTouchMode: "trackpad",
+      }),
+      true
+    );
+    assert.equal(
+      isVisualMutatingDesktopPointerInput({
+        activeIsDesktop: true,
+        phase: "move",
+        pointerType: "touch",
+        buttons: 0,
+        heldButtons: 0,
+        relativeMouseLocked: false,
+        remoteCursorEmbedded: false,
+        desktopTouchMode: "multitouch",
+      }),
+      true
+    );
+    assert.equal(
+      isVisualMutatingDesktopPointerInput({
+        activeIsDesktop: true,
+        phase: "down",
+        pointerType: "touch",
+        buttons: 0,
+        heldButtons: 0,
+        relativeMouseLocked: false,
+        remoteCursorEmbedded: false,
+        desktopTouchMode: "trackpad",
+      }),
+      true
+    );
   });
 
   void it("sizes actual_1_1 to logicalFrameWidth/Height when stream is temporarily QoS-downscaled with matching aspect ratio", () => {

@@ -23,6 +23,7 @@ import {
   encodeWheelGesturePhaseFlags,
   readMouseInsets,
   shouldSendRemoteWheelPacket,
+  touchMetrics,
   type GestureFeedback,
   type MouseSurface,
   type Point,
@@ -56,6 +57,7 @@ import {
   type StageTransferProgressState,
 } from "./utils/stageTransferQueue";
 import { isHostOnLan } from "./utils/lanTransport";
+import { pruneDiscoveredPeersOnCloudOffline } from "./utils/discoveredPeerPrune";
 import {
   canAutoLockSmartCursor,
   SMART_AUTO_LOCK_DEBOUNCE_MS,
@@ -1150,7 +1152,12 @@ export default function App() {
       options?: { markLoaded?: boolean }
     ) => {
       if (patch.official !== undefined) {
-        officialCloudNodesRef.current = patch.official;
+        const prevOfficial = officialCloudNodesRef.current;
+        const nextOfficial = patch.official;
+        officialCloudNodesRef.current = nextOfficial;
+        setDiscovered((prev) =>
+          pruneDiscoveredPeersOnCloudOffline(prevOfficial, nextOfficial, prev)
+        );
       }
       const nextNodes = Array.from(
         new Map(officialCloudNodesRef.current.map((n) => [n.device_id, n])).values()
@@ -1935,6 +1942,19 @@ export default function App() {
     Map<number, { slot: number; trackingId: number; x: number; y: number }>
   >(new Map());
   const nextTrackingIdRef = useRef<number>(1);
+  const multitouchTapStateRef = useRef<{
+    lastTap: { x: number; y: number; clientX: number; clientY: number; atMs: number } | null;
+    singleAnchor: {
+      pointerId: number;
+      x: number;
+      y: number;
+      clientX: number;
+      clientY: number;
+      moved: boolean;
+      wasDoubleTapSnap: boolean;
+      deadzonePx: number;
+    } | null;
+  }>({ lastTap: null, singleAnchor: null });
   const [streamStale, setStreamStale] = useState(false);
   const [hasFirstFrame, setHasFirstFrame] = useState(false);
   const hasFirstFrameRef = useRef<boolean>(false);
@@ -4945,7 +4965,7 @@ export default function App() {
         entry.lastTryAt = now;
         autoConnectingIdsRef.current.add(hostId);
         const reconnectPromise =
-          !forceRelayForHost && discoveredMatch
+          !forceRelayForHost && discoveredMatch && (!meshMatch || entry.attempts <= 1)
             ? remoteApi.connectRemoteHost(discoveredMatch.addr, entry.pin ?? null, false, true)
             : meshMatch
             ? remoteApi.smartConnectMeshNode(
@@ -6044,16 +6064,25 @@ export default function App() {
             if (shouldBackgroundCloudRefresh) {
               refreshCloudNodesInBackground();
             }
+            let lanScanSucceeded = false;
             const [lanPeers, freshOfficial] = await Promise.all([
               forceRelayForHost
                 ? Promise.resolve([] as DiscoveredPeer[])
-                : remoteApi.scanLanHosts(350).catch(() => [] as DiscoveredPeer[]),
+                : remoteApi
+                    .scanLanHosts(350)
+                    .then((peers) => {
+                      lanScanSucceeded = true;
+                      return peers;
+                    })
+                    .catch(() => [] as DiscoveredPeer[]),
               canRefreshCloud && !shouldBackgroundCloudRefresh
                 ? fetchCloudMeshNodesBounded(500)
                 : Promise.resolve(null),
             ]);
             if (cancelled || manualDisconnectIdsRef.current.has(hostId)) return;
-            if (lanPeers.length > 0) setDiscovered(lanPeers);
+            if (!forceRelayForHost && lanScanSucceeded) {
+              setDiscovered((prev) => (isSameJsonArray(prev, lanPeers) ? prev : lanPeers));
+            }
             if (freshOfficial) {
               applyCloudNodeSources({ official: freshOfficial });
             }
@@ -11071,6 +11100,8 @@ export default function App() {
     let lastRgbaFallbackReqAt = 0;
     let midSessionStallStreak = 0;
     let lastMidSessionResubAt = 0;
+    let lastInputKeyframeProbeAt = 0;
+    let inputOnlyStallSinceAt = 0;
     let pollingBusy = false;
     let delivered = 0;
     let lastMeasuredFps = 0;
@@ -11263,6 +11294,7 @@ export default function App() {
     const notifyFrameAlive = () => {
       renderedFramesInSessionRef.current += 1;
       midSessionStallStreak = 0;
+      inputOnlyStallSinceAt = 0;
       clearFirstFrameWatchdog();
       if (!firstFrameNotified) {
         firstFrameNotified = true;
@@ -11786,6 +11818,7 @@ export default function App() {
       if (isHotMonitorSwitch) {
         lastSeqRef.current = 0;
         midSessionStallStreak = 0;
+        inputOnlyStallSinceAt = 0;
         setStreamStale((prev) => (prev ? false : prev));
         h264Decoder?.resetForResubscribe();
       }
@@ -12620,126 +12653,152 @@ export default function App() {
           if (isStandaloneSessionRef.current) {
             void refreshHosts();
           }
+          const pageVisible = typeof document === "undefined" || !document.hidden;
           const recentPacketsWithoutRender =
             lastVideoPacketAt > lastFrameAt &&
             now - lastVideoPacketAt < 1800 &&
             now - lastFrameAt > 1800;
           const recentInputWithoutRender =
+            pageVisible &&
             lastStageUserInputAtRef.current > lastFrameAt &&
-            now - lastStageUserInputAtRef.current < 2200 &&
+            now - lastStageUserInputAtRef.current < 5000 &&
             now - lastFrameAt > 1800;
-          if (recentPacketsWithoutRender || recentInputWithoutRender) {
+          if (recentPacketsWithoutRender) {
+            inputOnlyStallSinceAt = 0;
             midSessionStallStreak += 1;
             void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
-            if (midSessionStallStreak >= 3) {
-              setStreamStale(true);
-              const curTid = activeTargetIdRef.current;
-              if (now - lastMidSessionResubAt >= 6000 && curTid) {
-                lastMidSessionResubAt = now;
-                logDiag(
-                  "warn",
-                  "video.watchdog",
-                  `mid-session stall auto-recovery streak=${midSessionStallStreak} pkts=${recentPacketsWithoutRender} input=${recentInputWithoutRender}`
-                );
-                const qCfg = latestQualityConfigRef.current;
-                const stallTransport =
-                  liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind;
-                const rawResubFps = Math.max(15, qCfg.targetStreamFps || negotiatedFps || 60);
-                const resubFps = resolveRequestedStreamFps({
-                  rawDesiredFps: rawResubFps,
-                  autoFpsActive: qCfg.userStreamFps == null,
-                  dataSaver: qCfg.dataSaver,
-                  transportKind: stallTransport,
-                  rttMs: activeHostObjRef.current?.rtt_ms,
-                });
-                subscribedHostInWindowRef.current = activeHostId;
-                activeStreamTargetIdInSessionRef.current = curTid;
-                lastSeqRef.current = 0;
-                lastRxH264SeqRef.current = 0;
-                wsLaggingSinceMs = 0;
-                lastWsBinaryAtMs = 0;
-                if (wsLaggingCheckTimer !== null) {
-                  window.clearTimeout(wsLaggingCheckTimer);
-                  wsLaggingCheckTimer = null;
-                }
-                if (recentPacketsWithoutRender && h264Decoder?.forceStepDownOnExternalStall()) {
-                  return;
-                }
-                h264Decoder?.resetForResubscribe();
-                void remoteApi
-                  .subscribeRemoteStream(
-                    activeHostId,
-                    curTid,
-                    resubFps,
-                    negotiatedPreferH264 && !h264RuntimeFailedRef.current,
-                    negotiatedPreferHevc && !hevcRuntimeFailedRef.current,
-                    isDedicatedSlotWindow,
-                    negotiatedPreferAv1 && !av1RuntimeFailedRef.current,
-                    negotiatedPreferVp9 && !vp9RuntimeFailedRef.current,
-                    preferredCodecRef.current
-                  )
-                  .then(() => {
-                    if (cancelled) return;
-                    const curStallTransport =
-                      liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind;
-                    const { wirePreset, maxHeightPx } = resolveStreamQualityWireWithYuv444(
-                      qCfg.qualityPreset,
-                      {
-                        ...latestQualityWireOptionsRef.current,
-                        isRelay: isRelayTransportKind(curStallTransport),
-                        isSelfHostedRelay: curStallTransport === "self_hosted_relay",
-                        isLan: Boolean(activeHostObjRef.current?.is_lan),
-                        dataSaver: qCfg.dataSaver,
-                        yuv444: qCfg.preferYuv444,
-                      }
-                    );
-                    const stallBitrateKbps =
-                      qCfg.customBitrateMbps != null
-                        ? Math.round(qCfg.customBitrateMbps * 1000)
-                        : null;
-                    const stallQualitySig = buildStreamQualitySignature(
-                      wirePreset,
-                      resubFps,
-                      maxHeightPx,
-                      stallBitrateKbps,
-                      qCfg.userStreamFps == null,
-                      qCfg.preferYuv444,
-                      qCfg.dataSaver,
-                      preferredCodecRef.current
-                    );
-                    lastAppliedStreamQualityRef.current = {
-                      hostId: activeHostId,
-                      sig: stallQualitySig,
-                    };
-                    void setRemoteStreamQualityWithYuv444(
-                      activeHostId,
-                      curTid,
-                      wirePreset,
-                      resubFps,
-                      maxHeightPx,
-                      stallBitrateKbps,
-                      qCfg.userStreamFps == null,
-                      qCfg.preferYuv444,
-                      qCfg.dataSaver,
-                      preferredCodecRef.current
-                    ).catch(() => {
-                      if (
-                        lastAppliedStreamQualityRef.current?.hostId === activeHostId &&
-                        lastAppliedStreamQualityRef.current.sig === stallQualitySig
-                      ) {
-                        lastAppliedStreamQualityRef.current = null;
-                      }
-                    });
-                    void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
-                  })
-                  .catch(() => {});
-              }
+          } else if (recentInputWithoutRender) {
+            if (
+              inputOnlyStallSinceAt === 0 ||
+              inputOnlyStallSinceAt < lastFrameAt ||
+              inputOnlyStallSinceAt < lastVideoPacketAt
+            ) {
+              inputOnlyStallSinceAt = now;
+            }
+            if (now - lastFrameAt >= 4000 && now - lastInputKeyframeProbeAt >= 5000) {
+              lastInputKeyframeProbeAt = now;
+              void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
             }
           } else if (
             now - lastVideoPacketAt >= 5000 &&
             now - lastStageUserInputAtRef.current >= 5000
           ) {
             midSessionStallStreak = 0;
+            inputOnlyStallSinceAt = 0;
+          }
+          const inputOnlyStallMs =
+            recentInputWithoutRender && inputOnlyStallSinceAt > 0
+              ? now - inputOnlyStallSinceAt
+              : 0;
+          const shouldRecoverMidSessionStall =
+            (recentPacketsWithoutRender && midSessionStallStreak >= 3) ||
+            (!recentPacketsWithoutRender &&
+              recentInputWithoutRender &&
+              inputOnlyStallMs >= 12000);
+          if (shouldRecoverMidSessionStall) {
+            setStreamStale(true);
+            const curTid = activeTargetIdRef.current;
+            if (now - lastMidSessionResubAt >= 6000 && curTid) {
+              lastMidSessionResubAt = now;
+              inputOnlyStallSinceAt = 0;
+              logDiag(
+                "warn",
+                "video.watchdog",
+                `mid-session stall auto-recovery streak=${midSessionStallStreak} pkts=${recentPacketsWithoutRender} input=${recentInputWithoutRender} inputStallMs=${Math.round(inputOnlyStallMs)}`
+              );
+              const qCfg = latestQualityConfigRef.current;
+              const stallTransport =
+                liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind;
+              const rawResubFps = Math.max(15, qCfg.targetStreamFps || negotiatedFps || 60);
+              const resubFps = resolveRequestedStreamFps({
+                rawDesiredFps: rawResubFps,
+                autoFpsActive: qCfg.userStreamFps == null,
+                dataSaver: qCfg.dataSaver,
+                transportKind: stallTransport,
+                rttMs: activeHostObjRef.current?.rtt_ms,
+              });
+              subscribedHostInWindowRef.current = activeHostId;
+              activeStreamTargetIdInSessionRef.current = curTid;
+              lastSeqRef.current = 0;
+              lastRxH264SeqRef.current = 0;
+              wsLaggingSinceMs = 0;
+              lastWsBinaryAtMs = 0;
+              if (wsLaggingCheckTimer !== null) {
+                window.clearTimeout(wsLaggingCheckTimer);
+                wsLaggingCheckTimer = null;
+              }
+              if (recentPacketsWithoutRender && h264Decoder?.forceStepDownOnExternalStall()) {
+                return;
+              }
+              h264Decoder?.resetForResubscribe();
+              void remoteApi
+                .subscribeRemoteStream(
+                  activeHostId,
+                  curTid,
+                  resubFps,
+                  negotiatedPreferH264 && !h264RuntimeFailedRef.current,
+                  negotiatedPreferHevc && !hevcRuntimeFailedRef.current,
+                  isDedicatedSlotWindow,
+                  negotiatedPreferAv1 && !av1RuntimeFailedRef.current,
+                  negotiatedPreferVp9 && !vp9RuntimeFailedRef.current,
+                  preferredCodecRef.current
+                )
+                .then(() => {
+                  if (cancelled) return;
+                  const curStallTransport =
+                    liveTransportKindRef.current ?? activeHostObjRef.current?.transport_kind;
+                  const { wirePreset, maxHeightPx } = resolveStreamQualityWireWithYuv444(
+                    qCfg.qualityPreset,
+                    {
+                      ...latestQualityWireOptionsRef.current,
+                      isRelay: isRelayTransportKind(curStallTransport),
+                      isSelfHostedRelay: curStallTransport === "self_hosted_relay",
+                      isLan: Boolean(activeHostObjRef.current?.is_lan),
+                      dataSaver: qCfg.dataSaver,
+                      yuv444: qCfg.preferYuv444,
+                    }
+                  );
+                  const stallBitrateKbps =
+                    qCfg.customBitrateMbps != null
+                      ? Math.round(qCfg.customBitrateMbps * 1000)
+                      : null;
+                  const stallQualitySig = buildStreamQualitySignature(
+                    wirePreset,
+                    resubFps,
+                    maxHeightPx,
+                    stallBitrateKbps,
+                    qCfg.userStreamFps == null,
+                    qCfg.preferYuv444,
+                    qCfg.dataSaver,
+                    preferredCodecRef.current
+                  );
+                  lastAppliedStreamQualityRef.current = {
+                    hostId: activeHostId,
+                    sig: stallQualitySig,
+                  };
+                  void setRemoteStreamQualityWithYuv444(
+                    activeHostId,
+                    curTid,
+                    wirePreset,
+                    resubFps,
+                    maxHeightPx,
+                    stallBitrateKbps,
+                    qCfg.userStreamFps == null,
+                    qCfg.preferYuv444,
+                    qCfg.dataSaver,
+                    preferredCodecRef.current
+                  ).catch(() => {
+                    if (
+                      lastAppliedStreamQualityRef.current?.hostId === activeHostId &&
+                      lastAppliedStreamQualityRef.current.sig === stallQualitySig
+                    ) {
+                      lastAppliedStreamQualityRef.current = null;
+                    }
+                  });
+                  void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
+                })
+                .catch(() => {});
+            }
           }
         }
       } else {
@@ -13069,6 +13128,8 @@ export default function App() {
   // Keep delayed presses scoped to the old host even during a hot monitor switch.
   const resetMobileMouse = useCallback((hostId?: string | null) => {
     gestures.cancel();
+    multitouchTapStateRef.current.singleAnchor = null;
+    multitouchTapStateRef.current.lastTap = null;
     if (activePointersRef.current.size > 0) {
       if (hostId) {
         const releaseSlots = Array.from(activePointersRef.current.values()).map((p) => ({
@@ -13146,10 +13207,11 @@ export default function App() {
           phase,
           pointerType: e.pointerType,
           buttons: e.buttons,
-          heldButtons: heldMouseButtonsRef.current,
+          heldButtons: heldMouseButtonsRef.current | heldFloatingButtonsRef.current,
           relativeMouseLocked: relativeMouseLocked || relativeMouseLockedRef.current,
           remoteCursorEmbedded:
             !hostCursorHiddenRef.current && remoteCursorCssRef.current === "none",
+          desktopTouchMode: effectiveDesktopTouchModeRef.current,
         })
       ) {
         lastStageUserInputAtRef.current = nowMs;
@@ -13297,11 +13359,14 @@ export default function App() {
               1,
               Math.min(10, activeTarget.capabilities.input.multitouch_slots || 10)
             );
-            const x = Math.round(nx * 65535);
-            const y = Math.round(ny * 65535);
+            let x = Math.round(nx * 65535);
+            let y = Math.round(ny * 65535);
             const map = activePointersRef.current;
             const isCancel =
               e.type === "pointercancel" || e.type === "lostpointercapture";
+            const tapState = multitouchTapStateRef.current;
+            let upX = x;
+            let upY = y;
             if (phase === "down") {
               const stale = map.get(e.pointerId);
               if (stale) {
@@ -13324,24 +13389,100 @@ export default function App() {
               const used = new Set(Array.from(map.values()).map((p) => p.slot));
               while (used.has(slot) && slot < maxSlots) slot++;
               if (slot >= maxSlots) return;
+              if (map.size === 0) {
+                const metrics = touchMetrics();
+                const doubleTapRadius = Math.max(12, metrics.slop * 2);
+                const deadzonePx = Math.max(4, metrics.halfSlop);
+                const prevTap = tapState.lastTap;
+                const isDoubleTapSnap = Boolean(
+                  prevTap &&
+                    nowMs - prevTap.atMs <= 450 &&
+                    Math.hypot(e.clientX - prevTap.clientX, e.clientY - prevTap.clientY) <=
+                      doubleTapRadius
+                );
+                if (isDoubleTapSnap && prevTap) {
+                  x = prevTap.x;
+                  y = prevTap.y;
+                }
+                tapState.lastTap = null;
+                tapState.singleAnchor = {
+                  pointerId: e.pointerId,
+                  x,
+                  y,
+                  clientX: e.clientX,
+                  clientY: e.clientY,
+                  moved: false,
+                  wasDoubleTapSnap: isDoubleTapSnap,
+                  deadzonePx,
+                };
+              } else {
+                tapState.singleAnchor = null;
+                tapState.lastTap = null;
+              }
               const trackingId = nextTrackingIdRef.current++;
               map.set(e.pointerId, { slot, trackingId, x, y });
             } else if (phase === "move") {
               const entry = map.get(e.pointerId);
               if (!entry) return;
+              const anchor = tapState.singleAnchor;
+              if (
+                anchor &&
+                anchor.pointerId === e.pointerId &&
+                !anchor.moved &&
+                map.size === 1
+              ) {
+                if (
+                  Math.hypot(e.clientX - anchor.clientX, e.clientY - anchor.clientY) <=
+                  anchor.deadzonePx
+                ) {
+                  return;
+                }
+                anchor.moved = true;
+                tapState.lastTap = null;
+              }
               if (entry.x === x && entry.y === y) return;
               entry.x = x;
               entry.y = y;
             } else if (phase === "up") {
-              if (!map.has(e.pointerId)) return;
+              if (!map.has(e.pointerId)) {
+                if (isCancel && map.size === 0) {
+                  tapState.singleAnchor = null;
+                  tapState.lastTap = null;
+                }
+                return;
+              }
+            }
+            if (phase === "up" || isCancel) {
+              const anchor = tapState.singleAnchor;
+              const isAnchorPointer = Boolean(anchor && anchor.pointerId === e.pointerId);
+              if (!isCancel && isAnchorPointer && anchor && !anchor.moved && map.size === 1) {
+                upX = anchor.x;
+                upY = anchor.y;
+                if (anchor.wasDoubleTapSnap) {
+                  tapState.lastTap = null;
+                } else {
+                  tapState.lastTap = {
+                    x: anchor.x,
+                    y: anchor.y,
+                    clientX: anchor.clientX,
+                    clientY: anchor.clientY,
+                    atMs: nowMs,
+                  };
+                }
+              } else if (isCancel || isAnchorPointer) {
+                tapState.lastTap = null;
+              }
+              if (isAnchorPointer || map.size === 1) {
+                tapState.singleAnchor = null;
+              }
             }
             const slots = Array.from(map.entries()).map(([pid, p]) => {
               const lifting = (phase === "up" || isCancel) && pid === e.pointerId;
               return {
                 slot: p.slot,
                 tracking_id: lifting ? -1 : p.trackingId,
-                x: lifting ? (isCancel ? p.x : x) : p.x,
-                y: lifting ? (isCancel ? p.y : y) : p.y,
+                x: lifting ? (isCancel ? p.x : upX) : p.x,
+                y: lifting ? (isCancel ? p.y : upY) : p.y,
                 pressure: lifting ? 0 : 1000,
               };
             });

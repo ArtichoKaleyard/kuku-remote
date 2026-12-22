@@ -587,9 +587,9 @@ export function compensateNativeRecenterWarpDelta(params: {
 }
 
 /**
- * Distinguishes visual-mutating remote input from passive unlocked mouse hover over a static
- * desktop (where local cursor mode emits 0 host video frames), preventing false `video.watchdog`
- * stall recovery and UDP video drought demotion.
+ * Distinguishes visual-mutating remote input from passive unlocked mouse hover or non-mutating
+ * simulated-mouse touch moves over a static desktop (where local cursor mode emits 0 host video
+ * frames), preventing false `video.watchdog` stall recovery and UDP video drought demotion.
  */
 export function isVisualMutatingDesktopPointerInput(params: {
   activeIsDesktop: boolean;
@@ -599,6 +599,7 @@ export function isVisualMutatingDesktopPointerInput(params: {
   heldButtons: number;
   relativeMouseLocked: boolean;
   remoteCursorEmbedded: boolean;
+  desktopTouchMode?: "multitouch" | "trackpad" | "touch";
 }): boolean {
   const {
     activeIsDesktop,
@@ -608,17 +609,22 @@ export function isVisualMutatingDesktopPointerInput(params: {
     heldButtons,
     relativeMouseLocked,
     remoteCursorEmbedded,
+    desktopTouchMode,
   } = params;
   if (
     activeIsDesktop &&
     phase === "move" &&
-    pointerType === "mouse" &&
     (buttons & 0x1f) === 0 &&
     (heldButtons & 0x1f) === 0 &&
     !relativeMouseLocked &&
     !remoteCursorEmbedded
   ) {
-    return false;
+    if (pointerType === "mouse") {
+      return false;
+    }
+    if (pointerType === "touch" && desktopTouchMode !== "multitouch") {
+      return false;
+    }
   }
   return true;
 }

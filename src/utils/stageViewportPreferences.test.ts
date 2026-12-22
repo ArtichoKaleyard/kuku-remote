@@ -40,6 +40,7 @@ import {
   loadMobileAutoHideToolbar,
   loadMobileAutoVddOnAspectMismatch,
   loadMobileEdgeShortcutsVisible,
+  loadMobileFloatingMouseVisible,
   loadMobileShowMicInQuickBar,
   loadPreferYuv444,
   loadStageDisplayPreferencesStore,
@@ -58,6 +59,7 @@ import {
   saveMobileAutoHideToolbar,
   saveMobileAutoVddOnAspectMismatch,
   saveMobileEdgeShortcutsVisible,
+  saveMobileFloatingMouseVisible,
   saveMobileShowMicInQuickBar,
   savePreferYuv444,
   saveStageDisplayPreferences,
@@ -602,9 +604,11 @@ void describe("stageViewportPreferences per-host & global stage display persiste
       assert.equal(loadMobileEdgeShortcutsVisible(), true);
       assert.equal(loadMobileAutoHideToolbar(), false);
       assert.equal(loadMobileShowMicInQuickBar(), false);
+      assert.equal(loadMobileFloatingMouseVisible(), true);
       assert.equal(saveMobileEdgeShortcutsVisible(false), false);
       assert.equal(saveMobileAutoHideToolbar(true), true);
       assert.equal(saveMobileShowMicInQuickBar(true), true);
+      assert.equal(saveMobileFloatingMouseVisible(false), false);
     } finally {
       if (prevWindowDesc) {
         Object.defineProperty(globalThis, "window", prevWindowDesc);
@@ -618,19 +622,26 @@ void describe("stageViewportPreferences per-host & global stage display persiste
     assert.equal(loadMobileEdgeShortcutsVisible(), true);
     assert.equal(loadMobileAutoHideToolbar(), false);
     assert.equal(loadMobileShowMicInQuickBar(), false);
+    assert.equal(loadMobileFloatingMouseVisible(), true);
 
     assert.equal(saveMobileEdgeShortcutsVisible(false), false);
     assert.equal(saveMobileAutoHideToolbar(true), true);
     assert.equal(saveMobileShowMicInQuickBar(true), true);
+    assert.equal(saveMobileFloatingMouseVisible(false), false);
 
     assert.equal(loadMobileEdgeShortcutsVisible(), false);
     assert.equal(loadMobileAutoHideToolbar(), true);
     assert.equal(loadMobileShowMicInQuickBar(), true);
+    assert.equal(loadMobileFloatingMouseVisible(), false);
 
     const reloaded = loadStageShortcutPreferences();
     assert.equal(reloaded.mobileEdgeShortcutsVisible, false);
     assert.equal(reloaded.mobileAutoHideToolbar, true);
     assert.equal(reloaded.mobileShowMicInQuickBar, true);
+    assert.equal(reloaded.mobileFloatingMouseVisible, false);
+
+    assert.equal(saveMobileFloatingMouseVisible(true), true);
+    assert.equal(loadMobileFloatingMouseVisible(), true);
 
     // Corrupt non-boolean values fall back to defaults
     store.set(
@@ -639,11 +650,13 @@ void describe("stageViewportPreferences per-host & global stage display persiste
         mobileEdgeShortcutsVisible: "invalid",
         mobileAutoHideToolbar: 1,
         mobileShowMicInQuickBar: null,
+        mobileFloatingMouseVisible: "no",
       })
     );
     assert.equal(loadMobileEdgeShortcutsVisible(), true);
     assert.equal(loadMobileAutoHideToolbar(), false);
     assert.equal(loadMobileShowMicInQuickBar(), false);
+    assert.equal(loadMobileFloatingMouseVisible(), true);
   });
 
   void it("supports cover scaleMode, mobileAutoVddOnAspectMismatch, and preferYuv444 persistence", () => {

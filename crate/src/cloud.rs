@@ -265,6 +265,23 @@ pub fn current_pinned_direct_addr() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+#[inline]
+fn should_fallback_from_failed_pinned_direct(
+    auto_reconnect: bool,
+    is_policy_or_auth_err: bool,
+) -> bool {
+    auto_reconnect && !is_policy_or_auth_err
+}
+
+#[inline]
+fn pinned_direct_probe_timeout(auto_reconnect: bool) -> Duration {
+    if auto_reconnect {
+        Duration::from_millis(1500)
+    } else {
+        Duration::from_millis(4000)
+    }
+}
+
 /// Normalizes a user-chosen or candidate direct endpoint (`ip`, `ip:port`, `[ipv6]`,
 /// `[ipv6]:port`, optional `udp://` / `tcp://`, or hostname) into a dialable endpoint string.
 /// Rejects relay URLs, `peer:` IDs, control characters, and malformed inputs.
@@ -9869,6 +9886,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
             preferred_self_hosted.map(|sh| private_node_scope_id(sh.access_token.as_deref()))
         });
         let tok_for_pin = access_token.map(str::to_owned);
+        let pin_for_pin = security_pin.clone();
         let inherited_attempt_id = crate::client::current_connect_attempt_id();
         let inherited_auto_reconnect = crate::client::is_current_connect_auto_reconnect();
         kuku_proto::record_diag(
@@ -9883,12 +9901,13 @@ async fn smart_connect_mesh_node_internal_unboxed(
         let target_id = node.device_id.clone();
         let dname = self_device_name.to_owned();
         let dos = self_os.to_owned();
-        let probe_fut = tokio::time::timeout(Duration::from_millis(4000), async move {
+        let probe_timeout = pinned_direct_probe_timeout(inherited_auto_reconnect);
+        let probe_fut = tokio::time::timeout(probe_timeout, async move {
             crate::client::KrpRemoteClient::connect_probe_with_account(
                 &dial_addr,
                 &dname,
                 &dos,
-                security_pin,
+                pin_for_pin,
                 tok_for_pin,
                 uid_for_pin,
             )
@@ -9927,10 +9946,32 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 if is_policy_or_auth {
                     return Err(err);
                 }
-                return Err(format!("{PINNED_DIRECT_FAILED_PREFIX}|{normalized}|{err}"));
+                if should_fallback_from_failed_pinned_direct(inherited_auto_reconnect, false) {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "net.connect",
+                        &format!(
+                            "smart_connect pinned_direct unreachable during auto_reconnect target={} addr={normalized} ({err}); falling back to full auto-probe",
+                            node.device_id
+                        ),
+                    );
+                } else {
+                    return Err(format!("{PINNED_DIRECT_FAILED_PREFIX}|{normalized}|{err}"));
+                }
             }
             Err(_) => {
-                return Err(format!("{PINNED_DIRECT_FAILED_PREFIX}|{normalized}|timeout"));
+                if should_fallback_from_failed_pinned_direct(inherited_auto_reconnect, false) {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "net.connect",
+                        &format!(
+                            "smart_connect pinned_direct timed out during auto_reconnect target={} addr={normalized}; falling back to full auto-probe",
+                            node.device_id
+                        ),
+                    );
+                } else {
+                    return Err(format!("{PINNED_DIRECT_FAILED_PREFIX}|{normalized}|timeout"));
+                }
             }
         }
     }
@@ -17533,6 +17574,16 @@ mod tests {
         .await;
         assert_eq!(inside.as_deref(), Some("100.64.1.9:17582"));
         assert_eq!(current_pinned_direct_addr(), None);
+    }
+
+    #[test]
+    fn pinned_direct_auto_reconnect_fallback_policy_and_timeout() {
+        assert!(should_fallback_from_failed_pinned_direct(true, false));
+        assert!(!should_fallback_from_failed_pinned_direct(true, true));
+        assert!(!should_fallback_from_failed_pinned_direct(false, false));
+        assert!(!should_fallback_from_failed_pinned_direct(false, true));
+        assert_eq!(pinned_direct_probe_timeout(true), Duration::from_millis(1500));
+        assert_eq!(pinned_direct_probe_timeout(false), Duration::from_millis(4000));
     }
 
     #[tokio::test]
