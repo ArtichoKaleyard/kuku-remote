@@ -1479,6 +1479,16 @@ export interface ExportedDiagnosticZip {
   host_arch?: string;
 }
 
+export interface RemoteHostDiagnosticLogSummary {
+  host_id: string;
+  host_version: string;
+  host_os: string;
+  host_arch: string;
+  total_lines: number;
+  warn_error_count: number;
+  log_text: string;
+}
+
 export interface CloudFeedbackSubmitRequest {
   product: string;
   category: string;

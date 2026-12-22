@@ -720,6 +720,20 @@ export const remoteApi = {
     );
   },
 
+  async fetchRemoteHostDiagnosticLogSummary(
+    hostId: string,
+    maxLines = 250
+  ): Promise<import("../types/remote").RemoteHostDiagnosticLogSummary> {
+    if (isWebControllerRuntime()) {
+      const rt = await loadWebRuntime();
+      return rt.fetchRemoteHostDiagnosticLogSummary(hostId, maxLines);
+    }
+    return invoke<import("../types/remote").RemoteHostDiagnosticLogSummary>(
+      "fetch_remote_host_diagnostic_log_summary",
+      { hostId, maxLines }
+    );
+  },
+
   getPendingCrashReport(): Promise<LocalCrashPendingReport | null> {
     return invoke<LocalCrashPendingReport | null>("get_pending_crash_report");
   },
@@ -1786,13 +1800,15 @@ export const remoteApi = {
     hostId: string,
     securityPin?: string | null,
     forceSafeRelay = false,
-    nicChanged = false
+    nicChanged = false,
+    forceResumeProbe?: boolean
   ): Promise<ConnectedHostView | null> {
     return invoke<ConnectedHostView | null>("try_silent_upgrade_connection", {
       hostId,
       securityPin: securityPin && securityPin.trim() ? securityPin.trim() : null,
       forceSafeRelay,
       nicChanged,
+      forceResumeProbe: forceResumeProbe ?? false,
     });
   },
 

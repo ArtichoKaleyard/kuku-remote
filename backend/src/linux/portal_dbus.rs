@@ -91,13 +91,38 @@ pub struct PortalProbeInfo {
 #[cfg(target_os = "linux")]
 static CONSECUTIVE_SILENT_RESTORE_FAILS: AtomicU32 = AtomicU32::new(0);
 
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn next_silent_restore_fail_state(prev_fails: u32, explicit_reject: bool) -> (u32, bool) {
+    if explicit_reject {
+        let next = prev_fails.saturating_add(1);
+        (next, next >= 2)
+    } else {
+        (0, false)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn record_silent_restore_outcome(explicit_reject: bool) -> (u32, bool) {
+    if explicit_reject {
+        let prev = CONSECUTIVE_SILENT_RESTORE_FAILS.fetch_add(1, Ordering::AcqRel);
+        next_silent_restore_fail_state(prev, true)
+    } else {
+        CONSECUTIVE_SILENT_RESTORE_FAILS.store(0, Ordering::Release);
+        (0, false)
+    }
+}
+
 /// Returns `true` only when the portal explicitly rejected, revoked, or invalidated the saved
-/// `restore_token` (response code 1/2 or explicit invalid/revoked/cancelled token error).
-/// Transient D-Bus, timeout, service-unavailable, or lockscreen errors preserve the token.
+/// `restore_token` (`PORTAL_START_DECLINED:1`, non-`CreateSession` `response=1`, or explicit
+/// invalid/revoked/expired/cancelled token error).
+/// `CreateSession` failures (it does not accept `restore_token`), generic `response=2` errors,
+/// transient D-Bus, timeout, service-unavailable, or lockscreen errors preserve the token.
 #[cfg(any(target_os = "linux", test))]
 fn should_clear_portal_restore_token(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
-    if lower.contains("timed out")
+    if lower.contains("createsession")
+        || lower.contains("timed out")
         || lower.contains("timeout")
         || lower.contains("noreply")
         || lower.contains("serviceunknown")
@@ -111,19 +136,17 @@ fn should_clear_portal_restore_token(err: &str) -> bool {
         return false;
     }
     if let Some(rest) = err.strip_prefix("PORTAL_START_DECLINED:")
-        && matches!(rest.trim(), "1" | "2")
+        && rest.trim() == "1"
     {
         return true;
     }
-    if lower.contains("failed with response=1") || lower.contains("failed with response=2") {
-        let has_exact_code = |code: &str| {
-            let needle = format!("failed with response={code}");
-            lower.match_indices(&needle).any(|(idx, _)| {
-                let after = &lower[idx + needle.len()..];
-                after.is_empty() || !after.as_bytes()[0].is_ascii_digit()
-            })
-        };
-        if has_exact_code("1") || has_exact_code("2") {
+    if lower.contains("failed with response=1") {
+        let needle = "failed with response=1";
+        let has_exact_code_1 = lower.match_indices(needle).any(|(idx, _)| {
+            let after = &lower[idx + needle.len()..];
+            after.is_empty() || !after.as_bytes()[0].is_ascii_digit()
+        });
+        if has_exact_code_1 {
             return true;
         }
     }
@@ -948,6 +971,8 @@ pub fn open_portal_session_blocking(
         choose_portal_cursor_mode(probe.available_cursor_modes)
     };
 
+    let session_locked = crate::desktop_host::platform::is_session_locked_fast();
+
     block_on_portal_safe(async {
         let conn = zbus::Connection::session()
             .await
@@ -1002,25 +1027,35 @@ pub fn open_portal_session_blocking(
                 Err(err) => {
                     if err == "PORTAL_START_DECLINED:1" {
                         if !interactive && saved_tok.is_some() {
-                            let fails =
-                                CONSECUTIVE_SILENT_RESTORE_FAILS.fetch_add(1, Ordering::AcqRel) + 1;
-                            if should_clear_portal_restore_token(&err) && fails >= 2 {
+                            if !session_locked && should_clear_portal_restore_token(&err) {
+                                let (fails, should_clear) = record_silent_restore_outcome(true);
+                                if should_clear {
+                                    tracing::warn!(
+                                        fails,
+                                        error = %err,
+                                        "portal explicitly rejected saved restore_token; clearing token"
+                                    );
+                                    let _ =
+                                        portal_token_store::clear_restore_token(&data_dir, &tok_key);
+                                }
+                            } else {
+                                let _ = record_silent_restore_outcome(false);
                                 tracing::warn!(
-                                    fails,
+                                    session_locked,
                                     error = %err,
-                                    "portal explicitly rejected saved restore_token; clearing token"
+                                    "portal Start declined while locked or non-revocation; preserving restore_token"
                                 );
-                                let _ =
-                                    portal_token_store::clear_restore_token(&data_dir, &tok_key);
                             }
                         }
                         return Err(err);
                     }
                     if saved_tok.is_some() {
-                        let explicit_reject = should_clear_portal_restore_token(&err);
+                        let explicit_reject =
+                            !session_locked && should_clear_portal_restore_token(&err);
                         if interactive {
                             if !explicit_reject {
                                 tracing::warn!(
+                                    session_locked,
                                     error = %err,
                                     "transient Wayland portal error during interactive restore; preserving restore_token"
                                 );
@@ -1068,9 +1103,8 @@ pub fn open_portal_session_blocking(
                             }
                             return Ok(sess);
                         }
-                        let fails =
-                            CONSECUTIVE_SILENT_RESTORE_FAILS.fetch_add(1, Ordering::AcqRel) + 1;
-                        if explicit_reject && fails >= 2 {
+                        let (fails, should_clear) = record_silent_restore_outcome(explicit_reject);
+                        if should_clear {
                             tracing::warn!(
                                 fails,
                                 error = %err,
@@ -1085,7 +1119,7 @@ pub fn open_portal_session_blocking(
                             );
                         } else {
                             tracing::warn!(
-                                fails,
+                                session_locked,
                                 error = %err,
                                 "transient Wayland silent portal restore failure; keeping restore_token intact"
                             );
@@ -1140,24 +1174,34 @@ pub fn open_portal_session_blocking(
             Err(err) => {
                 if err == "PORTAL_START_DECLINED:1" {
                     if !interactive && saved_tok.is_some() {
-                        let fails =
-                            CONSECUTIVE_SILENT_RESTORE_FAILS.fetch_add(1, Ordering::AcqRel) + 1;
-                        if should_clear_portal_restore_token(&err) && fails >= 2 {
+                        if !session_locked && should_clear_portal_restore_token(&err) {
+                            let (fails, should_clear) = record_silent_restore_outcome(true);
+                            if should_clear {
+                                tracing::warn!(
+                                    fails,
+                                    error = %err,
+                                    "portal explicitly rejected saved ScreenCast restore_token; clearing token"
+                                );
+                                let _ = portal_token_store::clear_restore_token(&data_dir, &tok_key);
+                            }
+                        } else {
+                            let _ = record_silent_restore_outcome(false);
                             tracing::warn!(
-                                fails,
+                                session_locked,
                                 error = %err,
-                                "portal explicitly rejected saved ScreenCast restore_token; clearing token"
+                                "ScreenCast portal Start declined while locked or non-revocation; preserving restore_token"
                             );
-                            let _ = portal_token_store::clear_restore_token(&data_dir, &tok_key);
                         }
                     }
                     return Err(err);
                 }
                 if saved_tok.is_some() {
-                    let explicit_reject = should_clear_portal_restore_token(&err);
+                    let explicit_reject =
+                        !session_locked && should_clear_portal_restore_token(&err);
                     if interactive {
                         if !explicit_reject {
                             tracing::warn!(
+                                session_locked,
                                 error = %err,
                                 "transient Wayland ScreenCast error during interactive restore; preserving restore_token"
                             );
@@ -1205,9 +1249,8 @@ pub fn open_portal_session_blocking(
                         }
                         return Ok(sess);
                     }
-                    let fails =
-                        CONSECUTIVE_SILENT_RESTORE_FAILS.fetch_add(1, Ordering::AcqRel) + 1;
-                    if explicit_reject && fails >= 2 {
+                    let (fails, should_clear) = record_silent_restore_outcome(explicit_reject);
+                    if should_clear {
                         tracing::warn!(
                             fails,
                             error = %err,
@@ -1222,7 +1265,7 @@ pub fn open_portal_session_blocking(
                         );
                     } else {
                         tracing::warn!(
-                            fails,
+                            session_locked,
                             error = %err,
                             "transient Wayland silent ScreenCast restore failure; keeping restore_token intact"
                         );
@@ -1287,18 +1330,29 @@ mod tests {
     fn should_clear_portal_restore_token_preserves_on_transient_errors() {
         // Explicit rejection / revocation / cancellation clears token.
         assert!(should_clear_portal_restore_token("PORTAL_START_DECLINED:1"));
-        assert!(should_clear_portal_restore_token("PORTAL_START_DECLINED:2"));
         assert!(should_clear_portal_restore_token(
             "ScreenCast.SelectSources failed with response=1"
         ));
-        assert!(should_clear_portal_restore_token(
-            "RemoteDesktop.SelectDevices failed with response=2"
-        ));
         assert!(should_clear_portal_restore_token("invalid restore_token"));
         assert!(should_clear_portal_restore_token("token expired"));
+        assert!(should_clear_portal_restore_token("token revoked"));
         assert!(should_clear_portal_restore_token("session cancelled by user"));
 
-        // Transient D-Bus, timeout, unavailable, lockscreen, and non-matching errors preserve token.
+        // CreateSession (never accepts restore_token), generic response=2, transient D-Bus,
+        // timeout, unavailable, lockscreen, and non-matching errors preserve token.
+        assert!(!should_clear_portal_restore_token(
+            "RemoteDesktop.CreateSession failed with response=2"
+        ));
+        assert!(!should_clear_portal_restore_token(
+            "ScreenCast.CreateSession failed with response=2"
+        ));
+        assert!(!should_clear_portal_restore_token(
+            "RemoteDesktop.CreateSession failed with response=1"
+        ));
+        assert!(!should_clear_portal_restore_token("PORTAL_START_DECLINED:2"));
+        assert!(!should_clear_portal_restore_token(
+            "RemoteDesktop.SelectDevices failed with response=2"
+        ));
         assert!(!should_clear_portal_restore_token(
             "Portal Start timed out waiting for user/compositor response"
         ));
@@ -1326,5 +1380,13 @@ mod tests {
         assert!(!should_clear_portal_restore_token(
             "ScreenCast.Start returned zero streams"
         ));
+    }
+
+    #[test]
+    fn silent_restore_fail_state_increments_only_on_explicit_reject_and_resets_otherwise() {
+        assert_eq!(next_silent_restore_fail_state(0, false), (0, false));
+        assert_eq!(next_silent_restore_fail_state(1, false), (0, false));
+        assert_eq!(next_silent_restore_fail_state(0, true), (1, false));
+        assert_eq!(next_silent_restore_fail_state(1, true), (2, true));
     }
 }

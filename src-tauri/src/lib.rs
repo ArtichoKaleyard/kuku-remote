@@ -3764,6 +3764,7 @@ pub fn run() {
             commands::clear_diagnostic_logs,
             commands::export_diagnostic_logs_zip,
             commands::export_remote_host_diagnostic_logs_zip,
+            commands::fetch_remote_host_diagnostic_log_summary,
             commands::get_ui_preferences,
             commands::sync_ui_preferences,
             commands::get_boss_key_status,

@@ -1715,8 +1715,11 @@ impl Drop for ActiveControllerDisconnectGuard {
             mgr.on_connection_disconnected(&self.session_id);
         }
         if self.active {
+            // Decrement hub active-session count BEFORE notifying backend so any
+            // disconnect teardown sees the updated session state first.
+            let hub_became_empty = self.hub.remove_active_session(&self.session_id);
             self.backend.on_controller_disconnected(&self.session_id);
-            if self.hub.remove_active_session(&self.session_id) {
+            if hub_became_empty {
                 let _ = self.backend.set_host_cursor_hidden("all", false);
                 self.backend
                     .host_mute_mic_uplink(Some("all_controllers_disconnected"));
@@ -3394,19 +3397,20 @@ pub async fn connect_host_to_relay_ws_with_paired_notify(
     let (stream, leftover, relay_caps) = client_ws_connect_with_caps(relay_ws_url, "/")
         .await
         .map_err(|e| format!("failed to dial relay tunnel: {e}"))?;
-    let relay_udp_mux = if crate::net_profile::active_network_profile().enable_relay_udp {
-        stream
-            .peer_addr()
-            .and_then(|sa| substitute_relay_ws_authority_ip(relay_ws_url, sa))
-            .and_then(|ip_url| {
-                crate::udp_fast::HostUdpMux::connect_relay_outbound_with_caps(
-                    &ip_url,
-                    relay_caps.as_ref(),
-                )
-            })
-    } else {
-        None
-    };
+    let relay_udp_mux =
+        if on_paired.is_none() && crate::net_profile::active_network_profile().enable_relay_udp {
+            stream
+                .peer_addr()
+                .and_then(|sa| substitute_relay_ws_authority_ip(relay_ws_url, sa))
+                .and_then(|ip_url| {
+                    crate::udp_fast::HostUdpMux::connect_relay_outbound_with_caps(
+                        &ip_url,
+                        relay_caps.as_ref(),
+                    )
+                })
+        } else {
+            None
+        };
     let auth_guard = AuthBruteForceGuard::for_backend(&backend);
     serve_krp_ws_stream(
         stream,
@@ -4380,9 +4384,10 @@ pub(crate) fn compute_shared_step_qp_bounds(
         compute_effective_shared_h264_qp_bounds(ew, eh, step_bps, eff_qp_min, eff_qp_max);
     if used_static_refinement {
         let floor_min = if enc_is_sw && is_auto_bps { 15 } else { 10 };
-        let rq_min = base_qmin.saturating_sub(2).max(floor_min);
+        let ceil_min = if enc_is_sw && is_auto_bps { 16 } else { 14 };
+        let rq_min = base_qmin.saturating_sub(10).clamp(floor_min, ceil_min);
         let rq_max = base_qmax
-            .saturating_sub(4)
+            .saturating_sub(12)
             .clamp(rq_min.saturating_add(4), 22.max(rq_min.saturating_add(4)));
         (rq_min, rq_max)
     } else if enc_is_sw && is_auto_bps {
@@ -4390,6 +4395,135 @@ pub(crate) fn compute_shared_step_qp_bounds(
         (qmin, base_qmax.max(qmin))
     } else {
         (base_qmin, base_qmax)
+    }
+}
+
+#[inline]
+pub(crate) fn codec_supports_static_refinement(codec: VideoFrameCodec) -> bool {
+    matches!(
+        codec,
+        VideoFrameCodec::H264AnnexB
+            | VideoFrameCodec::HevcAnnexB
+            | VideoFrameCodec::H264Yuv444Dual
+            | VideoFrameCodec::Av1
+            | VideoFrameCodec::Vp9
+    )
+}
+
+#[inline]
+fn static_refinement_bpp_ratio(ew: u32, eh: u32, step_bps: u32) -> f32 {
+    let pixels = u64::from(ew.max(16)) * u64::from(eh.max(16));
+    let base_bps = ((pixels * 6_000_000) / (1920 * 1080)).clamp(800_000, 24_000_000) as f32;
+    (step_bps as f32 / base_bps).clamp(0.0, 2.5)
+}
+
+#[inline]
+pub(crate) fn compute_static_refinement_passes(
+    emitted_kf: bool,
+    emitted_any: bool,
+    ew: u32,
+    eh: u32,
+    step_bps: u32,
+    any_data_saver: bool,
+) -> u8 {
+    let weak_link = static_refinement_bpp_ratio(ew, eh, step_bps) < 0.75;
+    if emitted_kf {
+        if weak_link {
+            if any_data_saver { 2 } else { 3 }
+        } else if any_data_saver {
+            1
+        } else {
+            2
+        }
+    } else if emitted_any {
+        if weak_link {
+            if any_data_saver { 2 } else { 3 }
+        } else if any_data_saver {
+            0
+        } else {
+            1
+        }
+    } else {
+        0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StaticRefinementPostStep {
+    pub pending_static_refinements: u8,
+    pub pending_delayed_is_static_refinement: bool,
+    pub update_last_motion_at: bool,
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_static_refinement_after_emit(
+    did_static_refinement: bool,
+    pending_static_refinements: u8,
+    pending_delayed_is_static_refinement: bool,
+    cap_seq: u32,
+    prev_cap_seq: u32,
+    emitted_h26x_kf: bool,
+    emitted_h26x_any: bool,
+    ref_w: u32,
+    ref_h: u32,
+    ref_bps: u32,
+    any_data_saver: bool,
+) -> StaticRefinementPostStep {
+    if did_static_refinement {
+        // Delayed async refinement frames already decremented `pending_static_refinements`
+        // when submitted (returning `Ok(empty)`), so avoid double-decrementing here.
+        let next_pending = if pending_delayed_is_static_refinement {
+            pending_static_refinements
+        } else {
+            pending_static_refinements.saturating_sub(1)
+        };
+        return StaticRefinementPostStep {
+            pending_static_refinements: next_pending,
+            pending_delayed_is_static_refinement: false,
+            update_last_motion_at: false,
+        };
+    }
+    // Same capture frame (non-keyframe delayed output) must never re-arm refinement or
+    // reset `last_motion_at`, preventing infinite static-refinement loops on async MFTs.
+    if cap_seq == prev_cap_seq && !emitted_h26x_kf {
+        return StaticRefinementPostStep {
+            pending_static_refinements,
+            pending_delayed_is_static_refinement: false,
+            update_last_motion_at: false,
+        };
+    }
+    let next_passes = compute_static_refinement_passes(
+        emitted_h26x_kf,
+        emitted_h26x_any,
+        ref_w,
+        ref_h,
+        ref_bps,
+        any_data_saver,
+    );
+    let next_pending = if emitted_h26x_kf {
+        next_passes
+    } else if next_passes > 0 {
+        pending_static_refinements.max(next_passes)
+    } else {
+        pending_static_refinements
+    };
+    StaticRefinementPostStep {
+        pending_static_refinements: next_pending,
+        pending_delayed_is_static_refinement: false,
+        update_last_motion_at: true,
+    }
+}
+
+#[inline]
+pub(crate) fn compute_static_refinement_gap(ew: u32, eh: u32, step_bps: u32) -> Duration {
+    let ratio = static_refinement_bpp_ratio(ew, eh, step_bps);
+    if ratio < 0.50 {
+        Duration::from_millis(145)
+    } else if ratio < 0.85 {
+        Duration::from_millis(115)
+    } else {
+        Duration::from_millis(95)
     }
 }
 
@@ -5052,7 +5186,6 @@ impl SharedStreamHub {
         backend: Arc<dyn RemoteHostBackend>,
         target_id: String,
     ) {
-        const STATIC_REFINEMENT_COUNT: u8 = 2;
         const STATIC_REFINEMENT_MIN_GAP: Duration = Duration::from_millis(95);
 
         tokio::spawn(async move {
@@ -5085,10 +5218,19 @@ impl SharedStreamHub {
                         Self::DualYuv444(e) => e.set_bitrate(bps),
                     }
                 }
-                fn set_quality_bounds(&mut self, qp_min: u8, qp_max: u8) {
+                fn set_quality_bounds_for_step(
+                    &mut self,
+                    qp_min: u8,
+                    qp_max: u8,
+                    is_static_refinement: bool,
+                ) {
                     match self {
-                        Self::Single(e) => e.set_quality_bounds(qp_min, qp_max),
-                        Self::DualYuv444(e) => e.set_quality_bounds(qp_min, qp_max),
+                        Self::Single(e) => {
+                            e.set_quality_bounds_for_step(qp_min, qp_max, is_static_refinement)
+                        }
+                        Self::DualYuv444(e) => {
+                            e.set_quality_bounds_for_step(qp_min, qp_max, is_static_refinement)
+                        }
                     }
                 }
             }
@@ -5116,6 +5258,8 @@ impl SharedStreamHub {
             let mut consecutive_enc_errors: u8 = 0;
             let mut pending_async_polls: u8 = 0;
             let mut pending_static_refinements: u8 = 0;
+            let mut pending_delayed_is_static_refinement = false;
+            let mut static_refinement_gap = STATIC_REFINEMENT_MIN_GAP;
             let mut last_encode_done_at: Option<Instant> = None;
             let mut next_tick = tokio::time::Instant::now();
             let mut last_motion_at = Instant::now();
@@ -5291,6 +5435,7 @@ impl SharedStreamHub {
                             emitted_in_worker = false;
                             pending_async_polls = 0;
                             pending_static_refinements = 0;
+                            pending_delayed_is_static_refinement = false;
                             last_captured_seq = 0;
                             next_tick = tokio::time::Instant::now();
                             continue;
@@ -5482,6 +5627,7 @@ impl SharedStreamHub {
                     encoder = None;
                     sw_enc_active = false;
                     pending_static_refinements = 0;
+                    pending_delayed_is_static_refinement = false;
                 }
                 let prev_cap_seq = last_captured_seq;
                 let enc_was_none = encoder.is_none();
@@ -5490,7 +5636,7 @@ impl SharedStreamHub {
                 let static_refinement_due_in = if !eff_force_kf && pending_static_refinements > 0 {
                     Some(
                         last_encode_done_at
-                            .map(|t| STATIC_REFINEMENT_MIN_GAP.saturating_sub(t.elapsed()))
+                            .map(|t| static_refinement_gap.saturating_sub(t.elapsed()))
                             .unwrap_or(Duration::ZERO),
                     )
                 } else {
@@ -5552,7 +5698,7 @@ impl SharedStreamHub {
                                 }
                                 let refine_ready_after_wait = pending_static_refinements > 0
                                     && last_encode_done_at
-                                        .is_none_or(|t| t.elapsed() >= STATIC_REFINEMENT_MIN_GAP);
+                                        .is_none_or(|t| t.elapsed() >= static_refinement_gap);
                                 if backend.latest_frame_seq(&target_id) == Some(prev_cap_seq)
                                     && !refine_ready_after_wait
                                 {
@@ -5564,11 +5710,12 @@ impl SharedStreamHub {
                     }
                 } else {
                     pending_async_polls = 0;
+                    pending_delayed_is_static_refinement = false;
                 }
 
                 let do_static_refinement = !eff_force_kf
                     && pending_static_refinements > 0
-                    && last_encode_done_at.is_none_or(|t| t.elapsed() >= STATIC_REFINEMENT_MIN_GAP);
+                    && last_encode_done_at.is_none_or(|t| t.elapsed() >= static_refinement_gap);
 
                 struct SharedEncodeStepOut {
                     encoder: Option<SharedVideoEncoder>,
@@ -5579,6 +5726,7 @@ impl SharedStreamHub {
                     cap_seq: u32,
                     encode_dur: Option<Duration>,
                     did_static_refinement: bool,
+                    step_bps: u32,
                 }
 
                 let b_clone = Arc::clone(&backend);
@@ -5599,7 +5747,8 @@ impl SharedStreamHub {
                                         attempted_encode: true,
                                         cap_seq: prev_cap_seq,
                                         encode_dur: None,
-                                        did_static_refinement: false,
+                                        did_static_refinement: pending_delayed_is_static_refinement,
+                                        step_bps: target_bps,
                                     };
                                 }
                                 Ok(_) => {}
@@ -5613,6 +5762,7 @@ impl SharedStreamHub {
                                         cap_seq: prev_cap_seq,
                                         encode_dur: None,
                                         did_static_refinement: false,
+                                        step_bps: 0,
                                     };
                                 }
                             }
@@ -5626,6 +5776,7 @@ impl SharedStreamHub {
                             cap_seq: prev_cap_seq,
                             encode_dur: None,
                             did_static_refinement: false,
+                            step_bps: 0,
                         };
                     };
                     let mut used_static_refinement = false;
@@ -5641,7 +5792,8 @@ impl SharedStreamHub {
                                         attempted_encode: true,
                                         cap_seq: s,
                                         encode_dur: None,
-                                        did_static_refinement: false,
+                                        did_static_refinement: pending_delayed_is_static_refinement,
+                                        step_bps: target_bps,
                                     };
                                 }
                                 Ok(_) => {}
@@ -5655,6 +5807,7 @@ impl SharedStreamHub {
                                         cap_seq: s,
                                         encode_dur: None,
                                         did_static_refinement: false,
+                                        step_bps: 0,
                                     };
                                 }
                             }
@@ -5671,6 +5824,7 @@ impl SharedStreamHub {
                                 cap_seq: s,
                                 encode_dur: None,
                                 did_static_refinement: false,
+                                step_bps: 0,
                             };
                         }
                     }
@@ -5724,6 +5878,7 @@ impl SharedStreamHub {
                                     cap_seq: s,
                                     encode_dur: None,
                                     did_static_refinement: false,
+                                    step_bps: 0,
                                 };
                             }
                         }
@@ -5738,6 +5893,7 @@ impl SharedStreamHub {
                             cap_seq: s,
                             encode_dur: None,
                             did_static_refinement: false,
+                            step_bps: 0,
                         };
                     };
                     let out_codec = enc.wire_codec();
@@ -5762,7 +5918,6 @@ impl SharedStreamHub {
                     let (step_ew, step_eh) =
                         crate::h264_vt::compute_scaled_even_dims(w, h, step_max_h);
                     enc.set_fps(step_enc_fps);
-                    enc.set_bitrate(step_bps);
                     let (eff_qmin, eff_qmax) = compute_shared_step_qp_bounds(
                         step_ew,
                         step_eh,
@@ -5773,7 +5928,8 @@ impl SharedStreamHub {
                         is_auto_bps,
                         used_static_refinement,
                     );
-                    enc.set_quality_bounds(eff_qmin, eff_qmax);
+                    enc.set_quality_bounds_for_step(eff_qmin, eff_qmax, used_static_refinement);
+                    enc.set_bitrate(step_bps);
                     let t_enc = Instant::now();
                     let enc_res = match enc {
                         SharedVideoEncoder::Single(single) => {
@@ -5829,6 +5985,7 @@ impl SharedStreamHub {
                                 cap_seq: s,
                                 encode_dur: Some(enc_dur),
                                 did_static_refinement: used_static_refinement,
+                                step_bps,
                             }
                         }
                         Ok(_) => SharedEncodeStepOut {
@@ -5840,6 +5997,7 @@ impl SharedStreamHub {
                             cap_seq: s,
                             encode_dur: Some(t_enc.elapsed()),
                             did_static_refinement: used_static_refinement,
+                            step_bps,
                         },
                         Err(e) => SharedEncodeStepOut {
                             encoder: None,
@@ -5850,6 +6008,7 @@ impl SharedStreamHub {
                             cap_seq: s,
                             encode_dur: None,
                             did_static_refinement: false,
+                            step_bps: 0,
                         },
                     }
                 })
@@ -5865,6 +6024,7 @@ impl SharedStreamHub {
                         cap_seq,
                         encode_dur,
                         did_static_refinement,
+                        step_bps: out_step_bps,
                     }) => {
                         let had_encoder = encoder.is_some();
                         encoder = ret_enc;
@@ -5933,6 +6093,7 @@ impl SharedStreamHub {
                                 worker_no_output_since = None;
                                 pending_async_polls = 0;
                                 pending_static_refinements = 0;
+                                pending_delayed_is_static_refinement = false;
                                 last_captured_seq = cap_seq;
                                 encoder = None;
                                 sw_enc_active = false;
@@ -5960,6 +6121,7 @@ impl SharedStreamHub {
                             worker_no_output_since = None;
                             pending_async_polls = 0;
                             pending_static_refinements = 0;
+                            pending_delayed_is_static_refinement = false;
                             last_captured_seq = cap_seq;
                             consecutive_enc_errors = consecutive_enc_errors.saturating_add(1);
                             encoder = None;
@@ -6070,14 +6232,9 @@ impl SharedStreamHub {
                         }
 
                         let emitted_kf = units.iter().any(|u| u.keyframe);
-                        let emitted_h26x_any = units.iter().any(|u| {
-                            matches!(
-                                u.codec,
-                                VideoFrameCodec::H264AnnexB
-                                    | VideoFrameCodec::HevcAnnexB
-                                    | VideoFrameCodec::H264Yuv444Dual
-                            )
-                        });
+                        let emitted_h26x_any = units
+                            .iter()
+                            .any(|u| codec_supports_static_refinement(u.codec));
                         let emitted_h26x_kf = emitted_kf && emitted_h26x_any;
                         let relatch_force_kf = eff_force_kf && !emitted_kf;
                         if !relatch_force_kf || !units.is_empty() {
@@ -6095,25 +6252,32 @@ impl SharedStreamHub {
                             );
                             let now_done = Instant::now();
                             last_encode_done_at = Some(now_done);
-                            if did_static_refinement {
-                                pending_static_refinements =
-                                    pending_static_refinements.saturating_sub(1);
-                            } else if emitted_h26x_kf {
-                                pending_static_refinements = if any_data_saver {
-                                    1
-                                } else {
-                                    STATIC_REFINEMENT_COUNT
-                                };
-                            } else if emitted_h26x_any && !any_data_saver {
-                                // Post-motion static settle (`docs/27` §5 & `fb_9d08fb4d` #5):
-                                // Whenever regular P-frame scrolling/typing/window motion stops for
-                                // `STATIC_REFINEMENT_MIN_GAP` (~100-110ms), emit 1 crisp low-QP settle
-                                // P-frame (`QP 10..20`) before returning to 0 KB/s idle sleep!
-                                pending_static_refinements = pending_static_refinements.max(1);
-                            }
+                            let (ref_w, ref_h) = units
+                                .last()
+                                .map(|u| (u.width, u.height))
+                                .unwrap_or((1920, 1080));
+                            let ref_bps = out_step_bps.max(180_000);
+                            static_refinement_gap =
+                                compute_static_refinement_gap(ref_w, ref_h, ref_bps);
+                            let post_refine = update_static_refinement_after_emit(
+                                did_static_refinement,
+                                pending_static_refinements,
+                                pending_delayed_is_static_refinement,
+                                cap_seq,
+                                prev_cap_seq,
+                                emitted_h26x_kf,
+                                emitted_h26x_any,
+                                ref_w,
+                                ref_h,
+                                ref_bps,
+                                any_data_saver,
+                            );
+                            pending_static_refinements = post_refine.pending_static_refinements;
+                            pending_delayed_is_static_refinement =
+                                post_refine.pending_delayed_is_static_refinement;
                             emitted_in_worker = true;
                             pending_async_polls = 0;
-                            if !did_static_refinement {
+                            if post_refine.update_last_motion_at {
                                 last_motion_at = now_done;
                             }
                             let mut guard = hub.targets.lock().unwrap_or_else(|e| e.into_inner());
@@ -6143,8 +6307,10 @@ impl SharedStreamHub {
                                 pending_static_refinements =
                                     pending_static_refinements.saturating_sub(1);
                                 pending_async_polls = 3;
+                                pending_delayed_is_static_refinement = true;
                             } else if cap_seq != prev_cap_seq {
                                 pending_async_polls = 3;
+                                pending_delayed_is_static_refinement = false;
                             }
                             let wait_ms = worker_no_output_since
                                 .map(|t| t.elapsed().as_millis())
@@ -6193,6 +6359,7 @@ impl SharedStreamHub {
                                     );
                                     pending_async_polls = 0;
                                     pending_static_refinements = 0;
+                                    pending_delayed_is_static_refinement = false;
                                     last_captured_seq = cap_seq;
                                     encoder = None;
                                     sw_enc_active = false;
@@ -6286,7 +6453,7 @@ impl SharedStreamHub {
                 }
                 let wait_until = if pending_static_refinements > 0 {
                     let due_in = last_encode_done_at
-                        .map(|t| STATIC_REFINEMENT_MIN_GAP.saturating_sub(t.elapsed()))
+                        .map(|t| static_refinement_gap.saturating_sub(t.elapsed()))
                         .unwrap_or(Duration::ZERO);
                     next_tick.min(now_tk + due_in)
                 } else {
@@ -6900,6 +7067,10 @@ async fn serve_krp_ws_stream(
         WsStream::Udp(u) => Some(u.peer_addr),
         _ => None,
     };
+    let relay_peer_addr = raw_stream.peer_addr();
+    let mut udp_mux = udp_mux;
+    let mut defer_relay_udp_bind =
+        on_paired.is_some() && udp_mux.is_none() && mask_outbound && relay_ws_url_opt.is_some();
     let (mut reader, mut writer) = tokio::io::split(raw_stream);
     let mut chunk = [0u8; 32 * 1024];
     let mut rx_frag: Option<(u8, Vec<u8>)> = None;
@@ -8281,6 +8452,25 @@ async fn serve_krp_ws_stream(
             let plain_bin_backing: Vec<u8>;
             let plain_text_backing: String;
             let mut frame_is_full_aead = true;
+            if matches!(raw_frame, WsFrame::Binary(_) | WsFrame::Text(_)) {
+                if defer_relay_udp_bind {
+                    defer_relay_udp_bind = false;
+                    if udp_mux.is_none()
+                        && crate::net_profile::active_network_profile().enable_relay_udp
+                        && let Some(ref relay_url) = relay_ws_url_opt
+                        && let Some(ip_url) = relay_peer_addr
+                            .and_then(|sa| substitute_relay_ws_authority_ip(relay_url, sa))
+                    {
+                        udp_mux = crate::udp_fast::HostUdpMux::connect_relay_outbound_with_caps(
+                            &ip_url,
+                            relay_caps.as_ref(),
+                        );
+                    }
+                }
+                if let Some(tx) = on_paired.take() {
+                    let _ = tx.send(());
+                }
+            }
             let frame = match raw_frame {
                 WsFrame::Close(_) => {
                     let _ = ctrl_tx.send(ServerCtrlOutbound::Close);
@@ -11204,9 +11394,6 @@ async fn serve_krp_ws_stream(
                     Ok(n) => {
                         if !authenticated {
                             pre_auth_started_at.get_or_insert_with(Instant::now);
-                        }
-                        if let Some(tx) = on_paired.take() {
-                            let _ = tx.send(());
                         }
                         rx_buf.extend_from_slice(&chunk[..n]);
                     }
@@ -30728,6 +30915,140 @@ mod tests {
             compute_shared_step_qp_bounds(1920, 1080, 32_000_000, 10, 22, true, false, false);
         assert_eq!(sw_orig_min, 10);
 
+        // Weak-link (`1920x1200 @ 1.2 Mbps`) static refinement sharpens dark-mode text to
+        // `(14, 22)` on HW and `(15, 22)` on SW Auto (preserving `>= 15` SW fast-mode guard),
+        // with 3 progressive passes (2 in Data Saver) paced at 145ms.
+        let (wk_ref_hw_min, wk_ref_hw_max) =
+            compute_shared_step_qp_bounds(1920, 1200, 1_200_000, 24, 42, false, true, true);
+        assert_eq!((wk_ref_hw_min, wk_ref_hw_max), (14, 22));
+        let (wk_ref_sw_min, wk_ref_sw_max) =
+            compute_shared_step_qp_bounds(1920, 1200, 1_200_000, 24, 42, true, true, true);
+        assert_eq!((wk_ref_sw_min, wk_ref_sw_max), (15, 22));
+        for codec in [
+            VideoFrameCodec::H264AnnexB,
+            VideoFrameCodec::HevcAnnexB,
+            VideoFrameCodec::H264Yuv444Dual,
+            VideoFrameCodec::Av1,
+            VideoFrameCodec::Vp9,
+        ] {
+            assert!(
+                codec_supports_static_refinement(codec),
+                "expected static refinement support for {codec:?}"
+            );
+        }
+        assert_eq!(
+            compute_static_refinement_passes(false, true, 1920, 1200, 1_500_000, false),
+            3
+        );
+        // Delayed async static-refinement output must neither double-decrement nor re-arm / reset motion time.
+        assert_eq!(
+            update_static_refinement_after_emit(
+                true,
+                0,
+                true,
+                42,
+                42,
+                false,
+                true,
+                1920,
+                1200,
+                1_200_000,
+                false,
+            ),
+            StaticRefinementPostStep {
+                pending_static_refinements: 0,
+                pending_delayed_is_static_refinement: false,
+                update_last_motion_at: false,
+            }
+        );
+        assert_eq!(
+            update_static_refinement_after_emit(
+                true,
+                2,
+                true,
+                42,
+                42,
+                false,
+                true,
+                1920,
+                1200,
+                1_200_000,
+                false,
+            ),
+            StaticRefinementPostStep {
+                pending_static_refinements: 2,
+                pending_delayed_is_static_refinement: false,
+                update_last_motion_at: false,
+            }
+        );
+        // Even with flag cleared, same-cap_seq non-KF delayed output must not re-arm refinement or touch last_motion_at.
+        assert_eq!(
+            update_static_refinement_after_emit(
+                false,
+                0,
+                false,
+                42,
+                42,
+                false,
+                true,
+                1920,
+                1200,
+                1_200_000,
+                false,
+            ),
+            StaticRefinementPostStep {
+                pending_static_refinements: 0,
+                pending_delayed_is_static_refinement: false,
+                update_last_motion_at: false,
+            }
+        );
+        // New motion frame (`cap_seq != prev_cap_seq`) arms 3 passes and updates `last_motion_at`.
+        assert_eq!(
+            update_static_refinement_after_emit(
+                false,
+                0,
+                false,
+                43,
+                42,
+                false,
+                true,
+                1920,
+                1200,
+                1_200_000,
+                false,
+            ),
+            StaticRefinementPostStep {
+                pending_static_refinements: 3,
+                pending_delayed_is_static_refinement: false,
+                update_last_motion_at: true,
+            }
+        );
+        assert_eq!(
+            compute_static_refinement_passes(false, true, 1920, 1200, 1_500_000, true),
+            2
+        );
+        assert_eq!(
+            compute_static_refinement_gap(1920, 1200, 1_500_000),
+            Duration::from_millis(145)
+        );
+        // Healthy LAN (`1920x1080 @ 20 Mbps`) keeps 2 (IDR) / 1 (P-frame) / 0 (P-frame Data Saver) at 95ms.
+        assert_eq!(
+            compute_static_refinement_passes(true, true, 1920, 1080, 20_000_000, false),
+            2
+        );
+        assert_eq!(
+            compute_static_refinement_passes(false, true, 1920, 1080, 20_000_000, false),
+            1
+        );
+        assert_eq!(
+            compute_static_refinement_passes(false, true, 1920, 1080, 20_000_000, true),
+            0
+        );
+        assert_eq!(
+            compute_static_refinement_gap(1920, 1080, 20_000_000),
+            Duration::from_millis(95)
+        );
+
         // 3. `compute_sw_next_tick` must NOT stack an extra 6-28ms sleep after normal encodes.
         let base_now = tokio::time::Instant::now();
         let frame_budget = Duration::from_micros(16_666); // 60 FPS
@@ -32473,5 +32794,130 @@ mod tests {
         };
         auto_qos.apply_display_resolution_qos(2560, 1440, Some(true), &applied_5k_hi);
         assert_eq!(auto_qos.preset, StreamQualityPreset::Auto);
+    }
+
+    #[tokio::test]
+    async fn standby_relay_ping_and_close_do_not_fire_on_paired() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct DummyRelayHost;
+        impl RemoteHostBackend for DummyRelayHost {
+            fn host_identity(&self) -> (String, String, String) {
+                ("dummy-host".into(), "macos".into(), "0.1.9".into())
+            }
+            fn requires_pin(&self) -> bool {
+                false
+            }
+            fn verify_pin(&self, _: Option<&str>) -> bool {
+                true
+            }
+            fn staging_dir(&self) -> PathBuf {
+                std::env::temp_dir()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                Vec::new()
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Err("unsupported".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(Vec::new())
+            }
+            fn launch_app(
+                &self,
+                _: &str,
+                _: &str,
+                _: bool,
+                _: Option<&str>,
+            ) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(
+                &self,
+                _: &str,
+            ) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let relay_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let key = loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF reading WS upgrade");
+                req_buf.extend_from_slice(&tmp[..n]);
+                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let req = String::from_utf8_lossy(&req_buf);
+                    break req
+                        .lines()
+                        .find_map(|line| {
+                            let (name, val) = line.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("sec-websocket-key")
+                                .then(|| val.trim().to_owned())
+                        })
+                        .expect("missing Sec-WebSocket-Key");
+                }
+            };
+            let accept = crate::ws::compute_ws_accept_key(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            // Send Ping (opcode 0x9) — must be answered with Pong, NOT fire `on_paired`.
+            write_ws_frame(&mut sock, 0x9, b"hb", false).await.unwrap();
+            let mut pong_buf = [0u8; 64];
+            let _ = tokio::time::timeout(Duration::from_millis(500), sock.read(&mut pong_buf))
+                .await
+                .expect("expected Pong reply to Ping");
+
+            // Send Close (opcode 0x8) — must exit cleanly without firing `on_paired`.
+            write_ws_frame(&mut sock, 0x8, &1000u16.to_be_bytes(), false)
+                .await
+                .unwrap();
+        });
+
+        let (paired_tx, mut paired_rx) = tokio::sync::oneshot::channel::<()>();
+        let backend: Arc<dyn RemoteHostBackend> = Arc::new(DummyRelayHost);
+        let url = format!("ws://127.0.0.1:{port}/v1/relay/testroom?role=host&token=tok");
+        let res = connect_host_to_relay_ws_with_paired_notify(&url, backend, None, Some(paired_tx))
+            .await;
+        assert!(res.is_ok(), "expected clean close, got {res:?}");
+        assert!(
+            matches!(
+                paired_rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            ),
+            "WS Ping and Close must drop paired_tx without firing on_paired"
+        );
+        relay_task.await.unwrap();
     }
 }

@@ -983,9 +983,17 @@ pub fn invalidate_helper_avail_cache() {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+const HELPER_IPC_DEFAULT_TIMEOUT_MS: u64 = 1500;
+/// Capture read timeout strictly exceeds `EGL_DETILE_COLD_TIMEOUT_MS` (4000ms) so cold
+/// EGL/DRM detile initialization on the helper never triggers a spurious client disconnect.
+#[cfg(any(target_os = "linux", test))]
+const HELPER_CAPTURE_READ_TIMEOUT_MS: u64 = 5500;
+
 #[cfg(target_os = "linux")]
 fn with_helper_slot<T>(
     slot: &HelperClientSlot,
+    read_timeout_ms: u64,
     f: impl FnOnce(&mut HelperClientConn) -> Result<T, String>,
 ) -> Option<T> {
     let mut g = slot.conn.lock().ok()?;
@@ -1006,8 +1014,8 @@ fn with_helper_slot<T>(
             set_helper_avail_cache(false);
             return None;
         };
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(read_timeout_ms)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(HELPER_IPC_DEFAULT_TIMEOUT_MS)));
         let hello = HelloReq {
             protocol_ver: HELPER_IPC_PROTOCOL_VER,
             pid: std::process::id(),
@@ -1061,7 +1069,7 @@ fn with_capture_helper_client<T>(
     f: impl FnOnce(&mut HelperClientConn) -> Result<T, String>,
 ) -> Option<T> {
     let slot = HELPER_CAPTURE_CLIENT.get_or_init(HelperClientSlot::new);
-    with_helper_slot(slot, f)
+    with_helper_slot(slot, HELPER_CAPTURE_READ_TIMEOUT_MS, f)
 }
 
 #[cfg(target_os = "linux")]
@@ -1069,7 +1077,7 @@ fn with_control_helper_client<T>(
     f: impl FnOnce(&mut HelperClientConn) -> Result<T, String>,
 ) -> Option<T> {
     let slot = HELPER_CONTROL_CLIENT.get_or_init(HelperClientSlot::new);
-    with_helper_slot(slot, f)
+    with_helper_slot(slot, HELPER_IPC_DEFAULT_TIMEOUT_MS, f)
 }
 
 #[cfg(target_os = "linux")]
@@ -1077,7 +1085,7 @@ fn with_privacy_helper_client<T>(
     f: impl FnOnce(&mut HelperClientConn) -> Result<T, String>,
 ) -> Option<T> {
     let slot = HELPER_PRIVACY_CLIENT.get_or_init(HelperClientSlot::new);
-    with_helper_slot(slot, f)
+    with_helper_slot(slot, HELPER_IPC_DEFAULT_TIMEOUT_MS, f)
 }
 
 #[cfg(target_os = "linux")]
@@ -1133,7 +1141,9 @@ pub fn helper_yield_prelogin_host() -> bool {
 
 #[cfg(target_os = "linux")]
 pub fn helper_list_drm_monitors() -> Option<ListDrmMonitorsResp> {
-    with_capture_helper_client(|conn| {
+    // Small JSON probe (no memfd); route over control slot (1500ms timeout) so
+    // permission_status()/list_monitors()/wake_capture() never stall behind frame capture I/O.
+    with_control_helper_client(|conn| {
         write_exact_frame(&mut conn.stream, OP_LIST_DRM_MONITORS, b"{}")?;
         let (_, payload) = read_exact_frame(&mut conn.stream)?;
         serde_json::from_slice::<ListDrmMonitorsResp>(&payload).map_err(|e| e.to_string())
@@ -1319,5 +1329,14 @@ mod tests {
         assert!(should_backoff_helper_connect(100, 1));
         assert!(should_backoff_helper_connect(800, 1));
         assert!(!should_backoff_helper_connect(801, 1));
+    }
+
+    #[test]
+    fn capture_read_timeout_exceeds_cold_egl_detile_timeout() {
+        const {
+            assert!(HELPER_CAPTURE_READ_TIMEOUT_MS >= 5_000);
+            assert!(HELPER_CAPTURE_READ_TIMEOUT_MS > 4_000);
+        }
+        assert_eq!(HELPER_IPC_DEFAULT_TIMEOUT_MS, 1_500);
     }
 }

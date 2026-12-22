@@ -1369,7 +1369,7 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-kuku-rail-reveal-tab {
     position: absolute;
-    right: var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)));
+    right: 0;
     top: 50%;
     transform: translateY(-50%);
     z-index: 23;
@@ -1393,13 +1393,14 @@ canvas[data-crisp-webkit="1"] {
   .kr-kuku-portrait-reveal-pill {
     position: absolute;
     left: 50%;
-    bottom: calc(2px + var(--kr-stage-safe-bottom, max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px))));
+    bottom: var(--kr-stage-safe-bottom, max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)));
     transform: translateX(-50%);
     z-index: 23;
     width: 58px;
     height: 17px;
-    border-radius: 10px 10px 4px 4px;
+    border-radius: 10px 10px 0 0;
     border: 1px solid rgba(255, 255, 255, 0.16);
+    border-bottom: none;
     background: rgba(15, 19, 28, 0.74);
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
@@ -1414,7 +1415,7 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-kuku-top-hud-reveal-tab {
     position: absolute;
-    left: calc(2px + var(--kr-stage-safe-left, max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px))));
+    left: 0;
     transform: translateY(-50%);
     z-index: 23;
     width: 24px;
@@ -1441,7 +1442,7 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-kuku-edge-display-switcher {
     position: absolute;
-    right: calc(2px + var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px))));
+    right: 0;
     top: 42%;
     transform: translateY(-50%);
     z-index: 23;
@@ -1497,7 +1498,7 @@ canvas[data-crisp-webkit="1"] {
     left: auto;
     top: 50%;
     bottom: auto;
-    right: var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)));
+    right: 0;
     width: 46px;
     min-height: 0;
     max-height: calc(100% - 16px - var(--kr-stage-safe-top, 0px) - var(--kr-stage-safe-bottom, 0px));
@@ -1551,13 +1552,13 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-stage-main.kr-landscape-mode .kr-kuku-top-hud {
     top: calc(var(--kr-stage-safe-top, max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px))) + 6px);
-    left: calc(var(--kr-stage-safe-left, max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px))) + 8px);
-    right: calc(56px + var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px))));
+    left: 8px;
+    right: 54px;
   }
 
   .kr-stage-main.kr-landscape-mode .kr-kuku-edge-display-switcher {
     top: calc(var(--kr-stage-safe-top, max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px))) + 8px);
-    right: calc(2px + var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px))));
+    right: 0;
     transform: none;
     min-height: 54px;
     padding: 4px 0;
@@ -1604,7 +1605,8 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-stage-main:not(.kr-desktop-pro-stage).kr-css-rotated-90 .kr-kuku-top-hud,
   .kr-stage-main:not(.kr-desktop-pro-stage).kr-css-rotated-neg-90 .kr-kuku-top-hud {
-    left: calc(var(--kr-stage-safe-left) + 8px);
+    left: 8px;
+    right: 54px;
   }
 
   .kr-kuku-bar-btn {
@@ -2346,7 +2348,7 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-kuku-edge-zones {
     position: absolute;
-    left: var(--kr-stage-safe-left, max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px)));
+    left: 0;
     top: 50%;
     transform: translateY(-50%);
     z-index: 17;
@@ -6646,7 +6648,7 @@ canvas[data-crisp-webkit="1"] {
     left: auto;
     top: 50%;
     bottom: auto;
-    right: var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)));
+    right: 0;
     width: 46px;
     min-height: 0;
     max-height: calc(100% - 16px - var(--kr-stage-safe-top, 0px) - var(--kr-stage-safe-bottom, 0px));
@@ -6699,7 +6701,7 @@ canvas[data-crisp-webkit="1"] {
 
   .kr-stage-main .kr-kuku-edge-display-switcher {
     top: calc(var(--kr-stage-safe-top, max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px))) + 8px);
-    right: calc(2px + var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px))));
+    right: 0;
     transform: none;
     min-height: 54px;
     padding: 4px 0;

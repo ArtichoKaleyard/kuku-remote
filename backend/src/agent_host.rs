@@ -722,6 +722,8 @@ pub struct LocalAgentHostBackend {
     #[cfg(target_os = "android")]
     last_mouse_right_down: AtomicBool,
     cached_desktop_caps: Mutex<(u64, bool, bool)>,
+    /// Serializes `set_privacy_blackout` calls with `kuku-privacy-restore` disconnect teardown.
+    privacy_op_lock: Mutex<()>,
 }
 
 fn is_path_strictly_within_dir(candidate: &Path, root: &Path) -> bool {
@@ -1177,6 +1179,7 @@ impl LocalAgentHostBackend {
             #[cfg(target_os = "android")]
             last_mouse_right_down: AtomicBool::new(false),
             cached_desktop_caps: Mutex::new((0, false, false)),
+            privacy_op_lock: Mutex::new(()),
         }
     }
 
@@ -2699,6 +2702,14 @@ impl LocalAgentHostBackend {
         {
             *g = Some((mon.id.clone(), mon.native_id, eff_w, eff_h));
         }
+    }
+
+    fn is_still_empty_for_gen(&self, gen_snapshot: u64) -> bool {
+        self.controller_connect_gen.load(Ordering::Acquire) == gen_snapshot
+            && self
+                .active_controllers
+                .read()
+                .is_ok_and(|l| l.is_empty())
     }
 
     pub fn active_controller_count(&self) -> usize {
@@ -6020,6 +6031,12 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         is_relay: bool,
     ) {
         self.controller_connect_gen.fetch_add(1, Ordering::AcqRel);
+        #[cfg(target_os = "linux")]
+        if self.is_desktop_host() {
+            // Clear any stale 2.5s negative screen-capture/DRM cache so a newly
+            // awakened display or resumed session probes fresh immediately.
+            desktop_host::platform::invalidate_negative_screen_capture_cache();
+        }
         let now = now_epoch_ms();
         let allow_overlay = self.is_lan_allow_overlay_mesh();
         let is_lan = !is_relay
@@ -6115,11 +6132,16 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn on_controller_disconnected(&self, session_id: &str) {
         self.mic_uplink.on_controller_disconnected(session_id);
-        let mut became_empty = false;
-        if let Ok(mut list) = self.active_controllers.write() {
+        let (became_empty, gen_snapshot) = if let Ok(mut list) = self.active_controllers.write() {
             list.retain(|s| s.session_id != session_id);
-            became_empty = list.is_empty();
-        }
+            let empty = list.is_empty();
+            // Snapshot gen under the same write lock as retain() so on_controller_connected
+            // (which bumps controller_connect_gen before acquiring write) is strictly ordered.
+            let connect_gen = self.controller_connect_gen.load(Ordering::Acquire);
+            (empty, connect_gen)
+        } else {
+            (false, self.controller_connect_gen.load(Ordering::Acquire))
+        };
         let wants_lock = if let Ok(mut lock_set) = self.session_lock_on_disconnect.lock() {
             let had_session = lock_set.remove(session_id);
             if became_empty {
@@ -6144,7 +6166,6 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         } else {
             Vec::new()
         };
-        let gen_snapshot = self.controller_connect_gen.load(Ordering::Acquire);
         if let Ok(mut meta) = self.session_handoff_meta.write() {
             meta.remove(session_id);
         }
@@ -6154,7 +6175,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         if let Ok(mut pend) = self.pending_handoffs.write() {
             pend.remove(session_id);
         }
-        if became_empty {
+        if became_empty && self.is_still_empty_for_gen(gen_snapshot) {
             self.blackout_enabled.store(false, Ordering::SeqCst);
             self.mic_uplink.host_mute(Some("all_controllers_disconnected"));
             self.clear_queued_audio();
@@ -6164,30 +6185,61 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 self.sync_android_blackout(false);
             }
             if self.is_desktop_host() {
-                self.release_all_held_desktop_inputs_with_force(true);
-                let _ = desktop_host::set_host_cursor_hidden("all", false);
-                desktop_host::set_cursor_capture_enabled(false);
-                let _ = desktop_host::set_privacy_blackout(false);
-                desktop_host::pause_capture_on_disconnect();
-                self.clear_cached_desktop_frame();
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                if let Ok(mut g) = self.desktop_active_display.write() {
-                    *g = None;
-                }
-                if wants_lock {
+                // Fast, non-blocking capture teardown first so a slow Mutter `SetCrtcGamma`
+                // restore never stalls Tokio Drop long enough to wipe a 2s reconnect.
+                if self.is_still_empty_for_gen(gen_snapshot) {
+                    self.release_all_held_desktop_inputs_with_force(true);
+                    let _ = desktop_host::set_host_cursor_hidden("all", false);
+                    desktop_host::set_cursor_capture_enabled(false);
+                    // Offload blocking privacy blackout restore (Mutter SetCrtcGamma D-Bus
+                    // calls can stall 1.5-4.5s) onto a dedicated thread guarded by gen_snapshot.
+                    let self_weak_privacy = self
+                        .self_weak
+                        .read()
+                        .ok()
+                        .and_then(|g| g.clone());
+                    let restore_privacy = move || {
+                        if let Some(b) = self_weak_privacy
+                            .as_ref()
+                            .and_then(std::sync::Weak::upgrade)
+                        {
+                            let _guard = b.privacy_op_lock.lock().unwrap_or_else(|p| p.into_inner());
+                            if b.is_still_empty_for_gen(gen_snapshot) {
+                                let _ = desktop_host::set_privacy_blackout(false);
+                            }
+                        } else {
+                            let _ = desktop_host::set_privacy_blackout(false);
+                        }
+                    };
                     #[cfg(test)]
-                    self.test_disconnect_lock_count
-                        .fetch_add(1, Ordering::Relaxed);
-                    #[cfg(all(
-                        not(test),
-                        any(target_os = "windows", target_os = "macos", target_os = "linux")
-                    ))]
-                    {
-                        let _ = std::thread::Builder::new()
-                            .name("kuku-disconnect-lock".into())
-                            .spawn(|| {
-                                let _ = desktop_host::send_key_combo("lock_screen");
-                            });
+                    restore_privacy();
+                    #[cfg(not(test))]
+                    let _ = std::thread::Builder::new()
+                        .name("kuku-privacy-restore".into())
+                        .spawn(restore_privacy);
+                }
+                if self.is_still_empty_for_gen(gen_snapshot) {
+                    desktop_host::pause_capture_on_disconnect();
+                    self.clear_cached_desktop_frame();
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    if let Ok(mut g) = self.desktop_active_display.write() {
+                        *g = None;
+                    }
+                    if wants_lock {
+                        #[cfg(test)]
+                        self.test_disconnect_lock_count
+                            .fetch_add(1, Ordering::Relaxed);
+                        #[cfg(all(
+                            not(test),
+                            any(target_os = "windows", target_os = "macos", target_os = "linux")
+                        ))]
+                        {
+                            let _ = std::thread::Builder::new()
+                                .name("kuku-disconnect-lock".into())
+                                .spawn(|| {
+                                    let _ = desktop_host::send_key_combo("lock_screen");
+                                });
+                        }
                     }
                 }
             }
@@ -6205,13 +6257,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     }
                     let still_empty = self_arc
                         .as_ref()
-                        .map(|b| {
-                            b.controller_connect_gen.load(Ordering::Acquire) == gen_snapshot
-                                && b.active_controllers
-                                    .read()
-                                    .ok()
-                                    .is_none_or(|l| l.is_empty())
-                        })
+                        .map(|b| b.is_still_empty_for_gen(gen_snapshot))
                         .unwrap_or(true);
                     if still_empty {
                         desktop_host::stop_capture();
@@ -6938,9 +6984,27 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             );
         }
         if self.is_desktop_host() {
-            desktop_host::set_privacy_blackout(enabled)?;
+            let rolled_back = {
+                let _guard = self.privacy_op_lock.lock().unwrap_or_else(|p| p.into_inner());
+                desktop_host::set_privacy_blackout(enabled)?;
+                if enabled && self.active_controllers.read().is_ok_and(|l| l.is_empty()) {
+                    // Disconnect raced while enabling privacy blackout; roll back cleanly
+                    // under privacy_op_lock so the local curtain is never left stuck ON.
+                    let _ = desktop_host::set_privacy_blackout(false);
+                    self.blackout_enabled.store(false, Ordering::SeqCst);
+                    true
+                } else {
+                    self.blackout_enabled.store(enabled, Ordering::SeqCst);
+                    false
+                }
+            };
+            if rolled_back {
+                self.notify_guard_ui_changed();
+                return Err("controller_disconnected".into());
+            }
+        } else {
+            self.blackout_enabled.store(enabled, Ordering::SeqCst);
         }
-        self.blackout_enabled.store(enabled, Ordering::SeqCst);
         if enabled {
             self.mic_uplink.host_mute(Some("privacy_shield"));
         }
@@ -7359,7 +7423,35 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         if self.is_desktop_host() {
             let now = now_epoch_ms();
             self.desktop_last_poll_ms.store(now, Ordering::Relaxed);
-            let mon = self.resolve_desktop_monitor(target_id)?;
+            let Some(mon) = self.resolve_desktop_monitor(target_id) else {
+                #[cfg(target_os = "linux")]
+                {
+                    static LAST_NO_MON_WARN_MS: AtomicU64 = AtomicU64::new(0);
+                    let prev = LAST_NO_MON_WARN_MS.load(Ordering::Relaxed);
+                    if now.saturating_sub(prev) >= 5_000
+                        && LAST_NO_MON_WARN_MS
+                            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        let prelogin = crate::linux_service::is_linux_prelogin_service_mode();
+                        let mons = desktop_host::list_monitors();
+                        let portal_active =
+                            crate::linux::pipewire_capture::is_portal_session_active();
+                        let helper_ok =
+                            crate::linux::helper_ipc::is_helper_connected_or_available();
+                        tracing::warn!(
+                            target_id,
+                            prelogin,
+                            monitor_count = mons.len(),
+                            portal_active,
+                            helper_ok,
+                            prefer_drm = desktop_host::is_linux_prefer_drm_capture(),
+                            "[video.linux] latest_frame_seq skipped: resolve_desktop_monitor returned None"
+                        );
+                    }
+                }
+                return None;
+            };
             #[cfg(target_os = "macos")]
             {
                 if desktop_host::take_user_stopped_capture() {
@@ -7380,8 +7472,30 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             }
             #[cfg(target_os = "linux")]
             {
-                let _ = now;
                 if !desktop_host::is_screen_capture_granted_fast() {
+                    static LAST_PERM_WARN_MS: AtomicU64 = AtomicU64::new(0);
+                    let prev = LAST_PERM_WARN_MS.load(Ordering::Relaxed);
+                    if now.saturating_sub(prev) >= 5_000
+                        && LAST_PERM_WARN_MS
+                            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        let prelogin = crate::linux_service::is_linux_prelogin_service_mode();
+                        let mons = desktop_host::list_monitors();
+                        let portal_active =
+                            crate::linux::pipewire_capture::is_portal_session_active();
+                        let helper_ok =
+                            crate::linux::helper_ipc::is_helper_connected_or_available();
+                        tracing::warn!(
+                            target_id,
+                            prelogin,
+                            monitor_count = mons.len(),
+                            portal_active,
+                            helper_ok,
+                            prefer_drm = desktop_host::is_linux_prefer_drm_capture(),
+                            "[video.linux] latest_frame_seq skipped: screen capture permission not granted"
+                        );
+                    }
                     return None;
                 }
                 desktop_host::register_frame_notify(&self.frame_notify);
@@ -7495,7 +7609,35 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         if self.is_desktop_host() {
             let now = now_epoch_ms();
             self.desktop_last_poll_ms.store(now, Ordering::Relaxed);
-            let mon = self.resolve_desktop_monitor(target_id)?;
+            let Some(mon) = self.resolve_desktop_monitor(target_id) else {
+                #[cfg(target_os = "linux")]
+                {
+                    static LAST_NO_MON_WARN_MS: AtomicU64 = AtomicU64::new(0);
+                    let prev = LAST_NO_MON_WARN_MS.load(Ordering::Relaxed);
+                    if now.saturating_sub(prev) >= 5_000
+                        && LAST_NO_MON_WARN_MS
+                            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        let prelogin = crate::linux_service::is_linux_prelogin_service_mode();
+                        let mons = desktop_host::list_monitors();
+                        let portal_active =
+                            crate::linux::pipewire_capture::is_portal_session_active();
+                        let helper_ok =
+                            crate::linux::helper_ipc::is_helper_connected_or_available();
+                        tracing::warn!(
+                            target_id,
+                            prelogin,
+                            monitor_count = mons.len(),
+                            portal_active,
+                            helper_ok,
+                            prefer_drm = desktop_host::is_linux_prefer_drm_capture(),
+                            "[video.linux] latest_rgba_frame skipped: resolve_desktop_monitor returned None"
+                        );
+                    }
+                }
+                return None;
+            };
             #[cfg(target_os = "macos")]
             {
                 if desktop_host::take_user_stopped_capture() {
@@ -7523,8 +7665,30 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             }
             #[cfg(target_os = "linux")]
             {
-                let _ = now;
                 if !desktop_host::is_screen_capture_granted_fast() {
+                    static LAST_PERM_WARN_MS: AtomicU64 = AtomicU64::new(0);
+                    let prev = LAST_PERM_WARN_MS.load(Ordering::Relaxed);
+                    if now.saturating_sub(prev) >= 5_000
+                        && LAST_PERM_WARN_MS
+                            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        let prelogin = crate::linux_service::is_linux_prelogin_service_mode();
+                        let mons = desktop_host::list_monitors();
+                        let portal_active =
+                            crate::linux::pipewire_capture::is_portal_session_active();
+                        let helper_ok =
+                            crate::linux::helper_ipc::is_helper_connected_or_available();
+                        tracing::warn!(
+                            target_id,
+                            prelogin,
+                            monitor_count = mons.len(),
+                            portal_active,
+                            helper_ok,
+                            prefer_drm = desktop_host::is_linux_prefer_drm_capture(),
+                            "[video.linux] latest_rgba_frame skipped: screen capture permission not granted"
+                        );
+                    }
                     return None;
                 }
                 self.ensure_desktop_display_capture_started(&mon, true);
@@ -14523,5 +14687,52 @@ mod tests {
         assert!(!can_persist_host_security(true, false, true, &traversal, &portable_dir));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn is_still_empty_for_gen_rejects_fast_reconnect() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-agent-host-gen-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let backend = LocalAgentHostBackend::new(
+            "host-gen-test".into(),
+            "Gen Host".into(),
+            "linux".into(),
+            dir.join("staging"),
+            None,
+        );
+        let gen0 = backend.controller_connect_gen.load(Ordering::Acquire);
+        assert!(backend.is_still_empty_for_gen(gen0));
+
+        // Simulate a new controller reconnecting before disconnect teardown finishes.
+        backend
+            .controller_connect_gen
+            .fetch_add(1, Ordering::AcqRel);
+        assert!(!backend.is_still_empty_for_gen(gen0));
+
+        let gen1 = backend.controller_connect_gen.load(Ordering::Acquire);
+        assert!(backend.is_still_empty_for_gen(gen1));
+
+        // Even on matching generation, a non-empty active_controllers list must block teardown.
+        backend
+            .active_controllers
+            .write()
+            .unwrap()
+            .push(ActiveControllerSessionView {
+                session_id: "sess-2".into(),
+                client_name: "Controller 2".into(),
+                client_platform: "linux".into(),
+                peer_addr: "127.0.0.1:0".into(),
+                is_relay: false,
+                is_lan: true,
+                connected_at_ms: 0,
+                last_activity_kind: "stream_view".into(),
+                last_activity_detail: None,
+                last_activity_at_ms: 0,
+            });
+        assert!(!backend.is_still_empty_for_gen(gen1));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

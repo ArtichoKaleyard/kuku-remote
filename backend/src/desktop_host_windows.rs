@@ -4138,8 +4138,14 @@ extern "system" fn topology_watch_wnd_proc(
         if prev_fp != 0 && prev_fp != cur_fp {
             on_win_display_topology_changed();
         }
+        if WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
+            spawn_auto_virtual_display_restore_debounced("devnodes_changed");
+        }
     } else if msg == WM_DISPLAYCHANGE || msg == WM_DPICHANGED {
         on_win_display_topology_changed();
+        if msg == WM_DISPLAYCHANGE && WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
+            spawn_auto_virtual_display_restore_debounced("display_change");
+        }
     } else if msg == WM_SETTINGCHANGE && wparam == SPI_SETWORKAREA {
         if let Some(mc) = WIN_MONITOR_CACHE.get()
             && let Ok(mut g) = mc.lock()
@@ -5721,6 +5727,34 @@ const fn should_keep_auto_virtual_display_active(
     }
 }
 
+fn spawn_auto_virtual_display_restore_debounced(reason: &'static str) {
+    static PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if cfg!(test) || !WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    if PENDING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("kuku-win-vdrestore-hp".into())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            PENDING.store(false, Ordering::Release);
+            if WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "video.virtual_display",
+                    &format!("checking auto virtual display restore on {reason}"),
+                );
+                restore_auto_virtual_display_if_active();
+                on_win_display_topology_changed();
+            }
+        });
+}
+
 pub fn restore_auto_virtual_display_if_active() {
     if cfg!(test) || !WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
         return;
@@ -5740,8 +5774,11 @@ pub fn restore_auto_virtual_display_if_active() {
 
     // Wait briefly on display wake for the physical monitor to finish hotplugging/reattaching so we
     // never leave Windows with 0 active displays when detaching the temporary virtual head.
+    // Also probe `QDC_ALL_PATHS` because USB-C DisplayPort monitors can reconnect as
+    // `target_available == 1` while keeping `DISPLAYCONFIG_PATH_ACTIVE == 0` under MttVDD topology.
     let mut restored_primary = false;
     let mut has_live_physical = false;
+    let mut has_connected_inactive_physical = false;
     for attempt in 0..4u8 {
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(150));
@@ -5766,17 +5803,24 @@ pub fn restore_auto_virtual_display_if_active() {
                 restored_primary = true;
                 break;
             }
+        } else {
+            has_connected_inactive_physical = has_connected_physical_ccd_target();
+            if has_connected_inactive_physical && attempt >= 1 {
+                break;
+            }
         }
     }
 
+    let has_physical_present = has_live_physical || has_connected_inactive_physical;
     // Keep the virtual display alive ONLY when:
     // 1. The host is truly headless (`prev_primary_opt.is_none()`) with headless mode enabled, OR
     // 2. A physical monitor existed (`prev_primary_opt.is_some()`) and a remote controller is
     //    still connected (`WIN_HAS_REMOTE_CONTROLLER`), so screen-off streaming stays active.
-    // Once all controllers disconnect on a host that had a physical monitor, tear down the
-    // temporary virtual display cleanly so DWM does not keep compositing an unused MttVDD head.
+    // Once all controllers disconnect on a host that had a physical monitor, OR any real physical
+    // target (active or inactive USB-C DP in CCD `QDC_ALL_PATHS`) returns, tear down the temporary
+    // virtual display cleanly.
     if should_keep_auto_virtual_display_active(
-        has_live_physical,
+        has_physical_present,
         prev_primary_opt.is_some(),
         super::is_headless_virtual_display_enabled(),
         WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire),
@@ -5792,9 +5836,24 @@ pub fn restore_auto_virtual_display_if_active() {
     }
     WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.store(false, Ordering::Release);
     WIN_SCREEN_OFF_BLACK_STREAK.store(0, Ordering::Release);
-    let _ = restored_primary;
     if let Some(virt_dev) = virt_dev_opt {
         let _ = detach_windows_virtual_output_by_name(&virt_dev);
+    }
+    let reengaged = reengage_windows_physical_displays_if_dark("auto_vd_restore");
+    if !restored_primary && reengaged {
+        if let Some(ref prev_primary) = prev_primary_opt {
+            restored_primary = set_windows_primary_display_device(prev_primary);
+        }
+        if !restored_primary {
+            let mons = enumerate_sorted_monitors_win32();
+            if let Some(phys_mon) = mons
+                .iter()
+                .find(|m| !m.is_virtual && !is_win_monitor_basic_display(m))
+                && let Some((_, phys_dev)) = resolve_win_monitor_device(phys_mon)
+            {
+                let _ = set_windows_primary_display_device(&phys_dev);
+            }
+        }
     }
     if let Some(dir) = WIN_USER_DATA_DIR.get() {
         let _ = std::fs::remove_file(dir.join(AUTO_VIRTUAL_DISPLAY_MARKER));
@@ -5803,7 +5862,9 @@ pub fn restore_auto_virtual_display_if_active() {
     kuku_proto::record_diag(
         kuku_proto::DiagLevel::Info,
         "video.virtual_display",
-        "restored physical display and detached temporary screen-off virtual display",
+        &format!(
+            "restored physical display and detached temporary screen-off virtual display (live_phys={has_live_physical}, ccd_inactive_phys={has_connected_inactive_physical}, reengaged={reengaged})"
+        ),
     );
 }
 
@@ -5923,6 +5984,7 @@ fn detach_windows_virtual_output_by_name(dev_name: &str) -> Result<(), String> {
         }
         std::thread::sleep(std::time::Duration::from_millis(120));
         invalidate_windows_vdd_cache();
+        let _ = reengage_windows_physical_displays_if_dark("vdd_detach");
         reset_win_capture_caches();
         return Ok(());
     }
@@ -6268,6 +6330,7 @@ pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
             prune_detached_state(&to_detach);
             std::thread::sleep(std::time::Duration::from_millis(120));
             invalidate_windows_vdd_cache();
+            let _ = reengage_windows_physical_displays_if_dark("vdd_detach");
             reset_win_capture_caches();
             return Ok(());
         }
@@ -6688,6 +6751,181 @@ struct WinCcdDeviceInfoHeader {
 struct WinCcdSourceDeviceName {
     header: WinCcdDeviceInfoHeader,
     view_gdi_device_name: [u16; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinCcdAdapterDeviceName {
+    header: WinCcdDeviceInfoHeader,
+    adapter_device_path: [u16; 128],
+}
+
+fn is_win_ccd_target_physical_connected(
+    output_technology: u32,
+    target_available: i32,
+    adapter_device_path: &str,
+) -> bool {
+    const DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST: u32 = 15;
+    const DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED: u32 = 16;
+    const DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL: u32 = 17;
+    const DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER: u32 = u32::MAX;
+
+    if target_available == 0 {
+        return false;
+    }
+    if matches!(
+        output_technology,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+            | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER
+    ) {
+        return false;
+    }
+    let low = adapter_device_path.to_ascii_lowercase();
+    if low.contains("root#")
+        || low.contains("swd#")
+        || low.contains("mttvdd")
+        || low.contains("vdd")
+        || low.contains("idd")
+        || low.contains("parsec")
+        || low.contains("sudovda")
+        || low.contains("uuvdd")
+        || low.contains("basicdisplay")
+        || low.contains("rdp")
+        || low.contains("virtual")
+    {
+        return false;
+    }
+    true
+}
+
+fn has_connected_physical_ccd_target() -> bool {
+    const QDC_ALL_PATHS: u32 = 0x0000_0001;
+    const DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME: i32 = 4;
+
+    unsafe {
+        let mut num_paths = 0u32;
+        let mut num_modes = 0u32;
+        if GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &mut num_paths, &mut num_modes) != 0
+            || num_paths == 0
+        {
+            return false;
+        }
+        let mut paths = vec![WinCcdPathInfo::default(); num_paths as usize];
+        let mut modes = vec![WinCcdModeInfo::default(); num_modes as usize];
+        if QueryDisplayConfig(
+            QDC_ALL_PATHS,
+            &mut num_paths,
+            paths.as_mut_ptr().cast(),
+            &mut num_modes,
+            modes.as_mut_ptr().cast(),
+            ptr::null_mut(),
+        ) != 0
+        {
+            return false;
+        }
+        paths.truncate(num_paths as usize);
+        for p in &paths {
+            if p.target_info.target_available == 0 {
+                continue;
+            }
+            let mut adapter_name = WinCcdAdapterDeviceName {
+                header: WinCcdDeviceInfoHeader {
+                    info_type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+                    size: size_of::<WinCcdAdapterDeviceName>() as u32,
+                    adapter_low: p.target_info.adapter_low,
+                    adapter_high: p.target_info.adapter_high,
+                    id: 0,
+                },
+                adapter_device_path: [0u16; 128],
+            };
+            let adapter_path = if DisplayConfigGetDeviceInfo(
+                (&mut adapter_name as *mut WinCcdAdapterDeviceName).cast(),
+            ) == 0
+            {
+                let len = adapter_name
+                    .adapter_device_path
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(adapter_name.adapter_device_path.len());
+                String::from_utf16_lossy(&adapter_name.adapter_device_path[..len])
+            } else {
+                String::new()
+            };
+            if is_win_ccd_target_physical_connected(
+                p.target_info.output_technology,
+                p.target_info.target_available,
+                &adapter_path,
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn reengage_windows_physical_displays_if_dark(reason: &str) -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    let has_active_phys = enumerate_sorted_monitors_win32()
+        .iter()
+        .any(|m| !m.is_virtual && !is_win_monitor_basic_display(m));
+    if has_active_phys {
+        return false;
+    }
+    if !has_connected_physical_ccd_target() {
+        return false;
+    }
+    const SDC_TOPOLOGY_INTERNAL: u32 = 0x0000_0001;
+    const SDC_TOPOLOGY_EXTEND: u32 = 0x0000_0004;
+    const SDC_TOPOLOGY_EXTERNAL: u32 = 0x0000_0008;
+    const SDC_APPLY: u32 = 0x0000_0080;
+    const SDC_ALLOW_CHANGES: u32 = 0x0000_0400;
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+
+    let mut recovered = false;
+    for topo in [
+        SDC_TOPOLOGY_EXTEND,
+        SDC_TOPOLOGY_EXTERNAL,
+        SDC_TOPOLOGY_INTERNAL,
+    ] {
+        unsafe {
+            let _ = SetDisplayConfig(
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+                SDC_APPLY | topo | SDC_ALLOW_CHANGES,
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        if enumerate_sorted_monitors_win32()
+            .iter()
+            .any(|m| !m.is_virtual && !is_win_monitor_basic_display(m))
+        {
+            recovered = true;
+            break;
+        }
+    }
+    unsafe {
+        let _ = SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+    }
+    wake_sleeping_windows_display();
+    kuku_proto::record_diag(
+        if recovered {
+            kuku_proto::DiagLevel::Info
+        } else {
+            kuku_proto::DiagLevel::Warn
+        },
+        "video.virtual_display",
+        &format!(
+            "re-engaged inactive Windows physical CCD display output (reason={reason}, recovered={recovered})"
+        ),
+    );
+    recovered
 }
 
 #[repr(C)]
@@ -20511,6 +20749,51 @@ mod win_unit_tests {
         // Physical monitor came back online: always tear down temporary auto-VDD
         assert!(!should_keep_auto_virtual_display_active(true, true, true, true));
         assert!(!should_keep_auto_virtual_display_active(true, false, true, true));
+    }
+
+    #[test]
+    fn win_ccd_physical_target_classifier_accepts_gpu_dp_and_rejects_virtual_outputs() {
+        // Real PCI GPU DisplayPort / HDMI / embedded DP outputs
+        assert!(is_win_ccd_target_physical_connected(
+            10, // DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL
+            1,
+            r"\\?\PCI#VEN_10DE&DEV_2684&SUBSYS_000010DE&REV_A1#4&1234&0&0008#{5b45201d-f2f2-4f3b-85bb-30ff1f953599}"
+        ));
+        assert!(is_win_ccd_target_physical_connected(
+            5, // HDMI
+            1,
+            r"\\?\PCI#VEN_8086&DEV_A780#3&11583659&0&10"
+        ));
+        assert!(is_win_ccd_target_physical_connected(
+            11, // DISPLAYPORT_EMBEDDED
+            1,
+            r"\\?\PCI#VEN_1002&DEV_15BF#4&abcd&0&0041"
+        ));
+        // Unavailable target must be rejected
+        assert!(!is_win_ccd_target_physical_connected(
+            10,
+            0,
+            r"\\?\PCI#VEN_10DE&DEV_2684"
+        ));
+        // Virtual / Miracast / indirect / other technologies must be rejected
+        for tech in [15u32, 16, 17, u32::MAX] {
+            assert!(!is_win_ccd_target_physical_connected(
+                tech,
+                1,
+                r"\\?\PCI#VEN_10DE&DEV_2684"
+            ));
+        }
+        // Software / virtual / ROOT / SWD adapters must be rejected even with DP technology code
+        for adapter in [
+            r"\\?\ROOT#DISPLAY#0000",
+            r"\\?\SWD#DRIVERENUM#MttVDD",
+            r"\\?\PCI#FAKE_PARSEC_ADAPTER",
+            r"Microsoft Basic Display Driver",
+            r"\\?\ROOT#SUDOVDA#0000",
+            r"\\?\ROOT#RDP_VDD#0000",
+        ] {
+            assert!(!is_win_ccd_target_physical_connected(10, 1, adapter));
+        }
     }
 
     #[test]

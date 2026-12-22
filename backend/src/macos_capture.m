@@ -7191,6 +7191,41 @@ void kuku_macos_install_power_sleep_observer(
     }
 }
 
+static void (*sOnDisplayReconfig)(uint32_t display_id, uint32_t flags) = NULL;
+
+static void kuku_macos_display_reconfig_cb(
+    CGDirectDisplayID display,
+    CGDisplayChangeSummaryFlags flags,
+    void *userInfo
+) {
+    (void)userInfo;
+    // Ignore pre-commit notification (`kCGDisplayBeginConfigurationFlag`); only react after
+    // WindowServer has committed the new display topology, and dispatch off the CG callback
+    // queue because CoreGraphics forbids re-entering display config inside the callback.
+    if ((flags & kCGDisplayBeginConfigurationFlag) != 0) {
+        return;
+    }
+    void (*cb)(uint32_t, uint32_t) = sOnDisplayReconfig;
+    if (cb == NULL) {
+        return;
+    }
+    uint32_t did = (uint32_t)display;
+    uint32_t fl = (uint32_t)flags;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        cb(did, fl);
+    });
+}
+
+void kuku_macos_install_display_reconfig_observer(
+    void (*on_reconfig)(uint32_t display_id, uint32_t flags)
+) {
+    static dispatch_once_t sReconfigOnce;
+    sOnDisplayReconfig = on_reconfig;
+    dispatch_once(&sReconfigOnce, ^{
+        (void)CGDisplayRegisterReconfigurationCallback(kuku_macos_display_reconfig_cb, NULL);
+    });
+}
+
 @interface KukuPrivacyCurtainWindow : NSWindow
 @property (nonatomic, assign) uint32_t targetDisplayId;
 @property (nonatomic, weak) NSTextField *hintLabel;

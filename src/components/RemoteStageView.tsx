@@ -7469,9 +7469,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                       : "translate(-50%, -50%)",
                                 }
                               : {
-                                  right: isLandscapeStage
-                                    ? "calc(96px + max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)))"
-                                    : 12,
+                                  right: isLandscapeStage ? 54 : 8,
                                   bottom: isLandscapeStage ? 22 : 148,
                                   transform:
                                     draggingMouseBtn === "middle" ? "scale(1.05)" : undefined,

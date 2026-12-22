@@ -1777,6 +1777,7 @@ export default function App() {
   const lastLocalNicHashRef = useRef<number>(0);
   const silentUpgradeInFlightRef = useRef<boolean>(false);
   const pendingNicUpgradeRef = useRef<boolean>(false);
+  const pendingResumeProbeRef = useRef<boolean>(false);
   const [silentUpgradeEpoch, setSilentUpgradeEpoch] = useState<number>(0);
   const stageReconnectingBusyRef = useRef<boolean>(false);
   const stageReconnectPendingRerunRef = useRef<boolean>(false);
@@ -3935,13 +3936,18 @@ export default function App() {
           prev.target;
         if (
           fresh.host_name === prev.host.host_name &&
+          fresh.addr === prev.host.addr &&
+          fresh.transport_kind === prev.host.transport_kind &&
+          fresh.is_lan === prev.host.is_lan &&
+          fresh.direct_network === prev.host.direct_network &&
+          fresh.connected === prev.host.connected &&
           isSameJsonArray(fresh.targets, prev.host.targets) &&
           matchedTarget.id === prev.target.id
         ) {
           return prev;
         }
         return {
-          host: { ...prev.host, host_name: fresh.host_name, targets: fresh.targets },
+          host: { ...fresh },
           target: matchedTarget,
         };
       });
@@ -5473,18 +5479,7 @@ export default function App() {
     const timer = window.setInterval(() => syncCloud(true), 5000);
     const onCloudFocus = () => syncCloud(false);
     const onCloudVisibility = () => {
-      if (document.visibilityState === "hidden") {
-        if (hiddenSinceRef.current === null) {
-          hiddenSinceRef.current = Date.now();
-        }
-        return;
-      }
       if (document.visibilityState === "visible") {
-        const hiddenSince = hiddenSinceRef.current;
-        hiddenSinceRef.current = null;
-        if (hiddenSince !== null && Date.now() - hiddenSince >= 12_000) {
-          void remoteApi.wakeCloudSignal().catch(() => {});
-        }
         syncCloud(false);
       }
     };
@@ -5823,7 +5818,9 @@ export default function App() {
   bookmarksLatestRef.current = bookmarks;
   const stageContextActiveRef = useRef(stageContextActive);
   stageContextActiveRef.current = stageContextActive;
-  const triggerSilentDirectUpgradeRef = useRef<((nicChanged: boolean) => void) | null>(null);
+  const triggerSilentDirectUpgradeRef = useRef<
+    ((nicChanged: boolean, forceResumeProbe?: boolean) => Promise<boolean>) | null
+  >(null);
   const handleSelectStageTargetRef = useRef<
     ((host: ConnectedHostView, target: RemoteTargetSummary) => void) | null
   >(null);
@@ -6604,6 +6601,42 @@ export default function App() {
   activeHostIdRef.current = activeHostId;
   const activeTargetIdRef = useRef<string | null>(activeTargetId);
   activeTargetIdRef.current = activeTargetId;
+
+  // Wake cloud signal and trigger a foreground P2P resume probe in ALL window kinds (including
+  // standalone/separate desktop stage windows) after returning from >= 3s hidden.
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVisibilityResume = () => {
+      if (document.visibilityState === "hidden") {
+        if (hiddenSinceRef.current === null) {
+          hiddenSinceRef.current = Date.now();
+        }
+        return;
+      }
+      if (document.visibilityState === "visible") {
+        const hiddenSince = hiddenSinceRef.current;
+        hiddenSinceRef.current = null;
+        if (hiddenSince !== null && Date.now() - hiddenSince >= 3_000) {
+          void remoteApi.wakeCloudSignal().catch(() => {});
+          const curHostId = activeHostIdRef.current;
+          const forceRelay = Boolean(curHostId && isForceRelayEnforcedForHost(curHostId));
+          if (forceRelay) {
+            pendingResumeProbeRef.current = false;
+          } else if (
+            stageContextActiveRef.current &&
+            liveTransportKindRef.current !== "direct_p2p"
+          ) {
+            pendingResumeProbeRef.current = true;
+            setSilentUpgradeEpoch((n) => n + 1);
+          }
+        }
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityResume);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityResume);
+    };
+  }, [isForceRelayEnforcedForHost]);
 
   useEffect(() => {
     let active = true;
@@ -15046,35 +15079,45 @@ export default function App() {
   );
 
   const triggerSilentDirectUpgrade = useCallback(
-    (nicChanged: boolean): Promise<void> => {
+    (nicChanged: boolean, forceResumeProbe = false): Promise<boolean> => {
       if (!activeHostId || !activeHostConnected || stageReconnectingBusyRef.current) {
-        return Promise.resolve();
+        return Promise.resolve(false);
       }
       const forceSafeRelay = isForceRelayEnforcedForHost(activeHostId);
       if (forceSafeRelay) {
-        return Promise.resolve();
+        pendingResumeProbeRef.current = false;
+        return Promise.resolve(false);
       }
       if (!nicChanged && isZeroFrameRelayFailoverActive(activeHostId)) {
-        return Promise.resolve();
+        return Promise.resolve(false);
       }
       if (!nicChanged && liveTransportKindRef.current === "direct_p2p") {
-        return Promise.resolve();
+        pendingResumeProbeRef.current = false;
+        return Promise.resolve(false);
       }
       if (!nicChanged && typeof document !== "undefined" && document.hidden) {
-        return Promise.resolve();
+        return Promise.resolve(false);
       }
       if (silentUpgradeInFlightRef.current) {
         if (nicChanged) {
           pendingNicUpgradeRef.current = true;
         }
-        return Promise.resolve();
+        return Promise.resolve(false);
       }
+      const effectiveResumeProbe = forceResumeProbe || pendingResumeProbeRef.current;
       silentUpgradeInFlightRef.current = true;
       pendingNicUpgradeRef.current = false;
+      pendingResumeProbeRef.current = false;
       const savedPin =
         (activeHostAddr ? savedAddrPinsRef.current.get(activeHostAddr) : undefined) ?? null;
       return remoteApi
-        .trySilentUpgradeConnection(activeHostId, savedPin, forceSafeRelay, nicChanged)
+        .trySilentUpgradeConnection(
+          activeHostId,
+          savedPin,
+          forceSafeRelay,
+          nicChanged,
+          effectiveResumeProbe
+        )
         .then((upgraded) => {
           if (upgraded && upgraded.connected) {
             const prevKind = liveTransportKindRef.current;
@@ -15097,8 +15140,9 @@ export default function App() {
             void refreshHosts();
             setStreamReconnectNonce((n) => n + 1);
           }
+          return true;
         })
-        .catch(() => {})
+        .catch(() => true)
         .finally(() => {
           silentUpgradeInFlightRef.current = false;
           if (pendingNicUpgradeRef.current) {
@@ -15123,6 +15167,9 @@ export default function App() {
   // Skips polling entirely when `transportKind === "direct_p2p"` or when Force-Relay is active (global or per-device),
   // and resets immediately when `local_nic_hash` changes.
   useEffect(() => {
+    if (activeHostForceRelay || (activeHostId && isForceRelayEnforcedForHost(activeHostId))) {
+      pendingResumeProbeRef.current = false;
+    }
     if (
       !stageContextActive ||
       !(windowDocVisible || inSystemPip) ||
@@ -15147,27 +15194,58 @@ export default function App() {
     let timer = 0;
     let step = 0;
 
-    const scheduleNext = () => {
+    const scheduleNext = (overrideWaitMs?: number) => {
       if (
         cancelled ||
         liveTransportKindRef.current === "direct_p2p" ||
-        isForceRelayEnforcedForHost(activeHostId)
+        isForceRelayEnforcedForHost(activeHostId) ||
+        (typeof document !== "undefined" && document.hidden && !inSystemPip)
       ) {
         return;
       }
+      const isResumeProbe = pendingResumeProbeRef.current && step === 0;
       const waitMs =
-        SILENT_UPGRADE_BACKOFF_MS[Math.min(step, SILENT_UPGRADE_BACKOFF_MS.length - 1)];
-      step += 1;
+        overrideWaitMs ??
+        (isResumeProbe
+          ? 3_000
+          : SILENT_UPGRADE_BACKOFF_MS[Math.min(step, SILENT_UPGRADE_BACKOFF_MS.length - 1)]);
       timer = window.setTimeout(() => {
         if (
           cancelled ||
           liveTransportKindRef.current === "direct_p2p" ||
-          isForceRelayEnforcedForHost(activeHostId)
+          isForceRelayEnforcedForHost(activeHostId) ||
+          (typeof document !== "undefined" && document.hidden && !inSystemPip)
         ) {
           return;
         }
-        void triggerSilentDirectUpgrade(false).finally(() => {
-          scheduleNext();
+        const forceResume = pendingResumeProbeRef.current;
+        void triggerSilentDirectUpgrade(false, forceResume).then((attempted) => {
+          if (cancelled) return;
+          if (
+            liveTransportKindRef.current === "direct_p2p" ||
+            isForceRelayEnforcedForHost(activeHostId) ||
+            (typeof document !== "undefined" && document.hidden && !inSystemPip)
+          ) {
+            return;
+          }
+          if (attempted) {
+            step += 1;
+            scheduleNext();
+            return;
+          }
+          if (stageReconnectingBusyRef.current || silentUpgradeInFlightRef.current) {
+            scheduleNext(3_000);
+            return;
+          }
+          if (isZeroFrameRelayFailoverActive(activeHostId)) {
+            scheduleNext(
+              Math.max(
+                SILENT_UPGRADE_BACKOFF_MS[Math.min(step, SILENT_UPGRADE_BACKOFF_MS.length - 1)],
+                15_000
+              )
+            );
+            return;
+          }
         });
       }, waitMs);
     };
@@ -22688,6 +22766,8 @@ export default function App() {
           isSignedIn={Boolean(account?.signed_in)}
           onShowToast={showToast}
           hasActiveRemoteSession={hosts.some((h) => h.connected)}
+          connectedHosts={hosts.filter((h) => h.connected)}
+          activeHostId={selectedHostId}
         />
       </PanelErrorBoundary>
 
