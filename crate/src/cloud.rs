@@ -3823,6 +3823,7 @@ pub fn reset_network_transports() {
         }
     }
     invalidate_punch_hole_cooldown_cache();
+    clear_recent_direct_p2p_peers();
     crate::portmap::invalidate_portmap_cache();
     crate::preflight::invalidate_udp_preflight_cache();
 }
@@ -7195,6 +7196,202 @@ fn invalidate_punch_hole_cooldown_cache() {
     }
 }
 
+const RECENT_DIRECT_P2P_TTL: Duration = Duration::from_secs(600);
+const RECENT_DIRECT_P2P_MAX_ENTRIES: usize = 128;
+
+#[derive(Clone, Debug)]
+struct RecentDirectP2pEntry {
+    winning_addr: String,
+    nic_fp: u64,
+    won_at: Instant,
+}
+
+#[derive(Default)]
+struct RecentDirectP2pTable {
+    entries: HashMap<String, RecentDirectP2pEntry>,
+}
+
+fn validate_recent_direct_p2p_addr(raw: &str) -> Option<String> {
+    let normalized = normalize_pinned_direct_addr(raw, kuku_proto::DEFAULT_KRP_PORT)?;
+    let stripped = normalized.strip_prefix("udp://").unwrap_or(&normalized);
+    if let Ok(sa) = stripped.parse::<std::net::SocketAddr>() {
+        let is_link_local = match sa.ip() {
+            std::net::IpAddr::V4(v4) => v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+        };
+        if sa.port() == 0
+            || sa.ip().is_unspecified()
+            || sa.ip().is_multicast()
+            || sa.ip().is_loopback()
+            || is_link_local
+        {
+            return None;
+        }
+        return Some(normalized);
+    }
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let raw_body = if lower.starts_with("udp://") || lower.starts_with("tcp://") {
+        &trimmed[6..]
+    } else {
+        trimmed
+    };
+    if !raw_body.contains(':') {
+        return None;
+    }
+    Some(normalized)
+}
+
+impl RecentDirectP2pTable {
+    fn record(&mut self, target_device_id: &str, winning_addr: &str, nic_fp: u64, now: Instant) {
+        let key = target_device_id.trim();
+        if key.is_empty() {
+            return;
+        }
+        let Some(addr) = validate_recent_direct_p2p_addr(winning_addr) else {
+            return;
+        };
+        if self.entries.len() >= RECENT_DIRECT_P2P_MAX_ENTRIES && !self.entries.contains_key(key) {
+            self.entries
+                .retain(|_, e| now.saturating_duration_since(e.won_at) < RECENT_DIRECT_P2P_TTL);
+            if self.entries.len() >= RECENT_DIRECT_P2P_MAX_ENTRIES
+                && let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, e)| e.won_at)
+                    .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(
+            key.to_owned(),
+            RecentDirectP2pEntry {
+                winning_addr: addr,
+                nic_fp,
+                won_at: now,
+            },
+        );
+    }
+
+    fn lookup(&self, target_device_id: &str, nic_fp: u64, now: Instant) -> Option<String> {
+        let key = target_device_id.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let entry = self.entries.get(key)?;
+        if entry.nic_fp == nic_fp
+            && now.saturating_duration_since(entry.won_at) < RECENT_DIRECT_P2P_TTL
+        {
+            Some(entry.winning_addr.clone())
+        } else {
+            None
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+static RECENT_DIRECT_P2P_PEERS: OnceLock<std::sync::Mutex<RecentDirectP2pTable>> = OnceLock::new();
+
+fn record_recent_direct_p2p_peer(
+    target_device_id: &str,
+    winning_addr: &str,
+    nic_fp: u64,
+    now: Instant,
+) {
+    let lock =
+        RECENT_DIRECT_P2P_PEERS.get_or_init(|| std::sync::Mutex::new(RecentDirectP2pTable::default()));
+    if let Ok(mut g) = lock.lock() {
+        g.record(target_device_id, winning_addr, nic_fp, now);
+    }
+}
+
+fn lookup_recent_direct_p2p_peer(
+    target_device_id: &str,
+    nic_fp: u64,
+    now: Instant,
+) -> Option<String> {
+    let lock = RECENT_DIRECT_P2P_PEERS.get()?;
+    let g = lock.lock().ok()?;
+    g.lookup(target_device_id, nic_fp, now)
+}
+
+fn clear_recent_direct_p2p_peers() {
+    if let Some(lock) = RECENT_DIRECT_P2P_PEERS.get()
+        && let Ok(mut g) = lock.lock()
+    {
+        g.clear();
+    }
+}
+
+fn remove_recent_direct_p2p_peer(target_device_id: &str) {
+    let key = target_device_id.trim();
+    if key.is_empty() {
+        return;
+    }
+    if let Some(lock) = RECENT_DIRECT_P2P_PEERS.get()
+        && let Ok(mut g) = lock.lock()
+    {
+        g.entries.remove(key);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AdaptiveP2pTimingInput {
+    is_same_lan: bool,
+    has_lan_only_direct: bool,
+    has_local_lan_nic: bool,
+    has_ipv6_or_cgnat_candidate: bool,
+    has_any_direct_cands: bool,
+    udp_punch_ok: bool,
+    has_signal_channel: bool,
+    recent_p2p_same_nic: bool,
+    punch_ready_arrived: bool,
+    lan_head_start_ms: u64,
+    ipv6_head_start_ms: u64,
+    wan_ipv4_head_start_ms: u64,
+    relay_p2p_tiebreak_ms: u64,
+}
+
+fn compute_adaptive_p2p_head_start_ms(input: AdaptiveP2pTimingInput) -> u64 {
+    let base = if input.is_same_lan {
+        input.lan_head_start_ms.clamp(450, 600)
+    } else if input.has_lan_only_direct && input.has_local_lan_nic {
+        input.lan_head_start_ms.clamp(320, 550)
+    } else if input.has_ipv6_or_cgnat_candidate {
+        input.ipv6_head_start_ms.clamp(320, 550)
+    } else if input.has_any_direct_cands || (input.udp_punch_ok && input.has_signal_channel) {
+        input.wan_ipv4_head_start_ms.clamp(340, 550)
+    } else {
+        80
+    };
+    if input.recent_p2p_same_nic {
+        base.max(650)
+    } else {
+        base
+    }
+}
+
+fn compute_adaptive_relay_tiebreak_ms(input: AdaptiveP2pTimingInput) -> u64 {
+    let base = if input.is_same_lan {
+        input.relay_p2p_tiebreak_ms.clamp(160, 220)
+    } else if input.udp_punch_ok && input.has_signal_channel {
+        input.relay_p2p_tiebreak_ms.clamp(80, 120)
+    } else {
+        input.relay_p2p_tiebreak_ms.min(120)
+    };
+    if input.recent_p2p_same_nic && input.punch_ready_arrived {
+        base.max(550)
+    } else if input.punch_ready_arrived {
+        base.max(450)
+    } else {
+        base
+    }
+}
+
 #[cfg(feature = "cloud")]
 fn parse_content_range_total(hdr: &str) -> Option<u64> {
     let total_part = hdr.trim().split('/').nth(1)?.trim();
@@ -10008,7 +10205,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
         local_has_ipv6,
         initial_direct,
         lan_only_direct,
-        wan_direct,
+        mut wan_direct,
         has_same_subnet_v4,
         has_routed_campus_v4,
     } = partition_smart_connect_direct_candidates(
@@ -10023,18 +10220,30 @@ async fn smart_connect_mesh_node_internal_unboxed(
         net_prof.enable_udp_hole_punch,
         udp_punch_ok,
     );
+    let local_nic_fp = crate::discovery::compute_local_nic_fingerprint(&my_local_addrs);
+    let recent_direct_p2p_addr =
+        lookup_recent_direct_p2p_peer(&node.device_id, local_nic_fp, Instant::now());
+    let recent_p2p_same_nic = recent_direct_p2p_addr.is_some();
+    if let Some(ref recent_addr) = recent_direct_p2p_addr
+        && !wan_direct
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(recent_addr))
+    {
+        wan_direct.insert(0, recent_addr.clone());
+    }
     let lan_cands_count = lan_only_direct.len();
     let wan_cands_count = wan_direct.len();
     kuku_proto::record_diag(
         kuku_proto::DiagLevel::Info,
         "net.connect",
         &format!(
-            "smart_connect start target={} locality={:?} same_lan={} lan_cands={} wan_cands={} my_lan={:?}",
+            "smart_connect start target={} locality={:?} same_lan={} lan_cands={} wan_cands={} recent_p2p={} my_lan={:?}",
             node.device_id,
             locality,
             same_lan_subnet || has_same_subnet_v4,
             lan_cands_count,
             wan_cands_count,
+            recent_p2p_same_nic,
             my_local_addrs
         ),
     );
@@ -11663,6 +11872,14 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 p2p_diag_guard.emit("direct_p2p", None);
                 let (client, kind) =
                     finish_probe_stage_for_mode(stage_guard, kind, direct_only).await?;
+                if kind == TransportPathKind::DirectP2p {
+                    record_recent_direct_p2p_peer(
+                        &node.device_id,
+                        &client.addr,
+                        local_nic_fp,
+                        Instant::now(),
+                    );
+                }
                 if matches!(locality, PeerLanLocality::DifferentWan) {
                     client.set_peer_different_wan(true);
                 }
@@ -11677,28 +11894,27 @@ async fn smart_connect_mesh_node_internal_unboxed(
 
     // Fast 3-Tier `LAN -> P2P -> Relay` Escalation Policy (`docs/33` §4):
     // Give LAN / P2P a tight, realistic head-start (450ms LAN, 550ms WAN/IPv6) so P2P still wins
-    // healthy direct networks while Relay connects in <600ms instead of stalling 1,800ms!
+    // healthy direct networks while Relay connects in <600ms on genuinely firewalled hosts.
+    // On mobile resume reconnects with a recent same-NIC P2P win or live `PunchHoleReady`, extend
+    // the grace window so active hole-punching is not aborted milliseconds before completing.
     let is_same_lan = same_lan_subnet || has_same_subnet_v4;
-    let p2p_exclusive_ms = if is_same_lan {
-        (net_prof.lan_head_start_ms as u64).clamp(450, 600)
-    } else if has_lan_only_direct {
-        (net_prof.lan_head_start_ms as u64).clamp(320, 550)
-    } else if has_ipv6_or_cgnat_candidate {
-        (net_prof.ipv6_head_start_ms as u64).clamp(320, 550)
-    } else if has_any_direct_cands || (udp_punch_ok && (has_cloud_token || preferred_self_hosted.is_some())) {
-        (net_prof.wan_ipv4_head_start_ms as u64).clamp(340, 550)
-    } else {
-        80
+    let adaptive_timing_input = AdaptiveP2pTimingInput {
+        is_same_lan,
+        has_lan_only_direct,
+        has_local_lan_nic,
+        has_ipv6_or_cgnat_candidate,
+        has_any_direct_cands,
+        udp_punch_ok,
+        has_signal_channel: has_cloud_token || preferred_self_hosted.is_some(),
+        recent_p2p_same_nic,
+        punch_ready_arrived: false,
+        lan_head_start_ms: net_prof.lan_head_start_ms as u64,
+        ipv6_head_start_ms: net_prof.ipv6_head_start_ms as u64,
+        wan_ipv4_head_start_ms: net_prof.wan_ipv4_head_start_ms as u64,
+        relay_p2p_tiebreak_ms: net_prof.relay_p2p_tiebreak_ms as u64,
     };
+    let p2p_exclusive_ms = compute_adaptive_p2p_head_start_ms(adaptive_timing_input);
     let head_start = Duration::from_millis(p2p_exclusive_ms);
-    let relay_tiebreak_ms = if is_same_lan {
-        (net_prof.relay_p2p_tiebreak_ms as u64).clamp(160, 220)
-    } else if udp_punch_ok && (has_cloud_token || preferred_self_hosted.is_some()) {
-        (net_prof.relay_p2p_tiebreak_ms as u64).clamp(80, 120)
-    } else {
-        (net_prof.relay_p2p_tiebreak_ms as u64).min(120)
-    };
-    let relay_tiebreak = Duration::from_millis(relay_tiebreak_ms);
 
     let (winning_stage, winning_kind) = {
         let mut direct_p2p_fut = Box::pin(direct_p2p_fut);
@@ -11744,6 +11960,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
             winner
         } else if p2p_exhausted {
             drop(direct_p2p_fut);
+            remove_recent_direct_p2p_peer(&node.device_id);
             p2p_diag_guard.emit("relay_p2p_exhausted", None);
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Info,
@@ -11866,8 +12083,18 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     match res {
                         Ok((relay_stage, relay_kind)) => {
                             // Dual-negotiate tie-breaker: when WAN Relay finishes just ahead of an in-flight
-                            // direct P2P / hole-punch handshake, give P2P a bounded grace window (`relay_tiebreak`,
-                            // 120ms default) to win zero-relay bandwidth & lower RTT cleanly.
+                            // direct P2P / hole-punch handshake, give P2P a bounded grace window (120ms default,
+                            // >=450ms when live `PunchHoleReady` arrived, >=550ms on recent same-NIC P2P win).
+                            let punch_ready_arrived = p2p_diag_stats
+                                .punch_ready_cands
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                                > 0;
+                            let relay_tiebreak = Duration::from_millis(
+                                compute_adaptive_relay_tiebreak_ms(AdaptiveP2pTimingInput {
+                                    punch_ready_arrived,
+                                    ..adaptive_timing_input
+                                }),
+                            );
                             if !relay_tiebreak.is_zero()
                                 && let Ok(Ok((p2p_stage, p2p_kind))) =
                                     tokio::time::timeout(relay_tiebreak, &mut direct_p2p_fut).await
@@ -11888,6 +12115,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                 (p2p_stage, p2p_kind)
                             } else {
                                 drop(direct_p2p_fut);
+                                remove_recent_direct_p2p_peer(&node.device_id);
                                 p2p_diag_guard.emit("relay_timeout", Some("p2p_not_won_before_relay"));
                                 if same_lan_subnet {
                                     kuku_proto::record_diag(
@@ -11950,6 +12178,14 @@ async fn smart_connect_mesh_node_internal_unboxed(
 
     let (client, kind) =
         finish_probe_stage_for_mode(winning_stage, winning_kind, direct_only).await?;
+    if kind == TransportPathKind::DirectP2p {
+        record_recent_direct_p2p_peer(
+            &node.device_id,
+            &client.addr,
+            local_nic_fp,
+            Instant::now(),
+        );
+    }
     if matches!(locality, PeerLanLocality::DifferentWan) {
         client.set_peer_different_wan(true);
     }
@@ -17612,5 +17848,152 @@ mod tests {
         assert_eq!(results[1].addr, "relay://invalid");
         assert!(!results[1].reachable);
         assert_eq!(results[1].error.as_deref(), Some("invalid_addr"));
+    }
+
+    #[test]
+    fn recent_direct_p2p_peers_cache_validates_nic_ttl_and_clear() {
+        let mut table = RecentDirectP2pTable::default();
+        let t0 = Instant::now();
+        let fp_wifi =
+            crate::discovery::compute_local_nic_fingerprint(&["192.168.1.10:0".to_owned()]);
+        let fp_cell =
+            crate::discovery::compute_local_nic_fingerprint(&["10.148.22.9:0".to_owned()]);
+
+        // Reject relay URLs, empty strings, unspecified IPs, and portless hostnames
+        for bad in [
+            "",
+            "wss://relay.kukuvm.com/v1/relay/abc",
+            "ws://127.0.0.1:8080/v1/self-relay/room",
+            "relay://node-1",
+            "peer:123456789",
+            "https://host/v1/self-relay/room",
+            "0.0.0.0:17582",
+            "bare-host-no-port",
+        ] {
+            table.record("dev-bad", bad, fp_wifi, t0);
+            assert_eq!(table.lookup("dev-bad", fp_wifi, t0), None, "must reject {bad}");
+        }
+
+        // Valid direct WAN UDP endpoint hits on same NIC within TTL
+        table.record("dev-a", "udp://203.0.113.10:45678", fp_wifi, t0);
+        assert_eq!(
+            table.lookup("dev-a", fp_wifi, t0 + Duration::from_secs(300)),
+            Some("udp://203.0.113.10:45678".to_owned())
+        );
+
+        // NIC mismatch returns None
+        assert_eq!(table.lookup("dev-a", fp_cell, t0 + Duration::from_secs(1)), None);
+
+        // TTL expiration returns None
+        assert_eq!(
+            table.lookup("dev-a", fp_wifi, t0 + RECENT_DIRECT_P2P_TTL),
+            None
+        );
+
+        // Bounding eviction drops expired / oldest when exceeding max entries
+        for i in 0..(RECENT_DIRECT_P2P_MAX_ENTRIES + 5) {
+            table.record(
+                &format!("dev-cap-{i}"),
+                &format!("udp://203.0.113.10:{}", 20000 + i),
+                fp_wifi,
+                t0 + Duration::from_millis(i as u64),
+            );
+        }
+        assert!(table.entries.len() <= RECENT_DIRECT_P2P_MAX_ENTRIES);
+        assert_eq!(table.lookup("dev-a", fp_wifi, t0 + Duration::from_secs(20)), None);
+
+        // Clear removes everything
+        table.clear();
+        assert!(table.entries.is_empty());
+
+        // Global helper smoke check
+        let unique_id = format!("dev-global-recent-{}", rand::random::<u64>());
+        record_recent_direct_p2p_peer(&unique_id, "udp://203.0.113.11:45679", fp_wifi, t0);
+        assert_eq!(
+            lookup_recent_direct_p2p_peer(&unique_id, fp_wifi, t0),
+            Some("udp://203.0.113.11:45679".to_owned())
+        );
+        clear_recent_direct_p2p_peers();
+        assert_eq!(lookup_recent_direct_p2p_peer(&unique_id, fp_wifi, t0), None);
+    }
+
+    #[test]
+    fn adaptive_p2p_timing_preserves_fast_relay_and_protects_resume_punch() {
+        let base = AdaptiveP2pTimingInput {
+            is_same_lan: false,
+            has_lan_only_direct: false,
+            has_local_lan_nic: false,
+            has_ipv6_or_cgnat_candidate: false,
+            has_any_direct_cands: false,
+            udp_punch_ok: true,
+            has_signal_channel: true,
+            recent_p2p_same_nic: false,
+            punch_ready_arrived: false,
+            lan_head_start_ms: 450,
+            ipv6_head_start_ms: 450,
+            wan_ipv4_head_start_ms: 450,
+            relay_p2p_tiebreak_ms: 100,
+        };
+
+        // (a) Unreachable / no recent P2P / no punch_ready keeps exact <600ms fast relay clamps
+        assert_eq!(compute_adaptive_p2p_head_start_ms(base), 450);
+        assert_eq!(compute_adaptive_relay_tiebreak_ms(base), 100);
+        assert_eq!(
+            compute_adaptive_p2p_head_start_ms(AdaptiveP2pTimingInput {
+                wan_ipv4_head_start_ms: 300,
+                ..base
+            }),
+            340
+        );
+        assert_eq!(
+            compute_adaptive_p2p_head_start_ms(AdaptiveP2pTimingInput {
+                udp_punch_ok: false,
+                ..base
+            }),
+            80
+        );
+
+        // (b) recent_p2p_same_nic == true grants >= 650ms exclusive; post-relay tie-break >= 550ms
+        //     only when punch_ready actually arrived (so dead hosts still fall back quickly).
+        let recent = AdaptiveP2pTimingInput {
+            recent_p2p_same_nic: true,
+            wan_ipv4_head_start_ms: 300,
+            relay_p2p_tiebreak_ms: 80,
+            ..base
+        };
+        assert!(compute_adaptive_p2p_head_start_ms(recent) >= 650);
+        assert_eq!(compute_adaptive_relay_tiebreak_ms(recent), 80);
+        assert!(
+            compute_adaptive_relay_tiebreak_ms(AdaptiveP2pTimingInput {
+                punch_ready_arrived: true,
+                ..recent
+            }) >= 550
+        );
+
+        // (c) punch_ready_arrived == true grants >= 450ms tie-break even without recent P2P
+        let punch_live = AdaptiveP2pTimingInput {
+            punch_ready_arrived: true,
+            relay_p2p_tiebreak_ms: 80,
+            ..base
+        };
+        assert_eq!(compute_adaptive_p2p_head_start_ms(punch_live), 450);
+        assert!(compute_adaptive_relay_tiebreak_ms(punch_live) >= 450);
+
+        // (d) Cellular my_lan=[] with saved RFC1918 bookmark must NOT falsely take the 320ms LAN clamp
+        let cellular_bookmark = AdaptiveP2pTimingInput {
+            has_lan_only_direct: true,
+            has_local_lan_nic: false,
+            has_any_direct_cands: true,
+            lan_head_start_ms: 320,
+            wan_ipv4_head_start_ms: 480,
+            ..base
+        };
+        assert_eq!(compute_adaptive_p2p_head_start_ms(cellular_bookmark), 480);
+        // Same-LAN or local-NIC LAN keeps the LAN clamp unchanged
+        let local_nic_lan = AdaptiveP2pTimingInput {
+            has_local_lan_nic: true,
+            ..cellular_bookmark
+        };
+        assert_eq!(compute_adaptive_p2p_head_start_ms(local_nic_lan), 320);
     }
 }

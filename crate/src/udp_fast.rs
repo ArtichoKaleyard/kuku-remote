@@ -1749,6 +1749,24 @@ pub fn active_host_hairpin_support() -> crate::preflight::HairpinSupport {
         .unwrap_or(crate::preflight::HairpinSupport::Unknown)
 }
 
+fn wan_udp_cache_ttl(
+    list: &[String],
+    allow_fresh_forced: bool,
+    cached_nic_hash: u64,
+    current_nic_hash: u64,
+) -> Option<Duration> {
+    if cached_nic_hash != current_nic_hash {
+        return None;
+    }
+    if list.is_empty() {
+        Some(Duration::from_secs(5))
+    } else if allow_fresh_forced {
+        Some(Duration::from_secs(15))
+    } else {
+        Some(Duration::from_secs(20))
+    }
+}
+
 /// Non-blocking 0ms read of the active `HostUdpMux`'s cached public WAN IPv4 (if any).
 pub fn cached_host_wan_ipv4() -> Option<std::net::Ipv4Addr> {
     let mux = ACTIVE_HOST_UDP_MUX
@@ -1756,8 +1774,10 @@ pub fn cached_host_wan_ipv4() -> Option<std::net::Ipv4Addr> {
         .and_then(|lk| lk.read().ok())
         .and_then(|g| g.as_ref().and_then(Weak::upgrade))?;
     let guard = mux.cached_wan_udp.lock().ok()?;
-    let (list, ts) = guard.as_ref()?;
-    if ts.elapsed() >= Duration::from_secs(180) {
+    let (list, ts, cached_nic_hash) = guard.as_ref()?;
+    if ts.elapsed() >= Duration::from_secs(180)
+        || *cached_nic_hash != crate::discovery::cached_or_compute_local_nic_hash()
+    {
         return None;
     }
     list.iter().find_map(|u| {
@@ -1897,7 +1917,7 @@ pub struct HostUdpMux {
     outbound_client_streams: Mutex<HashMap<SocketAddr, (u64, mpsc::UnboundedSender<Vec<u8>>)>>,
     outbound_handshake_ips: OutboundHandshakeIpMap,
     birthday_peer_sockets: Mutex<HashMap<SocketAddr, Arc<UdpSocket>>>,
-    cached_wan_udp: Mutex<Option<(Vec<String>, Instant)>>,
+    cached_wan_udp: Mutex<Option<(Vec<String>, Instant, u64)>>,
     cached_nat_behavior: CachedNatBehaviorSlot,
     wan_probe_singleflight: tokio::sync::Mutex<()>,
 }
@@ -2477,19 +2497,25 @@ impl HostUdpMux {
         });
         let bypass_public_cache = allow_loopback || allow_private_intranet;
 
+        let current_nic_hash = if bypass_public_cache {
+            0
+        } else {
+            crate::discovery::compute_local_nic_fingerprint(
+                &crate::discovery::detect_local_lan_ips(0),
+            )
+        };
         let check_cached = |allow_fresh_forced: bool| -> Option<Vec<String>> {
             if bypass_public_cache {
                 return None;
             }
             let g = self.cached_wan_udp.lock().ok()?;
-            let (list, ts) = g.as_ref()?;
-            let ttl = if list.is_empty() {
-                Duration::from_secs(5)
-            } else if allow_fresh_forced {
-                Duration::from_secs(2)
-            } else {
-                Duration::from_secs(20)
-            };
+            let (list, ts, cached_nic_hash) = g.as_ref()?;
+            let ttl = wan_udp_cache_ttl(
+                list,
+                allow_fresh_forced,
+                *cached_nic_hash,
+                current_nic_hash,
+            )?;
             (ts.elapsed() < ttl).then(|| list.clone())
         };
         if !force_fresh
@@ -2539,7 +2565,7 @@ impl HostUdpMux {
             if !bypass_public_cache
                 && let Ok(mut g) = self.cached_wan_udp.lock()
             {
-                *g = Some((Vec::new(), Instant::now()));
+                *g = Some((Vec::new(), Instant::now(), current_nic_hash));
             }
             return Vec::new();
         }
@@ -2588,7 +2614,7 @@ impl HostUdpMux {
             if !bypass_public_cache
                 && let Ok(mut g) = self.cached_wan_udp.lock()
             {
-                *g = Some((Vec::new(), Instant::now()));
+                *g = Some((Vec::new(), Instant::now(), current_nic_hash));
             }
             return Vec::new();
         }
@@ -2647,7 +2673,7 @@ impl HostUdpMux {
         if !bypass_public_cache
             && let Ok(mut g) = self.cached_wan_udp.lock()
         {
-            *g = Some((out.clone(), Instant::now()));
+            *g = Some((out.clone(), Instant::now(), current_nic_hash));
         }
         out
     }
@@ -4652,5 +4678,24 @@ mod tests {
         assert_eq!(tlp_max_age_ms(50), 360);
         assert_eq!(tlp_max_age_ms(100), 480);
         assert_eq!(tlp_max_age_ms(180), 600);
+    }
+
+    #[test]
+    fn wan_udp_cache_ttl_uses_15s_forced_and_invalidates_on_nic_change() {
+        let non_empty = vec!["udp://203.0.113.10:45678".to_owned()];
+        assert_eq!(
+            wan_udp_cache_ttl(&non_empty, true, 111, 111),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            wan_udp_cache_ttl(&non_empty, false, 111, 111),
+            Some(Duration::from_secs(20))
+        );
+        assert_eq!(
+            wan_udp_cache_ttl(&[], true, 111, 111),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(wan_udp_cache_ttl(&non_empty, true, 111, 222), None);
+        assert_eq!(wan_udp_cache_ttl(&non_empty, false, 111, 222), None);
     }
 }

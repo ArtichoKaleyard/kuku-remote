@@ -19638,9 +19638,38 @@ impl VideoQosController {
         }
         let frame_interval_ms = 1000.0 / f64::from(self.current_fps.clamp(1, 144));
         let frame_bits = (encoded_bytes as f64) * 8.0;
+        let eff_target_bps = {
+            let bps = self.effective_auto_target_bps();
+            if bps.is_finite() && bps > 0.0 {
+                bps
+            } else {
+                0.0
+            }
+        };
+        let eff_base_rtt_ms = {
+            let rtt = self.baseline_rtt_ms.unwrap_or(20.0);
+            if rtt.is_finite() {
+                rtt.max(10.0)
+            } else {
+                20.0
+            }
+        };
+        let fps = f64::from(self.current_fps.clamp(1, 144));
+        let budget_per_frame_bytes = (eff_target_bps / (8.0 * fps)).max(1_024.0);
+        let app_lim_ref_bps = eff_target_bps.min(12_000_000.0);
+        let app_lim_budget_bytes = (app_lim_ref_bps / (8.0 * fps)).max(1_024.0);
+        let app_lim_bdp_bytes = app_lim_ref_bps * (eff_base_rtt_ms / 1000.0) / 8.0;
+        let in_flight_bytes: usize = self
+            .in_flight
+            .iter()
+            .fold(encoded_bytes, |acc, (_, _, b, _)| acc.saturating_add(*b));
+        let small_frame_app_lim =
+            encoded_bytes < 4_096 && (encoded_bytes as f64) < budget_per_frame_bytes * 0.45;
         let is_app_limited = is_first_frame
             || (self.in_flight.len() <= 1 && (send_gap_ms as f64) > frame_interval_ms * 1.5)
-            || (self.in_flight.len() <= 1 && encoded_bytes < 4_096);
+            || (self.in_flight.len() <= 1 && small_frame_app_lim)
+            || ((small_frame_app_lim || (encoded_bytes as f64) < app_lim_budget_bytes * 0.20)
+                && (in_flight_bytes as f64) < (app_lim_bdp_bytes * 0.25).max(12_288.0));
         self.in_flight_bbr.insert(
             seq,
             (
@@ -20217,8 +20246,14 @@ impl VideoQosController {
 
         // 3-state GCC-style overuse detector sharing unified >= 600ms congestion cooldown
         if self.preset == StreamQualityPreset::Auto {
+            let wan_idle_jitter_guard = !self.is_relay_link
+                && !self.tcp_demoted
+                && frame_app_limited
+                && !self.has_saturated_btl_bw
+                && !is_live_udp_loss
+                && eff_queue_ms < 180.0;
             let cond_congested = eff_queue_ms >= 90.0;
-            if cond_congested {
+            if cond_congested && !wan_idle_jitter_guard {
                 self.congested_streak = self.congested_streak.saturating_add(1);
                 self.consecutive_bad_samples = self.consecutive_bad_samples.saturating_add(1);
             } else {
@@ -20228,15 +20263,20 @@ impl VideoQosController {
             }
             let cond_mild =
                 !is_dpb_hold && (25.0..90.0).contains(&eff_queue_ms) && delay_gradient_ms > 1.0;
-            if cond_mild {
+            if cond_mild && !wan_idle_jitter_guard {
                 self.mild_overuse_streak = self.mild_overuse_streak.saturating_add(1);
             } else {
                 self.mild_overuse_streak = 0;
             }
 
-            let trigger_congested =
-                (cond_congested && self.congested_streak >= 2) || eff_queue_ms >= 180.0 || is_live_udp_loss;
-            let trigger_mild = !trigger_congested && cond_mild && self.mild_overuse_streak >= 2;
+            let trigger_congested = !wan_idle_jitter_guard
+                && ((cond_congested && self.congested_streak >= 2)
+                    || eff_queue_ms >= 180.0
+                    || is_live_udp_loss);
+            let trigger_mild = !wan_idle_jitter_guard
+                && !trigger_congested
+                && cond_mild
+                && self.mild_overuse_streak >= 2;
             let is_normal = !trigger_congested
                 && !trigger_mild
                 && eff_queue_ms < 25.0
@@ -20263,7 +20303,8 @@ impl VideoQosController {
                     // One-step goodput snap (`docs/33` §4): on 3M–5M relays (and severely queued
                     // or TCP-demoted WAN/high-RTT pseudo-LAN links), jump straight to
                     // `0.92 * ewma_goodput_bps` instead of taking 14 multiplicative cuts (~9s)!
-                    let fast_snap_eligible = self.is_fast_snap_eligible(eff_queue_ms);
+                    let fast_snap_eligible = self.is_fast_snap_eligible(eff_queue_ms)
+                        && (self.is_relay_link || !frame_app_limited);
                     if fast_snap_eligible
                         && let Some(gp) = self.ewma_goodput_bps
                         && gp >= 1_200_000.0
@@ -20293,7 +20334,8 @@ impl VideoQosController {
                 if cut_cooldown_ok {
                     self.ensure_live_rate_control();
                     let mut next_bps = 0.85 * self.target_bps;
-                    let fast_snap_eligible = self.is_fast_snap_eligible(eff_queue_ms);
+                    let fast_snap_eligible = self.is_fast_snap_eligible(eff_queue_ms)
+                        && (self.is_relay_link || !frame_app_limited);
                     if fast_snap_eligible
                         && eff_queue_ms >= 45.0
                         && let Some(gp) = self.ewma_goodput_bps
@@ -20349,9 +20391,16 @@ impl VideoQosController {
                     self.last_probe_at = Some(now);
                     self.last_ratio_adjust_at = Some(now);
                 }
+                let empty_pipe_ceiling = if !self.is_relay_link && !self.has_saturated_btl_bw {
+                    (7_200_000.0 * self.active_codec_efficiency.clamp(0.62, 1.0))
+                        .max(3_500_000.0)
+                        .min(self.initial_auto_bps().min(self.auto_link_ceil_bps()))
+                } else {
+                    3_500_000.0
+                };
                 let empty_pipe_recovery = !self.data_saver
                     && self.has_live_rate_control
-                    && self.target_bps < 3_500_000.0
+                    && self.target_bps < empty_pipe_ceiling
                     && eff_queue_ms < 10.0
                     && delay_gradient_ms <= 0.3;
                 if !frame_app_limited || dynamic_screen || empty_pipe_recovery {
@@ -20400,7 +20449,11 @@ impl VideoQosController {
                         };
                         let probe_raw = (self.target_bps * growth).max(self.target_bps + min_add);
                         let bw_probe_ceil = if empty_pipe_recovery {
-                            link_ceil
+                            if self.is_relay_link {
+                                link_ceil
+                            } else {
+                                link_ceil.min(empty_pipe_ceiling)
+                            }
                         } else if self.has_saturated_btl_bw && self.btl_bw_bps > 0.0 {
                             link_ceil.min(self.btl_bw_bps * 1.08)
                         } else if self.btl_bw_bps > 0.0 {
@@ -20439,13 +20492,16 @@ impl VideoQosController {
                 self.in_active_congestion = false;
             }
 
-            // Bandwidth-gated resolution ladder + wide hysteresis + decaying exponential backoff:
-            // - `LanDirect` & `PrivateCloudRelay` (`!data_saver`) stay `1:1` native (`0`), never downscaling.
-            // - `Data Saver` caps spatial height at `<= 1080p` (`720p` when `< 1.4 Mbps`).
-            // - `WanP2pDirect` starts optimistically at native (`4320`), preserving high spatial clarity
-            //   first via FPS balancing and stepping down (`-> 1440 -> 1080 -> 720`) only on sustained
-            //   low bandwidth (`>= 2.5s..4.0s`).
-            // - `OfficialRelay` starts at `relay_max_height_px` (`1440p` default) and steps down on congestion.
+            // Resolution cap maintenance & upward-only ladder in normal `Auto` (`!data_saver`):
+            // - When `data_saver == false`, `StreamQualityPreset::Auto` NEVER dynamically downscales
+            //   spatial resolution mid-session across `LanDirect`, `PrivateCloudRelay`, `WanP2pDirect`,
+            //   or `OfficialRelay`. Congestion is absorbed strictly via Bitrate (QP) + FPS balancing
+            //   (`fps_cap -> 45 -> 30 -> 20 -> 15 -> 10`) + 110ms static refinement. Lower starting
+            //   caps (e.g. explicit narrowband relay init `<= 4.5 Mbps` or prior `Data Saver`) may
+            //   still promote upward (`720 -> 1080 -> 1440 -> native`) once bandwidth recovers.
+            // - `Data Saver` (`data_saver == true`) caps spatial height at `<= 1080p` and retains
+            //   `1080p -> 720p` step-down when `cur_bps < 1.35 Mbps` sustained >= 4s (plus
+            //   `720p -> 1080p` recovery).
             let run_res_ladder = self.data_saver
                 || matches!(
                     self.link_profile,
@@ -20489,102 +20545,14 @@ impl VideoQosController {
                 };
                 let eff_codec = self.active_codec_efficiency.clamp(0.62, 1.0);
                 let mut demoted_this_ack = false;
-                let explicit_cap_bps = self
-                    .relay_session_cap_kbps
-                    .filter(|&k| k > 0)
-                    .map(|k| f64::from(k) * 1000.0);
                 let hold_for_slow_start = self.in_slow_start && !self.in_active_congestion;
-                let static_uncongested =
-                    !self.in_active_congestion && frame_app_limited && queue_delay_ms < 25.0;
 
-                if hold_for_slow_start {
+                // Never dynamically downscale spatial resolution mid-session when `!data_saver`.
+                if !self.data_saver || hold_for_slow_start {
                     self.res_demote_cond_since = None;
-                } else if self.auto_res_cap_px >= 2160 && (source_short == 0 || source_short > 1440)
-                {
-                    let demote_2160_bps = 9_500_000.0 * eff_codec;
-                    let cap_below_2160 =
-                        explicit_cap_bps.is_some_and(|bps| bps < demote_2160_bps);
-                    let bw_proven_low_2160 =
-                        self.has_saturated_btl_bw && eff_btl_bw < 10_500_000.0 * eff_codec;
-                    if (cur_bps < demote_2160_bps
-                        && (self.in_active_congestion
-                            || bw_proven_low_2160
-                            || cap_below_2160
-                            || !static_uncongested))
-                        || (self.in_active_congestion && eff_queue_ms >= 140.0)
-                    {
-                        let since = *self.res_demote_cond_since.get_or_insert(now);
-                        if now.saturating_duration_since(since) >= Duration::from_millis(2500) {
-                            let step_direct_1080 = cur_bps < 5_600_000.0 * eff_codec
-                                || (self.has_saturated_btl_bw
-                                    && eff_btl_bw < 5_600_000.0 * eff_codec);
-                            self.auto_res_cap_px = if step_direct_1080 { 1080 } else { 1440 };
-                            if self.res_promoted_above_1080 {
-                                self.res_promoted_above_1080 = false;
-                                self.res_failed_promotions =
-                                    self.res_failed_promotions.saturating_add(1);
-                                self.res_promote_backoff_until = Some(
-                                    now + Duration::from_secs(self.res_promote_backoff_secs),
-                                );
-                                self.res_promote_backoff_secs =
-                                    (self.res_promote_backoff_secs * 2).min(60);
-                            }
-                            self.res_demote_cond_since = None;
-                            self.res_promote_eligible_since = None;
-                            if source_short == 0 || source_short > 1080 {
-                                self.force_keyframe = true;
-                            }
-                            demoted_this_ack = true;
-                        }
-                    } else {
-                        self.res_demote_cond_since = None;
-                    }
-                } else if self.auto_res_cap_px >= 1440 && (source_short == 0 || source_short > 1080)
-                {
-                    let demote_1440_bps = 5_000_000.0 * eff_codec;
-                    let cap_below_1440 =
-                        explicit_cap_bps.is_some_and(|bps| bps < demote_1440_bps);
-                    let bw_proven_low_1440 =
-                        self.has_saturated_btl_bw && eff_btl_bw < 5_200_000.0 * eff_codec;
-                    if (cur_bps < demote_1440_bps
-                        && (self.in_active_congestion
-                            || bw_proven_low_1440
-                            || cap_below_1440
-                            || !static_uncongested))
-                        || (self.in_active_congestion
-                            && eff_queue_ms >= 160.0
-                            && cur_bps < 7_200_000.0 * eff_codec)
-                    {
-                        let since = *self.res_demote_cond_since.get_or_insert(now);
-                        if now.saturating_duration_since(since) >= Duration::from_millis(2500) {
-                            self.auto_res_cap_px = 1080;
-                            if self.res_promoted_above_1080 {
-                                self.res_promoted_above_1080 = false;
-                                self.res_failed_promotions =
-                                    self.res_failed_promotions.saturating_add(1);
-                                self.res_promote_backoff_until = Some(
-                                    now + Duration::from_secs(self.res_promote_backoff_secs),
-                                );
-                                self.res_promote_backoff_secs =
-                                    (self.res_promote_backoff_secs * 2).min(60);
-                            }
-                            self.res_demote_cond_since = None;
-                            self.res_promote_eligible_since = None;
-                            if source_short == 0 || source_short > 1080 {
-                                self.force_keyframe = true;
-                            }
-                            demoted_this_ack = true;
-                        }
-                    } else {
-                        self.res_demote_cond_since = None;
-                    }
                 } else if self.auto_res_cap_px >= 1080 && (source_short == 0 || source_short > 720)
                 {
-                    let demote_720_bps = if self.data_saver {
-                        1_350_000.0 * eff_codec
-                    } else {
-                        1_450_000.0 * eff_codec
-                    };
+                    let demote_720_bps = 1_350_000.0 * eff_codec;
                     if cur_bps < demote_720_bps {
                         let since = *self.res_demote_cond_since.get_or_insert(now);
                         if now.saturating_duration_since(since) >= Duration::from_secs(4) {
@@ -23318,19 +23286,29 @@ mod tests {
         let drop_fps = qos_drop.effective_stream_fps(60, true);
         assert!((1..=30).contains(&drop_fps), "expected paced FPS on 800kbps drop, got {drop_fps}");
 
-        // Profile 3: 600 -> 8000 kbps constrained start then broadband recovery climbs back to 60 FPS
+        // Profile 3: 600 -> 8000 kbps constrained start then broadband recovery keeps resolution
+        // locked (native `0`, zero mid-session downscale) and recovers FPS via BPP balancing.
         let (qos_rec, delivered_rec, _) = run_link_sim(60, 600, 8000, 4000, 14_000);
         assert!(
-            delivered_rec >= 250,
-            "Profile 3 delivered_rec={delivered_rec} (< 250), fps={}, bps={}, ratio={:.2}, btl_bw={:.0}, q={:.1}",
+            delivered_rec >= 240,
+            "Profile 3 delivered_rec={delivered_rec} (< 240), fps={}, bps={}, ratio={:.2}, btl_bw={:.0}, q={:.1}",
             qos_rec.effective_stream_fps(60, true),
             qos_rec.target_h264_bitrate_bps(true, false, false),
             qos_rec.target_ratio(),
             qos_rec.btl_bw_bps,
             qos_rec.last_queue_delay_ms,
         );
-        assert_eq!(qos_rec.effective_stream_fps(60, true), 60);
+        assert!(
+            qos_rec.effective_stream_fps(60, true) >= 50,
+            "Profile 3 FPS must recover >= 50 with locked resolution, got {}",
+            qos_rec.effective_stream_fps(60, true)
+        );
         assert!(qos_rec.target_ratio() > 0.25);
+        assert_eq!(
+            qos_rec.target_max_height_for_link(0, false, true, false, true),
+            0,
+            "Profile 3 (!data_saver Auto) must keep native resolution locked without mid-session downscale"
+        );
 
         // Profile 4: 300 -> 300 kbps extreme congestion scales smoothly to 1..=8 FPS & < 900 kbps
         // with ZERO `quick +5` overshoot!
@@ -28523,16 +28501,10 @@ mod tests {
                 );
             }
             let h_now = qos.target_max_height_for_link(0, false, true, false, true);
-            assert!(
-                matches!(h_now, 2160 | 1440 | 1080),
-                "5 Mbps relay Auto must never drop below 1080p at t={t_ms}ms (got {h_now})"
+            assert_eq!(
+                h_now, 2160,
+                "5 Mbps relay !data_saver Auto must stay locked at 2160p with zero mid-session flips at t={t_ms}ms (got {h_now})"
             );
-            if t_ms >= 15_000 {
-                assert_eq!(
-                    h_now, 1080,
-                    "5 Mbps relay Auto must converge and hold 1080p steadily after initial 1440p step-down at t={t_ms}ms"
-                );
-            }
 
             if t_ms >= next_send_ms && qos.can_send(now, false) {
                 seq += 1;
@@ -28557,13 +28529,13 @@ mod tests {
             "5 Mbps relay Auto bitrate must converge around 3.0-5.45 Mbps (1.08x ProbeBW ceiling), got {final_bps}"
         );
         assert!(
-            final_fps >= 40,
-            "5 Mbps 1080p relay BPP-balanced FPS must stay >= 40, got {final_fps}"
+            final_fps >= 20,
+            "5 Mbps 2160p relay BPP-balanced FPS must pace cleanly (>= 20), got {final_fps}"
         );
         assert!(qos.quality_tier() <= 1, "expected tier <= 1, got {}", qos.quality_tier());
         assert!(
             !telem.is_degraded(),
-            "smooth 5 Mbps 1080p relay must NOT be marked degraded (flags={})",
+            "smooth 5 Mbps 2160p relay must NOT be marked degraded (flags={})",
             telem.flags
         );
         assert!(qos.h264_qp_bounds().0 >= 14 && qos.h264_qp_bounds().0 <= 22);
@@ -28588,19 +28560,16 @@ mod tests {
         // Under QoS v3 (`docs/27`), WAN P2P starts optimistically at `0` (`1:1` native 4K)!
         assert_eq!(last_h, 0);
 
-        // Simulate 120s across 5 phases:
-        // - 0..10s: 5 Mbps / 40ms -> initial optimistic native `0` steps down to `1080` (0 failed promotions!)
-        // - 10..34s: 28 Mbps / 18ms -> promotes `1080 -> 1440` (at ~5s) -> `0` / `>=2160` (at ~11s)
-        // - 34..44s: drops to 4.2 Mbps / 40ms -> 1st failed promotion demotes to `1080` + 8s backoff
-        // - 44..72s: recovers to 28 Mbps / 18ms -> waits 8s backoff (`44..52s`), then promotes `1080 -> 1440`
-        // - 72..82s: drops to 4.2 Mbps / 40ms -> 2nd failed promotion demotes to `1080` & PINS at `1080` (`< 45s`)
-        // - 82..120s: 28 Mbps / 18ms (`38s < 45s` decay window) -> stays pinned at `1080p`!
+        // New contract (!data_saver Auto): across all 120s of 4.2 Mbps <-> 28 Mbps fluctuations,
+        // spatial resolution NEVER downscales mid-session; only bitrate (QP) + FPS adapt smoothly.
+        let mut low_phase_bps_min = f64::MAX;
+        let mut high_phase_bps_max = 0.0f64;
         for t_ms in 0..=120_000u64 {
             let now = t0 + Duration::from_millis(t_ms);
-            let (cap_kbps, prop_ms) = if t_ms < 10_000
+            let is_low = t_ms < 10_000
                 || (34_000..44_000).contains(&t_ms)
-                || (72_000..82_000).contains(&t_ms)
-            {
+                || (72_000..82_000).contains(&t_ms);
+            let (cap_kbps, prop_ms) = if is_low {
                 (4_200u32, 40.0)
             } else {
                 (28_000u32, 18.0)
@@ -28628,6 +28597,11 @@ mod tests {
                 height_history.push((t_ms, h_now));
                 last_h = h_now;
             }
+            if t_ms >= 34_000 && (34_000..44_000).contains(&t_ms) {
+                low_phase_bps_min = low_phase_bps_min.min(qos.target_bps);
+            } else if (10_000..34_000).contains(&t_ms) {
+                high_phase_bps_max = high_phase_bps_max.max(qos.target_bps);
+            }
 
             if t_ms >= next_send_ms && qos.can_send(now, false) {
                 seq += 1;
@@ -28647,53 +28621,23 @@ mod tests {
             }
         }
 
-        // 1) Initial 4.2 Mbps pipe steps optimistic `0` down to `1080` in Phase 1 (`0..10s`)
+        // ZERO mid-session downscales across all 120s of bandwidth swings.
         assert!(
-            height_history.iter().any(|&(t, h)| t < 10_000 && h == 1080),
-            "expected optimistic native -> 1080 demotion in Phase 1, history={height_history:?}"
-        );
-        // 2) Promoted `1080 -> 1440` and `-> 0` (native >= 2160) during Phase 2 (`10..34s`)
-        assert!(
-            height_history
-                .iter()
-                .any(|&(t, h)| (10_000..34_000).contains(&t) && h == 1440),
-            "expected 1080 -> 1440 promotion in Phase 2, history={height_history:?}"
-        );
-        assert!(
-            height_history
-                .iter()
-                .any(|&(t, h)| (10_000..34_000).contains(&t) && (h == 0 || h >= 2160)),
-            "expected 1440 -> native promotion in Phase 2, history={height_history:?}"
-        );
-        // 3) Demoted to `1080` in Phase 3 (`34..44s`), and 8s backoff prevents promotion in `44..52s`
-        assert!(
-            height_history
-                .iter()
-                .any(|&(t, h)| (34_000..44_000).contains(&t) && h == 1080),
-            "expected demotion to 1080 in Phase 3, history={height_history:?}"
-        );
-        assert!(
-            !height_history
-                .iter()
-                .any(|&(t, _)| (44_000..52_000).contains(&t)),
-            "8s backoff must prevent promotion inside 44..52s cooldown, history={height_history:?}"
-        );
-        // 4) Re-promoted in `52..72s`, then 2nd failed promotion (`72..82s`) pins session at 1080p across `82..120s`
-        assert!(
-            height_history
-                .iter()
-                .any(|&(t, h)| (52_000..72_000).contains(&t) && (h == 1440 || h == 0)),
-            "expected re-promotion after 8s backoff in Phase 4, history={height_history:?}"
-        );
-        assert!(
-            !height_history
-                .iter()
-                .any(|&(t, h)| t >= 82_000 && (h == 0 || h > 1080)),
-            "2 failed promotions must pin session at 1080p within 45s window, history={height_history:?}"
+            height_history.iter().all(|&(_, h)| h == 0 || h >= 2160),
+            "!data_saver Auto must never downscale mid-session on WanP2pDirect, history={height_history:?}"
         );
         assert_eq!(
             qos.target_max_height_for_link(0, false, false, false, true),
-            1080
+            0,
+            "WanP2pDirect !data_saver Auto must stay at native (0)"
+        );
+        assert!(
+            low_phase_bps_min < high_phase_bps_max * 0.5,
+            "bitrate must adapt smoothly down in low-BW phases ({low_phase_bps_min:.0}) vs high-BW ({high_phase_bps_max:.0})"
+        );
+        assert!(
+            high_phase_bps_max > 10_000_000.0,
+            "bitrate must recover cleanly in high-BW phase, got {high_phase_bps_max:.0}"
         );
     }
 
@@ -31826,6 +31770,491 @@ mod tests {
         assert_eq!((dim_q.source_width, dim_q.source_height), (2560, 1440));
         dim_q.update_source_resolution_if_native(1920, 1080, 1080);
         assert_eq!((dim_q.source_width, dim_q.source_height), (2560, 1440));
+    }
+
+    #[test]
+    fn wan_app_limited_quiet_screen_skips_fast_snap_while_relay_and_saturated_wan_snap() {
+        let now = Instant::now();
+        let make_qos = |is_relay: bool| {
+            let mut q = VideoQosController::new_for_link(is_relay);
+            if !is_relay {
+                q.set_link_profile(QosLinkProfile::WanP2pDirect);
+            }
+            q.srtt_ms = 41.0;
+            q.min_rtt.observe(41.0, now);
+            q.ewma_goodput_bps = Some(1_500_000.0);
+            q.target_bps = 8_000_000.0;
+            q.in_slow_start = false;
+            q.record_frame_enqueued(10, 40_000, true, now);
+            q
+        };
+
+        // (a) Quiet app-limited 5G WAN screen (`40 KB/s`) must NOT fast-snap target_bps down to 0.92 * 1.5 Mbps!
+        let mut wan_quiet = make_qos(false);
+        wan_quiet.on_ack(
+            VideoFrameAck { acked_seq: 10, flags: 0, render_delay_ms: 40, rx_kbps_div8: 180, jitter_ms: 8 },
+            now + Duration::from_millis(290),
+        );
+        assert!(
+            wan_quiet.target_bps > 2_000_000.0,
+            "app-limited WanP2pDirect must skip fast_snap, got {}",
+            wan_quiet.target_bps
+        );
+
+        // (b) Saturated (non-app-limited) WanP2pDirect with severe queue (>180ms) snaps down promptly.
+        let mut wan_sat = make_qos(false);
+        wan_sat.record_frame_enqueued(11, 200_000, true, now);
+        wan_sat.on_ack(
+            VideoFrameAck { acked_seq: 11, flags: 0, render_delay_ms: 40, rx_kbps_div8: 180, jitter_ms: 12 },
+            now + Duration::from_millis(290),
+        );
+        assert!(
+            wan_sat.target_bps <= 2_500_000.0,
+            "saturated WanP2pDirect should fast_snap down, got {}",
+            wan_sat.target_bps
+        );
+
+        // (c) Narrowband relay still allows fast_snap even when app-limited.
+        let mut relay_q = make_qos(true);
+        assert!(relay_q.is_fast_snap_eligible(120.0));
+        assert!(relay_q.is_relay_link);
+        relay_q.on_ack(
+            VideoFrameAck { acked_seq: 10, flags: 0, render_delay_ms: 40, rx_kbps_div8: 180, jitter_ms: 10 },
+            now + Duration::from_millis(290),
+        );
+        assert!(
+            relay_q.target_bps <= 1_600_000.0,
+            "relay must still fast_snap even if app-limited, got {}",
+            relay_q.target_bps
+        );
+    }
+
+    #[test]
+    fn wan_p2p_5g_idle_hevc_1440p_jitter_keeps_app_limited_bitrate_and_resolution() {
+        let t0 = Instant::now();
+        let mut qos = VideoQosController::new_for_link(false);
+        qos.set_link_profile(QosLinkProfile::WanP2pDirect);
+        qos.set_h264_mode(true);
+        qos.set_fps_cap(60);
+        qos.update_source_resolution(2560, 1440);
+        qos.auto_res_cap_px = 1440;
+        qos.seed_initial_rtt_ms(50);
+        qos.ensure_live_rate_control();
+        qos.target_bps = 12_000_000.0;
+        qos.in_slow_start = false;
+        let eff_codec = qos.active_codec_efficiency.clamp(0.62, 1.0);
+        let demote_1440_bps = 5_000_000.0 * eff_codec;
+
+        // Simulate 30s of light 5G desktop traffic (~40 KB/s: 1.8 KiB every 45ms)
+        // with 2-3 tiny frames in flight and periodic 35-110ms jitter spikes.
+        let mut pending_acks: VecDeque<(u64, u32)> = VecDeque::new();
+        let mut seq = 0u32;
+        let mut checked_multi_inflight_app_limited = 0u32;
+        let mut saw_jitter_queue_ge_90ms = false;
+        let mut next_send_ms = 0u64;
+
+        for t_ms in 0..=30_000u64 {
+            let now = t0 + Duration::from_millis(t_ms);
+            while pending_acks
+                .front()
+                .is_some_and(|&(ready_ms, _)| ready_ms <= t_ms)
+            {
+                let (_, ack_seq) = pending_acks.pop_front().unwrap();
+                qos.on_ack(
+                    VideoFrameAck {
+                        acked_seq: ack_seq,
+                        flags: 0,
+                        render_delay_ms: 4,
+                        rx_kbps_div8: 40,
+                        jitter_ms: 25,
+                    },
+                    now,
+                );
+                if qos.last_queue_delay_ms >= 90.0 {
+                    saw_jitter_queue_ge_90ms = true;
+                }
+            }
+
+            if t_ms >= next_send_ms {
+                seq += 1;
+                let inflight_before = qos.in_flight.len();
+                qos.record_frame_enqueued(seq, 1_843, true, now);
+                if inflight_before >= 2 {
+                    let is_app_limited = qos.in_flight_bbr.get(&seq).unwrap().3;
+                    assert!(
+                        is_app_limited,
+                        "tiny 1.8 KiB frame #{seq} with {inflight_before} tiny frames in flight must stay app-limited"
+                    );
+                    checked_multi_inflight_app_limited += 1;
+                }
+                // Create overlapping 2-3 frames in flight (~100-160ms RTT during periodic bursts).
+                let phase = t_ms % 4_000;
+                let extra_jitter_ms = if (1_000..1_800).contains(&phase) {
+                    110
+                } else if (2_000..2_600).contains(&phase) {
+                    70
+                } else if (3_000..3_500).contains(&phase) {
+                    35
+                } else {
+                    0
+                };
+                // Keep 2-3 frames in flight during spikes by using a 110-160ms RTT.
+                let rtt_ms = 50 + extra_jitter_ms;
+                pending_acks.push_back((t_ms + rtt_ms, seq));
+                next_send_ms = t_ms + 45;
+            }
+        }
+
+        assert!(
+            checked_multi_inflight_app_limited > 50,
+            "test must exercise 2-3 tiny frames in flight, got {checked_multi_inflight_app_limited}"
+        );
+        assert!(
+            saw_jitter_queue_ge_90ms,
+            "test must actually hit >= 90ms jitter queue delay spikes"
+        );
+        assert!(
+            qos.target_bps >= demote_1440_bps,
+            "idle WAN P2P jitter must not ratchet target_bps below demote_1440_bps ({demote_1440_bps}), got {}",
+            qos.target_bps
+        );
+        assert!(
+            qos.auto_res_cap_px >= 1440,
+            "idle WAN P2P jitter must keep auto_res_cap_px >= 1440, got {}",
+            qos.auto_res_cap_px
+        );
+        assert!(!qos.in_active_congestion);
+        assert_eq!(qos.congested_streak, 0);
+
+        // Sanity check: narrowband 3M-5M relay frames with real motion payload (>= 20% budget or >= 25% BDP)
+        // must NOT be misclassified as app-limited.
+        let mut relay = VideoQosController::new_for_link(true);
+        relay.set_link_profile(QosLinkProfile::OfficialRelay);
+        relay.set_fps_cap(30);
+        relay.current_fps = 30;
+        relay.seed_initial_rtt_ms(40);
+        relay.ensure_live_rate_control();
+        relay.target_bps = 3_500_000.0;
+        relay.record_frame_enqueued(1, 6_000, true, t0);
+        relay.record_frame_enqueued(2, 6_000, true, t0 + Duration::from_millis(33));
+        relay.record_frame_enqueued(3, 6_000, true, t0 + Duration::from_millis(66));
+        assert!(
+            !relay.in_flight_bbr.get(&3).unwrap().3,
+            "3.5 Mbps relay motion frame (6 KB, 18 KB in flight) must NOT be app-limited"
+        );
+    }
+
+    #[test]
+    fn wan_p2p_empty_pipe_recovery_after_udp_loss_and_real_congestion_demotes() {
+        let t0 = Instant::now();
+
+        // Part A: brief UDP loss burst pulls target_bps below promote_1440_bps on WAN P2P;
+        // subsequent clean idle delivery recovers target_bps above promote_1440_bps via empty_pipe_recovery.
+        let mut qos = VideoQosController::new_for_link(false);
+        qos.set_link_profile(QosLinkProfile::WanP2pDirect);
+        qos.set_h264_mode(true);
+        qos.set_fps_cap(60);
+        qos.update_source_resolution(2560, 1440);
+        qos.auto_res_cap_px = 1440;
+        qos.seed_initial_rtt_ms(50);
+        qos.ensure_live_rate_control();
+        qos.target_bps = 6_000_000.0;
+        qos.in_slow_start = false;
+        let eff_codec = qos.active_codec_efficiency.clamp(0.62, 1.0);
+        let promote_1440_bps = 6_800_000.0 * eff_codec;
+
+        // Brief UDP loss burst (~2s) pulls target_bps below promote_1440_bps.
+        for i in 1..=5u32 {
+            let sent = t0 + Duration::from_millis(u64::from(i) * 700);
+            qos.record_frame_enqueued(i, 1_843, true, sent);
+            qos.on_ack(
+                VideoFrameAck {
+                    acked_seq: i,
+                    flags: kuku_proto::VIDEO_ACK_FLAG_UDP_LOSS_HINT,
+                    render_delay_ms: 4,
+                    rx_kbps_div8: 40,
+                    jitter_ms: 10,
+                },
+                sent + Duration::from_millis(50),
+            );
+        }
+        assert!(
+            qos.target_bps < promote_1440_bps,
+            "UDP loss burst must pull target_bps below promote_1440_bps ({promote_1440_bps}), got {}",
+            qos.target_bps
+        );
+
+        // Clean idle delivery (~8s) recovers target_bps above promote_1440_bps via empty_pipe_recovery.
+        let rec_base = t0 + Duration::from_secs(5);
+        for i in 0..80u32 {
+            let sent = rec_base + Duration::from_millis(u64::from(i) * 100);
+            let seq = 100 + i;
+            qos.record_frame_enqueued(seq, 1_843, true, sent);
+            qos.on_ack(
+                VideoFrameAck {
+                    acked_seq: seq,
+                    flags: 0,
+                    render_delay_ms: 4,
+                    rx_kbps_div8: 40,
+                    jitter_ms: 2,
+                },
+                sent + Duration::from_millis(50),
+            );
+        }
+        assert!(
+            qos.target_bps > promote_1440_bps,
+            "clean idle WAN P2P delivery must recover target_bps above promote_1440_bps ({promote_1440_bps}), got {}",
+            qos.target_bps
+        );
+        assert!(qos.auto_res_cap_px >= 1440);
+
+        // Part B: real high-load congestion with large non-app-limited frames cuts bitrate (QP)
+        // and FPS sharply, while keeping spatial resolution locked (`>= 1440p`) when `!data_saver`.
+        let mut congested = VideoQosController::new_for_link(false);
+        congested.set_link_profile(QosLinkProfile::WanP2pDirect);
+        congested.set_h264_mode(true);
+        congested.set_fps_cap(60);
+        congested.update_source_resolution(2560, 1440);
+        congested.auto_res_cap_px = 1440;
+        congested.seed_initial_rtt_ms(50);
+        congested.ensure_live_rate_control();
+        congested.target_bps = 12_000_000.0;
+        congested.in_slow_start = false;
+
+        // Continuous 60fps 40 KB motion stream: 10 baseline frames (50ms RTT) then sustained
+        // high queue delay (175ms RTT) with realistic in-flight overlap.
+        let mut pending_acks: VecDeque<(u64, u32)> = VecDeque::new();
+        let mut seq = 0u32;
+        let mut next_send_ms = 0u64;
+        for t_ms in 0..=8_000u64 {
+            let now = t0 + Duration::from_millis(t_ms);
+            while pending_acks
+                .front()
+                .is_some_and(|&(ready_ms, _)| ready_ms <= t_ms)
+            {
+                let (_, ack_seq) = pending_acks.pop_front().unwrap();
+                congested.on_ack(
+                    VideoFrameAck {
+                        acked_seq: ack_seq,
+                        flags: 0,
+                        render_delay_ms: 6,
+                        rx_kbps_div8: 500,
+                        jitter_ms: if t_ms < 200 { 3 } else { 15 },
+                    },
+                    now,
+                );
+                assert!(
+                    congested.auto_res_cap_px >= 1440,
+                    "real high-load congestion in !data_saver Auto must never downscale mid-session (t_ms={t_ms}, cap={})",
+                    congested.auto_res_cap_px
+                );
+            }
+            if t_ms >= next_send_ms {
+                seq += 1;
+                congested.record_frame_enqueued(seq, 40_000, true, now);
+                if seq > 2 {
+                    assert!(
+                        !congested.in_flight_bbr.get(&seq).unwrap().3,
+                        "large 40 KB motion frame #{seq} must NOT be app-limited"
+                    );
+                }
+                let rtt_ms = if t_ms < 200 { 50 } else { 175 };
+                pending_acks.push_back((t_ms + rtt_ms, seq));
+                next_send_ms = t_ms + 16;
+            }
+        }
+        assert!(
+            congested.target_bps < 3_600_000.0,
+            "real high-load congestion must cut target_bps below 3_600_000.0, got {}",
+            congested.target_bps
+        );
+        assert!(
+            congested.effective_stream_fps(60, true) < 60,
+            "real high-load congestion must throttle FPS below 60, got {}",
+            congested.effective_stream_fps(60, true)
+        );
+        assert!(
+            congested.auto_res_cap_px >= 1440,
+            "real high-load congestion in !data_saver Auto must keep auto_res_cap_px >= 1440, got {}",
+            congested.auto_res_cap_px
+        );
+    }
+
+    #[test]
+    fn wan_p2p_audit_guards_relay_60fps_tcp_demoted_empty_pipe_cap_and_udp_loss_demotion() {
+        let t0 = Instant::now();
+
+        // 1. 3 Mbps 60 fps relay `3_900 B` motion frame (62% of frame budget) must NOT be app-limited.
+        let mut relay = VideoQosController::new_for_link(true);
+        relay.set_link_profile(QosLinkProfile::OfficialRelay);
+        relay.set_fps_cap(60);
+        relay.current_fps = 60;
+        relay.seed_initial_rtt_ms(40);
+        relay.ensure_live_rate_control();
+        relay.target_bps = 3_000_000.0;
+        relay.record_frame_enqueued(1, 3_900, true, t0);
+        relay.record_frame_enqueued(2, 3_900, true, t0 + Duration::from_millis(16));
+        assert!(
+            !relay.in_flight_bbr.get(&2).unwrap().3,
+            "3 Mbps 60 fps relay 3_900 B motion frame must NOT be app-limited"
+        );
+
+        // 2. Optimistic 60 Mbps WAN P2P 45 KiB motion frame at 50ms RTT must NOT be app-limited.
+        let mut wan_opt = VideoQosController::new_for_link(false);
+        wan_opt.set_link_profile(QosLinkProfile::WanP2pDirect);
+        wan_opt.set_fps_cap(60);
+        wan_opt.current_fps = 60;
+        wan_opt.seed_initial_rtt_ms(50);
+        wan_opt.ensure_live_rate_control();
+        wan_opt.target_bps = 60_000_000.0;
+        wan_opt.record_frame_enqueued(1, 46_080, true, t0);
+        wan_opt.record_frame_enqueued(2, 46_080, true, t0 + Duration::from_millis(16));
+        assert!(
+            !wan_opt.in_flight_bbr.get(&2).unwrap().3,
+            "60 Mbps optimistic WAN P2P 45 KiB motion frame must NOT be app-limited"
+        );
+
+        // 3. TCP-demoted WanP2pDirect with standing queue 110ms must still cut bitrate.
+        let mut wan_tcp = VideoQosController::new_for_link(false);
+        wan_tcp.set_link_profile(QosLinkProfile::WanP2pDirect);
+        wan_tcp.set_tcp_demoted(true);
+        wan_tcp.set_h264_mode(true);
+        wan_tcp.set_fps_cap(60);
+        wan_tcp.seed_initial_rtt_ms(50);
+        wan_tcp.ensure_live_rate_control();
+        wan_tcp.target_bps = 12_000_000.0;
+        wan_tcp.in_slow_start = false;
+        let initial_tcp_bps = wan_tcp.target_bps;
+        for i in 1..=6u32 {
+            let sent = t0 + Duration::from_millis(u64::from(i) * 50);
+            wan_tcp.record_frame_enqueued(i, 1_843, true, sent);
+            wan_tcp.on_ack(
+                VideoFrameAck {
+                    acked_seq: i,
+                    flags: 0,
+                    render_delay_ms: 4,
+                    rx_kbps_div8: 40,
+                    jitter_ms: 10,
+                },
+                sent + Duration::from_millis(160), // ~110ms standing queue above 50ms baseline
+            );
+        }
+        assert!(
+            wan_tcp.target_bps < initial_tcp_bps,
+            "TCP-demoted WanP2pDirect with 110ms standing queue must cut bitrate, got {} (initial {initial_tcp_bps})",
+            wan_tcp.target_bps
+        );
+
+        // 4. empty_pipe_recovery must not overshoot empty_pipe_ceiling (HEVC: 7.2M * 0.78 = 5.616M).
+        let mut rec = VideoQosController::new_for_link(false);
+        rec.set_link_profile(QosLinkProfile::WanP2pDirect);
+        rec.set_h264_mode(true);
+        rec.set_fps_cap(60);
+        rec.seed_initial_rtt_ms(50);
+        rec.ensure_live_rate_control();
+        rec.target_bps = 4_800_000.0;
+        rec.in_slow_start = false;
+        let expected_ceil = (7_200_000.0 * rec.active_codec_efficiency.clamp(0.62, 1.0))
+            .max(3_500_000.0)
+            .min(rec.initial_auto_bps().min(rec.auto_link_ceil_bps()));
+        for i in 1..=20u32 {
+            let sent = t0 + Duration::from_millis(u64::from(i) * 500);
+            rec.record_frame_enqueued(i, 1_843, true, sent);
+            rec.on_ack(
+                VideoFrameAck {
+                    acked_seq: i,
+                    flags: 0,
+                    render_delay_ms: 4,
+                    rx_kbps_div8: 40,
+                    jitter_ms: 1,
+                },
+                sent + Duration::from_millis(50),
+            );
+        }
+        assert!(
+            rec.target_bps <= expected_ceil + 1.0,
+            "empty_pipe_recovery must not overshoot empty_pipe_ceiling ({expected_ceil}), got {}",
+            rec.target_bps
+        );
+
+        // 5. Sustained is_live_udp_loss on WanP2pDirect AND OfficialRelay (!data_saver) cuts bitrate
+        // promptly while locking auto_res_cap_px >= 1440 (no mid-session resolution flip).
+        for (label, is_relay, profile) in [
+            ("WanP2pDirect", false, QosLinkProfile::WanP2pDirect),
+            ("OfficialRelay", true, QosLinkProfile::OfficialRelay),
+        ] {
+            let mut loss_q = VideoQosController::new_for_link(is_relay);
+            loss_q.set_link_profile(profile);
+            loss_q.set_h264_mode(true);
+            loss_q.set_fps_cap(60);
+            loss_q.update_source_resolution(2560, 1440);
+            loss_q.auto_res_cap_px = 1440;
+            loss_q.seed_initial_rtt_ms(50);
+            loss_q.ensure_live_rate_control();
+            loss_q.target_bps = 6_000_000.0;
+            loss_q.in_slow_start = false;
+            for i in 1..=12u32 {
+                let sent = t0 + Duration::from_millis(u64::from(i) * 700);
+                loss_q.record_frame_enqueued(i, 1_843, true, sent);
+                loss_q.on_ack(
+                    VideoFrameAck {
+                        acked_seq: i,
+                        flags: kuku_proto::VIDEO_ACK_FLAG_UDP_LOSS_HINT,
+                        render_delay_ms: 4,
+                        rx_kbps_div8: 40,
+                        jitter_ms: 12,
+                    },
+                    sent + Duration::from_millis(50),
+                );
+                assert!(
+                    loss_q.auto_res_cap_px >= 1440,
+                    "sustained UDP loss on {label} (!data_saver) must keep resolution locked >= 1440, got {} at ack #{i}",
+                    loss_q.auto_res_cap_px
+                );
+            }
+            assert!(
+                loss_q.target_bps < 6_000_000.0,
+                "sustained UDP loss on {label} must cut target_bps below 6_000_000.0, got {}",
+                loss_q.target_bps
+            );
+            assert!(
+                loss_q.auto_res_cap_px >= 1440,
+                "sustained UDP loss on {label} (!data_saver) must keep auto_res_cap_px >= 1440, got {}",
+                loss_q.auto_res_cap_px
+            );
+        }
+
+        // 6. With data_saver = true, sustained < 1.35 Mbps congestion DOES still step 1080p -> 720p.
+        let mut ds_q = VideoQosController::new_for_link(true);
+        ds_q.set_link_profile(QosLinkProfile::OfficialRelay);
+        ds_q.set_data_saver(Some(true));
+        ds_q.set_h264_mode(true);
+        ds_q.set_fps_cap(30);
+        ds_q.update_source_resolution(1920, 1080);
+        ds_q.seed_initial_rtt_ms(50);
+        ds_q.ensure_live_rate_control();
+        ds_q.target_bps = 900_000.0;
+        ds_q.in_slow_start = false;
+        assert_eq!(ds_q.auto_res_cap_px, 1080);
+        for i in 1..=12u32 {
+            let sent = t0 + Duration::from_millis(u64::from(i) * 500);
+            ds_q.record_frame_enqueued(i, 4_000, true, sent);
+            ds_q.on_ack(
+                VideoFrameAck {
+                    acked_seq: i,
+                    flags: kuku_proto::VIDEO_ACK_FLAG_UDP_LOSS_HINT,
+                    render_delay_ms: 4,
+                    rx_kbps_div8: 40,
+                    jitter_ms: 12,
+                },
+                sent + Duration::from_millis(50),
+            );
+        }
+        assert_eq!(
+            ds_q.auto_res_cap_px, 720,
+            "data_saver = true with sustained < 1.35 Mbps congestion must still step 1080p -> 720p, got {}",
+            ds_q.auto_res_cap_px
+        );
     }
 
     #[test]

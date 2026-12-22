@@ -950,7 +950,12 @@ static HELPER_AVAIL_CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::
 #[cfg(target_os = "linux")]
 fn monotonic_ms() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
-    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+    (EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64).saturating_add(1)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn should_backoff_helper_connect(now_ms: u64, last_fail_ms: u64) -> bool {
+    last_fail_ms != 0 && now_ms.saturating_sub(last_fail_ms) < 800
 }
 
 #[cfg(target_os = "linux")]
@@ -987,7 +992,7 @@ fn with_helper_slot<T>(
     if g.is_none() {
         let now = monotonic_ms();
         let last_fail = slot.last_fail_ms.load(Ordering::Acquire);
-        if now.saturating_sub(last_fail) < 800 {
+        if should_backoff_helper_connect(now, last_fail) {
             return None;
         }
         let sock = Path::new(crate::linux_service::LINUX_HELPER_SOCK_PATH);
@@ -1039,6 +1044,7 @@ fn with_helper_slot<T>(
     };
     match res {
         Ok(v) => {
+            slot.last_fail_ms.store(0, Ordering::Release);
             set_helper_avail_cache(true);
             Some(v)
         }
@@ -1303,5 +1309,15 @@ mod tests {
         assert_eq!(op, OP_CAPTURE_DRM_FRAME);
         assert_eq!(payload, b"{\"ok\":true}");
         assert_eq!(consumed, frame.len());
+    }
+
+    #[test]
+    fn helper_connect_backoff_treats_zero_as_never_failed() {
+        assert!(!should_backoff_helper_connect(0, 0));
+        assert!(!should_backoff_helper_connect(1, 0));
+        assert!(!should_backoff_helper_connect(500, 0));
+        assert!(should_backoff_helper_connect(100, 1));
+        assert!(should_backoff_helper_connect(800, 1));
+        assert!(!should_backoff_helper_connect(801, 1));
     }
 }

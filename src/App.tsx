@@ -1932,6 +1932,93 @@ export default function App() {
     ((hostId: string, preferredTargetId?: string | null) => Promise<boolean>) | null
   >(null);
   const renderedFramesInSessionRef = useRef<number>(0);
+  // Bounded 6-entry LRU cache of detached snapshot canvases for instant multi-tab host switching.
+  const tabFrameSnapshotCacheRef = useRef<
+    Map<string, { canvas: HTMLCanvasElement; w: number; h: number; capturedAt: number }>
+  >(new Map());
+  // Tracks the last timestamp each host was connected over `direct_p2p` so relay fallbacks probe fast (4s).
+  const recentDirectP2pAtRef = useRef<Map<string, number>>(new Map());
+  const saveTabSnapshot = useCallback(
+    (hostId: string | null | undefined, targetId: string | null | undefined) => {
+      if (!hostId || !targetId) return;
+      if (renderedFramesInSessionRef.current <= 0) return;
+      const renderer = activeRendererRef.current;
+      if (!renderer) return;
+      const snap = renderer.captureSnapshotCanvas(1920);
+      if (!snap) return;
+      const cache = tabFrameSnapshotCacheRef.current;
+      const key = `${hostId}::${targetId}`;
+      const existing = cache.get(key);
+      if (existing && existing.canvas !== snap.canvas) {
+        existing.canvas.width = 0;
+        existing.canvas.height = 0;
+        cache.delete(key);
+      }
+      cache.set(key, { ...snap, capturedAt: Date.now() });
+      while (cache.size > 6) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldest = cache.get(oldestKey);
+        if (oldest) {
+          oldest.canvas.width = 0;
+          oldest.canvas.height = 0;
+        }
+        cache.delete(oldestKey);
+      }
+    },
+    []
+  );
+  const getTabSnapshot = useCallback(
+    (hostId: string | null | undefined, targetId: string | null | undefined) => {
+      if (!hostId || !targetId) return null;
+      const cache = tabFrameSnapshotCacheRef.current;
+      const key = `${hostId}::${targetId}`;
+      const entry = cache.get(key);
+      if (!entry) return null;
+      if (entry.canvas.width <= 0 || entry.canvas.height <= 0 || entry.w <= 0 || entry.h <= 0) {
+        entry.canvas.width = 0;
+        entry.canvas.height = 0;
+        cache.delete(key);
+        return null;
+      }
+      cache.delete(key);
+      cache.set(key, entry);
+      return entry;
+    },
+    []
+  );
+  const evictHostSnapshots = useCallback(
+    (hostId?: string | null, targetId?: string | null) => {
+      const cache = tabFrameSnapshotCacheRef.current;
+      if (!hostId) {
+        for (const entry of cache.values()) {
+          entry.canvas.width = 0;
+          entry.canvas.height = 0;
+        }
+        cache.clear();
+        return;
+      }
+      if (targetId) {
+        const key = `${hostId}::${targetId}`;
+        const entry = cache.get(key);
+        if (entry) {
+          entry.canvas.width = 0;
+          entry.canvas.height = 0;
+          cache.delete(key);
+        }
+        return;
+      }
+      const prefix = `${hostId}::`;
+      for (const [key, entry] of cache.entries()) {
+        if (key.startsWith(prefix)) {
+          entry.canvas.width = 0;
+          entry.canvas.height = 0;
+          cache.delete(key);
+        }
+      }
+    },
+    []
+  );
   const lastStageUserInputAtRef = useRef<number>(0);
   const h264CodecRef = useRef<H264CodecSupport | null>(null);
   const h264RuntimeFailedRef = useRef<boolean>(false);
@@ -4007,6 +4094,8 @@ export default function App() {
       setHasPendingReconnect(pendingReconnectRef.current.size > 0);
       setHosts((prev) => prev.filter((h) => h.host_id !== hid));
       setHostSessionScopes((prev) => removeHostSessionScope(prev, hid));
+      evictHostSnapshots(hid);
+      recentDirectP2pAtRef.current.delete(hid);
       if (
         cur.windowView.kind === "main" &&
         (selectedHostIdRef.current === hid ||
@@ -4060,6 +4149,8 @@ export default function App() {
       setHasPendingReconnect(pendingReconnectRef.current.size > 0);
       setHosts((prev) => prev.filter((h) => h.host_id !== hid));
       setHostSessionScopes((prev) => removeHostSessionScope(prev, hid));
+      evictHostSnapshots(hid);
+      recentDirectP2pAtRef.current.delete(hid);
       if (
         cur.windowView.kind === "main" &&
         (selectedHostIdRef.current === hid ||
@@ -6339,6 +6430,9 @@ export default function App() {
   const liveTransportKindRef = useRef<string | null>(activeHostTransport);
   useEffect(() => {
     liveTransportKindRef.current = activeHostTransport;
+    if (activeHostId && activeHostTransport === "direct_p2p") {
+      recentDirectP2pAtRef.current.set(activeHostId, Date.now());
+    }
   }, [activeHostId, activeHostTransport]);
   const activeTargetId = activeTarget?.id ?? null;
   const activeTargetStatus = activeTarget?.status ?? null;
@@ -10925,11 +11019,21 @@ export default function App() {
     activeTargetStatus === "running" || activeTargetStatus === "online";
   const isStoppedRender =
     activeTargetStatus === "stopped" || activeTargetStatus === "failed";
+  const nextTabSnapshotForPreserve =
+    streamShouldRun &&
+    !isStoppedRender &&
+    activeHostId &&
+    activeTargetId &&
+    activeHostConnected &&
+    activeTargetRunnable &&
+    activeHostId !== prevStreamHostIdRef.current
+      ? tabFrameSnapshotCacheRef.current.has(`${activeHostId}::${activeTargetId}`)
+      : false;
   preserveCanvasPixelsOnDisposeRef.current = Boolean(
     streamShouldRun &&
       !isStoppedRender &&
       activeHostId &&
-      activeHostId === prevStreamHostIdRef.current
+      (activeHostId === prevStreamHostIdRef.current || nextTabSnapshotForPreserve)
   );
 
   // Main stream transport + WebGL CrispFrameRenderer + WebCodecs VideoDecoder effect:
@@ -10939,6 +11043,16 @@ export default function App() {
   useEffect(() => {
     const switchedHost = activeHostId !== prevStreamHostIdRef.current;
     prevStreamHostIdRef.current = activeHostId;
+    const cachedTabSnapshot =
+      switchedHost &&
+      activeHostId &&
+      activeTargetId &&
+      streamShouldRun &&
+      activeHostConnected &&
+      activeTargetRunnable &&
+      !isStoppedRender
+        ? getTabSnapshot(activeHostId, activeTargetId)
+        : null;
 
     lastSeqRef.current = 0;
     lastRxH264SeqRef.current = 0;
@@ -11029,8 +11143,14 @@ export default function App() {
       setSpacePanHeld(false);
       spacePanHeldRef.current = false;
       setStreamStale(false);
-      setHasFirstFrame(false);
-      setStreamStats({ fps: 0, w: 0, h: 0 });
+      if (cachedTabSnapshot) {
+        streamDimsRef.current = { w: cachedTabSnapshot.w, h: cachedTabSnapshot.h };
+        setStreamStats({ fps: 0, w: cachedTabSnapshot.w, h: cachedTabSnapshot.h });
+        setHasFirstFrame(true);
+      } else {
+        setHasFirstFrame(false);
+        setStreamStats({ fps: 0, w: 0, h: 0 });
+      }
     } else if (!activeHostConnected) {
       lastAppliedStreamQualityRef.current = null;
       setStreamStats((prev) => (prev.fps === 0 ? prev : { ...prev, fps: 0 }));
@@ -11181,6 +11301,15 @@ export default function App() {
     rebindCanvasBridgeRef.current = () => {
       getRenderer();
     };
+    if (cachedTabSnapshot) {
+      const snapRenderer = getRenderer();
+      snapRenderer?.renderSnapshot(
+        cachedTabSnapshot.canvas,
+        cachedTabSnapshot.w,
+        cachedTabSnapshot.h,
+        true
+      );
+    }
 
     let firstFrameNotified = !switchedHost && renderedFramesInSessionRef.current > 0;
     const clearFirstFrameWatchdog = () => {
@@ -11996,36 +12125,50 @@ export default function App() {
     let codecProbePending = h264CodecRef.current === null;
     const preProbeH264Queue: ArrayBuffer[] = [];
 
-    void probeWebCodecsH264().then((support) => {
-      if (cancelled) return;
+    if (h264CodecRef.current !== null) {
+      const support = h264CodecRef.current;
       codecProbePending = false;
-      h264CodecRef.current = support;
-      setLocalCodecSupport(support);
-      const preferH264 = Boolean(support && !h264RuntimeFailedRef.current);
-      if (preferH264 && support) {
-        const dec = ensureH264Decoder(support);
-        while (preProbeH264Queue.length > 0) {
-          const queued = preProbeH264Queue.shift();
-          if (queued) {
-            dec.decodePacket(queued);
-          }
-        }
+      if (!h264RuntimeFailedRef.current) {
+        ensureH264Decoder(support);
       } else {
-        if (!support) {
-          logDiag(
-            "warn",
-            "video.decoder",
-            "probeWebCodecsH264 returned null; falling back to RGB565-Fast"
-          );
-        }
-        preProbeH264Queue.length = 0;
         setActiveCodecLabel("RGB565-Fast");
       }
       const initialTargetId = activeTargetIdRef.current;
       if (initialTargetId) {
         dispatchStreamSubscribeForTarget(initialTargetId, false);
       }
-    });
+    } else {
+      void probeWebCodecsH264().then((support) => {
+        if (cancelled) return;
+        codecProbePending = false;
+        h264CodecRef.current = support;
+        setLocalCodecSupport(support);
+        const preferH264 = Boolean(support && !h264RuntimeFailedRef.current);
+        if (preferH264 && support) {
+          const dec = ensureH264Decoder(support);
+          while (preProbeH264Queue.length > 0) {
+            const queued = preProbeH264Queue.shift();
+            if (queued) {
+              dec.decodePacket(queued);
+            }
+          }
+        } else {
+          if (!support) {
+            logDiag(
+              "warn",
+              "video.decoder",
+              "probeWebCodecsH264 returned null; falling back to RGB565-Fast"
+            );
+          }
+          preProbeH264Queue.length = 0;
+          setActiveCodecLabel("RGB565-Fast");
+        }
+        const initialTargetId = activeTargetIdRef.current;
+        if (initialTargetId) {
+          dispatchStreamSubscribeForTarget(initialTargetId, false);
+        }
+      });
+    }
 
     let bwWindowStart = performance.now();
     let lastGfxDiagAt = bwWindowStart;
@@ -12943,6 +13086,7 @@ export default function App() {
     }
 
     const handleWindowUnload = () => {
+      evictHostSnapshots();
       clearFirstFrameWatchdog();
       if (ws) {
         const closingSocket = ws;
@@ -13031,6 +13175,13 @@ export default function App() {
       }
       h264Decoder?.dispose();
       h264Decoder = null;
+      if (
+        renderedFramesInSessionRef.current > 0 &&
+        subscribedHostInWindowRef.current === activeHostId &&
+        activeStreamTargetIdInSessionRef.current
+      ) {
+        saveTabSnapshot(activeHostId, activeStreamTargetIdInSessionRef.current);
+      }
       if (activeRendererRef.current === renderer) {
         activeRendererRef.current = null;
       }
@@ -14929,6 +15080,9 @@ export default function App() {
             const prevKind = liveTransportKindRef.current;
             if (upgraded.transport_kind) {
               liveTransportKindRef.current = upgraded.transport_kind;
+              if (upgraded.transport_kind === "direct_p2p") {
+                recentDirectP2pAtRef.current.set(activeHostId, Date.now());
+              }
             }
             if (
               prevKind !== "direct_p2p" &&
@@ -14979,7 +15133,16 @@ export default function App() {
     ) {
       return;
     }
-    const SILENT_UPGRADE_BACKOFF_MS = [25_000, 60_000, 150_000, 300_000] as const;
+    const RECENT_DIRECT_P2P_TTL_MS = 15 * 60 * 1000;
+    const lastDirectAt = recentDirectP2pAtRef.current.get(activeHostId) ?? 0;
+    const wasRecentlyDirect =
+      lastDirectAt > 0 && Date.now() - lastDirectAt <= RECENT_DIRECT_P2P_TTL_MS;
+    if (lastDirectAt > 0 && !wasRecentlyDirect) {
+      recentDirectP2pAtRef.current.delete(activeHostId);
+    }
+    const SILENT_UPGRADE_BACKOFF_MS = wasRecentlyDirect
+      ? ([4_000, 25_000, 60_000, 150_000, 300_000] as const)
+      : ([25_000, 60_000, 150_000, 300_000] as const);
     let cancelled = false;
     let timer = 0;
     let step = 0;
@@ -15050,6 +15213,9 @@ export default function App() {
           }
           if (meta.transport_kind) {
             liveTransportKindRef.current = meta.transport_kind;
+            if (meta.transport_kind === "direct_p2p") {
+              recentDirectP2pAtRef.current.set(activeHostId, Date.now());
+            }
           }
           if (typeof meta.local_nic_hash === "number" && meta.local_nic_hash > 0) {
             const prevHash = lastLocalNicHashRef.current;
@@ -15628,8 +15794,32 @@ export default function App() {
           void remoteApi.releaseRemoteModifiers(prevHostId, prevTargetId).catch(() => {});
         }
         if (prevHostId !== host.host_id) {
+          saveTabSnapshot(
+            subscribedHostInWindowRef.current || prevHostId,
+            activeStreamTargetIdInSessionRef.current || prevTargetId
+          );
           renderedFramesInSessionRef.current = 0;
-          streamDimsRef.current = { w: 0, h: 0 };
+          const nextRunnable =
+            host.connected &&
+            target.status !== "stopped" &&
+            target.status !== "offline" &&
+            target.status !== "paused";
+          const nextSnap = nextRunnable ? getTabSnapshot(host.host_id, target.id) : null;
+          if (nextSnap) {
+            streamDimsRef.current = { w: nextSnap.w, h: nextSnap.h };
+            setStreamStats({ fps: 0, w: nextSnap.w, h: nextSnap.h });
+            setStreamStale(false);
+            setHasFirstFrame(true);
+            activeRendererRef.current?.renderSnapshot(
+              nextSnap.canvas,
+              nextSnap.w,
+              nextSnap.h,
+              true
+            );
+          } else {
+            streamDimsRef.current = { w: 0, h: 0 };
+            setHasFirstFrame(false);
+          }
         }
         lastSeqRef.current = 0;
         if (cssRotated90Ref.current !== 0) {
@@ -15669,7 +15859,14 @@ export default function App() {
           .catch(() => {});
       }
     },
-    [exitRelativeMouseLock, handleResetViewport, windowView.kind, resetMobileMouse]
+    [
+      exitRelativeMouseLock,
+      getTabSnapshot,
+      handleResetViewport,
+      saveTabSnapshot,
+      windowView.kind,
+      resetMobileMouse,
+    ]
   );
   handleSelectStageTargetRef.current = handleSelectStageTarget;
 
@@ -17804,6 +18001,8 @@ export default function App() {
         }
       }
       remoteApi.resetSessionTraffic(hostId);
+      evictHostSnapshots(hostId);
+      recentDirectP2pAtRef.current.delete(hostId);
       setSessionTrafficBytes(0);
       setHostSessionScopes((prev) => removeHostSessionScope(prev, hostId));
       setThumbnails((prev) => {
@@ -17910,6 +18109,10 @@ export default function App() {
         releaseAllHeldKeysRef.current?.(true);
         flushInputForTabSwitch(curHostId, curTargetId);
         if (activeEntry.hostId !== curHostId) {
+          saveTabSnapshot(
+            subscribedHostInWindowRef.current || curHostId,
+            activeStreamTargetIdInSessionRef.current || curTargetId
+          );
           if (curHostId) {
             lastDeactivatedHostRef.current = {
               hostId: curHostId,
@@ -17919,7 +18122,33 @@ export default function App() {
             void flushDeactivatedHostClipboardOnSwitchRef.current?.(curHostId, curTargetId ?? null);
           }
           renderedFramesInSessionRef.current = 0;
-          streamDimsRef.current = { w: 0, h: 0 };
+          const nextHostObj = hostsLatestRef.current.find((h) => h.host_id === activeEntry.hostId);
+          const nextTargetObj = nextHostObj?.targets.find((tg) => tg.id === activeEntry.targetId);
+          const nextRunnable = Boolean(
+            nextHostObj?.connected &&
+              nextTargetObj &&
+              nextTargetObj.status !== "stopped" &&
+              nextTargetObj.status !== "offline" &&
+              nextTargetObj.status !== "paused"
+          );
+          const nextSnap = nextRunnable
+            ? getTabSnapshot(activeEntry.hostId, activeEntry.targetId)
+            : null;
+          if (nextSnap) {
+            streamDimsRef.current = { w: nextSnap.w, h: nextSnap.h };
+            setStreamStats({ fps: 0, w: nextSnap.w, h: nextSnap.h });
+            setStreamStale(false);
+            setHasFirstFrame(true);
+            activeRendererRef.current?.renderSnapshot(
+              nextSnap.canvas,
+              nextSnap.w,
+              nextSnap.h,
+              true
+            );
+          } else {
+            streamDimsRef.current = { w: 0, h: 0 };
+            setHasFirstFrame(false);
+          }
           setSessionTrafficBytes(remoteApi.getSessionTrafficBytes(activeEntry.hostId));
           setCssRotated90(0);
           setStageReconnectStatus(null);
@@ -17954,7 +18183,7 @@ export default function App() {
         setSelectedTargetId(activeEntry.targetId);
       }
     },
-    [flushInputForTabSwitch, handleResetViewport]
+    [flushInputForTabSwitch, getTabSnapshot, handleResetViewport, saveTabSnapshot]
   );
   applyStageWindowPayloadRef.current = applyStageWindowPayload;
 
@@ -18025,6 +18254,14 @@ export default function App() {
           }
         }
         try {
+          const hasOtherTabForHost = tabs.some(
+            (tb) => tb.hostId === entry.hostId && tb.targetId !== entry.targetId
+          );
+          if (hasOtherTabForHost) {
+            evictHostSnapshots(entry.hostId, entry.targetId);
+          } else {
+            evictHostSnapshots(entry.hostId);
+          }
           const next = await remoteApi.closeStageWindowTab(entry.hostId, entry.targetId, true);
           applyStageWindowPayload(next);
           await refreshHosts();
@@ -18045,6 +18282,7 @@ export default function App() {
       applyStageWindowPayload,
       blackoutEnabled,
       disconnectHostCleanly,
+      evictHostSnapshots,
       flushInputForTabSwitch,
       hostMuted,
       hosts,
