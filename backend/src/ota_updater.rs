@@ -62,6 +62,7 @@ pub const fn is_community_build() -> bool {
 /// iOS merged `.ipa` packaging, open-source `community-build`, and no-`cloud` Split OTA isolation.
 pub const fn is_split_ota_allowed() -> bool {
     #[cfg(any(
+        feature = "store-channel",
         target_os = "ios",
         all(target_os = "android", not(feature = "role-agent")),
         not(feature = "cloud")
@@ -70,6 +71,7 @@ pub const fn is_split_ota_allowed() -> bool {
         false
     }
     #[cfg(not(any(
+        feature = "store-channel",
         target_os = "ios",
         all(target_os = "android", not(feature = "role-agent")),
         not(feature = "cloud")

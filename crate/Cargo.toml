@@ -12,6 +12,7 @@ cloud = []
 piv = []
 piv-mock = ["piv"]
 ssh-fallback = ["dep:russh"]
+store-channel = []
 
 [dependencies]
 argon2.workspace = true

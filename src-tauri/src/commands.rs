@@ -15238,3 +15238,92 @@ mod tests {
         assert!(!is_last_remote_clipboard_write_seq(778));
     }
 }
+
+#[tauri::command]
+pub fn get_plugin_host_snapshot(
+    state: State<'_, RemoteAppState>,
+) -> kuku_remote_backend::plugin_host::PluginHostSnapshotView {
+    kuku_remote_backend::plugin_host::get_plugin_host_snapshot(&state.data_dir)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn set_plugin_host_state(
+    state: State<'_, RemoteAppState>,
+    plugin_id: String,
+    installed: bool,
+    enabled: bool,
+    version: String,
+    source: Option<String>,
+    purge_config: Option<bool>,
+) -> Result<kuku_remote_backend::plugin_host::PluginHostStateDoc, String> {
+    kuku_remote_backend::plugin_host::set_plugin_state(
+        &state.data_dir,
+        &plugin_id,
+        installed,
+        enabled,
+        &version,
+        source.as_deref().unwrap_or("bundled"),
+        purge_config.unwrap_or(false),
+    )
+}
+
+#[tauri::command]
+pub fn get_plugin_isolated_config(
+    state: State<'_, RemoteAppState>,
+    plugin_id: String,
+) -> Result<kuku_remote_backend::plugin_host::PluginIsolatedConfigBundle, String> {
+    kuku_remote_backend::plugin_host::get_plugin_isolated_config(&state.data_dir, &plugin_id)
+}
+
+#[tauri::command]
+pub fn save_plugin_isolated_config(
+    state: State<'_, RemoteAppState>,
+    plugin_id: String,
+    plain: serde_json::Map<String, serde_json::Value>,
+    secrets: std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    kuku_remote_backend::plugin_host::save_plugin_isolated_config(
+        &state.data_dir,
+        &plugin_id,
+        plain,
+        secrets,
+    )
+}
+
+#[tauri::command]
+pub fn record_plugin_runtime_fault(
+    state: State<'_, RemoteAppState>,
+    plugin_id: String,
+    message: String,
+) -> Result<kuku_remote_backend::plugin_host::PluginRuntimeEntry, String> {
+    kuku_remote_backend::plugin_host::record_plugin_fault(&state.data_dir, &plugin_id, &message)
+}
+
+#[tauri::command]
+pub fn clear_plugin_runtime_quarantine(
+    state: State<'_, RemoteAppState>,
+    plugin_id: String,
+) -> Result<kuku_remote_backend::plugin_host::PluginHostStateDoc, String> {
+    kuku_remote_backend::plugin_host::clear_plugin_quarantine(&state.data_dir, &plugin_id)
+}
+
+#[tauri::command]
+pub fn install_plugin_kpk_base64(
+    state: State<'_, RemoteAppState>,
+    kpk_base64: String,
+    authority_pubkey_hex: String,
+    auto_enable: Option<bool>,
+) -> Result<kuku_remote::plugin_pkg::KpkManifest, String> {
+    if !kuku_remote_backend::plugin_host::is_dynamic_plugins_allowed() {
+        return Err("dynamic plugin installation is disabled in this channel".to_owned());
+    }
+    let bytes = kuku_remote::base64_decode(kpk_base64.trim())
+        .ok_or_else(|| "invalid base64 kpk payload".to_owned())?;
+    kuku_remote_backend::plugin_host::install_verified_kpk_bytes(
+        &state.data_dir,
+        &bytes,
+        authority_pubkey_hex.trim(),
+        auto_enable.unwrap_or(false),
+    )
+}

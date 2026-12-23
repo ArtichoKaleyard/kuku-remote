@@ -1,7 +1,3 @@
-import {
-  getHotUiBootDescriptor,
-  reportHotUiBootFailure,
-} from "./api/remote";
 import { createHotUiWatchdog } from "./utils/hotUiWatchdog";
 
 declare global {
@@ -26,12 +22,20 @@ async function bootstrapKuKuRemote(): Promise<void> {
     window.__KUKU_HOT_UI_BOOT_STARTED__ = true;
   }
 
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    await import("./main");
+    return;
+  }
+
   if (import.meta.env.DEV) {
     await import("./main");
     return;
   }
 
   try {
+    const { getHotUiBootDescriptor, reportHotUiBootFailure } = await import(
+      "./api/remote"
+    );
     const desc = await getHotUiBootDescriptor();
     if (desc.active && desc.baseUrl && desc.entryJs) {
       const base = desc.baseUrl.replace(/\/$/, "");

@@ -361,6 +361,33 @@ fn handle_kukuota_uri_request(
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
 
+#[cfg(not(any(
+    feature = "store-channel",
+    target_os = "ios",
+    all(target_os = "android", not(feature = "role-agent"))
+)))]
+fn handle_kukuplugin_uri_request(
+    data_dir: &Path,
+    request: tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    let host = request.uri().host().unwrap_or("");
+    let resp = kuku_remote_backend::plugin_host::resolve_kukuplugin_asset(
+        data_dir,
+        request.method().as_str(),
+        host,
+        request.uri().path(),
+    );
+    let mut b = tauri::http::Response::builder()
+        .status(resp.status)
+        .header("Content-Type", resp.content_type)
+        .header("X-Content-Type-Options", "nosniff");
+    if let Some(csp) = resp.csp {
+        b = b.header("Content-Security-Policy", csp);
+    }
+    b.body(resp.body)
+        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+}
+
 #[cfg(not(mobile))]
 static NEXT_DESKTOP_WIN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -3010,6 +3037,20 @@ pub fn run() {
             .unwrap_or_else(resolve_remote_data_dir);
         handle_kukuota_uri_request(&dir, request)
     });
+    #[cfg(not(any(
+        feature = "store-channel",
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    )))]
+    let builder = builder.register_uri_scheme_protocol("kukuplugin", |ctx, request| {
+        use tauri::Manager;
+        let dir = ctx
+            .app_handle()
+            .try_state::<RemoteAppState>()
+            .map(|st| st.data_dir.clone())
+            .unwrap_or_else(resolve_remote_data_dir);
+        handle_kukuplugin_uri_request(&dir, request)
+    });
     #[cfg(all(target_os = "android", feature = "role-agent"))]
     let builder = builder.plugin(init_android_agent_plugin());
     #[cfg(all(target_os = "android", feature = "role-controller"))]
@@ -4083,6 +4124,13 @@ pub fn run() {
             commands::resize_ssh_fallback_terminal,
             commands::signal_ssh_fallback_terminal,
             commands::poll_ssh_fallback_terminal_output,
+            commands::get_plugin_host_snapshot,
+            commands::set_plugin_host_state,
+            commands::get_plugin_isolated_config,
+            commands::save_plugin_isolated_config,
+            commands::record_plugin_runtime_fault,
+            commands::clear_plugin_runtime_quarantine,
+            commands::install_plugin_kpk_base64,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build KuKu Remote Tauri application");

@@ -27,6 +27,7 @@ pub mod p2p_config;
 #[cfg(feature = "piv")]
 pub mod piv;
 mod piv_software;
+pub mod plugin_pkg;
 pub mod portmap;
 pub mod portable;
 pub mod preflight;

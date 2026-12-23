@@ -5092,6 +5092,9 @@ export async function pasteTextSafe(): Promise<string> {
 }
 
 export function getHotUiBootDescriptor(): Promise<import("../types/remote").HotUiBootDescriptor> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    return Promise.resolve({ active: false } as unknown as import("../types/remote").HotUiBootDescriptor);
+  }
   return invoke<import("../types/remote").HotUiBootDescriptor>("get_hot_ui_boot_descriptor");
 }
 
@@ -5100,6 +5103,9 @@ export function confirmHotUiHealthy(version: string): Promise<void> {
 }
 
 export function reportHotUiBootFailure(version: string, reason: string): Promise<void> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    return Promise.resolve();
+  }
   return invoke<void>("report_hot_ui_boot_failure", { version, reason });
 }
 
@@ -5256,4 +5262,61 @@ export function capturePointerSafe(el: Element | null | undefined, pointerId: nu
     // WebKit (notably iOS 14 WKWebView) throws NotFoundError/InvalidStateError on synthetic
     // or non-active pointers; ignore so gesture handling continues normally.
   }
+}
+
+export async function getNativePluginHostSnapshot(): Promise<unknown> {
+  return invoke("get_plugin_host_snapshot");
+}
+
+export async function setNativePluginHostState(params: {
+  pluginId: string;
+  installed: boolean;
+  enabled: boolean;
+  version: string;
+  source?: string;
+  purgeConfig?: boolean;
+}): Promise<unknown> {
+  return invoke("set_plugin_host_state", params);
+}
+
+export async function getNativePluginIsolatedConfig(pluginId: string): Promise<{
+  pluginId: string;
+  plain: Record<string, unknown>;
+  secrets: Record<string, string>;
+}> {
+  return invoke("get_plugin_isolated_config", { pluginId });
+}
+
+export async function saveNativePluginIsolatedConfig(params: {
+  pluginId: string;
+  plain: Record<string, unknown>;
+  secrets: Record<string, string>;
+}): Promise<void> {
+  return invoke("save_plugin_isolated_config", params);
+}
+
+export async function recordNativePluginFault(
+  pluginId: string,
+  message: string
+): Promise<unknown> {
+  return invoke("record_plugin_runtime_fault", { pluginId, message });
+}
+
+export async function clearNativePluginQuarantine(pluginId: string): Promise<unknown> {
+  return invoke("clear_plugin_runtime_quarantine", { pluginId });
+}
+
+export async function installNativePluginKpkBase64(
+  kpkBase64: string,
+  authorityPubkeyHex: string,
+  autoEnable = false
+): Promise<unknown> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    throw new Error("Dynamic plugin installation is disabled in store builds");
+  }
+  return invoke("install_plugin_kpk_base64", {
+    kpkBase64,
+    authorityPubkeyHex,
+    autoEnable,
+  });
 }

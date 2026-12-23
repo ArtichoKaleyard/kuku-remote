@@ -11,6 +11,17 @@ pub const WINDOWS_SERVICE_NAME: &str = "KuKuRemoteService";
 pub const WINDOWS_SYSTEM_HOST_DATA_DIR: &str = r"C:\ProgramData\KuKuRemote\SystemHost";
 pub const SOURCE_USER_DIR_FILE: &str = "source_user_data_dir.txt";
 
+static WINDOWS_SERVICE_MODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn mark_windows_service_mode() {
+    WINDOWS_SERVICE_MODE.store(true, std::sync::atomic::Ordering::Release);
+}
+
+pub fn is_windows_service_mode() -> bool {
+    WINDOWS_SERVICE_MODE.load(std::sync::atomic::Ordering::Acquire)
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct WindowsPreloginStatus {
     pub supported: bool,
@@ -897,6 +908,7 @@ fn select_prelogin_worker_desktop_order(user_logged_in: bool) -> [&'static str; 
 
 #[cfg(target_os = "windows")]
 pub fn run_headless_loginwindow_agent() {
+    mark_windows_service_mode();
     let sys_dir = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
     let _ = fs::create_dir_all(&sys_dir);
     kuku_proto::init_diagnostic_logger(
@@ -1170,6 +1182,7 @@ fn notify_service_loop_wakeup() {
 
 #[cfg(target_os = "windows")]
 pub fn run_windows_service_entry() {
+    mark_windows_service_mode();
     use windows::core::PWSTR;
     use windows::Win32::System::Services::{
         StartServiceCtrlDispatcherW, SERVICE_TABLE_ENTRYW,
@@ -6110,5 +6123,25 @@ mod tests {
         let mut arm64 = pe;
         arm64[0x84..0x86].copy_from_slice(&0xaa64u16.to_le_bytes());
         assert!(verify_windows_pe64_header(&arm64).is_err());
+    }
+
+    #[test]
+    fn copy_host_profile_files_never_copies_plugins_subdir() {
+        let base = std::env::temp_dir().join(format!(
+            "kuku-win-svc-plugin-iso-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let src = base.join("src");
+        let dst = base.join("dst");
+        let _ = fs::create_dir_all(src.join("plugins/packages/evil@1.0.0"));
+        let _ = fs::write(src.join("plugins/plugins-state.json"), b"{}");
+        let _ = fs::write(src.join("plugins/packages/evil@1.0.0/payload.js"), b"bad");
+        let _ = fs::write(src.join("host_security.json"), b"{\"ok\":true}");
+
+        copy_host_profile_files(&src, &dst);
+
+        assert!(dst.join("host_security.json").is_file());
+        assert!(!dst.join("plugins").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

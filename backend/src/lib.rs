@@ -31,6 +31,7 @@ pub mod ota_rollback;
 pub mod ota_updater;
 pub mod pin_vault;
 pub mod piv_auth;
+pub mod plugin_host;
 pub mod port_mapping;
 #[cfg(feature = "cloud")]
 pub mod qr_login;

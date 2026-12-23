@@ -3003,18 +3003,21 @@ export async function webInvoke<T>(
     }
   }
 
-  switch (cmd) {
-    case "get_hot_ui_boot_descriptor": {
-      return {
-        active: false,
-        version: WEB_APP_VERSION,
-        nativeVersion: WEB_APP_VERSION,
-        baseUrl: "",
-        entryJs: "",
-        cssFiles: [],
-      } as unknown as T;
-    }
+  if (
+    !(typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) &&
+    cmd === "get_hot_ui_boot_descriptor"
+  ) {
+    return {
+      active: false,
+      version: WEB_APP_VERSION,
+      nativeVersion: WEB_APP_VERSION,
+      baseUrl: "",
+      entryJs: "",
+      cssFiles: [],
+    } as unknown as T;
+  }
 
+  switch (cmd) {
     case "confirm_hot_ui_healthy":
     case "report_hot_ui_boot_failure":
     case "confirm_app_boot_healthy":
