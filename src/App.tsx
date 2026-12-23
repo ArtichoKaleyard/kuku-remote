@@ -31,17 +31,23 @@ import {
 } from "./utils/mobileMouseGestures";
 import {
   capturePointerSafe,
+  clearNativePluginQuarantine,
   copyTextSafe,
+  detectNativeLegacyDiskPluginMigrations,
   emitHostEvent,
   flushPendingRollbackFeedback,
   getCurrentWindowLabel,
+  getNativePluginHostSnapshot,
   getOtaRollbackStatus,
   isIosClient,
   isWebControllerRuntime,
   listenHostEvent as listen,
   pasteTextSafe,
   persistRollbackFeedbackTicketReceipt,
+  recordNativePluginFault,
   remoteApi,
+  saveNativePluginIsolatedConfig,
+  setNativePluginHostState,
   tryWebKeyboardLockForFullscreen,
   triggerHapticSafe,
 } from "./api/remote";
@@ -205,7 +211,12 @@ import type {
   PortMappingPrefillRequest,
 } from "./components/PortMappingPanel";
 import { PluginSlotErrorBoundary } from "./plugins/PluginSlotHost";
-import { usePluginEnabled } from "./plugins/pluginRegistry";
+import {
+  hydratePluginRegistryFromNativeHost,
+  pluginRegistry,
+  usePluginEnabled,
+  type NativePluginHostSnapshotLike,
+} from "./plugins/pluginRegistry";
 import type { LegacyMigrationSignals, OfficialPluginId } from "./plugins/pluginTypes";
 
 const LazyScreenWallGridView = lazy(() =>
@@ -23944,6 +23955,33 @@ export default function App() {
   const isMobileTerminalActive = Boolean(isMobileUi && activeSection === "terminal");
   const isMobileTerminalFullscreen = Boolean(isMobileTerminalActive && terminalFullscreen);
 
+  const [diskMigrationIds, setDiskMigrationIds] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (isWebControllerRuntime()) {
+      return;
+    }
+    pluginRegistry.attachNativeSyncBridge({
+      setState: setNativePluginHostState,
+      saveConfig: saveNativePluginIsolatedConfig,
+      recordFault: recordNativePluginFault,
+      clearQuarantine: clearNativePluginQuarantine,
+    });
+    let cancelled = false;
+    void hydratePluginRegistryFromNativeHost({
+      getSnapshot: () => getNativePluginHostSnapshot() as Promise<NativePluginHostSnapshotLike>,
+      detectDiskMigrations: detectNativeLegacyDiskPluginMigrations,
+    }).then((ids) => {
+      if (!cancelled && ids.length > 0) {
+        setDiskMigrationIds(ids);
+      }
+    });
+    return () => {
+      cancelled = true;
+      pluginRegistry.attachNativeSyncBridge(null);
+    };
+  }, []);
+
   const pluginMigrationSignals = useMemo<LegacyMigrationSignals>(() => {
     let hasCustomTouchKeymapPlans = false;
     try {
@@ -23952,11 +23990,17 @@ export default function App() {
       hasCustomTouchKeymapPlans = false;
     }
     return {
-      hasPortMappingRules: portMappingRules.length > 0,
+      hasPortMappingRules:
+        portMappingRules.length > 0 || diskMigrationIds.includes("kuku.port-mapping"),
       hasScreenWallPins: screenWallConfig.items.length > 0,
       hasCustomTouchKeymapPlans,
-      hasHostTotpOrExpertPrefs: Boolean(agentHostStatus?.host_totp_enabled),
-      hasPowerWolOrWebhook: Boolean(agentHostStatus?.wol_enabled),
+      hasHostTotpOrExpertPrefs:
+        Boolean(agentHostStatus?.host_totp_enabled) ||
+        diskMigrationIds.includes("kuku.expert-tuning"),
+      hasPowerWolOrWebhook:
+        Boolean(agentHostStatus?.wol_enabled) ||
+        diskMigrationIds.includes("kuku.power-control"),
+      hasMcpGatewayEnabled: diskMigrationIds.includes("kuku.mcp-gateway"),
       hasClipboardFileSyncOrFsScope: Boolean(
         clipboardFileSyncEnabled ||
           (agentHostStatus?.filesystem_scope &&
@@ -23974,6 +24018,7 @@ export default function App() {
     agentHostStatus?.headless_virtual_display,
     clipboardFileSyncEnabled,
     hybridGfxEnabled,
+    diskMigrationIds,
   ]);
 
   const handleOpenPluginWorkspace = useCallback(
@@ -24014,6 +24059,7 @@ export default function App() {
           isWebRuntime={isWebControllerRuntime()}
           isNativeMobilePlatform={isNativeMobilePlatform()}
           migrationSignals={pluginMigrationSignals}
+          cloudApiBase={account?.cloud_url ?? ""}
           onShowToast={showToast}
           onOpenSettingsSection={(sec) => openSettings(sec)}
           onOpenPluginWorkspace={handleOpenPluginWorkspace}
