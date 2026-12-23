@@ -3902,6 +3902,7 @@ fn ota_direct_http_client() -> reqwest::Client {
 /// caches immediately after an OS network switch (e.g. Android 5G <-> Wi-Fi roaming) so reconnect
 /// attempts dial over the newly active interface without hanging on blackholed sockets.
 pub fn reset_network_transports() {
+    crate::discovery::invalidate_local_lan_ip_cache();
     crate::system_proxy::invalidate_cache();
     crate::ws::flush_dns_cache();
     PREFER_DIRECT_HTTP.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -10184,8 +10185,28 @@ fn partition_smart_connect_direct_candidates_with_tun_state(
                         && my_global_v6_prefixes.contains(&[segs[0], segs[1], segs[2], segs[3]])
                     {
                         has_same_subnet_v4 = true;
-                        if !lan_only_direct.contains(a) {
-                            lan_only_direct.push(a.clone());
+                        let v6_port = sa.port();
+                        let is_udp_cand = a.trim().to_ascii_lowercase().starts_with("udp://");
+                        if is_udp_cand {
+                            if !lan_udp_direct.contains(a) {
+                                lan_udp_direct.push(a.clone());
+                            }
+                        } else {
+                            if !lan_only_direct.contains(a) {
+                                lan_only_direct.push(a.clone());
+                            }
+                            if enable_udp_hole_punch {
+                                let udp_lan_v6 = format!("udp://[{v6}]:{v6_port}");
+                                if !lan_udp_direct.contains(&udp_lan_v6) {
+                                    lan_udp_direct.push(udp_lan_v6);
+                                }
+                                if v6_port != fallback_port {
+                                    let std_udp_lan_v6 = format!("udp://[{v6}]:{fallback_port}");
+                                    if !lan_udp_direct.contains(&std_udp_lan_v6) {
+                                        lan_udp_direct.push(std_udp_lan_v6);
+                                    }
+                                }
+                            }
                         }
                         continue;
                     }
@@ -10946,7 +10967,9 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     let mut bound_phys = false;
                     if !target_is_loopback
                         && let Some((local_v4, if_idx)) =
-                            crate::discovery::find_primary_physical_egress_v4_if_tun_active()
+                            crate::discovery::find_primary_physical_egress_v4_for_target_if_tun_active(
+                                std::net::Ipv4Addr::new(1, 1, 1, 1),
+                            )
                     {
                         crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
                         if preferred_ctrl_port > 0 {
@@ -18531,5 +18554,34 @@ mod tests {
             ..cellular_bookmark
         };
         assert_eq!(compute_adaptive_p2p_head_start_ms(local_nic_lan), 320);
+    }
+
+    #[test]
+    fn partition_smart_connect_same_64_ipv6_synthesizes_lan_udp_direct() {
+        let my_local = vec!["[2409:8a34:1122:3344::10]:0".to_owned()];
+        let peer_lan = vec!["[2409:8a34:1122:3344::20]:17582".to_owned()];
+        let part = partition_smart_connect_direct_candidates_with_tun_state(
+            &my_local,
+            &peer_lan,
+            &[],
+            kuku_proto::DEFAULT_KRP_PORT,
+            PeerLanLocality::SameLan,
+            true,
+            true,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert!(part.has_same_subnet_v4);
+        assert!(
+            part.lan_only_direct
+                .contains(&"[2409:8a34:1122:3344::20]:17582".to_owned())
+        );
+        assert!(
+            part.lan_only_direct
+                .contains(&"udp://[2409:8a34:1122:3344::20]:17582".to_owned()),
+            "same-/64 IPv6 LAN candidate must synthesize udp://[v6]:port into lan_only_direct"
+        );
     }
 }

@@ -68,6 +68,7 @@ import {
   isDesktopTopBarEffectivelyPinned,
   loadStageShortcutPreferences,
   saveStageShortcutPreferences,
+  type DesktopMultiDisplayOpenMode,
   type MacModifierTarget,
   type MacWinKeymapMode,
   type PreferredVideoCodec,
@@ -2761,25 +2762,123 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           size="sm"
                           type="button"
                           className="kr-btn"
-                          style={{ height: 29, minHeight: 29, fontSize: 11.5, width: "100%", marginTop: 3 }}
+                          style={{ height: 29, minHeight: 29, fontSize: 11.5, width: "100%", marginTop: 3, gap: 6 }}
                           onClick={() => {
                             setOpenMenu("none");
                             onOpenAllDisplaysInTabs?.(activeHost, individualHostMonitors);
                           }}
                         >
                           <span>{t("stage.openAllDisplaysInTabsBtn")}</span>
+                          {stagePrefs.desktopMultiDisplayOpenMode === "all_tabs" && (
+                            <span
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 600,
+                                padding: "1px 5px",
+                                borderRadius: 999,
+                                background: "color-mix(in srgb, var(--primary) 14%, transparent)",
+                                color: "var(--foreground)",
+                              }}
+                            >
+                              ✓ {t("stage.multiDisplayDefaultSavedBadge")}
+                            </span>
+                          )}
                         </Button>
                       )}
                     {canOpenMultiDisplayWindows && (
                       <Button variant="default" size="sm"
                         type="button"
                         className="kr-btn primary"
-                        style={{ height: 29, minHeight: 29, fontSize: 11.5, width: "100%", marginTop: 3 }}
+                        style={{ height: 29, minHeight: 29, fontSize: 11.5, width: "100%", marginTop: 3, gap: 6 }}
                         onClick={handleOpenAllDisplaysInSeparateWindows}
                       >
                         <span>{t("stage.openAllDisplaysMultiWindowBtn")}</span>
+                        {stagePrefs.desktopMultiDisplayOpenMode === "separate_windows" && (
+                          <span
+                            style={{
+                              fontSize: 10,
+                              fontWeight: 600,
+                              padding: "1px 5px",
+                              borderRadius: 999,
+                                background: "color-mix(in srgb, var(--primary-foreground) 18%, transparent)",
+                                color: "var(--primary-foreground)",
+                            }}
+                          >
+                            ✓ {t("stage.multiDisplayDefaultSavedBadge")}
+                          </span>
+                        )}
                       </Button>
                     )}
+                    {singleWindowMode &&
+                      !isDedicatedSlotWindow &&
+                      activeHost &&
+                      individualHostMonitors.length > 1 && (
+                        <div
+                          style={{
+                            marginTop: 5,
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 4,
+                          }}
+                        >
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--muted-foreground)",
+                              paddingInline: 2,
+                            }}
+                          >
+                            {t("stage.multiDisplayDefaultLabel")}
+                          </div>
+                          <div
+                            className="kr-pro-seg-row"
+                            role="group"
+                            aria-label={t("stage.multiDisplayDefaultLabel")}
+                            style={{
+                              display: "grid",
+                              gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+                              gap: 3,
+                            }}
+                          >
+                            {(
+                              [
+                                { mode: "single", label: t("stage.multiDisplayDefaultSingle") },
+                                { mode: "all_tabs", label: t("stage.multiDisplayDefaultAllTabs") },
+                                {
+                                  mode: "separate_windows",
+                                  label: t("stage.multiDisplayDefaultSeparateWindows"),
+                                },
+                              ] as Array<{ mode: DesktopMultiDisplayOpenMode; label: string }>
+                            ).map((opt) => {
+                              const active =
+                                (stagePrefs.desktopMultiDisplayOpenMode ?? "single") === opt.mode;
+                              return (
+                                <button
+                                  key={opt.mode}
+                                  type="button"
+                                  aria-pressed={active}
+                                  className={`kr-pro-seg-btn${active ? " active" : ""}`}
+                                  style={{ fontSize: 11, padding: "4px 4px", lineHeight: 1.2, whiteSpace: "normal" }}
+                                  onClick={() => {
+                                    const saved = saveStageShortcutPreferences({
+                                      desktopMultiDisplayOpenMode: opt.mode,
+                                    });
+                                    setStagePrefs(saved);
+                                    if (opt.mode === "all_tabs") {
+                                      setOpenMenu("none");
+                                      onOpenAllDisplaysInTabs?.(activeHost, individualHostMonitors);
+                                    } else if (opt.mode === "separate_windows") {
+                                      handleOpenAllDisplaysInSeparateWindows();
+                                    }
+                                  }}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
                     {isDesktopTarget &&
                       activeHost &&
                       activeTarget?.capabilities.desktop?.supports_virtual_display !== false && (

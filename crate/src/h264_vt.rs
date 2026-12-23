@@ -132,6 +132,47 @@ pub(crate) fn compute_win_mft_static_refinement_rate_override(
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const WIN_MFT_OUTPUT_DATA_BUFFER_INCOMPLETE: u32 = 0x0100_0000;
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) const WIN_MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE: u32 = 0x0000_0300;
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn win_mft_output_has_no_sample(dw_status: u32) -> bool {
+    (dw_status & WIN_MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE) == WIN_MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn win_mft_trailing_slice_coalesce_budget_us(
+    pending_len: usize,
+    has_staging: bool,
+    has_keyframe: bool,
+    saw_multi_slice_au: bool,
+    width: u32,
+    height: u32,
+) -> Option<(u64, u64)> {
+    if pending_len == 0 && !has_staging {
+        return None;
+    }
+    if pending_len >= 2 && !has_staging {
+        return None;
+    }
+    if has_staging {
+        return Some((3_000, 12_000));
+    }
+    if saw_multi_slice_au {
+        return Some(if has_keyframe {
+            (3_000, 12_000)
+        } else {
+            (2_500, 6_000)
+        });
+    }
+    let is_hi_res_kf =
+        u64::from(width).saturating_mul(u64::from(height)) >= 1920 * 1000 && has_keyframe;
+    is_hi_res_kf.then_some((2_500, 6_000))
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) fn effective_win_hw_qp_max_for_step(
     raw_qmax: u32,
     auto_qmax: u32,
@@ -140,15 +181,23 @@ pub(crate) fn effective_win_hw_qp_max_for_step(
     bitrate_bps: u32,
     is_static_refinement: bool,
 ) -> u32 {
-    if is_static_refinement {
+    if is_hw_mft && is_static_refinement {
         // Residual-only static P-frame refinement encodes zero new motion at slow cadence
         // (~7-8 Hz), so bypassing the full-motion `auto_qmax >= 34 -> 42` VBV guard lets
         // Windows HW MFT (QSV/NVENC/AMF) sharpen dark-mode UI text down to QP <= 24
         // without risking 4K moving-frame VBV overflow.
         return raw_qmax.clamp(qmin.saturating_add(4), 24.max(qmin.saturating_add(4)));
     }
-    let safe_auto_qmax = if is_hw_mft && bitrate_bps <= 25_000_000 && auto_qmax >= 34 {
-        auto_qmax.max(42)
+    let safe_auto_qmax = if is_hw_mft {
+        if bitrate_bps <= 25_000_000 {
+            if auto_qmax >= 34 {
+                auto_qmax.max(42)
+            } else {
+                auto_qmax.max(38)
+            }
+        } else {
+            auto_qmax.max(34)
+        }
     } else {
         auto_qmax
     };
@@ -3908,7 +3957,7 @@ mod win_mf {
     unsafe impl Send for SendEventGen {}
 
     const WIN_MFT_INPUT_RING_LEN: usize = 12;
-    const MFT_OUTPUT_STATUS_INCOMPLETE_FLAG: u32 = 0x0000_0001;
+    const MFT_OUTPUT_STATUS_INCOMPLETE_FLAG: u32 = super::WIN_MFT_OUTPUT_DATA_BUFFER_INCOMPLETE;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct CachedMftWinner {
@@ -3976,6 +4025,7 @@ mod win_mf {
         last_output_pts_100ns: Option<i64>,
         saw_multi_slice_au: bool,
         need_input_credits: u32,
+        pending_have_output_credits: u32,
         async_empty_streak: u32,
         sync_empty_streak: u32,
         has_emitted_any_frame: bool,
@@ -3989,6 +4039,7 @@ mod win_mf {
         applied_quality_pct: u32,
         static_refinement_active: bool,
         explicit_qp_bounds: Option<(u32, u32)>,
+        chosen_prof: u32,
         width: u32,
         height: u32,
         fps: u32,
@@ -4080,6 +4131,7 @@ mod win_mf {
                 }
                 self.pending_outputs.clear();
                 self.staging_incomplete_au = None;
+                self.pending_have_output_credits = 0;
                 self.input_ring.clear();
                 self.strided_nv12_scratch.clear();
                 self.reusable_out_sample = None;
@@ -4264,7 +4316,12 @@ mod win_mf {
                     let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
                     *prev_max_bps = step_rate.max_bps;
                 }
-                if *prev_vbv_bytes != step_rate.vbv_bytes {
+                if *prev_vbv_bytes == 0
+                    || step_rate.vbv_bytes > *prev_vbv_bytes
+                    || (!is_static_refinement
+                        && (step_rate.vbv_bytes < *prev_vbv_bytes / 2
+                            || (bps_clamped <= 3_000_000 && step_rate.vbv_bytes < *prev_vbv_bytes)))
+                {
                     let v_vbv = make_variant_u32(step_rate.vbv_bytes);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &v_vbv);
                     *prev_vbv_bytes = step_rate.vbv_bytes;
@@ -5480,6 +5537,7 @@ mod win_mf {
                     last_output_pts_100ns: None,
                     saw_multi_slice_au: false,
                     need_input_credits: 0,
+                    pending_have_output_credits: 0,
                     async_empty_streak: 0,
                     sync_empty_streak: 0,
                     has_emitted_any_frame: false,
@@ -5493,6 +5551,7 @@ mod win_mf {
                     applied_quality_pct,
                     static_refinement_active: false,
                     explicit_qp_bounds,
+                    chosen_prof,
                     width: even_w,
                     height: even_h,
                     fps: if !is_sw_cpu_mft {
@@ -6586,10 +6645,23 @@ mod win_mf {
             }
         }
 
-        pub fn take_pending_output(&mut self) -> Option<(Vec<u8>, bool, u32, u32)> {
+        fn pop_pending_output_raw(&mut self) -> Option<(Vec<u8>, bool, u32, u32)> {
             self.pending_outputs
                 .pop_front()
                 .map(|(b, k)| (b, k, self.width, self.height))
+        }
+
+        pub fn take_pending_output(&mut self) -> Option<(Vec<u8>, bool, u32, u32)> {
+            if self.is_async_mft
+                && !self.is_shut_down
+                && let Some((idle_us, max_us)) = self.trailing_slice_coalesce_budget_us()
+            {
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    let _ = self.coalesce_async_trailing_slices(idle_us, max_us);
+                }
+            }
+            self.pop_pending_output_raw()
         }
 
         pub(crate) fn acquire_nv12_write_slot(&mut self, _w: u32, _h: u32) -> Option<&mut [u8]> {
@@ -6605,45 +6677,40 @@ mod win_mf {
             Err("acquired NV12 slot encode is only available on Linux backends".into())
         }
 
-        fn trailing_slice_coalesce_wait_us(&self) -> Option<u64> {
-            let has_pending_or_staging =
-                !self.pending_outputs.is_empty() || self.staging_incomplete_au.is_some();
-            if !has_pending_or_staging {
-                return None;
-            }
-            if self.pending_outputs.len() >= 2 && self.staging_incomplete_au.is_none() {
-                return None;
-            }
+        fn trailing_slice_coalesce_budget_us(&self) -> Option<(u64, u64)> {
             let has_keyframe = self.pending_outputs.iter().any(|(_, is_kf)| *is_kf)
                 || self
                     .staging_incomplete_au
                     .as_ref()
                     .is_some_and(|(_, is_kf, _)| *is_kf);
-            if self.saw_multi_slice_au {
-                return Some(if self.staging_incomplete_au.is_some() || has_keyframe {
-                    4_500
-                } else {
-                    1_500
-                });
-            }
-            let is_hi_res_kf = u64::from(self.width).saturating_mul(u64::from(self.height))
-                >= 1920 * 1000
-                && has_keyframe;
-            is_hi_res_kf.then_some(2_500)
+            super::win_mft_trailing_slice_coalesce_budget_us(
+                self.pending_outputs.len(),
+                self.staging_incomplete_au.is_some(),
+                has_keyframe,
+                self.saw_multi_slice_au,
+                self.width,
+                self.height,
+            )
         }
 
-        unsafe fn coalesce_async_trailing_slices(&mut self, wait_us: u64) -> Result<(), String> {
-            if !self.is_async_mft || wait_us == 0 {
+        unsafe fn coalesce_async_trailing_slices(
+            &mut self,
+            idle_gap_us: u64,
+            max_total_us: u64,
+        ) -> Result<(), String> {
+            if !self.is_async_mft || idle_gap_us == 0 || max_total_us == 0 {
                 return Ok(());
             }
             use windows::Win32::Media::MediaFoundation::{
                 METransformHaveOutput, METransformNeedInput,
             };
-            let slice_deadline =
-                std::time::Instant::now() + std::time::Duration::from_micros(wait_us);
+            let now = std::time::Instant::now();
+            let total_deadline = now + std::time::Duration::from_micros(max_total_us);
+            let mut idle_deadline =
+                (now + std::time::Duration::from_micros(idle_gap_us)).min(total_deadline);
             let mut have_output_count = 0u32;
-            while std::time::Instant::now() < slice_deadline {
-                let rem = slice_deadline.saturating_duration_since(std::time::Instant::now());
+            while std::time::Instant::now() < idle_deadline {
+                let rem = idle_deadline.saturating_duration_since(std::time::Instant::now());
                 if rem.is_zero() {
                     break;
                 }
@@ -6664,6 +6731,9 @@ mod win_mf {
                     if self.pending_outputs.len() >= 2 && self.staging_incomplete_au.is_none() {
                         break;
                     }
+                    idle_deadline = (std::time::Instant::now()
+                        + std::time::Duration::from_micros(idle_gap_us))
+                    .min(total_deadline);
                 }
             }
             Ok(())
@@ -6693,15 +6763,15 @@ mod win_mf {
                             }
                         }
                     }
-                    if have_output_count > 0 {
+                    if have_output_count > 0 || self.pending_have_output_credits > 0 {
                         self.drain_async_outputs_once(&mut have_output_count)?;
                     }
-                    if let Some(wait_us) = self.trailing_slice_coalesce_wait_us() {
-                        self.coalesce_async_trailing_slices(wait_us)?;
+                    if let Some((idle_us, max_us)) = self.trailing_slice_coalesce_budget_us() {
+                        self.coalesce_async_trailing_slices(idle_us, max_us)?;
                     }
                 }
             }
-            let out = self.take_pending_output();
+            let out = self.pop_pending_output_raw();
             if out.is_some() {
                 self.async_empty_streak = 0;
                 self.sync_empty_streak = 0;
@@ -6735,10 +6805,20 @@ mod win_mf {
                 };
                 if self.transform.SetOutputType(0, &new_out, 0).is_ok() {
                     if let Ok(out_info) = self.transform.GetOutputStreamInfo(0) {
-                        self.provides_output_samples = (out_info.dwFlags
-                            & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
-                                | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
-                            != 0;
+                        self.provides_output_samples = self.is_async_mft
+                            || (out_info.dwFlags
+                                & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
+                                    | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
+                                != 0;
+                        if !self.provides_output_samples && self.reusable_out_sample.is_none() {
+                            let buf_bytes = out_info.cbSize.max(1024 * 1024);
+                            if let (Ok(s), Ok(b)) =
+                                (MFCreateSample(), MFCreateMemoryBuffer(buf_bytes))
+                                && s.AddBuffer(&b).is_ok()
+                            {
+                                self.reusable_out_sample = Some(s);
+                            }
+                        }
                     }
                     Self::cache_sequence_header_from_media_type(
                         &new_out,
@@ -6749,8 +6829,31 @@ mod win_mf {
                     );
                     if let Some(ref api) = self.codec_api {
                         let v_true = make_variant_bool(true);
+                        let v_false = make_variant_bool(false);
+                        let v_zero = make_variant_u32(0);
+                        let v_refs = make_variant_u32(2);
                         let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &v_true);
+                        let _ = api.SetValue(&CODECAPI_AVEncCommonLowLatency, &v_true);
                         let _ = api.SetValue(&CODECAPI_AVEncCommonRealTime, &v_true);
+                        let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v_zero);
+                        let _ = api.SetValue(&CODECAPI_AVEncMPVGOPOpen, &v_false);
+                        let _ = api.SetValue(&CODECAPI_AVEncMPVSceneDetection, &v_zero);
+                        let _ = api.SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &v_refs);
+                        let is_hw_mft = !self.is_sw_cpu_mft;
+                        let is_original_sw = !is_hw_mft
+                            && self.explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 10);
+                        let is_high_clarity_sw = !is_hw_mft
+                            && (is_original_sw
+                                || self.explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 14));
+                        if self.active_codec == kuku_proto::VideoFrameCodec::H264AnnexB {
+                            if (is_hw_mft || is_high_clarity_sw)
+                                && self.chosen_prof >= H264_PROFILE_MAIN
+                            {
+                                let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &v_true);
+                            } else if !is_hw_mft {
+                                let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &v_false);
+                            }
+                        }
                         self.applied_qp_bounds = (0, 0);
                         self.applied_mean_bps = 0;
                         self.applied_max_bps = 0;
@@ -6760,7 +6863,7 @@ mod win_mf {
                             api,
                             (self.width, self.height),
                             self.bitrate_bps,
-                            !self.is_sw_cpu_mft,
+                            is_hw_mft,
                             self.explicit_qp_bounds,
                             self.static_refinement_active,
                             &mut self.applied_qp_bounds,
@@ -6781,36 +6884,64 @@ mod win_mf {
             have_output_count: &mut u32,
         ) -> Result<(), String> {
             unsafe {
-                while *have_output_count > 0 {
+                let carried = std::mem::take(&mut self.pending_have_output_credits);
+                *have_output_count = have_output_count.saturating_add(carried);
+                let mut total_calls = 0u32;
+                while *have_output_count > 0 && total_calls < 64 {
                     *have_output_count -= 1;
-                    let mut out_data = [MFT_OUTPUT_DATA_BUFFER {
-                        dwStreamID: 0,
-                        pSample: ManuallyDrop::new(None),
-                        dwStatus: 0,
-                        pEvents: ManuallyDrop::new(None),
-                    }];
-                    let mut status: u32 = 0;
-                    let res = self.transform.ProcessOutput(0, &mut out_data, &mut status);
-                    let dw_status = out_data[0].dwStatus;
-                    let out_sample_opt = ManuallyDrop::take(&mut out_data[0].pSample);
-                    let _ = ManuallyDrop::take(&mut out_data[0].pEvents);
-                    match res {
-                        Ok(()) => {
-                            if let Some(out_sample) = out_sample_opt {
-                                self.ingest_mft_output_sample(&out_sample, dw_status, true)?;
-                            }
-                        }
-                        Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                            self.handle_output_stream_change();
-                        }
-                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
-                            *have_output_count = 0;
+                    let mut stream_change_retried = false;
+                    for _ in 0..32 {
+                        if total_calls >= 64 {
                             break;
                         }
-                        Err(e) => {
-                            return Err(format!("Async MFT ProcessOutput failed: {e}"));
+                        total_calls += 1;
+                        let mut out_data = [MFT_OUTPUT_DATA_BUFFER {
+                            dwStreamID: 0,
+                            pSample: ManuallyDrop::new(None),
+                            dwStatus: 0,
+                            pEvents: ManuallyDrop::new(None),
+                        }];
+                        let mut status: u32 = 0;
+                        let res = self.transform.ProcessOutput(0, &mut out_data, &mut status);
+                        let dw_status = out_data[0].dwStatus;
+                        let out_sample_opt = ManuallyDrop::take(&mut out_data[0].pSample);
+                        let _ = ManuallyDrop::take(&mut out_data[0].pEvents);
+                        match res {
+                            Ok(()) => {
+                                if !super::win_mft_output_has_no_sample(dw_status)
+                                    && let Some(out_sample) = out_sample_opt
+                                {
+                                    self.ingest_mft_output_sample(&out_sample, dw_status, true)?;
+                                }
+                                if (dw_status & MFT_OUTPUT_STATUS_INCOMPLETE_FLAG) != 0 {
+                                    continue;
+                                }
+                                break;
+                            }
+                            Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                                self.handle_output_stream_change();
+                                if !stream_change_retried {
+                                    stream_change_retried = true;
+                                    continue;
+                                }
+                                break;
+                            }
+                            Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                                *have_output_count = 0;
+                                self.pending_have_output_credits = 0;
+                                return Ok(());
+                            }
+                            Err(e) => {
+                                return Err(format!("Async MFT ProcessOutput failed: {e}"));
+                            }
                         }
                     }
+                }
+                if *have_output_count > 0 {
+                    self.pending_have_output_credits = self
+                        .pending_have_output_credits
+                        .saturating_add(*have_output_count);
+                    *have_output_count = 0;
                 }
                 Ok(())
             }
@@ -6818,11 +6949,18 @@ mod win_mf {
 
         unsafe fn drain_sync_outputs(&mut self) -> Result<(), String> {
             unsafe {
-                for _ in 0..8 {
+                for _ in 0..32 {
                     let alloc_sample: Option<IMFSample> = if self.provides_output_samples {
                         None
                     } else {
-                        self.reusable_out_sample.clone()
+                        let s = self.reusable_out_sample.clone();
+                        if let Some(ref sample) = s {
+                            let _ = sample.DeleteAllItems();
+                            if let Ok(buf) = sample.GetBufferByIndex(0) {
+                                let _ = buf.SetCurrentLength(0);
+                            }
+                        }
+                        s
                     };
                     let mut out_data = [MFT_OUTPUT_DATA_BUFFER {
                         dwStreamID: 0,
@@ -6838,14 +6976,10 @@ mod win_mf {
 
                     match res {
                         Ok(()) => {
-                            if let Some(out_sample) = out_sample_opt {
-                                self.ingest_mft_output_sample(&out_sample, dw_status, false)?;
-                            }
-                            if (dw_status & MFT_OUTPUT_STATUS_INCOMPLETE_FLAG) == 0
-                                && !self.pending_outputs.is_empty()
+                            if !super::win_mft_output_has_no_sample(dw_status)
+                                && let Some(out_sample) = out_sample_opt
                             {
-                                // Continue one more iteration in case a queued sample remains,
-                                // breaking cleanly on `MF_E_TRANSFORM_NEED_MORE_INPUT`.
+                                self.ingest_mft_output_sample(&out_sample, dw_status, false)?;
                             }
                         }
                         Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
@@ -7004,7 +7138,7 @@ mod win_mf {
                             }
                         }
                     }
-                    if have_output_count > 0 {
+                    if have_output_count > 0 || self.pending_have_output_credits > 0 {
                         self.drain_async_outputs_once(&mut have_output_count)?;
                         if let Some(ref rx) = self.async_event_rx {
                             while let Ok(et) = rx.try_recv() {
@@ -7232,11 +7366,11 @@ mod win_mf {
                         }
                     }
 
-                    // When an MFT emits sub-frame slices without setting `MFT_OUTPUT_STATUS_INCOMPLETE`,
-                    // coalesce any trailing continuation slices arriving within <= 4.5ms (or <= 2.5ms
-                    // on high-res keyframes before `saw_multi_slice_au` latches) before popping.
-                    if let Some(wait_us) = self.trailing_slice_coalesce_wait_us() {
-                        self.coalesce_async_trailing_slices(wait_us)?;
+                    // When an MFT emits sub-frame slices without setting `MFT_OUTPUT_DATA_BUFFER_INCOMPLETE`,
+                    // coalesce any trailing continuation slices with a sliding idle gap (capped by a
+                    // bounded total budget) before popping.
+                    if let Some((idle_us, max_us)) = self.trailing_slice_coalesce_budget_us() {
+                        self.coalesce_async_trailing_slices(idle_us, max_us)?;
                     }
 
                     if let Some((annex_b, is_kf)) = self.pending_outputs.pop_front() {
@@ -8293,6 +8427,87 @@ mod cross_platform_h264_tests {
                 vbv_bytes: 100 * 1024,
                 quality_pct: 40,
             }
+        );
+    }
+
+    #[test]
+    fn win_mft_incomplete_and_no_sample_flags_match_media_foundation() {
+        assert_eq!(WIN_MFT_OUTPUT_DATA_BUFFER_INCOMPLETE, 0x0100_0000);
+        assert_ne!(WIN_MFT_OUTPUT_DATA_BUFFER_INCOMPLETE, 0x0000_0001);
+        assert_eq!(WIN_MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE, 0x0000_0300);
+
+        assert!(win_mft_output_has_no_sample(0x0000_0300));
+        assert!(win_mft_output_has_no_sample(0x0100_0300));
+        // `FORMAT_CHANGE` (`0x100`) and `STREAM_END` (`0x200`) share bits with `0x300`
+        // and must NOT be misclassified as `NO_SAMPLE`.
+        assert!(!win_mft_output_has_no_sample(0x0000_0100));
+        assert!(!win_mft_output_has_no_sample(0x0000_0200));
+        assert!(!win_mft_output_has_no_sample(0x0100_0000));
+        assert!(!win_mft_output_has_no_sample(0));
+    }
+
+    #[test]
+    fn win_mft_trailing_slice_coalesce_budget_handles_staging_and_multislice() {
+        assert_eq!(
+            win_mft_trailing_slice_coalesce_budget_us(0, false, false, false, 1920, 1020),
+            None
+        );
+        assert_eq!(
+            win_mft_trailing_slice_coalesce_budget_us(2, false, true, true, 1920, 1020),
+            None
+        );
+        assert_eq!(
+            win_mft_trailing_slice_coalesce_budget_us(1, false, false, false, 1920, 1020),
+            None
+        );
+        assert_eq!(
+            win_mft_trailing_slice_coalesce_budget_us(1, false, true, false, 1920, 1020),
+            Some((2_500, 6_000))
+        );
+        assert_eq!(
+            win_mft_trailing_slice_coalesce_budget_us(1, false, false, true, 1920, 1020),
+            Some((2_500, 6_000))
+        );
+        assert_eq!(
+            win_mft_trailing_slice_coalesce_budget_us(1, false, true, true, 1920, 1020),
+            Some((3_000, 12_000))
+        );
+        assert_eq!(
+            win_mft_trailing_slice_coalesce_budget_us(0, true, false, false, 1280, 720),
+            Some((3_000, 12_000))
+        );
+    }
+
+    #[test]
+    fn win_hw_mft_moving_frame_vbv_guard_covers_1920x1020_lan_bitrates() {
+        // High-bitrate LAN `1920x1020` (`8..24 Mbps`) has `auto_qmax < 34`; moving frames must
+        // still relax `MaxQP >= 38` to avoid mid-row VBV starvation during full-page scrolling.
+        for bps in [8_000_000u32, 16_000_000, 24_000_000] {
+            let (qmin, qmax, _) = calc_h264_q_values(1920, 1020, bps);
+            let moving = effective_win_hw_qp_max_for_step(22, qmax, true, qmin, bps, false);
+            assert!(
+                moving >= 38,
+                "1920x1020 @ {bps} bps moving HW MFT must relax MaxQP >= 38, got {moving}"
+            );
+            let static_ref = effective_win_hw_qp_max_for_step(22, qmax, true, qmin, bps, true);
+            assert!(
+                static_ref <= 24,
+                "1920x1020 @ {bps} bps static refinement must stay <= 24, got {static_ref}"
+            );
+        }
+        // `> 25 Mbps` moving HW MFT frames still relax to `>= 34`.
+        let (qmin_30m, qmax_30m, _) = calc_h264_q_values(1920, 1020, 30_000_000);
+        assert!(
+            effective_win_hw_qp_max_for_step(22, qmax_30m, true, qmin_30m, 30_000_000, false) >= 34
+        );
+        // SW CPU MFT is untouched by both the HW moving VBV guard and the HW static refinement clamp.
+        assert_eq!(
+            effective_win_hw_qp_max_for_step(22, 24, false, 12, 16_000_000, false),
+            22
+        );
+        assert_eq!(
+            effective_win_hw_qp_max_for_step(34, 34, false, 18, 1_200_000, true),
+            34
         );
     }
 

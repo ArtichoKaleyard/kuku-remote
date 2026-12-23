@@ -39,6 +39,8 @@ export type StageNonLockedTopBarMode = Exclude<StageTopBarMode, "locked_hidden">
 
 export type DesktopStageWindowMode = "tabs" | "separate";
 
+export type DesktopMultiDisplayOpenMode = "single" | "all_tabs" | "separate_windows";
+
 export type FitWindowDisplayTarget = "physical" | "virtual_experimental";
 
 export type MacWinKeymapMode = "smart_hybrid" | "direct" | "swap_cmd_ctrl";
@@ -143,6 +145,8 @@ export interface StageShortcutPreferences {
   mobileTopHudRailRatio: number;
   /** Desktop control window mode: `"tabs"` (Chrome-style multi-tab single window) or `"separate"` (independent window per device). */
   desktopStageWindowMode: DesktopStageWindowMode;
+  /** Default multi-monitor open layout when connecting to a desktop host with 2+ displays. */
+  desktopMultiDisplayOpenMode: DesktopMultiDisplayOpenMode;
   /** Keep the main devices/settings window open independently (`true`), or auto-hide it into a toggle button on the remote control bar (`false`). */
   desktopSeparateStageWindow: boolean;
   /** Show bottom prompt banner when files are copied locally or remotely (`true` default; disable permanently via banner button or Settings). */
@@ -202,6 +206,7 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   stageFloatingBallEnabled: false,
   mobileTopHudRailRatio: 0.26,
   desktopStageWindowMode: "tabs",
+  desktopMultiDisplayOpenMode: "single",
   desktopSeparateStageWindow: true,
   clipboardFilePromptEnabled: true,
   defaultPrivacyBlackoutOnConnect: false,
@@ -324,6 +329,16 @@ export function normalizeDesktopStageWindowMode(
   fallback: DesktopStageWindowMode = DEFAULT_STAGE_SHORTCUT_PREFS.desktopStageWindowMode
 ): DesktopStageWindowMode {
   if (val === "tabs" || val === "separate") {
+    return val;
+  }
+  return fallback;
+}
+
+export function normalizeDesktopMultiDisplayOpenMode(
+  val: unknown,
+  fallback: DesktopMultiDisplayOpenMode = DEFAULT_STAGE_SHORTCUT_PREFS.desktopMultiDisplayOpenMode
+): DesktopMultiDisplayOpenMode {
+  if (val === "single" || val === "all_tabs" || val === "separate_windows") {
     return val;
   }
   return fallback;
@@ -741,6 +756,10 @@ function normalizeStageShortcutPreferences(
       parsed.desktopStageWindowMode,
       DEFAULT_STAGE_SHORTCUT_PREFS.desktopStageWindowMode
     ),
+    desktopMultiDisplayOpenMode: normalizeDesktopMultiDisplayOpenMode(
+      parsed.desktopMultiDisplayOpenMode,
+      DEFAULT_STAGE_SHORTCUT_PREFS.desktopMultiDisplayOpenMode
+    ),
     desktopSeparateStageWindow:
       typeof parsed.desktopSeparateStageWindow === "boolean"
         ? parsed.desktopSeparateStageWindow
@@ -960,6 +979,13 @@ export function saveStageShortcutPreferences(
             current.desktopStageWindowMode
           )
         : current.desktopStageWindowMode,
+    desktopMultiDisplayOpenMode:
+      patch.desktopMultiDisplayOpenMode !== undefined
+        ? normalizeDesktopMultiDisplayOpenMode(
+            patch.desktopMultiDisplayOpenMode,
+            current.desktopMultiDisplayOpenMode
+          )
+        : current.desktopMultiDisplayOpenMode,
     desktopSeparateStageWindow:
       patch.desktopSeparateStageWindow !== undefined
         ? Boolean(patch.desktopSeparateStageWindow)

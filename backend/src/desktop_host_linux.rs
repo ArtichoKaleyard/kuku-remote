@@ -64,6 +64,139 @@ pub fn is_virtual_connector_name(name: &str) -> bool {
         || up.starts_with("VKMS")
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XrandrOutputSummary {
+    pub name: String,
+    pub is_primary: bool,
+    pub has_active_crtc: bool,
+    pub has_kuku_active_mode: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn parse_xrandr_output_summaries(xrandr_query: &str) -> Vec<XrandrOutputSummary> {
+    let mut outputs: Vec<XrandrOutputSummary> = Vec::new();
+    let mut cur: Option<XrandrOutputSummary> = None;
+    for line in xrandr_query.lines() {
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            if let Some(done) = cur.take() {
+                outputs.push(done);
+            }
+            if !line.contains(" connected") {
+                continue;
+            }
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            if tokens.len() < 2 || tokens[1] != "connected" {
+                continue;
+            }
+            let mut is_primary = false;
+            let mut has_active_crtc = false;
+            for &tok in &tokens[2..] {
+                if tok.starts_with('(') {
+                    break;
+                }
+                if tok == "primary" {
+                    is_primary = true;
+                } else if !has_active_crtc && parse_xrandr_geometry_token(tok).is_some() {
+                    has_active_crtc = true;
+                }
+            }
+            cur = Some(XrandrOutputSummary {
+                name: tokens[0].to_owned(),
+                is_primary,
+                has_active_crtc,
+                has_kuku_active_mode: false,
+            });
+        } else if let Some(ref mut active) = cur {
+            let trimmed = line.trim();
+            if trimmed.starts_with("KuKu_") && trimmed.contains('*') {
+                active.has_kuku_active_mode = true;
+            }
+        }
+    }
+    if let Some(done) = cur.take() {
+        outputs.push(done);
+    }
+    outputs
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn select_removable_linux_virtual_outputs(
+    xrandr_query: &str,
+    tracked: &[String],
+    target_filter: Option<&str>,
+    target_native_id: Option<u64>,
+) -> Vec<String> {
+    let outputs = parse_xrandr_output_summaries(xrandr_query);
+    let mut remaining_active = outputs.iter().filter(|o| o.has_active_crtc).count();
+    let mut selected = Vec::new();
+    for o in &outputs {
+        let kuku_owned = tracked.iter().any(|t| t.eq_ignore_ascii_case(&o.name))
+            || o.has_kuku_active_mode;
+        if !kuku_owned || o.is_primary {
+            continue;
+        }
+        if let Some(clean) = target_filter {
+            let matches_filter = o.name.eq_ignore_ascii_case(clean)
+                || target_native_id.is_some_and(|nid| fnv1a_str_id(&o.name) == nid)
+                || clean
+                    .rsplit([':', '/'])
+                    .next()
+                    .is_some_and(|suf| !suf.is_empty() && o.name.eq_ignore_ascii_case(suf));
+            if !matches_filter {
+                continue;
+            }
+        }
+        if o.has_active_crtc {
+            if remaining_active <= 1 {
+                continue;
+            }
+            remaining_active -= 1;
+        }
+        selected.push(o.name.clone());
+    }
+    selected
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn select_x11_outputs_needing_crtc_recovery(xrandr_query: &str) -> Vec<String> {
+    let outputs = parse_xrandr_output_summaries(xrandr_query);
+    if outputs.is_empty() || outputs.iter().any(|o| o.has_active_crtc) {
+        return Vec::new();
+    }
+    let primaries: Vec<String> = outputs
+        .iter()
+        .filter(|o| o.is_primary)
+        .map(|o| o.name.clone())
+        .collect();
+    if !primaries.is_empty() {
+        primaries
+    } else {
+        vec![outputs[0].name.clone()]
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn select_x11_brightness_restore_outputs(
+    xrandr_query: &str,
+    dimmed_prev: &[String],
+) -> Vec<String> {
+    let outputs = parse_xrandr_output_summaries(xrandr_query);
+    let active_names: Vec<&str> = outputs
+        .iter()
+        .filter(|o| o.has_active_crtc)
+        .map(|o| o.name.as_str())
+        .collect();
+    if dimmed_prev.is_empty() {
+        return active_names.into_iter().map(str::to_owned).collect();
+    }
+    dimmed_prev
+        .iter()
+        .filter(|name| active_names.iter().any(|a| a.eq_ignore_ascii_case(name)))
+        .cloned()
+        .collect()
+}
+
 /// Parses an `xrandr` geometry token such as `2560x1440+1920+0`, `1920x1080-1920-200`,
 /// or `2560/597x1440/336+0+0` into `(width, height, origin_x, origin_y)`.
 #[cfg(any(target_os = "linux", test))]
@@ -142,6 +275,7 @@ pub fn parse_xrandr_monitors(raw: &str) -> Vec<DesktopMonitorInfo> {
         origin_y: i32,
         refresh_rate: u32,
         is_primary: bool,
+        has_kuku_active_mode: bool,
         is_virtual: bool,
     }
 
@@ -174,7 +308,6 @@ pub fn parse_xrandr_monitors(raw: &str) -> Vec<DesktopMonitorInfo> {
                 }
             }
             if let Some((w, h, ox, oy)) = geom {
-                let is_virtual = is_virtual_connector_name(&connector);
                 cur = Some(RawParsedOutput {
                     connector,
                     width: w,
@@ -183,13 +316,14 @@ pub fn parse_xrandr_monitors(raw: &str) -> Vec<DesktopMonitorInfo> {
                     origin_y: oy,
                     refresh_rate: 60,
                     is_primary,
-                    is_virtual,
+                    has_kuku_active_mode: false,
+                    is_virtual: false,
                 });
             }
         } else if let Some(ref mut active) = cur {
             let trimmed = line.trim();
             if trimmed.starts_with("KuKu_") && trimmed.contains('*') {
-                active.is_virtual = true;
+                active.has_kuku_active_mode = true;
             }
             if let Some(hz) = parse_refresh_rate_from_mode_line(trimmed) {
                 active.refresh_rate = hz;
@@ -215,6 +349,12 @@ pub fn parse_xrandr_monitors(raw: &str) -> Vec<DesktopMonitorInfo> {
         && let Some(first) = outputs.first_mut()
     {
         first.is_primary = true;
+    }
+
+    let total_outputs = outputs.len();
+    for o in &mut outputs {
+        o.is_virtual = o.has_kuku_active_mode
+            || (!o.is_primary && total_outputs > 1 && is_virtual_connector_name(&o.connector));
     }
 
     outputs
@@ -299,6 +439,7 @@ pub fn parse_drm_sysfs_monitors(entries: &[(String, String, String)]) -> Vec<Des
     });
 
     let mut cur_x: i32 = 0;
+    let total_connected = connected.len();
     connected
         .into_iter()
         .enumerate()
@@ -306,7 +447,7 @@ pub fn parse_drm_sysfs_monitors(entries: &[(String, String, String)]) -> Vec<Des
             let ox = cur_x;
             cur_x = cur_x.saturating_add(w as i32);
             let is_primary = idx == 0;
-            let is_virtual = is_virtual_connector_name(&conn);
+            let is_virtual = !is_primary && total_connected > 1 && is_virtual_connector_name(&conn);
             let suffix = if is_virtual {
                 " (Virtual)"
             } else if is_primary {
@@ -1670,7 +1811,7 @@ fn run_command_stdout_bounded_inner(
             let _ = tx.send(buf);
         });
 
-    let deadline = Instant::now() + timeout.min(Duration::from_millis(60));
+    let deadline = Instant::now() + timeout.max(Duration::from_millis(60));
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -1706,6 +1847,36 @@ fn run_command_stdout_bounded(
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
     run_command_stdout_bounded_inner(bin, args, timeout, max_bytes, false)
+}
+
+#[cfg(target_os = "linux")]
+fn run_command_status_bounded(bin: &str, args: &[&str], timeout: Duration) -> bool {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    apply_preserved_wayland_env(&mut cmd);
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + timeout.max(Duration::from_millis(60));
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            Err(_) => return false,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1752,7 +1923,7 @@ fn run_command_stdin_detached_safe(bin: &str, args: &[&str], stdin_bytes: &[u8],
         }
     }
 
-    let deadline = Instant::now() + timeout.min(Duration::from_millis(60));
+    let deadline = Instant::now() + timeout.max(Duration::from_millis(60));
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
@@ -4815,10 +4986,57 @@ pub fn supports_host_cursor_cloak() -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn recover_orphaned_x11_zero_crtc_on_startup() {
+    if is_wayland_session() || !has_x11_env() {
+        return;
+    }
+    let Some(stdout) = run_command_stdout_bounded(
+        "xrandr",
+        &["--query"],
+        Duration::from_millis(900),
+        256 * 1024,
+    ) else {
+        return;
+    };
+    let txt = String::from_utf8_lossy(&stdout);
+    let outputs = select_x11_outputs_needing_crtc_recovery(&txt);
+    if outputs.is_empty() {
+        return;
+    }
+    for name in outputs {
+        let ok = run_command_status_bounded(
+            "xrandr",
+            &["--output", &name, "--auto"],
+            Duration::from_millis(1500),
+        );
+        if ok {
+            let _ = run_command_status_bounded(
+                "xrandr",
+                &["--output", &name, "--brightness", "1.0"],
+                Duration::from_millis(1500),
+            );
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "display.linux",
+                &format!("recovered orphaned CRTC-less X11 output {name} via xrandr --auto"),
+            );
+        } else {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "display.linux",
+                &format!("failed to recover CRTC-less X11 output {name} via xrandr --auto"),
+            );
+        }
+    }
+    invalidate_monitor_cache();
+}
+
 pub fn startup_recover_host_cursor_cloak() {
     #[cfg(target_os = "linux")]
     if !cfg!(test) && !crate::linux_service::is_linux_prelogin_service_mode() {
         crate::linux::privacy_curtain::mutter_gamma::recover_orphaned_mutter_gamma_on_startup();
+        recover_orphaned_x11_zero_crtc_on_startup();
     }
     // XFixesHideCursor is automatically undone by the X server when the owning X11 Display*
     // connection closes on process exit/crash, so nothing lingers across restarts.
@@ -9062,34 +9280,49 @@ pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
             );
         }
         let is_all = clean.is_empty() || clean.eq_ignore_ascii_case("all");
+        let tracked = LINUX_VIRTUAL_OUTPUTS
+            .get()
+            .and_then(|lk| lk.lock().ok())
+            .map(|g| g.clone())
+            .unwrap_or_default();
         if is_all {
-            let mut outputs = LINUX_VIRTUAL_OUTPUTS
-                .get()
-                .and_then(|lk| lk.lock().ok())
-                .map(|mut g| std::mem::take(&mut *g))
-                .unwrap_or_default();
-            if outputs.is_empty()
-                && let Some(stdout) =
-                    run_command_stdout_bounded("xrandr", &["--query"], Duration::from_millis(900), 256 * 1024)
-            {
-                let txt = String::from_utf8_lossy(&stdout);
-                for line in txt.lines() {
-                    if line.contains(" connected")
-                        && let Some(name) = line.split_whitespace().next()
-                        && is_virtual_connector_name(name)
-                        && !outputs.iter().any(|o| o == name)
-                    {
-                        outputs.push(name.to_owned());
-                    }
+            let Some(stdout) = run_command_stdout_bounded(
+                "xrandr",
+                &["--query"],
+                Duration::from_millis(900),
+                256 * 1024,
+            ) else {
+                // Never blindly run `xrandr --output ... --off` when we cannot verify active CRTCs.
+                return Ok(());
+            };
+            let txt = String::from_utf8_lossy(&stdout);
+            let to_disable = select_removable_linux_virtual_outputs(&txt, &tracked, None, None);
+            let mut disabled_ok: Vec<String> = Vec::new();
+            for name in &to_disable {
+                if run_command_status_bounded(
+                    "xrandr",
+                    &["--output", name, "--off"],
+                    Duration::from_millis(1500),
+                ) {
+                    disabled_ok.push(name.clone());
                 }
             }
-            for name in outputs {
-                let _ = Command::new("xrandr")
-                    .args(["--output", &name, "--off"])
-                    .status();
+            if !tracked.is_empty()
+                && let Some(lk) = LINUX_VIRTUAL_OUTPUTS.get()
+                && let Ok(mut g) = lk.lock()
+            {
+                let summaries = parse_xrandr_output_summaries(&txt);
+                g.retain(|n| {
+                    !disabled_ok.iter().any(|d| d.eq_ignore_ascii_case(n))
+                        && summaries
+                            .iter()
+                            .any(|s| s.name.eq_ignore_ascii_case(n) && s.has_active_crtc)
+                });
             }
-            invalidate_monitor_cache();
-            invalidate_linux_vdd_ready_cache();
+            if !disabled_ok.is_empty() {
+                invalidate_monitor_cache();
+                invalidate_linux_vdd_ready_cache();
+            }
             return Ok(());
         }
 
@@ -9105,51 +9338,43 @@ pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
             .find(|m| m.id == clean && m.is_virtual)
             .map(|m| m.native_id);
 
-        let mut removed_output: Option<String> = None;
-        if let Some(lk) = LINUX_VIRTUAL_OUTPUTS.get()
-            && let Ok(mut g) = lk.lock()
-            && let Some(pos) = g.iter().position(|out_name| {
-                out_name.eq_ignore_ascii_case(clean)
-                    || target_native.is_some_and(|nid| fnv1a_str_id(out_name) == nid)
-                    || clean
-                        .rsplit([':', '/'])
-                        .next()
-                        .is_some_and(|suf| !suf.is_empty() && out_name.eq_ignore_ascii_case(suf))
-            })
-        {
-            removed_output = Some(g.remove(pos));
-        }
-
-        if removed_output.is_none()
-            && let Some(stdout) =
-                run_command_stdout_bounded("xrandr", &["--query"], Duration::from_millis(900), 256 * 1024)
-        {
-            let txt = String::from_utf8_lossy(&stdout);
-            for line in txt.lines() {
-                if line.contains(" connected")
-                    && let Some(name) = line.split_whitespace().next()
-                    && is_virtual_connector_name(name)
-                    && (name.eq_ignore_ascii_case(clean)
-                        || target_native.is_some_and(|nid| fnv1a_str_id(name) == nid)
-                        || clean
-                            .rsplit([':', '/'])
-                            .next()
-                            .is_some_and(|suf| !suf.is_empty() && name.eq_ignore_ascii_case(suf)))
-                {
-                    removed_output = Some(name.to_owned());
-                    break;
-                }
+        let Some(stdout) = run_command_stdout_bounded(
+            "xrandr",
+            &["--query"],
+            Duration::from_millis(900),
+            256 * 1024,
+        ) else {
+            return Err("VIRTUAL_DISPLAY_NOT_FOUND: xrandr unavailable".into());
+        };
+        let txt = String::from_utf8_lossy(&stdout);
+        let candidates =
+            select_removable_linux_virtual_outputs(&txt, &tracked, Some(clean), target_native);
+        let Some(out_name) = candidates.into_iter().next() else {
+            if mons
+                .iter()
+                .any(|m| m.id == clean && (m.is_primary || mons.len() <= 1))
+            {
+                return Err(
+                    "VIRTUAL_DISPLAY_PHYSICAL_PROTECTED: primary or sole display cannot be removed"
+                        .into(),
+                );
             }
-        }
-
-        let Some(out_name) = removed_output else {
             return Err("VIRTUAL_DISPLAY_NOT_FOUND: no matching virtual display found".into());
         };
-        let _ = Command::new("xrandr")
-            .args(["--output", &out_name, "--off"])
-            .status();
-        invalidate_monitor_cache();
-        invalidate_linux_vdd_ready_cache();
+        let off_ok = run_command_status_bounded(
+            "xrandr",
+            &["--output", &out_name, "--off"],
+            Duration::from_millis(1500),
+        );
+        if off_ok {
+            if let Some(lk) = LINUX_VIRTUAL_OUTPUTS.get()
+                && let Ok(mut g) = lk.lock()
+            {
+                g.retain(|n| !n.eq_ignore_ascii_case(&out_name));
+            }
+            invalidate_monitor_cache();
+            invalidate_linux_vdd_ready_cache();
+        }
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]
@@ -9499,32 +9724,29 @@ fn fire_privacy_emergency_exit_callback() {
 }
 
 #[cfg(target_os = "linux")]
+static LINUX_X11_DIMMED_EVER: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
 fn restore_x11_outputs(prev: Vec<String>) {
     if !has_x11_env() {
         return;
     }
-    if !prev.is_empty() {
-        for name in prev {
-            let _ = Command::new("xrandr")
-                .args(["--output", &name, "--brightness", "1.0"])
-                .status();
-        }
-    } else if let Some(stdout) = run_command_stdout_bounded(
+    let Some(stdout) = run_command_stdout_bounded(
         "xrandr",
         &["--query"],
         Duration::from_millis(900),
         256 * 1024,
-    ) {
-        let txt = String::from_utf8_lossy(&stdout);
-        for line in txt.lines() {
-            if line.contains(" connected")
-                && let Some(name) = line.split_whitespace().next()
-            {
-                let _ = Command::new("xrandr")
-                    .args(["--output", name, "--brightness", "1.0"])
-                    .status();
-            }
-        }
+    ) else {
+        return;
+    };
+    let txt = String::from_utf8_lossy(&stdout);
+    let targets = select_x11_brightness_restore_outputs(&txt, &prev);
+    for name in targets {
+        let _ = run_command_status_bounded(
+            "xrandr",
+            &["--output", &name, "--brightness", "1.0"],
+            Duration::from_millis(1500),
+        );
     }
 }
 
@@ -9541,17 +9763,20 @@ fn dim_x11_outputs() -> Vec<String> {
         256 * 1024,
     ) {
         let txt = String::from_utf8_lossy(&stdout);
-        for line in txt.lines() {
-            if line.contains(" connected")
-                && let Some(name) = line.split_whitespace().next()
-                && Command::new("xrandr")
-                    .args(["--output", name, "--brightness", "0.0"])
-                    .status()
-                    .is_ok_and(|s| s.success())
+        for out in parse_xrandr_output_summaries(&txt) {
+            if out.has_active_crtc
+                && run_command_status_bounded(
+                    "xrandr",
+                    &["--output", &out.name, "--brightness", "0.0"],
+                    Duration::from_millis(1500),
+                )
             {
-                dimmed.push(name.to_owned());
+                dimmed.push(out.name);
             }
         }
+    }
+    if !dimmed.is_empty() {
+        LINUX_X11_DIMMED_EVER.store(true, Ordering::Release);
     }
     dimmed
 }
@@ -9578,11 +9803,15 @@ fn teardown_linux_privacy_session(restore_x11_when_empty: bool) {
             let _ = crate::linux::helper_ipc::helper_set_privacy_blackout(false, false, false);
         }
         if !sess.is_wayland && !had_prelogin_guard {
-            restore_x11_outputs(sess.dimmed_x11_outputs);
+            if !sess.dimmed_x11_outputs.is_empty() {
+                restore_x11_outputs(sess.dimmed_x11_outputs);
+            }
+            LINUX_X11_DIMMED_EVER.store(false, Ordering::Release);
         }
     } else if restore_x11_when_empty
         && !is_wayland_session()
         && !crate::linux_service::is_linux_prelogin_service_mode()
+        && LINUX_X11_DIMMED_EVER.swap(false, Ordering::AcqRel)
     {
         restore_x11_outputs(Vec::new());
     }
@@ -9922,6 +10151,7 @@ pub fn set_privacy_blackout(enabled: bool) -> Result<(), String> {
                             false, false, false,
                         );
                         restore_x11_outputs(outputs_for_escape);
+                        LINUX_X11_DIMMED_EVER.store(false, Ordering::Release);
                         clear_linux_privacy_runtime_if_session_matches(session_id);
                         PRIVACY_EMERGENCY_EXITED.store(true, Ordering::Release);
                         super::set_blackout_cursor_cloak(false);
@@ -9933,6 +10163,7 @@ pub fn set_privacy_blackout(enabled: bool) -> Result<(), String> {
                     let _ =
                         crate::linux::helper_ipc::helper_set_privacy_blackout(false, false, false);
                     restore_x11_outputs(dimmed);
+                    LINUX_X11_DIMMED_EVER.store(false, Ordering::Release);
                     super::set_blackout_cursor_cloak(false);
                     return Err(format!("failed to spawn privacy heartbeat thread: {e}"));
                 }
@@ -10088,6 +10319,85 @@ DP-2 disconnected (normal left inverted right x axis y axis)
         assert_eq!((mons[2].width, mons[2].height), (1600, 900));
         assert_eq!((mons[2].origin_x, mons[2].origin_y), (4480, -120));
         assert_eq!(mons[2].refresh_rate, 90);
+    }
+
+    #[test]
+    fn vmware_primary_virtual1_is_protected_and_zero_crtc_recovers() {
+        let vmware_healthy = "\
+Screen 0: minimum 1 x 1, current 1920 x 1080, maximum 16384 x 16384
+Virtual1 connected primary 1920x1080+0+0 (normal left inverted right x axis y axis) 0mm x 0mm
+   1920x1080     60.00*+  60.00
+Virtual2 disconnected (normal left inverted right x axis y axis)
+";
+        let mons = parse_xrandr_monitors(vmware_healthy);
+        assert_eq!(mons.len(), 1);
+        assert!(mons[0].is_primary);
+        assert!(
+            !mons[0].is_virtual,
+            "VMware primary Virtual1 with standard mode must not be classified as virtual"
+        );
+        assert!(select_removable_linux_virtual_outputs(vmware_healthy, &[], None, None).is_empty());
+        assert!(
+            select_removable_linux_virtual_outputs(
+                vmware_healthy,
+                &["Virtual1".to_owned()],
+                None,
+                None
+            )
+            .is_empty()
+        );
+        assert!(select_x11_outputs_needing_crtc_recovery(vmware_healthy).is_empty());
+        assert_eq!(
+            select_x11_brightness_restore_outputs(vmware_healthy, &[]),
+            vec!["Virtual1".to_owned()]
+        );
+
+        let vmware_blackscreen = "\
+Screen 0: minimum 1 x 1, current 1920 x 1080, maximum 16384 x 16384
+Virtual1 connected primary (normal left inverted right x axis y axis)
+   1920x1080     60.00 +  60.00
+";
+        assert_eq!(
+            select_x11_outputs_needing_crtc_recovery(vmware_blackscreen),
+            vec!["Virtual1".to_owned()]
+        );
+        assert!(select_x11_brightness_restore_outputs(vmware_blackscreen, &[]).is_empty());
+        assert!(
+            select_x11_brightness_restore_outputs(vmware_blackscreen, &["Virtual1".to_owned()])
+                .is_empty()
+        );
+        assert!(
+            select_removable_linux_virtual_outputs(vmware_blackscreen, &[], None, None).is_empty()
+        );
+
+        let mixed_real_and_kuku = "\
+DP-0 connected primary 2560x1440+0+0 (normal)
+   2560x1440     144.00*+
+VIRTUAL1 connected 1600x900+2560+0 (normal)
+   KuKu_1600x900_90  89.98 *+
+";
+        assert_eq!(
+            select_removable_linux_virtual_outputs(mixed_real_and_kuku, &[], None, None),
+            vec!["VIRTUAL1".to_owned()]
+        );
+        assert_eq!(
+            select_removable_linux_virtual_outputs(
+                mixed_real_and_kuku,
+                &[],
+                Some("VIRTUAL1"),
+                None
+            ),
+            vec!["VIRTUAL1".to_owned()]
+        );
+        assert!(
+            select_removable_linux_virtual_outputs(
+                mixed_real_and_kuku,
+                &["DP-0".to_owned()],
+                Some("DP-0"),
+                None
+            )
+            .is_empty()
+        );
     }
 
     #[test]

@@ -5804,6 +5804,140 @@ export default function App() {
   const activeTarget: RemoteTargetSummary | null =
     liveActiveTarget ?? (canUseRetainedStage && retainedStage ? retainedStage.target : null);
 
+  const autoExpandedMultiDisplayHostsRef = useRef<Set<string>>(new Set());
+
+  const expandAllDisplaysInTabs = useCallback(
+    async (host: ConnectedHostView, targets: RemoteTargetSummary[]) => {
+      if (targets.length === 0) return;
+      autoExpandedMultiDisplayHostsRef.current.add(host.host_id);
+      const isAllId = (id: string | null | undefined) => {
+        const norm = (id ?? "").trim().toLowerCase();
+        return norm === "all" || norm === "desktop-all";
+      };
+      const initialTarget = selectedTargetIdRef.current;
+      const keepTargetId =
+        initialTarget && targets.some((tg) => tg.id === initialTarget)
+          ? initialTarget
+          : targets[0]?.id;
+      let latest: StageWindowTabsPayload | null = null;
+      let replacedAllWithFirst = false;
+      const hostTabs = (stageWindowPayloadRef.current?.tabs ?? []).filter(
+        (tb) => tb.hostId === host.host_id
+      );
+      if (hostTabs.length === 1 && isAllId(hostTabs[0].targetId) && targets[0]) {
+        try {
+          latest = await remoteApi.updateStageWindowTabTarget(
+            host.host_id,
+            targets[0].id,
+            `${host.host_name} · ${targets[0].name}`
+          );
+          replacedAllWithFirst = true;
+        } catch {
+          // continue with addStageWindowTab fallback
+        }
+      }
+      for (const tg of targets) {
+        if (replacedAllWithFirst && targets[0] && tg.id === targets[0].id) {
+          continue;
+        }
+        try {
+          latest = await remoteApi.addStageWindowTab(
+            host.host_id,
+            tg.id,
+            `${host.host_name} · ${tg.name}`
+          );
+        } catch {
+          // ignore individual tab error
+        }
+      }
+      if (keepTargetId) {
+        try {
+          latest = await remoteApi.activateStageWindowTab(host.host_id, keepTargetId);
+        } catch {
+          // keep latest payload
+        }
+      }
+      if (latest) {
+        applyStageWindowPayloadRef.current?.(latest);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (windowView.kind !== "vm" || isDedicatedSlotWindow || isWebControllerRuntime()) return;
+    const tabs = stageWindowPayload?.tabs ?? [];
+    const presentHostIds = new Set(tabs.map((tb) => tb.hostId));
+    for (const hid of Array.from(autoExpandedMultiDisplayHostsRef.current)) {
+      if (!presentHostIds.has(hid)) {
+        autoExpandedMultiDisplayHostsRef.current.delete(hid);
+      }
+    }
+    if (!activeHost?.connected) return;
+    const individualMonitors = (activeHost.targets ?? []).filter((tg) => {
+      const isDesktop = Boolean(
+        tg.capabilities.desktop ||
+          tg.capabilities.node_kind === "windows_desktop" ||
+          tg.capabilities.node_kind === "mac_os_desktop" ||
+          tg.capabilities.node_kind === "linux_desktop" ||
+          tg.capabilities.node_kind === "harmony_os_desktop"
+      );
+      if (!isDesktop) return false;
+      const norm = tg.id.trim().toLowerCase();
+      return norm !== "all" && norm !== "desktop-all";
+    });
+    if (individualMonitors.length < 2) return;
+    const hostTabs = tabs.filter((tb) => tb.hostId === activeHost.host_id);
+    if (hostTabs.length !== 1) return;
+    if (autoExpandedMultiDisplayHostsRef.current.has(activeHost.host_id)) return;
+    autoExpandedMultiDisplayHostsRef.current.add(activeHost.host_id);
+
+    // Read via ref so changing the preference in the popover or Settings only applies on new
+    // multi-monitor connects and never double-spawns or abruptly mutates an open session.
+    const mode = stageShortcutPrefsRef.current.desktopMultiDisplayOpenMode ?? "single";
+    if (mode === "single") return;
+
+    if (mode === "all_tabs") {
+      void expandAllDisplaysInTabs(activeHost, individualMonitors);
+    } else if (mode === "separate_windows") {
+      const currentTid = hostTabs[0]?.targetId;
+      const primaryInCurrent =
+        currentTid && individualMonitors.some((tg) => tg.id === currentTid)
+          ? individualMonitors.find((tg) => tg.id === currentTid) ?? individualMonitors[0]
+          : individualMonitors[0];
+      if (primaryInCurrent && currentTid !== primaryInCurrent.id) {
+        void remoteApi
+          .updateStageWindowTabTarget(
+            activeHost.host_id,
+            primaryInCurrent.id,
+            `${activeHost.host_name} · ${primaryInCurrent.name}`
+          )
+          .then((next) => applyStageWindowPayloadRef.current?.(next))
+          .catch(() => {});
+      }
+      for (const disp of individualMonitors) {
+        if (primaryInCurrent && disp.id === primaryInCurrent.id) continue;
+        void remoteApi
+          .openVmRemoteWindow(
+            activeHost.host_id,
+            disp.id,
+            `${activeHost.host_name} · ${disp.name}`,
+            undefined,
+            undefined,
+            true,
+            false
+          )
+          .catch(() => {});
+      }
+    }
+  }, [
+    windowView.kind,
+    isDedicatedSlotWindow,
+    stageWindowPayload?.tabs,
+    activeHost,
+    expandAllDisplaysInTabs,
+  ]);
+
   // Refs for network-switch & 5-attempt auto-reconnect handlers so running retry loops read fresh state
   const accountLatestRef = useRef(account);
   accountLatestRef.current = account;
@@ -20305,35 +20439,7 @@ export default function App() {
           .catch(() => {});
       }}
       onOpenAllDisplaysInTabs={(host, targets) => {
-        void (async () => {
-          const initialTarget = selectedTargetIdRef.current;
-          const keepTargetId =
-            initialTarget && targets.some((tg) => tg.id === initialTarget)
-              ? initialTarget
-              : targets[0]?.id;
-          let latest: StageWindowTabsPayload | null = null;
-          for (const tg of targets) {
-            try {
-              latest = await remoteApi.addStageWindowTab(
-                host.host_id,
-                tg.id,
-                `${host.host_name} · ${tg.name}`
-              );
-            } catch {
-              // ignore individual tab error
-            }
-          }
-          if (keepTargetId) {
-            try {
-              latest = await remoteApi.activateStageWindowTab(host.host_id, keepTargetId);
-            } catch {
-              // keep latest payload
-            }
-          }
-          if (latest) {
-            applyStageWindowPayloadRef.current?.(latest);
-          }
-        })();
+        void expandAllDisplaysInTabs(host, targets);
       }}
       activeHost={activeHost}
       activeTarget={activeTarget}

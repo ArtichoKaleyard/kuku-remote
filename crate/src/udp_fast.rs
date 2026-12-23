@@ -3075,7 +3075,7 @@ impl HostUdpMux {
         let std_sock = if let std::net::IpAddr::V4(v4) = relay_addr.ip() {
             let phys_cand = crate::discovery::find_local_physical_lan_bind_v4(v4).or_else(|| {
                 if crate::discovery::should_bypass_tun_for_v4(v4) {
-                    crate::discovery::find_primary_physical_egress_v4_if_tun_active()
+                    crate::discovery::find_primary_physical_egress_v4_for_target_if_tun_active(v4)
                 } else {
                     None
                 }

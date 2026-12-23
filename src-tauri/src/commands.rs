@@ -1954,6 +1954,9 @@ async fn reset_remote_network_stack_inner(
     if let Ok(mut backoff) = state.silent_upgrade_backoff.lock() {
         backoff.clear();
     }
+    // Flush DNS/NIC/preflight/egress caches BEFORE rebinding active UDP sockets so
+    // rebind_udp_fast_path() binds onto the newly active interface instead of the dead one.
+    kuku_remote::reset_network_transports();
     if let Ok(mut map) = state.clients.lock() {
         if !only_if_changed
             && let Some(hid) = evict_host_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
@@ -1971,7 +1974,6 @@ async fn reset_remote_network_stack_inner(
             }
         });
     }
-    kuku_remote::reset_network_transports();
     state.cloud.reconnect_now();
     Ok(true)
 }
@@ -2550,9 +2552,9 @@ async fn connect_remote_host_inner(
                     if delay_ms > 0 {
                         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                     }
-                    if let Ok(Ok(_stream)) = tokio::time::timeout(
+                    if let Ok(Ok(())) = tokio::time::timeout(
                         std::time::Duration::from_millis(per_sock_timeout_ms),
-                        tokio::net::TcpStream::connect(&dial_target),
+                        kuku_remote::ws::probe_tcp_addr_with_tun_bypass(&dial_target),
                     )
                     .await
                     {
@@ -2588,11 +2590,16 @@ async fn connect_remote_host_inner(
                 && can_smart_connect_fallback
                 && (auto_fast_fallback || !has_unprobed_non_tcp));
         if skip_failed_redial {
+            let reason = if ran_tcp_probe {
+                "TCP pre-probe found 0 reachable candidates"
+            } else {
+                "ran_tcp_probe=false (0 matching LAN candidates)"
+            };
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Info,
                 "net.connect",
                 &format!(
-                    "connect_remote_host TCP pre-probe found 0 reachable candidates (is_auto={is_auto}); skipping dead redial for smart_connect addr={clean_addr}"
+                    "connect_remote_host {reason} (is_auto={is_auto}); skipping dead redial for smart_connect addr={clean_addr}"
                 ),
             );
         } else if ran_tcp_probe && dial_order.is_empty() && has_unprobed_non_tcp {

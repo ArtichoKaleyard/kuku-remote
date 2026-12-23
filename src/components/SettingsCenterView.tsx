@@ -154,6 +154,7 @@ import {
   STAGE_PREFS_STORAGE_KEY,
   STAGE_PREFS_SYNC_EVENT,
   WIN_TO_MAC_MODIFIER_PRESETS,
+  type DesktopMultiDisplayOpenMode,
   type DesktopStageWindowMode,
   type FitWindowDisplayTarget,
   type MacModifierTarget,
@@ -11054,6 +11055,63 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             }}
                           />
                         </label>
+                        <div>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("stage.desktopMultiDisplayOpenModeTitle")}
+                          </div>
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--text-muted)",
+                              marginTop: 2,
+                              lineHeight: 1.45,
+                            }}
+                          >
+                            {t("stage.desktopMultiDisplayOpenModeDesc")}
+                          </div>
+                        </div>
+                        <div
+                          role="group"
+                          aria-label={t("stage.desktopMultiDisplayOpenModeTitle")}
+                          style={{
+                            display: "flex",
+                            gap: 6,
+                            background: "var(--bg-subbox)",
+                            padding: 3,
+                            borderRadius: 8,
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          {(
+                            [
+                              { mode: "single", label: t("stage.multiDisplayDefaultSingle") },
+                              { mode: "all_tabs", label: t("stage.multiDisplayDefaultAllTabs") },
+                              {
+                                mode: "separate_windows",
+                                label: t("stage.multiDisplayDefaultSeparateWindows"),
+                              },
+                            ] as Array<{ mode: DesktopMultiDisplayOpenMode; label: string }>
+                          ).map((opt) => {
+                            const active =
+                              (stagePrefs.desktopMultiDisplayOpenMode ?? "single") === opt.mode;
+                            return (
+                              <Button
+                                key={opt.mode}
+                                type="button"
+                                aria-pressed={active}
+                                variant="ghost"
+                                size="sm"
+                                className="ku-pref-choice"
+                                onClick={() => {
+                                  triggerHapticSafe("light");
+                                  updateStagePrefs({ desktopMultiDisplayOpenMode: opt.mode });
+                                }}
+                              >
+                                {opt.label}
+                              </Button>
+                            );
+                          })}
+                        </div>
                       </div>
                     );
                   })()}

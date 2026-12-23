@@ -2243,6 +2243,8 @@ fn collect_unix_ipv4_ifaces_and_tun_state_uncached() -> (Vec<UnixIpv4IfaceEntry>
     #[cfg(any(target_os = "android", target_os = "linux"))]
     if !entries.iter().any(|e| {
         !e.is_p2p
+            && is_usable_lan_ipv4(e.ip)
+            && !is_cgnat_or_sdwan_ipv4(e.ip)
             && !is_virtual_unix_iface_name(&e.name)
             && !is_mobile_cellular_unix_iface_name(&e.name)
     }) {
@@ -2367,7 +2369,7 @@ const TUN_PHYS_EGRESS_CACHE_TTL: Duration = Duration::from_millis(2_000);
 
 #[allow(clippy::type_complexity)]
 static PRIMARY_PHYS_EGRESS_V4_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<Option<(Instant, Option<(std::net::Ipv4Addr, Option<u32>)>)>>,
+    std::sync::Mutex<Option<(Instant, Option<(std::net::Ipv4Addr, Option<u32>, bool)>)>>,
 > = std::sync::OnceLock::new();
 
 #[allow(clippy::type_complexity)]
@@ -2406,10 +2408,22 @@ pub fn is_any_tun_adapter_active() -> bool {
     active
 }
 
-/// When a userspace VPN/Proxy TUN interface (`utun*` / `tun*` / `Wintun` / `198.18.0.0/15` Fake-IP TUN)
-/// is active on the host, returns the primary physical Ethernet/Wi-Fi (or mobile cellular WWAN when
-/// Wi-Fi/Ethernet is offline) NIC `(local_ipv4, optional_ifindex)`.
-pub fn find_primary_physical_egress_v4_if_tun_active() -> Option<(std::net::Ipv4Addr, Option<u32>)> {
+/// Selects physical egress IPv4 for a target IP, preventing cellular WWAN interfaces from
+/// ever being bound for private RFC1918 LAN targets.
+#[inline]
+pub(crate) fn select_physical_egress_v4_for_target(
+    egress: Option<(std::net::Ipv4Addr, Option<u32>, bool)>,
+    target: std::net::Ipv4Addr,
+) -> Option<(std::net::Ipv4Addr, Option<u32>)> {
+    let (ip, idx, is_cellular) = egress?;
+    if is_cellular && target.is_private() {
+        return None;
+    }
+    Some((ip, idx))
+}
+
+fn cached_primary_physical_egress_v4_with_cellular()
+-> Option<(std::net::Ipv4Addr, Option<u32>, bool)> {
     let cache = PRIMARY_PHYS_EGRESS_V4_CACHE.get_or_init(|| std::sync::Mutex::new(None));
     if let Ok(guard) = cache.lock()
         && let Some((ts, cached)) = *guard
@@ -2418,14 +2432,14 @@ pub fn find_primary_physical_egress_v4_if_tun_active() -> Option<(std::net::Ipv4
         return cached;
     }
 
-    fn compute_phys_v4() -> Option<(std::net::Ipv4Addr, Option<u32>)> {
+    fn compute_phys_v4() -> Option<(std::net::Ipv4Addr, Option<u32>, bool)> {
         #[cfg(unix)]
         {
             let (entries, tun_detected) = collect_unix_ipv4_ifaces_and_tun_state();
             if !tun_detected {
                 return None;
             }
-            let mut best_phys: Option<(u8, std::net::Ipv4Addr, Option<u32>)> = None;
+            let mut best_phys: Option<(u8, std::net::Ipv4Addr, Option<u32>, bool)> = None;
             for e in entries {
                 let is_cellular = is_mobile_cellular_unix_iface_name(&e.name);
                 if (!e.is_p2p || is_cellular)
@@ -2443,12 +2457,12 @@ pub fn find_primary_physical_egress_v4_if_tun_active() -> Option<(std::net::Ipv4
                     } else {
                         1u8
                     };
-                    if best_phys.as_ref().is_none_or(|(r, _, _)| rank < *r) {
-                        best_phys = Some((rank, e.ip, e.if_idx));
+                    if best_phys.as_ref().is_none_or(|(r, _, _, _)| rank < *r) {
+                        best_phys = Some((rank, e.ip, e.if_idx, is_cellular));
                     }
                 }
             }
-            best_phys.map(|(_, ip, idx)| (ip, idx))
+            best_phys.map(|(_, ip, idx, is_cellular)| (ip, idx, is_cellular))
         }
         #[cfg(target_os = "windows")]
         {
@@ -2461,7 +2475,7 @@ pub fn find_primary_physical_egress_v4_if_tun_active() -> Option<(std::net::Ipv4
                 .into_iter()
                 .filter(|a| !a.is_virtual && is_usable_lan_ipv4(a.ip) && !is_cgnat_or_sdwan_ipv4(a.ip))
                 .min_by_key(|a| (if a.has_gateway { 0u8 } else { 1u8 }, a.ipv4_metric))
-                .map(|a| (a.ip, (a.if_index > 0).then_some(a.if_index)))
+                .map(|a| (a.ip, (a.if_index > 0).then_some(a.if_index), false))
         }
         #[cfg(all(not(unix), not(target_os = "windows")))]
         {
@@ -2474,6 +2488,21 @@ pub fn find_primary_physical_egress_v4_if_tun_active() -> Option<(std::net::Ipv4
         *guard = Some((Instant::now(), computed));
     }
     computed
+}
+
+/// When a userspace VPN/Proxy TUN interface (`utun*` / `tun*` / `Wintun` / `198.18.0.0/15` Fake-IP TUN)
+/// is active on the host, returns the primary physical Ethernet/Wi-Fi (or mobile cellular WWAN when
+/// Wi-Fi/Ethernet is offline) NIC `(local_ipv4, optional_ifindex)`.
+pub fn find_primary_physical_egress_v4_if_tun_active() -> Option<(std::net::Ipv4Addr, Option<u32>)> {
+    cached_primary_physical_egress_v4_with_cellular().map(|(ip, idx, _)| (ip, idx))
+}
+
+/// Target-aware variant of [`find_primary_physical_egress_v4_if_tun_active`]: never returns a
+/// cellular WWAN interface for private RFC1918 LAN targets.
+pub fn find_primary_physical_egress_v4_for_target_if_tun_active(
+    target: std::net::Ipv4Addr,
+) -> Option<(std::net::Ipv4Addr, Option<u32>)> {
+    select_physical_egress_v4_for_target(cached_primary_physical_egress_v4_with_cellular(), target)
 }
 
 /// When a userspace VPN/Proxy TUN interface (`utun*` / `tun*` / `Wintun` / Fake-IP TUN) is active,
@@ -2935,11 +2964,12 @@ pub fn compute_local_nic_fingerprint(local_addrs: &[String]) -> u64 {
     hash
 }
 
+static NIC_HASH_CACHE: std::sync::OnceLock<std::sync::RwLock<Option<(u64, Instant)>>> =
+    std::sync::OnceLock::new();
+
 /// Returns the current local NIC IPv4/IPv6 fingerprint hash, cached for 5s to avoid
 /// repeating OS interface enumeration during NAT/hairpin cache lookups.
 pub fn cached_or_compute_local_nic_hash() -> u64 {
-    static NIC_HASH_CACHE: std::sync::OnceLock<std::sync::RwLock<Option<(u64, Instant)>>> =
-        std::sync::OnceLock::new();
     let lock = NIC_HASH_CACHE.get_or_init(|| std::sync::RwLock::new(None));
     if let Ok(guard) = lock.read()
         && let Some((cached_hash, ts)) = *guard
@@ -3035,6 +3065,11 @@ pub fn invalidate_local_lan_ip_cache() {
         && let Ok(mut g) = u4_lock.lock()
     {
         *g = None;
+    }
+    if let Some(h_lock) = NIC_HASH_CACHE.get()
+        && let Ok(mut w) = h_lock.write()
+    {
+        *w = None;
     }
 }
 
@@ -3386,12 +3421,23 @@ fn cap_ipv6_ips_per_64_prefix(
     out
 }
 
+/// Uses a shorter TTL when only IPv6 addresses are present so Android SLAAC-before-DHCPv4
+/// Wi-Fi reconnect windows pick up the IPv4 lease quickly instead of freezing for 10s.
+#[inline]
+pub(crate) fn local_lan_raw_ips_cache_ttl(ips: &[std::net::IpAddr]) -> Duration {
+    if ips.iter().any(|ip| ip.is_ipv4()) {
+        LOCAL_LAN_RAW_IPS_CACHE_TTL
+    } else {
+        Duration::from_millis(1_500)
+    }
+}
+
 fn detect_local_lan_raw_ips() -> Vec<std::net::IpAddr> {
     let lock = LOCAL_LAN_RAW_IPS_CACHE.get_or_init(|| std::sync::Mutex::new(None));
     if let Ok(guard) = lock.lock()
         && let Some((cached_at, ref ips)) = *guard
         && !ips.is_empty()
-        && cached_at.elapsed() < LOCAL_LAN_RAW_IPS_CACHE_TTL
+        && cached_at.elapsed() < local_lan_raw_ips_cache_ttl(ips)
     {
         return ips.clone();
     }
@@ -5530,5 +5576,52 @@ mod tests {
             "100.78.1.2:17582",
             tailscale_v6
         ));
+    }
+
+    #[test]
+    fn cellular_egress_never_binds_private_rfc1918_lan_targets() {
+        let cell = Some((Ipv4Addr::new(10, 120, 30, 40), Some(15), true));
+        let wifi = Some((Ipv4Addr::new(192, 168, 1, 50), Some(23), false));
+        assert_eq!(
+            select_physical_egress_v4_for_target(cell, Ipv4Addr::new(192, 168, 1, 10)),
+            None
+        );
+        assert_eq!(
+            select_physical_egress_v4_for_target(cell, Ipv4Addr::new(10, 0, 0, 2)),
+            None
+        );
+        assert_eq!(
+            select_physical_egress_v4_for_target(cell, Ipv4Addr::new(172, 16, 1, 3)),
+            None
+        );
+        assert_eq!(
+            select_physical_egress_v4_for_target(cell, Ipv4Addr::new(1, 2, 3, 4)),
+            Some((Ipv4Addr::new(10, 120, 30, 40), Some(15)))
+        );
+        assert_eq!(
+            select_physical_egress_v4_for_target(wifi, Ipv4Addr::new(192, 168, 1, 10)),
+            Some((Ipv4Addr::new(192, 168, 1, 50), Some(23)))
+        );
+        assert_eq!(
+            select_physical_egress_v4_for_target(None, Ipv4Addr::new(1, 2, 3, 4)),
+            None
+        );
+    }
+
+    #[test]
+    fn local_lan_raw_ips_cache_ttl_shortens_for_ipv6_only_slaac_window() {
+        let v6_only = [std::net::IpAddr::V6("2409:8a34::1".parse().unwrap())];
+        let with_v4 = [
+            std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+            std::net::IpAddr::V6("2409:8a34::1".parse().unwrap()),
+        ];
+        assert_eq!(
+            local_lan_raw_ips_cache_ttl(&v6_only),
+            Duration::from_millis(1_500)
+        );
+        assert_eq!(
+            local_lan_raw_ips_cache_ttl(&with_v4),
+            Duration::from_millis(10_000)
+        );
     }
 }

@@ -538,20 +538,18 @@ pub fn parse_ws_endpoint(target: &str, default_path: &str) -> io::Result<(String
     Ok((trimmed.to_owned(), trimmed.to_owned(), default_path.to_owned()))
 }
 
+type LocalIpv6LanPrefixesCacheEntry = Option<(Instant, Vec<u64>)>;
+
+static LOCAL_IPV6_LAN_PREFIXES_CACHE: OnceLock<std::sync::Mutex<LocalIpv6LanPrefixesCacheEntry>> =
+    OnceLock::new();
+
 fn local_ipv6_lan_prefixes() -> Vec<u64> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<(std::time::Instant, Vec<u64>)>> =
-        std::sync::OnceLock::new();
-    let lock = CACHE.get_or_init(|| {
-        std::sync::Mutex::new((
-            std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_secs(60))
-                .unwrap_or_else(std::time::Instant::now),
-            Vec::new(),
-        ))
-    });
+    let lock = LOCAL_IPV6_LAN_PREFIXES_CACHE.get_or_init(|| std::sync::Mutex::new(None));
     if let Ok(mut guard) = lock.lock() {
-        if guard.0.elapsed() < std::time::Duration::from_secs(20) {
-            return guard.1.clone();
+        if let Some((at, ref cached)) = *guard
+            && at.elapsed() < std::time::Duration::from_secs(20)
+        {
+            return cached.clone();
         }
         let mut prefixes = Vec::new();
         for raw in crate::discovery::detect_local_lan_ips(0) {
@@ -566,7 +564,7 @@ fn local_ipv6_lan_prefixes() -> Vec<u64> {
                 }
             }
         }
-        *guard = (std::time::Instant::now(), prefixes.clone());
+        *guard = Some((std::time::Instant::now(), prefixes.clone()));
         return prefixes;
     }
     Vec::new()
@@ -892,6 +890,23 @@ pub fn flush_dns_cache() {
         && let Ok(mut g) = pref.write()
     {
         g.clear();
+    }
+    if let Some(v6_pref) = LOCAL_IPV6_LAN_PREFIXES_CACHE.get()
+        && let Ok(mut g) = v6_pref.lock()
+    {
+        *g = None;
+    }
+}
+
+/// Lightweight TCP reachability probe that honors physical-NIC TUN bypass when `addr` is a
+/// numeric `SocketAddr`, falling back to OS resolution for hostnames.
+pub async fn probe_tcp_addr_with_tun_bypass(addr: &str) -> std::io::Result<()> {
+    if let Ok(sa) = addr.parse::<SocketAddr>() {
+        connect_single_tuned_tcp_addr_with_mode(sa, WsDialRouteMode::Auto)
+            .await
+            .map(|_| ())
+    } else {
+        tokio::net::TcpStream::connect(addr).await.map(|_| ())
     }
 }
 
@@ -1317,7 +1332,9 @@ async fn connect_single_tuned_tcp_addr_with_mode(
                 let phys_bind = crate::discovery::find_local_physical_lan_bind_v4(v4)
                     .or_else(|| {
                         crate::discovery::should_bypass_tun_for_v4(v4)
-                            .then(crate::discovery::find_primary_physical_egress_v4_if_tun_active)
+                            .then(|| {
+                                crate::discovery::find_primary_physical_egress_v4_for_target_if_tun_active(v4)
+                            })
                             .flatten()
                     })
                     .ok_or_else(|| {
@@ -1368,7 +1385,7 @@ async fn connect_single_tuned_tcp_addr_with_mode(
                     (Some(lan_phys), if is_explicit_direct { 400u64 } else { 120u64 })
                 } else if crate::discovery::should_bypass_tun_for_v4(v4) {
                     (
-                        crate::discovery::find_primary_physical_egress_v4_if_tun_active(),
+                        crate::discovery::find_primary_physical_egress_v4_for_target_if_tun_active(v4),
                         if is_explicit_direct { 400u64 } else { 250u64 },
                     )
                 } else {
@@ -3387,5 +3404,16 @@ mod tests {
             ecmp_race_width_for_ip_with_prefixes(&wan_v4, &local_prefixes),
             ECMP_RACE_WIDTH_WAN
         );
+    }
+
+    #[test]
+    fn flush_dns_cache_clears_local_ipv6_lan_prefixes_cache() {
+        let lock = LOCAL_IPV6_LAN_PREFIXES_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(mut g) = lock.lock() {
+            *g = Some((Instant::now(), vec![0x2409_8a34_1122_3344]));
+        }
+        flush_dns_cache();
+        let g = lock.lock().unwrap();
+        assert!(g.is_none());
     }
 }

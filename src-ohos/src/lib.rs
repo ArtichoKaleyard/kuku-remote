@@ -58,7 +58,7 @@ use kuku_remote::{
     StandbySelfHostedConfig, base64_decode, base64_encode, cancel_pending_auth, clear_standby_self_hosted, connect_self_hosted_room_relay_only,
     decode_relay_bundle_code, detect_local_lan_ips, encode_relay_bundle_code,
     init_global_controller_identity, init_global_pinned_hosts, init_network_profile_cache,
-    invalidate_udp_preflight_cache, is_sealed_secret_at_rest, load_relay_sync_passphrase,
+    invalidate_local_lan_ip_cache, invalidate_udp_preflight_cache, is_sealed_secret_at_rest, load_relay_sync_passphrase,
     load_self_hosted_relays, load_standby_self_hosted, normalize_relay_connection_mode,
     normalize_relay_link_mode, normalize_self_hosted_relay_node, now_epoch_ms, open_secret_at_rest,
     probe_self_hosted_node, remove_global_pinned_host_key, reset_network_transports,
@@ -478,30 +478,32 @@ pub fn compute_targets_topology_hash(targets: &[RemoteTargetSummary]) -> u64 {
     (h & 0x001F_FFFF_FFFF_FFFF).max(1)
 }
 
-fn nic_hash_cache() -> &'static Mutex<(Instant, u64)> {
-    static CACHE: OnceLock<Mutex<(Instant, u64)>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(10), 0)))
+fn nic_hash_cache() -> &'static Mutex<Option<(Instant, u64)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, u64)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
 }
 
 fn compute_local_nic_hash_uncached() -> u64 {
     use std::hash::{Hash, Hasher};
+    invalidate_local_lan_ip_cache();
     let mut ips = detect_local_lan_ips(0);
     ips.sort();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     ips.hash(&mut h);
     let val = h.finish().max(1);
     if let Ok(mut g) = nic_hash_cache().lock() {
-        *g = (Instant::now(), val);
+        *g = Some((Instant::now(), val));
     }
     val
 }
 
 fn compute_local_nic_hash_cached() -> u64 {
     if let Ok(g) = nic_hash_cache().lock()
-        && g.0.elapsed() < Duration::from_millis(1500)
-        && g.1 != 0
+        && let Some((at, val)) = *g
+        && at.elapsed() < Duration::from_millis(1500)
+        && val != 0
     {
-        return g.1;
+        return val;
     }
     compute_local_nic_hash_uncached()
 }
@@ -3842,6 +3844,7 @@ impl OhosRemoteRuntime {
                     return Ok(json!(false));
                 }
                 self.reset_all_silent_upgrade_backoffs();
+                reset_network_transports();
                 if let Ok(mut map) = self.clients.lock() {
                     if let Some(hid) = evict_host_id
                         && let Some(prev) = map.remove(hid)
@@ -3858,7 +3861,6 @@ impl OhosRemoteRuntime {
                         }
                     });
                 }
-                reset_network_transports();
                 #[cfg(feature = "cloud")]
                 if let Ok(g) = self.cloud_handle.lock()
                     && let Some(ref h) = *g

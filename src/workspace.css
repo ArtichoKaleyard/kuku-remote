@@ -461,15 +461,21 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 .ku-stage-status { margin:auto; flex:none; width:min(372px,100%); gap:16px; padding:22px; color:var(--foreground); overflow-wrap:anywhere; box-shadow:var(--shadow-sm); }
 .ku-stage-status ol > li { display:flex; gap:8px; align-items:center; }
 .ku-stage-status ol svg { width:14px; height:14px; flex:none; }
-:root .kr-pro-topbar.ku-stage-toolbar { background:var(--background); color:var(--foreground); border-color:var(--border); }
+:root .kr-pro-topbar.ku-stage-toolbar { background:var(--muted); color:var(--foreground); border-color:var(--border); }
+:root[data-theme="dark"] .kr-pro-topbar.ku-stage-toolbar { background:var(--background); }
 .ku-stage-toolbar .kr-pro-brand-dot { background:var(--foreground); color:var(--background); }
 .ku-stage-toolbar .kr-pro-icon-btn, .ku-stage-toolbar .kr-pro-user-chip,
 .ku-stage-toolbar .kr-pro-badge-pill { color:var(--muted-foreground); background:transparent; border-color:transparent; height:28px; }
-.ku-stage-toolbar .kr-pro-tab, .ku-stage-toolbar .kr-pro-tab.active { border-radius:var(--radius-md); border:none; min-width:0; align-self:center; height:28px; background:transparent; overflow:hidden; }
+:root .kr-pro-topbar.ku-stage-toolbar .kr-pro-tab { position:relative; margin-bottom:0; border-radius:var(--radius-md); border:1px solid transparent; min-width:0; align-self:center; height:28px; background:transparent; color:var(--muted-foreground); box-shadow:none; overflow:hidden; }
+:root .kr-pro-topbar.ku-stage-toolbar .kr-pro-tab:not(.active):hover { background:rgba(15,23,42,.06); background:color-mix(in srgb,var(--foreground) 7%,transparent); color:var(--foreground); }
+:root .kr-pro-topbar.ku-stage-toolbar .kr-pro-tab.active { background:var(--background); color:var(--foreground); border:1px solid var(--border); box-shadow:inset 0 -2px 0 var(--primary), 0 1px 2px rgba(15,23,42,.08); }
+:root[data-theme="dark"] .kr-pro-topbar.ku-stage-toolbar .kr-pro-tab.active { background:#2a2f3a; background:color-mix(in srgb,var(--foreground) 16%,var(--background)); color:var(--foreground); border:1px solid rgba(255,255,255,.22); border:1px solid color-mix(in srgb,var(--foreground) 24%,transparent); box-shadow:inset 0 -2px 0 var(--primary), 0 1px 3px rgba(0,0,0,.35); }
+:root .kr-pro-topbar.ku-stage-toolbar .kr-pro-tab.active .kr-pro-tab-disp-badge { background:rgba(15,23,42,.1); background:color-mix(in srgb,var(--primary) 13%,transparent); color:var(--foreground); border:1px solid rgba(15,23,42,.18); border:1px solid color-mix(in srgb,var(--primary) 28%,transparent); }
 .ku-stage-toolbar .kr-pro-tab-main { min-width:0; padding:0; flex:1 1 auto; overflow:hidden; }
+.ku-stage-toolbar .kr-pro-tab-main:hover { background:transparent; }
 .ku-stage-toolbar .kr-pro-tab-close { padding:0; }
-.ku-stage-toolbar .kr-pro-tab.active,.ku-stage-toolbar button[aria-expanded=true],.ku-stage-toolbar .kr-pro-icon-btn.active,
-.ku-stage-toolbar .kr-pro-badge-pill.accent,.ku-stage-toolbar button:not(:disabled):not(.kr-pro-control-btn):hover { background:var(--muted); color:var(--foreground); border-color:transparent; }
+.ku-stage-toolbar button[aria-expanded=true],.ku-stage-toolbar .kr-pro-icon-btn.active,
+.ku-stage-toolbar .kr-pro-badge-pill.accent,.ku-stage-toolbar button:not(:disabled):not(.kr-pro-control-btn):not(.kr-pro-tab-main):not(.kr-pro-tab-close):not(.kr-pro-tab-detach):hover { background:rgba(15,23,42,.07); background:color-mix(in srgb,var(--foreground) 8%,transparent); color:var(--foreground); border-color:transparent; }
 .ku-stage-toolbar .kr-pro-signal-btn { padding:0 5px; }
 .ku-stage-toolbar .kr-pro-transport-chip { background:var(--muted); border-color:var(--border); color:var(--foreground); font-weight:500; }
 .ku-stage-toolbar .kr-pro-control-btn, .ku-stage-toolbar .kr-pro-control-btn.active { background:var(--primary); border-color:transparent; color:var(--primary-foreground); height:28px; padding-inline:9px; }

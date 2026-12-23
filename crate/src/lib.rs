@@ -124,7 +124,8 @@ pub use cloud::{
 };
 pub use cloud_gate::{CLOUD_DISABLED_ERR, CLOUD_ENABLED, is_cloud_enabled};
 pub use discovery::{
-    DiscoveredPeer, detect_local_lan_ips, is_endpoint_on_local_lan, scan_lan_peers,
+    DiscoveredPeer, detect_local_lan_ips, invalidate_local_lan_ip_cache, is_endpoint_on_local_lan,
+    scan_lan_peers,
     scan_lan_peers_with_hints, scan_lan_peers_with_hints_excluding_self,
     spawn_lan_discovery_responder,
 };

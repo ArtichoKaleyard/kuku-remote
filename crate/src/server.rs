@@ -7783,11 +7783,15 @@ async fn serve_krp_ws_stream(
                                     let is_kf = shared_payload.len() >= kuku_proto::VIDEO_HEADER_LEN
                                         && (shared_payload[2] & 0x01) != 0;
                                     if is_kf {
-                                        let _ = tokio::time::timeout(
+                                        let send_res = tokio::time::timeout(
                                             Duration::from_millis(8),
                                             pool_tx.send((v.seq, Arc::clone(&shared_payload))),
                                         )
                                         .await;
+                                        if !matches!(send_res, Ok(Ok(()))) {
+                                            writer_dropped_pframe
+                                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                                        }
                                     } else {
                                         writer_dropped_pframe
                                             .store(true, std::sync::atomic::Ordering::Relaxed);

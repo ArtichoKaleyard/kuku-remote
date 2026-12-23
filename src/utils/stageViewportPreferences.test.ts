@@ -1048,4 +1048,30 @@ void describe("stageViewportPreferences per-host & global stage display persiste
       { id: "ok", label: "Refresh", combo: "f5" },
     ]);
   });
+
+  void it("defaults desktopMultiDisplayOpenMode to single, persists valid modes, and rejects corrupt values", () => {
+    const store = installMockWindow();
+    assert.equal(loadStageShortcutPreferences().desktopMultiDisplayOpenMode, "single");
+
+    const allTabs = saveStageShortcutPreferences({ desktopMultiDisplayOpenMode: "all_tabs" });
+    assert.equal(allTabs.desktopMultiDisplayOpenMode, "all_tabs");
+    assert.equal(loadStageShortcutPreferences().desktopMultiDisplayOpenMode, "all_tabs");
+
+    // Unrelated preference save preserves desktopMultiDisplayOpenMode
+    saveStageShortcutPreferences({ desktopSeparateStageWindow: false });
+    assert.equal(loadStageShortcutPreferences().desktopMultiDisplayOpenMode, "all_tabs");
+
+    const sepWin = saveStageShortcutPreferences({
+      desktopMultiDisplayOpenMode: "separate_windows",
+    });
+    assert.equal(sepWin.desktopMultiDisplayOpenMode, "separate_windows");
+    assert.equal(loadStageShortcutPreferences().desktopMultiDisplayOpenMode, "separate_windows");
+
+    // Corrupt value falls back safely to default "single"
+    store.set(
+      STAGE_PREFS_STORAGE_KEY,
+      JSON.stringify({ desktopMultiDisplayOpenMode: "invalid_mode_xyz" })
+    );
+    assert.equal(loadStageShortcutPreferences().desktopMultiDisplayOpenMode, "single");
+  });
 });

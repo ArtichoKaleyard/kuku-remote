@@ -3612,6 +3612,7 @@ fn hash_normalized_lan_ips(raw_ips: &[String]) -> u64 {
 }
 
 pub fn compute_local_nic_hash_uncached() -> u64 {
+    kuku_remote::invalidate_local_lan_ip_cache();
     let ips = kuku_remote::detect_local_lan_ips(0);
     let val = hash_normalized_lan_ips(&ips);
     if let Ok(mut g) = nic_hash_cache().lock() {
