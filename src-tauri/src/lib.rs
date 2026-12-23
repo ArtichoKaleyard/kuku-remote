@@ -1852,8 +1852,9 @@ pub(crate) fn build_and_register_vm_remote_window(
 }
 
 /// Focuses the most recently active standalone remote control window, if any exist.
+/// Returns whether an existing stage window was successfully focused.
 #[cfg(not(mobile))]
-pub(crate) fn focus_most_recent_stage_window(app: &AppHandle) {
+pub(crate) fn focus_most_recent_stage_window(app: &AppHandle) -> bool {
     let target_label = app.try_state::<RemoteAppState>().and_then(|st| {
         let mut map = st.standalone_windows.lock().ok()?;
         map.retain(|lbl, e| e.building || app.get_webview_window(lbl).is_some());
@@ -1869,8 +1870,9 @@ pub(crate) fn focus_most_recent_stage_window(app: &AppHandle) {
         ensure_macos_regular_and_activate(app);
         let _ = win.show();
         let _ = win.unminimize();
-        let _ = win.set_focus();
+        return win.set_focus().is_ok();
     }
+    false
 }
 
 /// Spawns or focuses a standalone remote desktop/VM window (`remote-vm-*`).
@@ -4079,10 +4081,10 @@ pub fn run() {
         #[cfg(target_os = "macos")]
         match &event {
             tauri::RunEvent::Reopen { .. } => {
-                ensure_macos_regular_and_activate(app_handle);
                 if boss_key::is_boss_hidden() {
+                    ensure_macos_regular_and_activate(app_handle);
                     boss_key::exit_boss_mode(app_handle);
-                } else {
+                } else if !focus_most_recent_stage_window(app_handle) {
                     desktop_tray::show_main_window(app_handle, None);
                 }
             }
