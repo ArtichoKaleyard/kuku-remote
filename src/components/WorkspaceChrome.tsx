@@ -2,7 +2,7 @@ import { useId, type ReactNode } from "react";
 import {
   ArrowRight, ChevronDown, ChevronRight, ChevronsUpDown, CircleHelp,
   CircleUserRound, Files, House, Info, LayoutGrid, Lock, LogOut, Monitor, MonitorCog,
-  MonitorUp, Moon, Pencil, Plus, RefreshCw, Settings2, ShieldCheck, Sun,
+  MonitorUp, Moon, PanelLeftClose, PanelLeftOpen, Pencil, Plus, RefreshCw, Settings2, ShieldCheck, Sun,
   Wrench, LoaderCircle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -165,8 +165,9 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, onJumpToReceive
   </aside>;
 }
 
-export function WorkspaceHeader({ model, pane, showAdd, showRefresh }: {
+export function WorkspaceHeader({ model, pane, showAdd, showRefresh, railCollapsed = false, onToggleRail }: {
   model: DesktopSplitHomeProps; pane: WorkPane; showAdd: boolean; showRefresh: boolean;
+  railCollapsed?: boolean; onToggleRail?: () => void;
 }) {
   const { t, activeSection, onOpenFeedback, theme,
     onToggleTheme, onOpenAddModal, onRefreshSync, scanning } = model;
@@ -177,6 +178,16 @@ export function WorkspaceHeader({ model, pane, showAdd, showRefresh }: {
     transfer:t("proHome.toolbarTransfer"), apps:t("proHome.toolbarTransfer"), settings:t("desk.settings"), terminal:t("desk.terminal"),
   }[activeSection];
   return <header className="ku-topbar" data-tauri-drag-region>
+    {onToggleRail && (
+      <IconAction
+        title={railCollapsed ? t("desk.showSidebarBtn") : t("desk.hideSidebarBtn")}
+        onClick={onToggleRail}
+        ariaExpanded={!railCollapsed}
+        className="mr-1.5"
+      >
+        {railCollapsed ? <PanelLeftOpen /> : <PanelLeftClose />}
+      </IconAction>
+    )}
     <h1 className="truncate" data-tauri-drag-region>{title}</h1>
     <div className="h-full flex-1" data-tauri-drag-region />
     {showAdd && <Button type="button" variant="outline" size="sm" className="mr-1.5" onClick={onOpenAddModal}><Plus />{t("mobile.addDeviceBtn")}</Button>}
@@ -201,12 +212,12 @@ export function WorkspaceHeader({ model, pane, showAdd, showRefresh }: {
   </header>;
 }
 
-export function IconAction({title, children, onClick, disabled}:{
-  title:string; children:ReactNode; onClick:()=>void; disabled?:boolean;
+export function IconAction({title, children, onClick, disabled, ariaExpanded, className}:{
+  title:string; children:ReactNode; onClick:()=>void; disabled?:boolean; ariaExpanded?:boolean; className?:string;
 }){
   return <Tooltip>
     <TooltipTrigger asChild>
-      <Button type="button" size="icon-sm" className="relative" variant="ghost" aria-label={title} onClick={onClick} disabled={disabled}>{children}</Button>
+      <Button type="button" size="icon-sm" className={cn("relative", className)} variant="ghost" aria-label={title} aria-expanded={ariaExpanded} onClick={onClick} disabled={disabled}>{children}</Button>
     </TooltipTrigger>
     <TooltipContent>{title}</TooltipContent>
   </Tooltip>;

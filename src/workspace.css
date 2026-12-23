@@ -143,6 +143,23 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
   .ku-workspace { grid-template-columns: 202px minmax(0,1fr); }
   .ku-topbar { padding: 0 16px 0 22px; }
 }
+.ku-workspace[data-rail-collapsed="true"],
+[data-mac-overlay] .ku-workspace[data-rail-collapsed="true"],
+.ku-workspace[data-wall-fullscreen="true"],
+[data-mac-overlay] .ku-workspace[data-wall-fullscreen="true"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+.ku-workspace[data-rail-collapsed="true"] > .ku-rail,
+.ku-workspace[data-wall-fullscreen="true"] > .ku-rail,
+.ku-workspace[data-wall-fullscreen="true"] .ku-topbar {
+  display: none;
+}
+[data-mac-overlay] .ku-workspace[data-rail-collapsed="true"]:not([data-wall-fullscreen="true"]) .ku-topbar {
+  padding-left: var(--ku-mac-leading);
+}
+.ku-workspace[data-wall-fullscreen="true"] .ku-wall-head {
+  padding-top: 14px;
+}
 @media (max-height: 710px) {
   .ku-first { padding-block: 24px; }
   .ku-pairing > svg { width: 150px; height: auto; }

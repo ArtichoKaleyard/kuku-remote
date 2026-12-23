@@ -6361,7 +6361,25 @@ impl SharedStreamHub {
                                     pending_static_refinements = 0;
                                     pending_delayed_is_static_refinement = false;
                                     last_captured_seq = cap_seq;
-                                    encoder = None;
+                                    let was_sw_enc = sw_enc_active;
+                                    if !was_sw_enc
+                                        && let Some(cooldown_ms) =
+                                            crate::h264_vt::record_external_hw_encoder_stall()
+                                    {
+                                        kuku_proto::record_diag(
+                                            kuku_proto::DiagLevel::Warn,
+                                            "video.encoder",
+                                            &format!(
+                                                "entered Windows HW MFT cooldown for {}s after {wait_ms}ms stall reset on {target_id}",
+                                                cooldown_ms / 1000
+                                            ),
+                                        );
+                                    }
+                                    if let Some(old_enc) = encoder.take() {
+                                        // Release COM/GPU MFT objects off the Tokio worker thread so a
+                                        // wedged driver Shutdown() cannot stall async runtime tasks.
+                                        tokio::task::spawn_blocking(move || drop(old_enc));
+                                    }
                                     sw_enc_active = false;
                                     if fallback_to_sw_stream {
                                         kuku_proto::record_diag(

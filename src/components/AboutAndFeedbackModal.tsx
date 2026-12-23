@@ -256,6 +256,11 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
   const [consentAccount, setConsentAccount] = useState(true);
   const [contactEmail, setContactEmail] = useState(accountEmail ?? "");
   const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const submittingRef = useRef(false);
+  const wasOpenRef = useRef(false);
+  const lastSubmitDescRef = useRef<string>("");
+  const lastSubmittedAtRef = useRef<number>(0);
   const [logSnapshot, setLogSnapshot] = useState<DiagnosticLogSnapshot | null>(null);
   const [showLogPreview, setShowLogPreview] = useState(false);
   const [logWarnOnly, setLogWarnOnly] = useState(false);
@@ -284,6 +289,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
   const [fuScreenshots, setFuScreenshots] = useState<FeedbackScreenshotUpload[]>([]);
   const [fuShowLogPreview, setFuShowLogPreview] = useState(false);
   const [fuSubmitting, setFuSubmitting] = useState(false);
+  const fuSubmittingRef = useRef(false);
   const fuFileInputRef = useRef<HTMLInputElement | null>(null);
   const backdropProps = useBackdropClose(onClose);
 
@@ -368,17 +374,22 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
   };
 
   useEffect(() => {
+    const wasOpen = wasOpenRef.current;
+    wasOpenRef.current = open;
     if (!open) return;
-    setTab(cloudEnabled ? initialTab : "about");
-    if (initialCategory) {
-      setCategory(initialCategory);
-      if (
-        initialCategory === "bug" ||
-        initialCategory === "connection" ||
-        initialCategory === "performance" ||
-        initialCategory === "kuku_gfx"
-      ) {
-        setConsentLogs(true);
+    if (!wasOpen) {
+      setTab(cloudEnabled ? initialTab : "about");
+      setSubmitError(null);
+      if (initialCategory) {
+        setCategory(initialCategory);
+        if (
+          initialCategory === "bug" ||
+          initialCategory === "connection" ||
+          initialCategory === "performance" ||
+          initialCategory === "kuku_gfx"
+        ) {
+          setConsentLogs(true);
+        }
       }
     }
     if (accountEmail && !contactEmail) {
@@ -437,13 +448,19 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
 
   useEffect(() => {
     if (!open) return;
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     void listenHostEvent("feedback-updated", () => {
-      void refreshHistory();
+      if (!cancelled) void refreshHistory();
     }).then((fn) => {
-      unlisten = fn;
+      if (cancelled) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
     });
     return () => {
+      cancelled = true;
       unlisten?.();
     };
   }, [open, isSignedIn, tickets]);
@@ -571,13 +588,19 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!description.trim() || submitting) return;
+    if (!description.trim() || submitting || submittingRef.current) return;
     const trimmedEmail = contactEmail.trim();
     if (emailNotify && (!trimmedEmail || !trimmedEmail.includes("@"))) {
-      onShowToast(t("app.fbEmailNotifyMissingEmailToast"));
+      const msg = t("app.fbEmailNotifyMissingEmailToast");
+      setSubmitError(msg);
+      onShowToast(msg);
       return;
     }
+    submittingRef.current = true;
     setSubmitting(true);
+    setSubmitError(null);
+    const attemptDesc = description.trim();
+    lastSubmitDescRef.current = attemptDesc;
     try {
       const latestSnap = consentLogs
         ? await remoteApi.getDiagnosticLogSnapshot(250, false).catch(() => logSnapshot)
@@ -589,9 +612,10 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
       if (consentRemoteHostLogs && selectedRemoteHostId) {
         remoteSummaryForSubmit = await loadRemoteHostLogSummary(selectedRemoteHostId);
         if (!remoteSummaryForSubmit) {
-          onShowToast(
-            remoteLogError ?? t("app.fbRemoteHostFetchFailedErr", { err: "unavailable" })
-          );
+          const msg =
+            remoteLogError ?? t("app.fbRemoteHostFetchFailedErr", { err: "unavailable" });
+          setSubmitError(msg);
+          onShowToast(msg);
           return;
         }
       }
@@ -638,6 +662,31 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
         lookup_token: res.lookup_token,
       });
       setTickets(updatedTickets);
+      const nowMs = Date.now();
+      const optimisticItem: CloudFeedbackStatusItem = {
+        feedback_id: res.feedback_id,
+        product: "kuku-remote",
+        category,
+        description_excerpt: finalDescription.slice(0, 160),
+        title: "",
+        description: finalDescription,
+        status: "pending",
+        screenshot_count: screenshots.length,
+        created_at_ms: nowMs,
+        updated_at_ms: nowMs,
+        replies: [],
+        followups: [],
+        app_version: consentVersion ? appVersion : null,
+        has_diagnostic_log: Boolean(combinedDiag.diagnosticLog),
+        bound_to_account: isSignedIn ? consentAccount : false,
+      };
+      setHistoryItems((prev) =>
+        prev.some((it) => it.feedback_id === res.feedback_id)
+          ? prev
+          : [optimisticItem, ...prev]
+      );
+      setHistoryFilter("active");
+      setHistoryQuery("");
       setDescription("");
       setGithubIssueRef("");
       setScreenshots([]);
@@ -645,12 +694,35 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
       setConsentEmail(false);
       setConsentRemoteHostLogs(false);
       setShowRemoteLogPreview(false);
+      setSubmitError(null);
+      lastSubmittedAtRef.current = nowMs;
       onShowToast(t("app.fbSubmittedToast"));
       setTab("history");
       void refreshHistory(updatedTickets);
     } catch (err) {
-      onShowToast(String(err));
+      const errText = String(err);
+      const isDuplicate = /\u91cd\u590d\u63d0\u4ea4|duplicate|429/i.test(errText);
+      if (isDuplicate && lastSubmitDescRef.current === attemptDesc) {
+        setDescription("");
+        setGithubIssueRef("");
+        setScreenshots([]);
+        setEmailNotify(false);
+        setConsentEmail(false);
+        setConsentRemoteHostLogs(false);
+        setShowRemoteLogPreview(false);
+        setSubmitError(null);
+        setHistoryFilter("active");
+        setHistoryQuery("");
+        lastSubmittedAtRef.current = Date.now();
+        onShowToast(t("app.fbDuplicateAlreadySubmittedToast"));
+        setTab("history");
+        void refreshHistory(tickets);
+      } else {
+        setSubmitError(errText);
+        onShowToast(errText);
+      }
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -699,9 +771,10 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
 
   const handleFollowupSubmit = async (e: React.FormEvent, item: CloudFeedbackStatusItem) => {
     e.preventDefault();
-    if (!activeFollowup || fuText.trim().length < 2 || fuSubmitting) return;
+    if (!activeFollowup || fuText.trim().length < 2 || fuSubmitting || fuSubmittingRef.current) return;
     const submittedId = item.feedback_id;
     const submittedMode = activeFollowup.mode;
+    fuSubmittingRef.current = true;
     setFuSubmitting(true);
     try {
       const latestSnap = fuConsentLogs
@@ -774,6 +847,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     } catch (err) {
       onShowToast(String(err));
     } finally {
+      fuSubmittingRef.current = false;
       setFuSubmitting(false);
     }
   };
@@ -1043,7 +1117,10 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                 rows={4}
                 required
                 value={description}
-                onChange={(e) => setDescription(e.target.value)}
+                onChange={(e) => {
+                  setDescription(e.target.value);
+                  if (submitError) setSubmitError(null);
+                }}
                 placeholder={t("app.fbDescPlaceholder")}
                 style={{ resize: "vertical", minHeight: 92, padding: "8px 10px", lineHeight: 1.5 }}
               />
@@ -2343,18 +2420,38 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
           )}
           </TabsContent>
           {tab === "feedback" && (
-            <div className="ku-feedback-footer shrink-0">
-              <Button type="button" variant="outline" size="sm" onClick={onClose}>
-                {t("app.cancel")}
-              </Button>
-              <Button
-                type="submit"
-                form={feedbackFormId}
-                size="sm"
-                disabled={submitting || description.trim().length < 4}
-              >
-                {submitting ? t("app.fbSubmittingBtn") : t("app.fbSubmitBtn")}
-              </Button>
+            <div className="shrink-0" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              {submitError && (
+                <div
+                  role="alert"
+                  style={{
+                    margin: "0 14px",
+                    padding: "7px 10px",
+                    borderRadius: 7,
+                    background: "rgba(239, 68, 68, 0.12)",
+                    border: "1px solid rgba(239, 68, 68, 0.35)",
+                    color: "#f87171",
+                    fontSize: 12,
+                    lineHeight: 1.4,
+                    wordBreak: "break-word",
+                  }}
+                >
+                  {submitError}
+                </div>
+              )}
+              <div className="ku-feedback-footer">
+                <Button type="button" variant="outline" size="sm" onClick={onClose}>
+                  {t("app.cancel")}
+                </Button>
+                <Button
+                  type="submit"
+                  form={feedbackFormId}
+                  size="sm"
+                  disabled={submitting || description.trim().length < 4}
+                >
+                  {submitting ? t("app.fbSubmittingBtn") : t("app.fbSubmitBtn")}
+                </Button>
+              </div>
             </div>
           )}
         </Tabs>

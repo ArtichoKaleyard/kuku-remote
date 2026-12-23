@@ -24,6 +24,7 @@ import {
   type RefObject,
 } from "react";
 import { capturePointerSafe, isIosClient, remoteApi } from "../api/remote";
+import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import type {
   AccountSessionView,
   BuiltinKeymapSummary,
@@ -96,6 +97,22 @@ import { MobileKeyboardDock } from "./MobileKeyboardDock";
 import { MobileControlCenter, type ControlCenterPage } from "./MobileControlCenter";
 import { LandscapeEdgeTriggers, MobileGestureGuide } from "./MobileGestureGuide";
 import { TouchVirtualMouseOverlay } from "./TouchVirtualMouseOverlay";
+import { TouchKeymapOverlay } from "./TouchKeymapOverlay";
+import { TouchKeymapEditor } from "./TouchKeymapEditor";
+import { TouchKeymapPlanDrawer } from "./TouchKeymapPlanDrawer";
+import {
+  TOUCH_KEYMAP_SYNC_EVENT,
+  deleteCustomPlan,
+  loadTouchKeymapStore,
+  mergeCloudKeymapPlansIntoStore,
+  reconcileStoreForCloudAccount,
+  resolveEffectivePlan,
+  sanitizeTouchKeymapPlan,
+  saveTouchKeymapStore,
+  upsertCustomPlan,
+  type TouchKeymapPlan,
+  type TouchKeymapStoreState,
+} from "../utils/touchKeymapSchema";
 import { DisplayResolutionScopeModal } from "./DisplayResolutionScopeModal";
 import {
   clearSavedDisplayResolutionPolicy,
@@ -149,6 +166,7 @@ interface RemoteStageViewProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   isMobile?: boolean;
   account: AccountSessionView | null;
+  cloudEnabled?: boolean;
   singleWindowMode?: boolean;
   separateStageWindow?: boolean;
   mainWindowVisible?: boolean;
@@ -209,6 +227,17 @@ interface RemoteStageViewProps {
   onFloatingMouseButton?: (buttonMask: number, pressed: boolean) => void;
   onFloatingWheelDelta?: (dy: number, dx?: number, phase?: WheelGesturePhase) => void;
   onVirtualMousePointer?: (buttonsMask: number, normX: number, normY: number) => void;
+  onKeymapRelativePointer?: (buttonsMask: number, dx: number, dy: number) => void;
+  onKeymapGamepad?: (
+    buttons: number,
+    lx: number,
+    ly: number,
+    rx: number,
+    ry: number,
+    lt: number,
+    rt: number
+  ) => void;
+  onKeymapReleaseAll?: () => void;
   onApplyMobileViewportPan?: (nextVp: ViewportTransform, commitState?: boolean) => void;
   lastDesktopFocusNormRef?: RefObject<{ x: number; y: number }>;
   onMobileObstacleMetricsChange?: (metrics: {
@@ -850,6 +879,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     t,
     isMobile = false,
     account,
+    cloudEnabled,
+    onOpenAuthModal,
     singleWindowMode = false,
     separateStageWindow = true,
     mainWindowVisible = false,
@@ -895,6 +926,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onFloatingMouseButton,
     onFloatingWheelDelta,
     onVirtualMousePointer,
+    onKeymapRelativePointer,
+    onKeymapGamepad,
+    onKeymapReleaseAll,
     onApplyMobileViewportPan,
     lastDesktopFocusNormRef,
     onMobileObstacleMetricsChange,
@@ -1333,6 +1367,62 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const [touchVirtualMouseEnabled, setTouchVirtualMouseEnabled] = useState<boolean>(() =>
     loadTouchVirtualMouseEnabled()
   );
+  const [touchKeymapStore, setTouchKeymapStore] = useState<TouchKeymapStoreState>(() =>
+    loadTouchKeymapStore()
+  );
+  const [touchKeymapEditorOpen, setTouchKeymapEditorOpen] = useState(false);
+  const [touchKeymapDrawerOpen, setTouchKeymapDrawerOpen] = useState(false);
+  const [touchKeymapEditingPlan, setTouchKeymapEditingPlan] = useState<TouchKeymapPlan | null>(null);
+
+  useEffect(() => {
+    const sync = (ev: Event) => {
+      const detail = (ev as CustomEvent<TouchKeymapStoreState>).detail;
+      if (detail && detail.v === 1) {
+        setTouchKeymapStore(detail);
+      } else {
+        setTouchKeymapStore(loadTouchKeymapStore());
+      }
+    };
+    window.addEventListener(TOUCH_KEYMAP_SYNC_EVENT, sync);
+    return () => window.removeEventListener(TOUCH_KEYMAP_SYNC_EVENT, sync);
+  }, []);
+
+  const updateTouchKeymapStore = useCallback(
+    (updater: (prev: TouchKeymapStoreState) => TouchKeymapStoreState) => {
+      setTouchKeymapStore((prev) => saveTouchKeymapStore(updater(prev)));
+    },
+    []
+  );
+
+  // Isolate synced cloud keymap plans when switching signed-in accounts.
+  const cloudAccountEmailKey =
+    CLOUD_COMPILED_IN && (cloudEnabled ?? true) && account?.signed_in && account?.email
+      ? account.email.trim().toLowerCase()
+      : null;
+  useEffect(() => {
+    if (!cloudAccountEmailKey) return;
+    setTouchKeymapStore((prev) => {
+      const next = reconcileStoreForCloudAccount(prev, cloudAccountEmailKey);
+      return next === prev ? prev : saveTouchKeymapStore(next);
+    });
+  }, [cloudAccountEmailKey]);
+
+  const activeTouchKeymapPlan = useMemo(
+    () => resolveEffectivePlan(touchKeymapStore, activeHost?.host_id),
+    [touchKeymapStore, activeHost?.host_id]
+  );
+
+  const handleSelectTouchKeymapPlan = useCallback(
+    (planId: string) => {
+      const hostId = activeHost?.host_id;
+      updateTouchKeymapStore((prev) => ({
+        ...prev,
+        activePlanId: planId,
+        planByHost: hostId ? { ...prev.planByHost, [hostId]: planId } : prev.planByHost,
+      }));
+    },
+    [activeHost?.host_id, updateTouchKeymapStore]
+  );
   const touchVmouseBackRef = useRef<(() => boolean) | null>(null);
   const mobileControlCenterBackRef = useRef<(() => boolean) | null>(null);
   const localViewportFallbackRef = useRef<ViewportTransform>(viewport);
@@ -1709,6 +1799,15 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   useEffect(() => {
     if (!stageBackHandlerRef) return;
     stageBackHandlerRef.current = () => {
+      if (touchKeymapEditorOpen) {
+        setTouchKeymapEditorOpen(false);
+        setTouchKeymapEditingPlan(null);
+        return true;
+      }
+      if (touchKeymapDrawerOpen) {
+        setTouchKeymapDrawerOpen(false);
+        return true;
+      }
       if (pendingResScopeSpec) {
         if (!applyingResScope) {
           setPendingResScopeSpec(null);
@@ -1747,6 +1846,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     };
   }, [
     stageBackHandlerRef,
+    touchKeymapEditorOpen,
+    touchKeymapDrawerOpen,
     pendingResScopeSpec,
     applyingResScope,
     signalPopupOpen,
@@ -4737,6 +4838,15 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           activeKeymap={activeKeymap}
           presets={presets}
           onToggleKeymapMaster={onToggleKeymapMaster}
+          touchKeymapEnabled={touchKeymapStore.enabled}
+          onToggleTouchKeymap={() =>
+            updateTouchKeymapStore((prev) => ({ ...prev, enabled: !prev.enabled }))
+          }
+          onOpenTouchKeymapEditor={() => {
+            setTouchKeymapEditingPlan(activeTouchKeymapPlan);
+            setTouchKeymapEditorOpen(true);
+          }}
+          onOpenTouchKeymapPlans={() => setTouchKeymapDrawerOpen(true)}
           stickyModifiers={stickyModifiers}
           onToggleStickyModifier={onToggleStickyModifier}
           onTapVirtualHidKey={(u) => onTapVirtualHidKey?.(u)}
@@ -4787,6 +4897,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           endpointDefaultPort={endpointDefaultPort}
           onReconnectWithEndpoint={onReconnectWithEndpoint}
           onAddCustomEndpoint={onAddCustomEndpoint}
+          handoffHold={handoffHold}
           remoteHostUpdateStatus={remoteHostUpdateStatus}
           onUpdateRemoteHostUpdateStatus={onUpdateRemoteHostUpdateStatus}
         />
@@ -7247,6 +7358,55 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     </div>
                   )}
 
+                {/* Touch Virtual Key Mapping Overlay (buttons, 8-way joystick, combos, macros) */}
+                {hasFirstFrame &&
+                  activeHost.connected &&
+                  !isStopped &&
+                  !viewOnlyMode &&
+                  touchKeymapStore.enabled &&
+                  !touchKeymapEditorOpen &&
+                  !mobileKeyboardOpen &&
+                  stageWrapRef && (
+                    <TouchKeymapOverlay
+                      t={t}
+                      plan={activeTouchKeymapPlan}
+                      visible={true}
+                      controlsVisible={touchKeymapStore.controlsVisible}
+                      globalOpacity={touchKeymapStore.globalOpacity}
+                      globalScale={touchKeymapStore.globalScale}
+                      cameraSens={touchKeymapStore.cameraSens}
+                      hapticEnabled={touchKeymapStore.hapticEnabled}
+                      isMacTarget={isMacTarget}
+                      capabilities={activeTarget.capabilities.input}
+                      cssRotated90={isMobile ? cssRotDeg : 0}
+                      stageWrapRef={stageWrapRef}
+                      inputSuspended={Boolean(mobileActionsOpen || touchKeymapDrawerOpen || isAutoReconnecting)}
+                      sessionResetKey={`${activeHost.host_id}:${activeTarget.id}:${streamReconnectNonce}`}
+                      onToggleControlsVisible={() =>
+                        updateTouchKeymapStore((prev) => ({
+                          ...prev,
+                          controlsVisible: !prev.controlsVisible,
+                        }))
+                      }
+                      onOpenEditor={() => {
+                        setTouchKeymapEditingPlan(activeTouchKeymapPlan);
+                        setTouchKeymapEditorOpen(true);
+                      }}
+                      onOpenPlans={() => setTouchKeymapDrawerOpen(true)}
+                      onHidKey={(usage, pressed, modifiers) =>
+                        onHoldVirtualHidKey?.(usage, pressed, modifiers)
+                      }
+                      onRelativePointer={(buttonsMask, dx, dy) =>
+                        onKeymapRelativePointer?.(buttonsMask, dx, dy)
+                      }
+                      onWheel={(dx, dy) => onFloatingWheelDelta?.(dy, dx)}
+                      onGamepad={(buttons, lx, ly, rx, ry, lt, rt) =>
+                        onKeymapGamepad?.(buttons, lx, ly, rx, ry, lt, rt)
+                      }
+                      onReleaseAll={() => onKeymapReleaseAll?.()}
+                    />
+                  )}
+
                 {/* Floating mouse for direct touch */}
                 {isMobile &&
                   isDesktopTarget &&
@@ -7291,6 +7451,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   !viewOnlyMode &&
                   desktopTouchMode === "trackpad" &&
                   floatingMouseVisible &&
+                  !(touchKeymapStore.enabled && touchKeymapStore.controlsVisible) &&
                   !mobileKeyboardOpen && (() => {
                     const orientKey = isLandscapeStage ? "landscape" : "portrait";
                     const curPos = mouseBtnLayout[orientKey];
@@ -8193,6 +8354,23 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     activeKeymap={activeKeymap}
                     onToggleKeymapMaster={() => onToggleKeymapMaster?.()}
                     onSelectPreset={(p) => onSelectPreset?.(p)}
+                    touchKeymapStore={touchKeymapStore}
+                    activeTouchKeymapPlan={activeTouchKeymapPlan}
+                    onToggleTouchKeymap={() =>
+                      updateTouchKeymapStore((prev) => ({ ...prev, enabled: !prev.enabled }))
+                    }
+                    onSelectTouchKeymapPlan={handleSelectTouchKeymapPlan}
+                    onChangeTouchKeymapOpacity={(opacity) =>
+                      updateTouchKeymapStore((prev) => ({ ...prev, globalOpacity: opacity }))
+                    }
+                    onChangeTouchKeymapSettings={(patch) =>
+                      updateTouchKeymapStore((prev) => ({ ...prev, ...patch }))
+                    }
+                    onOpenTouchKeymapEditor={() => {
+                      setTouchKeymapEditingPlan(activeTouchKeymapPlan);
+                      setTouchKeymapEditorOpen(true);
+                    }}
+                    onOpenTouchKeymapPlans={() => setTouchKeymapDrawerOpen(true)}
                     autoClipboard={autoClipboard}
                     onToggleAutoClipboard={onToggleAutoClipboard}
                     onPushClipboard={onPushClipboard}
@@ -8220,6 +8398,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     onOpenGestureGuide={() => setGestureGuideOpen(true)}
                     onExitKeepBackground={onBackToDevices}
                     onDisconnectSession={() => onDisconnectSession?.()}
+                    handoffHold={handoffHold}
                     remoteHostUpdateStatus={remoteHostUpdateStatus}
                     onUpdateRemoteHostUpdateStatus={onUpdateRemoteHostUpdateStatus}
                   />
@@ -8231,6 +8410,191 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     onClose={() => setGestureGuideOpen(false)}
                   />
                 </>
+              )}
+              {touchKeymapEditorOpen && stageWrapRef && (
+                <TouchKeymapEditor
+                  t={t}
+                  plan={touchKeymapEditingPlan ?? activeTouchKeymapPlan}
+                  globalOpacity={touchKeymapStore.globalOpacity}
+                  globalScale={touchKeymapStore.globalScale}
+                  isMacTarget={isMacTarget}
+                  capabilities={activeTarget.capabilities.input}
+                  cssRotated90={isMobile ? cssRotDeg : 0}
+                  stageWrapRef={stageWrapRef}
+                  onChangeGlobalOpacity={(opacity) =>
+                    updateTouchKeymapStore((prev) => ({ ...prev, globalOpacity: opacity }))
+                  }
+                  onSave={(savedPlan) => {
+                    const effectiveCloudOn = CLOUD_COMPILED_IN && (cloudEnabled ?? true);
+                    const signedIn = Boolean(effectiveCloudOn && account?.signed_in);
+                    const ownerKey = account?.email?.trim().toLowerCase() || undefined;
+                    updateTouchKeymapStore((prev) => ({
+                      ...upsertCustomPlan(prev, savedPlan, activeHost?.host_id),
+                      enabled: true,
+                      controlsVisible: true,
+                    }));
+                    setTouchKeymapEditorOpen(false);
+                    setTouchKeymapEditingPlan(null);
+                    if (signedIn && savedPlan.controls.length > 0) {
+                      void remoteApi
+                        .upsertCloudUserKeymapPlan({
+                          id: savedPlan.id,
+                          name: savedPlan.name,
+                          description: "",
+                          category: savedPlan.category,
+                          game_tag: "",
+                          target_os: "all",
+                          control_count: savedPlan.controls.length,
+                          plan_json: JSON.stringify(savedPlan),
+                        })
+                        .then(() => {
+                          updateTouchKeymapStore((prev) => ({
+                            ...prev,
+                            plans: prev.plans.map((p) =>
+                              p.id === savedPlan.id
+                                ? { ...p, cloudSynced: true, cloudOwner: ownerKey }
+                                : p
+                            ),
+                          }));
+                        })
+                        .catch(() => {});
+                    }
+                  }}
+                  onCancel={() => {
+                    setTouchKeymapEditorOpen(false);
+                    setTouchKeymapEditingPlan(null);
+                  }}
+                />
+              )}
+              {touchKeymapDrawerOpen && (
+                <TouchKeymapPlanDrawer
+                  t={t}
+                  open={touchKeymapDrawerOpen}
+                  store={touchKeymapStore}
+                  activePlan={activeTouchKeymapPlan}
+                  capabilities={activeTarget.capabilities.input}
+                  cloudEnabled={CLOUD_COMPILED_IN && (cloudEnabled ?? true)}
+                  isSignedIn={Boolean(CLOUD_COMPILED_IN && (cloudEnabled ?? true) && account?.signed_in)}
+                  onOpenAuthModal={onOpenAuthModal}
+                  onClose={() => setTouchKeymapDrawerOpen(false)}
+                  onApplyPlan={(planId) => {
+                    handleSelectTouchKeymapPlan(planId);
+                    updateTouchKeymapStore((prev) => ({
+                      ...prev,
+                      enabled: true,
+                      controlsVisible: true,
+                      activePlanId: planId,
+                      planByHost: activeHost?.host_id
+                        ? { ...prev.planByHost, [activeHost.host_id]: planId }
+                        : prev.planByHost,
+                    }));
+                  }}
+                  onCreateOrClonePlan={(newPlan, openEditor) => {
+                    const effectiveCloudOn = CLOUD_COMPILED_IN && (cloudEnabled ?? true);
+                    const signedIn = Boolean(effectiveCloudOn && account?.signed_in);
+                    const ownerKey = account?.email?.trim().toLowerCase() || undefined;
+                    updateTouchKeymapStore((prev) => ({
+                      ...upsertCustomPlan(prev, newPlan, activeHost?.host_id),
+                      enabled: true,
+                    }));
+                    if (signedIn && newPlan.controls.length > 0) {
+                      void remoteApi
+                        .upsertCloudUserKeymapPlan({
+                          id: newPlan.id,
+                          name: newPlan.name,
+                          description: "",
+                          category: newPlan.category,
+                          game_tag: "",
+                          target_os: "all",
+                          control_count: newPlan.controls.length,
+                          plan_json: JSON.stringify(newPlan),
+                        })
+                        .then(() => {
+                          updateTouchKeymapStore((prev) => ({
+                            ...prev,
+                            plans: prev.plans.map((p) =>
+                              p.id === newPlan.id
+                                ? { ...p, cloudSynced: true, cloudOwner: ownerKey }
+                                : p
+                            ),
+                          }));
+                        })
+                        .catch(() => {});
+                    }
+                    if (openEditor) {
+                      setTouchKeymapDrawerOpen(false);
+                      setTouchKeymapEditingPlan(newPlan);
+                      setTouchKeymapEditorOpen(true);
+                    }
+                  }}
+                  onEditPlan={(targetPlan) => {
+                    setTouchKeymapDrawerOpen(false);
+                    setTouchKeymapEditingPlan(targetPlan);
+                    setTouchKeymapEditorOpen(true);
+                  }}
+                  onDeletePlan={(planId) => {
+                    const effectiveCloudOn = CLOUD_COMPILED_IN && (cloudEnabled ?? true);
+                    const signedIn = Boolean(effectiveCloudOn && account?.signed_in);
+                    updateTouchKeymapStore((prev) => deleteCustomPlan(prev, planId));
+                    if (signedIn) {
+                      void remoteApi.deleteCloudUserKeymapPlan(planId).catch(() => {});
+                    }
+                  }}
+                  onImportPlan={(importedPlan) => {
+                    const effectiveCloudOn = CLOUD_COMPILED_IN && (cloudEnabled ?? true);
+                    const signedIn = Boolean(effectiveCloudOn && account?.signed_in);
+                    const ownerKey = account?.email?.trim().toLowerCase() || undefined;
+                    updateTouchKeymapStore((prev) => ({
+                      ...upsertCustomPlan(prev, importedPlan, activeHost?.host_id),
+                      enabled: true,
+                      controlsVisible: true,
+                    }));
+                    setTouchKeymapDrawerOpen(false);
+                    if (signedIn && importedPlan.controls.length > 0) {
+                      void remoteApi
+                        .upsertCloudUserKeymapPlan({
+                          id: importedPlan.id,
+                          name: importedPlan.name,
+                          description: "",
+                          category: importedPlan.category,
+                          game_tag: "",
+                          target_os: "all",
+                          control_count: importedPlan.controls.length,
+                          plan_json: JSON.stringify(importedPlan),
+                        })
+                        .then(() => {
+                          updateTouchKeymapStore((prev) => ({
+                            ...prev,
+                            plans: prev.plans.map((p) =>
+                              p.id === importedPlan.id
+                                ? { ...p, cloudSynced: true, cloudOwner: ownerKey }
+                                : p
+                            ),
+                          }));
+                        })
+                        .catch(() => {});
+                    }
+                  }}
+                  onMergeCloudPlans={(remotePlans) => {
+                    const ownerKey = account?.email?.trim().toLowerCase() || undefined;
+                    const cleanPlans: TouchKeymapPlan[] = [];
+                    for (let i = 0; i < remotePlans.length; i += 1) {
+                      const sanitized = sanitizeTouchKeymapPlan(remotePlans[i], {
+                        preserveBuiltin: false,
+                      });
+                      if (sanitized) {
+                        cleanPlans.push({
+                          ...sanitized,
+                          cloudSynced: true,
+                          ...(ownerKey ? { cloudOwner: ownerKey } : {}),
+                        });
+                      }
+                    }
+                    updateTouchKeymapStore((prev) =>
+                      mergeCloudKeymapPlansIntoStore(prev, cleanPlans)
+                    );
+                  }}
+                />
               )}
             </>
           );

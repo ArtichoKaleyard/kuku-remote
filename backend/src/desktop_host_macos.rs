@@ -5470,6 +5470,24 @@ pub fn dispatch_input(
                         rel_delta,
                         cg_flags,
                     );
+                } else if (cur & 0x08) != 0 {
+                    post_mouse_event_with_flags(
+                        K_CG_EVENT_OTHER_MOUSE_DRAGGED,
+                        pt,
+                        K_CG_MOUSE_BUTTON_X1,
+                        None,
+                        rel_delta,
+                        cg_flags,
+                    );
+                } else if (cur & 0x10) != 0 {
+                    post_mouse_event_with_flags(
+                        K_CG_EVENT_OTHER_MOUSE_DRAGGED,
+                        pt,
+                        K_CG_MOUSE_BUTTON_X2,
+                        None,
+                        rel_delta,
+                        cg_flags,
+                    );
                 } else {
                     post_mouse_event_with_flags(
                         K_CG_EVENT_MOUSE_MOVED,

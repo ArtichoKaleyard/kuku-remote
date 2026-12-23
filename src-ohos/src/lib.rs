@@ -6641,6 +6641,8 @@ impl OhosRemoteRuntime {
             "fetch_app_changelogs"
             | "fetch_official_announcements"
             | "fetch_public_announcements"
+            | "list_cloud_official_keymap_plans"
+            | "list_cloud_user_keymap_plans"
                 if !kuku_remote::CLOUD_ENABLED =>
             {
                 let _ = args;
@@ -6649,6 +6651,11 @@ impl OhosRemoteRuntime {
             "submit_app_feedback"
             | "lookup_app_feedback_tickets"
             | "followup_app_feedback"
+            | "get_cloud_keymap_plan_content"
+            | "upsert_cloud_user_keymap_plan"
+            | "delete_cloud_user_keymap_plan"
+            | "create_cloud_keymap_share_code"
+            | "import_cloud_keymap_share_code"
                 if !kuku_remote::CLOUD_ENABLED =>
             {
                 let _ = args;
@@ -6660,6 +6667,119 @@ impl OhosRemoteRuntime {
                     .fetch_public_changelogs("kuku-remote")
                     .await?;
                 serde_json::to_value(items).map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "cloud")]
+            "list_cloud_official_keymap_plans" => {
+                let category = args.get("category").and_then(Value::as_str);
+                let target_os = args
+                    .get("targetOs")
+                    .or_else(|| args.get("target_os"))
+                    .and_then(Value::as_str);
+                let query = args.get("query").and_then(Value::as_str);
+                let items = CloudClient::new(&self.active_cloud_url())
+                    .list_official_keymap_plans(category, target_os, query)
+                    .await?;
+                serde_json::to_value(items).map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "cloud")]
+            "list_cloud_user_keymap_plans" => {
+                let tok = self
+                    .account
+                    .read()
+                    .ok()
+                    .and_then(|a| a.access_token.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .ok_or_else(|| "unauthorized".to_owned())?;
+                let items = CloudClient::new(&self.active_cloud_url())
+                    .list_user_keymap_plans(&tok)
+                    .await?;
+                serde_json::to_value(items).map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "cloud")]
+            "get_cloud_keymap_plan_content" => {
+                let plan_id = args
+                    .get("planId")
+                    .or_else(|| args.get("plan_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let tok = self
+                    .account
+                    .read()
+                    .ok()
+                    .and_then(|a| a.access_token.clone())
+                    .filter(|t| !t.trim().is_empty());
+                let detail = CloudClient::new(&self.active_cloud_url())
+                    .get_keymap_plan_content(plan_id, tok.as_deref())
+                    .await?;
+                serde_json::to_value(detail).map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "cloud")]
+            "upsert_cloud_user_keymap_plan" => {
+                let tok = self
+                    .account
+                    .read()
+                    .ok()
+                    .and_then(|a| a.access_token.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .ok_or_else(|| "unauthorized".to_owned())?;
+                let payload: kuku_proto::cloud::CloudKeymapPlanUpsertRequest =
+                    serde_json::from_value(args.get("payload").cloned().unwrap_or(args))
+                        .map_err(|e| format!("invalid keymap payload: {e}"))?;
+                let detail = CloudClient::new(&self.active_cloud_url())
+                    .upsert_user_keymap_plan(&tok, &payload)
+                    .await?;
+                serde_json::to_value(detail).map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "cloud")]
+            "delete_cloud_user_keymap_plan" => {
+                let tok = self
+                    .account
+                    .read()
+                    .ok()
+                    .and_then(|a| a.access_token.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .ok_or_else(|| "unauthorized".to_owned())?;
+                let plan_id = args
+                    .get("planId")
+                    .or_else(|| args.get("plan_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                CloudClient::new(&self.active_cloud_url())
+                    .delete_user_keymap_plan(&tok, plan_id)
+                    .await?;
+                Ok(Value::Null)
+            }
+            #[cfg(feature = "cloud")]
+            "create_cloud_keymap_share_code" => {
+                let tok = self
+                    .account
+                    .read()
+                    .ok()
+                    .and_then(|a| a.access_token.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .ok_or_else(|| "unauthorized".to_owned())?;
+                let payload: kuku_proto::cloud::CloudKeymapShareRequest =
+                    serde_json::from_value(args.get("payload").cloned().unwrap_or(args))
+                        .map_err(|e| format!("invalid keymap share payload: {e}"))?;
+                let resp = CloudClient::new(&self.active_cloud_url())
+                    .create_keymap_share_code(&tok, &payload)
+                    .await?;
+                serde_json::to_value(resp).map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "cloud")]
+            "import_cloud_keymap_share_code" => {
+                let share_code = args
+                    .get("shareCode")
+                    .or_else(|| args.get("share_code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let resp = CloudClient::new(&self.active_cloud_url())
+                    .import_keymap_by_share_code(share_code)
+                    .await?;
+                serde_json::to_value(resp).map_err(|e| e.to_string())
             }
             #[cfg(feature = "cloud")]
             "fetch_official_announcements" | "fetch_public_announcements" => {

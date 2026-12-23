@@ -7,11 +7,7 @@
 //! 1-frame instantaneous IDR, and pinned host staging buffers.
 
 #[cfg(any(all(target_os = "linux", not(target_env = "musl")), test))]
-use super::nvenc_abi::{
-    NV_ENC_H264_PROFILE_HIGH_GUID, NV_ENC_HEVC_PROFILE_MAIN_GUID, NV_ENC_MULTI_PASS_DISABLED,
-    NV_ENC_PARAMS_RC_CBR, NV_ENC_RC_FLAG_ENABLE_MAX_QP, NV_ENC_RC_FLAG_ENABLE_MIN_QP,
-    NV_ENC_RC_FLAG_ZERO_REORDER_DELAY, NvEncConfig, NvencApiProfile,
-};
+use super::nvenc_abi::{NvEncConfig, NvencApiProfile};
 
 #[cfg(any(all(target_os = "linux", not(target_env = "musl")), test))]
 pub(crate) fn apply_rc_and_codec_params(
@@ -22,54 +18,14 @@ pub(crate) fn apply_rc_and_codec_params(
     qp_bounds: Option<(u8, u8)>,
     cfg: &mut NvEncConfig,
 ) {
-    // 60s GOP eliminates periodic IDR spikes on 3M–5M relays; recovery uses instant force-IDR (`docs/33` §3).
-    let gop_len = fps.saturating_mul(60).clamp(300, 3600);
-    let bps = bitrate_bps.clamp(150_000, 100_000_000);
-    let vbv = if bps <= 8_000_000 {
-        (bps / 4).max(150_000)
-    } else {
-        (bps / 2).max(150_000)
-    };
-
-    cfg.version = profile.config_ver();
-    cfg.profile_guid = if is_hevc {
-        NV_ENC_HEVC_PROFILE_MAIN_GUID
-    } else {
-        NV_ENC_H264_PROFILE_HIGH_GUID
-    };
-    cfg.gop_length = gop_len;
-    cfg.frame_interval_p = 1; // 0 B-frames (IPPP)
-
-    cfg.rc_params.version = profile.rc_params_ver();
-    cfg.rc_params.rate_control_mode = NV_ENC_PARAMS_RC_CBR;
-    cfg.rc_params.average_bit_rate = bps;
-    cfg.rc_params.max_bit_rate = bps;
-    cfg.rc_params.vbv_buffer_size = vbv;
-    cfg.rc_params.vbv_initial_delay = vbv;
-    cfg.rc_params.multi_pass = NV_ENC_MULTI_PASS_DISABLED;
-    cfg.rc_params.low_delay_key_frame_scale = 2;
-
-    let mut rc_flags =
-        (cfg.rc_params.flags & !(NV_ENC_RC_FLAG_ENABLE_MIN_QP | NV_ENC_RC_FLAG_ENABLE_MAX_QP))
-            | NV_ENC_RC_FLAG_ZERO_REORDER_DELAY;
-    if let Some((qmin, qmax)) = qp_bounds {
-        let lo = u32::from(qmin.min(51));
-        let hi = u32::from(qmax.max(qmin).min(51));
-        rc_flags |= NV_ENC_RC_FLAG_ENABLE_MIN_QP | NV_ENC_RC_FLAG_ENABLE_MAX_QP;
-        cfg.rc_params.min_qp.qp_intra = lo;
-        cfg.rc_params.min_qp.qp_inter_p = lo;
-        cfg.rc_params.min_qp.qp_inter_b = lo;
-        cfg.rc_params.max_qp.qp_intra = hi;
-        cfg.rc_params.max_qp.qp_inter_p = hi;
-        cfg.rc_params.max_qp.qp_inter_b = hi;
-    }
-    cfg.rc_params.flags = rc_flags;
-
-    if is_hevc {
-        cfg.encode_codec_config.configure_hevc_low_latency(gop_len);
-    } else {
-        cfg.encode_codec_config.configure_h264_low_latency(gop_len);
-    }
+    crate::nvenc_abi::apply_nvenc_rc_and_codec_params(
+        profile,
+        is_hevc,
+        fps,
+        bitrate_bps,
+        qp_bounds,
+        cfg,
+    );
 }
 
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]

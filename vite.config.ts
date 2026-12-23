@@ -117,6 +117,13 @@ export default defineConfig(async () => ({
             return "remote-workspace";
           }
           if (
+            id.includes("/src/components/TouchKeymapOverlay") ||
+            id.includes("/src/components/TouchKeymapEditor") ||
+            id.includes("/src/components/TouchKeymapPlanDrawer")
+          ) {
+            return "remote-touch-keymap";
+          }
+          if (
             id.includes("/src/components/MobileControlCenter") ||
             id.includes("/src/components/MobileKeyboardDock") ||
             id.includes("/src/components/MobileGestureGuide") ||

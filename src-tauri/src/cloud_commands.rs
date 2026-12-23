@@ -1996,3 +1996,259 @@ pub async fn totp_2fa_set_policy(
     let _ = require_totp_even_with_piv;
     Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
 }
+
+// ---------------------------------------------------------------------------
+// Touch Virtual Key Mapping Cloud Library, Roaming & Short Share Codes
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "cloud")]
+fn is_auth_expired_err(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("401")
+        || lower.contains("unauthorized")
+        || lower.contains("invalid or expired user token")
+}
+
+#[cfg(feature = "cloud")]
+fn active_keymap_cloud_url(state: &RemoteAppState) -> (String, Option<String>) {
+    let (url_opt, tok_opt) = state
+        .account
+        .read()
+        .map(|a| (a.cloud_url.clone(), a.access_token.clone()))
+        .unwrap_or((None, None));
+    let url = url_opt
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+    let tok = tok_opt.filter(|t| !t.trim().is_empty());
+    (url, tok)
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
+pub async fn list_cloud_official_keymap_plans(
+    category: Option<String>,
+    target_os: Option<String>,
+    query: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<Vec<kuku_proto::cloud::CloudKeymapPlanSummary>, String> {
+    let (url, _) = active_keymap_cloud_url(&state);
+    CloudClient::new(&url)
+        .list_official_keymap_plans(
+            category.as_deref(),
+            target_os.as_deref(),
+            query.as_deref(),
+        )
+        .await
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn list_cloud_official_keymap_plans(
+    category: Option<String>,
+    target_os: Option<String>,
+    query: Option<String>,
+    _state: State<'_, RemoteAppState>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let _ = (category, target_os, query);
+    Ok(Vec::new())
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
+pub async fn list_cloud_user_keymap_plans(
+    state: State<'_, RemoteAppState>,
+) -> Result<Vec<kuku_proto::cloud::CloudKeymapPlanSummary>, String> {
+    let (url, tok) = active_totp_cloud_session(&state)?;
+    let res = CloudClient::new(&url).list_user_keymap_plans(&tok).await;
+    match res {
+        Err(ref e) if is_auth_expired_err(e) => {
+            if kuku_remote_backend::ops::refresh_cloud_session(&state)
+                .await
+                .is_ok()
+            {
+                let (url2, tok2) = active_totp_cloud_session(&state)?;
+                return CloudClient::new(&url2).list_user_keymap_plans(&tok2).await;
+            }
+            res
+        }
+        other => other,
+    }
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn list_cloud_user_keymap_plans(
+    _state: State<'_, RemoteAppState>,
+) -> Result<Vec<serde_json::Value>, String> {
+    Ok(Vec::new())
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
+pub async fn get_cloud_keymap_plan_content(
+    plan_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_proto::cloud::CloudKeymapPlanDetail, String> {
+    let (url, tok_opt) = active_keymap_cloud_url(&state);
+    let res = CloudClient::new(&url)
+        .get_keymap_plan_content(&plan_id, tok_opt.as_deref())
+        .await;
+    match res {
+        Err(ref e) if tok_opt.is_some() && is_auth_expired_err(e) => {
+            if kuku_remote_backend::ops::refresh_cloud_session(&state)
+                .await
+                .is_ok()
+            {
+                let (url2, tok2_opt) = active_keymap_cloud_url(&state);
+                return CloudClient::new(&url2)
+                    .get_keymap_plan_content(&plan_id, tok2_opt.as_deref())
+                    .await;
+            }
+            res
+        }
+        other => other,
+    }
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn get_cloud_keymap_plan_content(
+    plan_id: String,
+    _state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    let _ = plan_id;
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
+pub async fn upsert_cloud_user_keymap_plan(
+    payload: kuku_proto::cloud::CloudKeymapPlanUpsertRequest,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_proto::cloud::CloudKeymapPlanDetail, String> {
+    let (url, tok) = active_totp_cloud_session(&state)?;
+    let res = CloudClient::new(&url)
+        .upsert_user_keymap_plan(&tok, &payload)
+        .await;
+    match res {
+        Err(ref e) if is_auth_expired_err(e) => {
+            if kuku_remote_backend::ops::refresh_cloud_session(&state)
+                .await
+                .is_ok()
+            {
+                let (url2, tok2) = active_totp_cloud_session(&state)?;
+                return CloudClient::new(&url2)
+                    .upsert_user_keymap_plan(&tok2, &payload)
+                    .await;
+            }
+            res
+        }
+        other => other,
+    }
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn upsert_cloud_user_keymap_plan(
+    payload: serde_json::Value,
+    _state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    let _ = payload;
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
+pub async fn delete_cloud_user_keymap_plan(
+    plan_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    let (url, tok) = active_totp_cloud_session(&state)?;
+    let res = CloudClient::new(&url)
+        .delete_user_keymap_plan(&tok, &plan_id)
+        .await;
+    match res {
+        Err(ref e) if is_auth_expired_err(e) => {
+            if kuku_remote_backend::ops::refresh_cloud_session(&state)
+                .await
+                .is_ok()
+            {
+                let (url2, tok2) = active_totp_cloud_session(&state)?;
+                return CloudClient::new(&url2)
+                    .delete_user_keymap_plan(&tok2, &plan_id)
+                    .await;
+            }
+            res
+        }
+        other => other,
+    }
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn delete_cloud_user_keymap_plan(
+    plan_id: String,
+    _state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    let _ = plan_id;
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
+pub async fn create_cloud_keymap_share_code(
+    payload: kuku_proto::cloud::CloudKeymapShareRequest,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_proto::cloud::CloudKeymapShareResponse, String> {
+    let (url, tok) = active_totp_cloud_session(&state)?;
+    let res = CloudClient::new(&url)
+        .create_keymap_share_code(&tok, &payload)
+        .await;
+    match res {
+        Err(ref e) if is_auth_expired_err(e) => {
+            if kuku_remote_backend::ops::refresh_cloud_session(&state)
+                .await
+                .is_ok()
+            {
+                let (url2, tok2) = active_totp_cloud_session(&state)?;
+                return CloudClient::new(&url2)
+                    .create_keymap_share_code(&tok2, &payload)
+                    .await;
+            }
+            res
+        }
+        other => other,
+    }
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn create_cloud_keymap_share_code(
+    payload: serde_json::Value,
+    _state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    let _ = payload;
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
+pub async fn import_cloud_keymap_share_code(
+    share_code: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_proto::cloud::CloudKeymapImportResponse, String> {
+    let (url, _) = active_keymap_cloud_url(&state);
+    CloudClient::new(&url)
+        .import_keymap_by_share_code(&share_code)
+        .await
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn import_cloud_keymap_share_code(
+    share_code: String,
+    _state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    let _ = share_code;
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}

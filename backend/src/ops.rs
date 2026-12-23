@@ -1256,6 +1256,46 @@ pub fn set_host_hybrid_gfx_policy(allow: bool, state: &RemoteAppState) -> bool {
     }
 }
 
+pub fn list_host_video_adapters() -> Vec<kuku_remote::win_enc::HostVideoAdapterInfo> {
+    kuku_remote::win_enc::list_host_video_adapters()
+}
+
+pub fn get_host_video_encoder_preference(
+    state: &RemoteAppState,
+) -> kuku_remote::win_enc::HostVideoEncoderPreference {
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.video_encoder_preference()
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = state;
+        kuku_remote::win_enc::active_win_encoder_preference()
+    }
+}
+
+pub fn set_host_video_encoder_preference(
+    pref: kuku_remote::win_enc::HostVideoEncoderPreference,
+    state: &RemoteAppState,
+) -> Result<kuku_remote::win_enc::HostVideoEncoderPreference, String> {
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.set_video_encoder_preference(pref)
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = state;
+        let mut normalized = pref;
+        normalized.adapter_key = normalized
+            .adapter_key
+            .take()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        kuku_remote::win_enc::set_active_win_encoder_preference(normalized.clone());
+        Ok(normalized)
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WallThumbnailCaptureResult {
     pub unchanged: bool,
@@ -6654,18 +6694,11 @@ pub fn is_non_recoverable_ota_security_error(err: &str) -> bool {
 fn fail_update_and_silent_flash_exit(
     ui: &Arc<dyn crate::ui_port::UiPort>,
     data_dir: &std::path::Path,
-    target_version: &str,
+    _target_version: &str,
 ) -> String {
     let msg = "更新失败".to_owned();
-    crate::ota_updater::emit_app_update_progress(
-        Some(ui.as_ref()),
-        "error",
-        target_version,
-        0,
-        0,
-        0,
-        &msg,
-    );
+    // Do NOT emit stage="error" here: `download_and_install_app_update_outer` reads the real
+    // failing stage (e.g. "applying") before emitting "error" and writing ota.failed.
     kuku_proto::mark_clean_process_exit(data_dir);
     ui.mark_quitting();
     let ui_exit = Arc::clone(ui);
@@ -7089,6 +7122,11 @@ async fn download_and_install_app_update_inner(
             let res = match ui.android_install_apk(&saved.to_string_lossy()) {
                 Ok(()) => Ok(saved.to_string_lossy().into_owned()),
                 Err(msg) => {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "ota.android",
+                        &format!("android_install_apk rejected: {msg}"),
+                    );
                     if msg.contains("UPDATE_INSTALL_FAILED") {
                         let _ = std::fs::remove_file(&saved);
                         let err_msg =

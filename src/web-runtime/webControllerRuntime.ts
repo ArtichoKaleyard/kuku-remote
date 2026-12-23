@@ -17,6 +17,12 @@ import type {
   ClientAnnouncementItem,
   CloudFeedbackFollowUpRequest,
   CloudFeedbackFollowUpResponse,
+  CloudKeymapImportResponse,
+  CloudKeymapPlanDetail,
+  CloudKeymapPlanSummary,
+  CloudKeymapPlanUpsertRequest,
+  CloudKeymapShareRequest,
+  CloudKeymapShareResponse,
   CloudFeedbackLookupTicket,
   CloudFeedbackStatusItem,
   CloudFeedbackSubmitRequest,
@@ -595,6 +601,84 @@ async function cloudFetchJson<T>(
   }
   lastSuccessfulCloudHttpAtMs = Date.now();
   return (await resp.json()) as T;
+}
+
+let inflightWebAuthRefresh: Promise<PersistedWebAuthSession | null> | null = null;
+
+async function refreshWebAuthSessionForRetry(
+  cur: PersistedWebAuthSession
+): Promise<PersistedWebAuthSession | null> {
+  if (!cur.refresh_token) return null;
+  const latest = loadWebAuthSession();
+  if (latest?.access_token && latest.access_token !== cur.access_token) {
+    return latest;
+  }
+  if (inflightWebAuthRefresh) {
+    return inflightWebAuthRefresh;
+  }
+  const run = (async () => {
+    try {
+      const dev = getOrCreateWebDeviceIdentity();
+      const refreshed = await cloudFetchJson<CloudLoginApiResponse>(
+        `${cur.cloud_base_url}/v1/auth/refresh`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            refresh_token: cur.refresh_token,
+            device_id: dev.device_id,
+          }),
+        }
+      );
+      persistCloudLogin(
+        cur.cloud_base_url,
+        refreshed,
+        cur.trust_mode,
+        cur.temp_idle_timeout_mins
+      );
+      return loadWebAuthSession();
+    } catch (err) {
+      if (isAuthRevokedHttpError(err)) {
+        forceSignOutWebSession("unauthorized");
+      }
+      return null;
+    }
+  })().finally(() => {
+    inflightWebAuthRefresh = null;
+  });
+  inflightWebAuthRefresh = run;
+  return run;
+}
+
+async function cloudFetchJsonAuthed<T>(
+  path: string,
+  init: RequestInit = {},
+  requireAuth = true
+): Promise<T> {
+  const cur = loadWebAuthSession();
+  if (requireAuth && !cur?.access_token) {
+    throw new Error("unauthorized");
+  }
+  const base = cur?.cloud_base_url || normalizeCloudOrigin();
+  const tok = cur?.access_token ?? null;
+  try {
+    return await cloudFetchJson<T>(`${base}${path}`, init, tok);
+  } catch (err) {
+    if (
+      err instanceof CloudHttpError &&
+      err.status === 401 &&
+      cur?.refresh_token
+    ) {
+      const next = await refreshWebAuthSessionForRetry(cur);
+      if (next?.access_token) {
+        return await cloudFetchJson<T>(
+          `${next.cloud_base_url}${path}`,
+          init,
+          next.access_token
+        );
+      }
+    }
+    throw err;
+  }
 }
 
 function buildAccountSessionView(
@@ -2695,6 +2779,100 @@ async function tryInvokeCloudCommand<T>(
       };
     }
 
+    case "list_cloud_official_keymap_plans": {
+      const base = normalizeCloudOrigin();
+      const params = new URLSearchParams();
+      if (typeof args.category === "string" && args.category.trim()) {
+        params.set("category", args.category.trim());
+      }
+      const osVal = typeof args.targetOs === "string" ? args.targetOs : args.target_os;
+      if (typeof osVal === "string" && osVal.trim()) {
+        params.set("target_os", osVal.trim());
+      }
+      if (typeof args.query === "string" && args.query.trim()) {
+        params.set("q", args.query.trim());
+      }
+      const qs = params.toString();
+      const body = await cloudFetchJson<{ items?: CloudKeymapPlanSummary[] }>(
+        `${base}/v1/keymap-plans/official${qs ? `?${qs}` : ""}`
+      );
+      return {
+        handled: true,
+        value: (Array.isArray(body.items) ? body.items : []) as unknown as T,
+      };
+    }
+
+    case "list_cloud_user_keymap_plans": {
+      const body = await cloudFetchJsonAuthed<{ items?: CloudKeymapPlanSummary[] }>(
+        "/v1/keymap-plans/my",
+        {},
+        true
+      );
+      return {
+        handled: true,
+        value: (Array.isArray(body.items) ? body.items : []) as unknown as T,
+      };
+    }
+
+    case "get_cloud_keymap_plan_content": {
+      const planId = encodeURIComponent(String(args.planId ?? args.plan_id ?? "").trim());
+      const detail = await cloudFetchJsonAuthed<CloudKeymapPlanDetail>(
+        `/v1/keymap-plans/content/${planId}`,
+        {},
+        false
+      );
+      return { handled: true, value: detail as unknown as T };
+    }
+
+    case "upsert_cloud_user_keymap_plan": {
+      const payload = args.payload as CloudKeymapPlanUpsertRequest;
+      const detail = await cloudFetchJsonAuthed<CloudKeymapPlanDetail>(
+        "/v1/keymap-plans/my",
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+        true
+      );
+      return { handled: true, value: detail as unknown as T };
+    }
+
+    case "delete_cloud_user_keymap_plan": {
+      const planId = encodeURIComponent(String(args.planId ?? args.plan_id ?? "").trim());
+      await cloudFetchJsonAuthed(
+        `/v1/keymap-plans/my/${planId}`,
+        { method: "DELETE" },
+        true
+      );
+      return { handled: true, value: undefined as unknown as T };
+    }
+
+    case "create_cloud_keymap_share_code": {
+      const payload = args.payload as CloudKeymapShareRequest;
+      const resp = await cloudFetchJsonAuthed<CloudKeymapShareResponse>(
+        "/v1/keymap-plans/share",
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+        true
+      );
+      return { handled: true, value: resp as unknown as T };
+    }
+
+    case "import_cloud_keymap_share_code": {
+      const base = normalizeCloudOrigin();
+      const shareCode = String(args.shareCode ?? args.share_code ?? "").trim();
+      const resp = await cloudFetchJson<CloudKeymapImportResponse>(
+        `${base}/v1/keymap-plans/import`,
+        {
+          method: "POST",
+          body: JSON.stringify({ share_code: shareCode }),
+        }
+      );
+      return { handled: true, value: resp as unknown as T };
+    }
+
     case "fetch_official_announcements": {
       const base = normalizeCloudOrigin();
       const body = await cloudFetchJson<{ items?: ClientAnnouncementItem[] }>(
@@ -4120,6 +4298,8 @@ export async function webInvoke<T>(
     case "fetch_app_changelogs":
     case "fetch_official_announcements":
     case "lookup_app_feedback_tickets":
+    case "list_cloud_official_keymap_plans":
+    case "list_cloud_user_keymap_plans":
       return [] as unknown as T;
 
     case "get_diagnostic_log_snapshot": {

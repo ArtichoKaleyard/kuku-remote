@@ -65,10 +65,12 @@ import {
   SMART_AUTO_LOCK_HINT_CLEAR_MS,
 } from "./utils/smartAutoLockGuard";
 import {
+  buildCompletedRemoteHostOtaStatus,
   isRemoteHostOtaActive,
   isRemoteHostOtaDone,
   isRemoteHostOtaError,
   mergeRemoteHostUpdateStatus,
+  normalizeHostVersionTag,
 } from "./utils/remoteHostOta";
 import { isRemoteAudioPacket, RemoteAudioStreamPlayer } from "./utils/remoteAudioPlayer";
 import { MicUplinkCaptureSession, type MicUplinkMode } from "./utils/micUplinkCapture";
@@ -129,6 +131,11 @@ import {
   type DesktopTouchMode,
   type ViewportTransform,
 } from "./utils/kukuDesktopInput";
+import {
+  TOUCH_KEYMAP_SYNC_EVENT,
+  loadTouchKeymapStore,
+  type TouchKeymapStoreState,
+} from "./utils/touchKeymapSchema";
 
 // Pre-warm WebCodecs H.264 hardware capability check at module boot so entering a session subscribes in 0ms.
 void probeWebCodecsH264();
@@ -153,6 +160,7 @@ import {
 import { DeviceDashboard, type DeviceFilterKind } from "./components/DeviceDashboard";
 import { DesktopSplitHome } from "./components/DesktopSplitHome";
 import { ScreenWallGridView } from "./components/ScreenWallGridView";
+import { shouldExitWallFullscreenOnEscape } from "./utils/workspaceSidebarState";
 import { getSavedDisplaySystemScale } from "./utils/displaySystemScalePolicy";
 import {
   loadScreenWallConfig,
@@ -818,6 +826,19 @@ export default function App() {
   const lastNativeTrackpadEventAtRef = useRef<number>(0);
   const legacyPinchAccumRef = useRef<number>(0);
   const activeDirectTouchCountRef = useRef<number>(0);
+  const touchKeymapPinchBlockedRef = useRef<boolean>((() => {
+    const s = loadTouchKeymapStore();
+    return Boolean(s.enabled && !s.pinchZoomEnabled);
+  })());
+  useEffect(() => {
+    const onSync = (ev: Event) => {
+      const detail = (ev as CustomEvent<TouchKeymapStoreState>).detail;
+      const st = detail && detail.v === 1 ? detail : loadTouchKeymapStore();
+      touchKeymapPinchBlockedRef.current = Boolean(st.enabled && !st.pinchZoomEnabled);
+    };
+    window.addEventListener(TOUCH_KEYMAP_SYNC_EVENT, onSync);
+    return () => window.removeEventListener(TOUCH_KEYMAP_SYNC_EVENT, onSync);
+  }, []);
   const [account, setAccount] = useState<AccountSessionView | null>(null);
   const [themePrefs, setThemePrefsState] = useState<ThemePreferencesV2>(() =>
     loadThemePreferences()
@@ -1862,6 +1883,79 @@ export default function App() {
   const [screenWallConfig, setScreenWallConfig] = useState<ScreenWallConfig>(() =>
     loadScreenWallConfig()
   );
+  const [screenWallFullscreen, setScreenWallFullscreen] = useState<boolean>(false);
+  const screenWallEnteredFsRef = useRef<boolean>(false);
+  const handleToggleScreenWallFullscreen = useCallback(() => {
+    const nextFs = !screenWallFullscreen;
+    void remoteApi
+      .setWindowFullscreen(nextFs)
+      .then((actualFs) => {
+        screenWallEnteredFsRef.current = actualFs;
+        setScreenWallFullscreen(actualFs);
+      })
+      .catch(() => {
+        screenWallEnteredFsRef.current = false;
+        setScreenWallFullscreen(false);
+      });
+  }, [screenWallFullscreen]);
+  useEffect(() => {
+    if (activeSection !== "wall" && screenWallEnteredFsRef.current) {
+      screenWallEnteredFsRef.current = false;
+      setScreenWallFullscreen(false);
+      void remoteApi.setWindowFullscreen(false).catch(() => {});
+    }
+  }, [activeSection]);
+  useEffect(() => {
+    if (!screenWallFullscreen || activeSection !== "wall") return;
+    let resizeTimer = 0;
+    let disposed = false;
+    const syncNativeFs = () => {
+      void remoteApi
+        .getWindowFullscreen()
+        .then((actualFs) => {
+          if (disposed) return;
+          if (!actualFs) {
+            screenWallEnteredFsRef.current = false;
+            setScreenWallFullscreen(false);
+          }
+        })
+        .catch(() => {});
+    };
+    const onResize = () => {
+      if (resizeTimer) window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(syncNativeFs, 120);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const hasOpenDialog = Boolean(document.querySelector('[role="dialog"]'));
+      const hasOpenPopover = Boolean(
+        document.querySelector("[data-radix-popper-content-wrapper]")
+      );
+      if (
+        !shouldExitWallFullscreenOnEscape({
+          wallFullscreen: true,
+          hasOpenDialog,
+          hasOpenPopover,
+        })
+      ) {
+        return;
+      }
+      e.preventDefault();
+      screenWallEnteredFsRef.current = false;
+      setScreenWallFullscreen(false);
+      void remoteApi.setWindowFullscreen(false).catch(() => {});
+    };
+    document.addEventListener("fullscreenchange", syncNativeFs);
+    window.addEventListener("resize", onResize);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      disposed = true;
+      if (resizeTimer) window.clearTimeout(resizeTimer);
+      document.removeEventListener("fullscreenchange", syncNativeFs);
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [screenWallFullscreen, activeSection]);
   const [wallConnectingHostIds, setWallConnectingHostIds] = useState<Set<string>>(
     () => new Set()
   );
@@ -8448,6 +8542,17 @@ export default function App() {
       };
       handoffHoldRef.current = nextHold;
       setHandoffHoldState(nextHold);
+      applyRemoteHostUpdateStatus({
+        host_id: p.host_id,
+        current_version: "",
+        latest_version: p.new_version || null,
+        update_mode: "core_silent",
+        stage: "handoff_ready",
+        percent: 100,
+        file_size_bytes: 0,
+        changelog: null,
+        detail: "",
+      });
     })
       .then((fn) => {
         if (cancelled) {
@@ -8554,6 +8659,26 @@ export default function App() {
             );
             if (handoffHoldRef.current?.hostId === handoff.hostId) {
               handoffHoldRef.current = { ...handoffHoldRef.current, reconnected: true };
+            }
+            const freshVer = (
+              reconnectedView.host_app_version ||
+              handoff.newVersion ||
+              ""
+            ).trim();
+            if (freshVer) {
+              setRemoteHostUpdateStatusByHost((prev) => ({
+                ...prev,
+                [reconnectedView.host_id]: buildCompletedRemoteHostOtaStatus(
+                  prev[reconnectedView.host_id],
+                  reconnectedView.host_id,
+                  freshVer
+                ),
+              }));
+              showToast(
+                tFuncRef.current("stage.hostOtaCompletedToast", {
+                  version: normalizeHostVersionTag(freshVer),
+                })
+              );
             }
             setHosts((prev) => {
               const idx = prev.findIndex((h) => h.host_id === reconnectedView.host_id);
@@ -11624,10 +11749,25 @@ export default function App() {
       }
       setStreamStale((prev) => (prev ? false : prev));
       if (handoffHoldRef.current && handoffHoldRef.current.hostId === activeHostId) {
+        const completedVer = handoffHoldRef.current.newVersion;
         handoffHoldRef.current = null;
         setHandoffHoldState((prev) =>
           prev && prev.hostId === activeHostId ? null : prev
         );
+        if (completedVer) {
+          setRemoteHostUpdateStatusByHost((prev) => {
+            const cur = prev[activeHostId];
+            if (cur && isRemoteHostOtaDone(cur)) return prev;
+            return {
+              ...prev,
+              [activeHostId]: buildCompletedRemoteHostOtaStatus(
+                cur,
+                activeHostId,
+                completedVer
+              ),
+            };
+          });
+        }
       }
     };
 
@@ -13949,6 +14089,7 @@ export default function App() {
             },
             pan: (dx, dy) => setVp(panViewportByPixels(viewportRef.current, dx, dy, ...box, false, ...obstacles)),
             pinch: (factor, anchor, dx, dy) => {
+              if (touchKeymapPinchBlockedRef.current) return;
               const vp = viewportRef.current;
               const point = project(anchor, true)!;
               setVp(pinchZoomAround(vp, vp.zoom * factor, point.x, point.y, dx, dy, ...box, ...obstacles));
@@ -20410,6 +20551,7 @@ export default function App() {
       t={t}
       isMobile={isStageMobile}
       account={account}
+      cloudEnabled={cloudEnabled}
       singleWindowMode={singleWindow}
       separateStageWindow={stageShortcutPrefs.desktopSeparateStageWindow}
       mainWindowVisible={mainWindowVisible}
@@ -20545,6 +20687,32 @@ export default function App() {
           px,
           py
         );
+      }}
+      onKeymapRelativePointer={(buttonsMask, dx, dy) => {
+        if (!activeHost || viewOnlyModeRef.current) return;
+        lastStageUserInputAtRef.current = performance.now();
+        void remoteApi
+          .sendRemotePointer(
+            activeHost.host_id,
+            true,
+            buttonsMask,
+            Math.round(dx),
+            Math.round(dy)
+          )
+          .catch(() => {});
+      }}
+      onKeymapGamepad={(buttons, lx, ly, rx, ry, lt, rt) => {
+        if (!activeHost || viewOnlyModeRef.current) return;
+        lastStageUserInputAtRef.current = performance.now();
+        void remoteApi
+          .sendRemoteGamepad(activeHost.host_id, buttons, lx, ly, rx, ry, lt, rt)
+          .catch(() => {});
+      }}
+      onKeymapReleaseAll={() => {
+        if (!activeHost || !activeTarget) return;
+        void remoteApi
+          .releaseRemoteModifiers(activeHost.host_id, activeTarget.id)
+          .catch(() => {});
       }}
       lastDesktopFocusNormRef={lastDesktopFocusNormRef}
       onMobileObstacleMetricsChange={(metrics) => {
@@ -24315,6 +24483,8 @@ export default function App() {
           });
       }}
       onShowToast={showToast}
+      isFullscreen={screenWallFullscreen}
+      onToggleFullscreen={handleToggleScreenWallFullscreen}
     />
   );
 
@@ -24359,6 +24529,7 @@ export default function App() {
           }}
           displayVersion={displayVersion}
           activeSection={activeSection}
+          wallFullscreen={screenWallFullscreen}
           onChangeSection={(sec) => {
             if (sec !== "terminal") setSshTerminalContext(null);
             setActiveSection(sec);

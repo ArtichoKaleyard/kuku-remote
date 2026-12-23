@@ -44,6 +44,7 @@ import {
   getRemoteHostOtaStageLabel,
   getRemoteHostOtaTierLabel,
   hasRemoteHostOtaUpdate,
+  isExpectedHandoffDisconnectError,
   isRemoteHostOtaActive,
   isRemoteHostOtaDone,
   isRemoteHostOtaError,
@@ -240,6 +241,10 @@ export interface DesktopStageBarProps {
   activeKeymap: KeymapProfile | null;
   presets: BuiltinKeymapSummary[];
   onToggleKeymapMaster?: () => void;
+  touchKeymapEnabled?: boolean;
+  onToggleTouchKeymap?: () => void;
+  onOpenTouchKeymapEditor?: () => void;
+  onOpenTouchKeymapPlans?: () => void;
   stickyModifiers: number;
   onToggleStickyModifier?: (bit: number) => void;
   onTapVirtualHidKey?: (usage: number) => void;
@@ -297,6 +302,7 @@ export interface DesktopStageBarProps {
   endpointDefaultPort?: number;
   onReconnectWithEndpoint?: (deviceId: string, payload: EndpointSelectionPayload) => void;
   onAddCustomEndpoint?: (hostId: string, addr: string) => Promise<void> | void;
+  handoffHold?: { newVersion: string; reconnected: boolean } | null;
   remoteHostUpdateStatus?: RemoteHostUpdateStatus | null;
   onUpdateRemoteHostUpdateStatus?: (status: RemoteHostUpdateStatus) => void;
 }
@@ -540,6 +546,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     gamepadConnected,
     activeKeymap,
     onToggleKeymapMaster,
+    touchKeymapEnabled = false,
+    onToggleTouchKeymap,
+    onOpenTouchKeymapEditor,
+    onOpenTouchKeymapPlans,
     stickyModifiers,
     onToggleStickyModifier,
     onTapVirtualHidKey,
@@ -593,6 +603,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onRefreshHosts,
     onShowToast,
     onShowStageHudToast,
+    handoffHold = null,
     remoteHostUpdateStatus = null,
     onUpdateRemoteHostUpdateStatus,
   } = props;
@@ -645,6 +656,25 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   };
   const [checkingHostOta, setCheckingHostOta] = useState(false);
   const [triggeringHostOta, setTriggeringHostOta] = useState(false);
+  const observedHostOtaRef = useRef(false);
+  const handoffHoldRef = useRef(handoffHold);
+  handoffHoldRef.current = handoffHold;
+  const remoteHostUpdateStatusRef = useRef(remoteHostUpdateStatus);
+  remoteHostUpdateStatusRef.current = remoteHostUpdateStatus;
+  useEffect(() => {
+    if (openMenu !== "control") {
+      observedHostOtaRef.current = false;
+      return;
+    }
+    if (isRemoteHostOtaActive(remoteHostUpdateStatus) || triggeringHostOta || handoffHold) {
+      observedHostOtaRef.current = true;
+      return;
+    }
+    if (observedHostOtaRef.current && isRemoteHostOtaDone(remoteHostUpdateStatus)) {
+      observedHostOtaRef.current = false;
+      setOpenMenu("none");
+    }
+  }, [openMenu, remoteHostUpdateStatus, triggeringHostOta, handoffHold]);
   const [exportingHostLogs, setExportingHostLogs] = useState(false);
   const [virtualDispBusy, setVirtualDispBusy] = useState(false);
   const [virtualKeysOpen, setVirtualKeysOpen] = useState(false);
@@ -5426,6 +5456,43 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         )
                       )}
 
+                      {onToggleTouchKeymap && (
+                        <>
+                          <Button variant="ghost" size="xs"
+                            type="button"
+                            className={`kr-pro-tile-btn${touchKeymapEnabled ? " active" : ""}`}
+                            title={t("touchKeymap.titleDesc")}
+                            onClick={onToggleTouchKeymap}
+                          >
+                            {t("touchKeymap.title")}
+                          </Button>
+                          {onOpenTouchKeymapEditor && (
+                            <Button variant="ghost" size="xs"
+                              type="button"
+                              className="kr-pro-tile-btn"
+                              onClick={() => {
+                                setOpenMenu("none");
+                                onOpenTouchKeymapEditor();
+                              }}
+                            >
+                              {t("touchKeymap.editLayout")}
+                            </Button>
+                          )}
+                          {onOpenTouchKeymapPlans && (
+                            <Button variant="ghost" size="xs"
+                              type="button"
+                              className="kr-pro-tile-btn"
+                              onClick={() => {
+                                setOpenMenu("none");
+                                onOpenTouchKeymapPlans();
+                              }}
+                            >
+                              {t("touchKeymap.plansAndShare")}
+                            </Button>
+                          )}
+                        </>
+                      )}
+
                       {isDesktopTarget && onToggleCaptureSystemShortcuts && (
                         <Button variant="ghost" size="xs"
                           type="button"
@@ -5992,7 +6059,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
 
                     {activeHost.supports_remote_ota && (() => {
                       const hostSt = remoteHostUpdateStatus;
-                      const hostCurVer = hostSt?.current_version || activeHost.host_app_version || "";
+                      const hostCurVer = activeHost.host_app_version || hostSt?.current_version || "";
                       const otaActive = isRemoteHostOtaActive(hostSt) || triggeringHostOta;
                       const otaDone = isRemoteHostOtaDone(hostSt);
                       const otaError = isRemoteHostOtaError(hostSt);
@@ -6211,6 +6278,29 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                       onUpdateRemoteHostUpdateStatus?.(st);
                                     })
                                     .catch((err) => {
+                                      const isCoreRestart =
+                                        Boolean(handoffHoldRef.current) ||
+                                        remoteHostUpdateStatusRef.current?.stage === "handoff_ready" ||
+                                        (hostSt?.update_mode === "core_silent" &&
+                                          isExpectedHandoffDisconnectError(err));
+                                      if (isCoreRestart) {
+                                        observedHostOtaRef.current = true;
+                                        onUpdateRemoteHostUpdateStatus?.({
+                                          host_id: activeHost.host_id,
+                                          current_version: hostCurVer,
+                                          latest_version:
+                                            handoffHoldRef.current?.newVersion ||
+                                            hostSt?.latest_version ||
+                                            null,
+                                          update_mode: hostSt?.update_mode ?? "core_silent",
+                                          stage: "handoff_ready",
+                                          percent: 100,
+                                          file_size_bytes: hostSt?.file_size_bytes ?? 0,
+                                          changelog: hostSt?.changelog ?? null,
+                                          detail: "",
+                                        });
+                                        return;
+                                      }
                                       const msg = localizeRemoteError(err, t);
                                       onUpdateRemoteHostUpdateStatus?.({
                                         host_id: activeHost.host_id,

@@ -1645,15 +1645,62 @@ async fn fast_tcp_connect_opts_with_mode(
     let addrs = if let Some(list) = cached_addrs {
         list
     } else {
-        let lookup = tokio::time::timeout(timeout, tokio::net::lookup_host(tcp_addr))
+        let lookup_res = tokio::time::timeout(timeout, tokio::net::lookup_host(tcp_addr))
             .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS lookup timed out"))??;
-        let resolved: Vec<SocketAddr> = lookup.collect();
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS lookup timed out"))
+            .and_then(|res| res);
+        let mut resolved: Vec<SocketAddr> = match lookup_res {
+            Ok(iter) => iter.collect(),
+            Err(dns_err) => {
+                if !cfg!(target_os = "android")
+                    && route_mode != WsDialRouteMode::OsTunOnly
+                    && let Some(phys_bind) =
+                        crate::discovery::find_primary_physical_egress_v4_if_tun_active()
+                    && let Some((host_part, port_part)) = tcp_addr.rsplit_once(':')
+                    && let Ok(port_num) = port_part.parse::<u16>()
+                {
+                    tried_physical_dns = true;
+                    let real_v4s = resolve_real_ipv4_via_physical_dns(
+                        host_part,
+                        port_num,
+                        phys_bind,
+                        Duration::from_millis(600),
+                    )
+                    .await;
+                    if !real_v4s.is_empty() {
+                        real_v4s
+                    } else {
+                        return Err(dns_err);
+                    }
+                } else {
+                    return Err(dns_err);
+                }
+            }
+        };
         if resolved.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrNotAvailable,
-                format!("no resolved addresses for {tcp_addr}"),
-            ));
+            if !tried_physical_dns
+                && !cfg!(target_os = "android")
+                && route_mode != WsDialRouteMode::OsTunOnly
+                && let Some(phys_bind) =
+                    crate::discovery::find_primary_physical_egress_v4_if_tun_active()
+                && let Some((host_part, port_part)) = tcp_addr.rsplit_once(':')
+                && let Ok(port_num) = port_part.parse::<u16>()
+            {
+                tried_physical_dns = true;
+                resolved = resolve_real_ipv4_via_physical_dns(
+                    host_part,
+                    port_num,
+                    phys_bind,
+                    Duration::from_millis(600),
+                )
+                .await;
+            }
+            if resolved.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!("no resolved addresses for {tcp_addr}"),
+                ));
+            }
         }
         // Interleave IPv4 & IPv6 candidates per RFC 8305 Happy Eyeballs v2 (`[v4_0, v6_0, v4_1, v6_1, ...]`,
         // starting with IPv4 first to avoid broken IPv6 blackholes while ensuring `take(6)` never
@@ -1687,7 +1734,8 @@ async fn fast_tcp_connect_opts_with_mode(
         // If OS DNS returned a `198.18.0.0/15` Fake-IP TUN address and we are not explicitly in
         // `OsTunOnly` mode, query real public `A` records over the physical NIC and try real direct
         // IPs first while keeping the Fake-IP fallback for genuinely proxy-only domains.
-        if route_mode != WsDialRouteMode::OsTunOnly
+        if !cfg!(target_os = "android")
+            && route_mode != WsDialRouteMode::OsTunOnly
             && resolved.iter().any(|a| is_fake_tun_ipv4(a.ip()))
             && let Some(phys_bind) = crate::discovery::find_primary_physical_egress_v4_if_tun_active()
             && let Some((host_part, port_part)) = tcp_addr.rsplit_once(':')
@@ -1753,6 +1801,7 @@ async fn fast_tcp_connect_opts_with_mode(
         addrs.retain(|sa| !is_fake_tun_ipv4(sa.ip()));
         if addrs.is_empty()
             && !tried_physical_dns
+            && !cfg!(target_os = "android")
             && let Some(phys_bind) = crate::discovery::find_primary_physical_egress_v4_if_tun_active()
             && let Some((host_part, port_part)) = tcp_addr.rsplit_once(':')
             && let Ok(port_num) = port_part.parse::<u16>()
@@ -2123,7 +2172,11 @@ pub(crate) async fn client_ws_connect_with_route(
                 };
                 let parsed_host = split_host_and_port(&tcp_addr).map(|(h, _)| h);
                 let target_is_wan = parsed_host.as_deref().is_some_and(|h| !is_lan_host(h));
-                let phys_tun_bypass_avail = target_is_wan
+                // On Android, `VpnService` routes app traffic by UID/fwmark policy rules, so
+                // unprotected `IP_UNICAST_IF` cannot bypass the TUN and only burns ~1.6s timing
+                // out on WAN dials before falling back to `OsTunOnly`.
+                let phys_tun_bypass_avail = !cfg!(target_os = "android")
+                    && target_is_wan
                     && crate::discovery::find_primary_physical_egress_v4_if_tun_active().is_some();
 
                 let direct_result: io::Result<WsStream> = if phys_tun_bypass_avail

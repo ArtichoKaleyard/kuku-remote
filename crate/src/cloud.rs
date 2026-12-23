@@ -5271,6 +5271,197 @@ impl CloudClient {
         Ok(w.items)
     }
 
+    // -----------------------------------------------------------------------
+    // Touch Virtual Key Mapping Cloud Library, Roaming & Short Share Codes
+    // -----------------------------------------------------------------------
+
+    pub async fn list_official_keymap_plans(
+        &self,
+        category: Option<&str>,
+        target_os: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<Vec<kuku_proto::cloud::CloudKeymapPlanSummary>, String> {
+        let mut qs: Vec<String> = Vec::new();
+        if let Some(c) = category.map(str::trim).filter(|s| !s.is_empty()) {
+            qs.push(format!("category={}", percent_encode(c)));
+        }
+        if let Some(os) = target_os.map(str::trim).filter(|s| !s.is_empty()) {
+            qs.push(format!("target_os={}", percent_encode(os)));
+        }
+        if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            qs.push(format!("q={}", percent_encode(q)));
+        }
+        let path = if qs.is_empty() {
+            "/v1/keymap-plans/official".to_owned()
+        } else {
+            format!("/v1/keymap-plans/official?{}", qs.join("&"))
+        };
+        let resp = self
+            .send_resilient_with_base(|http, base| http.get(format!("{base}{path}")))
+            .await
+            .map_err(|e| format!("list official keymap plans failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        let list: kuku_proto::cloud::CloudKeymapPlanListResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("decode official keymap plans failed: {e}"))?;
+        Ok(list.items)
+    }
+
+    pub async fn list_user_keymap_plans(
+        &self,
+        access_token: &str,
+    ) -> Result<Vec<kuku_proto::cloud::CloudKeymapPlanSummary>, String> {
+        let tok = access_token.to_owned();
+        let resp = self
+            .send_resilient_with_base(|http, base| {
+                http.get(format!("{base}/v1/keymap-plans/my"))
+                    .bearer_auth(&tok)
+            })
+            .await
+            .map_err(|e| format!("list user keymap plans failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        let list: kuku_proto::cloud::CloudKeymapPlanListResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("decode user keymap plans failed: {e}"))?;
+        Ok(list.items)
+    }
+
+    pub async fn get_keymap_plan_content(
+        &self,
+        plan_id: &str,
+        access_token: Option<&str>,
+    ) -> Result<kuku_proto::cloud::CloudKeymapPlanDetail, String> {
+        let pid = percent_encode(plan_id.trim());
+        let tok_opt = access_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let resp = self
+            .send_resilient_with_base(|http, base| {
+                let req = http.get(format!("{base}/v1/keymap-plans/content/{pid}"));
+                match tok_opt.as_deref() {
+                    Some(tok) => req.bearer_auth(tok),
+                    None => req,
+                }
+            })
+            .await
+            .map_err(|e| format!("get keymap plan content failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<kuku_proto::cloud::CloudKeymapPlanDetail>()
+            .await
+            .map_err(|e| format!("decode keymap plan content failed: {e}"))
+    }
+
+    pub async fn upsert_user_keymap_plan(
+        &self,
+        access_token: &str,
+        payload: &kuku_proto::cloud::CloudKeymapPlanUpsertRequest,
+    ) -> Result<kuku_proto::cloud::CloudKeymapPlanDetail, String> {
+        let tok = access_token.to_owned();
+        let body = payload.clone();
+        let resp = self
+            .send_resilient_with_base(|http, base| {
+                http.post(format!("{base}/v1/keymap-plans/my"))
+                    .bearer_auth(&tok)
+                    .json(&body)
+            })
+            .await
+            .map_err(|e| format!("upsert user keymap plan failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<kuku_proto::cloud::CloudKeymapPlanDetail>()
+            .await
+            .map_err(|e| format!("decode upserted keymap plan failed: {e}"))
+    }
+
+    pub async fn delete_user_keymap_plan(
+        &self,
+        access_token: &str,
+        plan_id: &str,
+    ) -> Result<(), String> {
+        let tok = access_token.to_owned();
+        let pid = percent_encode(plan_id.trim());
+        let resp = self
+            .send_resilient_with_base(|http, base| {
+                http.delete(format!("{base}/v1/keymap-plans/my/{pid}"))
+                    .bearer_auth(&tok)
+            })
+            .await
+            .map_err(|e| format!("delete user keymap plan failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        Ok(())
+    }
+
+    pub async fn create_keymap_share_code(
+        &self,
+        access_token: &str,
+        payload: &kuku_proto::cloud::CloudKeymapShareRequest,
+    ) -> Result<kuku_proto::cloud::CloudKeymapShareResponse, String> {
+        let tok = access_token.to_owned();
+        let body = payload.clone();
+        let resp = self
+            .send_resilient_with_base(|http, base| {
+                http.post(format!("{base}/v1/keymap-plans/share"))
+                    .bearer_auth(&tok)
+                    .json(&body)
+            })
+            .await
+            .map_err(|e| format!("create keymap share code failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<kuku_proto::cloud::CloudKeymapShareResponse>()
+            .await
+            .map_err(|e| format!("decode keymap share code failed: {e}"))
+    }
+
+    pub async fn import_keymap_by_share_code(
+        &self,
+        share_code: &str,
+    ) -> Result<kuku_proto::cloud::CloudKeymapImportResponse, String> {
+        let body = kuku_proto::cloud::CloudKeymapImportRequest {
+            share_code: share_code.trim().to_owned(),
+        };
+        let resp = self
+            .send_resilient_with_base(|http, base| {
+                http.post(format!("{base}/v1/keymap-plans/import"))
+                    .json(&body)
+            })
+            .await
+            .map_err(|e| format!("import keymap share code failed: {}", format_reqwest_error(&e)))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<kuku_proto::cloud::CloudKeymapImportResponse>()
+            .await
+            .map_err(|e| format!("decode imported keymap plan failed: {e}"))
+    }
+
     /// Uploads a strictly sanitized, zero-PII anonymous crash report directly to
     /// `https://api.kukuvm.com/v1/public/crash-reports` without any Authorization token.
     pub async fn submit_anonymous_crash_report(
@@ -5308,7 +5499,8 @@ impl CloudClient {
         let clean_tok = access_token.map(str::trim).filter(|s| !s.is_empty());
         let mut req = Self::attach_session_security_headers(
             self.http
-                .post(format!("{}/v1/feedback/submit", self.base_url)),
+                .post(format!("{}/v1/feedback/submit", self.base_url))
+                .timeout(Duration::from_secs(45)),
             "POST",
             "/v1/feedback/submit",
             clean_tok,
@@ -5387,7 +5579,9 @@ impl CloudClient {
         let clean_tok = access_token.map(str::trim).filter(|s| !s.is_empty());
         let path = format!("/v1/feedback/{}/followup", percent_encode(feedback_id.trim()));
         let mut req = Self::attach_session_security_headers(
-            self.http.post(format!("{}{}", self.base_url, path)),
+            self.http
+                .post(format!("{}{}", self.base_url, path))
+                .timeout(Duration::from_secs(45)),
             "POST",
             &path,
             clean_tok,
@@ -8491,7 +8685,21 @@ async fn connect_via_relay_paths_probe_unboxed(
         }
         let ctrl_meter = crate::ws::get_or_create_relay_byte_meter(&ticket.session_id, "controller");
         let mut meter_guard = RelayMeterDropGuard::new(ticket.session_id.clone(), "controller");
-        match crate::client::KrpRemoteClient::connect_probe_via_relay_with_account(
+        let has_standby = attempt + 1 < max_attempts && !ticket.standby_candidates.is_empty();
+        let e2ee_wait_override = if explicit_node.is_none() && has_standby {
+            let is_community_node = ticket
+                .relay_node_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("usrnode-"));
+            Some(Duration::from_millis(if is_community_node {
+                3_500
+            } else {
+                4_500
+            }))
+        } else {
+            None
+        };
+        match crate::client::KrpRemoteClient::connect_probe_via_relay_with_account_and_wait(
             &ctrl_ws_url,
             TransportPathKind::OfficialRelay,
             self_device_name,
@@ -8499,6 +8707,7 @@ async fn connect_via_relay_paths_probe_unboxed(
             security_pin.clone(),
             Some(tok.to_owned()),
             self_user_id.map(str::to_owned),
+            e2ee_wait_override,
         )
         .await
         {

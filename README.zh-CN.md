@@ -40,7 +40,7 @@
 |---|---|:---:|:---:|---|
 | **KuKu 远程**（完整版，Tauri 2 + React） | Windows 10/11、macOS 12.3+、Linux x64 / ARM64 | ✅ | ✅ | 想要全部能力：全景工作台、屏幕墙、终端、文件传输、工具箱、无线副屏 |
 | **KuKu 远程 Lite**（纯 CPU `cpui`，无 WebView） | Windows 7 SP1–11、macOS 11+、Linux glibc ≥ 2.28（统信 UOS 20、麒麟 V10 SP1、Debian 10+、Ubuntu 20.04+） | ✅ | ✅ | 老旧或受限电脑，无 WebView2 / WebKitGTK，资源占用极小 |
-| **Android**（`full` / `controller` / `agent`） | Android 10+ arm64 | ✅ | ✅ | 手机控电脑，或免 Root 让手机被控（10 指不断触） |
+| **Android**（`full` / `controller` / `agent`） | Android 10+ (API 29+) · arm64-v8a | ✅ | ✅ | 手机控电脑，或免 Root 让手机被控（10 指不断触；不支持 Android 9 及以下、32 位 `armeabi-v7a` 或仅 x86 模拟器） |
 | **iOS / iPadOS** | iOS 14+ | ✅ | 仅屏幕共享 | iPhone / iPad 主控，支持妙控键盘、分屏与桌面小组件 |
 | **网页版主控** | 现代浏览器（[web-remote.kukuvm.com](https://web-remote.kukuvm.com)） | ✅ | — | 借用或受管电脑上零安装使用 |
 | **`kuku-remote-agent` + `kuku` 命令行** | 无桌面 Linux x86_64 / aarch64、macOS | 通过 CLI | ✅（终端 / 文件 / MCP） | 服务器、脚本与 AI Agent |
@@ -251,7 +251,7 @@
 | **Lite** —— Linux x64 / ARM64 | `KuKu-Remote-Lite-linux-amd64.deb` / `KuKu-Remote-Lite-linux-arm64.deb`（另有 `.tar.gz`） | glibc ≥ 2.28，支持统信 UOS 20 / 麒麟 V10 SP1 |
 | 无桌面守护端 | `kuku-remote-agent-linux-{x86_64,aarch64}` / `kuku-remote-agent-darwin-{arm64,x64}` | 单文件免安装，提供终端、文件与 MCP |
 | 命令行 | `kuku-linux-{x86_64,aarch64}` / `kuku-darwin-{arm64,x64}` / `kuku-windows-x64.exe` | `kuku remote …` 与 `kuku mcp stdio` |
-| Android 10+ arm64 | `kuku-remote-{full,controller,agent}-android-arm64.apk` | 签名指纹见 [`SECURITY.md`](./SECURITY.md) |
+| Android 10+ (API 29+) · arm64-v8a | `kuku-remote-{full,controller,agent}-android-arm64.apk` | 签名指纹见 [`SECURITY.md`](./SECURITY.md)；不支持 Android 9 及以下、32 位 `armeabi-v7a` 或仅 x86 模拟器 |
 | iOS / iPadOS 14+ | `KuKu-Remote-ios-arm64-unsigned.ipa` | 未签名，适用于自签工具安装 |
 
 使用 GitHub 官方 CLI 校验安装包确由本仓库源码编译生成：

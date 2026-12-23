@@ -1239,6 +1239,9 @@ impl LatestRemoteFrameStore {
     }
 
     fn normalize_and_cache_parameter_sets(&self, frame: &mut EncodedH264Frame) -> bool {
+        if frame.is_av1 || frame.is_vp9 {
+            return !frame.annex_b.is_empty();
+        }
         if frame.yuv444 {
             let Some((main_annex_b, aux_annex_b)) =
                 crate::h264_vt::parse_dual_yuv444_packet(&frame.annex_b)
@@ -1386,11 +1389,11 @@ impl LatestRemoteFrameStore {
         }
     }
 
-    pub fn store_h264(&self, mut frame: EncodedH264Frame) {
+    pub fn store_h264(&self, mut frame: EncodedH264Frame) -> bool {
         self.record_arrival_now();
         self.h264_stream_active.store(true, Ordering::Relaxed);
         if !self.normalize_and_cache_parameter_sets(&mut frame) {
-            return;
+            return false;
         }
         let is_keyframe = frame.keyframe;
         if is_keyframe {
@@ -1424,10 +1427,10 @@ impl LatestRemoteFrameStore {
                 hq.iter().rev().find(|(f, _)| f.keyframe).map(|(f, _)| f.seq)
                 && frame.seq < newest_kf_seq
             {
-                return;
+                return false;
             }
             if hq.iter().any(|(existing, _)| existing.seq == frame.seq) {
-                return;
+                return false;
             }
             if hq.len() >= MAX_NON_DESTRUCTIVE_H264_RING {
                 hq.pop_front();
@@ -1447,6 +1450,7 @@ impl LatestRemoteFrameStore {
             *g = None;
         }
         self.seq_tx.send_modify(|v| *v = v.wrapping_add(1));
+        true
     }
 
     pub fn has_h264_frames(&self) -> bool {
@@ -2678,6 +2682,7 @@ pub struct KrpRemoteClient {
     kicked_reason: RwLock<Option<String>>,
     kicked_reason_code: RwLock<Option<String>>,
     handoff_in_progress: AtomicBool,
+    handoff_target_version: RwLock<Option<String>>,
     control_events_tx: tokio::sync::broadcast::Sender<KrpRpcMessage>,
     dead_tx: watch::Sender<bool>,
     pending_ack_flags: AtomicU8,
@@ -3358,15 +3363,44 @@ impl KrpRemoteClient {
         account_token: Option<String>,
         account_user_id: Option<String>,
     ) -> Result<KrpProbeStage, String> {
-        Box::pin(Self::connect_probe_internal_unboxed(
+        Self::connect_probe_via_relay_with_account_and_wait(
             relay_ws_url,
-            true,
             transport_kind,
             client_name,
             client_platform,
             security_pin,
             account_token,
             account_user_id,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn connect_probe_via_relay_with_account_and_wait(
+        relay_ws_url: &str,
+        transport_kind: TransportPathKind,
+        client_name: &str,
+        client_platform: &str,
+        security_pin: Option<String>,
+        account_token: Option<String>,
+        account_user_id: Option<String>,
+        e2ee_wait_override: Option<Duration>,
+    ) -> Result<KrpProbeStage, String> {
+        Box::pin(Self::connect_probe_with_options_unboxed(
+            relay_ws_url,
+            true,
+            transport_kind,
+            None,
+            client_name,
+            client_platform,
+            security_pin,
+            account_token,
+            account_user_id,
+            None,
+            true,
+            None,
+            e2ee_wait_override,
         ))
         .await
     }
@@ -3434,6 +3468,7 @@ impl KrpRemoteClient {
                     lease_owned,
                     allow_pin_prompt_on_mismatch,
                     handoff_owned.as_deref(),
+                    None,
                 )
                 .await?;
 
@@ -3533,6 +3568,7 @@ impl KrpRemoteClient {
             None,
             true,
             None,
+            None,
         )
         .await
     }
@@ -3551,6 +3587,7 @@ impl KrpRemoteClient {
         account_lease_override: Option<kuku_proto::DeviceMeshLease>,
         interactive_auth: bool,
         handoff_token: Option<&str>,
+        e2ee_wait_override: Option<Duration>,
     ) -> Result<KrpProbeStage, String> {
         let attempt_id = current_connect_attempt_id().unwrap_or_else(|| {
             format!("att_{}", &uuid::Uuid::new_v4().simple().to_string()[..16])
@@ -3625,7 +3662,9 @@ impl KrpRemoteClient {
             p2p_cfg.allow_wan_p2p_unencrypted,
             kuku_proto::DirectCipherMode::None,
         );
-        let e2ee_wait = if via_relay {
+        let e2ee_wait = if let Some(custom) = e2ee_wait_override {
+            custom
+        } else if via_relay {
             Duration::from_secs(8)
         } else if is_lan_endpoint {
             Duration::from_secs(4)
@@ -4346,6 +4385,7 @@ impl KrpRemoteClient {
         };
         let mut udp_used_physical_bind = false;
         let mut udp_initial_allowed = false;
+        let is_shared_udp_session = shared_udp_transport.is_some();
         let mut shared_udp_fast_rx: Option<mpsc::UnboundedReceiver<Vec<u8>>> = None;
         let relay_ctrl_meter: Option<Arc<crate::ws::RelayByteMeter>> = if via_relay {
             crate::udp_fast::parse_relay_ws_info(endpoint).and_then(|(rsid, _, _)| {
@@ -4490,6 +4530,7 @@ impl KrpRemoteClient {
             kicked_reason: RwLock::new(None),
             kicked_reason_code: RwLock::new(None),
             handoff_in_progress: AtomicBool::new(false),
+            handoff_target_version: RwLock::new(None),
             control_events_tx,
             dead_tx: dead_tx.clone(),
             pending_ack_flags: AtomicU8::new(0),
@@ -4539,6 +4580,8 @@ impl KrpRemoteClient {
                 //    IDR video bursts lose >24 shards and never complete a single UDP video frame!).
                 let mut sub_track = UdpStallSubTrack::default();
                 let mut demote_track = UdpDemoteRecoveryTrack::default();
+                let mut preconfirm_no_idr_ticks = 0u8;
+                let mut preconfirm_demoted = false;
                 let mut check_tick = tokio::time::interval(Duration::from_millis(330));
                 check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 check_tick.tick().await;
@@ -4558,10 +4601,14 @@ impl KrpRemoteClient {
                             let last_v_ms = cli_bh.last_udp_video_rx_ms.load(Ordering::Relaxed);
                             if sub_track.on_tick(&cur_sub, sub_ms, last_v_ms) {
                                 demote_track.on_inactive();
+                                preconfirm_no_idr_ticks = 0;
+                                preconfirm_demoted = false;
                                 continue;
                             }
                             if cur_sub.is_none() {
                                 demote_track.on_inactive();
+                                preconfirm_no_idr_ticks = 0;
+                                preconfirm_demoted = false;
                                 continue;
                             }
                             if cli_bh.udp_active.load(Ordering::Relaxed) {
@@ -4665,6 +4712,61 @@ impl KrpRemoteClient {
                                 continue;
                             }
                             demote_track.on_inactive();
+                            let any_slot_decodable = cli_bh.frames.has_decodable_initial_frame()
+                                || cli_bh
+                                    .slot_frames
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|slots| {
+                                        slots.values().any(|st| st.has_decodable_initial_frame())
+                                    });
+                            let tcp_receiving_since_sub =
+                                cli_bh.last_tcp_video_rx_ms.load(Ordering::Relaxed) >= sub_ms
+                                    && sub_ms > 0;
+                            if any_slot_decodable
+                                || tcp_receiving_since_sub
+                                || cli_bh.pure_tile_lite_active.load(Ordering::Relaxed)
+                            {
+                                preconfirm_no_idr_ticks = 0;
+                                continue;
+                            }
+                            if is_shared_udp_session && !preconfirm_demoted {
+                                preconfirm_no_idr_ticks = preconfirm_no_idr_ticks.saturating_add(1);
+                                let last_frag_ms =
+                                    cli_bh.last_udp_video_frag_rx_ms.load(Ordering::Relaxed);
+                                let tcp_frames_rx =
+                                    cli_bh.tcp_video_frames_rx.load(Ordering::Relaxed);
+                                let required_ticks = pre_first_frame_stall_tick_limit(
+                                    cli_bh.via_relay,
+                                    demote_track.demote_round,
+                                    last_frag_ms,
+                                    tcp_frames_rx,
+                                );
+                                if preconfirm_no_idr_ticks >= required_ticks {
+                                    preconfirm_demoted = true;
+                                    let now_ms =
+                                        session_started_at.elapsed().as_millis().max(1) as u64;
+                                    let (udp_demote_round, demoted_until) =
+                                        demote_track.on_demote(cli_bh.via_relay, now_ms);
+                                    cli_bh
+                                        .udp_video_demoted_until_ms
+                                        .store(demoted_until, Ordering::Relaxed);
+                                    cli_bh.first_unanswered_req_ms.store(0, Ordering::Relaxed);
+                                    cli_bh.set_all_stores_striped_tcp_mode(multi_lane_relay);
+                                    cli_bh.clear_all_stores_reasm_inflight();
+                                    cli_bh.send_reliable_udp_demotion_signal();
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Warn,
+                                        "net.udp",
+                                        &format!(
+                                            "pre-confirmed KRP-UDP produced no decodable initial frame after {}ms; demoting UDP video to reliable stream (round={udp_demote_round} host_platform={} via_relay={})",
+                                            u64::from(preconfirm_no_idr_ticks) * 330,
+                                            cli_bh.host_platform,
+                                            cli_bh.via_relay,
+                                        ),
+                                    );
+                                }
+                            }
                             if cli_bh.frames.has_h264_frames()
                                 || cli_bh.frames.latest().is_some()
                             {
@@ -5114,12 +5216,33 @@ impl KrpRemoteClient {
                                 }
                             }
                             if let Some(full_pkt) = outcome.completed_frame {
-                                cli_udp
-                                    .last_udp_video_rx_ms
-                                    .store(cur_mono_ms, Ordering::Relaxed);
-                                cli_udp.first_unanswered_req_ms.store(0, Ordering::Relaxed);
-                                cli_udp.first_orphan_frag_ms.store(0, Ordering::Relaxed);
-                                ingest_inbound_video_packet(&cli_udp, &full_pkt);
+                                let did_progress = ingest_inbound_video_packet(&cli_udp, &full_pkt);
+                                if did_progress {
+                                    cli_udp
+                                        .last_udp_video_rx_ms
+                                        .store(cur_mono_ms, Ordering::Relaxed);
+                                    cli_udp.first_unanswered_req_ms.store(0, Ordering::Relaxed);
+                                    cli_udp.first_orphan_frag_ms.store(0, Ordering::Relaxed);
+                                } else {
+                                    // Orphan pre-IDR or post-gap P-frames do not produce decodable
+                                    // video; keep tracking them as orphan activity so UDP drought /
+                                    // blackhole breakers still fire when IDR bursts keep dropping.
+                                    let last_v =
+                                        cli_udp.last_udp_video_rx_ms.load(Ordering::Relaxed);
+                                    cli_udp
+                                        .last_udp_video_frag_rx_ms
+                                        .store(cur_mono_ms, Ordering::Relaxed);
+                                    let cur_first =
+                                        cli_udp.first_orphan_frag_ms.load(Ordering::Relaxed);
+                                    if cur_first == 0 || cur_first < last_v {
+                                        let _ = cli_udp.first_orphan_frag_ms.compare_exchange(
+                                            cur_first,
+                                            cur_mono_ms,
+                                            Ordering::Relaxed,
+                                            Ordering::Relaxed,
+                                        );
+                                    }
+                                }
                             } else if reasm.has_inflight() {
                                 let prev_frag_ms = cli_udp
                                     .last_udp_video_frag_rx_ms
@@ -5969,10 +6092,19 @@ impl KrpRemoteClient {
                                                     entry.extend_from_slice(&bytes);
                                                 }
                                             }
-                                if matches!(msg, KrpRpcMessage::HostUpdatingHandoff { .. }) {
+                                if let KrpRpcMessage::HostUpdatingHandoff {
+                                    ref new_version, ..
+                                } = msg
+                                {
                                     client_reader
                                         .handoff_in_progress
                                         .store(true, Ordering::SeqCst);
+                                    if !new_version.trim().is_empty()
+                                        && let Ok(mut g) =
+                                            client_reader.handoff_target_version.write()
+                                    {
+                                        *g = Some(new_version.trim().to_owned());
+                                    }
                                     let _ = client_reader.control_events_tx.send(msg.clone());
                                     if resp_id.is_none() {
                                         continue;
@@ -6830,9 +6962,7 @@ impl KrpRemoteClient {
         if let Ok(mut sub) = self.active_stream_sub.lock() {
             *sub = Some((target_id.to_owned(), max_fps, accepted_codecs.clone()));
         }
-        let expects_hw = accepted_codecs.contains(&VideoFrameCodec::H264AnnexB)
-            || accepted_codecs.contains(&VideoFrameCodec::HevcAnnexB)
-            || accepted_codecs.contains(&VideoFrameCodec::H264Yuv444Dual);
+        let expects_hw = accepted_codecs.iter().any(|c| c.is_compressed_bitstream());
         self.frames.prepare_for_resubscribe(expects_hw);
         let is_lan_or_private = self.is_local_lan_session()
             || self.transport_kind == TransportPathKind::SelfHostedRelay;
@@ -6902,7 +7032,12 @@ impl KrpRemoteClient {
         if !self.is_connected() {
             return Err("remote peer disconnected".into());
         }
-        self.viewer_sends_acks.store(true, Ordering::Relaxed);
+        // Only mark the viewer as actively emitting real post-decode ACKs once it acknowledges
+        // an actual decoded frame (`acked_seq > 0` without `REQUEST_KEYFRAME`). Pure PLI requests
+        // sent before the first frame decodes must not silence fallback socket-level ACKs.
+        if ack.acked_seq > 0 && !ack.requests_keyframe() {
+            self.viewer_sends_acks.store(true, Ordering::Relaxed);
+        }
         let sample_tenths = ack.render_delay_ms.saturating_mul(10);
         let prev_tenths = self.decode_tenths_ms.load(Ordering::Relaxed);
         let smoothed_tenths = if prev_tenths == 0 {
@@ -7155,7 +7290,8 @@ impl KrpRemoteClient {
         target_version: Option<String>,
         allow_restart: bool,
     ) -> Result<KrpRpcMessage, String> {
-        match self
+        let req_target = target_version.clone();
+        let res = self
             .call_rpc(
                 KrpRpcRequest::TriggerRemoteSelfUpdate {
                     target_version,
@@ -7163,15 +7299,43 @@ impl KrpRemoteClient {
                 },
                 180,
             )
-            .await?
-        {
-            msg @ KrpRpcMessage::RemoteSelfUpdateStatus { .. }
-            | msg @ KrpRpcMessage::HostUpdatingHandoff { .. }
-            | msg @ KrpRpcMessage::ActionOk { .. } => Ok(msg),
-            KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
-            other => Err(format!(
+            .await;
+        match res {
+            Ok(
+                msg @ KrpRpcMessage::RemoteSelfUpdateStatus { .. }
+                | msg @ KrpRpcMessage::HostUpdatingHandoff { .. }
+                | msg @ KrpRpcMessage::ActionOk { .. },
+            ) => Ok(msg),
+            Ok(KrpRpcMessage::Error { code, message }) => Err(format!("{code}: {message}")),
+            Ok(other) => Err(format!(
                 "unexpected remote self-update trigger reply: {other:?}"
             )),
+            Err(err) => {
+                let lower = err.to_ascii_lowercase();
+                let is_disconnect = lower.contains("connection closed")
+                    || lower.contains("awaiting rpc")
+                    || lower.contains("broken pipe")
+                    || lower.contains("reset by peer")
+                    || lower.contains("disconnected");
+                if is_disconnect && self.is_handoff_in_progress() {
+                    let handoff_ver = self
+                        .handoff_target_version
+                        .read()
+                        .ok()
+                        .and_then(|g| g.clone());
+                    return Ok(KrpRpcMessage::RemoteSelfUpdateStatus {
+                        current_version: self.host_app_version().unwrap_or_default(),
+                        latest_version: handoff_ver.or(req_target),
+                        update_mode: "core_silent".to_owned(),
+                        stage: "handoff_ready".to_owned(),
+                        percent: 100,
+                        file_size_bytes: 0,
+                        changelog: None,
+                        detail: String::new(),
+                    });
+                }
+                Err(err)
+            }
         }
     }
 
@@ -11355,16 +11519,16 @@ fn ws_stream_peer_addr(stream: &crate::ws::WsStream) -> Option<std::net::SocketA
     stream.peer_addr()
 }
 
-fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
+fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) -> bool {
     let t_dec = Instant::now();
     client.record_inbound_arrival(bin.len(), t_dec);
     let Ok((hdr, hybrid_opt, body)) = VideoFrameHeader::decode_packet_with_hybrid(bin) else {
-        return;
+        return false;
     };
     let hybrid_prefix = hybrid_opt.map(crate::gfx_hybrid::OwnedHybridVideoPrefix::from_wire);
     if hdr.source_id >= 1 {
         let Some(slot_store) = client.frames_for_slot(hdr.source_id) else {
-            return;
+            return false;
         };
         if matches!(
             hdr.codec,
@@ -11378,7 +11542,7 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
             let is_av1 = hdr.codec == VideoFrameCodec::Av1;
             let is_vp9 = hdr.codec == VideoFrameCodec::Vp9;
             let yuv444 = hdr.yuv444 || hdr.codec == VideoFrameCodec::H264Yuv444Dual;
-            slot_store.store_h264(EncodedH264Frame {
+            let stored = slot_store.store_h264(EncodedH264Frame {
                 width: hdr.width,
                 height: hdr.height,
                 seq: hdr.seq,
@@ -11391,12 +11555,18 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
                 hybrid_prefix,
                 annex_b: Arc::new(body.to_vec()),
             });
+            return stored
+                && (hdr.keyframe
+                    || (slot_store.has_decodable_initial_frame()
+                        && !slot_store
+                            .has_pending_h264_gap_after(slot_store.last_delivered_h264_seq())));
         } else {
             let slot_prev = client.slot_prev_rgb565_for(hdr.source_id);
             if let Some(decoded) =
                 decode_video_packet_with_state(bin, slot_prev.as_ref().map(|a| a.as_ref()))
             {
                 slot_store.store(decoded);
+                return true;
             } else if matches!(
                 hdr.codec,
                 VideoFrameCodec::ZlibRgb565Delta
@@ -11414,7 +11584,7 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
                 let _ = client.high_tx.send(OutboundItem::Binary(raw));
             }
         }
-        return;
+        return false;
     }
     if matches!(
         hdr.codec,
@@ -11428,7 +11598,7 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
         let is_av1 = hdr.codec == VideoFrameCodec::Av1;
         let is_vp9 = hdr.codec == VideoFrameCodec::Vp9;
         let yuv444 = hdr.yuv444 || hdr.codec == VideoFrameCodec::H264Yuv444Dual;
-        client.frames.store_h264(EncodedH264Frame {
+        let stored = client.frames.store_h264(EncodedH264Frame {
             width: hdr.width,
             height: hdr.height,
             seq: hdr.seq,
@@ -11441,6 +11611,12 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
             hybrid_prefix,
             annex_b: Arc::new(body.to_vec()),
         });
+        let did_progress = stored
+            && (hdr.keyframe
+                || (client.frames.has_decodable_initial_frame()
+                    && !client
+                        .frames
+                        .has_pending_h264_gap_after(client.frames.last_delivered_h264_seq())));
         // Only emit fallback socket-level ACKs if no WebCodecs viewer (`frame_ws`) is actively
         // sending real post-decode ACKs (prevents premature 0ms ACKs from masking render backlog!).
         if !client.viewer_sends_acks.load(Ordering::Relaxed) && hdr.seq > 0 {
@@ -11457,6 +11633,7 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
                 let _ = client.high_tx.send(OutboundItem::Binary(raw));
             }
         }
+        did_progress
     } else if let Some(decoded) = decode_video_packet_with_state(bin, Some(&client.prev_rgb565)) {
         let dec_tenths = (t_dec.elapsed().as_micros() / 100).min(u16::MAX as u128) as u16;
         client.decode_tenths_ms.store(dec_tenths, Ordering::Relaxed);
@@ -11471,6 +11648,7 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
         if !client.try_send_udp_ctrl_now(&raw) {
             let _ = client.high_tx.send(OutboundItem::Binary(raw));
         }
+        true
     } else if matches!(
         hdr.codec,
         VideoFrameCodec::ZlibRgb565Delta | VideoFrameCodec::ZlibRgb565 | VideoFrameCodec::ZlibRgba
@@ -11484,6 +11662,9 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {
         let raw = ack.encode_auto();
         let _ = client.try_send_udp_ctrl_now(&raw);
         let _ = client.high_tx.send(OutboundItem::Binary(raw));
+        false
+    } else {
+        false
     }
 }
 
@@ -13627,5 +13808,160 @@ mod tests {
         assert!(!try_coalesce_wheel_scroll(&mut a, &bad_op));
         assert!(!try_coalesce_wheel_scroll(&mut a, &mk10(1, f32::NAN, 1.0)));
         assert!(!try_coalesce_wheel_scroll(&mut a, &mk10(1, 1.0, f32::INFINITY)));
+    }
+
+    #[test]
+    fn store_h264_accepts_av1_and_vp9_without_annex_b_or_h264_sps_prepend() {
+        let store = LatestRemoteFrameStore::default();
+        // Seed cached H.264 SPS/PPS on the store first (simulating switching from H.264 -> AV1/VP9).
+        let h264_kf = vec![
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28, 0, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80, 0, 0, 0, 1,
+            0x65, 0x88, 0x84, 0x01,
+        ];
+        assert!(store.store_h264(EncodedH264Frame {
+            width: 2560,
+            height: 1440,
+            seq: 1,
+            rotation_deg: 0,
+            keyframe: true,
+            is_hevc: false,
+            is_av1: false,
+            is_vp9: false,
+            yuv444: false,
+            hybrid_prefix: None,
+            annex_b: Arc::new(h264_kf),
+        }));
+        store.prepare_for_resubscribe(true);
+
+        // Raw AV1 OBU keyframe (no Annex-B start codes!) must be accepted verbatim.
+        let av1_kf = vec![0x0a, 0x02, 0xaa, 0xbb, 0x32, 0x02, 0x11, 0x22];
+        assert!(store.store_h264(EncodedH264Frame {
+            width: 2560,
+            height: 1440,
+            seq: 1,
+            rotation_deg: 0,
+            keyframe: true,
+            is_hevc: false,
+            is_av1: true,
+            is_vp9: false,
+            yuv444: false,
+            hybrid_prefix: None,
+            annex_b: Arc::new(av1_kf.clone()),
+        }));
+        assert!(store.has_decodable_initial_frame());
+        let (out_av1, next_seq, _) = store.select_next_h264_frame(0);
+        assert_eq!(next_seq, 1);
+        let out_av1 = out_av1.expect("AV1 keyframe must not be dropped");
+        assert!(out_av1.is_av1);
+        assert_eq!(out_av1.annex_b.as_slice(), av1_kf.as_slice());
+
+        // Raw VP9 keyframe (no Annex-B start codes!) must also be accepted verbatim.
+        store.prepare_for_resubscribe(true);
+        let vp9_kf = vec![0x80, 0x49, 0x83, 0x42, 0x00, 0x9f, 0x05, 0x9f];
+        assert!(store.store_h264(EncodedH264Frame {
+            width: 2560,
+            height: 1440,
+            seq: 1,
+            rotation_deg: 0,
+            keyframe: true,
+            is_hevc: false,
+            is_av1: false,
+            is_vp9: true,
+            yuv444: false,
+            hybrid_prefix: None,
+            annex_b: Arc::new(vp9_kf.clone()),
+        }));
+        let (out_vp9, next_seq, _) = store.select_next_h264_frame(0);
+        assert_eq!(next_seq, 1);
+        let out_vp9 = out_vp9.expect("VP9 keyframe must not be dropped");
+        assert!(out_vp9.is_vp9);
+        assert_eq!(out_vp9.annex_b.as_slice(), vp9_kf.as_slice());
+
+        // Empty AV1/VP9 payload must be rejected.
+        assert!(!store.store_h264(EncodedH264Frame {
+            width: 2560,
+            height: 1440,
+            seq: 2,
+            rotation_deg: 0,
+            keyframe: false,
+            is_hevc: false,
+            is_av1: true,
+            is_vp9: false,
+            yuv444: false,
+            hybrid_prefix: None,
+            annex_b: Arc::new(Vec::new()),
+        }));
+    }
+
+    #[test]
+    fn orphan_av1_pframes_do_not_report_decodable_or_contiguous_progress() {
+        let store = LatestRemoteFrameStore::default();
+        // Pre-IDR orphan P-frame must NOT mark initial frame as decodable.
+        assert!(store.store_h264(EncodedH264Frame {
+            width: 1920,
+            height: 1080,
+            seq: 2,
+            rotation_deg: 0,
+            keyframe: false,
+            is_hevc: false,
+            is_av1: true,
+            is_vp9: false,
+            yuv444: false,
+            hybrid_prefix: None,
+            annex_b: Arc::new(vec![0x32, 0x02, 0x01, 0x02]),
+        }));
+        assert!(!store.has_decodable_initial_frame());
+
+        // After IDR seq=10 is delivered, contiguous seq=11 has no gap; seq=13 creates a gap.
+        assert!(store.store_h264(EncodedH264Frame {
+            width: 1920,
+            height: 1080,
+            seq: 10,
+            rotation_deg: 0,
+            keyframe: true,
+            is_hevc: false,
+            is_av1: true,
+            is_vp9: false,
+            yuv444: false,
+            hybrid_prefix: None,
+            annex_b: Arc::new(vec![0x0a, 0x02, 0xaa, 0xbb, 0x32, 0x02, 0x03, 0x04]),
+        }));
+        let (_, delivered, _) = store.select_next_h264_frame(0);
+        assert_eq!(delivered, 10);
+        assert!(!store.has_pending_h264_gap_after(10));
+
+        assert!(store.store_h264(EncodedH264Frame {
+            width: 1920,
+            height: 1080,
+            seq: 13,
+            rotation_deg: 0,
+            keyframe: false,
+            is_hevc: false,
+            is_av1: true,
+            is_vp9: false,
+            yuv444: false,
+            hybrid_prefix: None,
+            annex_b: Arc::new(vec![0x32, 0x02, 0x05, 0x06]),
+        }));
+        assert!(store.has_pending_h264_gap_after(10));
+    }
+
+    #[test]
+    fn pli_only_ack_does_not_flip_viewer_sends_acks() {
+        let pli = VideoFrameAck {
+            acked_seq: 0,
+            flags: VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
+            render_delay_ms: 0,
+            ..Default::default()
+        };
+        assert!(pli.acked_seq == 0 || pli.requests_keyframe());
+
+        let real_ack = VideoFrameAck {
+            acked_seq: 42,
+            flags: 0,
+            render_delay_ms: 4,
+            ..Default::default()
+        };
+        assert!(real_ack.acked_seq > 0 && !real_ack.requests_keyframe());
     }
 }

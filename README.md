@@ -40,7 +40,7 @@ Every official installer in [GitHub Releases](https://github.com/kukuvm/kuku-rem
 |---|---|:---:|:---:|---|
 | **KuKu Remote** (full, Tauri 2 + React) | Windows 10/11, macOS 12.3+, Linux x64/ARM64 | ✅ | ✅ | You want everything: Bento workbench, screen wall, terminal, file transfer, toolbox, wireless second display |
 | **KuKu Remote Lite** (pure-CPU `cpui`, no WebView) | Windows 7 SP1–11, macOS 11+, Linux glibc ≥ 2.28 (UOS 20, Kylin V10 SP1, Debian 10+, Ubuntu 20.04+) | ✅ | ✅ | Old or locked-down machines, no WebView2/WebKitGTK, minimal footprint |
-| **Android** (`full` / `controller` / `agent`) | Android 10+ arm64 | ✅ | ✅ | Phone-to-PC control, or rootless phone hosting with 10-finger touch |
+| **Android** (`full` / `controller` / `agent`) | Android 10+ (API 29+) · arm64-v8a | ✅ | ✅ | Phone-to-PC control, or rootless phone hosting with 10-finger touch (no Android ≤ 9 / 32-bit `armeabi-v7a` / x86-only emulators) |
 | **iOS / iPadOS** | iOS 14+ | ✅ | Screen share only | iPhone/iPad controller with Magic Keyboard, Split View & widgets |
 | **Web Controller** | Any modern browser ([web-remote.kukuvm.com](https://web-remote.kukuvm.com)) | ✅ | — | Zero install on a borrowed or managed computer |
 | **`kuku-remote-agent` + `kuku` CLI** | Headless Linux x86_64/aarch64, macOS | via CLI | ✅ (terminal / files / MCP) | Servers without a desktop, scripts and AI agents |
@@ -251,7 +251,7 @@ Get the latest release from **[GitHub Releases](https://github.com/kukuvm/kuku-r
 | **Lite** — Linux x64 / ARM64 | `KuKu-Remote-Lite-linux-amd64.deb` / `KuKu-Remote-Lite-linux-arm64.deb` (+ `.tar.gz`) | glibc ≥ 2.28, UOS 20 / Kylin V10 SP1 |
 | Headless agent | `kuku-remote-agent-linux-{x86_64,aarch64}` / `kuku-remote-agent-darwin-{arm64,x64}` | Static daemon for terminal, files and MCP |
 | CLI | `kuku-linux-{x86_64,aarch64}` / `kuku-darwin-{arm64,x64}` / `kuku-windows-x64.exe` | `kuku remote …` and `kuku mcp stdio` |
-| Android 10+ arm64 | `kuku-remote-{full,controller,agent}-android-arm64.apk` | Signing fingerprint in [`SECURITY.md`](./SECURITY.md) |
+| Android 10+ (API 29+) · arm64-v8a | `kuku-remote-{full,controller,agent}-android-arm64.apk` | Signing fingerprint in [`SECURITY.md`](./SECURITY.md); Android ≤ 9, 32-bit `armeabi-v7a`, and x86-only emulators are not supported |
 | iOS / iPadOS 14+ | `KuKu-Remote-ios-arm64-unsigned.ipa` | Unsigned, for sideloading tools |
 
 Verify that a file was built from this repository:

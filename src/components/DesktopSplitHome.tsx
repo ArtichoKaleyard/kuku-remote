@@ -8,6 +8,10 @@ import { DeviceBadge } from "./DeviceGlyph";
 import { ConnectionPanel } from "./ConnectionPanel";
 import { remoteApi } from "../api/remote";
 import { FirstConnection, HostForm, WorkspaceHeader, WorkspaceRail } from "./WorkspaceChrome";
+import {
+  loadWorkspaceRailCollapsed,
+  saveWorkspaceRailCollapsed,
+} from "../utils/workspaceSidebarState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -183,6 +187,7 @@ export interface DesktopSplitHomeProps {
   onDisconnectHost: (hostId: string) => void;
   onHostPowerActionSent?: (hostId: string, action: "reboot" | "shutdown") => void;
   onToggleLocalHosting: (enable: boolean) => void;
+  wallFullscreen?: boolean;
   onDisconnectAllControllers: () => void;
   onUpdateHostPreferences?: (opts: {
     rememberHostingState?: boolean;
@@ -332,6 +337,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     onOpenA11yWizard,
     onRequestWindowsAdmin,
     wallPinnedItems,
+    wallFullscreen = false,
     searchQuery,
     setSearchQuery,
     connecting,
@@ -1289,8 +1295,24 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     );
   };
 
+  const [railCollapsed, setRailCollapsed] = useState<boolean>(() =>
+    loadWorkspaceRailCollapsed()
+  );
+  const toggleRailCollapsed = useCallback(() => {
+    setRailCollapsed((prev) => {
+      const next = !prev;
+      saveWorkspaceRailCollapsed(next);
+      return next;
+    });
+  }, []);
+  const effectiveWallFullscreen = Boolean(wallFullscreen && activeSection === "wall");
+
   return (
-    <div className="ku-workspace">
+    <div
+      className="ku-workspace"
+      data-rail-collapsed={railCollapsed ? "true" : undefined}
+      data-wall-fullscreen={effectiveWallFullscreen ? "true" : undefined}
+    >
       <input
         ref={apkPickerRef}
         type="file"
@@ -1524,6 +1546,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       </WorkspaceRail>
       <div className="ku-canvas">
         <WorkspaceHeader model={props} pane={paneMode}
+          railCollapsed={railCollapsed}
+          onToggleRail={toggleRailCollapsed}
           showAdd={!agentOnlyModeEnabled && activeSection === "devices" && paneMode === "device"}
           showRefresh={!agentOnlyModeEnabled && activeSection === "devices" && (paneMode === "device" || paneMode === "manager")} />
         <div className="kr-pro-split-body">

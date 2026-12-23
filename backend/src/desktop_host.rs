@@ -1317,7 +1317,17 @@ impl WinSmartRelativeCursorDetector {
                 && self.post_hide_motion_since_ms > 0
                 && sample.now_ms.saturating_sub(self.post_hide_motion_since_ms) >= 250
                 && cursor_pinned_or_warped;
-            if tight_lock || hidden_camera_lock {
+            // Branch C: Viewport-sized sub-monitor ClipCursor + hidden cursor (e.g. VMware
+            // Workstation grabbed guest without VMware Tools or optimized for games), requiring
+            // sustained post-hide motion and pinned/warped cursor so absolute apps never trigger.
+            let sub_monitor_clip_lock = sample.is_sub_monitor_clip
+                && sample.cursor_in_clip_rect
+                && !sample.cursor_showing
+                && !recent_typing
+                && self.post_hide_motion_since_ms > 0
+                && sample.now_ms.saturating_sub(self.post_hide_motion_since_ms) >= 250
+                && cursor_pinned_or_warped;
+            if tight_lock || hidden_camera_lock || sub_monitor_clip_lock {
                 self.active = true;
             }
         }
@@ -5811,6 +5821,56 @@ mod tests {
             cursor_pos: (960, 540),
             remote_move_dist_px: 200,
             last_remote_move_ms: 2199,
+            last_remote_key_ms: 1000,
+        }));
+
+        // 7. VMware-style sub-monitor ClipCursor + hidden cursor (`cursor_showing=false` even when
+        //    `has_hcursor=true`) engages Branch C after 250ms with post-hide motion, and stays off
+        //    during recent typing.
+        let mut det_vm = WinSmartRelativeCursorDetector::default();
+        assert!(!det_vm.update(WinSmartRelativeCursorSample {
+            now_ms: 1000,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: true,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (800, 450),
+            remote_move_dist_px: 0,
+            last_remote_move_ms: 900,
+            last_remote_key_ms: 1000,
+        }));
+        assert!(!det_vm.update(WinSmartRelativeCursorSample {
+            now_ms: 1300,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: true,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (860, 470),
+            remote_move_dist_px: 80,
+            last_remote_move_ms: 1300,
+            last_remote_key_ms: 1000,
+        }));
+        assert!(det_vm.update(WinSmartRelativeCursorSample {
+            now_ms: 2250,
+            mouse_present: true,
+            cursor_suppressed: false,
+            cursor_showing: false,
+            has_hcursor: true,
+            is_tight_clip: false,
+            is_sub_monitor_clip: true,
+            cursor_in_clip_rect: true,
+            is_shell_foreground: false,
+            cursor_pos: (805, 452),
+            remote_move_dist_px: 120,
+            last_remote_move_ms: 2250,
             last_remote_key_ms: 1000,
         }));
     }

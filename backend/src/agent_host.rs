@@ -238,6 +238,9 @@ pub struct PersistedHostSecuritySettings {
     /// Host policy toggle controlling whether controllers may enable experimental KuKu-GFX v1 (`docs/34` §2.1).
     #[serde(default = "default_true")]
     pub allow_host_hybrid_gfx: bool,
+    /// Preferred Windows host video encoder backend & stable GPU adapter fingerprint (`docs/37` §4.2).
+    #[serde(default)]
+    pub video_encoder_preference: kuku_remote::win_enc::HostVideoEncoderPreference,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -369,6 +372,7 @@ impl Default for PersistedHostSecuritySettings {
             require_totp_even_with_piv: false,
             require_totp_for_same_account: false,
             allow_host_hybrid_gfx: true,
+            video_encoder_preference: kuku_remote::win_enc::HostVideoEncoderPreference::default(),
         }
     }
 }
@@ -581,6 +585,8 @@ fn constant_time_str_eq(a: &str, b: &str) -> bool {
 static LINUX_PORTAL_IDLE_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 #[cfg(test)]
 static HYBRID_GFX_POLICY_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+#[cfg(test)]
+static WIN_ENCODER_PREF_TEST_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 pub struct LocalAgentHostBackend {
     host_id: String,
@@ -603,6 +609,7 @@ pub struct LocalAgentHostBackend {
     sensitive_app_privacy_shield: AtomicBool,
     allow_mic_uplink: AtomicBool,
     allow_host_hybrid_gfx: AtomicBool,
+    video_encoder_preference: RwLock<kuku_remote::win_enc::HostVideoEncoderPreference>,
     #[cfg(target_os = "macos")]
     #[allow(clippy::type_complexity)]
     lazy_idle_rgba_cache: Mutex<Option<(String, u32, u32, u32, Arc<Vec<u8>>)>>,
@@ -997,6 +1004,15 @@ impl LocalAgentHostBackend {
         kuku_remote::gfx_hybrid::set_host_allows_hybrid_gfx(saved_sec.allow_host_hybrid_gfx);
         #[cfg(test)]
         drop(_hybrid_gfx_read_guard);
+        #[cfg(test)]
+        let _win_enc_read_guard = WIN_ENCODER_PREF_TEST_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        kuku_remote::win_enc::set_active_win_encoder_preference(
+            saved_sec.video_encoder_preference.clone(),
+        );
+        #[cfg(test)]
+        drop(_win_enc_read_guard);
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         if !cfg!(test) {
             let boot_headless = saved_sec.headless_virtual_display;
@@ -1044,6 +1060,7 @@ impl LocalAgentHostBackend {
             sensitive_app_privacy_shield: AtomicBool::new(saved_sec.sensitive_app_privacy_shield),
             allow_mic_uplink: AtomicBool::new(saved_sec.allow_mic_uplink),
             allow_host_hybrid_gfx: AtomicBool::new(saved_sec.allow_host_hybrid_gfx),
+            video_encoder_preference: RwLock::new(saved_sec.video_encoder_preference.clone()),
             #[cfg(target_os = "macos")]
             lazy_idle_rgba_cache: Mutex::new(None),
             mic_uplink: crate::mic_uplink::MicUplinkManager::new(saved_sec.allow_mic_uplink),
@@ -1756,6 +1773,7 @@ impl LocalAgentHostBackend {
             sensitive_app_privacy_shield: self.is_sensitive_app_privacy_shield_enabled(),
             allow_mic_uplink: self.is_mic_uplink_allowed(),
             allow_host_hybrid_gfx: self.allow_host_hybrid_gfx(),
+            video_encoder_preference: self.video_encoder_preference(),
             host_totp_mode: self.current_host_totp_mode(),
             require_totp_for_trusted: self.require_totp_for_trusted.load(Ordering::SeqCst),
             require_totp_even_with_piv: self.require_totp_even_with_piv.load(Ordering::SeqCst),
@@ -1884,6 +1902,18 @@ impl LocalAgentHostBackend {
             kuku_remote::gfx_hybrid::set_host_allows_hybrid_gfx(saved_sec.allow_host_hybrid_gfx);
             #[cfg(test)]
             drop(_hybrid_gfx_read_guard);
+            if let Ok(mut g) = self.video_encoder_preference.write() {
+                *g = saved_sec.video_encoder_preference.clone();
+            }
+            #[cfg(test)]
+            let _win_enc_read_guard = WIN_ENCODER_PREF_TEST_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            kuku_remote::win_enc::set_active_win_encoder_preference(
+                saved_sec.video_encoder_preference.clone(),
+            );
+            #[cfg(test)]
+            drop(_win_enc_read_guard);
             if let Ok(mut g) = self.mobile_antifraud_acked_user_id.write() {
                 *g = saved_sec
                     .mobile_antifraud_acked_user_id
@@ -2327,6 +2357,39 @@ impl LocalAgentHostBackend {
         }
         self.notify_guard_ui_changed();
         allow
+    }
+
+    pub fn video_encoder_preference(&self) -> kuku_remote::win_enc::HostVideoEncoderPreference {
+        self.video_encoder_preference
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_video_encoder_preference(
+        &self,
+        mut pref: kuku_remote::win_enc::HostVideoEncoderPreference,
+    ) -> Result<kuku_remote::win_enc::HostVideoEncoderPreference, String> {
+        pref.adapter_key = pref
+            .adapter_key
+            .take()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if let Ok(mut g) = self.video_encoder_preference.write() {
+            *g = pref.clone();
+        }
+        self.persist_security_settings();
+        kuku_remote::win_enc::set_active_win_encoder_preference(pref.clone());
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "video.encoder",
+            &format!(
+                "updated host video encoder preference: backend={:?} adapter_key={:?} fallback_on_failure={}",
+                pref.backend, pref.adapter_key, pref.fallback_on_failure
+            ),
+        );
+        self.notify_guard_ui_changed();
+        Ok(pref)
     }
 
     pub fn set_allow_mic_uplink(&self, allow: bool) {
@@ -8661,7 +8724,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         if self.is_desktop_host() {
             if matches!(packet, KrpInputPacket::ReleaseAll) {
-                self.release_all_held_desktop_inputs();
+                self.release_all_held_desktop_inputs_with_force(true);
                 self.input_events_received.fetch_add(1, Ordering::SeqCst);
                 return Ok(());
             }
@@ -14647,6 +14710,66 @@ mod tests {
         assert!(reloaded.set_allow_host_hybrid_gfx(true));
         assert!(kuku_remote::gfx_hybrid::host_allows_hybrid_gfx());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_video_encoder_preference_persists_and_syncs_runtime() {
+        use kuku_remote::win_enc::{HostVideoEncoderBackendPref, HostVideoEncoderPreference};
+
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-win-enc-pref-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+
+        // Legacy host_security.json omitting video_encoder_preference defaults safely.
+        let legacy: PersistedHostSecuritySettings =
+            serde_json::from_str("{}").expect("deserialize legacy security settings");
+        assert_eq!(legacy.video_encoder_preference, HostVideoEncoderPreference::default());
+        assert_eq!(
+            legacy.video_encoder_preference.backend,
+            HostVideoEncoderBackendPref::Auto
+        );
+        assert!(legacy.video_encoder_preference.fallback_on_failure);
+
+        let backend = LocalAgentHostBackend::new(
+            "host-enc-test".into(),
+            "Enc Host".into(),
+            "windows".into(),
+            dir.join("staging"),
+            None,
+        );
+        let custom = HostVideoEncoderPreference {
+            backend: HostVideoEncoderBackendPref::Nvenc,
+            adapter_key: Some("  10de:1bb3:11d810de#0  ".into()),
+            fallback_on_failure: false,
+        };
+        let _win_enc_write_guard = WIN_ENCODER_PREF_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let saved = backend
+            .set_video_encoder_preference(custom)
+            .expect("save pref");
+        assert_eq!(saved.adapter_key.as_deref(), Some("10de:1bb3:11d810de#0"));
+        assert_eq!(kuku_remote::win_enc::active_win_encoder_preference(), saved);
+        drop(_win_enc_write_guard);
+
+        let reloaded = LocalAgentHostBackend::new(
+            "host-enc-test".into(),
+            "Enc Host".into(),
+            "windows".into(),
+            dir.join("staging"),
+            None,
+        );
+        assert_eq!(reloaded.video_encoder_preference(), saved);
+
+        let _win_enc_write_guard = WIN_ENCODER_PREF_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(kuku_remote::win_enc::active_win_encoder_preference(), saved);
+        let _ = reloaded.set_video_encoder_preference(HostVideoEncoderPreference::default());
+        drop(_win_enc_write_guard);
         let _ = fs::remove_dir_all(&dir);
     }
 

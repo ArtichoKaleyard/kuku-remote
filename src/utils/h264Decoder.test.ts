@@ -21,6 +21,9 @@ import {
   HardwareH264StreamDecoder,
   LIVE_H264_FLAG_HYBRID_MASK,
   LIVE_H264_PACKET_MAGIC,
+  parseAv1SequenceHeaderCodec,
+  pickAv1CodecForSize,
+  pickVp9CodecForSize,
   rewriteH264SpsForZeroLatency,
   rewriteHevcSpsForHybridColor,
 } from "./h264Decoder.ts";
@@ -1106,5 +1109,50 @@ void describe("rewriteH264SpsForZeroLatency Annex E.1.1 color matrix", () => {
     assert.equal(mergedWrap.dirtyTileBitmap[0], 0b0100);
 
     dec.dispose();
+  });
+
+  it("picks resolution-appropriate AV1/VP9 levels and parses AV1 sequence header OBUs", () => {
+    // 2560x1440 MUST upgrade Level 4.0 (av01.0.08M.08) to at least Level 5.1 (av01.0.13M.08)
+    assert.equal(pickAv1CodecForSize(2560, 1440, "av01.0.08M.08"), "av01.0.13M.08");
+    assert.equal(pickAv1CodecForSize(3840, 2160, "av01.0.08M.08"), "av01.0.13M.08");
+    assert.equal(pickAv1CodecForSize(2560, 1440, "av01.0.12M.08"), "av01.0.12M.08");
+    assert.equal(pickAv1CodecForSize(2560, 1440, "av01.0.13M.08"), "av01.0.13M.08");
+    assert.equal(pickAv1CodecForSize(1920, 1080, "av01.0.08M.08"), "av01.0.08M.08");
+    assert.equal(pickAv1CodecForSize(1920, 1080, null), "av01.0.09M.08");
+    assert.equal(pickAv1CodecForSize(7680, 4320, "av01.0.13M.08"), "av01.0.17M.08");
+
+    // VP9 level scaling
+    assert.equal(pickVp9CodecForSize(2560, 1440, "vp09.00.31.08"), "vp09.00.51.08");
+    assert.equal(pickVp9CodecForSize(1920, 1080, "vp09.00.31.08"), "vp09.00.41.08");
+    assert.equal(pickVp9CodecForSize(1280, 720, "vp09.00.31.08"), "vp09.00.31.08");
+    assert.equal(pickVp9CodecForSize(3840, 2160, "vp09.00.50.08"), "vp09.00.50.08");
+
+    // Reduced still-picture AV1 OBU_SEQUENCE_HEADER (profile=0, still=1, reduced=1, level=13 -> av01.0.13M.08)
+    // Header byte: 0b0_0001_0_1_0 = 0x0a, size=2, payload bits: 000 1 1 01101 000000 = 0x1b, 0x40
+    const reducedSeq = new Uint8Array([0x0a, 0x02, 0x1b, 0x40]);
+    assert.equal(parseAv1SequenceHeaderCodec(reducedSeq), "av01.0.13M.08");
+
+    // Non-reduced AV1 OBU_SEQUENCE_HEADER (profile=0, still=0, reduced=0, timing=0, init_delay=0,
+    // op_cnt_minus_1=0, idc=0 (12b), level=12 (01100), tier=1 (H) -> av01.0.12H.08)
+    const bw = new BitWriter();
+    bw.writeBits(0, 3); // profile
+    bw.writeBit(0); // still
+    bw.writeBit(0); // reduced
+    bw.writeBit(0); // timing_info_present_flag
+    bw.writeBit(0); // initial_display_delay_present_flag
+    bw.writeBits(0, 5); // operating_points_cnt_minus_1
+    bw.writeBits(0, 12); // operating_point_idc[0]
+    bw.writeBits(12, 5); // seq_level_idx[0] = 5.0
+    bw.writeBit(1); // seq_tier[0] = High
+    const fullPayload = bw.toRbsp();
+    const fullSeq = new Uint8Array(2 + fullPayload.length);
+    fullSeq[0] = 0x0a;
+    fullSeq[1] = fullPayload.length;
+    fullSeq.set(fullPayload, 2);
+    assert.equal(parseAv1SequenceHeaderCodec(fullSeq), "av01.0.12H.08");
+
+    // Truncated / non-sequence OBU returns null safely
+    assert.equal(parseAv1SequenceHeaderCodec(new Uint8Array([0x32, 0x02, 0x11, 0x22])), null);
+    assert.equal(parseAv1SequenceHeaderCodec(new Uint8Array([0x0a, 0x05, 0x1b])), null);
   });
 });

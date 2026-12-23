@@ -6963,11 +6963,11 @@ pub fn dispatch_input(
             return Ok(());
         }
 
-        if let KrpInputPacket::HidKey {
+        let reconciled_packet: Option<KrpInputPacket> = if let KrpInputPacket::HidKey {
             usb_hid_usage,
             pressed,
             modifiers,
-            ..
+            lock_flags,
         } = packet
         {
             let (stale_mods, effective_mods) = super::reconcile_held_modifier_mask(
@@ -7003,7 +7003,16 @@ pub fn dispatch_input(
                     let _ = try_dispatch_via_uinput(monitor, state, &release_pkt, (0, 0));
                 }
             }
-        }
+            Some(KrpInputPacket::HidKey {
+                usb_hid_usage: *usb_hid_usage,
+                pressed: *pressed,
+                modifiers: effective_mods,
+                lock_flags: *lock_flags,
+            })
+        } else {
+            None
+        };
+        let packet = reconciled_packet.as_ref().unwrap_or(packet);
 
         if let KrpInputPacket::TrackpadGesture {
             kind,

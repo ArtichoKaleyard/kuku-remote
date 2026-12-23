@@ -708,6 +708,15 @@ pub struct LiteAppState {
     pub win_host_elevate_prompt_open: bool,
     pub mcp_allowed_toggle: bool,
     pub allow_host_hybrid_gfx_toggle: bool,
+    #[cfg(target_os = "windows")]
+    pub win_encoder_pref: kuku_remote::win_enc::HostVideoEncoderPreference,
+    #[cfg(target_os = "windows")]
+    pub win_video_adapters: Vec<kuku_remote::win_enc::HostVideoAdapterInfo>,
+    #[cfg(target_os = "windows")]
+    pub win_adapters_loaded: bool,
+    #[cfg(target_os = "windows")]
+    pub win_adapters_rx:
+        Option<std::sync::mpsc::Receiver<Vec<kuku_remote::win_enc::HostVideoAdapterInfo>>>,
     pub mcp_exec_toggle: bool,
     pub mcp_read_toggle: bool,
     pub mcp_write_toggle: bool,
@@ -956,6 +965,14 @@ impl LiteAppState {
             win_host_elevate_prompt_open: false,
             mcp_allowed_toggle: host_status.mcp_allowed,
             allow_host_hybrid_gfx_toggle: host_status.allow_host_hybrid_gfx,
+            #[cfg(target_os = "windows")]
+            win_encoder_pref: ops::get_host_video_encoder_preference(&backend),
+            #[cfg(target_os = "windows")]
+            win_video_adapters: Vec::new(),
+            #[cfg(target_os = "windows")]
+            win_adapters_loaded: false,
+            #[cfg(target_os = "windows")]
+            win_adapters_rx: None,
             mcp_exec_toggle: host_status.mcp_allow_terminal_exec,
             mcp_read_toggle: host_status.mcp_allow_file_read,
             mcp_write_toggle: host_status.mcp_allow_file_write,

@@ -660,6 +660,7 @@ select {
 :root[data-system-pip="1"] .kr-kuku-top-hud,
 :root[data-system-pip="1"] .kr-kuku-bottom-dock,
 :root[data-system-pip="1"] .kr-kuku-floating-ctl,
+:root[data-system-pip="1"] .kr-tkm-overlay-root,
 :root[data-system-pip="1"] .kr-kuku-sheet-backdrop,
 :root[data-system-pip="1"] .kr-mobile-header,
 :root[data-system-pip="1"] .kr-mobile-tabs,

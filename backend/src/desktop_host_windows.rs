@@ -10066,22 +10066,21 @@ fn hwnd_exceeds_own_uipi_cached(
         let r = GetAncestor(hwnd, GA_ROOT);
         if r.is_null() { hwnd } else { r }
     };
-    let root_key = root as usize;
+    let cache_key = hwnd as usize;
     let now_ms = win_monotonic_ms();
     let prev_ms = cache_ms.load(Ordering::Acquire);
     if prev_ms > 0
         && now_ms.saturating_sub(prev_ms) < 80
-        && cache_hwnd.load(Ordering::Acquire) == root_key
+        && cache_hwnd.load(Ordering::Acquire) == cache_key
     {
         return cache_val.load(Ordering::Acquire);
     }
     let (own_il, own_uia) = own_process_uipi_profile();
-    let exceeds = unsafe {
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(root, &mut pid);
+    let check_pid_exceeds = |pid: u32| -> bool {
         if pid == 0 || pid == std::process::id() {
-            false
-        } else {
+            return false;
+        }
+        unsafe {
             const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
             const TOKEN_QUERY: u32 = 0x0008;
             let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -10112,7 +10111,18 @@ fn hwnd_exceeds_own_uipi_cached(
             }
         }
     };
-    cache_hwnd.store(root_key, Ordering::Release);
+    // Check BOTH the hit child HWND (e.g., cross-process elevated VMware `MKSEmbedded` /
+    // `vmware-vmx.exe`) AND the top-level root HWND (`vmware.exe`) when their PIDs differ.
+    let exceeds = unsafe {
+        let mut root_pid: u32 = 0;
+        GetWindowThreadProcessId(root, &mut root_pid);
+        let mut child_pid: u32 = 0;
+        if root != hwnd {
+            GetWindowThreadProcessId(hwnd, &mut child_pid);
+        }
+        check_pid_exceeds(root_pid) || (child_pid != 0 && child_pid != root_pid && check_pid_exceeds(child_pid))
+    };
+    cache_hwnd.store(cache_key, Ordering::Release);
     cache_val.store(exceeds, Ordering::Release);
     cache_ms.store(now_ms.max(1), Ordering::Release);
     exceeds
@@ -14732,10 +14742,10 @@ fn dispatch_input_inner(
                     r#type: INPUT_MOUSE,
                     u: INPUT_UNION {
                         mi: MOUSEINPUT {
-                            dx,
-                            dy,
+                            dx: 0,
+                            dy: 0,
                             mouse_data: 0,
-                            dw_flags: MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | btn_flags,
+                            dw_flags: btn_flags,
                             time: 0,
                             dw_extra_info: 0,
                         },

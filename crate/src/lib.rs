@@ -21,6 +21,8 @@ pub(crate) mod linux_enc;
 pub mod mcp_core;
 pub mod mobile_antifraud;
 pub mod net_profile;
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+pub(crate) mod nvenc_abi;
 pub mod p2p_config;
 #[cfg(feature = "piv")]
 pub mod piv;
@@ -41,6 +43,7 @@ pub mod system_proxy;
 pub mod udp_fast;
 pub mod udp_stream;
 pub mod vault;
+pub mod win_enc;
 pub mod wol;
 pub mod ws;
 

@@ -39,7 +39,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { Monitor, Plus, RefreshCw, Search, SlidersHorizontal, Smartphone, SquareTerminal } from "lucide-react";
+import { Maximize2, Minimize2, Monitor, Plus, RefreshCw, Search, SlidersHorizontal, Smartphone, SquareTerminal } from "lucide-react";
 import { OfflineScreenArt } from "./Icons";
 import { DeviceBadge } from "./DeviceGlyph";
 import { deviceMarker } from "../utils/deviceMarker";
@@ -67,6 +67,8 @@ export interface ScreenWallGridViewProps {
     action: "start" | "stop" | "clone" | "blackout_on" | "blackout_off"
   ) => void;
   onShowToast: (msg: string) => void;
+  isFullscreen?: boolean;
+  onToggleFullscreen?: () => void;
 }
 
 interface LiveCaptureRefItem {
@@ -128,6 +130,8 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
     onOpenTransfer,
     onControlTarget,
     onShowToast,
+    isFullscreen = false,
+    onToggleFullscreen,
   } = props;
 
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -633,6 +637,19 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
         {readyTiles.length > 0 && <Button onClick={handleConnectAllReady}>
           {t("desk.wallReady",{n:readyTiles.length})}
         </Button>}
+        {onToggleFullscreen && (
+          <Button
+            type="button"
+            variant={isFullscreen ? "secondary" : "outline"}
+            aria-pressed={Boolean(isFullscreen)}
+            aria-label={isFullscreen ? t("wall.exitFullscreenBtn") : t("wall.fullscreenBtn")}
+            title={isFullscreen ? t("wall.exitFullscreenBtn") : t("wall.fullscreenBtn")}
+            onClick={onToggleFullscreen}
+          >
+            {isFullscreen ? <Minimize2 /> : <Maximize2 />}
+            {isFullscreen ? t("wall.exitFullscreenBtn") : t("wall.fullscreenBtn")}
+          </Button>
+        )}
       </header>
       <div className="kr-wall-body kr-scroll">
         {tiles.length === 0 ? (

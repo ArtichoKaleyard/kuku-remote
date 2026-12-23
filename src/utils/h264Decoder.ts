@@ -354,6 +354,175 @@ async function extractYuv420PlanarAndClose(
   }
 }
 
+function minAv1LevelForSize(width: number, height: number): number {
+  const w = Math.max(0, Math.floor(width || 0));
+  const h = Math.max(0, Math.floor(height || 0));
+  const pixels = w * h;
+  const maxDim = Math.max(w, h);
+  if (pixels > 3840 * 2160 || maxDim > 4096) return 16; // Level 6.0+
+  if (pixels > 1920 * 1080 || maxDim > 2048) return 12; // Level 5.0+ (covers 2560x1440 & 4K)
+  return 8; // Level 4.0+ (1080p)
+}
+
+function parseAv1CodecLevel(codec: string | null | undefined): number | null {
+  if (!codec) return null;
+  const m = /^av01\.(\d)\.(\d{2})([MH])\.(\d{2})$/.exec(codec.trim());
+  if (!m) return null;
+  const lvl = Number.parseInt(m[2], 10);
+  return Number.isFinite(lvl) ? lvl : null;
+}
+
+export function pickAv1CodecForSize(
+  width: number,
+  height: number,
+  preferred?: string | null
+): string {
+  const minLvl = minAv1LevelForSize(width, height);
+  const prefLvl = parseAv1CodecLevel(preferred);
+  if (preferred && prefLvl !== null && prefLvl >= minLvl) {
+    return preferred.trim();
+  }
+  if (minLvl >= 16) return "av01.0.17M.08"; // Level 6.1 (8K@60)
+  if (minLvl >= 12) return "av01.0.13M.08"; // Level 5.1 (4K@60 / 1440p@120)
+  return "av01.0.09M.08"; // Level 4.1 (1080p@60)
+}
+
+export function pickVp9CodecForSize(
+  width: number,
+  height: number,
+  preferred?: string | null
+): string {
+  const w = Math.max(0, Math.floor(width || 0));
+  const h = Math.max(0, Math.floor(height || 0));
+  const pixels = w * h;
+  const maxDim = Math.max(w, h);
+  const minLvl =
+    pixels > 3840 * 2160 || maxDim > 4096
+      ? 60
+      : pixels > 1920 * 1080 || maxDim > 2048
+      ? 50
+      : pixels > 1280 * 720 || maxDim > 1280
+      ? 40
+      : 31;
+  if (preferred) {
+    const m = /^vp09\.(\d{2})\.(\d{2})\.(\d{2})$/.exec(preferred.trim());
+    if (m) {
+      const lvl = Number.parseInt(m[2], 10);
+      if (Number.isFinite(lvl) && lvl >= minLvl) {
+        return preferred.trim();
+      }
+    }
+  }
+  if (minLvl >= 60) return "vp09.00.61.08";
+  if (minLvl >= 50) return "vp09.00.51.08";
+  if (minLvl >= 40) return "vp09.00.41.08";
+  return "vp09.00.31.08";
+}
+
+export function parseAv1SequenceHeaderCodec(data: Uint8Array): string | null {
+  let pos = 0;
+  while (pos < data.byteLength) {
+    const header = data[pos++];
+    if ((header & 0x80) !== 0) return null; // obu_forbidden_bit must be 0
+    const obuType = (header >> 3) & 0x0f;
+    const hasExt = (header & 0x04) !== 0;
+    const hasSize = (header & 0x02) !== 0;
+    if (hasExt) {
+      if (pos >= data.byteLength) return null;
+      pos += 1;
+    }
+    if (!hasSize) return null;
+    let obuSize = 0;
+    let shift = 0;
+    let sizeOk = false;
+    while (pos < data.byteLength && shift < 28) {
+      const b = data[pos++];
+      obuSize += (b & 0x7f) * 2 ** shift;
+      if ((b & 0x80) === 0) {
+        sizeOk = true;
+        break;
+      }
+      shift += 7;
+    }
+    if (!sizeOk || obuSize <= 0 || pos + obuSize > data.byteLength) return null;
+    if (obuType === 1) {
+      const end = pos + obuSize;
+      let bitPos = pos * 8;
+      const endBit = end * 8;
+      const readBits = (n: number): number | null => {
+        if (bitPos + n > endBit) return null;
+        let val = 0;
+        for (let i = 0; i < n; i++) {
+          const byteIdx = bitPos >>> 3;
+          const shiftInByte = 7 - (bitPos & 7);
+          val = val * 2 + ((data[byteIdx] >>> shiftInByte) & 1);
+          bitPos += 1;
+        }
+        return val;
+      };
+      const skipUvlc = (): boolean => {
+        let leadingZeros = 0;
+        while (leadingZeros < 32) {
+          const b = readBits(1);
+          if (b === null) return false;
+          if (b === 1) break;
+          leadingZeros += 1;
+        }
+        if (leadingZeros >= 32) return false;
+        return leadingZeros === 0 || readBits(leadingZeros) !== null;
+      };
+      const seqProfile = readBits(3);
+      const stillPicture = readBits(1);
+      const reduced = readBits(1);
+      if (seqProfile === null || stillPicture === null || reduced === null) return null;
+      let levelIdx: number | null = null;
+      let tier = 0;
+      if (reduced === 1) {
+        levelIdx = readBits(5);
+      } else {
+        const timingPresent = readBits(1);
+        if (timingPresent === null) return null;
+        let decoderModelPresent = 0;
+        if (timingPresent === 1) {
+          if (readBits(32) === null || readBits(32) === null) return null;
+          const eqInterval = readBits(1);
+          if (eqInterval === null) return null;
+          if (eqInterval === 1 && !skipUvlc()) return null;
+          const dm = readBits(1);
+          if (dm === null) return null;
+          decoderModelPresent = dm;
+          if (decoderModelPresent === 1) {
+            if (
+              readBits(5) === null ||
+              readBits(32) === null ||
+              readBits(5) === null ||
+              readBits(5) === null
+            ) {
+              return null;
+            }
+          }
+        }
+        if (readBits(1) === null) return null; // initial_display_delay_present_flag
+        const opCountMinus1 = readBits(5);
+        if (opCountMinus1 === null) return null;
+        if (readBits(12) === null) return null; // operating_point_idc[0]
+        levelIdx = readBits(5);
+        if (levelIdx === null) return null;
+        if (levelIdx > 7) {
+          const tBit = readBits(1);
+          if (tBit === null) return null;
+          tier = tBit;
+        }
+      }
+      if (levelIdx === null || levelIdx < 0 || levelIdx > 31) return null;
+      const lvlStr = String(levelIdx).padStart(2, "0");
+      return `av01.${seqProfile}.${lvlStr}${tier === 1 ? "H" : "M"}.08`;
+    }
+    pos += obuSize;
+  }
+  return null;
+}
+
 export interface H264CodecSupport {
   codec: string;
   hardwareAcceleration: HardwareAcceleration;
@@ -410,7 +579,7 @@ export function probeWebCodecsH264(): Promise<H264CodecSupport | null> {
 
     let av1Codec: string | null = null;
     let av1Hardware = false;
-    const av1Candidates = ["av01.0.08M.08", "av01.0.04M.08"];
+    const av1Candidates = ["av01.0.13M.08", "av01.0.12M.08", "av01.0.09M.08", "av01.0.08M.08"];
     for (const hwMode of ["prefer-hardware", "no-preference"] as HardwareAcceleration[]) {
       for (const candidate of av1Candidates) {
         try {
@@ -433,7 +602,7 @@ export function probeWebCodecsH264(): Promise<H264CodecSupport | null> {
 
     let vp9Codec: string | null = null;
     let vp9Hardware = false;
-    const vp9Candidates = ["vp09.00.31.08", "vp09.00.10.08"];
+    const vp9Candidates = ["vp09.00.51.08", "vp09.00.50.08", "vp09.00.41.08", "vp09.00.31.08"];
     for (const hwMode of ["prefer-hardware", "no-preference"] as HardwareAcceleration[]) {
       for (const candidate of vp9Candidates) {
         try {
@@ -2741,21 +2910,33 @@ export class HardwareH264StreamDecoder {
       });
       const codecAttempts =
         codecKind === "av1"
-          ? Array.from(
-              new Set(
-                [
-                  codec,
-                  this.av1FallbackCodec,
-                  "av01.0.08M.08",
-                  "av01.0.04M.08",
-                ].filter((c): c is string => Boolean(c))
-              )
-            )
+          ? (() => {
+              const sized = pickAv1CodecForSize(w, h, null);
+              const minLvl = minAv1LevelForSize(w, h);
+              const ordered = [
+                codec,
+                sized,
+                "av01.0.13M.08",
+                "av01.0.12M.08",
+                "av01.0.17M.08",
+                this.av1FallbackCodec,
+                "av01.0.09M.08",
+                "av01.0.08M.08",
+                "av01.0.04M.08",
+              ].filter((c): c is string => Boolean(c));
+              const highEnough = ordered.filter((c) => (parseAv1CodecLevel(c) ?? 0) >= minLvl);
+              const lower = ordered.filter((c) => (parseAv1CodecLevel(c) ?? 0) < minLvl);
+              return Array.from(new Set([...highEnough, ...lower]));
+            })()
           : codecKind === "vp9"
           ? Array.from(
               new Set(
                 [
                   codec,
+                  pickVp9CodecForSize(w, h, null),
+                  "vp09.00.51.08",
+                  "vp09.00.50.08",
+                  "vp09.00.41.08",
                   this.vp9FallbackCodec,
                   "vp09.00.31.08",
                   "vp09.00.10.08",
@@ -3195,9 +3376,9 @@ export class HardwareH264StreamDecoder {
     let chunkBytes: Uint8Array = rawAnnexB;
     let isKey = headerKey;
     let targetCodec = pktIsAv1
-      ? this.av1FallbackCodec || "av01.0.08M.08"
+      ? pickAv1CodecForSize(w, h, this.av1FallbackCodec)
       : pktIsVp9
-      ? this.vp9FallbackCodec || "vp09.00.31.08"
+      ? pickVp9CodecForSize(w, h, this.vp9FallbackCodec)
       : pktIsHevc
       ? this.hevcFallbackCodec || "hvc1.1.6.L120.B0"
       : this.fallbackCodec;
@@ -3207,6 +3388,12 @@ export class HardwareH264StreamDecoder {
       // Raw AV1 OBU / VP9 frame payloads feed directly into WebCodecs without avcC/hvcC wrapping.
       chunkBytes = rawAnnexB;
       targetDesc = null;
+      if (pktIsAv1 && isKey) {
+        const parsedAv1 = parseAv1SequenceHeaderCodec(rawAnnexB);
+        if (parsedAv1) {
+          targetCodec = pickAv1CodecForSize(w, h, parsedAv1);
+        }
+      }
     } else if (pktIsHevc) {
       const parsed = parseAnnexBToHevc(rawAnnexB);
       const frameIsHevcKey = headerKey || parsed.hasIdr;

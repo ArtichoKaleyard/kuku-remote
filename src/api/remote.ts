@@ -14,6 +14,12 @@ import type {
   CloudAuthContextView,
   CloudFeedbackFollowUpRequest,
   CloudFeedbackFollowUpResponse,
+  CloudKeymapImportResponse,
+  CloudKeymapPlanDetail,
+  CloudKeymapPlanSummary,
+  CloudKeymapPlanUpsertRequest,
+  CloudKeymapShareRequest,
+  CloudKeymapShareResponse,
   CloudFeedbackLookupTicket,
   CloudFeedbackStatusItem,
   CloudFeedbackSubmitRequest,
@@ -677,6 +683,67 @@ export const remoteApi = {
       feedbackId,
       payload,
     });
+  },
+
+  listCloudOfficialKeymapPlans(
+    category?: string | null,
+    targetOs?: string | null,
+    query?: string | null
+  ): Promise<CloudKeymapPlanSummary[]> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.resolve([]);
+    }
+    return invoke<CloudKeymapPlanSummary[]>("list_cloud_official_keymap_plans", {
+      category: category ?? null,
+      targetOs: targetOs ?? null,
+      query: query ?? null,
+    });
+  },
+
+  listCloudUserKeymapPlans(): Promise<CloudKeymapPlanSummary[]> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.resolve([]);
+    }
+    return invoke<CloudKeymapPlanSummary[]>("list_cloud_user_keymap_plans");
+  },
+
+  getCloudKeymapPlanContent(planId: string): Promise<CloudKeymapPlanDetail> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
+    return invoke<CloudKeymapPlanDetail>("get_cloud_keymap_plan_content", { planId });
+  },
+
+  upsertCloudUserKeymapPlan(
+    payload: CloudKeymapPlanUpsertRequest
+  ): Promise<CloudKeymapPlanDetail> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
+    return invoke<CloudKeymapPlanDetail>("upsert_cloud_user_keymap_plan", { payload });
+  },
+
+  deleteCloudUserKeymapPlan(planId: string): Promise<void> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
+    return invoke<void>("delete_cloud_user_keymap_plan", { planId });
+  },
+
+  createCloudKeymapShareCode(
+    payload: CloudKeymapShareRequest
+  ): Promise<CloudKeymapShareResponse> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
+    return invoke<CloudKeymapShareResponse>("create_cloud_keymap_share_code", { payload });
+  },
+
+  importCloudKeymapShareCode(shareCode: string): Promise<CloudKeymapImportResponse> {
+    if (!CLOUD_COMPILED_IN) {
+      return Promise.reject(new Error(CLOUD_DISABLED_ERROR));
+    }
+    return invoke<CloudKeymapImportResponse>("import_cloud_keymap_share_code", { shareCode });
   },
 
   getDiagnosticLogSnapshot(
@@ -2843,6 +2910,25 @@ export const remoteApi = {
 
   setHostHybridGfxPolicy(allow: boolean): Promise<boolean> {
     return invoke<boolean>("set_host_hybrid_gfx_policy", { allow });
+  },
+
+  listHostVideoAdapters(): Promise<import("../types/remote").HostVideoAdapterInfo[]> {
+    return invoke<import("../types/remote").HostVideoAdapterInfo[]>("list_host_video_adapters");
+  },
+
+  getHostVideoEncoderPreference(): Promise<import("../types/remote").HostVideoEncoderPreference> {
+    return invoke<import("../types/remote").HostVideoEncoderPreference>(
+      "get_host_video_encoder_preference"
+    );
+  },
+
+  setHostVideoEncoderPreference(
+    pref: import("../types/remote").HostVideoEncoderPreference
+  ): Promise<import("../types/remote").HostVideoEncoderPreference> {
+    return invoke<import("../types/remote").HostVideoEncoderPreference>(
+      "set_host_video_encoder_preference",
+      { pref }
+    );
   },
 
   listRemoteDisplayModes(

@@ -11,7 +11,8 @@ pub(crate) mod ffmpeg_cli;
 pub(crate) mod lavc;
 pub(crate) mod lavc_abi;
 pub(crate) mod nvenc;
-pub(crate) mod nvenc_abi;
+#[cfg(not(target_env = "musl"))]
+pub(crate) use crate::nvenc_abi;
 pub(crate) mod vaapi;
 pub(crate) mod vaapi_abi;
 

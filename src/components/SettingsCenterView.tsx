@@ -95,6 +95,9 @@ import {
   type DynamicNetworkProfile,
   type EntitlementPolicy,
   type HostTotpStatusView,
+  type HostVideoAdapterInfo,
+  type HostVideoEncoderBackendPref,
+  type HostVideoEncoderPreference,
   type KeepAwakeStatus,
   type LinuxPreloginStatus,
   type LocalNetworkProfileOverride,
@@ -1656,6 +1659,58 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     !isNativeMobilePlatform &&
     (desktopPermissions?.platform === "linux" || flavorInfo?.os_platform === "linux");
   const isIosMobile = isNativeMobilePlatform && (flavorInfo?.os_platform === "ios" || isIosClient());
+
+  const [winEncoderPref, setWinEncoderPref] = useState<HostVideoEncoderPreference>({
+    backend: "auto",
+    adapter_key: null,
+    fallback_on_failure: true,
+  });
+  const [winVideoAdapters, setWinVideoAdapters] = useState<HostVideoAdapterInfo[]>([]);
+  const [winAdaptersLoading, setWinAdaptersLoading] = useState(false);
+  const [winEncoderSaving, setWinEncoderSaving] = useState(false);
+
+  const refreshWinVideoAdapters = useCallback(async () => {
+    if (!isWinDesktop || !agentHostStatus?.supported) return;
+    setWinAdaptersLoading(true);
+    try {
+      const [pref, adapters] = await Promise.all([
+        remoteApi.getHostVideoEncoderPreference(),
+        remoteApi.listHostVideoAdapters(),
+      ]);
+      if (pref) setWinEncoderPref(pref);
+      if (Array.isArray(adapters)) setWinVideoAdapters(adapters);
+    } catch {
+      // Ignore transient IPC errors on non-Windows or unsupported runtimes.
+    } finally {
+      setWinAdaptersLoading(false);
+    }
+  }, [agentHostStatus?.supported, isWinDesktop]);
+
+  useEffect(() => {
+    if (!isWinDesktop || !agentHostStatus?.supported) return;
+    void refreshWinVideoAdapters();
+  }, [agentHostStatus?.supported, isWinDesktop, refreshWinVideoAdapters]);
+
+  const updateWinEncoderPref = useCallback(
+    async (patch: Partial<HostVideoEncoderPreference>) => {
+      const next: HostVideoEncoderPreference = {
+        ...winEncoderPref,
+        ...patch,
+      };
+      setWinEncoderPref(next);
+      setWinEncoderSaving(true);
+      try {
+        const saved = await remoteApi.setHostVideoEncoderPreference(next);
+        setWinEncoderPref(saved);
+        props.onShowToast?.(t("stage.winEncoderSavedToast"));
+      } catch (err) {
+        props.onShowToast?.(localizeRemoteError(err, t));
+      } finally {
+        setWinEncoderSaving(false);
+      }
+    },
+    [props, t, winEncoderPref]
+  );
 
   const renderFilesystemScopePicker = () => {
     if (!agentHostStatus || !props.onUpdateTerminalAndMcpOptions) return null;
@@ -11384,6 +11439,149 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     }}
                   />
                 </label>
+              )}
+              {isWinDesktop && agentHostStatus?.supported && (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                    paddingTop: 12,
+                    borderTop: "1px solid var(--border-subtle)",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("stage.winEncoderSectionTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("stage.winEncoderSectionDesc")}
+                      </div>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={winAdaptersLoading}
+                      onClick={() => {
+                        triggerHapticSafe("light");
+                        void refreshWinVideoAdapters();
+                      }}
+                    >
+                      {winAdaptersLoading ? t("stage.winEncoderRefreshing") : t("stage.winEncoderRefreshBtn")}
+                    </Button>
+                  </div>
+
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {(
+                      [
+                        { id: "auto", label: t("stage.winEncoderBackendAuto") },
+                        { id: "nvenc", label: t("stage.winEncoderBackendNvenc") },
+                        { id: "mft", label: t("stage.winEncoderBackendMft") },
+                        { id: "software", label: t("stage.winEncoderBackendSoftware") },
+                      ] as Array<{ id: HostVideoEncoderBackendPref; label: string }>
+                    ).map((opt) => {
+                      const active = winEncoderPref.backend === opt.id;
+                      return (
+                        <Button
+                          key={opt.id}
+                          type="button"
+                          size="sm"
+                          variant={active ? "default" : "outline"}
+                          disabled={winEncoderSaving}
+                          onClick={() => {
+                            triggerHapticSafe("light");
+                            void updateWinEncoderPref({ backend: opt.id });
+                          }}
+                        >
+                          {opt.label}
+                        </Button>
+                      );
+                    })}
+                  </div>
+
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <label
+                      htmlFor="kuku-win-encoder-adapter-select"
+                      style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-muted)" }}
+                    >
+                      {t("stage.winEncoderAdapterLabel")}
+                    </label>
+                    <select
+                      id="kuku-win-encoder-adapter-select"
+                      value={winEncoderPref.adapter_key ?? ""}
+                      disabled={winEncoderSaving || winEncoderPref.backend === "software"}
+                      onChange={(e) => {
+                        const raw = e.target.value.trim();
+                        void updateWinEncoderPref({ adapter_key: raw || null });
+                      }}
+                      style={{
+                        width: "100%",
+                        minHeight: 34,
+                        borderRadius: 8,
+                        border: "1px solid var(--border-subtle)",
+                        background: "var(--bg-elevated, var(--background))",
+                        color: "var(--text-strong, var(--foreground))",
+                        padding: "0 10px",
+                        fontSize: 12,
+                      }}
+                    >
+                      <option value="">{t("stage.winEncoderAdapterAuto")}</option>
+                      {winVideoAdapters.map((ad) => {
+                        const vramLabel =
+                          ad.dedicated_vram_mb >= 1024
+                            ? `${(ad.dedicated_vram_mb / 1024).toFixed(ad.dedicated_vram_mb % 1024 === 0 ? 0 : 1)} GB`
+                            : `${ad.dedicated_vram_mb} MB`;
+                        const dispLabel = ad.has_display_output
+                          ? t("stage.winEncoderDisplayAttached")
+                          : t("stage.winEncoderHeadless");
+                        const caps: string[] = [];
+                        if (ad.nvenc_codecs.length > 0) {
+                          caps.push(`NVENC: ${ad.nvenc_codecs.map((c) => c.toUpperCase()).join("/")}`);
+                        }
+                        if (ad.mft_codecs.length > 0) {
+                          caps.push(`MFT: ${ad.mft_codecs.map((c) => c.toUpperCase()).join("/")}`);
+                        }
+                        const activeSuffix = ad.active_now ? ` · ${t("stage.winEncoderActiveBadge")}` : "";
+                        return (
+                          <option key={ad.adapter_key} value={ad.adapter_key}>
+                            {ad.friendly_name} ({vramLabel} · {dispLabel}
+                            {caps.length > 0 ? ` · ${caps.join(" / ")}` : ""})
+                            {activeSuffix}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12, fontWeight: 600 }}>
+                        {t("stage.winEncoderFallbackTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("stage.winEncoderFallbackDesc")}
+                      </div>
+                    </div>
+                    <Switch
+                      checked={winEncoderPref.fallback_on_failure}
+                      disabled={winEncoderSaving}
+                      onCheckedChange={(checked) => {
+                        triggerHapticSafe("light");
+                        void updateWinEncoderPref({ fallback_on_failure: checked });
+                      }}
+                    />
+                  </label>
+                </div>
               )}
             </Card>
 

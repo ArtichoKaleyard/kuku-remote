@@ -5549,6 +5549,28 @@ pub fn set_host_hybrid_gfx_policy(allow: bool, state: State<'_, RemoteAppState>)
     kuku_remote_backend::ops::set_host_hybrid_gfx_policy(allow, &state)
 }
 
+#[tauri::command]
+pub async fn list_host_video_adapters() -> Vec<kuku_remote::win_enc::HostVideoAdapterInfo> {
+    tokio::task::spawn_blocking(kuku_remote_backend::ops::list_host_video_adapters)
+        .await
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+pub fn get_host_video_encoder_preference(
+    state: State<'_, RemoteAppState>,
+) -> kuku_remote::win_enc::HostVideoEncoderPreference {
+    kuku_remote_backend::ops::get_host_video_encoder_preference(&state)
+}
+
+#[tauri::command]
+pub fn set_host_video_encoder_preference(
+    pref: kuku_remote::win_enc::HostVideoEncoderPreference,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote::win_enc::HostVideoEncoderPreference, String> {
+    kuku_remote_backend::ops::set_host_video_encoder_preference(pref, &state)
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RemoteDisplayModesView {
     pub target_id: String,

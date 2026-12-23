@@ -173,6 +173,122 @@ pub(crate) fn win_mft_trailing_slice_coalesce_budget_us(
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn win_mft_is_vendor_mismatch_global_fallback(
+    mft_name: &str,
+    adapter_name: &str,
+) -> bool {
+    let mft = mft_name.to_ascii_lowercase();
+    let ad = adapter_name.to_ascii_lowercase();
+    let mft_nv = mft.contains("nvidia") || mft.contains("nvenc");
+    let mft_amd = mft.contains("amd") || mft.contains("amf");
+    let mft_intel = mft.contains("intel") || mft.contains("quick sync") || mft.contains("qsv");
+    let ad_nv = ad.contains("nvidia");
+    let ad_amd = ad.contains("amd") || ad.contains("radeon");
+    let ad_intel = ad.contains("intel");
+    (mft_nv && (ad_intel || ad_amd))
+        || (mft_amd && (ad_intel || ad_nv))
+        || (mft_intel && (ad_nv || ad_amd))
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn win_mft_expected_vendor_id(mft_name: &str) -> Option<u32> {
+    let mft = mft_name.to_ascii_lowercase();
+    if mft.contains("nvidia") || mft.contains("nvenc") {
+        Some(0x10DE)
+    } else if mft.contains("intel") || mft.contains("quick sync") || mft.contains("qsv") {
+        Some(0x8086)
+    } else if mft.contains("amd") || mft.contains("amf") {
+        Some(0x1002)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn win_mft_resolve_effective_adapter_luid(
+    mft_name: &str,
+    raw_luid: Option<u64>,
+    loop_luid: Option<u64>,
+    adapter_meta: &[(u64, bool, u32, String)],
+) -> Option<u64> {
+    let mft_vid = win_mft_expected_vendor_id(mft_name);
+    let find_matching_vendor_adapter = || -> Option<u64> {
+        let target_vid = mft_vid?;
+        adapter_meta
+            .iter()
+            .find(|(_, has_disp, vid, _)| *vid == target_vid && *has_disp)
+            .or_else(|| adapter_meta.iter().find(|(_, _, vid, _)| *vid == target_vid))
+            .map(|(luid, _, _, _)| *luid)
+    };
+    let candidate = raw_luid.or(loop_luid);
+    match candidate {
+        Some(c_luid) => {
+            if let Some((_, _, ad_vid, ad_name)) =
+                adapter_meta.iter().find(|(al, _, _, _)| *al == c_luid)
+            {
+                let name_mismatch = win_mft_is_vendor_mismatch_global_fallback(mft_name, ad_name);
+                let vid_mismatch = mft_vid.is_some() && *ad_vid != 0 && mft_vid != Some(*ad_vid);
+                if name_mismatch || vid_mismatch {
+                    return find_matching_vendor_adapter();
+                }
+            }
+            Some(c_luid)
+        }
+        None => find_matching_vendor_adapter(),
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn win_mft_is_legacy_intel_non_mod16(
+    adapter_name: &str,
+    mft_name: &str,
+    width: u32,
+    height: u32,
+) -> bool {
+    if (width & 15) == 0 && (height & 15) == 0 {
+        return false;
+    }
+    let ad = adapter_name.to_ascii_lowercase();
+    let mft = mft_name.to_ascii_lowercase();
+    if !(ad.contains("intel") || mft.contains("intel") || mft.contains("quick sync")) {
+        return false;
+    }
+    const LEGACY_MODELS: &[&str] = &[
+        "hd graphics 4000",
+        "hd graphics 4200",
+        "hd graphics 4400",
+        "hd graphics 4600",
+        "hd graphics 5000",
+        "hd graphics 5100",
+        "hd graphics 5200",
+        "hd graphics 5300",
+        "hd graphics 5500",
+        "hd graphics 5600",
+        "hd graphics 6000",
+        "iris(tm) graphics 5100",
+        "iris(tm) graphics 5200",
+        "iris(tm) graphics 6100",
+        "iris(tm) pro graphics 5200",
+        "iris(tm) pro graphics 6200",
+    ];
+    LEGACY_MODELS.iter().any(|model| ad.contains(model))
+}
+
+/// Records an external host-level hardware encoder stall (e.g., `shared encode worker` 0-output
+/// timeout) so the next Windows MFT init immediately enters HW cooldown and switches to CPU MFT
+/// instead of re-selecting the wedged driver from `mft_winner_cache`.
+pub fn record_external_hw_encoder_stall() -> Option<u64> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(win_mf::record_win_async_mft_stall_and_clear_winner_cache())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) fn effective_win_hw_qp_max_for_step(
     raw_qmax: u32,
     auto_qmax: u32,
@@ -2309,15 +2425,73 @@ pub(crate) fn av1_has_seq_header_obu(raw: &[u8]) -> bool {
 }
 
 #[cfg(any(target_os = "windows", test))]
+pub(crate) fn extract_av1_seq_header_obu(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let start = pos;
+        let header = raw[pos];
+        let obu_type = (header >> 3) & 0x0f;
+        let has_extension = (header & 0x04) != 0;
+        let has_size_field = (header & 0x02) != 0;
+        pos += 1;
+        if has_extension {
+            if pos >= raw.len() {
+                break;
+            }
+            pos += 1;
+        }
+        if !has_size_field {
+            break;
+        }
+        let mut size: u64 = 0;
+        let mut shift = 0u32;
+        let mut ok = false;
+        while pos < raw.len() && shift < 56 {
+            let b = raw[pos];
+            pos += 1;
+            size |= u64::from(b & 0x7f) << shift;
+            if (b & 0x80) == 0 {
+                ok = true;
+                break;
+            }
+            shift += 7;
+        }
+        if !ok {
+            break;
+        }
+        let Ok(step) = usize::try_from(size) else {
+            break;
+        };
+        let Some(next) = pos.checked_add(step) else {
+            break;
+        };
+        if next > raw.len() {
+            break;
+        }
+        if obu_type == 1 && step > 0 {
+            return Some(raw[start..next].to_vec());
+        }
+        pos = next;
+    }
+    None
+}
+
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn normalize_mf_av1_with_clean_point(
     raw: &[u8],
-    cached_seq_header: &[u8],
+    cached_seq_header: &mut Vec<u8>,
     clean_pt: bool,
 ) -> Option<(Vec<u8>, bool)> {
     if raw.is_empty() {
         return None;
     }
     let has_seq = av1_has_seq_header_obu(raw);
+    if has_seq
+        && let Some(extracted) = extract_av1_seq_header_obu(raw)
+        && !extracted.is_empty()
+    {
+        *cached_seq_header = extracted;
+    }
     let is_kf = clean_pt || has_seq;
     if is_kf && !has_seq && !cached_seq_header.is_empty() {
         let mut out = Vec::with_capacity(cached_seq_header.len() + raw.len());
@@ -3922,6 +4096,14 @@ mod win_mf {
         cooldown_ms
     }
 
+    pub(super) fn record_win_async_mft_stall_and_clear_winner_cache() -> u64 {
+        let cooldown_ms = record_win_async_mft_stall();
+        if let Ok(mut cache) = mft_winner_cache().write() {
+            cache.clear();
+        }
+        cooldown_ms
+    }
+
     fn reset_win_async_mft_strikes_if_needed() {
         if WIN_ASYNC_MFT_STRIKES.load(std::sync::atomic::Ordering::Relaxed) > 0 {
             WIN_ASYNC_MFT_STRIKES.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -3991,7 +4173,7 @@ mod win_mf {
         mft_name: String,
     }
 
-    pub struct VideoToolboxH264Encoder {
+    struct WinMfEncoder {
         transform: IMFTransform,
         activate: Option<IMFActivate>,
         codec_api: Option<ICodecAPI>,
@@ -4026,6 +4208,7 @@ mod win_mf {
         saw_multi_slice_au: bool,
         need_input_credits: u32,
         pending_have_output_credits: u32,
+        pending_async_me_error: bool,
         async_empty_streak: u32,
         sync_empty_streak: u32,
         has_emitted_any_frame: bool,
@@ -4051,9 +4234,9 @@ mod win_mf {
 
     // SAFETY: Exclusively owned and accessed behind `&mut self` on `spawn_blocking` worker threads
     // (MTA COM initialized on every entry).
-    unsafe impl Send for VideoToolboxH264Encoder {}
+    unsafe impl Send for WinMfEncoder {}
 
-    impl Drop for VideoToolboxH264Encoder {
+    impl Drop for WinMfEncoder {
         fn drop(&mut self) {
             unsafe {
                 self.shutdown_mft_resources();
@@ -4067,7 +4250,8 @@ mod win_mf {
         Nv12 { nv12: &'a [u8], src_w: u32, src_h: u32 },
     }
 
-    impl VideoToolboxH264Encoder {
+    #[allow(dead_code)]
+    impl WinMfEncoder {
         /// Deterministically flushes and shuts down the underlying hardware/sync MFT session
         /// (`IMFShutdown::Shutdown` + `IMFActivate::ShutdownObject`) BEFORE releasing or replacing
         /// `*self` so GPU VRAM surfaces and NVENC/AMF/QSV hardware encoder slots never leak across
@@ -4132,6 +4316,7 @@ mod win_mf {
                 self.pending_outputs.clear();
                 self.staging_incomplete_au = None;
                 self.pending_have_output_credits = 0;
+                self.pending_async_me_error = false;
                 self.input_ring.clear();
                 self.strided_nv12_scratch.clear();
                 self.reusable_out_sample = None;
@@ -5009,61 +5194,98 @@ mod win_mf {
                                     windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager,
                                     windows::Win32::Graphics::Direct3D11::ID3D11Device,
                                 )> = None;
-                                let init_res = match init_mft(&mft, is_async, is_sw_cpu, cw, ch) {
-                                    Ok(cfg) => Ok(cfg),
-                                    Err(first_err) if is_async => {
-                                        // Dual-GPU Optimus / AMD Advantage / VDD laptops often require an
-                                        // `IMFDXGIDeviceManager` bound to the MFT's target `IDXGIAdapter`
-                                        // (`MFT_ENUM_ADAPTER_LUID`) before `SetOutputType` succeeds.
-                                        if let Some((mgr, dev)) =
-                                            Self::try_bind_mft_dxgi_manager_with_luid(
-                                                &act,
-                                                &mft,
-                                                adapter_luid,
-                                            )
-                                        {
-                                            bound_dxgi = Some((mgr, dev));
-                                            init_mft(&mft, is_async, is_sw_cpu, cw, ch)
-                                        } else {
-                                            Err(first_err)
-                                        }
+                                let init_res = if is_async
+                                    && !is_sw_cpu
+                                    && !has_display_output
+                                    && adapter_luid.is_some()
+                                {
+                                    // Headless secondary GPU (e.g. Intel UHD 630 while Tesla P4
+                                    // drives VDD): proactively bind a matching-vendor D3D11
+                                    // device manager before `init_mft` so the driver does not
+                                    // implicitly attach to adapter 0. Unbind & retry cleanly if
+                                    // the driver rejects `MFT_MESSAGE_SET_D3D_MANAGER`.
+                                    if let Some((mgr, dev)) =
+                                        Self::try_bind_mft_dxgi_manager_with_luid(
+                                            &act,
+                                            &mft,
+                                            adapter_luid,
+                                            &mft_name,
+                                        )
+                                    {
+                                        bound_dxgi = Some((mgr, dev));
                                     }
-                                    Err(first_err) if is_sw_cpu && (cw > 1280 || ch > 720) => {
-                                        let mut retry_res = Err(first_err);
-                                        if allow_original_sw && (cw > 1920 || ch > 1080) {
-                                            let (cw1080, ch1080) =
-                                                Self::clamp_cpu_mft_dims(orig_even_w, orig_even_h);
-                                            if (cw1080, ch1080) != (cw, ch) {
-                                                match init_mft(&mft, false, true, cw1080, ch1080) {
-                                                    Ok(cfg) => {
-                                                        cw = cw1080;
-                                                        ch = ch1080;
-                                                        retry_res = Ok(cfg);
-                                                    }
-                                                    Err(e1080) => retry_res = Err(e1080),
-                                                }
+                                    match init_mft(&mft, is_async, is_sw_cpu, cw, ch) {
+                                        Ok(cfg) => Ok(cfg),
+                                        Err(bound_err) => {
+                                            if bound_dxgi.take().is_some() {
+                                                let _ = mft.ProcessMessage(
+                                                    windows::Win32::Media::MediaFoundation::MFT_MESSAGE_SET_D3D_MANAGER,
+                                                    0,
+                                                );
+                                                init_mft(&mft, is_async, is_sw_cpu, cw, ch)
+                                            } else {
+                                                Err(bound_err)
                                             }
                                         }
-                                        if retry_res.is_err() {
-                                            let (cw720, ch720) = Self::clamp_cpu_mft_720p_dims(
-                                                orig_even_w,
-                                                orig_even_h,
-                                            );
-                                            if (cw720, ch720) != (cw, ch) {
-                                                match init_mft(&mft, false, true, cw720, ch720) {
-                                                    Ok(cfg) => {
-                                                        cw = cw720;
-                                                        ch = ch720;
-                                                        cand_cpu_720p_cap = true;
-                                                        retry_res = Ok(cfg);
-                                                    }
-                                                    Err(e720) => retry_res = Err(e720),
-                                                }
+                                    }
+                                } else {
+                                    match init_mft(&mft, is_async, is_sw_cpu, cw, ch) {
+                                        Ok(cfg) => Ok(cfg),
+                                        Err(first_err) if is_async => {
+                                            // Dual-GPU Optimus / AMD Advantage / VDD laptops often require an
+                                            // `IMFDXGIDeviceManager` bound to the MFT's target `IDXGIAdapter`
+                                            // (`MFT_ENUM_ADAPTER_LUID`) before `SetOutputType` succeeds.
+                                            if let Some((mgr, dev)) =
+                                                Self::try_bind_mft_dxgi_manager_with_luid(
+                                                    &act,
+                                                    &mft,
+                                                    adapter_luid,
+                                                    &mft_name,
+                                                )
+                                            {
+                                                bound_dxgi = Some((mgr, dev));
+                                                init_mft(&mft, is_async, is_sw_cpu, cw, ch)
+                                            } else {
+                                                Err(first_err)
                                             }
                                         }
-                                        retry_res
+                                        Err(first_err) if is_sw_cpu && (cw > 1280 || ch > 720) => {
+                                            let mut retry_res = Err(first_err);
+                                            if allow_original_sw && (cw > 1920 || ch > 1080) {
+                                                let (cw1080, ch1080) =
+                                                    Self::clamp_cpu_mft_dims(orig_even_w, orig_even_h);
+                                                if (cw1080, ch1080) != (cw, ch) {
+                                                    match init_mft(&mft, false, true, cw1080, ch1080) {
+                                                        Ok(cfg) => {
+                                                            cw = cw1080;
+                                                            ch = ch1080;
+                                                            retry_res = Ok(cfg);
+                                                        }
+                                                        Err(e1080) => retry_res = Err(e1080),
+                                                    }
+                                                }
+                                            }
+                                            if retry_res.is_err() {
+                                                let (cw720, ch720) = Self::clamp_cpu_mft_720p_dims(
+                                                    orig_even_w,
+                                                    orig_even_h,
+                                                );
+                                                if (cw720, ch720) != (cw, ch) {
+                                                    match init_mft(&mft, false, true, cw720, ch720) {
+                                                        Ok(cfg) => {
+                                                            cw = cw720;
+                                                            ch = ch720;
+                                                            cand_cpu_720p_cap = true;
+                                                            retry_res = Ok(cfg);
+                                                        }
+                                                        Err(e720) => retry_res = Err(e720),
+                                                    }
+                                                }
+                                            }
+                                            retry_res
+                                        }
+                                        Err(e) => Err(e),
                                     }
-                                    Err(e) => Err(e),
                                 };
                                 match init_res {
                                     Ok(cfg) => {
@@ -5321,7 +5543,10 @@ mod win_mf {
                                             break;
                                         }
                                         let et = ev.GetType().unwrap_or(0);
-                                        if ev_tx.send(et).is_err() {
+                                        let is_err = et
+                                            == windows::Win32::Media::MediaFoundation::MEError.0
+                                                as u32;
+                                        if ev_tx.send(et).is_err() || is_err {
                                             break;
                                         }
                                     }
@@ -5389,13 +5614,33 @@ mod win_mf {
                     Ok(unsafe { IMFMediaBuffer::from_raw(raw_ptr) })
                 }
 
+                let force_1d_aligned_input = super::win_mft_is_legacy_intel_non_mod16(
+                    &adapter_name,
+                    &mft_name,
+                    even_w,
+                    even_h,
+                );
+                if force_1d_aligned_input {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "video.encoder",
+                        &format!(
+                            "legacy Intel iGPU non-mod-16 ({even_w}x{even_h}) detected on \"{adapter_name}\"; using 1D aligned input buffer"
+                        ),
+                    );
+                }
+
                 let make_in_pair = |record_layout: &mut Option<(bool, i32)>| -> Result<(IMFSample, IMFMediaBuffer), String> {
-                    let b = match try_mf_create_2d_media_buffer(
-                        even_w,
-                        even_h,
-                        MFVideoFormat_NV12.data1,
-                        false,
-                    ) {
+                    let b = match if force_1d_aligned_input {
+                        Err(windows::core::Error::from_hresult(windows::core::HRESULT(-2147467263_i32)))
+                    } else {
+                        try_mf_create_2d_media_buffer(
+                            even_w,
+                            even_h,
+                            MFVideoFormat_NV12.data1,
+                            false,
+                        )
+                    } {
                         Ok(buf2d_media) => {
                             let mut locked_pitch = even_w as i32;
                             if let Ok(b2d) = buf2d_media.cast::<IMF2DBuffer>() {
@@ -5538,6 +5783,7 @@ mod win_mf {
                     saw_multi_slice_au: false,
                     need_input_credits: 0,
                     pending_have_output_credits: 0,
+                    pending_async_me_error: false,
                     async_empty_streak: 0,
                     sync_empty_streak: 0,
                     has_emitted_any_frame: false,
@@ -5571,6 +5817,7 @@ mod win_mf {
             act: &IMFActivate,
             mft: &IMFTransform,
             known_luid: Option<u64>,
+            mft_name: &str,
         ) -> Option<(
             windows::Win32::Media::MediaFoundation::IMFDXGIDeviceManager,
             windows::Win32::Graphics::Direct3D11::ID3D11Device,
@@ -5584,27 +5831,75 @@ mod win_mf {
                 D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, ID3D11Device,
                 ID3D11Multithread,
             };
-            use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1};
+            use windows::Win32::Graphics::Dxgi::{
+                CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter, IDXGIFactory1,
+            };
             use windows::Win32::Media::MediaFoundation::{
                 MFCreateDXGIDeviceManager, MFT_ENUM_ADAPTER_LUID, MFT_MESSAGE_SET_D3D_MANAGER,
             };
 
             unsafe {
-                let target_luid = known_luid.or_else(|| act.GetUINT64(&MFT_ENUM_ADAPTER_LUID).ok());
+                let expected_vid = super::win_mft_expected_vendor_id(mft_name);
+                let target_luid = if expected_vid.is_some() {
+                    known_luid
+                } else {
+                    known_luid.or_else(|| act.GetUINT64(&MFT_ENUM_ADAPTER_LUID).ok())
+                };
                 let mut matched_adapter: Option<IDXGIAdapter> = None;
-                if let (Some(luid_u64), Ok(factory)) = (target_luid, CreateDXGIFactory1::<IDXGIFactory1>()) {
-                    let low = (luid_u64 & 0xFFFF_FFFF) as u32;
-                    let high = (luid_u64 >> 32) as i32;
+                let mut vendor_fallback_adapter: Option<(bool, IDXGIAdapter)> = None;
+                if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
                     let mut idx = 0u32;
                     while let Ok(ad1) = factory.EnumAdapters1(idx) {
                         idx += 1;
-                        if let Ok(desc) = ad1.GetDesc1()
-                            && desc.AdapterLuid.LowPart == low
-                            && desc.AdapterLuid.HighPart == high
-                        {
-                            matched_adapter = ad1.cast::<IDXGIAdapter>().ok();
-                            break;
+                        let Ok(desc) = ad1.GetDesc1() else {
+                            continue;
+                        };
+                        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                            continue;
                         }
+                        let end_pos = desc
+                            .Description
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(desc.Description.len());
+                        let ad_name =
+                            String::from_utf16_lossy(&desc.Description[..end_pos]).trim().to_owned();
+                        let name_mismatch =
+                            super::win_mft_is_vendor_mismatch_global_fallback(mft_name, &ad_name);
+                        let vid_mismatch = expected_vid.is_some()
+                            && desc.VendorId != 0
+                            && expected_vid != Some(desc.VendorId);
+                        if let Some(luid_u64) = target_luid {
+                            let low = (luid_u64 & 0xFFFF_FFFF) as u32;
+                            let high = (luid_u64 >> 32) as i32;
+                            if desc.AdapterLuid.LowPart == low
+                                && desc.AdapterLuid.HighPart == high
+                                && !name_mismatch
+                                && !vid_mismatch
+                            {
+                                matched_adapter = ad1.cast::<IDXGIAdapter>().ok();
+                                break;
+                            }
+                        }
+                        if expected_vid == Some(desc.VendorId) && !name_mismatch {
+                            let has_disp = ad1.EnumOutputs(0).is_ok();
+                            let should_replace = match &vendor_fallback_adapter {
+                                None => true,
+                                Some((prev_disp, _)) => has_disp && !*prev_disp,
+                            };
+                            if should_replace && let Ok(ad) = ad1.cast::<IDXGIAdapter>() {
+                                vendor_fallback_adapter = Some((has_disp, ad));
+                            }
+                        }
+                    }
+                }
+                if matched_adapter.is_none() && expected_vid.is_some() {
+                    if let Some((_, ad)) = vendor_fallback_adapter {
+                        matched_adapter = Some(ad);
+                    } else {
+                        // Never fall through to `D3D_DRIVER_TYPE_HARDWARE` (DXGI adapter 0) when
+                        // the MFT requires a specific GPU vendor that was not matched.
+                        return None;
                     }
                 }
                 let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
@@ -5872,13 +6167,19 @@ mod win_mf {
                     for item in slice.iter_mut() {
                         if let Some(act) = item.take() {
                             let clsid = act.GetGUID(&MFT_TRANSFORM_CLSID_Attribute).ok();
-                            let eff_luid = act.GetUINT64(&MFT_ENUM_ADAPTER_LUID).ok().or(adapter_luid);
+                            let mft_name = Self::read_activate_friendly_name(&act);
+                            let raw_luid = act.GetUINT64(&MFT_ENUM_ADAPTER_LUID).ok();
+                            let eff_luid = super::win_mft_resolve_effective_adapter_luid(
+                                &mft_name,
+                                raw_luid,
+                                adapter_luid,
+                                &adapter_meta,
+                            );
                             if seen.contains(&(clsid, eff_luid)) {
                                 let _ = act.ShutdownObject();
                                 continue;
                             }
                             seen.push((clsid, eff_luid));
-                            let mft_name = Self::read_activate_friendly_name(&act);
                             let (has_display_output, vendor_id, adapter_name) = eff_luid
                                 .and_then(|l| {
                                     adapter_meta
@@ -5959,19 +6260,36 @@ mod win_mf {
                 // Prioritize (before calling `ActivateObject` lazily):
                 // 0) Cached winning hardware MFT (`clsid`/`name` + `adapter_luid`) for this codec
                 // 1) Hardware MFTs ahead of Software CPU fallback
-                // 2) Display-attached GPUs (`has_display_output == true`, e.g. `Intel UHD 630`
+                // 2) User-pinned adapter (`HostVideoEncoderPreference.adapter_key` / env override)
+                // 3) Display-attached GPUs (`has_display_output == true`, e.g. `Intel UHD 630`
                 //    driving `display-0`) ahead of headless secondary OEM cards (e.g. `Radeon 520`)
-                // 3) Modern NVENC (`0x10DE`) / Intel QuickSync (`0x8086`) / AMD (`0x1002`)
+                // 4) Modern NVENC (`0x10DE`) / Intel QuickSync (`0x8086`) / AMD (`0x1002`)
                 let cached_winner = mft_winner_cache()
                     .read()
                     .ok()
                     .and_then(|g| g.get(&(target_codec as u8)).cloned());
+                let pref_luid = {
+                    let pref = crate::win_enc::active_win_encoder_preference();
+                    if pref.adapter_key.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                        let hw_ads = crate::win_enc::dxgi_adapters::enumerate_hardware_adapters();
+                        crate::win_enc::resolve_preferred_adapter_luid(
+                            &hw_ads,
+                            pref.adapter_key.as_deref(),
+                        )
+                    } else {
+                        None
+                    }
+                };
                 candidates.sort_by_key(|c| {
                     let is_cached_winner = cached_winner.as_ref().is_some_and(|w| {
                         w.adapter_luid == c.adapter_luid
                             && w.key == mft_candidate_cache_key(c.clsid, &c.mft_name)
                     });
                     let cache_rank = u8::from(!is_cached_winner);
+                    let pref_rank = match pref_luid {
+                        Some(target) => u8::from(c.adapter_luid != Some(target)),
+                        None => 0u8,
+                    };
                     let display_rank = u8::from(!c.has_display_output);
                     let vendor_rank = match c.vendor_id {
                         0x10DE => 0u8,
@@ -5979,7 +6297,7 @@ mod win_mf {
                         0x1002 => 2u8,
                         _ => 3u8,
                     };
-                    (cache_rank, c.is_sw_cpu, display_rank, vendor_rank)
+                    (cache_rank, c.is_sw_cpu, pref_rank, display_rank, vendor_rank)
                 });
                 if candidates.is_empty() {
                     Err("No matching MFT candidates enumerated".into())
@@ -5997,11 +6315,20 @@ mod win_mf {
             self.bitrate_bps
         }
 
+        pub fn fps(&self) -> u32 {
+            self.fps
+        }
+
+        pub fn explicit_qp_u8(&self) -> Option<(u8, u8)> {
+            self.explicit_qp_bounds
+                .map(|(lo, hi)| (lo.min(51) as u8, hi.min(51) as u8))
+        }
+
         pub const fn supports_hevc() -> bool {
             false
         }
 
-        pub fn probe_supported_wire_codecs() -> Vec<kuku_proto::VideoFrameCodec> {
+        pub fn probe_mft_supported_wire_codecs() -> Vec<kuku_proto::VideoFrameCodec> {
             static PROBE_CACHE: std::sync::OnceLock<Vec<kuku_proto::VideoFrameCodec>> =
                 std::sync::OnceLock::new();
             PROBE_CACHE
@@ -6504,6 +6831,7 @@ mod win_mf {
         ) -> Result<(), String> {
             let incomplete = (dw_status & MFT_OUTPUT_STATUS_INCOMPLETE_FLAG) != 0;
             unsafe {
+                let buf_count = out_sample.GetBufferCount().unwrap_or(0);
                 let clean_pt = out_sample
                     .GetUINT32(&MFSampleExtension_CleanPoint)
                     .unwrap_or(0)
@@ -6561,7 +6889,7 @@ mod win_mf {
                         kuku_proto::VideoFrameCodec::Av1 => {
                             super::normalize_mf_av1_with_clean_point(
                                 &merged_bytes,
-                                &self.cached_seq_header,
+                                &mut self.cached_seq_header,
                                 merged_kf,
                             )
                         }
@@ -6594,10 +6922,15 @@ mod win_mf {
                 {
                     if !self.saw_multi_slice_au {
                         self.saw_multi_slice_au = true;
-                        kuku_proto::record_diag_verbose(
-                            "video.encoder",
-                            "detected multi-slice H.264 MFT output; enabling sub-frame slice coalescing",
-                        );
+                        let st_len = self
+                            .staging_incomplete_au
+                            .as_ref()
+                            .map_or(0, |(b, _, _)| b.len());
+                        record_mft_warn_once(&format!(
+                            "detected multi-slice H.264 MFT output dw_status={dw_status:#x} incomplete={incomplete} raw_bytes={} buf_count={buf_count} pts={sample_pts:?} clean_pt={clean_pt} pending_len={} staging_len={st_len}",
+                            raw_bytes.len(),
+                            self.pending_outputs.len()
+                        ));
                     }
                     if let Some((mut st_au, mut st_kf, st_pts)) = self.staging_incomplete_au.take() {
                         let _ = super::append_h264_continuation_slices_annex_b(&mut st_au, &raw_bytes);
@@ -6618,14 +6951,28 @@ mod win_mf {
                         // Head slice was already popped before multi-slice mode was observed;
                         // never forward an orphan `first_mb_in_slice > 0` chunk to WebCodecs,
                         // and force an immediate clean IDR on the next frame.
+                        record_mft_warn_once(&format!(
+                            "dropped orphan H.264 continuation slice raw_bytes={} buf_count={buf_count} dw_status={dw_status:#x} pts={sample_pts:?} clean_pt={clean_pt} saw_multi={}",
+                            raw_bytes.len(),
+                            self.saw_multi_slice_au
+                        ));
                         self.pending_force_idr = true;
                         self.awaiting_forced_kf_output = true;
                     }
                     return Ok(());
                 }
 
-                if let Some((st_au, st_kf, _)) = self.staging_incomplete_au.take() {
-                    self.push_encoded_unit(st_au, st_kf);
+                if let Some((st_au, st_kf, st_pts)) = self.staging_incomplete_au.take() {
+                    // Never forward a truncated incomplete access unit when the next Slice 0
+                    // arrives; drop it and force a clean IDR so decoders do not conceal the
+                    // lower frame into 16x16 macroblock mosaic.
+                    record_mft_warn_once(&format!(
+                        "dropped truncated staging_incomplete_au st_bytes={} st_kf={st_kf} st_pts={st_pts:?} new_bytes={} new_pts={sample_pts:?} dw_status={dw_status:#x} buf_count={buf_count}",
+                        st_au.len(),
+                        raw_bytes.len()
+                    ));
+                    self.pending_force_idr = true;
+                    self.awaiting_forced_kf_output = true;
                 }
 
                 if let Some((annex_b, is_kf)) = super::normalize_mf_h264_annex_b_with_clean_point(
@@ -6693,6 +7040,53 @@ mod win_mf {
             )
         }
 
+        fn handle_async_event_type(
+            &mut self,
+            et: u32,
+            have_output_count: &mut u32,
+        ) -> Result<(), String> {
+            use windows::Win32::Media::MediaFoundation::{
+                MEError, METransformHaveOutput, METransformNeedInput,
+            };
+            if et == METransformNeedInput.0 as u32 {
+                self.need_input_credits = self.need_input_credits.saturating_add(1);
+            } else if et == METransformHaveOutput.0 as u32 {
+                *have_output_count = have_output_count.saturating_add(1);
+            } else if et == MEError.0 as u32 {
+                self.pending_async_me_error = true;
+                let cooldown_ms = record_win_async_mft_stall_and_clear_winner_cache();
+                record_mft_warn_once(&format!(
+                    "Windows Async HW MFT emitted MEError; cooling down for {}s before retrying HW encoder",
+                    cooldown_ms / 1000
+                ));
+                return Err("Async MFT emitted MEError".into());
+            }
+            Ok(())
+        }
+
+        fn drain_ready_async_events(
+            &mut self,
+            have_output_count: &mut u32,
+            max_events: usize,
+        ) -> Result<(), String> {
+            let mut batch = [0u32; 32];
+            let cap = max_events.min(batch.len());
+            let mut count = 0usize;
+            if let Some(ref rx) = self.async_event_rx {
+                while count < cap {
+                    let Ok(et) = rx.try_recv() else {
+                        break;
+                    };
+                    batch[count] = et;
+                    count += 1;
+                }
+            }
+            for &et in &batch[..count] {
+                self.handle_async_event_type(et, have_output_count)?;
+            }
+            Ok(())
+        }
+
         unsafe fn coalesce_async_trailing_slices(
             &mut self,
             idle_gap_us: u64,
@@ -6701,9 +7095,6 @@ mod win_mf {
             if !self.is_async_mft || idle_gap_us == 0 || max_total_us == 0 {
                 return Ok(());
             }
-            use windows::Win32::Media::MediaFoundation::{
-                METransformHaveOutput, METransformNeedInput,
-            };
             let now = std::time::Instant::now();
             let total_deadline = now + std::time::Duration::from_micros(max_total_us);
             let mut idle_deadline =
@@ -6721,10 +7112,9 @@ mod win_mf {
                 else {
                     break;
                 };
-                if et == METransformNeedInput.0 as u32 {
-                    self.need_input_credits = self.need_input_credits.saturating_add(1);
-                } else if et == METransformHaveOutput.0 as u32 {
-                    have_output_count = have_output_count.saturating_add(1);
+                let prev_out = have_output_count;
+                self.handle_async_event_type(et, &mut have_output_count)?;
+                if have_output_count > prev_out {
                     unsafe {
                         self.drain_async_outputs_once(&mut have_output_count)?;
                     }
@@ -6744,25 +7134,15 @@ mod win_mf {
         pub fn poll_pending_outputs(
             &mut self,
         ) -> Result<Option<(Vec<u8>, bool, u32, u32)>, String> {
+            if self.pending_async_me_error {
+                self.pending_async_me_error = false;
+                return Err("Async MFT emitted MEError".into());
+            }
             if self.is_async_mft && !self.is_shut_down {
-                use windows::Win32::Media::MediaFoundation::{
-                    METransformHaveOutput, METransformNeedInput,
-                };
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                     let mut have_output_count = 0u32;
-                    if let Some(ref rx) = self.async_event_rx {
-                        for _ in 0..32 {
-                            let Ok(et) = rx.try_recv() else {
-                                break;
-                            };
-                            if et == METransformNeedInput.0 as u32 {
-                                self.need_input_credits = self.need_input_credits.saturating_add(1);
-                            } else if et == METransformHaveOutput.0 as u32 {
-                                have_output_count = have_output_count.saturating_add(1);
-                            }
-                        }
-                    }
+                    self.drain_ready_async_events(&mut have_output_count, 32)?;
                     if have_output_count > 0 || self.pending_have_output_credits > 0 {
                         self.drain_async_outputs_once(&mut have_output_count)?;
                     }
@@ -6902,8 +7282,22 @@ mod win_mf {
                             pEvents: ManuallyDrop::new(None),
                         }];
                         let mut status: u32 = 0;
+                        let t_po = std::time::Instant::now();
                         let res = self.transform.ProcessOutput(0, &mut out_data, &mut status);
+                        let po_ms = t_po.elapsed().as_millis();
                         let dw_status = out_data[0].dwStatus;
+                        if po_ms >= 500 {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "video.encoder",
+                                &format!(
+                                    "slow Async MFT ProcessOutput took {po_ms}ms ok={} dw_status={dw_status:#x} size={}x{}",
+                                    res.is_ok(),
+                                    self.width,
+                                    self.height
+                                ),
+                            );
+                        }
                         let out_sample_opt = ManuallyDrop::take(&mut out_data[0].pSample);
                         let _ = ManuallyDrop::take(&mut out_data[0].pEvents);
                         match res {
@@ -7119,37 +7513,18 @@ mod win_mf {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
 
                 if self.is_async_mft && self.async_event_rx.is_some() {
-                    use windows::Win32::Media::MediaFoundation::{
-                        METransformHaveOutput, METransformNeedInput,
-                    };
+                    if self.pending_async_me_error {
+                        self.pending_async_me_error = false;
+                        return Err("Async MFT emitted MEError".into());
+                    }
                     let mut have_output_count = 0u32;
                     // 1. Harvest all ready non-blocking events from `"kuku-mft-ev"` and drain ready
                     //    outputs BEFORE acquiring an `input_ring` slot so in-flight samples recycle
                     //    cleanly and unsubmitted frames never overwrite in-flight buffers!
-                    if let Some(ref rx) = self.async_event_rx {
-                        for _ in 0..32 {
-                            let Ok(et) = rx.try_recv() else {
-                                break;
-                            };
-                            if et == METransformNeedInput.0 as u32 {
-                                self.need_input_credits = self.need_input_credits.saturating_add(1);
-                            } else if et == METransformHaveOutput.0 as u32 {
-                                have_output_count = have_output_count.saturating_add(1);
-                            }
-                        }
-                    }
+                    self.drain_ready_async_events(&mut have_output_count, 32)?;
                     if have_output_count > 0 || self.pending_have_output_credits > 0 {
                         self.drain_async_outputs_once(&mut have_output_count)?;
-                        if let Some(ref rx) = self.async_event_rx {
-                            while let Ok(et) = rx.try_recv() {
-                                if et == METransformNeedInput.0 as u32 {
-                                    self.need_input_credits =
-                                        self.need_input_credits.saturating_add(1);
-                                } else if et == METransformHaveOutput.0 as u32 {
-                                    have_output_count = have_output_count.saturating_add(1);
-                                }
-                            }
-                        }
+                        self.drain_ready_async_events(&mut have_output_count, 32)?;
                         if have_output_count > 0 {
                             self.drain_async_outputs_once(&mut have_output_count)?;
                         }
@@ -7174,21 +7549,8 @@ mod win_mf {
                             let Some(first_et) = got_ev else {
                                 break;
                             };
-                            if first_et == METransformNeedInput.0 as u32 {
-                                self.need_input_credits = self.need_input_credits.saturating_add(1);
-                            } else if first_et == METransformHaveOutput.0 as u32 {
-                                have_output_count = have_output_count.saturating_add(1);
-                            }
-                            if let Some(ref rx) = self.async_event_rx {
-                                while let Ok(et) = rx.try_recv() {
-                                    if et == METransformNeedInput.0 as u32 {
-                                        self.need_input_credits =
-                                            self.need_input_credits.saturating_add(1);
-                                    } else if et == METransformHaveOutput.0 as u32 {
-                                        have_output_count = have_output_count.saturating_add(1);
-                                    }
-                                }
-                            }
+                            self.handle_async_event_type(first_et, &mut have_output_count)?;
+                            self.drain_ready_async_events(&mut have_output_count, 32)?;
                             if have_output_count > 0 {
                                 self.drain_async_outputs_once(&mut have_output_count)?;
                             }
@@ -7250,7 +7612,22 @@ mod win_mf {
                         let _ = in_sample.SetSampleTime(pts_100ns);
                         let _ = in_sample.SetSampleDuration(dt_100ns);
 
-                        if self.transform.ProcessInput(0, &in_sample, 0).is_ok() {
+                        let t_pi = std::time::Instant::now();
+                        let pi_res = self.transform.ProcessInput(0, &in_sample, 0);
+                        let pi_ms = t_pi.elapsed().as_millis();
+                        if pi_ms >= 500 {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "video.encoder",
+                                &format!(
+                                    "slow Async MFT ProcessInput took {pi_ms}ms size={}x{} ok={}",
+                                    self.width,
+                                    self.height,
+                                    pi_res.is_ok()
+                                ),
+                            );
+                        }
+                        if pi_res.is_ok() {
                             self.need_input_credits -= 1;
                             fed_input = true;
                             self.pending_force_idr = false;
@@ -7278,16 +7655,7 @@ mod win_mf {
                     let primer_dur = std::time::Duration::from_millis(18);
                     let mut fed_cold_primer = false;
                     loop {
-                        if let Some(ref rx) = self.async_event_rx {
-                            while let Ok(et) = rx.try_recv() {
-                                if et == METransformNeedInput.0 as u32 {
-                                    self.need_input_credits =
-                                        self.need_input_credits.saturating_add(1);
-                                } else if et == METransformHaveOutput.0 as u32 {
-                                    have_output_count = have_output_count.saturating_add(1);
-                                }
-                            }
-                        }
+                        self.drain_ready_async_events(&mut have_output_count, 32)?;
 
                         if have_output_count > 0 {
                             self.drain_async_outputs_once(&mut have_output_count)?;
@@ -7355,12 +7723,7 @@ mod win_mf {
                             .as_ref()
                             .and_then(|rx| rx.recv_timeout(wait_step).ok());
                         if let Some(et) = got_ev {
-                            if et == METransformNeedInput.0 as u32 {
-                                self.need_input_credits =
-                                    self.need_input_credits.saturating_add(1);
-                            } else if et == METransformHaveOutput.0 as u32 {
-                                have_output_count = have_output_count.saturating_add(1);
-                            }
+                            self.handle_async_event_type(et, &mut have_output_count)?;
                         } else if wait_step >= rem_total {
                             break;
                         }
@@ -7386,7 +7749,7 @@ mod win_mf {
                     if self.async_empty_streak >= stall_limit {
                         // GPU driver Async MFT stalled -> enter temporary cooldown and fall back to
                         // CPU MFT, allowing automatic hardware encoder recovery after cooldown.
-                        let cooldown_ms = record_win_async_mft_stall();
+                        let cooldown_ms = record_win_async_mft_stall_and_clear_winner_cache();
                         record_mft_warn_once(&format!(
                             "Windows Async HW MFT stalled; cooling down for {}s before retrying HW encoder",
                             cooldown_ms / 1000
@@ -7499,6 +7862,649 @@ mod win_mf {
                     return Err("Sync MFT produced 12 consecutive empty outputs".into());
                 }
                 Ok((Vec::new(), false, self.width, self.height))
+            }
+        }
+    }
+
+    enum WinEncoderImpl {
+        Nvenc(Box<crate::win_enc::nvenc_d3d11::WinD3d11NvencEncoder>),
+        Mft(Box<WinMfEncoder>),
+    }
+
+    /// Windows unified video encoder facade (`docs/37`):
+    /// - Tier 1: In-process `dlopen` Direct3D 11 NVIDIA NVENC (`H.264` / `HEVC`)
+    /// - Tier 2: Hardware Media Foundation MFT (cross-vendor LUID sanitized + headless D3D11 bind)
+    /// - Tier 3: Microsoft CPU Software MFT
+    pub struct VideoToolboxH264Encoder {
+        inner: WinEncoderImpl,
+        pref_epoch: u64,
+    }
+
+    impl VideoToolboxH264Encoder {
+        pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self, String> {
+            Self::new_with_codec(width, height, fps, bitrate_bps, false)
+        }
+
+        pub fn new_with_codec(
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_bps: u32,
+            prefer_hevc: bool,
+        ) -> Result<Self, String> {
+            Self::new_with_codec_and_qp(width, height, fps, bitrate_bps, prefer_hevc, None)
+        }
+
+        pub fn new_with_codec_and_qp(
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_bps: u32,
+            _prefer_hevc: bool,
+            explicit_qp: Option<(u8, u8)>,
+        ) -> Result<Self, String> {
+            Self::new_with_wire_codec_and_qp(
+                width,
+                height,
+                fps,
+                bitrate_bps,
+                kuku_proto::VideoFrameCodec::H264AnnexB,
+                explicit_qp,
+            )
+        }
+
+        pub(crate) fn new_with_codec_qp_and_tag(
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_bps: u32,
+            prefer_hevc: bool,
+            explicit_qp: Option<(u8, u8)>,
+            _stream_tag: &'static str,
+        ) -> Result<Self, String> {
+            Self::new_with_codec_and_qp(width, height, fps, bitrate_bps, prefer_hevc, explicit_qp)
+        }
+
+        pub fn new_with_wire_codec_and_qp(
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_bps: u32,
+            target_codec: kuku_proto::VideoFrameCodec,
+            explicit_qp: Option<(u8, u8)>,
+        ) -> Result<Self, String> {
+            use crate::win_enc::{
+                HostVideoEncoderBackendPref, active_win_encoder_preference, demote_win_nvenc,
+                dxgi_adapters::enumerate_hardware_adapters, is_win_nvenc_demoted,
+                nvenc_d3d11::{NvencInitError, WinD3d11NvencEncoder},
+                record_active_win_encoder, select_win_nvenc_adapter_order,
+            };
+            use kuku_proto::VideoFrameCodec;
+
+            let normalized_target = match target_codec {
+                VideoFrameCodec::HevcAnnexB | VideoFrameCodec::Av1 | VideoFrameCodec::Vp9 => {
+                    target_codec
+                }
+                _ => VideoFrameCodec::H264AnnexB,
+            };
+            let pref_epoch = crate::win_enc::active_win_encoder_pref_epoch();
+            let pref = active_win_encoder_preference();
+            let net_prefer_hw = crate::net_profile::active_network_profile().win_prefer_hw_mft;
+
+            if pref.backend == HostVideoEncoderBackendPref::Software {
+                let mft = WinMfEncoder::new_internal_with_codec(
+                    width,
+                    height,
+                    fps,
+                    bitrate_bps,
+                    false,
+                    explicit_qp.map(|(lo, hi)| (u32::from(lo), u32::from(hi))),
+                    VideoFrameCodec::H264AnnexB,
+                )?;
+                record_active_win_encoder(
+                    "software",
+                    String::new(),
+                    String::new(),
+                    mft.wire_codec(),
+                );
+                return Ok(Self {
+                    inner: WinEncoderImpl::Mft(Box::new(mft)),
+                    pref_epoch,
+                });
+            }
+
+            let try_nvenc = matches!(
+                pref.backend,
+                HostVideoEncoderBackendPref::Auto | HostVideoEncoderBackendPref::Nvenc
+            ) && matches!(
+                normalized_target,
+                VideoFrameCodec::H264AnnexB | VideoFrameCodec::HevcAnnexB | VideoFrameCodec::Av1
+            ) && (net_prefer_hw || pref.backend == HostVideoEncoderBackendPref::Nvenc);
+
+            if try_nvenc {
+                let adapters = enumerate_hardware_adapters();
+                let order = select_win_nvenc_adapter_order(&adapters, &pref);
+                let mut last_err: Option<String> = None;
+                for idx in order {
+                    let ad = &adapters[idx];
+                    if is_win_nvenc_demoted(normalized_target, ad.luid) {
+                        continue;
+                    }
+                    match WinD3d11NvencEncoder::new(
+                        width,
+                        height,
+                        fps,
+                        bitrate_bps,
+                        normalized_target,
+                        explicit_qp,
+                        ad,
+                    ) {
+                        Ok(enc) => {
+                            record_active_win_encoder(
+                                "nvenc",
+                                enc.adapter_key().to_owned(),
+                                enc.adapter_name().to_owned(),
+                                enc.wire_codec(),
+                            );
+                            return Ok(Self {
+                                inner: WinEncoderImpl::Nvenc(Box::new(enc)),
+                                pref_epoch,
+                            });
+                        }
+                        Err(NvencInitError::SessionLimit(msg)) => {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "video.encoder",
+                                &format!(
+                                    "windows NVENC session limit on \"{}\" ({normalized_target:?}): {msg}; falling back without cooldown",
+                                    ad.fingerprint.adapter_name
+                                ),
+                            );
+                            last_err = Some(msg);
+                        }
+                        Err(NvencInitError::Permanent(msg)) => {
+                            demote_win_nvenc(normalized_target, ad.luid, &msg);
+                            last_err = Some(msg);
+                        }
+                    }
+                }
+                if pref.backend == HostVideoEncoderBackendPref::Nvenc && !pref.fallback_on_failure {
+                    return Err(last_err.unwrap_or_else(|| {
+                        "KUKU_WIN_ENCODER_BACKEND=nvenc forced, but no matching NVIDIA NVENC adapter is available"
+                            .to_owned()
+                    }));
+                }
+                if let Some(err) = last_err
+                    && pref.backend == HostVideoEncoderBackendPref::Nvenc
+                {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "video.encoder",
+                        &format!(
+                            "host video encoder preference fallback: requested=nvenc actual=mft reason={err}"
+                        ),
+                    );
+                }
+            }
+
+            let prefer_hw_mft = net_prefer_hw && !is_win_async_mft_in_cooldown();
+            let mapped_qp = explicit_qp.map(|(lo, hi)| (u32::from(lo), u32::from(hi)));
+            let mft = WinMfEncoder::new_internal_with_codec(
+                width,
+                height,
+                fps,
+                bitrate_bps,
+                prefer_hw_mft,
+                mapped_qp,
+                normalized_target,
+            )?;
+            record_active_win_encoder(
+                if mft.is_hardware_accelerated() {
+                    "mft"
+                } else {
+                    "software"
+                },
+                String::new(),
+                String::new(),
+                mft.wire_codec(),
+            );
+            Ok(Self {
+                inner: WinEncoderImpl::Mft(Box::new(mft)),
+                pref_epoch,
+            })
+        }
+
+        pub const fn supports_hevc() -> bool {
+            false
+        }
+
+        pub fn probe_mft_codec_labels_for_ui() -> Vec<String> {
+            WinMfEncoder::probe_mft_supported_wire_codecs()
+                .into_iter()
+                .map(|c| match c {
+                    kuku_proto::VideoFrameCodec::Av1 => "av1".to_owned(),
+                    kuku_proto::VideoFrameCodec::HevcAnnexB => "hevc".to_owned(),
+                    kuku_proto::VideoFrameCodec::Vp9 => "vp9".to_owned(),
+                    _ => "h264".to_owned(),
+                })
+                .collect()
+        }
+
+        pub fn probe_supported_wire_codecs() -> Vec<kuku_proto::VideoFrameCodec> {
+            use kuku_proto::VideoFrameCodec;
+            let nvenc_codecs =
+                crate::win_enc::nvenc_d3d11::probe_nvenc_supported_wire_codecs();
+            let mft_codecs = WinMfEncoder::probe_mft_supported_wire_codecs();
+            let mut out = Vec::with_capacity(4);
+            for candidate in [
+                VideoFrameCodec::Av1,
+                VideoFrameCodec::HevcAnnexB,
+                VideoFrameCodec::Vp9,
+                VideoFrameCodec::H264AnnexB,
+            ] {
+                if candidate == VideoFrameCodec::H264AnnexB
+                    || nvenc_codecs.contains(&candidate)
+                    || mft_codecs.contains(&candidate)
+                {
+                    out.push(candidate);
+                }
+            }
+            out
+        }
+
+        pub fn dimensions(&self) -> (u32, u32) {
+            match &self.inner {
+                WinEncoderImpl::Nvenc(nv) => nv.dimensions(),
+                WinEncoderImpl::Mft(mft) => mft.dimensions(),
+            }
+        }
+
+        pub fn bitrate_bps(&self) -> u32 {
+            match &self.inner {
+                WinEncoderImpl::Nvenc(nv) => nv.bitrate_bps(),
+                WinEncoderImpl::Mft(mft) => mft.bitrate_bps(),
+            }
+        }
+
+        pub fn wire_codec(&self) -> kuku_proto::VideoFrameCodec {
+            match &self.inner {
+                WinEncoderImpl::Nvenc(nv) => nv.wire_codec(),
+                WinEncoderImpl::Mft(mft) => mft.wire_codec(),
+            }
+        }
+
+        pub fn is_hevc(&self) -> bool {
+            match &self.inner {
+                WinEncoderImpl::Nvenc(nv) => nv.is_hevc(),
+                WinEncoderImpl::Mft(mft) => mft.is_hevc(),
+            }
+        }
+
+        pub fn is_hardware_accelerated(&self) -> bool {
+            match &self.inner {
+                WinEncoderImpl::Nvenc(_) => true,
+                WinEncoderImpl::Mft(mft) => mft.is_hardware_accelerated(),
+            }
+        }
+
+        pub(crate) fn is_warming_up(&self) -> bool {
+            match &self.inner {
+                WinEncoderImpl::Nvenc(nv) => nv.is_warming_up(),
+                WinEncoderImpl::Mft(mft) => mft.is_warming_up(),
+            }
+        }
+
+        pub fn set_bitrate(&mut self, bitrate_bps: u32) {
+            match &mut self.inner {
+                WinEncoderImpl::Nvenc(nv) => nv.set_bitrate(bitrate_bps),
+                WinEncoderImpl::Mft(mft) => mft.set_bitrate(bitrate_bps),
+            }
+        }
+
+        pub fn set_fps(&mut self, fps: u32) {
+            match &mut self.inner {
+                WinEncoderImpl::Nvenc(nv) => nv.set_fps(fps),
+                WinEncoderImpl::Mft(mft) => mft.set_fps(fps),
+            }
+        }
+
+        pub fn set_quality_bounds(&mut self, qp_min: u8, qp_max: u8) {
+            self.set_quality_bounds_for_step(qp_min, qp_max, false);
+        }
+
+        pub fn set_quality_bounds_for_step(
+            &mut self,
+            qp_min: u8,
+            qp_max: u8,
+            is_static_refinement: bool,
+        ) {
+            match &mut self.inner {
+                WinEncoderImpl::Nvenc(nv) => {
+                    nv.set_quality_bounds_for_step(qp_min, qp_max, is_static_refinement);
+                }
+                WinEncoderImpl::Mft(mft) => {
+                    mft.set_quality_bounds_for_step(qp_min, qp_max, is_static_refinement);
+                }
+            }
+        }
+
+        pub fn encode_iosurface(
+            &mut self,
+            _surface_id: u32,
+            _force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            Err("IOSurface zero-copy encode is macOS-only".into())
+        }
+
+        pub fn encode_iosurface_scaled(
+            &mut self,
+            _surface_id: u32,
+            _max_short_edge_px: u32,
+            _force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            Err("IOSurface zero-copy encode is macOS-only".into())
+        }
+
+        pub fn take_pending_output(&mut self) -> Option<(Vec<u8>, bool, u32, u32)> {
+            match &mut self.inner {
+                WinEncoderImpl::Nvenc(_) => None,
+                WinEncoderImpl::Mft(mft) => mft.take_pending_output(),
+            }
+        }
+
+        #[allow(clippy::type_complexity)]
+        pub fn poll_pending_outputs(
+            &mut self,
+        ) -> Result<Option<(Vec<u8>, bool, u32, u32)>, String> {
+            match &mut self.inner {
+                WinEncoderImpl::Nvenc(_) => Ok(None),
+                WinEncoderImpl::Mft(mft) => mft.poll_pending_outputs(),
+            }
+        }
+
+        pub(crate) fn acquire_nv12_write_slot(&mut self, _w: u32, _h: u32) -> Option<&mut [u8]> {
+            None
+        }
+
+        pub(crate) fn encode_acquired_nv12(
+            &mut self,
+            _w: u32,
+            _h: u32,
+            _force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            Err("acquired NV12 slot encode is only available on Linux backends".into())
+        }
+
+        fn maybe_rebuild_for_preference_change(&mut self, target_w: u32, target_h: u32) -> bool {
+            let latest_epoch = crate::win_enc::active_win_encoder_pref_epoch();
+            if self.pref_epoch == latest_epoch {
+                return false;
+            }
+            let (fps, bitrate_bps, explicit_qp, wire_codec) = match &self.inner {
+                WinEncoderImpl::Nvenc(nv) => (
+                    nv.fps(),
+                    nv.bitrate_bps(),
+                    nv.explicit_qp_u8(),
+                    nv.wire_codec(),
+                ),
+                WinEncoderImpl::Mft(mft) => (
+                    mft.fps(),
+                    mft.bitrate_bps(),
+                    mft.explicit_qp_u8(),
+                    mft.wire_codec(),
+                ),
+            };
+            // Always advance epoch so a failing user-locked preference does not thrash every frame.
+            self.pref_epoch = latest_epoch;
+            if let Ok(mut cache) = mft_winner_cache().write() {
+                cache.clear();
+            }
+            let (even_w, even_h) = ((target_w & !1).max(16), (target_h & !1).max(16));
+            match Self::new_with_wire_codec_and_qp(
+                even_w,
+                even_h,
+                fps,
+                bitrate_bps,
+                wire_codec,
+                explicit_qp,
+            ) {
+                Ok(rebuilt) => {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "video.encoder",
+                        &format!(
+                            "hot-rebuilt Windows video encoder for updated preference (epoch={latest_epoch} {even_w}x{even_h} codec={:?})",
+                            rebuilt.wire_codec()
+                        ),
+                    );
+                    *self = rebuilt;
+                    true
+                }
+                Err(err) => {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "video.encoder",
+                        &format!(
+                            "failed to hot-rebuild Windows video encoder for updated preference (epoch={latest_epoch}): {err}"
+                        ),
+                    );
+                    false
+                }
+            }
+        }
+
+        fn recover_nvenc_failure_into_new_encoder(
+            &mut self,
+            target_w: u32,
+            target_h: u32,
+            reason: &str,
+        ) -> Result<(), String> {
+            use crate::win_enc::{
+                demote_win_nvenc, dxgi_adapters::enumerate_hardware_adapters,
+                nvenc_d3d11::WinD3d11NvencEncoder, record_active_win_encoder,
+            };
+
+            let (failed_luid, failed_codec, saved_fps, saved_bps, saved_qp, exceeded_max_dims, device_removed, failed_key) =
+                match &self.inner {
+                    WinEncoderImpl::Nvenc(nv) => {
+                        let (max_w, max_h) = nv.max_encode_dims();
+                        (
+                            nv.adapter_luid(),
+                            nv.wire_codec(),
+                            nv.fps(),
+                            nv.bitrate_bps(),
+                            nv.explicit_qp_u8(),
+                            target_w > max_w || target_h > max_h,
+                            nv.is_device_removed(),
+                            nv.adapter_key().to_owned(),
+                        )
+                    }
+                    WinEncoderImpl::Mft(_) => return Err(reason.to_owned()),
+                };
+
+            if device_removed {
+                crate::win_enc::nvenc_d3d11::evict_shared_d3d11_device_for_luid(failed_luid);
+            }
+
+            // Resize beyond session `max_encode_w/h`: try a clean NVENC recreate first.
+            if !device_removed
+                && exceeded_max_dims
+                && let Some(ad) = enumerate_hardware_adapters()
+                    .into_iter()
+                    .find(|a| a.luid == failed_luid)
+                && let Ok(recreated) = WinD3d11NvencEncoder::new(
+                    target_w,
+                    target_h,
+                    saved_fps,
+                    saved_bps,
+                    failed_codec,
+                    saved_qp,
+                    &ad,
+                )
+            {
+                record_active_win_encoder(
+                    "nvenc",
+                    recreated.adapter_key().to_owned(),
+                    recreated.adapter_name().to_owned(),
+                    recreated.wire_codec(),
+                );
+                self.inner = WinEncoderImpl::Nvenc(Box::new(recreated));
+                return Ok(());
+            }
+
+            demote_win_nvenc(failed_codec, failed_luid, reason);
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "video.encoder",
+                &format!(
+                    "windows NVENC runtime failure (adapter={failed_key} codec={failed_codec:?}): {reason}; switching cleanly to MFT"
+                ),
+            );
+            let prefer_hw_mft = crate::net_profile::active_network_profile().win_prefer_hw_mft
+                && !is_win_async_mft_in_cooldown();
+            let mft = WinMfEncoder::new_internal_with_codec(
+                target_w,
+                target_h,
+                saved_fps,
+                saved_bps,
+                prefer_hw_mft,
+                saved_qp.map(|(lo, hi)| (u32::from(lo), u32::from(hi))),
+                failed_codec,
+            )?;
+            record_active_win_encoder(
+                if mft.is_hardware_accelerated() {
+                    "mft"
+                } else {
+                    "software"
+                },
+                String::new(),
+                String::new(),
+                mft.wire_codec(),
+            );
+            self.inner = WinEncoderImpl::Mft(Box::new(mft));
+            Ok(())
+        }
+
+        pub fn encode_nv12(
+            &mut self,
+            nv12: &[u8],
+            w: u32,
+            h: u32,
+            force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            let pref_rebuilt = self.maybe_rebuild_for_preference_change(w, h);
+            let eff_force_kf = force_keyframe || pref_rebuilt;
+            match &mut self.inner {
+                WinEncoderImpl::Nvenc(nv) => {
+                    match nv.encode_nv12(nv12, w, h, eff_force_kf) {
+                        Ok(res) => Ok(res),
+                        Err(err) => {
+                            self.recover_nvenc_failure_into_new_encoder(w, h, &err)?;
+                            match &mut self.inner {
+                                WinEncoderImpl::Nvenc(nv2) => {
+                                    nv2.encode_nv12(nv12, w, h, true)
+                                }
+                                WinEncoderImpl::Mft(mft) => {
+                                    mft.encode_nv12(nv12, w, h, true)
+                                }
+                            }
+                        }
+                    }
+                }
+                WinEncoderImpl::Mft(mft) => mft.encode_nv12(nv12, w, h, eff_force_kf),
+            }
+        }
+
+        pub fn encode_rgba(
+            &mut self,
+            rgba: &[u8],
+            src_w: u32,
+            src_h: u32,
+            force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            self.encode_rgba_scaled(rgba, src_w, src_h, 0, force_keyframe)
+        }
+
+        pub fn encode_rgba_scaled(
+            &mut self,
+            rgba: &[u8],
+            src_w: u32,
+            src_h: u32,
+            max_short_edge_px: u32,
+            force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            let (ew, eh) = super::compute_scaled_even_dims(src_w, src_h, max_short_edge_px);
+            let pref_rebuilt = self.maybe_rebuild_for_preference_change(ew, eh);
+            let eff_force_kf = force_keyframe || pref_rebuilt;
+            match &mut self.inner {
+                WinEncoderImpl::Nvenc(nv) => {
+                    match nv.encode_rgba_scaled(rgba, src_w, src_h, max_short_edge_px, eff_force_kf)
+                    {
+                        Ok(res) => Ok(res),
+                        Err(err) => {
+                            self.recover_nvenc_failure_into_new_encoder(ew, eh, &err)?;
+                            match &mut self.inner {
+                                WinEncoderImpl::Nvenc(nv2) => nv2.encode_rgba_scaled(
+                                    rgba,
+                                    src_w,
+                                    src_h,
+                                    max_short_edge_px,
+                                    true,
+                                ),
+                                WinEncoderImpl::Mft(mft) => mft.encode_rgba_scaled(
+                                    rgba,
+                                    src_w,
+                                    src_h,
+                                    max_short_edge_px,
+                                    true,
+                                ),
+                            }
+                        }
+                    }
+                }
+                WinEncoderImpl::Mft(mft) => {
+                    mft.encode_rgba_scaled(rgba, src_w, src_h, max_short_edge_px, eff_force_kf)
+                }
+            }
+        }
+
+        /// Returns the shared `ID3D11Device` backing an active D3D11 NVENC session so WGC capture
+        /// on the same GPU can feed textures directly into [`Self::encode_d3d11_bgra_texture`].
+        #[allow(dead_code)]
+        pub fn nvenc_d3d11_device(
+            &self,
+        ) -> Option<windows::Win32::Graphics::Direct3D11::ID3D11Device> {
+            match &self.inner {
+                WinEncoderImpl::Nvenc(nv) => Some(nv.d3d11_device().clone()),
+                WinEncoderImpl::Mft(_) => None,
+            }
+        }
+
+        /// Same-GPU zero-copy D3D11 `BGRA -> NV12` encode fast path (`docs/37` W3.3).
+        #[allow(dead_code)]
+        pub fn encode_d3d11_bgra_texture(
+            &mut self,
+            src_tex: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+            src_w: u32,
+            src_h: u32,
+            dst_w: u32,
+            dst_h: u32,
+            force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            let pref_rebuilt = self.maybe_rebuild_for_preference_change(dst_w, dst_h);
+            let eff_force_kf = force_keyframe || pref_rebuilt;
+            match &mut self.inner {
+                WinEncoderImpl::Nvenc(nv) => nv.encode_d3d11_bgra_texture(
+                    src_tex,
+                    src_w,
+                    src_h,
+                    dst_w,
+                    dst_h,
+                    eff_force_kf,
+                ),
+                WinEncoderImpl::Mft(_) => {
+                    Err("encode_d3d11_bgra_texture requires active D3D11 NVENC".into())
+                }
             }
         }
     }
@@ -8512,6 +9518,196 @@ mod cross_platform_h264_tests {
     }
 
     #[test]
+    fn win_mft_vendor_mismatch_and_legacy_intel_non_mod16_helpers() {
+        // Cross-vendor global MFT returned by adapter-scoped MFTEnum2 must not inherit wrong LUID.
+        assert!(win_mft_is_vendor_mismatch_global_fallback(
+            "NVIDIA H.264 Encoder MFT",
+            "Intel(R) HD Graphics 4600"
+        ));
+        assert!(win_mft_is_vendor_mismatch_global_fallback(
+            "AMDh264Encoder",
+            "Intel(R) HD Graphics 4600"
+        ));
+        assert!(!win_mft_is_vendor_mismatch_global_fallback(
+            "Intel® Quick Sync Video H.264 Encoder MFT",
+            "Intel(R) HD Graphics 4600"
+        ));
+        assert!(!win_mft_is_vendor_mismatch_global_fallback(
+            "NVIDIA H.264 Encoder MFT",
+            "NVIDIA GeForce RTX 4070"
+        ));
+
+        // Legacy Intel HD 4600 non-mod-16 (`1920x1020`) uses 1D aligned input buffer.
+        assert!(win_mft_is_legacy_intel_non_mod16(
+            "Intel(R) HD Graphics 4600",
+            "Intel® Quick Sync Video H.264 Encoder MFT",
+            1920,
+            1020
+        ));
+        // Mod-16 (`1920x1088`, `1280x720`) and modern GPUs keep 2D input buffer.
+        assert!(!win_mft_is_legacy_intel_non_mod16(
+            "Intel(R) HD Graphics 4600",
+            "Intel® Quick Sync Video H.264 Encoder MFT",
+            1920,
+            1088
+        ));
+        assert!(!win_mft_is_legacy_intel_non_mod16(
+            "Intel(R) UHD Graphics 770",
+            "Intel® Quick Sync Video H.264 Encoder MFT",
+            1920,
+            1020
+        ));
+        assert!(!win_mft_is_legacy_intel_non_mod16(
+            "NVIDIA GeForce GTX 1060",
+            "NVIDIA H.264 Encoder MFT",
+            1920,
+            1020
+        ));
+    }
+
+    #[test]
+    fn win_mft_expected_vendor_id_and_effective_adapter_luid_remap() {
+        assert_eq!(
+            win_mft_expected_vendor_id("NVIDIA H.264 Encoder MFT"),
+            Some(0x10DE)
+        );
+        assert_eq!(win_mft_expected_vendor_id("NVENC HEVC"), Some(0x10DE));
+        assert_eq!(
+            win_mft_expected_vendor_id("Intel® Quick Sync Video H.264 Encoder MFT"),
+            Some(0x8086)
+        );
+        assert_eq!(
+            win_mft_expected_vendor_id("Intel Hardware H265 Encoder MFT"),
+            Some(0x8086)
+        );
+        assert_eq!(win_mft_expected_vendor_id("AMD AMF H.264"), Some(0x1002));
+        assert_eq!(
+            win_mft_expected_vendor_id("Microsoft H264 Encoder MFT"),
+            None
+        );
+
+        const LUID_P4: u64 = 0x1001;
+        const LUID_UHD630: u64 = 0x2002;
+        const LUID_INTEL_DISP: u64 = 0x3003;
+
+        // Exact Issue #92 topology: VDD display on NVIDIA Tesla P4, headless Intel UHD 630.
+        let issue92_adapters = vec![
+            (LUID_P4, true, 0x10DE, "NVIDIA Tesla P4".to_owned()),
+            (
+                LUID_UHD630,
+                false,
+                0x8086,
+                "Intel(R) UHD Graphics 630".to_owned(),
+            ),
+        ];
+
+        // Even when MFTEnum2 stamps raw_luid = Tesla P4, Intel QSV MFT must remap to UHD 630.
+        assert_eq!(
+            win_mft_resolve_effective_adapter_luid(
+                "Intel® Quick Sync Video H.264 Encoder MFT",
+                Some(LUID_P4),
+                Some(LUID_P4),
+                &issue92_adapters,
+            ),
+            Some(LUID_UHD630)
+        );
+        assert_eq!(
+            win_mft_resolve_effective_adapter_luid(
+                "Intel® Hardware H265 Encoder MFT",
+                Some(LUID_P4),
+                None,
+                &issue92_adapters,
+            ),
+            Some(LUID_UHD630)
+        );
+        // Missing raw_luid with mismatched loop_luid remaps to UHD 630.
+        assert_eq!(
+            win_mft_resolve_effective_adapter_luid(
+                "Intel® Quick Sync Video H.264 Encoder MFT",
+                None,
+                Some(LUID_P4),
+                &issue92_adapters,
+            ),
+            Some(LUID_UHD630)
+        );
+        // Global MFTEnumEx (None, None) pins Intel QSV to UHD 630 instead of default adapter 0.
+        assert_eq!(
+            win_mft_resolve_effective_adapter_luid(
+                "Intel® Quick Sync Video H.264 Encoder MFT",
+                None,
+                None,
+                &issue92_adapters,
+            ),
+            Some(LUID_UHD630)
+        );
+        // NVIDIA NVENC MFT stamped with Intel LUID remaps to Tesla P4.
+        assert_eq!(
+            win_mft_resolve_effective_adapter_luid(
+                "NVIDIA H.264 Encoder MFT",
+                Some(LUID_UHD630),
+                Some(LUID_UHD630),
+                &issue92_adapters,
+            ),
+            Some(LUID_P4)
+        );
+        // AMD MFT on NVIDIA+Intel host has no matching adapter -> None.
+        assert_eq!(
+            win_mft_resolve_effective_adapter_luid(
+                "AMDh264Encoder",
+                Some(LUID_P4),
+                Some(LUID_P4),
+                &issue92_adapters,
+            ),
+            None
+        );
+        // Generic / Microsoft MFT preserves raw_luid.or(loop_luid).
+        assert_eq!(
+            win_mft_resolve_effective_adapter_luid(
+                "Microsoft H264 Encoder MFT",
+                Some(LUID_P4),
+                Some(LUID_UHD630),
+                &issue92_adapters,
+            ),
+            Some(LUID_P4)
+        );
+        assert_eq!(
+            win_mft_resolve_effective_adapter_luid(
+                "Microsoft H264 Encoder MFT",
+                None,
+                Some(LUID_UHD630),
+                &issue92_adapters,
+            ),
+            Some(LUID_UHD630)
+        );
+
+        // Dual Intel adapters: prefer the display-attached Intel GPU.
+        let dual_intel_adapters = vec![
+            (
+                LUID_UHD630,
+                false,
+                0x8086,
+                "Intel(R) UHD Graphics 630".to_owned(),
+            ),
+            (
+                LUID_INTEL_DISP,
+                true,
+                0x8086,
+                "Intel(R) Arc(TM) A770 Graphics".to_owned(),
+            ),
+            (LUID_P4, true, 0x10DE, "NVIDIA Tesla P4".to_owned()),
+        ];
+        assert_eq!(
+            win_mft_resolve_effective_adapter_luid(
+                "Intel® Quick Sync Video H.264 Encoder MFT",
+                Some(LUID_P4),
+                Some(LUID_P4),
+                &dual_intel_adapters,
+            ),
+            Some(LUID_INTEL_DISP)
+        );
+    }
+
+    #[test]
     fn rgba_to_nv12_handles_odd_tail_widths_and_multi_band_frames() {
         for &(w, h) in &[(18u32, 6u32), (26, 8), (34, 10), (1280, 720)] {
             let mut rgba = vec![0u8; (w * h * 4) as usize];
@@ -9246,11 +10442,18 @@ mod cross_platform_h264_tests {
         assert!(out_idr.starts_with(&cached_hevc));
         assert!(out_idr.ends_with(&idr));
 
-        // AV1 sequence header OBU prepend on clean point when absent
-        let cached_av1 = vec![0x0a, 0x02, 0xaa, 0xbb];
+        // AV1 sequence header OBU extraction & prepend on clean point when absent
+        let mut cached_av1 = Vec::new();
+        let av1_seq_and_frame = [0x0a, 0x02, 0xaa, 0xbb, 0x32, 0x02, 0x11, 0x22];
+        let (out_av1_0, av1_kf_0) =
+            normalize_mf_av1_with_clean_point(&av1_seq_and_frame, &mut cached_av1, true).unwrap();
+        assert!(av1_kf_0);
+        assert_eq!(out_av1_0, av1_seq_and_frame);
+        assert_eq!(cached_av1, vec![0x0a, 0x02, 0xaa, 0xbb]);
+
         let av1_frame_only = [0x32, 0x02, 0x11, 0x22];
         let (out_av1, av1_kf) =
-            normalize_mf_av1_with_clean_point(&av1_frame_only, &cached_av1, true).unwrap();
+            normalize_mf_av1_with_clean_point(&av1_frame_only, &mut cached_av1, true).unwrap();
         assert!(av1_kf);
         assert!(out_av1.starts_with(&cached_av1));
         assert!(out_av1.ends_with(&av1_frame_only));

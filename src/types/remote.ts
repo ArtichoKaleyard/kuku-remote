@@ -1574,6 +1574,61 @@ export interface CloudFeedbackFollowUpResponse {
   item: CloudFeedbackStatusItem;
 }
 
+export interface CloudKeymapPlanSummary {
+  id: string;
+  name: string;
+  description: string;
+  category: string;
+  game_tag: string;
+  target_os: string;
+  is_official: boolean;
+  is_recommended: boolean;
+  sort_order?: number;
+  control_count: number;
+  download_count: number;
+  updated_at_ms: number;
+}
+
+export interface CloudKeymapPlanDetail extends CloudKeymapPlanSummary {
+  plan_json: string;
+}
+
+export interface CloudKeymapPlanUpsertRequest {
+  id?: string | null;
+  name: string;
+  description: string;
+  category: string;
+  game_tag: string;
+  target_os: string;
+  control_count: number;
+  plan_json: string;
+}
+
+export interface CloudKeymapShareRequest {
+  plan_id?: string | null;
+  plan_json?: string | null;
+  name?: string | null;
+  category?: string | null;
+  description?: string | null;
+}
+
+export interface CloudKeymapShareResponse {
+  share_code: string;
+  plan_name: string;
+  control_count: number;
+  expires_at_ms?: number | null;
+}
+
+export interface CloudKeymapImportResponse {
+  share_code: string;
+  name: string;
+  description: string;
+  category: string;
+  plan_json: string;
+  author_hint: string;
+  import_count: number;
+}
+
 export interface DynamicNetworkProfile {
   revision: number;
   profile_label: string;
@@ -2080,4 +2135,23 @@ export interface KeepAwakeStatus {
   platform: string;
   method: string;
   detail: string;
+}
+
+export type HostVideoEncoderBackendPref = "auto" | "nvenc" | "mft" | "software";
+
+export interface HostVideoEncoderPreference {
+  backend: HostVideoEncoderBackendPref;
+  adapter_key: string | null;
+  fallback_on_failure: boolean;
+}
+
+export interface HostVideoAdapterInfo {
+  adapter_key: string;
+  friendly_name: string;
+  vendor_id: number;
+  dedicated_vram_mb: number;
+  has_display_output: boolean;
+  nvenc_codecs: string[];
+  mft_codecs: string[];
+  active_now: boolean;
 }
