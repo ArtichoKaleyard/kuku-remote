@@ -1644,6 +1644,18 @@ struct ClipboardSyncState {
     write_in_flight: u32,
 }
 
+/// Returns `true` when the host passive clipboard poller should push a `ClipboardData` frame.
+/// Sequence-number bumps with byte-identical text, files, and image digest are suppressed
+/// (preventing ping-pong loops when another clipboard client such as RustDesk touches the OS
+/// clipboard without modifying content).
+#[inline]
+fn should_push_host_clipboard_snapshot(
+    prev: &ClipboardFingerprint,
+    next: &ClipboardFingerprint,
+) -> bool {
+    prev.text != next.text || prev.files != next.files || prev.image_hash != next.image_hash
+}
+
 struct AtomicFlagResetGuard(Arc<std::sync::atomic::AtomicBool>);
 
 impl Drop for AtomicFlagResetGuard {
@@ -3553,6 +3565,11 @@ impl RelayUdpQosHealth {
     }
 }
 
+#[inline]
+fn should_allow_relay_udp_video(mask_outbound: bool, any_video_frame_acked: bool) -> bool {
+    !mask_outbound || any_video_frame_acked
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_inbound_video_ack(
     ack: VideoFrameAck,
@@ -3561,6 +3578,7 @@ fn process_inbound_video_ack(
     now_ack: Instant,
     session_epoch: Instant,
     first_udp_sent_seq: &std::sync::atomic::AtomicU32,
+    any_video_frame_acked: &std::sync::atomic::AtomicBool,
     any_udp_frame_acked: &std::sync::atomic::AtomicBool,
     last_udp_ack_ms: &std::sync::atomic::AtomicU64,
     last_loss_pli_dedup: &mut LossPliDedupState,
@@ -3575,6 +3593,9 @@ fn process_inbound_video_ack(
     stream_hub: &Arc<SharedStreamHub>,
     next_frame_at: &mut tokio::time::Instant,
 ) {
+    if !ack.requests_keyframe() && ack.acked_seq > 0 {
+        any_video_frame_acked.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let first_udp_seq = first_udp_sent_seq.load(std::sync::atomic::Ordering::Relaxed);
     if !ack.requests_keyframe()
         && ack.acked_seq > 0
@@ -7193,6 +7214,7 @@ async fn serve_krp_ws_stream(
         bypass_synced_rgba_seq: u32,
         had_bypass_since_last_video: bool,
         need_video_streak: u8,
+        recent_kf_ms: std::collections::VecDeque<u64>,
     }
     impl SessionHybridGfxState {
         #[inline]
@@ -7230,6 +7252,8 @@ async fn serve_krp_ws_stream(
     let writer_udp_demote_strikes = Arc::clone(&udp_demote_strikes);
     let session_epoch = Instant::now();
     let is_tcp_control = udp_stream_peer_addr.is_none();
+    let any_video_frame_acked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer_any_video_acked = Arc::clone(&any_video_frame_acked);
     let any_udp_frame_acked = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer_any_udp_acked = Arc::clone(&any_udp_frame_acked);
     let last_udp_ack_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -7713,9 +7737,12 @@ async fn serve_krp_ws_stream(
                     }
                     let udp_video_ok = udp_video_demotion.is_udp_allowed(t_send);
                     // On relays, send Frame-0 IDR and pre-ACK initial frames over reliable TCP/WS
-                    // (`__media`) so 3M–5M cloud NIC policers never blackhole Frame-0 for 2.0s!
-                    let relay_udp_verified = !mask_outbound
-                        || writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed);
+                    // (`__media`) so 3M–5M cloud NIC policers never blackhole Frame-0 for 2.0s; once
+                    // Frame-0 is ACKed (`any_video_frame_acked`), allow Frame-1+ onto zero-HoL KRP-UDP!
+                    let relay_udp_verified = should_allow_relay_udp_video(
+                        mask_outbound,
+                        writer_any_video_acked.load(std::sync::atomic::Ordering::Relaxed),
+                    );
                     let sent_over_udp = match active_udp_handle {
                         Some(ref uh) if udp_video_ok && relay_udp_verified && uh.is_active() => {
                             if v.target_bps > 0 {
@@ -7957,8 +7984,14 @@ async fn serve_krp_ws_stream(
                             );
                         }
                         let udp_video_ok = udp_video_demotion.is_udp_allowed(t_send);
+                        let relay_udp_verified = should_allow_relay_udp_video(
+                            mask_outbound,
+                            writer_any_video_acked.load(std::sync::atomic::Ordering::Relaxed),
+                        );
                         let sent_over_udp = match active_udp_handle {
-                            Some(ref uh) if udp_video_ok && uh.is_active() => {
+                            Some(ref uh)
+                                if udp_video_ok && relay_udp_verified && uh.is_active() =>
+                            {
                                 if v.target_bps > 0 {
                                     uh.update_rtx_bitrate_bps(v.target_bps);
                                 }
@@ -8273,6 +8306,7 @@ async fn serve_krp_ws_stream(
                                 Instant::now(),
                                 session_epoch,
                                 &first_udp_sent_seq,
+                                &any_video_frame_acked,
                                 &any_udp_frame_acked,
                                 &last_udp_ack_ms,
                                 &mut last_loss_pli_dedup,
@@ -8576,6 +8610,7 @@ async fn serve_krp_ws_stream(
                                     Instant::now(),
                                     session_epoch,
                                     &first_udp_sent_seq,
+                                    &any_video_frame_acked,
                                     &any_udp_frame_acked,
                                     &last_udp_ack_ms,
                                     &mut last_loss_pli_dedup,
@@ -9003,6 +9038,7 @@ async fn serve_krp_ws_stream(
                         h264_failed = false;
                         last_sent_cursor = None;
                         prev_effective_yuv444 = false;
+                        any_video_frame_acked.store(false, std::sync::atomic::Ordering::Relaxed);
                         any_udp_frame_acked.store(false, std::sync::atomic::Ordering::Relaxed);
                         last_udp_ack_ms.store(0, std::sync::atomic::Ordering::Relaxed);
                         first_udp_sent_seq.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -9191,6 +9227,7 @@ async fn serve_krp_ws_stream(
                                             bypass_synced_rgba_seq: 0,
                                             had_bypass_since_last_video: false,
                                             need_video_streak: 0,
+                                            recent_kf_ms: std::collections::VecDeque::with_capacity(16),
                                         });
                                         if was_pure_tile_lite
                                             && *active_pipeline
@@ -9560,15 +9597,12 @@ async fn serve_krp_ws_stream(
                                                 && g.write_epoch == epoch_before
                                                 && g.fingerprint != next_fp
                                             {
-                                                let same_content_untracked_seq =
-                                                    g.fingerprint.seq == 0
-                                                        && next_fp.seq != 0
-                                                        && g.fingerprint.text == next_fp.text
-                                                        && g.fingerprint.files == next_fp.files
-                                                        && g.fingerprint.image_hash
-                                                            == next_fp.image_hash;
+                                                let push = should_push_host_clipboard_snapshot(
+                                                    &g.fingerprint,
+                                                    &next_fp,
+                                                );
                                                 g.fingerprint = next_fp;
-                                                !same_content_untracked_seq
+                                                push
                                             } else {
                                                 false
                                             }
@@ -10306,7 +10340,7 @@ async fn serve_krp_ws_stream(
                                         hdr.encode_with_payload(&unit.annex_b)
                                     }
                                 } else {
-                                let idle_ms = if backend
+                                let base_idle_ms = if backend
                                     .host_identity()
                                     .2
                                     .eq_ignore_ascii_case("android")
@@ -10323,6 +10357,23 @@ async fn serve_krp_ws_stream(
                                 } else {
                                     115
                                 };
+                                while let Some(&front) = hg.recent_kf_ms.front() {
+                                    if now_ms.saturating_sub(front) > 3_000 {
+                                        let _ = hg.recent_kf_ms.pop_front();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                if hdr.keyframe {
+                                    if hg.recent_kf_ms.len() >= 32 {
+                                        let _ = hg.recent_kf_ms.pop_front();
+                                    }
+                                    hg.recent_kf_ms.push_back(now_ms);
+                                }
+                                let idle_ms = adaptive_hybrid_idle_delay_ms(
+                                    base_idle_ms,
+                                    hg.recent_kf_ms.len(),
+                                );
                                 hg.idle_delay_ms = idle_ms;
                                 let eff_patch_kbps = effective_hybrid_patch_kbps(
                                     hg.max_patch_kbps,
@@ -11261,6 +11312,7 @@ async fn serve_krp_ws_stream(
                                     Instant::now(),
                                     session_epoch,
                                     &first_udp_sent_seq,
+                                    &any_video_frame_acked,
                                     &any_udp_frame_acked,
                                     &last_udp_ack_ms,
                                     &mut last_loss_pli_dedup,
@@ -11854,6 +11906,15 @@ struct SharedMediaPool {
 }
 
 type SharedEncodedMediaRx = Arc<SharedMediaPool>;
+
+#[inline]
+pub(crate) fn adaptive_hybrid_idle_delay_ms(base_idle_ms: u64, recent_kf_count_3s: usize) -> u64 {
+    if recent_kf_count_3s >= 4 {
+        base_idle_ms.saturating_mul(2).clamp(400, 800)
+    } else {
+        base_idle_ms
+    }
+}
 
 #[inline]
 fn effective_hybrid_patch_kbps(
@@ -18610,7 +18671,7 @@ impl VideoQosController {
         self.srtt_fast_ms = sample;
         self.baseline_rtt_ms = Some(sample);
         self.min_rtt.observe(sample, Instant::now());
-        if self.link_profile == QosLinkProfile::LanDirect && rtt_ms >= 50 {
+        if self.link_profile == QosLinkProfile::LanDirect && rtt_ms >= 20 {
             self.reclassify_high_rtt_lan_to_wan(sample, "handshake_rtt");
         }
     }
@@ -18640,6 +18701,7 @@ impl VideoQosController {
         }
         let prev_cap = self.auto_res_cap_px;
         self.set_link_profile_inner(QosLinkProfile::LanDirect, false);
+        self.ack_count = 0;
         self.auto_res_cap_px = 0;
         self.res_failed_promotions = 0;
         self.res_demote_cond_since = None;
@@ -18660,21 +18722,11 @@ impl VideoQosController {
 
     #[inline]
     fn is_fast_snap_eligible(&self, eff_queue_ms: f64) -> bool {
-        if self.origin_is_lan_direct
-            && !self.is_relay_link
-            && eff_queue_ms < 120.0
-            && self
-                .min_rtt
-                .min_rtt_ms()
-                .is_some_and(|r| r > 0.0 && r < 15.0)
-        {
-            return false;
-        }
         if self.origin_is_lan_direct && !self.tcp_demoted && eff_queue_ms < 120.0 {
             let lan_like_rtt = self
                 .min_rtt
                 .min_rtt_ms()
-                .is_some_and(|r| r > 0.0 && r < 20.0);
+                .is_some_and(|r| r > 0.0 && r < 10.0);
             if lan_like_rtt {
                 return false;
             }
@@ -19566,6 +19618,12 @@ impl VideoQosController {
             let rtt_ms = self.effective_base_rtt_ms();
             let frame_ms = 1000.0 / f64::from(self.current_fps.clamp(1, 144));
             let max_frames = match self.link_profile {
+                QosLinkProfile::PrivateCloudRelay
+                    if rtt_ms >= 18.0
+                        && (!self.has_saturated_btl_bw || self.btl_bw_bps < 25_000_000.0) =>
+                {
+                    12
+                }
                 QosLinkProfile::PrivateCloudRelay | QosLinkProfile::LanDirect => 24,
                 QosLinkProfile::WanP2pDirect => 20,
                 QosLinkProfile::OfficialRelay => 16,
@@ -19604,6 +19662,12 @@ impl VideoQosController {
         let max_bytes = if is_relay && est_bps <= 8_000_000.0 {
             // Tight narrowband relay ceiling (96 KiB..512 KiB) so 3M–5M pipes never queue seconds of video.
             512.0 * 1024.0
+        } else if self.link_profile == QosLinkProfile::PrivateCloudRelay
+            && base_rtt >= 18.0
+            && (est_bps <= 12_000_000.0 || self.in_slow_start)
+        {
+            // Prevent public-VPS self-hosted relays from building a 1.5–4 MiB typing queue during slow-start.
+            768.0 * 1024.0
         } else if is_relay && (!self.has_saturated_btl_bw || self.btl_bw_bps < 30_000_000.0) {
             (prof_kb.min(1536) * 1024) as f64
         } else {
@@ -20290,18 +20354,18 @@ impl VideoQosController {
         self.baseline_rtt_ms = Some(base_rtt_ms);
         self.ack_count = self.ack_count.saturating_add(1);
         if self.link_profile == QosLinkProfile::LanDirect
-            && self.ack_count >= 15
+            && self.ack_count >= 10
             && self
                 .min_rtt
                 .min_rtt_ms()
-                .is_some_and(|min_r| min_r >= 45.0)
+                .is_some_and(|min_r| min_r >= 20.0)
         {
             self.reclassify_high_rtt_lan_to_wan(base_rtt_ms, "ack_min_rtt");
         } else if self.origin_is_lan_direct && self.link_profile == QosLinkProfile::WanP2pDirect {
             let clean_low_rtt = self
                 .min_rtt
                 .min_rtt_ms()
-                .is_some_and(|min_r| min_r > 0.0 && min_r < 15.0)
+                .is_some_and(|min_r| min_r > 0.0 && min_r < 10.0)
                 && !is_live_udp_loss
                 && !ack.has_fec_recovered()
                 && !self.in_active_congestion;
@@ -20651,11 +20715,13 @@ impl VideoQosController {
                     self.has_saturated_btl_bw = false;
                     self.ratio_good_samples = 0;
                 }
-                // Rapid exponential slow-start ramp-up (`1.85x / 250ms`) on clean relay ACKs:
-                // keeps 3M–5M Frame-0 instant (~150ms) while reaching 45–100 Mbps in ~1.2s on fast relays!
+                // Rapid exponential slow-start ramp-up (`1.85x / 250ms`) on clean non-app-limited relay ACKs:
+                // keeps 3M–5M Frame-0 instant (~150ms) and prevents tiny typing P-frames from rocketing
+                // `target_bps` to 100 Mbps while reaching 45–100 Mbps in ~1.2s on active fast relays!
                 let slow_start_ramp = allow_upward_probe
                     && self.in_slow_start
                     && !self.data_saver
+                    && (!frame_app_limited || acked_bytes >= 16_384)
                     && queue_delay_ms < 18.0
                     && render_bloat_ms < 25.0
                     && self
@@ -21720,11 +21786,16 @@ impl VideoQosController {
             StreamQualityPreset::Auto => {
                 let high_srtt_pseudo_lan = !self.data_saver
                     && eff_profile == QosLinkProfile::LanDirect
-                    && self.srtt_ms >= 16.0;
+                    && self.srtt_ms >= 8.0;
                 let mut link_ceil = if high_srtt_pseudo_lan {
-                    // Overlay / VPN / SD-WAN RFC1918 tunnel with >= 16ms SRTT: cap unprobed ceiling
-                    // at 35 Mbps (or proven BtlBw up to 60 Mbps) so 50-100 Mbps LAN bursts don't bloat VPN queues.
-                    (35_000_000.0_f64).max(self.btl_bw_bps.min(60_000_000.0))
+                    // Overlay / VPN / SD-WAN / routed RFC1918 tunnel with >= 8ms SRTT: cap unprobed ceiling
+                    // at 35 Mbps (or proven saturated BtlBw up to 60 Mbps) so 50-100 Mbps LAN bursts don't bloat queues.
+                    let proven_bw = if self.has_saturated_btl_bw {
+                        self.btl_bw_bps.min(60_000_000.0)
+                    } else {
+                        0.0
+                    };
+                    (35_000_000.0_f64).max(proven_bw)
                 } else {
                     self.auto_link_ceil_bps_for_profile_with_override(eff_profile, ov)
                 };
@@ -21733,15 +21804,16 @@ impl VideoQosController {
                 }
                 // Keep uncongested low-RTT LAN / Private Cloud unthrottled at full high clarity,
                 // while immediately engaging live BBR rate control if Wi-Fi queue delay, active
-                // congestion, slow CPU decoder `render_bloat_ms`, or any user bitrate cap appears!
+                // congestion, slow CPU decoder `render_bloat_ms`, TCP demotion, or any user bitrate cap appears!
                 let unthrottled_fast_link = !self.data_saver
                     && user_cap.is_none()
                     && !self.in_active_congestion
                     && self.last_render_bloat_ms < 35.0
                     && self.last_queue_delay_ms < 15.0
                     && ((eff_profile == QosLinkProfile::LanDirect
+                        && !self.tcp_demoted
                         && self.srtt_ms > 0.0
-                        && self.srtt_ms < 16.0
+                        && self.srtt_ms < 8.0
                         && (!self.has_saturated_btl_bw || self.btl_bw_bps >= 45_000_000.0))
                         || (eff_profile == QosLinkProfile::PrivateCloudRelay
                             && self.peer_supports_ack
@@ -21837,7 +21909,9 @@ impl VideoQosController {
             eff_profile,
             QosLinkProfile::LanDirect | QosLinkProfile::PrivateCloudRelay
         ) && !self.in_active_congestion
-            && self.srtt_ms < 20.0;
+            && !self.tcp_demoted
+            && self.srtt_ms > 0.0
+            && self.srtt_ms < 10.0;
         if (is_auto || is_smooth) && !fast_uncongested {
             if is_auto && self.congestion_scale < 0.999 && self.target_ratio >= 0.95 {
                 raw_bps = (f64::from(raw_bps) * self.congestion_scale).round() as u32;
@@ -23424,6 +23498,7 @@ mod tests {
     async fn explicit_udp_demote_flag_demotes_immediately_on_first_ack() {
         let now = Instant::now();
         let first_udp_sent_seq = std::sync::atomic::AtomicU32::new(10);
+        let any_video_frame_acked = std::sync::atomic::AtomicBool::new(true);
         let any_udp_frame_acked = std::sync::atomic::AtomicBool::new(true);
         let last_udp_ack_ms = std::sync::atomic::AtomicU64::new(500);
         let mut last_loss_pli_dedup = LossPliDedupState::default();
@@ -23452,6 +23527,7 @@ mod tests {
             now,
             now - Duration::from_secs(1),
             &first_udp_sent_seq,
+            &any_video_frame_acked,
             &any_udp_frame_acked,
             &last_udp_ack_ms,
             &mut last_loss_pli_dedup,
@@ -30674,6 +30750,100 @@ mod tests {
     }
 
     #[test]
+    fn relay_udp_unlocks_after_first_video_ack_and_typing_does_not_bloat_self_hosted_relay() {
+        let t0 = Instant::now();
+        // 1. Relay UDP stays off before Frame-0 ACK, then unlocks immediately after Frame-0 TCP ACK
+        assert!(should_allow_relay_udp_video(false, false));
+        assert!(!should_allow_relay_udp_video(true, false));
+        assert!(should_allow_relay_udp_video(true, true));
+
+        let first_udp_sent_seq = std::sync::atomic::AtomicU32::new(0);
+        let any_video_frame_acked = std::sync::atomic::AtomicBool::new(false);
+        let any_udp_frame_acked = std::sync::atomic::AtomicBool::new(false);
+        let last_udp_ack_ms = std::sync::atomic::AtomicU64::new(0);
+        let mut last_loss_pli_dedup = LossPliDedupState::default();
+        let mut udp_loss_pli_window = (t0, 0u8);
+        let mut relay_udp_qos_health = RelayUdpQosHealth::default();
+        let udp_demote_strikes = std::sync::atomic::AtomicU8::new(0);
+        let (ctrl_tx, _ctrl_rx) = mpsc::unbounded_channel();
+        let mut qos = VideoQosController::new_for_link(true);
+        let mut extra_stream_slots = HashMap::new();
+        let backend: Arc<dyn RemoteHostBackend> = Arc::new(ZeroAuthHost);
+        let stream_hub = SharedStreamHub::for_backend(&backend);
+        let mut next_frame_at = tokio::time::Instant::now() + Duration::from_secs(1);
+
+        process_inbound_video_ack(
+            VideoFrameAck {
+                acked_seq: 1,
+                render_delay_ms: 4,
+                jitter_ms: 1,
+                ..Default::default()
+            },
+            true,
+            true,
+            t0 + Duration::from_millis(25),
+            t0,
+            &first_udp_sent_seq,
+            &any_video_frame_acked,
+            &any_udp_frame_acked,
+            &last_udp_ack_ms,
+            &mut last_loss_pli_dedup,
+            &mut udp_loss_pli_window,
+            &mut relay_udp_qos_health,
+            &udp_demote_strikes,
+            &ctrl_tx,
+            &mut qos,
+            &mut extra_stream_slots,
+            &backend,
+            None,
+            &stream_hub,
+            &mut next_frame_at,
+        );
+        assert!(
+            any_video_frame_acked.load(std::sync::atomic::Ordering::Relaxed),
+            "Frame-0 TCP ACK must unlock relay KRP-UDP for subsequent frames"
+        );
+        assert!(
+            !any_udp_frame_acked.load(std::sync::atomic::Ordering::Relaxed),
+            "TCP Frame-0 ACK must NOT falsely mark UDP video itself as ACKed"
+        );
+        assert!(should_allow_relay_udp_video(true, true));
+
+        // 2. Tiny app-limited typing P-frames (2 KiB) must NOT rocket PrivateCloudRelay slow-start
+        //    from 4.8 Mbps to 45–100 Mbps while typing on a mostly static screen.
+        let mut typing_q = VideoQosController::new_for_link(true);
+        typing_q.set_link_profile(QosLinkProfile::PrivateCloudRelay);
+        typing_q.set_h264_mode(true);
+        typing_q.set_fps_cap(60);
+        typing_q.baseline_rtt_ms = Some(28.0);
+        typing_q.latest_rtt_ms = 28.0;
+        typing_q.arm_narrowband_relay_slow_start();
+        let initial_bps = typing_q.target_h264_bitrate_bps(true, false, false);
+        let mut cur_t = t0 + Duration::from_millis(300);
+        for seq in 1..=8u32 {
+            typing_q.record_frame_enqueued(seq, 2_000, false, cur_t);
+            typing_q.on_ack(
+                VideoFrameAck {
+                    acked_seq: seq,
+                    render_delay_ms: 4,
+                    jitter_ms: 1,
+                    ..Default::default()
+                },
+                cur_t + Duration::from_millis(28),
+            );
+            cur_t += Duration::from_millis(280);
+        }
+        assert!(
+            typing_q.target_h264_bitrate_bps(true, false, false) <= initial_bps.saturating_add(1_000_000),
+            "tiny app-limited typing frames must not rocket slow-start bitrate (before={initial_bps}, after={})",
+            typing_q.target_h264_bitrate_bps(true, false, false)
+        );
+        // 3. WAN-RTT (>= 18ms) PrivateCloudRelay caps inflight frames <= 12 and bytes <= 768 KiB
+        assert!(typing_q.max_in_flight_wan() <= 12);
+        assert!(typing_q.max_in_flight_wan_bytes() <= 768 * 1024);
+    }
+
+    #[test]
     fn qos_v5_viewport_2k_relay_clarity_and_dynamic_codec_balance() {
         use kuku_proto::PreferredVideoCodec;
         let t0 = Instant::now();
@@ -32105,39 +32275,57 @@ mod tests {
     #[test]
     fn lan_direct_wifi_jitter_guard_reverse_recovery_fast_snap_and_native_dims() {
         let t0 = Instant::now();
-        // (a) Wi-Fi handshake RTT 28-47ms does NOT flip LanDirect to WanP2pDirect.
-        for rtt in [28u32, 35, 47] {
+        // (a) Low-RTT Wi-Fi handshake RTT 8-19ms stays LanDirect; routed-campus >=20ms reclassifies.
+        for rtt in [8u32, 14, 19] {
             let mut q = VideoQosController::new_for_link(false);
             q.set_link_profile(QosLinkProfile::LanDirect);
             assert!(q.origin_is_lan_direct);
             q.seed_initial_rtt_ms(rtt);
             assert_eq!(q.link_profile(), QosLinkProfile::LanDirect, "rtt={rtt}ms must stay LanDirect");
         }
+        // 14ms TCP-demoted LanDirect must NOT bypass BBR rate control or congestion_scale.
+        let mut routed_tcp = VideoQosController::new_for_link(false);
+        routed_tcp.set_link_profile(QosLinkProfile::LanDirect);
+        routed_tcp.preset = StreamQualityPreset::Auto;
+        routed_tcp.set_h264_mode(true);
+        routed_tcp.has_live_rate_control = true;
+        routed_tcp.target_bps = 12_000_000.0;
+        routed_tcp.congestion_scale = 0.75;
+        routed_tcp.tcp_demoted = true;
+        routed_tcp.seed_initial_rtt_ms(14);
+        assert_eq!(routed_tcp.link_profile(), QosLinkProfile::LanDirect);
+        let routed_bps = routed_tcp.target_h264_bitrate_bps_for_mode(false, true, true, false);
+        assert!(routed_bps <= 12_000_000, "14ms TCP-demoted LanDirect must honor BBR target_bps, got {routed_bps}");
+        // 24ms routed-campus handshake RTT immediately reclassifies LanDirect -> WanP2pDirect.
+        let mut campus = VideoQosController::new_for_link(false);
+        campus.set_link_profile(QosLinkProfile::LanDirect);
+        campus.seed_initial_rtt_ms(24);
+        assert_eq!(campus.link_profile(), QosLinkProfile::WanP2pDirect);
 
-        // (b) Sustained >= 45ms pseudo-LAN ACKs (>= 15 ACKs) still reclassify LanDirect -> WanP2pDirect.
+        // (b) Sustained >= 20ms pseudo-LAN ACKs (>= 10 ACKs) reclassify LanDirect -> WanP2pDirect.
         let mut pseudo_lan = VideoQosController::new_for_link(false);
         pseudo_lan.set_link_profile(QosLinkProfile::LanDirect);
         pseudo_lan.set_h264_mode(true);
         pseudo_lan.target_bps = 80_000_000.0;
-        for i in 1..=14u32 {
+        for i in 1..=9u32 {
             let sent = t0 + Duration::from_millis(u64::from(i) * 10);
             pseudo_lan.record_frame_enqueued(i, 20_000, true, sent);
             pseudo_lan.on_ack(
                 VideoFrameAck { acked_seq: i, flags: 0, render_delay_ms: 4, rx_kbps_div8: 0, jitter_ms: 2 },
-                sent + Duration::from_millis(48),
+                sent + Duration::from_millis(24),
             );
             assert_eq!(pseudo_lan.link_profile(), QosLinkProfile::LanDirect);
         }
-        let sent15 = t0 + Duration::from_millis(150);
-        pseudo_lan.record_frame_enqueued(15, 20_000, true, sent15);
+        let sent10 = t0 + Duration::from_millis(100);
+        pseudo_lan.record_frame_enqueued(10, 20_000, true, sent10);
         pseudo_lan.on_ack(
-            VideoFrameAck { acked_seq: 15, flags: 0, render_delay_ms: 4, rx_kbps_div8: 0, jitter_ms: 2 },
-            sent15 + Duration::from_millis(48),
+            VideoFrameAck { acked_seq: 10, flags: 0, render_delay_ms: 4, rx_kbps_div8: 0, jitter_ms: 2 },
+            sent10 + Duration::from_millis(24),
         );
         assert_eq!(pseudo_lan.link_profile(), QosLinkProfile::WanP2pDirect);
         assert!(pseudo_lan.origin_is_lan_direct);
 
-        // (c) Reverse hysteresis restores LanDirect and clears auto_res_cap_px once min_rtt < 15ms for >= 3s.
+        // (c) Reverse hysteresis restores LanDirect and clears auto_res_cap_px once min_rtt < 10ms for >= 3s.
         pseudo_lan.auto_res_cap_px = 1080;
         pseudo_lan.res_failed_promotions = 2;
         pseudo_lan.res_demote_cond_since = Some(t0);
@@ -32168,7 +32356,7 @@ mod tests {
         assert!(pseudo_lan.res_demote_cond_since.is_none());
 
         // (d) fast_snap_eligible guards origin_is_lan_direct on moderate queue (< 120ms, non-demoted)
-        //     when min_rtt < 20ms or goodput < 8 Mbps, while still allowing severe congestion (>= 120ms).
+        //     when min_rtt < 10ms or goodput < 8 Mbps, while allowing TCP-demoted & severe congestion (>= 120ms).
         let mut snap_q = VideoQosController::new_for_link(false);
         snap_q.set_link_profile(QosLinkProfile::LanDirect);
         snap_q.seed_initial_rtt_ms(55); // reclassified to WanP2pDirect, origin_is_lan_direct=true
@@ -32181,6 +32369,8 @@ mod tests {
         snap_q.min_rtt.observe(6.0, t0);
         assert!(!snap_q.is_fast_snap_eligible(100.0));
         assert!(snap_q.is_fast_snap_eligible(120.0));
+        snap_q.tcp_demoted = true;
+        assert!(snap_q.is_fast_snap_eligible(100.0));
 
         // (e) hw_max_h > 0 must NOT overwrite native source dimensions.
         let mut dim_q = VideoQosController::new_for_link(false);
@@ -32311,14 +32501,17 @@ mod tests {
         floor_q.set_data_saver(Some(true));
         assert_eq!(floor_q.auto_bitrate_floor_bps(20.0), 220_000.0);
 
-        // (c) origin_is_lan_direct with min_rtt = 2ms & tcp_demoted = true shields fast_snap below 120ms.
+        // (c) origin_is_lan_direct with min_rtt = 2ms shields fast_snap below 120ms when not TCP-demoted;
+        //     once TCP-demoted on a high-SRTT link, fast_snap is allowed at >=90ms to clear stalls.
         let mut snap_q = VideoQosController::new_for_link(false);
         snap_q.set_link_profile(QosLinkProfile::LanDirect);
         snap_q.min_rtt.observe(2.0, t0);
         snap_q.srtt_ms = 25.0;
-        snap_q.tcp_demoted = true;
+        snap_q.tcp_demoted = false;
         assert!(!snap_q.is_fast_snap_eligible(100.0));
         assert!(snap_q.is_fast_snap_eligible(120.0));
+        snap_q.tcp_demoted = true;
+        assert!(snap_q.is_fast_snap_eligible(100.0));
     }
 
     #[test]
@@ -33158,5 +33351,66 @@ mod tests {
             welcome_udp_port_for_peer(17582, true, v6, false),
             Some(17582)
         );
+    }
+
+    #[test]
+    fn adaptive_hybrid_idle_delay_backs_off_during_keyframe_burst() {
+        assert_eq!(adaptive_hybrid_idle_delay_ms(75, 0), 75);
+        assert_eq!(adaptive_hybrid_idle_delay_ms(115, 3), 115);
+        assert_eq!(adaptive_hybrid_idle_delay_ms(75, 4), 400);
+        assert_eq!(adaptive_hybrid_idle_delay_ms(115, 6), 400);
+        assert_eq!(adaptive_hybrid_idle_delay_ms(260, 5), 520);
+        assert_eq!(adaptive_hybrid_idle_delay_ms(500, 10), 800);
+    }
+
+    #[test]
+    fn passive_host_clipboard_suppresses_seq_only_bumps_with_identical_content() {
+        let base = ClipboardFingerprint {
+            seq: 10,
+            text: "same-text".to_owned(),
+            files: Vec::new(),
+            image_hash: None,
+        };
+        let seq_bump_11 = ClipboardFingerprint {
+            seq: 11,
+            ..base.clone()
+        };
+        let seq_bump_12 = ClipboardFingerprint {
+            seq: 12,
+            ..base.clone()
+        };
+        assert!(!should_push_host_clipboard_snapshot(&base, &seq_bump_11));
+        assert!(!should_push_host_clipboard_snapshot(
+            &seq_bump_11,
+            &seq_bump_12
+        ));
+
+        let changed_text = ClipboardFingerprint {
+            seq: 13,
+            text: "new-text".to_owned(),
+            ..base.clone()
+        };
+        assert!(should_push_host_clipboard_snapshot(
+            &seq_bump_12,
+            &changed_text
+        ));
+
+        let img_a = ClipboardFingerprint {
+            seq: 20,
+            text: String::new(),
+            files: Vec::new(),
+            image_hash: Some([0xAA; 32]),
+        };
+        let img_a_bumped = ClipboardFingerprint {
+            seq: 21,
+            ..img_a.clone()
+        };
+        let img_b = ClipboardFingerprint {
+            seq: 22,
+            image_hash: Some([0xBB; 32]),
+            ..img_a.clone()
+        };
+        assert!(!should_push_host_clipboard_snapshot(&img_a, &img_a_bumped));
+        assert!(should_push_host_clipboard_snapshot(&img_a_bumped, &img_b));
     }
 }

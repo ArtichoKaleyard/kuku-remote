@@ -1317,6 +1317,14 @@
     "videoCodecAv1": "AV1",
     "videoCodecVp9": "VP9",
     "videoCodecUnsupportedHint": "No compatible en ambos extremos",
+    "videoDecoderLabel": "Decodificador de video",
+    "videoDecoderAuto": "Auto (preferir HW)",
+    "videoDecoderHardware": "Hardware",
+    "videoDecoderSoftware": "Software",
+    "videoDecoderAutoShort": "Auto",
+    "videoDecoderHardwareShort": "HW",
+    "videoDecoderSoftwareShort": "SW",
+    "videoDecoderHint": "Cambia a decodificación por software si la aceleración por hardware causa pantalla negra o artefactos en Linux o GPU antiguas (se aplica al instante)",
     "scaleCover": "Cubrir (recorte)",
     "scaleCoverShort": "Cubrir",
     "scaleCoverHint": "Llena la pantalla sin deformar; desplaza para ver bordes",
@@ -4165,5 +4173,12 @@
     "collapseToolbar": "Ocultar barra",
     "expandToolbar": "Mostrar barra",
     "resetOtherSettings": "Restablecer valores"
+  },
+  "hostGuard": {
+    "hideToTrayTooltip": "Ocultar en la bandeja durante esta sesión"
+  },
+  "settings": {
+    "defaultFitWindowOnConnectTitle": "Ajustar resolución automáticamente al conectar",
+    "defaultFitWindowOnConnectDesc": "Activa automáticamente «Ajustar resolución a la ventana» al conectar con un escritorio si no hay una política específica para el dispositivo."
   }
 }

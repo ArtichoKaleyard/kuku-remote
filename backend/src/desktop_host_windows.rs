@@ -503,6 +503,10 @@ unsafe extern "system" {
     fn MonitorFromWindow(hwnd: *mut c_void, dw_flags: u32) -> *mut c_void;
     fn MonitorFromPoint(pt: POINT, dw_flags: u32) -> *mut c_void;
     fn GetClipCursor(lp_rect: *mut RECT) -> i32;
+    fn ClipCursor(lp_rect: *const RECT) -> i32;
+    fn SetCursorPos(x: i32, y: i32) -> i32;
+    fn GetKeyboardLayout(id_thread: u32) -> *mut c_void;
+    fn VkKeyScanExW(ch: u16, dwhkl: *mut c_void) -> i16;
     fn GetAncestor(hwnd: *mut c_void, ga_flags: u32) -> *mut c_void;
     fn GetCursorPos(lp_point: *mut POINT) -> i32;
     fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
@@ -14408,44 +14412,17 @@ fn dispatch_input_inner(
                     modifiers,
                     ..
                 } => {
-                    let mod_bit: u8 = match *usb_hid_usage {
-                        0xE0 => 0x01,
-                        0xE1 => 0x02,
-                        0xE2 => 0x04,
-                        0xE3 => 0x08,
-                        0xE4 => 0x10,
-                        0xE5 => 0x20,
-                        0xE6 => 0x40,
-                        0xE7 => 0x80,
-                        _ => 0,
-                    };
-                    let mut next = if state.routed_via_uac_bridge {
+                    let prev_bridge_mods = if state.routed_via_uac_bridge {
                         state.uac_bridge_mods
                     } else {
                         state.held_modifier_mask
                     };
-                    if mod_bit != 0 {
-                        if *pressed {
-                            next |= mod_bit;
-                        } else {
-                            next &= !mod_bit;
-                        }
-                    }
-                    // Combine caller-reported modifier bits without clearing held Right-side bits
-                    // unless both sides are released.
-                    if (*modifiers & 0x01) == 0 && (*modifiers & 0x10) == 0 && mod_bit != 0x01 && mod_bit != 0x10 && !*pressed {
-                        next &= !(0x01 | 0x10);
-                    }
-                    if (*modifiers & 0x04) == 0 && (*modifiers & 0x40) == 0 && mod_bit != 0x04 && mod_bit != 0x40 && !*pressed {
-                        next &= !(0x04 | 0x40);
-                    }
-                    if (*modifiers & 0x08) == 0 && (*modifiers & 0x80) == 0 && mod_bit != 0x08 && mod_bit != 0x80 && !*pressed {
-                        next &= !(0x08 | 0x80);
-                    }
-                    if *pressed {
-                        next |= *modifiers;
-                    }
-                    next
+                    super::compute_uac_bridge_next_mods(
+                        prev_bridge_mods,
+                        *usb_hid_usage,
+                        *pressed,
+                        *modifiers,
+                    )
                 }
                 _ => state.uac_bridge_mods,
             };
@@ -14565,6 +14542,8 @@ fn dispatch_input_inner(
                 crate::win_service::nudge_ensure_uac_service_async();
             } else if state.routed_via_uac_bridge {
                 state.routed_via_uac_bridge = false;
+                state.uac_bridge_buttons = 0;
+                state.uac_bridge_mods = 0;
                 let _ = crate::win_service::uac_bridge_dispatch_input(
                     monitor,
                     &KrpInputPacket::ReleaseAll,
@@ -14594,7 +14573,7 @@ fn dispatch_input_inner(
                 state.seeded_abs = true;
             }
             let mut flags = 0u32;
-            let ((dx, dy), (inject_sx, inject_sy)) = if *relative {
+            let ((dx, dy), (inject_sx, inject_sy), virt_rect_opt) = if *relative {
                 flags |= MOUSEEVENTF_MOVE;
                 let mut cur_pt = POINT { x: 0, y: 0 };
                 if !cfg!(test) {
@@ -14608,6 +14587,7 @@ fn dispatch_input_inner(
                         cur_pt.x.saturating_add(*x_or_dx),
                         cur_pt.y.saturating_add(*y_or_dy),
                     ),
+                    None,
                 )
             } else {
                 let rc = resolve_target_monitor_rect(monitor);
@@ -14628,7 +14608,16 @@ fn dispatch_input_inner(
                 let ax = (((rel_x * 65_536) + 32_768 + (vw - 1)) / vw).clamp(0, 65_535) as i32;
                 let ay = (((rel_y * 65_536) + 32_768 + (vh - 1)) / vh).clamp(0, 65_535) as i32;
                 flags |= MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-                ((ax, ay), (target_x as i32, target_y as i32))
+                (
+                    (ax, ay),
+                    (target_x as i32, target_y as i32),
+                    Some((
+                        vx as i32,
+                        vy as i32,
+                        (vx + vw) as i32,
+                        (vy + vh) as i32,
+                    )),
+                )
             };
             let moved_px = if *relative {
                 let rdx = i64::from(*x_or_dx);
@@ -14702,6 +14691,36 @@ fn dispatch_input_inner(
                 };
             }
             state.last_buttons = cur;
+            let has_btn_down = (btn_flags
+                & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_MIDDLEDOWN))
+                != 0;
+            if !cfg!(test)
+                && !*relative
+                && has_btn_down
+                && let Some(virt_rc) = virt_rect_opt
+            {
+                let mut clip_rc: RECT = unsafe { zeroed() };
+                if unsafe { GetClipCursor(&mut clip_rc) } != 0
+                    && super::should_clear_host_clip_cursor(
+                        false,
+                        true,
+                        inject_sx,
+                        inject_sy,
+                        (clip_rc.left, clip_rc.top, clip_rc.right, clip_rc.bottom),
+                        virt_rc,
+                    )
+                {
+                    unsafe {
+                        let _ = ClipCursor(ptr::null());
+                        let _ = SetCursorPos(inject_sx, inject_sy);
+                    }
+                    if let Some(det) = WIN_SMART_RELATIVE_DETECTOR.get()
+                        && let Ok(mut guard) = det.lock()
+                    {
+                        *guard = super::WinSmartRelativeCursorDetector::default();
+                    }
+                }
+            }
             let mut batch = Vec::with_capacity(5);
             if !*relative && btn_flags != 0 {
                 // Separate absolute pointer positioning from button down/up so XAML / WinUI
@@ -15332,11 +15351,16 @@ fn dispatch_input_inner(
             if text.is_empty() {
                 return Ok(());
             }
-            let (total_u16, has_ctrl_vk, chunks) = build_win_text_commit_chunks(text);
-            if chunks.is_empty() {
+            if cfg!(test) {
                 return Ok(());
             }
-            if cfg!(test) {
+            let (focus_hwnd, is_paced_wnd, is_vm_guest_wnd) = inspect_foreground_for_text_commit();
+            let (total_u16, has_ctrl_vk, chunks) = if is_vm_guest_wnd {
+                build_win_vm_text_commit_chunks(text, focus_hwnd)
+            } else {
+                build_win_text_commit_chunks(text)
+            };
+            if chunks.is_empty() {
                 return Ok(());
             }
 
@@ -15377,9 +15401,7 @@ fn dispatch_input_inner(
                 !mod_release.is_empty() && !send_inputs(&mod_release);
 
             if !local_uipi_blocked {
-                // 2. Cancel active IME composition window when emitting VK_RETURN / VK_TAB / VK_BACK
-                //    and check if the target window (`mstsc.exe`, `conhost`, `WindowsTerminal`) requires pacing.
-                let (focus_hwnd, is_paced_wnd) = inspect_foreground_for_text_commit();
+                // 2. Cancel active IME composition window when emitting VK_RETURN / VK_TAB / VK_BACK.
                 let _ime_guard = if has_ctrl_vk {
                     ScopedWinImeSuspend::try_suspend(focus_hwnd)
                 } else {
@@ -15808,8 +15830,132 @@ fn hwnd_class_requires_text_pacing(hwnd: *mut c_void) -> bool {
         || cls.eq_ignore_ascii_case("CASCADIA_HOSTING_WINDOW_CLASS")
 }
 
-fn inspect_foreground_for_text_commit() -> (*mut c_void, bool) {
+/// Builds `SendInput` chunks for hypervisor guest windows (e.g. VMware Workstation `MKSEmbedded` /
+/// `VMUIFrame`), translating printable ASCII via foreground-thread `GetKeyboardLayout` +
+/// `VkKeyScanExW` into real VK/scancode key events (accounting for `CapsLock` and Ctrl/AltGr
+/// chords) because VMware MKS ignores `KEYEVENTF_UNICODE` (`VK_PACKET`) events.
+fn build_win_vm_text_commit_chunks(text: &str, focus_hwnd: *mut c_void) -> (usize, bool, Vec<Vec<INPUT>>) {
+    const MAX_CHUNK_INPUTS: usize = 32;
+    let mut chunks: Vec<Vec<INPUT>> = Vec::new();
+    let mut cur_chunk: Vec<INPUT> = Vec::with_capacity(MAX_CHUNK_INPUTS);
+    let mut total_units = 0usize;
+    let mut has_ctrl_vk = false;
+    let hkl = unsafe {
+        let fg_tid = if !focus_hwnd.is_null() {
+            GetWindowThreadProcessId(focus_hwnd, ptr::null_mut())
+        } else {
+            0
+        };
+        GetKeyboardLayout(fg_tid)
+    };
+    let caps_lock_on = unsafe { (GetKeyState(0x14) & 1) != 0 };
+
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' && chars.peek() == Some(&'\n') {
+            let _ = chars.next();
+        }
+        let ctrl_vk = match ch {
+            '\r' | '\n' => Some((0x0Du16, 0x28u16)), // VK_RETURN
+            '\t' => Some((0x09, 0x2B)),              // VK_TAB
+            '\x08' | '\x7f' => Some((0x08, 0x2A)),   // VK_BACK
+            _ => None,
+        };
+        if let Some((vk, hid)) = ctrl_vk {
+            has_ctrl_vk = true;
+            if !cur_chunk.is_empty() {
+                chunks.push(std::mem::take(&mut cur_chunk));
+            }
+            total_units += 1;
+            chunks.push(vec![
+                make_vk_input(vk, hid, true),
+                make_vk_input(vk, hid, false),
+            ]);
+            continue;
+        }
+
+        if ch.is_ascii() && (0x20..=0x7E).contains(&(ch as u32)) {
+            let vk_scan = unsafe { VkKeyScanExW(ch as u16, hkl) };
+            let vk = (vk_scan & 0xFF) as u16;
+            let shift_state = (vk_scan >> 8) & 0xFF;
+            if vk_scan != -1 && vk != 0 && (shift_state & !0x07) == 0 {
+                let mut need_shift = (shift_state & 0x01) != 0;
+                if caps_lock_on && ch.is_ascii_alphabetic() {
+                    need_shift = !need_shift;
+                }
+                let need_ctrl = (shift_state & 0x02) != 0;
+                let need_alt = (shift_state & 0x04) != 0;
+                let needed_inputs =
+                    2 + usize::from(need_shift) * 2 + usize::from(need_ctrl) * 2 + usize::from(need_alt) * 2;
+                if cur_chunk.len() + needed_inputs > MAX_CHUNK_INPUTS && !cur_chunk.is_empty() {
+                    chunks.push(std::mem::take(&mut cur_chunk));
+                }
+                if need_ctrl {
+                    cur_chunk.push(make_vk_input(0xA2, 0xE0, true)); // LCtrl down
+                }
+                if need_alt {
+                    cur_chunk.push(make_vk_input(0xA4, 0xE2, true)); // LAlt down
+                }
+                if need_shift {
+                    cur_chunk.push(make_vk_input(0xA0, 0xE1, true)); // LShift down
+                }
+                cur_chunk.push(make_vk_input(vk, 0, true));
+                cur_chunk.push(make_vk_input(vk, 0, false));
+                if need_shift {
+                    cur_chunk.push(make_vk_input(0xA0, 0xE1, false)); // LShift up
+                }
+                if need_alt {
+                    cur_chunk.push(make_vk_input(0xA4, 0xE2, false)); // LAlt up
+                }
+                if need_ctrl {
+                    cur_chunk.push(make_vk_input(0xA2, 0xE0, false)); // LCtrl up
+                }
+                total_units += 1;
+                continue;
+            }
+        }
+
+        let mut u16_buf = [0u16; 2];
+        let encoded = ch.encode_utf16(&mut u16_buf);
+        let needed_inputs = encoded.len() * 2;
+        if cur_chunk.len() + needed_inputs > MAX_CHUNK_INPUTS && !cur_chunk.is_empty() {
+            chunks.push(std::mem::take(&mut cur_chunk));
+        }
+        if encoded.len() == 2 {
+            let (hi, lo) = (encoded[0], encoded[1]);
+            cur_chunk.push(make_unicode_input(hi, false));
+            cur_chunk.push(make_unicode_input(lo, false));
+            cur_chunk.push(make_unicode_input(lo, true));
+            cur_chunk.push(make_unicode_input(hi, true));
+        } else {
+            let u = encoded[0];
+            cur_chunk.push(make_unicode_input(u, false));
+            cur_chunk.push(make_unicode_input(u, true));
+        }
+        total_units += encoded.len();
+    }
+    if !cur_chunk.is_empty() {
+        chunks.push(cur_chunk);
+    }
+    (total_units, has_ctrl_vk, chunks)
+}
+
+fn hwnd_is_vm_guest_class(hwnd: *mut c_void) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 96];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return false;
+    }
+    let cls = String::from_utf16_lossy(&buf[..len as usize]);
+    super::is_windows_vm_guest_window_class(&cls)
+}
+
+fn inspect_foreground_for_text_commit() -> (*mut c_void, bool, bool) {
     unsafe {
+        const GA_ROOT: u32 = 2;
         let fg = GetForegroundWindow();
         let mut gti: GUITHREADINFO = zeroed();
         gti.cb_size = size_of::<GUITHREADINFO>() as u32;
@@ -15820,7 +15966,16 @@ fn inspect_foreground_for_text_commit() -> (*mut c_void, bool) {
         };
         let paced = hwnd_class_requires_text_pacing(fg)
             || (focus != fg && hwnd_class_requires_text_pacing(focus));
-        (focus, paced)
+        let root = if !fg.is_null() {
+            let r = GetAncestor(fg, GA_ROOT);
+            if r.is_null() { fg } else { r }
+        } else {
+            ptr::null_mut()
+        };
+        let is_vm_guest = hwnd_is_vm_guest_class(fg)
+            || (focus != fg && hwnd_is_vm_guest_class(focus))
+            || (root != fg && hwnd_is_vm_guest_class(root));
+        (focus, paced, is_vm_guest)
     }
 }
 
@@ -16979,20 +17134,30 @@ fn detect_win_smart_relative_cursor(ci: &CURSORINFO, target_monitor_rect: Option
         let has_hcursor = !ci.h_cursor.is_null();
 
         let fg = GetForegroundWindow();
-        let is_shell_foreground = if !fg.is_null() {
+        let (is_shell_foreground, is_vm_guest_foreground) = if !fg.is_null() {
             let mut cls_buf = [0u16; 64];
             let cls_len = GetClassNameW(fg, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
-            if cls_len > 0 {
+            let cls_shell_vm = if cls_len > 0 {
                 let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
-                matches!(
+                let shell = matches!(
                     cls.as_str(),
                     "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-                )
+                );
+                let vm = super::is_windows_vm_guest_window_class(&cls);
+                (shell, vm)
+            } else {
+                (false, false)
+            };
+            let root_vm = if !cls_shell_vm.1 {
+                const GA_ROOT: u32 = 2;
+                let root = GetAncestor(fg, GA_ROOT);
+                !root.is_null() && root != fg && hwnd_is_vm_guest_class(root)
             } else {
                 false
-            }
+            };
+            (cls_shell_vm.0, cls_shell_vm.1 || root_vm)
         } else {
-            false
+            (false, false)
         };
 
         let mut clip_rc: RECT = zeroed();
@@ -17046,7 +17211,7 @@ fn detect_win_smart_relative_cursor(ci: &CURSORINFO, target_monitor_rect: Option
             cursor_showing,
             has_hcursor,
             is_tight_clip,
-            is_sub_monitor_clip,
+            is_sub_monitor_clip: is_sub_monitor_clip && !is_vm_guest_foreground,
             cursor_in_clip_rect,
             is_shell_foreground,
             cursor_pos: (ci.pt_screen_pos.x, ci.pt_screen_pos.y),
@@ -19262,18 +19427,13 @@ fn is_process_uiaccess_win32() -> bool {
 const WIN_BLACKOUT_WM_DWMCOMPOSITIONCHANGED: u32 = 0x031E;
 const WM_DWMCOMPOSITIONCHANGED: u32 = WIN_BLACKOUT_WM_DWMCOMPOSITIONCHANGED;
 
-fn apply_privacy_curtain_dwm_peek_protection(hwnd: *mut c_void) -> (i32, i32, i32) {
-    if hwnd.is_null() {
-        return (-1, -1, -1);
-    }
-    const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
-    const DWMWA_DISALLOW_PEEK: u32 = 11;
-    const DWMWA_EXCLUDED_FROM_PEEK: u32 = 12;
-    type DwmSetWindowAttributeFn =
-        unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32;
+type DwmSetWindowAttributeFn =
+    unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32;
+
+fn load_dwm_set_window_attribute() -> Option<DwmSetWindowAttributeFn> {
     static DWM_SET_WINDOW_ATTRIBUTE_FN: std::sync::OnceLock<Option<DwmSetWindowAttributeFn>> =
         std::sync::OnceLock::new();
-    let func = *DWM_SET_WINDOW_ATTRIBUTE_FN.get_or_init(|| unsafe {
+    *DWM_SET_WINDOW_ATTRIBUTE_FN.get_or_init(|| unsafe {
         let dwmapi = wide_z("dwmapi.dll");
         // Hold our own module reference so the cached function pointer stays valid for process lifetime.
         let hmod = LoadLibraryW(dwmapi.as_ptr());
@@ -19288,8 +19448,47 @@ fn apply_privacy_curtain_dwm_peek_protection(hwnd: *mut c_void) -> (i32, i32, i3
                 proc,
             ))
         }
-    });
-    let Some(set_attr) = func else {
+    })
+}
+
+/// Applies native Windows 11 rounded corners (`DWMWA_WINDOW_CORNER_PREFERENCE = 33`,
+/// `DWMWCP_ROUND = 2`) to a frameless top-level window such as `host-guard-banner`.
+/// Safe no-op returning `false` on Windows 10 (`build < 22000`) or invalid HWNDs.
+pub fn set_win_window_rounded_corners(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 || windows_build_number() < 22000 {
+        return false;
+    }
+    let hwnd = hwnd_raw as *mut c_void;
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return false;
+        }
+    }
+    let Some(set_attr) = load_dwm_set_window_attribute() else {
+        return false;
+    };
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
+    let pref: u32 = DWMWCP_ROUND;
+    let hr = unsafe {
+        set_attr(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&pref as *const u32) as *const c_void,
+            size_of::<u32>() as u32,
+        )
+    };
+    hr == 0
+}
+
+fn apply_privacy_curtain_dwm_peek_protection(hwnd: *mut c_void) -> (i32, i32, i32) {
+    if hwnd.is_null() {
+        return (-1, -1, -1);
+    }
+    const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+    const DWMWA_DISALLOW_PEEK: u32 = 11;
+    const DWMWA_EXCLUDED_FROM_PEEK: u32 = 12;
+    let Some(set_attr) = load_dwm_set_window_attribute() else {
         return (-1, -1, -1);
     };
     let enabled: i32 = 1;

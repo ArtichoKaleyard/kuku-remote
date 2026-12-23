@@ -1316,6 +1316,14 @@
     "videoCodecAv1": "AV1",
     "videoCodecVp9": "VP9",
     "videoCodecUnsupportedHint": "Not supported by both controller decoder and host encoder",
+    "videoDecoderLabel": "Video Decoder",
+    "videoDecoderAuto": "Auto (Prefer HW)",
+    "videoDecoderHardware": "Hardware",
+    "videoDecoderSoftware": "Software",
+    "videoDecoderAutoShort": "Auto",
+    "videoDecoderHardwareShort": "HW",
+    "videoDecoderSoftwareShort": "SW",
+    "videoDecoderHint": "Switch to Software decoding if hardware acceleration causes a black screen or artifacts on Linux or older GPUs (applies immediately)",
     "scaleCover": "Cover (Crop)",
     "scaleCoverShort": "Cover",
     "scaleCoverHint": "Fill screen preserving aspect ratio; pan to view cropped edges",
@@ -4164,5 +4172,12 @@
     "collapseToolbar": "Collapse toolbar",
     "expandToolbar": "Expand toolbar",
     "resetOtherSettings": "Reset to defaults"
+  },
+  "hostGuard": {
+    "hideToTrayTooltip": "Hide to tray for this session"
+  },
+  "settings": {
+    "defaultFitWindowOnConnectTitle": "Auto-fit remote resolution on connect",
+    "defaultFitWindowOnConnectDesc": "Automatically enable \"Fit Window Resolution\" when connecting to a desktop host if no per-device resolution policy overrides it."
   }
 }

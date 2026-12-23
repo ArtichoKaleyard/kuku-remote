@@ -2016,7 +2016,7 @@ impl HostUdpSessionHandle {
         let cur_bps_for_fec = self.slot.target_bps.load(Ordering::Relaxed);
         let narrowband_link = !is_lan_peer && cur_bps_for_fec > 0 && cur_bps_for_fec <= 6_000_000;
         let srtt_ms = self.slot.srtt_ms.load(Ordering::Relaxed);
-        let clean_low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 25 && fec_group_size == 0;
+        let clean_low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && fec_group_size == 0;
         // Proactively attach Parity FEC on WAN (>= 6 Mbps) and lossy/higher-RTT LAN multi-chunk
         // frames, while disabling speculative +25% parity bloat on narrowband <= 6 Mbps links
         // so 3M–5M relays/policers are never flooded (`docs/33` §4).
@@ -2096,12 +2096,12 @@ impl HostUdpSessionHandle {
         let burst_wire_bytes: usize = dgrams.iter().map(Vec::len).sum();
         let actual_sndbuf = self.mux.actual_udp_sndbuf;
         let exceeds_sndbuf_half = burst_wire_bytes > (actual_sndbuf / 2).max(64 * 1024);
-        let low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 30 && !exceeds_sndbuf_half;
+        let low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && !exceeds_sndbuf_half;
         let cur_bps_for_burst = self.slot.target_bps.load(Ordering::Relaxed);
         let lan_loss_active = is_lan_peer && fec_group_size > 0;
         let fast_burst_cap = if lan_loss_active {
             8
-        } else if is_lan_peer && srtt_ms > 0 && srtt_ms < 15 && !exceeds_sndbuf_half {
+        } else if is_lan_peer && srtt_ms > 0 && srtt_ms < 6 && !exceeds_sndbuf_half {
             32
         } else if low_rtt_lan {
             16
@@ -2142,7 +2142,7 @@ impl HostUdpSessionHandle {
             );
             let pace_stride = if lan_loss_active {
                 8
-            } else if is_lan_peer && srtt_ms > 0 && srtt_ms < 15 && exceeds_sndbuf_half {
+            } else if is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && exceeds_sndbuf_half {
                 32
             } else if !is_lan_peer {
                 6
@@ -2234,8 +2234,8 @@ fn compute_udp_pacing_params_for_sndbuf_with_loss(
     }
     let sndbuf_half = (actual_udp_sndbuf / 2).max(64 * 1024);
     let exceeds_sndbuf_half = burst_wire_bytes > sndbuf_half;
-    let low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 30 && !exceeds_sndbuf_half;
-    let lan_sndbuf_fast = is_lan_peer && srtt_ms > 0 && srtt_ms < 15 && exceeds_sndbuf_half;
+    let low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && !exceeds_sndbuf_half;
+    let lan_sndbuf_fast = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && exceeds_sndbuf_half;
     let pace_bps = if lan_sndbuf_fast {
         if srtt_ms < 10 {
             400_000_000u64
@@ -2258,8 +2258,20 @@ fn compute_udp_pacing_params_for_sndbuf_with_loss(
         16u64
     };
     let burst_bits: u64 = stride * (UDP_PROBE_WIRE_LEN as u64) * 8;
-    let max_pace_us = if !is_lan_peer { 8_000 } else { 900 };
-    let pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(200, max_pace_us);
+    let max_pace_us = if !is_lan_peer {
+        8_000
+    } else if lan_sndbuf_fast {
+        1_200
+    } else {
+        900
+    };
+    let raw_pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(200, max_pace_us);
+    // Avoid skipping the first `>= 1ms` sleep when a burst already exceeds half of `SO_SNDBUF`.
+    let pace_us = if lan_sndbuf_fast {
+        raw_pace_us.max(1_000)
+    } else {
+        raw_pace_us
+    };
     let max_pace_budget = if low_rtt_lan {
         Duration::from_millis(5)
     } else if lan_sndbuf_fast {
@@ -4673,9 +4685,15 @@ mod tests {
 
     #[test]
     fn lan_pacing_fast_path_tolerates_decode_rtt_and_keeps_confirmed_probe_compact() {
-        // LAN with 22ms OP_VIDEO_ACK RTT (including WebCodecs decode delay) must stay in 5ms fast path
+        // Routed-campus LAN with 22ms RTT must engage smooth pacing (>=25ms budget) instead of 5ms bursts.
         let (_, budget_22ms) = compute_udp_pacing_params(true, 22, 24_000_000, 150);
-        assert_eq!(budget_22ms, Duration::from_millis(5));
+        assert!(
+            budget_22ms >= Duration::from_millis(25),
+            "22ms routed LAN must not use 5ms burst budget, got {budget_22ms:?}"
+        );
+        // True <10ms local LAN stays in the 5ms fast path.
+        let (_, budget_8ms) = compute_udp_pacing_params(true, 8, 24_000_000, 150);
+        assert_eq!(budget_8ms, Duration::from_millis(5));
 
         // Initial unconfirmed PMTU probe keeps full UDP_PROBE_PLAIN_LEN echo; confirmed keepalive is 16B
         let mut probe_unconfirmed = vec![0u8; UDP_PROBE_PLAIN_LEN];

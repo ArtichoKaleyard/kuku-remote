@@ -56,6 +56,10 @@ pub const OP_RELEASE_ALL: u8 = 0x09;
 pub const OP_SET_PRIVACY_BLACKOUT: u8 = 0x0A;
 #[cfg(target_os = "linux")]
 pub const OP_PRIVACY_HEARTBEAT: u8 = 0x0B;
+#[cfg(target_os = "linux")]
+pub const OP_READ_PRELOGIN_DIAG_TAIL: u8 = 0x0C;
+#[cfg(target_os = "linux")]
+pub const PRELOGIN_DIAG_TAIL_MAX_BYTES: usize = 32 * 1024;
 
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -439,6 +443,9 @@ pub trait HelperServiceHandler: Send + Sync + 'static {
     ) -> PrivacyBlackoutResp;
     fn on_privacy_heartbeat(&self, conn_id: u64) -> PrivacyBlackoutResp;
     fn on_privacy_client_disconnected(&self, conn_id: u64);
+    fn on_read_prelogin_diag_tail(&self) -> Option<String> {
+        None
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -771,6 +778,18 @@ fn handle_helper_client(
                 }
                 if let Ok(bytes) = serde_json::to_vec(&resp)
                     && write_exact_frame(&mut stream, OP_PRIVACY_HEARTBEAT, &bytes).is_err()
+                {
+                    break;
+                }
+            }
+            OP_READ_PRELOGIN_DIAG_TAIL => {
+                let text = handler.on_read_prelogin_diag_tail().unwrap_or_default();
+                let resp = BoolResp {
+                    ok: !text.is_empty(),
+                    message: (!text.is_empty()).then_some(text),
+                };
+                if let Ok(bytes) = serde_json::to_vec(&resp)
+                    && write_exact_frame(&mut stream, OP_READ_PRELOGIN_DIAG_TAIL, &bytes).is_err()
                 {
                     break;
                 }
@@ -1365,6 +1384,20 @@ pub fn helper_set_privacy_blackout(
         let (_, resp_bytes) = read_exact_frame(&mut conn.stream)?;
         serde_json::from_slice::<PrivacyBlackoutResp>(&resp_bytes).map_err(|e| e.to_string())
     })
+}
+
+#[cfg(target_os = "linux")]
+pub fn helper_read_prelogin_diag_tail() -> Option<String> {
+    if crate::linux_service::is_linux_prelogin_service_mode() {
+        return None;
+    }
+    with_control_helper_client(|conn| {
+        write_exact_frame(&mut conn.stream, OP_READ_PRELOGIN_DIAG_TAIL, b"{}")?;
+        let (_, resp_bytes) = read_exact_frame(&mut conn.stream)?;
+        let resp = serde_json::from_slice::<BoolResp>(&resp_bytes).map_err(|e| e.to_string())?;
+        Ok(if resp.ok { resp.message } else { None })
+    })
+    .flatten()
 }
 
 #[cfg(target_os = "linux")]

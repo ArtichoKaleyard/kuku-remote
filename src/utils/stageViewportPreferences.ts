@@ -167,6 +167,8 @@ export interface StageShortcutPreferences {
   mobileFloatingMouseVisible: boolean;
   /** Automatically create a matching virtual display on mobile when host aspect ratio differs > 4% (`false` default). */
   mobileAutoVddOnAspectMismatch: boolean;
+  /** Automatically enable "Fit Window Resolution" on desktop connects when no per-device policy overrides it (`false` default). */
+  defaultFitWindowResolutionOnConnect: boolean;
   /** Target display strategy for "Fit Window Resolution" (`"physical"` default mutates the current monitor temporarily; `"virtual_experimental"` never mutates physical monitors and uses a session virtual display when ready). */
   fitWindowDisplayTarget: FitWindowDisplayTarget;
   /** User-configurable exclusive stage hotkeys (Ctrl+Alt+F fullscreen toggle, topbar lock, monitor switch, mouse lock, exit stage). */
@@ -217,6 +219,7 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   mobileShowMicInQuickBar: false,
   mobileFloatingMouseVisible: true,
   mobileAutoVddOnAspectMismatch: false,
+  defaultFitWindowResolutionOnConnect: false,
   fitWindowDisplayTarget: "physical",
   customShortcuts: { ...DEFAULT_CUSTOM_STAGE_SHORTCUTS },
 };
@@ -800,6 +803,10 @@ function normalizeStageShortcutPreferences(
       typeof parsed.mobileAutoVddOnAspectMismatch === "boolean"
         ? parsed.mobileAutoVddOnAspectMismatch
         : DEFAULT_STAGE_SHORTCUT_PREFS.mobileAutoVddOnAspectMismatch,
+    defaultFitWindowResolutionOnConnect:
+      typeof parsed.defaultFitWindowResolutionOnConnect === "boolean"
+        ? parsed.defaultFitWindowResolutionOnConnect
+        : DEFAULT_STAGE_SHORTCUT_PREFS.defaultFitWindowResolutionOnConnect,
     fitWindowDisplayTarget: normalizeFitWindowDisplayTarget(
       parsed.fitWindowDisplayTarget,
       DEFAULT_STAGE_SHORTCUT_PREFS.fitWindowDisplayTarget
@@ -1026,6 +1033,10 @@ export function saveStageShortcutPreferences(
       patch.mobileAutoVddOnAspectMismatch !== undefined
         ? Boolean(patch.mobileAutoVddOnAspectMismatch)
         : current.mobileAutoVddOnAspectMismatch,
+    defaultFitWindowResolutionOnConnect:
+      patch.defaultFitWindowResolutionOnConnect !== undefined
+        ? Boolean(patch.defaultFitWindowResolutionOnConnect)
+        : current.defaultFitWindowResolutionOnConnect,
     fitWindowDisplayTarget:
       patch.fitWindowDisplayTarget !== undefined
         ? normalizeFitWindowDisplayTarget(
@@ -1124,6 +1135,8 @@ export function saveMobileAutoVddOnAspectMismatch(enabled: boolean): boolean {
 
 export type PreferredVideoCodec = "auto" | "h264" | "hevc" | "av1" | "vp9";
 
+export type VideoDecoderMode = "auto" | "hardware" | "software";
+
 export interface StageDisplayPreferences {
   scaleMode: StageScaleMode;
   customPhysicalScale: number;
@@ -1133,6 +1146,7 @@ export interface StageDisplayPreferences {
   preferYuv444: boolean;
   dataSaver: boolean;
   preferredCodec: PreferredVideoCodec;
+  decoderMode: VideoDecoderMode;
   selectedTargetId?: string | null;
 }
 
@@ -1158,6 +1172,7 @@ export const DEFAULT_STAGE_DISPLAY_PREFS: StageDisplayPreferences = {
   preferYuv444: false,
   dataSaver: false,
   preferredCodec: "auto",
+  decoderMode: "auto",
   selectedTargetId: null,
 };
 
@@ -1229,6 +1244,16 @@ export function normalizePreferredVideoCodec(
   return fallback;
 }
 
+export function normalizeVideoDecoderMode(
+  val: unknown,
+  fallback: VideoDecoderMode = DEFAULT_STAGE_DISPLAY_PREFS.decoderMode
+): VideoDecoderMode {
+  if (val === "auto" || val === "hardware" || val === "software") {
+    return val;
+  }
+  return fallback;
+}
+
 export function normalizeSelectedTargetId(val: unknown): string | null {
   if (typeof val !== "string") return null;
   const trimmed = val.trim();
@@ -1263,6 +1288,7 @@ function normalizeStageDisplayPrefsRecord(
     dataSaver:
       typeof raw.dataSaver === "boolean" ? raw.dataSaver : fallback.dataSaver,
     preferredCodec: normalizePreferredVideoCodec(raw.preferredCodec, fallback.preferredCodec),
+    decoderMode: normalizeVideoDecoderMode(raw.decoderMode, fallback.decoderMode),
     selectedTargetId:
       "selectedTargetId" in raw
         ? normalizeSelectedTargetId(raw.selectedTargetId)
@@ -1335,6 +1361,7 @@ export function resolveInitialStageDisplayPrefs(
       preferYuv444: entry.preferYuv444,
       dataSaver: entry.dataSaver,
       preferredCodec: entry.preferredCodec,
+      decoderMode: entry.decoderMode,
       selectedTargetId: normalizeSelectedTargetId(entry.selectedTargetId),
     };
   }
@@ -1367,6 +1394,19 @@ export function savePreferredCodec(
 ): PreferredVideoCodec {
   const next = normalizePreferredVideoCodec(codec);
   saveStageDisplayPreferences(hostId, { preferredCodec: next });
+  return next;
+}
+
+export function loadVideoDecoderMode(hostId?: string | null): VideoDecoderMode {
+  return resolveInitialStageDisplayPrefs(hostId).decoderMode;
+}
+
+export function saveVideoDecoderMode(
+  mode: VideoDecoderMode,
+  hostId?: string | null
+): VideoDecoderMode {
+  const next = normalizeVideoDecoderMode(mode);
+  saveStageDisplayPreferences(hostId, { decoderMode: next });
   return next;
 }
 

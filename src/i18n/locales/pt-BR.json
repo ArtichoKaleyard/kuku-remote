@@ -1317,6 +1317,14 @@
     "videoCodecAv1": "AV1",
     "videoCodecVp9": "VP9",
     "videoCodecUnsupportedHint": "Não suportado simultaneamente pelo decodificador local e codificador do host",
+    "videoDecoderLabel": "Decodificador de vídeo",
+    "videoDecoderAuto": "Auto (preferir HW)",
+    "videoDecoderHardware": "Hardware",
+    "videoDecoderSoftware": "Software",
+    "videoDecoderAutoShort": "Auto",
+    "videoDecoderHardwareShort": "HW",
+    "videoDecoderSoftwareShort": "SW",
+    "videoDecoderHint": "Mude para decodificação por software se a aceleração por hardware causar tela preta ou artefatos no Linux ou em GPUs antigas (efeito imediato)",
     "scaleCover": "Cobrir (Cortar)",
     "scaleCoverShort": "Cobrir",
     "scaleCoverHint": "Preenche a tela mantendo proporção; arraste para ver bordas cortadas",
@@ -4165,5 +4173,12 @@
     "collapseToolbar": "Recolher barra",
     "expandToolbar": "Expandir barra",
     "resetOtherSettings": "Restaurar padrões"
+  },
+  "hostGuard": {
+    "hideToTrayTooltip": "Ocultar na bandeja nesta sessão"
+  },
+  "settings": {
+    "defaultFitWindowOnConnectTitle": "Ajustar resolução automaticamente ao conectar",
+    "defaultFitWindowOnConnectDesc": "Ativa automaticamente \"Ajustar resolução à janela\" ao conectar a um desktop se não houver política específica do dispositivo."
   }
 }

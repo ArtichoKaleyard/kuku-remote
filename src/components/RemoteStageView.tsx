@@ -65,6 +65,7 @@ import {
   type PreferredVideoCodec,
   type StageShortcutPreferences,
   type StageTopBarMode,
+  type VideoDecoderMode,
   type WinToMacModifierMap,
 } from "../utils/stageViewportPreferences";
 import {
@@ -270,6 +271,8 @@ interface RemoteStageViewProps {
   preferredCodec?: PreferredVideoCodec;
   supportedCodecs?: { h264: boolean; hevc: boolean; av1: boolean; vp9: boolean };
   onChangePreferredCodec?: (codec: PreferredVideoCodec) => void;
+  videoDecoderMode?: VideoDecoderMode;
+  onChangeVideoDecoderMode?: (mode: VideoDecoderMode) => void;
   sessionTrafficBytes?: number;
   liveRttMs?: number;
   udpFastActive?: boolean;
@@ -954,6 +957,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     preferredCodec = "auto",
     supportedCodecs,
     onChangePreferredCodec,
+    videoDecoderMode = "auto",
+    onChangeVideoDecoderMode,
     sessionTrafficBytes = 0,
     liveRttMs = 0,
     udpFastActive = false,
@@ -2183,6 +2188,20 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     const savedScale = savedScaleRaw?.applyOnConnect ? savedScaleRaw : null;
 
     if (!policy && !savedScale) {
+      if (
+        !isMobile &&
+        activeDesktopSessionKey &&
+        stagePrefs.defaultFitWindowResolutionOnConnect
+      ) {
+        fitWindowEdidHintShownRef.current.delete(activeDesktopSessionKey);
+        fitWindowErrHintShownRef.current.delete(activeDesktopSessionKey);
+        setFitWindowPermanentMap((prev) => ({ ...prev, [activeDesktopSessionKey]: false }));
+        setFitWindowMap((prev) => ({ ...prev, [activeDesktopSessionKey]: true }));
+        lastFitReqRef.current = { key: "", w: 0, h: 0 };
+        if (stageScaleModeRef.current !== "adaptive") {
+          onChangeStageScaleModeRef.current?.("adaptive", { transient: true });
+        }
+      }
       appliedConnEpochRef.current = epochKey;
       return;
     }
@@ -2515,6 +2534,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     activeHost?.connected,
     activeTarget?.id,
     activeTarget?.capabilities.desktop?.is_virtual,
+    stagePrefs.defaultFitWindowResolutionOnConnect,
     stagePrefs.fitWindowDisplayTarget,
     isTargetRunning,
     isMacTarget,
@@ -4791,6 +4811,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           preferredCodec={preferredCodec}
           supportedCodecs={supportedCodecs}
           onChangePreferredCodec={onChangePreferredCodec}
+          videoDecoderMode={videoDecoderMode}
+          onChangeVideoDecoderMode={onChangeVideoDecoderMode}
           onChangeQualityPreset={onChangeQualityPreset}
           onChangeTargetFps={onChangeTargetFps}
           onApplyStreamQuality={onApplyStreamQuality}
@@ -8263,6 +8285,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     preferredCodec={preferredCodec}
                     supportedCodecs={supportedCodecs}
                     onChangePreferredCodec={onChangePreferredCodec}
+                    videoDecoderMode={videoDecoderMode}
+                    onChangeVideoDecoderMode={onChangeVideoDecoderMode}
                     onApplyStreamQuality={(preset, mbps) => {
                       if (onApplyStreamQuality) {
                         onApplyStreamQuality(preset, mbps);

@@ -7289,7 +7289,7 @@ const FORBIDDEN_DIAG_FILE_NAMES: &[&str] = &[
     "security_audit.log",
 ];
 
-fn read_diag_disk_tail_scrubbed(data_dir: &Path, max_bytes: usize) -> Option<String> {
+pub(crate) fn read_diag_disk_tail_scrubbed(data_dir: &Path, max_bytes: usize) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
 
     let path = data_dir.join("diagnostics").join("kuku-diag.log");
@@ -7397,6 +7397,13 @@ pub(crate) fn build_diagnostic_logs_zip_bytes(
 
     if let Some(disk_tail) = read_diag_disk_tail_scrubbed(data_dir, DIAG_DISK_TAIL_MAX_BYTES) {
         owned_entries.push(("diagnostic-disk-tail.log".to_owned(), disk_tail.into_bytes()));
+    }
+
+    #[cfg(target_os = "linux")]
+    if !crate::linux_service::is_linux_prelogin_service_mode()
+        && let Some(prelogin_tail) = crate::linux::helper_ipc::helper_read_prelogin_diag_tail()
+    {
+        owned_entries.push(("prelogin-diag-tail.log".to_owned(), prelogin_tail.into_bytes()));
     }
 
     if include_crash_reports {

@@ -8588,55 +8588,54 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             return false;
         }
         let now_ms = now_epoch_ms();
-        let matched_lease = {
+        let (matched_lease, reject_reason) = {
             let Ok(mut armed) = self.armed_handoff_tokens.lock() else {
                 return false;
             };
             armed.retain(|l| now_ms <= l.expires_at_ms);
-            let pos = armed
+            if let Some(idx) = armed
                 .iter()
-                .position(|l| constant_time_str_eq(&l.handoff_token, clean_tok));
-            pos.map(|idx| armed.remove(idx))
+                .position(|l| constant_time_str_eq(&l.handoff_token, clean_tok))
+            {
+                let lease = &armed[idx];
+                let has_expected_pubkey = lease
+                    .controller_pubkey_hex
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                let pubkey_ok = match lease.controller_pubkey_hex.as_deref() {
+                    Some(expected_pk) if !expected_pk.trim().is_empty() => controller_pubkey_hex
+                        .map(str::trim)
+                        .is_some_and(|actual| {
+                            constant_time_str_eq(
+                                &actual.to_ascii_lowercase(),
+                                &expected_pk.trim().to_ascii_lowercase(),
+                            )
+                        }),
+                    _ => true,
+                };
+                let client_ok = if lease.client_id.trim().is_empty() {
+                    true
+                } else {
+                    !clean_cid.is_empty() && constant_time_str_eq(clean_cid, lease.client_id.trim())
+                };
+                let has_binding = has_expected_pubkey || !lease.client_id.trim().is_empty();
+                // When an Ed25519 controller pubkey is bound and matches cryptographically, tolerate
+                // `client_id` differences between initial random UUIDs (`lan_only_mode`) and stable
+                // `device_id` on reconnect; never burn a valid token on an identity mismatch.
+                let identity_ok = has_binding && pubkey_ok && (has_expected_pubkey || client_ok);
+                if identity_ok {
+                    (Some(armed.remove(idx)), None)
+                } else {
+                    (None, Some("controller_identity_mismatch"))
+                }
+            } else {
+                (None, Some("unknown_or_expired_token"))
+            }
         };
         let Some(lease) = matched_lease else {
-            self.on_security_event(
-                "handoff_token_rejected",
-                clean_cid,
-                Some("unknown_or_expired_token"),
-            );
+            self.on_security_event("handoff_token_rejected", clean_cid, reject_reason);
             return false;
         };
-
-        let pubkey_ok = match lease.controller_pubkey_hex.as_deref() {
-            Some(expected_pk) if !expected_pk.trim().is_empty() => controller_pubkey_hex
-                .map(str::trim)
-                .is_some_and(|actual| {
-                    constant_time_str_eq(
-                        &actual.to_ascii_lowercase(),
-                        &expected_pk.trim().to_ascii_lowercase(),
-                    )
-                }),
-            _ => true,
-        };
-        let client_ok = if lease.client_id.trim().is_empty() {
-            true
-        } else {
-            !clean_cid.is_empty() && constant_time_str_eq(clean_cid, lease.client_id.trim())
-        };
-        let has_binding = lease
-            .controller_pubkey_hex
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-            || !lease.client_id.trim().is_empty();
-
-        if !has_binding || !pubkey_ok || !client_ok {
-            self.on_security_event(
-                "handoff_token_rejected",
-                clean_cid,
-                Some("controller_identity_mismatch"),
-            );
-            return false;
-        }
 
         self.on_security_event(
             "handoff_token_consumed",
@@ -11609,6 +11608,19 @@ fn build_missing_permissions_hint(
             (false, false) => None,
         },
         "linux" if !screen_ok || !input_ok => {
+            if crate::linux_service::is_linux_prelogin_service_mode() {
+                let mut missing = Vec::new();
+                if !screen_ok {
+                    missing.push("pre-login Root DRM waiting for active display scanout / DPMS wake");
+                }
+                if !input_ok {
+                    missing.push("pre-login /dev/uinput unavailable");
+                }
+                return Some(format!(
+                    "Linux pre-login service: {} (Remote Terminal & File Transfer remain available)",
+                    missing.join("; ")
+                ));
+            }
             let mut missing = Vec::new();
             if !screen_ok {
                 missing.push("screen capture inactive (authorize Wayland xdg-desktop-portal PipeWire, use X11 libX11, or install the optional isolated systemd Root DRM service)");
@@ -14891,6 +14903,62 @@ mod tests {
                 last_activity_at_ms: 0,
             });
         assert!(!backend.is_still_empty_for_gen(gen1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_token_tolerates_lan_client_id_mismatch_when_pubkey_matches_and_does_not_burn_on_wrong_pubkey() {
+        let dir = std::env::temp_dir().join(format!("kuku-handoff-tok-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let backend = LocalAgentHostBackend::new(
+            "host-tok-test".into(),
+            "TestHost".into(),
+            "linux".into(),
+            dir.join("staging"),
+            None,
+        );
+        let tok = "tok_test_abc123";
+        let now = now_epoch_ms();
+        {
+            let mut armed = backend.armed_handoff_tokens.lock().unwrap();
+            armed.push(ArmedHandoffLease {
+                handoff_token: tok.to_owned(),
+                session_id: "sess-1".to_owned(),
+                client_id: "random-uuid-session-1".to_owned(),
+                controller_pubkey_hex: Some("aa".repeat(32)),
+                account_user_id: None,
+                monitor_id: String::new(),
+                stream_quality: None,
+                max_fps: None,
+                cursor_capture: None,
+                issued_at_ms: now,
+                expires_at_ms: now + 60_000,
+            });
+        }
+        // Wrong pubkey must fail AND must NOT burn the token.
+        let wrong_pk = "bb".repeat(32);
+        let upper_pk = "AA".repeat(32);
+        let lower_pk = "aa".repeat(32);
+        assert!(!backend.verify_and_consume_handoff_token(
+            tok,
+            Some(wrong_pk.as_str()),
+            "stable-device-id",
+        ));
+        assert_eq!(backend.armed_handoff_tokens.lock().unwrap().len(), 1);
+        // Matching Ed25519 pubkey succeeds even when client_id switched from random UUID -> device_id.
+        assert!(backend.verify_and_consume_handoff_token(
+            tok,
+            Some(upper_pk.as_str()),
+            "stable-device-id",
+        ));
+        // Consumed after valid use (single-use replay rejected).
+        assert_eq!(backend.armed_handoff_tokens.lock().unwrap().len(), 0);
+        assert!(!backend.verify_and_consume_handoff_token(
+            tok,
+            Some(lower_pk.as_str()),
+            "stable-device-id",
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 }

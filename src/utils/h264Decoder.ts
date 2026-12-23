@@ -14,6 +14,16 @@ import {
   getEffectiveMaxInFlightDecodes,
   isDecoderQueueWedged,
 } from "./webCodecsStallGuard.ts";
+import type { VideoDecoderMode } from "./stageViewportPreferences.ts";
+
+export function resolveDecoderHardwareAcceleration(
+  mode: VideoDecoderMode,
+  probedAccel: HardwareAcceleration = "prefer-hardware"
+): HardwareAcceleration {
+  if (mode === "software") return "prefer-software";
+  if (mode === "hardware") return "prefer-hardware";
+  return probedAccel;
+}
 
 const DESKTOP_MAX_IN_FLIGHT_HW_DECODES = 2;
 const ANDROID_MAX_IN_FLIGHT_HW_DECODES = 4;
@@ -27,6 +37,15 @@ export function getMaxInFlightHwDecodes(): number {
     return ANDROID_MAX_IN_FLIGHT_HW_DECODES;
   }
   return DESKTOP_MAX_IN_FLIGHT_HW_DECODES;
+}
+
+/**
+ * Computes the JS pending-chunk backlog cap for WebCodecs hardware decoding.
+ * Must stay comfortably above the Rust `frame_ws::MAX_DOWNSTREAM_BURST_FRAMES` (8)
+ * so routine TCP/Wi-Fi coalesced frame bursts never discard P-frames and trigger IDR storms.
+ */
+export function resolveMaxPendingJsChunks(effectiveMaxInFlight: number): number {
+  return effectiveMaxInFlight <= 2 ? 12 : 14;
 }
 
 export const LIVE_H264_PACKET_MAGIC = 0x34363248; // "H264" LE
@@ -2235,7 +2254,8 @@ export class HardwareH264StreamDecoder {
   private av1FallbackCodec: string | null = null;
   private vp9FallbackCodec: string | null = null;
   private hardwareAcceleration: HardwareAcceleration;
-  private readonly initialHardwareAcceleration: HardwareAcceleration;
+  private initialHardwareAcceleration: HardwareAcceleration;
+  private decoderMode: VideoDecoderMode = "auto";
   private swFallbackPixels = 0;
   private decoder: VideoDecoder | null = null;
   private configuredW = 0;
@@ -2385,6 +2405,7 @@ export class HardwareH264StreamDecoder {
     extraOptions?: {
       av1Codec?: string | null;
       vp9Codec?: string | null;
+      decoderMode?: VideoDecoderMode;
       onActiveCodecChange?: (codec: ActiveVideoCodecKind) => void;
       onCodecFallback?: (failedCodec: "hevc" | "av1" | "vp9") => void;
     }
@@ -2395,6 +2416,7 @@ export class HardwareH264StreamDecoder {
     this.vp9FallbackCodec = extraOptions?.vp9Codec ?? null;
     this.cachedCodec = codec;
     this.cachedHevcCodec = hevcFallbackCodec || "hvc1.1.6.L120.B0";
+    this.decoderMode = extraOptions?.decoderMode ?? "auto";
     this.hardwareAcceleration = hardwareAcceleration;
     this.initialHardwareAcceleration = hardwareAcceleration;
     this.onFrame = onFrame;
@@ -2411,6 +2433,31 @@ export class HardwareH264StreamDecoder {
   ): void {
     this.av1FallbackCodec = av1Codec;
     this.vp9FallbackCodec = vp9Codec;
+  }
+
+  public setDecoderMode(
+    mode: VideoDecoderMode,
+    probedAccel: HardwareAcceleration = "prefer-hardware"
+  ): void {
+    const nextAccel = resolveDecoderHardwareAcceleration(mode, probedAccel);
+    if (
+      this.decoderMode === mode &&
+      this.initialHardwareAcceleration === nextAccel &&
+      this.hardwareAcceleration === nextAccel
+    ) {
+      return;
+    }
+    this.decoderMode = mode;
+    this.initialHardwareAcceleration = nextAccel;
+    this.hardwareAcceleration = nextAccel;
+    this.errorCount = 0;
+    this.consecutiveSilentStalls = 0;
+    this.swFallbackPixels = 0;
+    this.closeDecoder();
+    this.closeAuxDecoder();
+    this.waitingForKey = true;
+    this.auxWaitingForKey = true;
+    this.requestKeyframeThrottled();
   }
 
   public getDecodedFrameCount(): number {
@@ -2563,6 +2610,7 @@ export class HardwareH264StreamDecoder {
         if (
           this.hasDecodedAnyFrame &&
           codecKind === "h264" &&
+          this.decoderMode !== "software" &&
           this.hardwareAcceleration === "prefer-software" &&
           this.consecutiveSilentStalls >= 3
         ) {
@@ -2648,7 +2696,7 @@ export class HardwareH264StreamDecoder {
 
   private requestKeyframeThrottled() {
     const now = performance.now();
-    if (now - this.lastKeyframeReqAt >= 250) {
+    if (this.lastKeyframeReqAt === 0 || now - this.lastKeyframeReqAt >= 250) {
       this.lastKeyframeReqAt = now;
       this.onNeedKeyframe();
     }
@@ -2731,6 +2779,7 @@ export class HardwareH264StreamDecoder {
     if (this.disposed) return false;
     if (
       codecKind === "h264" &&
+      this.decoderMode !== "software" &&
       this.hardwareAcceleration === "prefer-software" &&
       this.initialHardwareAcceleration !== "prefer-software" &&
       this.swFallbackPixels > 1920 * 1200 &&
@@ -3630,9 +3679,9 @@ export class HardwareH264StreamDecoder {
 
     this.lastFedSeq = seq;
     // Cap in-flight hardware `VideoDecoder` depth (2 on Desktop for lowest latency; 4 on Android
-    // so MediaCodec 2-frame DPB pools can run without starving) while granting 6-frame priming
-    // headroom before first frame and in multi-threaded software mode.
-    const MAX_PENDING_JS_CHUNKS = effectiveMaxInFlight <= 2 ? 6 : 14;
+    // so MediaCodec 2-frame DPB pools can run without starving) while sizing the JS pending ring
+    // above Rust's `MAX_DOWNSTREAM_BURST_FRAMES = 8` so coalesced TCP/Wi-Fi bursts never drop P-frames.
+    const MAX_PENDING_JS_CHUNKS = resolveMaxPendingJsChunks(effectiveMaxInFlight);
     if (
       !isKey &&
       (this.pendingChunks.length > 0 || qSize >= effectiveMaxInFlight)
@@ -3645,9 +3694,7 @@ export class HardwareH264StreamDecoder {
             effectiveMaxInFlight,
             this.unansweredChunkSince > 0
               ? Math.max(0, nowFeed - this.unansweredChunkSince)
-              : this.lastOutputAt > 0
-                ? Math.max(0, nowFeed - this.lastOutputAt)
-                : 0,
+              : 0,
             decoderPrimed
           );
         logDiag(

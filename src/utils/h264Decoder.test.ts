@@ -24,6 +24,8 @@ import {
   parseAv1SequenceHeaderCodec,
   pickAv1CodecForSize,
   pickVp9CodecForSize,
+  resolveDecoderHardwareAcceleration,
+  resolveMaxPendingJsChunks,
   rewriteH264SpsForZeroLatency,
   rewriteHevcSpsForHybridColor,
 } from "./h264Decoder.ts";
@@ -1154,5 +1156,65 @@ void describe("rewriteH264SpsForZeroLatency Annex E.1.1 color matrix", () => {
     // Truncated / non-sequence OBU returns null safely
     assert.equal(parseAv1SequenceHeaderCodec(new Uint8Array([0x32, 0x02, 0x11, 0x22])), null);
     assert.equal(parseAv1SequenceHeaderCodec(new Uint8Array([0x0a, 0x05, 0x1b])), null);
+  });
+
+  it("keeps JS pending chunk backlog above Rust MAX_DOWNSTREAM_BURST_FRAMES (8)", () => {
+    assert.equal(resolveMaxPendingJsChunks(2), 12);
+    assert.equal(resolveMaxPendingJsChunks(1), 12);
+    assert.equal(resolveMaxPendingJsChunks(4), 14);
+    assert.ok(resolveMaxPendingJsChunks(2) > 8);
+    assert.ok(resolveMaxPendingJsChunks(4) > 8);
+  });
+
+  it("resolves decoder mode and switches HardwareH264StreamDecoder live", () => {
+    assert.equal(resolveDecoderHardwareAcceleration("auto", "prefer-hardware"), "prefer-hardware");
+    assert.equal(resolveDecoderHardwareAcceleration("auto", "no-preference"), "no-preference");
+    assert.equal(resolveDecoderHardwareAcceleration("hardware", "no-preference"), "prefer-hardware");
+    assert.equal(resolveDecoderHardwareAcceleration("software", "prefer-hardware"), "prefer-software");
+
+    let kfRequests = 0;
+    const dec = new HardwareH264StreamDecoder(
+      "avc1.64002a",
+      () => {},
+      () => {
+        kfRequests += 1;
+      },
+      () => {},
+      "prefer-hardware",
+      null,
+      undefined,
+      { decoderMode: "auto" }
+    );
+    const internals = dec as unknown as {
+      decoderMode: string;
+      hardwareAcceleration: HardwareAcceleration;
+      initialHardwareAcceleration: HardwareAcceleration;
+      errorCount: number;
+      consecutiveSilentStalls: number;
+    };
+    assert.equal(internals.decoderMode, "auto");
+    assert.equal(internals.hardwareAcceleration, "prefer-hardware");
+
+    // No-op when unchanged
+    dec.setDecoderMode("auto", "prefer-hardware");
+    assert.equal(kfRequests, 0);
+
+    // Switching to software forces prefer-software, clears error counters, and requests IDR
+    internals.errorCount = 3;
+    internals.consecutiveSilentStalls = 2;
+    dec.setDecoderMode("software", "prefer-hardware");
+    assert.equal(internals.decoderMode, "software");
+    assert.equal(internals.hardwareAcceleration, "prefer-software");
+    assert.equal(internals.initialHardwareAcceleration, "prefer-software");
+    assert.equal(internals.errorCount, 0);
+    assert.equal(internals.consecutiveSilentStalls, 0);
+    assert.equal(kfRequests, 1);
+
+    // Switching back to hardware restores prefer-hardware
+    dec.setDecoderMode("hardware", "no-preference");
+    assert.equal(internals.decoderMode, "hardware");
+    assert.equal(internals.hardwareAcceleration, "prefer-hardware");
+    assert.equal(internals.initialHardwareAcceleration, "prefer-hardware");
+    dec.dispose();
   });
 });

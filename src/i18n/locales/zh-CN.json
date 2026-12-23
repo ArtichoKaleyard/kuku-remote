@@ -1316,6 +1316,14 @@
     "videoCodecAv1": "AV1",
     "videoCodecVp9": "VP9",
     "videoCodecUnsupportedHint": "当前主被控端暂不支持该硬件编码或解码",
+    "videoDecoderLabel": "视频解码方式",
+    "videoDecoderAuto": "自动（优先硬解）",
+    "videoDecoderHardware": "硬件解码",
+    "videoDecoderSoftware": "软件解码",
+    "videoDecoderAutoShort": "自动",
+    "videoDecoderHardwareShort": "硬解",
+    "videoDecoderSoftwareShort": "软解",
+    "videoDecoderHint": "遇到 Linux/旧显卡硬解黑屏或花屏时，可切换为「软件解码」立即生效",
     "scaleCover": "铺满裁切",
     "scaleCoverShort": "裁切",
     "scaleCoverHint": "保持原比例铺满屏幕，超出边缘可拖动查看",
@@ -4164,5 +4172,12 @@
     "collapseToolbar": "收起工具栏",
     "expandToolbar": "展开工具栏",
     "resetOtherSettings": "恢复默认设置"
+  },
+  "hostGuard": {
+    "hideToTrayTooltip": "本次会话隐藏到系统托盘"
+  },
+  "settings": {
+    "defaultFitWindowOnConnectTitle": "连接时默认自适应分辨率",
+    "defaultFitWindowOnConnectDesc": "连接桌面被控端且该设备未设置独立分辨率策略时，自动开启「适应窗口分辨率」以匹配当前控制窗口。"
   }
 }

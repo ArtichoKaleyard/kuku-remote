@@ -20,7 +20,11 @@ static WAS_GUARD_VISIBLE: AtomicBool = AtomicBool::new(false);
 #[cfg(not(mobile))]
 static WAS_PENDING_APPROVAL: AtomicBool = AtomicBool::new(false);
 #[cfg(not(mobile))]
+static WAS_GUARD_EXTRA_CONTROLS: AtomicBool = AtomicBool::new(false);
+#[cfg(not(mobile))]
 static GUARD_COLLAPSED: AtomicBool = AtomicBool::new(false);
+#[cfg(not(mobile))]
+static GUARD_HIDDEN_FOR_SESSION: AtomicBool = AtomicBool::new(false);
 #[cfg(not(mobile))]
 static GUARD_SPAWNING: AtomicBool = AtomicBool::new(false);
 #[cfg(not(mobile))]
@@ -257,6 +261,8 @@ pub const MAIN_TRAY_ID: &str = "kuku-main-tray";
 pub const HOST_GUARD_WINDOW_LABEL: &str = "host-guard-banner";
 #[cfg(not(mobile))]
 pub(crate) const MENU_ID_CUT_MIC_UPLINK: &str = "tray_cut_mic_uplink";
+#[cfg(not(mobile))]
+pub(crate) const MENU_ID_TOGGLE_GUARD_BANNER: &str = "tray_toggle_guard_banner";
 #[cfg(target_os = "macos")]
 pub(crate) const MENU_ID_HIDE_DOCK_WHEN_IN_TRAY: &str = "tray_hide_dock_when_in_tray";
 #[cfg(target_os = "macos")]
@@ -281,11 +287,99 @@ pub(crate) fn resolve_host_guard_layout(
     requested_collapsed: bool,
 ) -> (bool, f64, f64) {
     if has_pending_approval {
-        (false, 476.0, 96.0)
+        (false, 448.0, 92.0)
     } else if requested_collapsed {
-        (true, 172.0, 36.0)
+        (true, 164.0, 32.0)
     } else {
-        (false, 540.0, 58.0)
+        (false, 428.0, 48.0)
+    }
+}
+
+#[cfg(any(not(mobile), test))]
+pub(crate) fn resolve_host_guard_layout_for_state(
+    has_pending_approval: bool,
+    requested_collapsed: bool,
+    has_extra_controls: bool,
+) -> (bool, f64, f64) {
+    if has_extra_controls && !has_pending_approval {
+        if requested_collapsed {
+            (true, 188.0, 32.0)
+        } else {
+            (false, 508.0, 48.0)
+        }
+    } else {
+        resolve_host_guard_layout(has_pending_approval, requested_collapsed)
+    }
+}
+
+#[cfg(not(mobile))]
+fn compute_guard_live_state(app: &AppHandle) -> (bool, bool, bool) {
+    app.try_state::<crate::RemoteAppState>()
+        .map(|st| {
+            #[cfg(feature = "role-agent")]
+            {
+                let v = st.agent_backend.status_view();
+                let pend = v.pending_approval.is_some();
+                let every_lan = v.active_controllers.iter().all(|c| c.is_lan);
+                let has_extra = v.mic_uplink_active
+                    || (cfg!(target_os = "macos")
+                        && v.supported
+                        && (!v.screen_capture_granted || !v.input_control_granted));
+                let hidden_for_session = GUARD_HIDDEN_FOR_SESSION.load(Ordering::SeqCst)
+                    && !pend
+                    && !v.mic_uplink_active;
+                let show = !crate::boss_key::is_boss_hidden()
+                    && !hidden_for_session
+                    && should_show_host_guard_banner(
+                        pend,
+                        v.active_controllers.len(),
+                        every_lan,
+                        &v.guard_banner_mode,
+                        v.mic_uplink_active,
+                    );
+                (show, pend, has_extra)
+            }
+            #[cfg(not(feature = "role-agent"))]
+            {
+                let _ = st;
+                (false, false, false)
+            }
+        })
+        .unwrap_or((false, false, false))
+}
+
+pub fn hide_guard_window_for_session(app: &AppHandle) -> bool {
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        false
+    }
+    #[cfg(not(mobile))]
+    {
+        let blocked = app
+            .try_state::<crate::RemoteAppState>()
+            .map(|st| {
+                #[cfg(feature = "role-agent")]
+                {
+                    let v = st.agent_backend.status_view();
+                    v.active_controllers.is_empty()
+                        || v.pending_approval.is_some()
+                        || v.mic_uplink_active
+                }
+                #[cfg(not(feature = "role-agent"))]
+                {
+                    let _ = st;
+                    true
+                }
+            })
+            .unwrap_or(true);
+        if blocked {
+            return false;
+        }
+        GUARD_HIDDEN_FOR_SESSION.store(true, Ordering::SeqCst);
+        invalidate_tray_menu_cache();
+        refresh_desktop_tray_and_guard(app);
+        true
     }
 }
 
@@ -494,6 +588,19 @@ fn build_tray_menu(
             }
         })
         .unwrap_or_default();
+    let guard_hidden_now = GUARD_HIDDEN_FOR_SESSION.load(Ordering::SeqCst);
+    let toggle_guard_label = if guard_hidden_now {
+        crate::tray_i18n::guard_banner_toggle_show(locale)
+    } else {
+        crate::tray_i18n::guard_banner_toggle_hide(locale)
+    };
+    let toggle_guard_item =
+        MenuItemBuilder::with_id(MENU_ID_TOGGLE_GUARD_BANNER, toggle_guard_label)
+            .enabled(
+                active_count > 0
+                    && (guard_hidden_now || (pending_peer.is_none() && !mic_status.active)),
+            )
+            .build(app)?;
     let mic_cut_label = if mic_status.active {
         let who = mic_status
             .controller_name
@@ -565,6 +672,7 @@ fn build_tray_menu(
         .item(&open_item)
         .item(&boss_toggle_item)
         .item(&disconnect_item)
+        .item(&toggle_guard_item)
         .item(&mic_cut_item)
         .item(&toggle_host_item)
         .item(&lock_client_item)
@@ -762,6 +870,16 @@ pub fn setup_desktop_tray(app: &AppHandle) {
                     invalidate_tray_menu_cache();
                     refresh_desktop_tray_and_guard(app_handle);
                 }
+                MENU_ID_TOGGLE_GUARD_BANNER => {
+                    let was_hidden = GUARD_HIDDEN_FOR_SESSION.load(Ordering::SeqCst);
+                    if was_hidden {
+                        GUARD_HIDDEN_FOR_SESSION.store(false, Ordering::SeqCst);
+                        invalidate_tray_menu_cache();
+                        refresh_desktop_tray_and_guard(app_handle);
+                    } else {
+                        let _ = hide_guard_window_for_session(app_handle);
+                    }
+                }
                 MENU_ID_CUT_MIC_UPLINK => {
                     if let Some(_st) = app_handle.try_state::<crate::RemoteAppState>() {
                         #[cfg(feature = "role-agent")]
@@ -853,6 +971,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                 guard_banner_mode,
                 mic_uplink_active,
                 mic_uplink_controller_name,
+                has_extra_controls,
             ) = app_clone
                 .try_state::<crate::RemoteAppState>()
                 .map(|st| {
@@ -870,6 +989,10 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                             .map(|p| format!("{} ({})", p.client_name, p.client_platform))
                             .unwrap_or_default();
                         let every_lan = view.active_controllers.iter().all(|c| c.is_lan);
+                        let has_extra = view.mic_uplink_active
+                            || (cfg!(target_os = "macos")
+                                && view.supported
+                                && (!view.screen_capture_granted || !view.input_control_granted));
                         (
                             !st.agent_backend.is_shield_paused()
                                 && st.agent_backend.krp_port() > 0,
@@ -882,6 +1005,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                             view.guard_banner_mode,
                             view.mic_uplink_active,
                             view.mic_uplink_controller_name.unwrap_or_default(),
+                            has_extra,
                         )
                     }
                     #[cfg(not(feature = "role-agent"))]
@@ -898,6 +1022,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                             "lan_silent".to_owned(),
                             false,
                             String::new(),
+                            false,
                         )
                     }
                 })
@@ -912,7 +1037,12 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                     "lan_silent".to_owned(),
                     false,
                     String::new(),
+                    false,
                 ));
+
+            if active_count == 0 && !has_pending_approval {
+                GUARD_HIDDEN_FOR_SESSION.store(false, Ordering::SeqCst);
+            }
 
             let autostart_on = crate::autostart::is_autostart_enabled();
             let keep_awake_on = kuku_remote_backend::keep_awake::is_keep_awake_forced();
@@ -940,6 +1070,8 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                 autostart_on.hash(&mut h);
                 keep_awake_on.hash(&mut h);
                 boss_hidden.hash(&mut h);
+                let guard_hidden_hash = GUARD_HIDDEN_FOR_SESSION.load(Ordering::SeqCst);
+                guard_hidden_hash.hash(&mut h);
                 mic_uplink_active.hash(&mut h);
                 mic_uplink_controller_name.hash(&mut h);
                 locale.code().hash(&mut h);
@@ -973,7 +1105,12 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
             crate::boss_key::set_host_disconnect_hotkey_armed(active_count > 0);
             let _ = app_clone.emit("agent-host-guard-updated", ());
 
+            let hidden_for_session =
+                GUARD_HIDDEN_FOR_SESSION.load(Ordering::SeqCst)
+                    && !has_pending_approval
+                    && !mic_uplink_active;
             let should_show_guard = !boss_hidden
+                && !hidden_for_session
                 && should_show_host_guard_banner(
                     has_pending_approval,
                     active_count,
@@ -985,23 +1122,28 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                 if has_pending_approval && GUARD_COLLAPSED.swap(false, Ordering::SeqCst) {
                     let _ = app_clone.emit(HOST_GUARD_COLLAPSED_EVENT, false);
                 }
-                let (effective_collapsed, target_w, target_h) = resolve_host_guard_layout(
+                let (effective_collapsed, target_w, target_h) = resolve_host_guard_layout_for_state(
                     has_pending_approval,
                     GUARD_COLLAPSED.load(Ordering::SeqCst),
+                    has_extra_controls,
                 );
                 let cur_work_hash = current_primary_work_hash(&app_clone);
                 let session_just_started = !WAS_GUARD_VISIBLE.swap(true, Ordering::SeqCst);
                 let pending_changed =
                     WAS_PENDING_APPROVAL.swap(has_pending_approval, Ordering::SeqCst)
                         != has_pending_approval;
+                let extra_changed =
+                    WAS_GUARD_EXTRA_CONTROLS.swap(has_extra_controls, Ordering::SeqCst)
+                        != has_extra_controls;
                 let display_changed =
                     LAST_GUARD_WORK_HASH.swap(cur_work_hash, Ordering::SeqCst) != cur_work_hash;
 
                 if let Some(win) = app_clone.get_webview_window(HOST_GUARD_WINDOW_LABEL) {
-                    // Only reposition/resize/show when visibility, pending-approval state, or display
-                    // bounds changed; calling `win.show()` / `set_always_on_top` on routine mouse-click
-                    // activity updates steals Win32 activation (`WM_CAPTURECHANGED`) and aborts drags!
-                    if session_just_started || pending_changed || display_changed {
+                    // Only reposition/resize/show when visibility, pending-approval state, extra
+                    // controls (mic / macOS permission warning), or display bounds changed; calling
+                    // `win.show()` / `set_always_on_top` on routine mouse-click activity updates
+                    // steals Win32 activation (`WM_CAPTURECHANGED`) and aborts drags!
+                    if session_just_started || pending_changed || extra_changed || display_changed {
                         let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
                             target_w, target_h,
                         )));
@@ -1017,6 +1159,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                             let raw_hwnd = hwnd.0 as isize;
                             crate::desktop_host::platform::register_host_guard_hwnd(raw_hwnd);
                             let _ = crate::desktop_host::exclude_hwnd_from_capture(raw_hwnd);
+                            let _ = crate::desktop_host::set_win_window_rounded_corners(raw_hwnd);
                         }
                         if session_just_started || pending_changed {
                             let _ = app_clone.emit(HOST_GUARD_COLLAPSED_EVENT, effective_collapsed);
@@ -1031,10 +1174,40 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                         if let Some(existing) = spawn_app.get_webview_window(HOST_GUARD_WINDOW_LABEL)
                         {
                             GUARD_SPAWNING.store(false, Ordering::SeqCst);
+                            let (live_show, live_pending, live_extra) =
+                                compute_guard_live_state(&spawn_app);
+                            if !live_show {
+                                WAS_GUARD_VISIBLE.store(false, Ordering::SeqCst);
+                                WAS_PENDING_APPROVAL.store(false, Ordering::SeqCst);
+                                WAS_GUARD_EXTRA_CONTROLS.store(false, Ordering::SeqCst);
+                                crate::desktop_host::clear_host_guard_dodge_state();
+                                #[cfg(target_os = "windows")]
+                                crate::desktop_host::platform::register_host_guard_hwnd(0);
+                                #[cfg(target_os = "linux")]
+                                clear_linux_guard_rect(true);
+                                let _ = existing.destroy();
+                                #[cfg(target_os = "macos")]
+                                unsafe {
+                                    kuku_macos_bump_exclusion_gen();
+                                }
+                                let _ = spawn_app.emit(
+                                    HOST_GUARD_COLLAPSED_EVENT,
+                                    GUARD_COLLAPSED.load(Ordering::SeqCst),
+                                );
+                                return;
+                            }
+                            let (live_collapsed, live_w, live_h) =
+                                resolve_host_guard_layout_for_state(
+                                    live_pending,
+                                    GUARD_COLLAPSED.load(Ordering::SeqCst),
+                                    live_extra,
+                                );
+                            WAS_PENDING_APPROVAL.store(live_pending, Ordering::SeqCst);
+                            WAS_GUARD_EXTRA_CONTROLS.store(live_extra, Ordering::SeqCst);
                             let _ = existing.set_size(tauri::Size::Logical(
-                                tauri::LogicalSize::new(target_w, target_h),
+                                tauri::LogicalSize::new(live_w, live_h),
                             ));
-                            position_guard_window(&spawn_app, &existing, target_w, target_h);
+                            position_guard_window(&spawn_app, &existing, live_w, live_h);
                             let _ = existing.set_always_on_top(true);
                             let _ = existing.show();
                             #[cfg(target_os = "macos")]
@@ -1046,15 +1219,21 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                                 let raw_hwnd = hwnd.0 as isize;
                                 crate::desktop_host::platform::register_host_guard_hwnd(raw_hwnd);
                                 let _ = crate::desktop_host::exclude_hwnd_from_capture(raw_hwnd);
+                                let _ = crate::desktop_host::set_win_window_rounded_corners(raw_hwnd);
                             }
-                            let _ = spawn_app.emit(HOST_GUARD_COLLAPSED_EVENT, effective_collapsed);
+                            let _ = spawn_app.emit(HOST_GUARD_COLLAPSED_EVENT, live_collapsed);
                             return;
                         }
+                        let guard_url = if effective_collapsed {
+                            "index.html?view=host-guard&collapsed=1"
+                        } else {
+                            "index.html?view=host-guard"
+                        };
                         let built = crate::apply_windows_webview2_browser_args(
                             WebviewWindowBuilder::new(
                                 &spawn_app,
                                 HOST_GUARD_WINDOW_LABEL,
-                                WebviewUrl::App("index.html?view=host-guard".into()),
+                                WebviewUrl::App(guard_url.into()),
                             )
                             .title(crate::tray_i18n::host_guard_title(crate::tray_i18n::AppLocale::from_tag(spawn_app.try_state::<crate::RemoteAppState>().and_then(|st| kuku_remote_backend::ops::get_ui_preferences(&st).language).as_deref())))
                             .inner_size(target_w, target_h)
@@ -1073,35 +1252,12 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                         .build();
                         GUARD_SPAWNING.store(false, Ordering::SeqCst);
                         if let Ok(win) = built {
-                            let (live_show, live_pending) = spawn_app
-                                .try_state::<crate::RemoteAppState>()
-                                .map(|st| {
-                                    #[cfg(feature = "role-agent")]
-                                    {
-                                        let v = st.agent_backend.status_view();
-                                        let pend = v.pending_approval.is_some();
-                                        let every_lan =
-                                            v.active_controllers.iter().all(|c| c.is_lan);
-                                        let show = should_show_host_guard_banner(
-                                            pend,
-                                            v.active_controllers.len(),
-                                            every_lan,
-                                            &v.guard_banner_mode,
-                                            v.mic_uplink_active,
-                                        );
-                                        (show, pend)
-                                    }
-                                    #[cfg(not(feature = "role-agent"))]
-                                    {
-                                        let _ = st;
-                                        (false, false)
-                                    }
-                                })
-                                .unwrap_or((false, false));
+                            let (live_show, live_pending, live_extra) =
+                                compute_guard_live_state(&spawn_app);
                             if !live_show {
                                 WAS_GUARD_VISIBLE.store(false, Ordering::SeqCst);
                                 WAS_PENDING_APPROVAL.store(false, Ordering::SeqCst);
-                                GUARD_COLLAPSED.store(false, Ordering::SeqCst);
+                                WAS_GUARD_EXTRA_CONTROLS.store(false, Ordering::SeqCst);
                                 crate::desktop_host::clear_host_guard_dodge_state();
                                 #[cfg(target_os = "windows")]
                                 crate::desktop_host::platform::register_host_guard_hwnd(0);
@@ -1112,13 +1268,20 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                                 unsafe {
                                     kuku_macos_bump_exclusion_gen();
                                 }
-                                let _ = spawn_app.emit(HOST_GUARD_COLLAPSED_EVENT, false);
+                                let _ = spawn_app.emit(
+                                    HOST_GUARD_COLLAPSED_EVENT,
+                                    GUARD_COLLAPSED.load(Ordering::SeqCst),
+                                );
                                 return;
                             }
-                            let (live_collapsed, live_w, live_h) = resolve_host_guard_layout(
-                                live_pending,
-                                GUARD_COLLAPSED.load(Ordering::SeqCst),
-                            );
+                            let (live_collapsed, live_w, live_h) =
+                                resolve_host_guard_layout_for_state(
+                                    live_pending,
+                                    GUARD_COLLAPSED.load(Ordering::SeqCst),
+                                    live_extra,
+                                );
+                            WAS_PENDING_APPROVAL.store(live_pending, Ordering::SeqCst);
+                            WAS_GUARD_EXTRA_CONTROLS.store(live_extra, Ordering::SeqCst);
                             let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
                                 live_w, live_h,
                             )));
@@ -1134,6 +1297,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                                 let raw_hwnd = hwnd.0 as isize;
                                 crate::desktop_host::platform::register_host_guard_hwnd(raw_hwnd);
                                 let _ = crate::desktop_host::exclude_hwnd_from_capture(raw_hwnd);
+                                let _ = crate::desktop_host::set_win_window_rounded_corners(raw_hwnd);
                             }
                             let _ = spawn_app.emit(HOST_GUARD_COLLAPSED_EVENT, live_collapsed);
                         }
@@ -1142,7 +1306,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
             } else {
                 let was_visible = WAS_GUARD_VISIBLE.swap(false, Ordering::SeqCst);
                 WAS_PENDING_APPROVAL.store(false, Ordering::SeqCst);
-                let was_collapsed = GUARD_COLLAPSED.swap(false, Ordering::SeqCst);
+                WAS_GUARD_EXTRA_CONTROLS.store(false, Ordering::SeqCst);
                 crate::desktop_host::clear_host_guard_dodge_state();
                 #[cfg(target_os = "windows")]
                 crate::desktop_host::platform::register_host_guard_hwnd(0);
@@ -1155,8 +1319,11 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                         kuku_macos_bump_exclusion_gen();
                     }
                 }
-                if was_visible || was_collapsed {
-                    let _ = app_clone.emit(HOST_GUARD_COLLAPSED_EVENT, false);
+                if was_visible {
+                    let _ = app_clone.emit(
+                        HOST_GUARD_COLLAPSED_EVENT,
+                        GUARD_COLLAPSED.load(Ordering::SeqCst),
+                    );
                 }
             }
         });
@@ -1398,22 +1565,27 @@ pub fn set_guard_window_collapsed(app: &AppHandle, collapsed: bool) {
                 let _ = app_clone.emit(HOST_GUARD_COLLAPSED_EVENT, false);
                 return;
             }
-            let has_pending = app_clone
+            let (has_pending, has_extra_controls) = app_clone
                 .try_state::<crate::RemoteAppState>()
                 .map(|st| {
                     #[cfg(feature = "role-agent")]
                     {
-                        st.agent_backend.has_pending_approval()
+                        let v = st.agent_backend.status_view();
+                        let has_extra = v.mic_uplink_active
+                            || (cfg!(target_os = "macos")
+                                && v.supported
+                                && (!v.screen_capture_granted || !v.input_control_granted));
+                        (v.pending_approval.is_some(), has_extra)
                     }
                     #[cfg(not(feature = "role-agent"))]
                     {
                         let _ = st;
-                        false
+                        (false, false)
                     }
                 })
-                .unwrap_or(false);
+                .unwrap_or((false, false));
             let (effective_collapsed, next_w, next_h) =
-                resolve_host_guard_layout(has_pending, collapsed);
+                resolve_host_guard_layout_for_state(has_pending, collapsed, has_extra_controls);
             GUARD_COLLAPSED.store(effective_collapsed, Ordering::SeqCst);
             let _ = app_clone.emit(HOST_GUARD_COLLAPSED_EVENT, effective_collapsed);
             let Some(win) = app_clone.get_webview_window(HOST_GUARD_WINDOW_LABEL) else {
@@ -1483,6 +1655,7 @@ pub fn set_guard_window_collapsed(app: &AppHandle, collapsed: bool) {
                 let raw_hwnd = hwnd.0 as isize;
                 crate::desktop_host::platform::register_host_guard_hwnd(raw_hwnd);
                 let _ = crate::desktop_host::exclude_hwnd_from_capture(raw_hwnd);
+                let _ = crate::desktop_host::set_win_window_rounded_corners(raw_hwnd);
             }
             #[cfg(target_os = "linux")]
             sync_linux_guard_rect(&app_clone, &win);
@@ -1522,10 +1695,26 @@ mod tests {
 
     #[test]
     fn guard_banner_layout_resolves_expanded_collapsed_and_pending_dimensions() {
-        assert_eq!(resolve_host_guard_layout(false, false), (false, 540.0, 58.0));
-        assert_eq!(resolve_host_guard_layout(false, true), (true, 172.0, 36.0));
-        assert_eq!(resolve_host_guard_layout(true, false), (false, 476.0, 96.0));
-        assert_eq!(resolve_host_guard_layout(true, true), (false, 476.0, 96.0));
+        assert_eq!(resolve_host_guard_layout(false, false), (false, 428.0, 48.0));
+        assert_eq!(resolve_host_guard_layout(false, true), (true, 164.0, 32.0));
+        assert_eq!(resolve_host_guard_layout(true, false), (false, 448.0, 92.0));
+        assert_eq!(resolve_host_guard_layout(true, true), (false, 448.0, 92.0));
+        assert_eq!(
+            super::resolve_host_guard_layout_for_state(false, false, true),
+            (false, 508.0, 48.0)
+        );
+        assert_eq!(
+            super::resolve_host_guard_layout_for_state(false, true, true),
+            (true, 188.0, 32.0)
+        );
+        assert_eq!(
+            super::resolve_host_guard_layout_for_state(true, false, true),
+            (false, 448.0, 92.0)
+        );
+        assert_eq!(
+            super::resolve_host_guard_layout_for_state(false, false, false),
+            (false, 428.0, 48.0)
+        );
     }
 
     #[test]

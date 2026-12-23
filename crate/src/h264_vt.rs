@@ -173,6 +173,47 @@ pub(crate) fn win_mft_trailing_slice_coalesce_budget_us(
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn win_mft_is_intel_qsv(mft_name: &str, adapter_name: &str) -> bool {
+    let mft = mft_name.to_ascii_lowercase();
+    let ad = adapter_name.to_ascii_lowercase();
+    mft.contains("intel")
+        || mft.contains("quick sync")
+        || mft.contains("qsv")
+        || ad.contains("intel")
+}
+
+/// Decides whether a dynamic bitrate change should be pushed to `ICodecAPI` on Windows MFT.
+/// Intel QSV drivers frequently emit unrequested clean-point IDRs (`MFXVideoENCODE_Reset()`)
+/// whenever `MeanBitRate`/`MaxBitRate`/`VBV` change mid-stream, so QSV uses a stronger deadband
+/// and hold interval while allowing urgent `>= 25%` drops after `500ms`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn win_mft_should_apply_dynamic_bitrate_change(
+    is_intel_qsv: bool,
+    is_hevc: bool,
+    cur_bps: u32,
+    next_bps: u32,
+    elapsed_ms: u64,
+) -> bool {
+    if cur_bps == 0 {
+        return true;
+    }
+    if is_intel_qsv {
+        let emergency_drop = next_bps <= ((u64::from(cur_bps) * 3) / 4) as u32;
+        if emergency_drop && elapsed_ms >= 500 {
+            return true;
+        }
+        let qsv_min_delta = (cur_bps / 6).clamp(150_000, 1_500_000);
+        return elapsed_ms >= 1_500 && next_bps.abs_diff(cur_bps) >= qsv_min_delta;
+    }
+    let min_delta = if is_hevc {
+        (cur_bps / 12).clamp(120_000, 600_000)
+    } else {
+        (cur_bps / 16).clamp(80_000, 500_000)
+    };
+    next_bps.abs_diff(cur_bps) >= min_delta
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) fn win_mft_is_vendor_mismatch_global_fallback(
     mft_name: &str,
     adapter_name: &str,
@@ -272,6 +313,20 @@ pub(crate) fn win_mft_is_legacy_intel_non_mod16(
         "iris(tm) pro graphics 6200",
     ];
     LEGACY_MODELS.iter().any(|model| ad.contains(model))
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn win_async_mft_cooldown_ms_for_strikes(strikes: u32) -> u64 {
+    match strikes {
+        1 => 30_000,
+        2 => 300_000,
+        _ => 3_600_000,
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn should_reset_win_async_mft_strikes(frame_index: i64, elapsed_secs: u64) -> bool {
+    frame_index >= 600 && elapsed_secs >= 120
 }
 
 /// Records an external host-level hardware encoder stall (e.g., `shared encode worker` 0-output
@@ -3968,6 +4023,10 @@ pub(crate) fn should_reinit_win_mft_for_fps(
 
 #[cfg(target_os = "windows")]
 mod win_mf {
+    use super::{
+        should_reset_win_async_mft_strikes, win_async_mft_cooldown_ms_for_strikes,
+        win_mft_is_legacy_intel_non_mod16,
+    };
     use std::mem::ManuallyDrop;
     use std::ptr;
 
@@ -4084,15 +4143,9 @@ mod win_mf {
         let strikes = WIN_ASYNC_MFT_STRIKES
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .saturating_add(1);
-        let cooldown_ms = match strikes {
-            1 => 30_000,
-            2 => 120_000,
-            _ => 300_000,
-        };
-        WIN_ASYNC_MFT_COOLDOWN_UNTIL_MS.store(
-            win_async_mft_now_ms().saturating_add(cooldown_ms),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        let cooldown_ms = win_async_mft_cooldown_ms_for_strikes(strikes);
+        let until_ms = win_async_mft_now_ms().saturating_add(cooldown_ms);
+        WIN_ASYNC_MFT_COOLDOWN_UNTIL_MS.fetch_max(until_ms, std::sync::atomic::Ordering::AcqRel);
         cooldown_ms
     }
 
@@ -4184,6 +4237,7 @@ mod win_mf {
         async_event_join: Option<std::thread::JoinHandle<()>>,
         is_async_mft: bool,
         is_sw_cpu_mft: bool,
+        is_intel_qsv: bool,
         hw_cooldown_fallback: bool,
         cpu_720p_cap: bool,
         initialized_original_sw: bool,
@@ -4221,6 +4275,7 @@ mod win_mf {
         applied_vbv_bytes: u32,
         applied_quality_pct: u32,
         static_refinement_active: bool,
+        last_rc_prop_update_at: Option<std::time::Instant>,
         explicit_qp_bounds: Option<(u32, u32)>,
         chosen_prof: u32,
         width: u32,
@@ -4229,6 +4284,7 @@ mod win_mf {
         bitrate_bps: u32,
         frame_index: i64,
         next_pts_100ns: i64,
+        created_at: std::time::Instant,
         last_encode_at: Option<std::time::Instant>,
     }
 
@@ -4567,12 +4623,10 @@ mod win_mf {
                 let is_original_sw = !is_hw_mft && explicit_qp.is_some_and(|(qmin, _)| qmin <= 10);
                 let is_high_clarity_sw =
                     !is_hw_mft && (is_original_sw || explicit_qp.is_some_and(|(qmin, _)| qmin <= 14));
-                if target_codec == kuku_proto::VideoFrameCodec::H264AnnexB {
-                    if (is_hw_mft || is_high_clarity_sw) && chosen_prof >= H264_PROFILE_MAIN {
-                        let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &v_true);
-                    } else if !is_hw_mft {
-                        let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &v_false);
-                    }
+                if target_codec == kuku_proto::VideoFrameCodec::H264AnnexB
+                    && chosen_prof >= H264_PROFILE_MAIN
+                {
+                    let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &v_true);
                 }
 
                 // QualityVsSpeed=15 on GPU MFTs (AMF/NVENC/QSV) keeps High-profile CABAC sharp
@@ -4585,7 +4639,7 @@ mod win_mf {
                 } else if is_high_clarity_sw {
                     24
                 } else {
-                    0
+                    12
                 };
                 let v_speed = make_variant_u32(qvs);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_speed);
@@ -4908,7 +4962,7 @@ mod win_mf {
                             let prof_order: [u32; 3] = if is_hw || is_high_clarity_sw {
                                 [H264_PROFILE_HIGH, H264_PROFILE_MAIN, base_prof]
                             } else {
-                                [base_prof, H264_PROFILE_MAIN, H264_PROFILE_HIGH]
+                                [H264_PROFILE_MAIN, H264_PROFILE_HIGH, base_prof]
                             };
                             'out_attempt: for strip_aperture in [false, true] {
                                 if strip_aperture {
@@ -5150,6 +5204,20 @@ mod win_mf {
                                     mft_name,
                                 } = cand;
                                 if selected.is_some() || (is_sw_cpu && fallback_capped_hw.is_some()) {
+                                    let _ = act.ShutdownObject();
+                                    continue;
+                                }
+                                if !is_sw_cpu
+                                    && win_mft_is_legacy_intel_non_mod16(
+                                        &adapter_name,
+                                        &mft_name,
+                                        orig_even_w,
+                                        orig_even_h,
+                                    )
+                                {
+                                    record_mft_warn_once(&format!(
+                                        "skipping legacy Intel HW MFT on non-mod-16 {orig_even_w}x{orig_even_h} (name=\"{mft_name}\" adapter=\"{adapter_name}\"); falling back cleanly to avoid hangs/mosaic"
+                                    ));
                                     let _ = act.ShutdownObject();
                                     continue;
                                 }
@@ -5745,6 +5813,9 @@ mod win_mf {
                     );
                 }
 
+                let last_rc_prop_update_at =
+                    codec_api.as_ref().map(|_| std::time::Instant::now());
+
                 Ok(Self {
                     transform,
                     activate,
@@ -5756,6 +5827,8 @@ mod win_mf {
                     async_event_join,
                     is_async_mft,
                     is_sw_cpu_mft,
+                    is_intel_qsv: !is_sw_cpu_mft
+                        && super::win_mft_is_intel_qsv(&mft_name, &adapter_name),
                     hw_cooldown_fallback: is_sw_cpu_mft
                         && !prefer_hw_mft
                         && crate::net_profile::active_network_profile().win_prefer_hw_mft,
@@ -5796,6 +5869,7 @@ mod win_mf {
                     applied_vbv_bytes,
                     applied_quality_pct,
                     static_refinement_active: false,
+                    last_rc_prop_update_at,
                     explicit_qp_bounds,
                     chosen_prof,
                     width: even_w,
@@ -5808,6 +5882,7 @@ mod win_mf {
                     bitrate_bps: eff_bps_clamped,
                     frame_index: 0,
                     next_pts_100ns: 0,
+                    created_at: std::time::Instant::now(),
                     last_encode_at: None,
                 })
             }
@@ -6405,16 +6480,31 @@ mod win_mf {
                 self.fps,
                 bitrate_bps,
             );
-            let min_delta = if self.is_hevc() {
-                (self.bitrate_bps / 12).clamp(120_000, 600_000)
-            } else {
-                (self.bitrate_bps / 16).clamp(80_000, 500_000)
-            };
-            if !self.static_refinement_active && clamped.abs_diff(self.bitrate_bps) < min_delta {
+            let allow_rc_pulse = self.static_refinement_active && !self.is_intel_qsv;
+            let elapsed_ms = self
+                .last_rc_prop_update_at
+                .map(|t| t.elapsed().as_millis() as u64)
+                .unwrap_or(u64::MAX);
+            if !allow_rc_pulse
+                && !super::win_mft_should_apply_dynamic_bitrate_change(
+                    self.is_intel_qsv,
+                    self.is_hevc(),
+                    self.bitrate_bps,
+                    clamped,
+                    elapsed_ms,
+                )
+            {
                 return;
             }
             self.bitrate_bps = clamped;
             if let Some(ref api) = self.codec_api {
+                let prev_props = (
+                    self.applied_qp_bounds,
+                    self.applied_mean_bps,
+                    self.applied_max_bps,
+                    self.applied_vbv_bytes,
+                    self.applied_quality_pct,
+                );
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                     Self::apply_rate_and_qp_props(
@@ -6423,7 +6513,7 @@ mod win_mf {
                         clamped,
                         !self.is_sw_cpu_mft,
                         self.explicit_qp_bounds,
-                        self.static_refinement_active,
+                        allow_rc_pulse,
                         &mut self.applied_qp_bounds,
                         (
                             &mut self.applied_mean_bps,
@@ -6432,6 +6522,16 @@ mod win_mf {
                             &mut self.applied_quality_pct,
                         ),
                     );
+                }
+                let next_props = (
+                    self.applied_qp_bounds,
+                    self.applied_mean_bps,
+                    self.applied_max_bps,
+                    self.applied_vbv_bytes,
+                    self.applied_quality_pct,
+                );
+                if next_props != prev_props {
+                    self.last_rc_prop_update_at = Some(std::time::Instant::now());
                 }
             }
         }
@@ -6482,13 +6582,14 @@ mod win_mf {
             let (_, auto_qmax, _) =
                 super::calc_h264_q_values(self.width, self.height, self.bitrate_bps);
             let is_hw_mft = !self.is_sw_cpu_mft;
+            let allow_rc_pulse = is_static_refinement && !self.is_intel_qsv;
             let qmax = super::effective_win_hw_qp_max_for_step(
                 raw_qmax,
                 auto_qmax,
                 is_hw_mft,
                 qmin,
                 self.bitrate_bps,
-                is_static_refinement,
+                allow_rc_pulse,
             );
             if self.is_sw_cpu_mft {
                 let want_original_sw = raw_qmin <= 14;
@@ -6496,7 +6597,8 @@ mod win_mf {
                     self.pending_sw_original_reinit = true;
                 }
             }
-            let static_refinement_changed = self.static_refinement_active != is_static_refinement;
+            let prev_allow_rc_pulse = self.static_refinement_active && !self.is_intel_qsv;
+            let static_refinement_changed = prev_allow_rc_pulse != allow_rc_pulse;
             self.static_refinement_active = is_static_refinement;
             if !static_refinement_changed
                 && self.applied_qp_bounds == (qmin, qmax)
@@ -6505,6 +6607,13 @@ mod win_mf {
                 return;
             }
             if let Some(ref api) = self.codec_api {
+                let prev_props = (
+                    self.applied_qp_bounds,
+                    self.applied_mean_bps,
+                    self.applied_max_bps,
+                    self.applied_vbv_bytes,
+                    self.applied_quality_pct,
+                );
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                     Self::apply_rate_and_qp_props(
@@ -6513,7 +6622,7 @@ mod win_mf {
                         self.bitrate_bps,
                         is_hw_mft,
                         self.explicit_qp_bounds,
-                        is_static_refinement,
+                        allow_rc_pulse,
                         &mut self.applied_qp_bounds,
                         (
                             &mut self.applied_mean_bps,
@@ -6522,6 +6631,16 @@ mod win_mf {
                             &mut self.applied_quality_pct,
                         ),
                     );
+                }
+                let next_props = (
+                    self.applied_qp_bounds,
+                    self.applied_mean_bps,
+                    self.applied_max_bps,
+                    self.applied_vbv_bytes,
+                    self.applied_quality_pct,
+                );
+                if next_props != prev_props {
+                    self.last_rc_prop_update_at = Some(std::time::Instant::now());
                 }
             }
         }
@@ -7156,7 +7275,12 @@ mod win_mf {
                 self.async_empty_streak = 0;
                 self.sync_empty_streak = 0;
                 self.has_emitted_any_frame = true;
-                if self.is_async_mft && self.frame_index >= 60 {
+                if self.is_async_mft
+                    && should_reset_win_async_mft_strikes(
+                        self.frame_index,
+                        self.created_at.elapsed().as_secs(),
+                    )
+                {
                     reset_win_async_mft_strikes_if_needed();
                 }
             }
@@ -7219,33 +7343,24 @@ mod win_mf {
                         let _ = api.SetValue(&CODECAPI_AVEncMPVGOPOpen, &v_false);
                         let _ = api.SetValue(&CODECAPI_AVEncMPVSceneDetection, &v_zero);
                         let _ = api.SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &v_refs);
-                        let is_hw_mft = !self.is_sw_cpu_mft;
-                        let is_original_sw = !is_hw_mft
-                            && self.explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 10);
-                        let is_high_clarity_sw = !is_hw_mft
-                            && (is_original_sw
-                                || self.explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 14));
-                        if self.active_codec == kuku_proto::VideoFrameCodec::H264AnnexB {
-                            if (is_hw_mft || is_high_clarity_sw)
-                                && self.chosen_prof >= H264_PROFILE_MAIN
-                            {
-                                let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &v_true);
-                            } else if !is_hw_mft {
-                                let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &v_false);
-                            }
+                        if self.active_codec == kuku_proto::VideoFrameCodec::H264AnnexB
+                            && self.chosen_prof >= H264_PROFILE_MAIN
+                        {
+                            let _ = api.SetValue(&CODECAPI_AVEncH264CABACEnable, &v_true);
                         }
                         self.applied_qp_bounds = (0, 0);
                         self.applied_mean_bps = 0;
                         self.applied_max_bps = 0;
                         self.applied_vbv_bytes = 0;
                         self.applied_quality_pct = 0;
+                        let allow_rc_pulse = self.static_refinement_active && !self.is_intel_qsv;
                         Self::apply_rate_and_qp_props(
                             api,
                             (self.width, self.height),
                             self.bitrate_bps,
-                            is_hw_mft,
+                            !self.is_sw_cpu_mft,
                             self.explicit_qp_bounds,
-                            self.static_refinement_active,
+                            allow_rc_pulse,
                             &mut self.applied_qp_bounds,
                             (
                                 &mut self.applied_mean_bps,
@@ -7254,6 +7369,7 @@ mod win_mf {
                                 &mut self.applied_quality_pct,
                             ),
                         );
+                        self.last_rc_prop_update_at = Some(std::time::Instant::now());
                     }
                 }
             }
@@ -7739,7 +7855,10 @@ mod win_mf {
                     if let Some((annex_b, is_kf)) = self.pending_outputs.pop_front() {
                         self.async_empty_streak = 0;
                         self.has_emitted_any_frame = true;
-                        if self.frame_index >= 60 {
+                        if should_reset_win_async_mft_strikes(
+                            self.frame_index,
+                            self.created_at.elapsed().as_secs(),
+                        ) {
                             reset_win_async_mft_strikes_if_needed();
                         }
                         return Ok((annex_b, is_kf, self.width, self.height));
@@ -9566,6 +9685,56 @@ mod cross_platform_h264_tests {
     }
 
     #[test]
+    fn win_mft_intel_qsv_detection_and_bitrate_hysteresis() {
+        assert!(win_mft_is_intel_qsv(
+            "Intel® Quick Sync Video H.264 Encoder MFT",
+            "Intel(R) UHD Graphics 630"
+        ));
+        assert!(win_mft_is_intel_qsv(
+            "Intel® Hardware H265 Encoder MFT",
+            "Microsoft Basic Render Driver"
+        ));
+        assert!(win_mft_is_intel_qsv("Unknown MFT", "Intel(R) Iris Xe Graphics"));
+        assert!(!win_mft_is_intel_qsv(
+            "NVIDIA H.264 Encoder MFT",
+            "NVIDIA GeForce RTX 4070"
+        ));
+        assert!(!win_mft_is_intel_qsv("AMDh264Encoder", "AMD Radeon(TM) Graphics"));
+
+        // Intel QSV blocks small/rapid mid-stream rate tweaks (< 1500ms or < max(500k, cur/6)).
+        assert!(!win_mft_should_apply_dynamic_bitrate_change(
+            true, false, 12_000_000, 10_000_000, 1_499
+        ));
+        assert!(!win_mft_should_apply_dynamic_bitrate_change(
+            true, false, 12_000_000, 10_600_000, 3_000
+        ));
+        assert!(win_mft_should_apply_dynamic_bitrate_change(
+            true, false, 12_000_000, 10_000_000, 1_500
+        ));
+        // Emergency >= 25% drop allowed after 500ms, blocked before 500ms.
+        assert!(!win_mft_should_apply_dynamic_bitrate_change(
+            true, true, 12_000_000, 9_000_000, 499
+        ));
+        assert!(win_mft_should_apply_dynamic_bitrate_change(
+            true, true, 12_000_000, 9_000_000, 500
+        ));
+        // Narrowband QSV upward ramp (`800k -> 1.2M`, delta `400k`) is allowed after 1500ms.
+        assert!(!win_mft_should_apply_dynamic_bitrate_change(
+            true, false, 800_000, 1_200_000, 1_499
+        ));
+        assert!(win_mft_should_apply_dynamic_bitrate_change(
+            true, false, 800_000, 1_200_000, 1_500
+        ));
+        // Non-QSV keeps tighter delta threshold without 1500ms hold.
+        assert!(win_mft_should_apply_dynamic_bitrate_change(
+            false, false, 12_000_000, 11_400_000, 50
+        ));
+        assert!(!win_mft_should_apply_dynamic_bitrate_change(
+            false, false, 12_000_000, 11_600_000, 5_000
+        ));
+    }
+
+    #[test]
     fn win_mft_expected_vendor_id_and_effective_adapter_luid_remap() {
         assert_eq!(
             win_mft_expected_vendor_id("NVIDIA H.264 Encoder MFT"),
@@ -10608,6 +10777,26 @@ mod tests {
         let (main1, aux1) = parse_dual_yuv444_packet(&pkt1).expect("valid dual P-frame");
         assert!(find_nal_types(main1).contains(&1));
         assert!(find_nal_types(aux1).contains(&1));
+    }
+}
+
+#[cfg(test)]
+mod win_async_mft_policy_tests {
+    use super::*;
+
+    #[test]
+    fn win_async_mft_cooldown_escalates_and_requires_two_minutes_before_reset() {
+        assert_eq!(win_async_mft_cooldown_ms_for_strikes(1), 30_000);
+        assert_eq!(win_async_mft_cooldown_ms_for_strikes(2), 300_000);
+        assert_eq!(win_async_mft_cooldown_ms_for_strikes(3), 3_600_000);
+        assert_eq!(win_async_mft_cooldown_ms_for_strikes(9), 3_600_000);
+
+        // Must NOT reset after only 60 frames / 1s (previous bug looped 30s forever).
+        assert!(!should_reset_win_async_mft_strikes(60, 1));
+        assert!(!should_reset_win_async_mft_strikes(900, 15));
+        assert!(!should_reset_win_async_mft_strikes(599, 120));
+        assert!(should_reset_win_async_mft_strikes(600, 120));
+        assert!(should_reset_win_async_mft_strikes(7200, 125));
     }
 }
 

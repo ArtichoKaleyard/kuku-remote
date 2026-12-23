@@ -24,7 +24,10 @@ import type {
 } from "../types/remote";
 import type { DesktopTouchMode } from "../utils/kukuDesktopInput";
 import type { StageScaleMode } from "../utils/stageViewportEngine";
-import type { PreferredVideoCodec } from "../utils/stageViewportPreferences";
+import type {
+  PreferredVideoCodec,
+  VideoDecoderMode,
+} from "../utils/stageViewportPreferences";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import {
   DEFAULT_DESKTOP_FALLBACK_MODES,
@@ -153,6 +156,8 @@ interface MobileControlCenterProps {
   preferredCodec?: PreferredVideoCodec;
   supportedCodecs?: { h264: boolean; hevc: boolean; av1: boolean; vp9: boolean };
   onChangePreferredCodec?: (codec: PreferredVideoCodec) => void;
+  videoDecoderMode?: VideoDecoderMode;
+  onChangeVideoDecoderMode?: (mode: VideoDecoderMode) => void;
   mobileNative1To1Zoom?: number;
   isMobileNative1To1?: boolean;
   onToggleMobileNative1To1?: () => void;
@@ -493,6 +498,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     preferredCodec = "auto",
     supportedCodecs,
     onChangePreferredCodec,
+    videoDecoderMode = "auto",
+    onChangeVideoDecoderMode,
     mobileNative1To1Zoom = 1,
     isMobileNative1To1 = false,
     onToggleMobileNative1To1,
@@ -2871,6 +2878,61 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   </div>
                 );
               })()}
+              {onChangeVideoDecoderMode && (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    padding: "10px 12px",
+                    borderRadius: 12,
+                    border: "1px solid var(--border)",
+                    background: "var(--background)",
+                  }}
+                >
+                  <div
+                    style={{
+                      fontSize: 13,
+                      fontWeight: 600,
+                      color: "var(--foreground)",
+                    }}
+                  >
+                    {t("stage.videoDecoderLabel")}
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {(
+                      [
+                        { value: "auto", label: t("stage.videoDecoderAutoShort") },
+                        { value: "hardware", label: t("stage.videoDecoderHardwareShort") },
+                        { value: "software", label: t("stage.videoDecoderSoftwareShort") },
+                      ] as Array<{ value: VideoDecoderMode; label: string }>
+                    ).map((opt) => {
+                      const selected = videoDecoderMode === opt.value;
+                      return (
+                        <Button
+                          key={opt.value}
+                          type="button"
+                          size="xs"
+                          variant={selected ? "default" : "outline"}
+                          aria-pressed={selected}
+                          onClick={() => onChangeVideoDecoderMode(opt.value)}
+                        >
+                          {opt.label}
+                        </Button>
+                      );
+                    })}
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 11.5,
+                      color: "var(--muted-foreground)",
+                      lineHeight: 1.4,
+                    }}
+                  >
+                    {t("stage.videoDecoderHint")}
+                  </div>
+                </div>
+              )}
             </div>
 
             <div style={{ fontSize: 12, color: "var(--muted-foreground)" }}>
@@ -4223,10 +4285,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                           onUpdateRemoteHostUpdateStatus?.(st);
                         })
                         .catch((err) => {
+                          const effMode =
+                            remoteHostUpdateStatusRef.current?.update_mode ??
+                            hostSt?.update_mode;
                           const isCoreRestart =
                             Boolean(handoffHoldRef.current) ||
                             remoteHostUpdateStatusRef.current?.stage === "handoff_ready" ||
-                            (hostSt?.update_mode === "core_silent" &&
+                            ((effMode === "core_silent" ||
+                              effMode === "full_installer") &&
                               isExpectedHandoffDisconnectError(err));
                           if (isCoreRestart) {
                             observedHostOtaRef.current = true;
@@ -4237,7 +4303,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                                 handoffHoldRef.current?.newVersion ||
                                 hostSt?.latest_version ||
                                 null,
-                              update_mode: hostSt?.update_mode ?? "core_silent",
+                              update_mode: effMode ?? "core_silent",
                               stage: "handoff_ready",
                               percent: 100,
                               file_size_bytes: hostSt?.file_size_bytes ?? 0,

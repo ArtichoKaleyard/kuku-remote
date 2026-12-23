@@ -1029,10 +1029,10 @@
 .kr-tkm-filter-row {
   display: flex;
   align-items: center;
-  gap: 6px;
-  overflow-x: auto;
-  padding-bottom: 2px;
-  -webkit-overflow-scrolling: touch;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-shrink: 0;
+  padding: 2px 0;
 }
 
 .kr-tkm-filter-chip {
@@ -1069,6 +1069,10 @@
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+
+.kr-tkm-plans-body > * {
+  flex-shrink: 0;
 }
 
 .kr-tkm-group-label {

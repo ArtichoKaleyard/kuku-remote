@@ -1314,3 +1314,132 @@ export function reconcileStoreForCloudAccount(
     plans: surviving,
   };
 }
+
+export interface OfficialPresetI18nMeta {
+  nameKey: string;
+  descKey: string;
+  rawEnglishName: string;
+}
+
+const OFFICIAL_PRESET_I18N_MAP: Readonly<Record<string, OfficialPresetI18nMeta>> = {
+  "official-default-general": {
+    nameKey: "touchKeymap.presetDefault",
+    descKey: "touchKeymap.presetDefaultDesc",
+    rawEnglishName: "Default Layout",
+  },
+  "preset-default-general": {
+    nameKey: "touchKeymap.presetDefault",
+    descKey: "touchKeymap.presetDefaultDesc",
+    rawEnglishName: "Default Layout",
+  },
+  "official-fps-standard": {
+    nameKey: "touchKeymap.presetFps",
+    descKey: "touchKeymap.presetFpsDesc",
+    rawEnglishName: "FPS Shooter",
+  },
+  "preset-fps-standard": {
+    nameKey: "touchKeymap.presetFps",
+    descKey: "touchKeymap.presetFpsDesc",
+    rawEnglishName: "FPS Shooter",
+  },
+  "official-moba-arena": {
+    nameKey: "touchKeymap.presetMoba",
+    descKey: "touchKeymap.presetMobaDesc",
+    rawEnglishName: "MOBA Arena",
+  },
+  "preset-moba-arena": {
+    nameKey: "touchKeymap.presetMoba",
+    descKey: "touchKeymap.presetMobaDesc",
+    rawEnglishName: "MOBA Arena",
+  },
+  "official-action-rpg": {
+    nameKey: "touchKeymap.presetRpg",
+    descKey: "touchKeymap.presetRpgDesc",
+    rawEnglishName: "Action RPG",
+  },
+  "preset-action-rpg": {
+    nameKey: "touchKeymap.presetRpg",
+    descKey: "touchKeymap.presetRpgDesc",
+    rawEnglishName: "Action RPG",
+  },
+  "official-desktop-office": {
+    nameKey: "touchKeymap.presetDesktop",
+    descKey: "touchKeymap.presetDesktopDesc",
+    rawEnglishName: "Desktop Office",
+  },
+  "preset-desktop-office": {
+    nameKey: "touchKeymap.presetDesktop",
+    descKey: "touchKeymap.presetDesktopDesc",
+    rawEnglishName: "Desktop Office",
+  },
+  "official-office-cad": {
+    nameKey: "touchKeymap.presetOfficeCad",
+    descKey: "touchKeymap.presetOfficeCadDesc",
+    rawEnglishName: "Office CAD",
+  },
+  "preset-office-cad": {
+    nameKey: "touchKeymap.presetOfficeCad",
+    descKey: "touchKeymap.presetOfficeCadDesc",
+    rawEnglishName: "Office CAD",
+  },
+  "official-office-docs": {
+    nameKey: "touchKeymap.presetOfficeDocs",
+    descKey: "touchKeymap.presetOfficeDocsDesc",
+    rawEnglishName: "Office / WPS",
+  },
+  "preset-office-docs": {
+    nameKey: "touchKeymap.presetOfficeDocs",
+    descKey: "touchKeymap.presetOfficeDocsDesc",
+    rawEnglishName: "Office / WPS",
+  },
+  "official-office-editor": {
+    nameKey: "touchKeymap.presetOfficeEditor",
+    descKey: "touchKeymap.presetOfficeEditorDesc",
+    rawEnglishName: "Video Editing",
+  },
+  "preset-office-editor": {
+    nameKey: "touchKeymap.presetOfficeEditor",
+    descKey: "touchKeymap.presetOfficeEditorDesc",
+    rawEnglishName: "Video Editing",
+  },
+  "official-office-code": {
+    nameKey: "touchKeymap.presetOfficeCode",
+    descKey: "touchKeymap.presetOfficeCodeDesc",
+    rawEnglishName: "Code IDE",
+  },
+  "preset-office-code": {
+    nameKey: "touchKeymap.presetOfficeCode",
+    descKey: "touchKeymap.presetOfficeCodeDesc",
+    rawEnglishName: "Code IDE",
+  },
+  "official-gamepad-standard": {
+    nameKey: "touchKeymap.presetGamepad",
+    descKey: "touchKeymap.presetGamepadDesc",
+    rawEnglishName: "Virtual Gamepad",
+  },
+  "preset-gamepad-standard": {
+    nameKey: "touchKeymap.presetGamepad",
+    descKey: "touchKeymap.presetGamepadDesc",
+    rawEnglishName: "Virtual Gamepad",
+  },
+};
+
+export function resolveOfficialPresetI18nMeta(id: string): OfficialPresetI18nMeta | null {
+  return OFFICIAL_PRESET_I18N_MAP[id.trim()] ?? null;
+}
+
+export function localizeOfficialPresetSummary(
+  id: string,
+  fallbackName: string,
+  fallbackDesc: string,
+  t: (key: string) => string
+): { name: string; description: string } {
+  const meta = resolveOfficialPresetI18nMeta(id);
+  if (!meta) {
+    return { name: fallbackName, description: fallbackDesc };
+  }
+  return {
+    name: t(meta.nameKey),
+    description: t(meta.descKey),
+  };
+}

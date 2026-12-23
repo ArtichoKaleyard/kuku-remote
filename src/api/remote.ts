@@ -3215,6 +3215,10 @@ export const remoteApi = {
     return invoke<void>("set_host_guard_collapsed", { collapsed });
   },
 
+  hideHostGuardForSession(): Promise<boolean> {
+    return invoke<boolean>("hide_host_guard_for_session");
+  },
+
   setMicUplink(opts: {
     hostId: string;
     targetId: string;
@@ -5044,12 +5048,20 @@ export async function copyTextSafe(
 ): Promise<boolean> {
   if (!text) return false;
   if (hasNativeRuntime()) {
-    try {
-      await remoteApi.writeLocalClipboardText(text, sourceHostId);
-      return true;
-    } catch {
-      // fall through to browser clipboard fallback
+    // Under native runtimes, NEVER fall back to `navigator.clipboard.writeText`, which bypasses
+    // `RemoteClipboardWriteGuard` and `record_last_remote_clipboard_write_seq` and can echo back
+    // as `source_host_id: null`. Retry once to ride out transient Win32 `OpenClipboard` contention.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        await remoteApi.writeLocalClipboardText(text, sourceHostId);
+        return true;
+      } catch {
+        if (attempt === 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 120));
+        }
+      }
     }
+    return false;
   }
   try {
     if (navigator.clipboard?.writeText) {

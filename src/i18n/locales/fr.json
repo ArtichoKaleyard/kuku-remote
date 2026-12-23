@@ -1317,6 +1317,14 @@
     "videoCodecAv1": "AV1",
     "videoCodecVp9": "VP9",
     "videoCodecUnsupportedHint": "Non pris en charge des deux côtés",
+    "videoDecoderLabel": "Décodeur vidéo",
+    "videoDecoderAuto": "Auto (matériel prioritaire)",
+    "videoDecoderHardware": "Matériel",
+    "videoDecoderSoftware": "Logiciel",
+    "videoDecoderAutoShort": "Auto",
+    "videoDecoderHardwareShort": "HW",
+    "videoDecoderSoftwareShort": "SW",
+    "videoDecoderHint": "Passez en décodage logiciel si l'accélération matérielle provoque un écran noir ou des artefacts sous Linux ou sur un ancien GPU (effet immédiat)",
     "scaleCover": "Couvrir (rogner)",
     "scaleCoverShort": "Couvrir",
     "scaleCoverHint": "Remplit l’écran sans déformer ; déplacez pour voir les bords",
@@ -4165,5 +4173,12 @@
     "collapseToolbar": "Réduire la barre",
     "expandToolbar": "Déplier la barre",
     "resetOtherSettings": "Réinitialiser"
+  },
+  "hostGuard": {
+    "hideToTrayTooltip": "Masquer dans la zone de notification pour cette session"
+  },
+  "settings": {
+    "defaultFitWindowOnConnectTitle": "Adapter la résolution à la connexion",
+    "defaultFitWindowOnConnectDesc": "Active automatiquement « Adapter la résolution à la fenêtre » lors d'une connexion bureau si aucune règle spécifique à l'appareil n'est définie."
   }
 }

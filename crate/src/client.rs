@@ -2683,6 +2683,7 @@ pub struct KrpRemoteClient {
     kicked_reason_code: RwLock<Option<String>>,
     handoff_in_progress: AtomicBool,
     handoff_target_version: RwLock<Option<String>>,
+    last_ota_apply_mode: RwLock<Option<String>>,
     control_events_tx: tokio::sync::broadcast::Sender<KrpRpcMessage>,
     dead_tx: watch::Sender<bool>,
     pending_ack_flags: AtomicU8,
@@ -4531,6 +4532,7 @@ impl KrpRemoteClient {
             kicked_reason_code: RwLock::new(None),
             handoff_in_progress: AtomicBool::new(false),
             handoff_target_version: RwLock::new(None),
+            last_ota_apply_mode: RwLock::new(None),
             control_events_tx,
             dead_tx: dead_tx.clone(),
             pending_ack_flags: AtomicU8::new(0),
@@ -6110,10 +6112,63 @@ impl KrpRemoteClient {
                                         continue;
                                     }
                                 }
-                                if matches!(
-                                    msg,
-                                    KrpRpcMessage::RemoteSelfUpdateStatus { .. }
-                                ) {
+                                if let KrpRpcMessage::RemoteSelfUpdateStatus {
+                                    ref stage,
+                                    ref update_mode,
+                                    ref latest_version,
+                                    ..
+                                } = msg
+                                {
+                                    let st_lower = stage.trim().to_ascii_lowercase();
+                                    let mode_clean = update_mode.trim().to_ascii_lowercase();
+                                    if matches!(
+                                        st_lower.as_str(),
+                                        "applying"
+                                            | "installing"
+                                            | "handoff_ready"
+                                            | "restarting"
+                                            | "handoff"
+                                    ) && matches!(
+                                        mode_clean.as_str(),
+                                        "core_silent" | "full_installer"
+                                    ) {
+                                        if let Ok(mut g) =
+                                            client_reader.last_ota_apply_mode.write()
+                                        {
+                                            *g = Some(mode_clean);
+                                        }
+                                        if let Some(lv) = latest_version
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            && let Ok(mut g) =
+                                                client_reader.handoff_target_version.write()
+                                        {
+                                            *g = Some(lv.to_owned());
+                                        }
+                                    } else if matches!(
+                                        st_lower.as_str(),
+                                        "error"
+                                            | "failed"
+                                            | "done"
+                                            | "applied"
+                                            | "available"
+                                            | "none"
+                                            | "checking"
+                                            | "downloading"
+                                    ) {
+                                        if let Ok(mut g) =
+                                            client_reader.last_ota_apply_mode.write()
+                                        {
+                                            *g = None;
+                                        }
+                                        if !client_reader.is_handoff_in_progress()
+                                            && let Ok(mut g) =
+                                                client_reader.handoff_target_version.write()
+                                        {
+                                            *g = None;
+                                        }
+                                    }
                                     let _ = client_reader.control_events_tx.send(msg.clone());
                                     if resp_id.is_none() {
                                         continue;
@@ -7291,6 +7346,9 @@ impl KrpRemoteClient {
         allow_restart: bool,
     ) -> Result<KrpRpcMessage, String> {
         let req_target = target_version.clone();
+        if let Ok(mut g) = self.last_ota_apply_mode.write() {
+            *g = None;
+        }
         let res = self
             .call_rpc(
                 KrpRpcRequest::TriggerRemoteSelfUpdate {
@@ -7317,7 +7375,12 @@ impl KrpRemoteClient {
                     || lower.contains("broken pipe")
                     || lower.contains("reset by peer")
                     || lower.contains("disconnected");
-                if is_disconnect && self.is_handoff_in_progress() {
+                let applied_mode = self
+                    .last_ota_apply_mode
+                    .read()
+                    .ok()
+                    .and_then(|g| g.clone());
+                if is_disconnect && (self.is_handoff_in_progress() || applied_mode.is_some()) {
                     let handoff_ver = self
                         .handoff_target_version
                         .read()
@@ -7326,7 +7389,7 @@ impl KrpRemoteClient {
                     return Ok(KrpRpcMessage::RemoteSelfUpdateStatus {
                         current_version: self.host_app_version().unwrap_or_default(),
                         latest_version: handoff_ver.or(req_target),
-                        update_mode: "core_silent".to_owned(),
+                        update_mode: applied_mode.unwrap_or_else(|| "core_silent".to_owned()),
                         stage: "handoff_ready".to_owned(),
                         percent: 100,
                         file_size_bytes: 0,

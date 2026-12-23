@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronUp, MonitorDot, ShieldAlert } from "lucide-react";
+import { ChevronDown, ChevronUp, EyeOff, MonitorDot, ShieldAlert } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -76,8 +76,11 @@ function collectActivePendingApprovals(
  * an incoming manual approval request (`status.pending_approval`) is awaiting top-right consent.
  */
 export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
+  const initialCollapsed =
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("collapsed") === "1";
   const [status, setStatus] = useState<AgentHostStatusView | null>(null);
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(initialCollapsed);
   const [consentCollapsed, setConsentCollapsed] = useState(false);
   const [hidePauseHostBtn, setHidePauseHostBtn] = useState<boolean>(() =>
     readHideGuardPauseHostBtn()
@@ -89,7 +92,7 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
     () => typeof navigator !== "undefined" && /mac/i.test(navigator.platform)
   );
 
-  const collapsedRef = useRef(false);
+  const collapsedRef = useRef(initialCollapsed);
   const activeSessionIdsRef = useRef<string[]>([]);
   const collapsePendingUntilRef = useRef<number>(0);
   const lastPendingReqIdRef = useRef<string | null>(null);
@@ -414,6 +417,7 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
         onResolve={handleResolveApproval}
         onDisconnect={() => { void remoteApi.disconnectActiveAgentSessions("desktop_guard_disconnect"); }}
         onStop={() => { void remoteApi.stopAllAgentSessions("desktop_guard_pause_host"); }}
+        onHideToTray={() => { void remoteApi.hideHostGuardForSession().catch(() => {}); }}
         micUplinkActive={micUplinkActive}
         micUplinkControllerName={micUplinkControllerName}
         isMacPlatform={isMacPlatform}
@@ -569,7 +573,7 @@ export function InAppHostGuardStrip({
 // expiry, dragging and consent remain owned by the original two callers.
 function GuardContent({
   t, pending, queued, controllers, streams, nowMs, collapsed, onToggle,
-  onResolve, onDisconnect, onStop, busy = false, standalone = false, hidePauseHostBtn = false,
+  onResolve, onDisconnect, onStop, onHideToTray, busy = false, standalone = false, hidePauseHostBtn = false,
   missingMacScreenCapture = false, onOpenMacScreenCapture,
   missingMacAccessibility = false, onOpenMacAccessibility,
   micUplinkActive = false, micUplinkControllerName = null, onCutMicUplink,
@@ -586,6 +590,7 @@ function GuardContent({
   onResolve: (requestId: string, approved: boolean) => void;
   onDisconnect: () => void;
   onStop: () => void;
+  onHideToTray?: () => void;
   busy?: boolean;
   standalone?: boolean;
   hidePauseHostBtn?: boolean;
@@ -705,12 +710,14 @@ function GuardContent({
             )}
             {streams > 0 && <Badge variant="outline">{t("portMapping.guardActivePill", { count: streams })}</Badge>}
             <span className="truncate" title={activity}>{activity}</span>
-            <span
-              className="min-w-0 shrink truncate opacity-75"
-              title={t("kuku.guardDisconnectHotkeyHint", { hotkey: disconnectHotkey })}
-            >
-              {disconnectHotkey}
-            </span>
+            {!standalone && (
+              <span
+                className="min-w-0 shrink truncate opacity-75"
+                title={t("kuku.guardDisconnectHotkeyHint", { hotkey: disconnectHotkey })}
+              >
+                {disconnectHotkey}
+              </span>
+            )}
           </div>
         </div>
       </div>
@@ -761,6 +768,18 @@ function GuardContent({
         {!hidePauseHostBtn && (
           <Button type="button" variant="outline" size={size} onClick={onStop}>
             {t("kuku.guardPauseHostBtn")}
+          </Button>
+        )}
+        {standalone && !micUplinkActive && onHideToTray && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-xs"
+            title={t("hostGuard.hideToTrayTooltip")}
+            aria-label={t("hostGuard.hideToTrayTooltip")}
+            onClick={onHideToTray}
+          >
+            <EyeOff />
           </Button>
         )}
         {toggle}

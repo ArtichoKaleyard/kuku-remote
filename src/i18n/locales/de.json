@@ -1317,6 +1317,14 @@
     "videoCodecAv1": "AV1",
     "videoCodecVp9": "VP9",
     "videoCodecUnsupportedHint": "Nicht von beiden Seiten unterstützt",
+    "videoDecoderLabel": "Videodecoder",
+    "videoDecoderAuto": "Auto (HW bevorzugen)",
+    "videoDecoderHardware": "Hardware",
+    "videoDecoderSoftware": "Software",
+    "videoDecoderAutoShort": "Auto",
+    "videoDecoderHardwareShort": "HW",
+    "videoDecoderSoftwareShort": "SW",
+    "videoDecoderHint": "Bei schwarzem Bildschirm oder Artefakten unter Linux bzw. älteren GPUs auf Software-Decodierung umschalten (wirkt sofort)",
     "scaleCover": "Füllen (Beschnitt)",
     "scaleCoverShort": "Füllen",
     "scaleCoverHint": "Proportional füllen; Ränder verschiebbar",
@@ -4165,5 +4173,12 @@
     "collapseToolbar": "Leiste einklappen",
     "expandToolbar": "Leiste ausklappen",
     "resetOtherSettings": "Auf Standard zurücksetzen"
+  },
+  "hostGuard": {
+    "hideToTrayTooltip": "Für diese Sitzung im Infobereich ausblenden"
+  },
+  "settings": {
+    "defaultFitWindowOnConnectTitle": "Auflösung beim Verbinden automatisch anpassen",
+    "defaultFitWindowOnConnectDesc": "Aktiviert bei Desktop-Verbindungen automatisch „Auflösung an Fenster anpassen“, sofern keine gerätespezifische Richtlinie festgelegt ist."
   }
 }

@@ -4369,7 +4369,7 @@ pub(crate) async fn install_linux_tier3_package(
         prepare_pre_installer_handoff(ui, latest_version, 4_500).await;
         emit_app_update_progress(
             Some(ui),
-            "done",
+            "handoff_ready",
             latest_version,
             saved_len.max(100),
             saved_len.max(100),
@@ -4424,7 +4424,7 @@ pub(crate) async fn install_linux_tier3_package(
             prepare_pre_installer_handoff(ui, latest_version, 4_500).await;
             emit_app_update_progress(
                 Some(ui),
-                "done",
+                "handoff_ready",
                 latest_version,
                 saved_len.max(100),
                 saved_len.max(100),
@@ -4437,7 +4437,7 @@ pub(crate) async fn install_linux_tier3_package(
         prepare_pre_installer_handoff(ui, latest_version, 4_500).await;
         emit_app_update_progress(
             Some(ui),
-            "done",
+            "handoff_ready",
             latest_version,
             100,
             100,

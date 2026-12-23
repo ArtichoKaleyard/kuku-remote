@@ -2048,8 +2048,8 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                                                         continue;
                                                     }
                                                     punch_offer_window.push_back(now_inst);
-                                                    let safe_same_nat = relay_is_private_or_local
-                                                        && punch_addrs_share_public_wan_ipv4(
+                                                    let safe_same_nat =
+                                                        punch_addrs_share_public_wan_ipv4(
                                                             &peer_addrs,
                                                         );
                                                     let safe_peer_addrs =
@@ -2067,11 +2067,8 @@ pub fn spawn_private_node_standby_worker_with_telemetry(
                                                                 relay_is_private_or_local,
                                                             );
                                                     let punch_token = extract_punch_token(&ext);
-                                                    let peer_nat_hint = if relay_is_private_or_local {
-                                                        decode_nat_hint_from_ext(&ext)
-                                                    } else {
-                                                        crate::udp_fast::PeerNatHint::default()
-                                                    };
+                                                    let peer_nat_hint =
+                                                        decode_nat_hint_from_ext(&ext);
                                                     if allow_udp_punch
                                                         && !safe_peer_addrs.is_empty()
                                                     {
@@ -7782,6 +7779,7 @@ struct AdaptiveP2pTimingInput {
     has_any_direct_cands: bool,
     udp_punch_ok: bool,
     has_signal_channel: bool,
+    is_self_hosted_relay: bool,
     recent_p2p_same_nic: bool,
     punch_ready_arrived: bool,
     lan_head_start_ms: u64,
@@ -7791,7 +7789,7 @@ struct AdaptiveP2pTimingInput {
 }
 
 fn compute_adaptive_p2p_head_start_ms(input: AdaptiveP2pTimingInput) -> u64 {
-    let base = if input.is_same_lan {
+    let mut base = if input.is_same_lan {
         input.lan_head_start_ms.clamp(450, 600)
     } else if input.has_lan_only_direct && input.has_local_lan_nic {
         input.lan_head_start_ms.clamp(320, 550)
@@ -7802,6 +7800,15 @@ fn compute_adaptive_p2p_head_start_ms(input: AdaptiveP2pTimingInput) -> u64 {
     } else {
         80
     };
+    if input.is_self_hosted_relay
+        && input.udp_punch_ok
+        && input.has_signal_channel
+        && !input.is_same_lan
+    {
+        // Give STUN NAT-report + self-hosted `/v1/self-hosted/punch` headroom so a fast
+        // pre-warmed standby WS doesn't abort direct P2P hole-punching mid-flight.
+        base = base.max(700);
+    }
     if input.recent_p2p_same_nic {
         base.max(650)
     } else {
@@ -7817,6 +7824,13 @@ fn compute_adaptive_relay_tiebreak_ms(input: AdaptiveP2pTimingInput) -> u64 {
     } else {
         input.relay_p2p_tiebreak_ms.min(120)
     };
+    if input.is_self_hosted_relay && input.udp_punch_ok && input.has_signal_channel {
+        return if input.punch_ready_arrived {
+            base.max(550)
+        } else {
+            base.max(350)
+        };
+    }
     if input.recent_p2p_same_nic && input.punch_ready_arrived {
         base.max(550)
     } else if input.punch_ready_arrived {
@@ -11582,9 +11596,91 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 let mut extra: Vec<String> = Vec::new();
                 let mut ready_ext = kuku_proto::KrpExtBag::new();
                 let mut punch_ready_primary_udp: HashSet<String> = HashSet::new();
+                let apply_sh_resp =
+                    |sh_resp: SelfHostedPunchResponse,
+                     extra: &mut Vec<String>,
+                     ready_ext: &mut kuku_proto::KrpExtBag,
+                     punch_ready_primary_udp: &mut HashSet<String>| {
+                        *extra = sh_resp.host_addrs;
+                        for a in extra.iter() {
+                            if a.starts_with("udp://") {
+                                punch_ready_primary_udp.insert(a.clone());
+                            }
+                        }
+                        if ready_ext.is_empty() {
+                            *ready_ext = sh_resp.ext;
+                        }
+                        if let Some(peer_meta) = sh_resp.peer {
+                            for l in peer_meta.lan_addrs {
+                                if !extra.contains(&l) {
+                                    extra.push(l);
+                                }
+                            }
+                            for w in peer_meta.wan_addrs {
+                                if !extra.contains(&w) {
+                                    extra.push(w);
+                                }
+                            }
+                        }
+                    };
                 #[cfg(feature = "cloud")]
-                if let Some((c, tok)) = cloud_auth
-                    && let Ok(Ok(payload)) = tokio::time::timeout(
+                if let (Some((c, tok)), Some(sh)) = (&cloud_auth, sh_p.as_ref()) {
+                    let cloud_cands = controller_addrs.clone();
+                    let sh_cands = controller_addrs;
+                    let cloud_punch_fut = tokio::time::timeout(
+                        Duration::from_millis(1300),
+                        c.request_punch_hole_payload_with_options(
+                            tok,
+                            &did_for_p2p,
+                            &dname_punch,
+                            &os_punch,
+                            &target_punch,
+                            cloud_cands,
+                            punch_token,
+                            ctrl_nat_hint,
+                        ),
+                    );
+                    let sh_punch_fut = request_self_hosted_punch_hole_with_nat_hint(
+                        sh,
+                        &did_for_p2p,
+                        &target_punch,
+                        sh_cands,
+                        direct_only,
+                        punch_token,
+                        ctrl_nat_hint,
+                    );
+                    tokio::pin!(cloud_punch_fut);
+                    tokio::pin!(sh_punch_fut);
+                    tokio::select! {
+                        cloud_res = &mut cloud_punch_fut => {
+                            if let Ok(Ok(payload)) = cloud_res && !payload.host_addrs.is_empty() {
+                                extra = payload.host_addrs;
+                                ready_ext = payload.ext;
+                                for a in &extra {
+                                    if a.starts_with("udp://") {
+                                        punch_ready_primary_udp.insert(a.clone());
+                                    }
+                                }
+                            } else if let Ok(sh_resp) = sh_punch_fut.await {
+                                apply_sh_resp(sh_resp, &mut extra, &mut ready_ext, &mut punch_ready_primary_udp);
+                            }
+                        }
+                        sh_res = &mut sh_punch_fut => {
+                            if let Ok(sh_resp) = sh_res && !sh_resp.host_addrs.is_empty() {
+                                apply_sh_resp(sh_resp, &mut extra, &mut ready_ext, &mut punch_ready_primary_udp);
+                            } else if let Ok(Ok(payload)) = cloud_punch_fut.await {
+                                extra = payload.host_addrs;
+                                ready_ext = payload.ext;
+                                for a in &extra {
+                                    if a.starts_with("udp://") {
+                                        punch_ready_primary_udp.insert(a.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let Some((c, tok)) = cloud_auth {
+                    if let Ok(Ok(payload)) = tokio::time::timeout(
                         Duration::from_millis(1300),
                         c.request_punch_hole_payload_with_options(
                             &tok,
@@ -11592,25 +11688,22 @@ async fn smart_connect_mesh_node_internal_unboxed(
                             &dname_punch,
                             &os_punch,
                             &target_punch,
-                            controller_addrs.clone(),
+                            controller_addrs,
                             punch_token,
                             ctrl_nat_hint,
                         ),
                     )
                     .await
-                {
-                    extra = payload.host_addrs;
-                    ready_ext = payload.ext;
-                    for a in &extra {
-                        if a.starts_with("udp://") {
-                            punch_ready_primary_udp.insert(a.clone());
+                    {
+                        extra = payload.host_addrs;
+                        ready_ext = payload.ext;
+                        for a in &extra {
+                            if a.starts_with("udp://") {
+                                punch_ready_primary_udp.insert(a.clone());
+                            }
                         }
                     }
-                }
-                #[cfg(not(feature = "cloud"))]
-                let _ = (&cloud_auth, &did_for_p2p, &dname_punch, &os_punch);
-                if extra.is_empty()
-                    && let Some(ref sh) = sh_p
+                } else if let Some(ref sh) = sh_p
                     && let Ok(sh_resp) = request_self_hosted_punch_hole_with_nat_hint(
                         sh,
                         &did_for_p2p,
@@ -11622,26 +11715,24 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     )
                     .await
                 {
-                    extra = sh_resp.host_addrs;
-                    for a in &extra {
-                        if a.starts_with("udp://") {
-                            punch_ready_primary_udp.insert(a.clone());
-                        }
-                    }
-                    if ready_ext.is_empty() {
-                        ready_ext = sh_resp.ext;
-                    }
-                    if let Some(peer_meta) = sh_resp.peer {
-                        for l in peer_meta.lan_addrs {
-                            if !extra.contains(&l) {
-                                extra.push(l);
-                            }
-                        }
-                        for w in peer_meta.wan_addrs {
-                            if !extra.contains(&w) {
-                                extra.push(w);
-                            }
-                        }
+                    apply_sh_resp(sh_resp, &mut extra, &mut ready_ext, &mut punch_ready_primary_udp);
+                }
+                #[cfg(not(feature = "cloud"))]
+                {
+                    let _ = (&cloud_auth, &did_for_p2p, &dname_punch, &os_punch);
+                    if let Some(ref sh) = sh_p
+                        && let Ok(sh_resp) = request_self_hosted_punch_hole_with_nat_hint(
+                            sh,
+                            &did_for_p2p,
+                            &target_punch,
+                            controller_addrs,
+                            direct_only,
+                            punch_token,
+                            ctrl_nat_hint,
+                        )
+                        .await
+                    {
+                        apply_sh_resp(sh_resp, &mut extra, &mut ready_ext, &mut punch_ready_primary_udp);
                     }
                 }
                 let host_nat_hint = decode_nat_hint_from_ext(&ready_ext);
@@ -12475,6 +12566,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
         has_any_direct_cands,
         udp_punch_ok,
         has_signal_channel: has_cloud_token || preferred_self_hosted.is_some(),
+        is_self_hosted_relay: preferred_self_hosted.is_some(),
         recent_p2p_same_nic,
         punch_ready_arrived: false,
         lan_head_start_ms: net_prof.lan_head_start_ms as u64,
@@ -18695,6 +18787,7 @@ mod tests {
             has_any_direct_cands: false,
             udp_punch_ok: true,
             has_signal_channel: true,
+            is_self_hosted_relay: false,
             recent_p2p_same_nic: false,
             punch_ready_arrived: false,
             lan_head_start_ms: 450,
@@ -18763,6 +18856,32 @@ mod tests {
             ..cellular_bookmark
         };
         assert_eq!(compute_adaptive_p2p_head_start_ms(local_nic_lan), 320);
+
+        // (e) Self-hosted relay grants >= 700ms head-start on WAN and >= 350ms / 550ms tie-break
+        //     so pre-warmed standby WS doesn't abort direct P2P hole-punching mid-flight.
+        let sh_wan = AdaptiveP2pTimingInput {
+            is_self_hosted_relay: true,
+            wan_ipv4_head_start_ms: 450,
+            relay_p2p_tiebreak_ms: 100,
+            ..base
+        };
+        assert!(compute_adaptive_p2p_head_start_ms(sh_wan) >= 700);
+        assert!(compute_adaptive_relay_tiebreak_ms(sh_wan) >= 350);
+        assert!(
+            compute_adaptive_relay_tiebreak_ms(AdaptiveP2pTimingInput {
+                punch_ready_arrived: true,
+                ..sh_wan
+            }) >= 550
+        );
+        // Same-LAN self-hosted keeps LAN head-start untouched
+        assert_eq!(
+            compute_adaptive_p2p_head_start_ms(AdaptiveP2pTimingInput {
+                is_same_lan: true,
+                lan_head_start_ms: 450,
+                ..sh_wan
+            }),
+            450
+        );
     }
 
     #[test]

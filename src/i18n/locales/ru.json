@@ -1317,6 +1317,14 @@
     "videoCodecAv1": "AV1",
     "videoCodecVp9": "VP9",
     "videoCodecUnsupportedHint": "Не поддерживается обеими сторонами",
+    "videoDecoderLabel": "Видеодекодер",
+    "videoDecoderAuto": "Авто (приоритет HW)",
+    "videoDecoderHardware": "Аппаратный",
+    "videoDecoderSoftware": "Программный",
+    "videoDecoderAutoShort": "Авто",
+    "videoDecoderHardwareShort": "HW",
+    "videoDecoderSoftwareShort": "SW",
+    "videoDecoderHint": "Переключитесь на программное декодирование, если аппаратное вызывает чёрный экран или артефакты в Linux или на старых GPU (применяется сразу)",
     "scaleCover": "Заполнить (обрезка)",
     "scaleCoverShort": "Заполн.",
     "scaleCoverHint": "Заполняет экран с сохранением пропорций",
@@ -4165,5 +4173,12 @@
     "collapseToolbar": "Свернуть панель",
     "expandToolbar": "Развернуть панель",
     "resetOtherSettings": "Сбросить настройки"
+  },
+  "hostGuard": {
+    "hideToTrayTooltip": "Скрыть в трей на время этой сессии"
+  },
+  "settings": {
+    "defaultFitWindowOnConnectTitle": "Автоподбор разрешения при подключении",
+    "defaultFitWindowOnConnectDesc": "Автоматически включает «Подогнать разрешение под окно» при подключении к рабочему столу, если для устройства не задана своя политика."
   }
 }

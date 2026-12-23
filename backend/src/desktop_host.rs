@@ -1335,6 +1335,98 @@ impl WinSmartRelativeCursorDetector {
     }
 }
 
+/// Returns `true` when a Windows host-side `ClipCursor` rectangle is a sub-virtual-screen
+/// confinement (e.g. VMware Workstation/Player guest grab) and an absolute button-down click
+/// targets coordinates strictly outside that rectangle, so the host should call `ClipCursor(NULL)`
+/// to let the remote controller click outside the grabbed VM window.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn should_clear_host_clip_cursor(
+    relative: bool,
+    has_btn_down: bool,
+    target_x: i32,
+    target_y: i32,
+    clip_rect: (i32, i32, i32, i32),
+    virtual_rect: (i32, i32, i32, i32),
+) -> bool {
+    if relative || !has_btn_down {
+        return false;
+    }
+    let clip_w = clip_rect.2.saturating_sub(clip_rect.0);
+    let clip_h = clip_rect.3.saturating_sub(clip_rect.1);
+    let virt_w = virtual_rect.2.saturating_sub(virtual_rect.0);
+    let virt_h = virtual_rect.3.saturating_sub(virtual_rect.1);
+    if clip_w <= 0 || clip_h <= 0 || virt_w <= 0 || virt_h <= 0 {
+        return false;
+    }
+    if clip_w.saturating_add(4) >= virt_w && clip_h.saturating_add(4) >= virt_h {
+        return false;
+    }
+    target_x < clip_rect.0
+        || target_x >= clip_rect.2
+        || target_y < clip_rect.1
+        || target_y >= clip_rect.3
+}
+
+/// Computes the tracked modifier bitmask for the Windows UAC/SYSTEM desktop input bridge,
+/// clearing stale Ctrl, Shift, Alt, and Win pairs symmetrically when caller reports them up
+/// on an unrelated key-up event.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn compute_uac_bridge_next_mods(
+    prev_mods: u8,
+    usb_hid_usage: u16,
+    pressed: bool,
+    modifiers: u8,
+) -> u8 {
+    let mod_bit: u8 = match usb_hid_usage {
+        0xE0 => 0x01,
+        0xE1 => 0x02,
+        0xE2 => 0x04,
+        0xE3 => 0x08,
+        0xE4 => 0x10,
+        0xE5 => 0x20,
+        0xE6 => 0x40,
+        0xE7 => 0x80,
+        _ => 0,
+    };
+    let mut next = prev_mods;
+    if mod_bit != 0 {
+        if pressed {
+            next |= mod_bit;
+        } else {
+            next &= !mod_bit;
+        }
+    }
+    // Combine caller-reported modifier bits without clearing held Right-side bits
+    // unless both sides are released.
+    if !pressed {
+        for &(left, right) in &[
+            (0x01u8, 0x10u8), // Ctrl
+            (0x02, 0x20),     // Shift
+            (0x04, 0x40),     // Alt
+            (0x08, 0x80),     // Win
+        ] {
+            let pair = left | right;
+            if (modifiers & pair) == 0 && (mod_bit & pair) == 0 {
+                next &= !pair;
+            }
+        }
+    } else {
+        next |= modifiers;
+    }
+    next
+}
+
+/// Returns `true` for hypervisor guest viewport window classes whose windowed desktop uses a
+/// sub-monitor `ClipCursor` grab (e.g. VMware Workstation/Player, VirtualBox, QEMU).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn is_windows_vm_guest_window_class(class_name: &str) -> bool {
+    let cls = class_name.trim();
+    cls.eq_ignore_ascii_case("MKSEmbedded")
+        || cls.eq_ignore_ascii_case("VMUIFrame")
+        || cls.eq_ignore_ascii_case("VirtualBoxVM")
+        || cls.eq_ignore_ascii_case("QEMU")
+}
+
 /// Classifies a custom monochrome/ARGB cursor visibility mask (`vis.len() == w * h`) + hotspot
 /// `(hx, hy)` into a `CursorShapeKind` (`Hidden` for 0-alpha blank cursors, `Text` for I-beams,
 /// `EwResize`/`NsResize`/`NwseResize`/`NeswResize` for splitters/handles, `Crosshair`, `Pointer`,
@@ -3566,7 +3658,7 @@ pub use platform::{
     capture_monitor_rgba_now, capture_rebind_epoch, dispatch_input_on_bound_desktop,
     dispatch_key_combo_on_bound_desktop,
     apply_firewall_rules_elevated_direct, ensure_windows_firewall_rules_if_elevated,
-    exclude_hwnd_from_capture,
+    exclude_hwnd_from_capture, set_win_window_rounded_corners,
     has_active_remote_session_flag, init_worker_dpi_and_timer, is_process_elevated,
     is_screen_off_virtual_takeover_active, last_capture_tenths_ms_for, latest_capture_seq_for,
     latest_captured_rgba_arc, latest_gpu_move_hint_for, mark_system_desktop_worker_mode,
@@ -6418,5 +6510,67 @@ mod tests {
                 | super::WIN_POINTER_FLAG_CONFIDENCE
                 | super::WIN_POINTER_FLAG_PRIMARY
         );
+    }
+
+    #[test]
+    fn win_clip_cursor_escape_policy_handles_vmware_sub_monitor_clip() {
+        let virt = (0, 0, 2560, 1440);
+        let vmware_clip = (300, 150, 1900, 1150);
+        // Inside clip -> false
+        assert!(!super::should_clear_host_clip_cursor(
+            false, true, 500, 500, vmware_clip, virt
+        ));
+        // Hover only outside clip -> false
+        assert!(!super::should_clear_host_clip_cursor(
+            false, false, 100, 100, vmware_clip, virt
+        ));
+        // Relative delta -> false
+        assert!(!super::should_clear_host_clip_cursor(
+            true, true, 100, 100, vmware_clip, virt
+        ));
+        // Full virtual screen clip -> false
+        assert!(!super::should_clear_host_clip_cursor(
+            false, true, -10, 100, (0, 0, 2560, 1440), virt
+        ));
+        // Button-down strictly outside sub-monitor clip -> true
+        assert!(super::should_clear_host_clip_cursor(
+            false, true, 100, 100, vmware_clip, virt
+        ));
+        assert!(super::should_clear_host_clip_cursor(
+            false, true, 1900, 500, vmware_clip, virt
+        ));
+    }
+
+    #[test]
+    fn win_uac_bridge_next_mods_clears_shift_ctrl_alt_win_symmetrically() {
+        // Unrelated non-modifier key-up with modifiers=0 clears all stale modifier families
+        // including Shift (0x02 | 0x20).
+        let stale = 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20 | 0x40 | 0x80;
+        assert_eq!(super::compute_uac_bridge_next_mods(stale, 0x04, false, 0), 0);
+
+        // Releasing LShift alone while RShift is reported held keeps RShift (0x20).
+        assert_eq!(
+            super::compute_uac_bridge_next_mods(0x02 | 0x20, 0xE1, false, 0x20),
+            0x20
+        );
+        // Releasing LShift when caller reports no Shift bits clears LShift and keeps unrelated Ctrl.
+        assert_eq!(
+            super::compute_uac_bridge_next_mods(0x01 | 0x02, 0xE1, false, 0x01),
+            0x01
+        );
+        // Pressing Shift sets both key bit and caller modifiers.
+        assert_eq!(
+            super::compute_uac_bridge_next_mods(0, 0xE1, true, 0x02),
+            0x02
+        );
+    }
+
+    #[test]
+    fn win_vm_guest_window_class_matches_known_hypervisors() {
+        assert!(super::is_windows_vm_guest_window_class("MKSEmbedded"));
+        assert!(super::is_windows_vm_guest_window_class("vmuiframe"));
+        assert!(super::is_windows_vm_guest_window_class("VirtualBoxVM"));
+        assert!(super::is_windows_vm_guest_window_class("qemu"));
+        assert!(!super::is_windows_vm_guest_window_class("Chrome_WidgetWin_1"));
     }
 }

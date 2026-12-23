@@ -87,9 +87,12 @@ export function mergeRemoteHostUpdateStatus(
   }
   const prevStage = prev.stage.trim().toLowerCase();
   const nextStage = incoming.stage.trim().toLowerCase();
+  const isStrictHandoff =
+    prevStage === "handoff_ready" || prevStage === "restarting" || prevStage === "handoff";
+  const isApplyStage = prevStage === "applying" || prevStage === "installing";
   if (
-    (prevStage === "handoff_ready" || prevStage === "restarting" || prevStage === "handoff") &&
-    (nextStage === "error" || nextStage === "failed")
+    (nextStage === "error" || nextStage === "failed") &&
+    (isStrictHandoff || (isApplyStage && isExpectedHandoffDisconnectError(incoming.detail)))
   ) {
     return prev;
   }

@@ -131,6 +131,15 @@ describe("remoteHostOta", () => {
     assert.equal(merged.stage, "handoff_ready");
     assert.equal(merged.percent, 100);
 
+    for (const activeApplyStage of ["applying", "installing"]) {
+      const prevApply = makeStatus({ stage: activeApplyStage, percent: 90 });
+      const discAfter = mergeRemoteHostUpdateStatus(prevApply, lateErr);
+      assert.equal(discAfter.stage, activeApplyStage, activeApplyStage);
+      const realErr = makeStatus({ stage: "error", percent: 0, detail: "insufficient disk space" });
+      const realAfter = mergeRemoteHostUpdateStatus(prevApply, realErr);
+      assert.equal(realAfter.stage, "error", `${activeApplyStage} must allow real error`);
+    }
+
     assert.equal(isExpectedHandoffDisconnectError("remote connection closed while awaiting RPC"), true);
     assert.equal(isExpectedHandoffDisconnectError("\u7b49\u5f85\u88ab\u63a7\u7aef\u54cd\u5e94\u65f6\u8fde\u63a5\u5df2\u65ad\u5f00\uff0c\u8bf7\u91cd\u8bd5"), true);
     assert.equal(isExpectedHandoffDisconnectError("insufficient disk space"), false);

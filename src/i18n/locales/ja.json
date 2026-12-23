@@ -1317,6 +1317,14 @@
     "videoCodecAv1": "AV1",
     "videoCodecVp9": "VP9",
     "videoCodecUnsupportedHint": "送信側・受信側の双方に対応していません",
+    "videoDecoderLabel": "ビデオデコーダー",
+    "videoDecoderAuto": "自動（ハードウェア優先）",
+    "videoDecoderHardware": "ハードウェア",
+    "videoDecoderSoftware": "ソフトウェア",
+    "videoDecoderAutoShort": "自動",
+    "videoDecoderHardwareShort": "HW",
+    "videoDecoderSoftwareShort": "SW",
+    "videoDecoderHint": "Linux や古い GPU でハードウェアデコード時に黒画面や乱れが発生する場合、「ソフトウェア」に切り替えると即時反映されます",
     "scaleCover": "カバー（切抜）",
     "scaleCoverShort": "カバー",
     "scaleCoverHint": "縦横比を維持して全画面に合わせます（端はパンで表示）",
@@ -4165,5 +4173,12 @@
     "collapseToolbar": "ツールバーを折りたたむ",
     "expandToolbar": "ツールバーを展開",
     "resetOtherSettings": "デフォルトに戻す"
+  },
+  "hostGuard": {
+    "hideToTrayTooltip": "このセッション中はトレイに隠す"
+  },
+  "settings": {
+    "defaultFitWindowOnConnectTitle": "接続時に解像度を自動調整",
+    "defaultFitWindowOnConnectDesc": "端末ごとの解像度ポリシーがない場合、デスクトップ接続時に「ウィンドウに解像度を合わせる」を自動で有効にします。"
   }
 }
