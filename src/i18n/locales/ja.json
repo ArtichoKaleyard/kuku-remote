@@ -4165,5 +4165,163 @@
     "collapseToolbar": "ツールバーを折りたたむ",
     "expandToolbar": "ツールバーを展開",
     "resetOtherSettings": "デフォルトに戻す"
+  },
+  "plugins": {
+    "navTitle": "プラグイン",
+    "navTitleStore": "機能モジュール",
+    "subtitleWebsite": "必要な拡張のみを有効にして KuKu Remote を軽量に保てます。各モジュールの設定は個別に保存されます。",
+    "subtitleStore": "内蔵のオプション機能モジュールをローカルでオン・オフできます。設定はモジュールごとに分離保存されます。",
+    "catAll": "すべて",
+    "catOps": "運用",
+    "catDisplay": "表示",
+    "catInput": "入力",
+    "catSecurity": "セキュリティ",
+    "coreTabDisplayNet": "表示とネットワーク",
+    "coreTabSecurityPerm": "セキュリティと権限",
+    "coreTabAccountAbout": "アカウントと情報",
+    "coreTabExtensions": "拡張設定",
+    "coreHostAccessCardTitle": "ホスト接続とセキュリティ",
+    "coreHostAccessCardDesc": "この端末へのリモート接続受付とアクセスコードを設定します。",
+    "coreNetConnectionCardTitle": "ネットワークと接続",
+    "coreNetConnectionHint": "自動で最適な直接接続または公式リレーを使用します。独自リレーやプロキシ、P2P ポートは詳細設定から変更できます。",
+    "openAdvancedNetworkBtn": "詳細ネットワーク設定",
+    "extensionsTabDesc": "{count} 個の拡張が有効です。設定は個別に保存されます。",
+    "mobileEnabledBadge": "{count} 有効",
+    "searchPlaceholder": "モジュールや機能を検索...",
+    "emptySearchResult": "一致するモジュールが見つかりません。",
+    "officialBadge": "公式",
+    "dualPeerBadge": "双方向",
+    "statusEnabled": "有効",
+    "statusDisabled": "無効",
+    "statusNotEnabled": "オフ",
+    "statusQuarantined": "隔離中",
+    "enabledCountBadge": "{enabled} / {total} 有効",
+    "enabledToast": "{name} を有効にしました",
+    "disabledToast": "{name} を無効にしました",
+    "openBtn": "開く",
+    "configureBtn": "設定",
+    "removeBtn": "削除",
+    "closeBtn": "閉じる",
+    "cancelBtn": "キャンセル",
+    "confirmRemoveBtn": "削除する",
+    "uninstallTitle": "{name} を削除しますか？",
+    "uninstallDesc": "モジュールを無効化しツールバーから非表示にします。個別設定は既定で保持されます。",
+    "purgeConfigLabel": "保存済みの設定とシークレットも削除する",
+    "migrationBannerTitle": "既存の設定データを検出しました",
+    "migrationBannerDesc": "以前のバージョンで使用していた {count} 個のモジュールの設定を復元できます。",
+    "migrationRestoreAllBtn": "すべて復元",
+    "migrationDismissBtn": "最小構成を維持",
+    "migrationRestoredToast": "{count} 個のモジュールを復元しました",
+    "quarantinedTitle": "繰り返しの異常により一時停止中",
+    "resetQuarantineBtn": "リセットして再有効化",
+    "quarantineClearedToast": "{name} の異常状態を解除しました",
+    "noSchemaSettings": "このモジュールには追加設定項目がありません。",
+    "resetConfigBtn": "初期値に戻す",
+    "secretEncryptedBadge": "分離シークレット",
+    "secretPlaceholder": "通常設定 JSON と分離して保存",
+    "scopeController": "操作側",
+    "scopeHost": "ホスト側",
+    "scopeShared": "共通",
+    "loadingPanel": "パネルを読み込み中...",
+    "richPanelActiveHint": "このモジュールは有効です。設定画面から詳細オプションを調整できます。",
+    "openSettingsDetailsBtn": "設定詳細を開く",
+    "openExtensionsSettingsBtn": "拡張設定を開く"
+  },
+  "pluginCatalog": {
+    "terminal": {
+      "title": "Remote Terminal",
+      "desc": "Interactive PTY shell sessions and SSH fallback tools.",
+      "keywords": "terminal shell ssh pty command cli bash zsh powershell",
+      "fieldFontSize": "Font size (px)",
+      "fieldDefaultShell": "Default shell",
+      "shellAuto": "System default",
+      "shellZsh": "Zsh",
+      "shellBash": "Bash",
+      "shellPowerShell": "PowerShell",
+      "allowHostLabel": "Allow remote terminal sessions on this host"
+    },
+    "portMapping": {
+      "title": "Port Forwarding",
+      "desc": "Tunnel remote TCP services to localhost over encrypted sessions.",
+      "keywords": "port mapping forward tunnel tcp localhost",
+      "fieldAutoReconnect": "Auto-restore active tunnels after reconnect",
+      "allowHostLabel": "Allow port forwarding to this host"
+    },
+    "mcpGateway": {
+      "title": "MCP AI Gateway",
+      "desc": "Expose audited local and remote host controls to AI assistants.",
+      "keywords": "mcp ai gateway agent automation tool",
+      "fieldListenPort": "Local gateway port",
+      "allowHostLabel": "Allow MCP gateway access on this host"
+    },
+    "screenWall": {
+      "title": "Screen Wall",
+      "desc": "Monitor multiple remote devices simultaneously in a live grid.",
+      "keywords": "screen wall multi monitor grid thumbnail overview",
+      "fieldRefreshSec": "Thumbnail refresh interval (sec)"
+    },
+    "fileTools": {
+      "title": "File & App Tools",
+      "desc": "Chunked file transfers, APK installation, and host directory scope.",
+      "keywords": "file transfer upload download apk app clipboard",
+      "fieldAutoOpenDir": "Open destination folder after receiving a file"
+    },
+    "touchKeymap": {
+      "title": "Touch Key Mapping",
+      "desc": "Customizable on-screen buttons, joysticks, and macros for mobile play.",
+      "keywords": "touch keymap overlay joystick macro mobile game",
+      "fieldOpacity": "Overlay opacity (%)"
+    },
+    "gamepadVigem": {
+      "title": "Gamepad Passthrough",
+      "desc": "Pass physical controller inputs and rumble feedback to remote hosts.",
+      "keywords": "gamepad controller xbox ds4 vigem rumble",
+      "fieldRumble": "Enable vibration feedback",
+      "fieldTargetProfile": "Virtual controller profile",
+      "profileX360": "Xbox 360",
+      "profileDs4": "DualShock 4"
+    },
+    "virtualDisplay": {
+      "title": "Virtual Display",
+      "desc": "Create headless virtual monitors and wireless second displays.",
+      "keywords": "virtual display headless second monitor vdd hidpi",
+      "fieldAutoDpi": "Match remote DPI scaling automatically"
+    },
+    "micUplink": {
+      "title": "Microphone Uplink",
+      "desc": "Stream controller microphone audio to the remote host virtual mic.",
+      "keywords": "microphone mic uplink voice audio virtual",
+      "fieldEchoSuppress": "Enable echo suppression"
+    },
+    "powerControl": {
+      "title": "Remote Power & WoL",
+      "desc": "Wake-on-LAN configuration and power webhook triggers.",
+      "keywords": "power wake wol webhook reboot shutdown",
+      "fieldBroadcastAddr": "LAN broadcast address",
+      "fieldWebhookSecret": "Webhook signing secret"
+    },
+    "pivSecurity": {
+      "title": "Hardware PIV Security",
+      "desc": "Smart-card hardware key authentication and strict device verification.",
+      "keywords": "piv hardware key smartcard yubikey security auth",
+      "fieldLockOnRemoval": "Lock session when hardware key is removed"
+    },
+    "labsGfx": {
+      "title": "Experimental Graphics",
+      "desc": "Hybrid tile codec and next-gen desktop rendering experiments.",
+      "keywords": "graphics hybrid tile codec labs experimental fps",
+      "fieldHybridMode": "Hybrid tile rendering mode",
+      "modeAuto": "Auto",
+      "modeOff": "Off"
+    },
+    "expertTuning": {
+      "title": "Expert Tuning",
+      "desc": "Advanced codec selection, network profiles, host shield, and diagnostics.",
+      "keywords": "expert tuning codec bitrate diagnostics advanced totp prelogin",
+      "fieldDiagBadges": "Show extended performance badges",
+      "advancedPanelsTitle": "Advanced Host & Network Panels",
+      "advancedPanelsDesc": "Enabling Expert Tuning unlocks full host shield, TOTP, codec ceiling, and custom network profile cards inside Settings.",
+      "openAdvancedBtn": "Open Advanced Settings"
+    }
   }
 }

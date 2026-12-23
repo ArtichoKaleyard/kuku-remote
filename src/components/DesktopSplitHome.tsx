@@ -114,9 +114,12 @@ export interface DesktopSplitHomeProps {
     | "apps"
     | "transfer"
     | "settings"
+    | "plugins"
     | "terminal"
     | "assist";
-  onChangeSection: (sec: "devices" | "wall" | "stage" | "transfer" | "terminal") => void;
+  onChangeSection: (
+    sec: "devices" | "wall" | "stage" | "transfer" | "terminal" | "plugins"
+  ) => void;
   transferSubView?: ReactNode;
   cloudEnabled?: boolean;
   account: AccountSessionView | null;
@@ -1551,7 +1554,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
           showAdd={!agentOnlyModeEnabled && activeSection === "devices" && paneMode === "device"}
           showRefresh={!agentOnlyModeEnabled && activeSection === "devices" && (paneMode === "device" || paneMode === "manager")} />
         <div className="kr-pro-split-body">
-          {(activeSection === "settings" || (!agentOnlyModeEnabled && activeSection === "wall")) && transferSubView ? transferSubView :
+          {(activeSection === "settings" || activeSection === "plugins" || (!agentOnlyModeEnabled && activeSection === "wall")) && transferSubView ? transferSubView :
         <main className="kr-pro-content kr-scroll">
           {(() => {
             const macScreenGranted = Boolean(
@@ -1923,6 +1926,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               }}
               onOpenTransfer={() => onChangeSection("transfer")}
               onOpenWall={() => onChangeSection("wall")}
+              onOpenPlugins={() => onChangeSection("plugins")}
               onOpenSecondDisplay={() => onOpenWirelessSecondDisplay?.(selectedItem?.deviceId)}
               onInstallApk={() => void handleInstallApkQuick()}
               onOpenSettings={() => onOpenSettings("security")}

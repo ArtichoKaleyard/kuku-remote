@@ -7,6 +7,12 @@ import { kukuLegacyCssCompatPlugin } from "./scripts/legacyCssCompat";
 const host = process.env.TAURI_DEV_HOST;
 const rawCloudFlag = process.env.KUKU_ENABLE_CLOUD ?? process.env.VITE_KUKU_CLOUD ?? "1";
 const cloudEnabled = rawCloudFlag !== "0" && rawCloudFlag.toLowerCase() !== "false";
+const rawBundleProfile = (process.env.KUKU_BUNDLE_PROFILE ?? "minimal").trim().toLowerCase();
+const bundleProfile =
+  rawBundleProfile === "store" || rawBundleProfile === "offline-full"
+    ? rawBundleProfile
+    : "minimal";
+const isStoreChannel = bundleProfile === "store";
 
 function kukuUiEntryManifestPlugin(): Plugin {
   return {
@@ -58,6 +64,8 @@ export default defineConfig(async () => ({
   base: "./",
   define: {
     __KUKU_CLOUD_ENABLED__: JSON.stringify(cloudEnabled),
+    __KUKU_BUNDLE_PROFILE__: JSON.stringify(bundleProfile),
+    __KUKU_STORE_CHANNEL__: JSON.stringify(isStoreChannel),
   },
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   plugins: [react(), tailwindcss(), kukuLegacyCssCompatPlugin(), kukuUiEntryManifestPlugin()],
@@ -101,6 +109,12 @@ export default defineConfig(async () => ({
           }
           if (normalizedId.includes("/src/i18n/")) {
             return "i18n-catalog";
+          }
+          if (
+            id.includes("/src/plugins/OfficialPluginSettingsPanels") ||
+            id.includes("/src/plugins/PluginCenterView")
+          ) {
+            return "remote-plugins-ui";
           }
           if (
             id.includes("/src/components/SettingsCenterView") ||

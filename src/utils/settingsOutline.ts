@@ -1,11 +1,17 @@
-export type SettingsOutlineMenuSection =
+import type { OfficialPluginDescriptor } from "../plugins/pluginTypes.ts";
+
+export type CleanSettingsMenuSection =
   | "general"
   | "display"
+  | "security"
+  | "account"
+  | "extensions";
+
+export type SettingsOutlineMenuSection =
+  | CleanSettingsMenuSection
   | "shortcuts"
   | "private_net"
-  | "security"
   | "permissions"
-  | "account"
   | "about";
 
 export type SettingsOutlineIcon =
@@ -39,6 +45,7 @@ export interface SettingsOutlineItem {
   disclosureId?: string;
   badgeTone?: "online" | "active" | "warning";
   indent?: boolean;
+  pluginId?: string;
 }
 
 export interface SettingsOutlineFlags {
@@ -63,16 +70,19 @@ export interface SettingsOutlineFlags {
   hostTotpEnabled?: boolean;
   agentOnlyEnabled?: boolean;
   dataSaverEnabled?: boolean;
+  isStoreChannel?: boolean;
+  enabledPlugins?: readonly OfficialPluginDescriptor[];
 }
 
 export interface SettingsSearchCatalogEntry {
   id: string;
-  menu: SettingsOutlineMenuSection;
+  menu: CleanSettingsMenuSection;
   labelKey: string;
   keywordsKey: string;
   disclosureId?: string;
   icon: SettingsOutlineIcon;
   keywords: string;
+  pluginId?: string;
 }
 
 export interface SettingsSearchResult extends SettingsSearchCatalogEntry {
@@ -81,29 +91,93 @@ export interface SettingsSearchResult extends SettingsSearchCatalogEntry {
   score: number;
 }
 
+export const CLEAN_CORE_SETTINGS_MENUS: readonly CleanSettingsMenuSection[] = [
+  "general",
+  "display",
+  "security",
+  "account",
+];
+
 /**
- * Returns the ordered disclosure IDs currently rendered in the Network tab
- * so "Expand all / Collapse all" only targets visible disclosures.
+ * Normalizes legacy 8-tab section deep-links into the 4 clean-core tabs (plus dynamic `extensions`).
  */
-export function getPrivateNetDisclosureIds(
-  flags: Pick<SettingsOutlineFlags, "isWebRuntime" | "agentSupported">
-): string[] {
-  const ids = ["sec-net-relay", "sec-net-proxy", "sec-net-qos"];
-  if (!flags.isWebRuntime && flags.agentSupported) {
-    ids.push("sec-net-p2p");
+export function normalizeCleanSettingsMenu(
+  raw?: string | null,
+  hasEnabledPlugins = false
+): CleanSettingsMenuSection {
+  switch (raw) {
+    case "general":
+      return "general";
+    case "display":
+    case "private_net":
+      return "display";
+    case "security":
+    case "permissions":
+      return "security";
+    case "account":
+    case "about":
+      return "account";
+    case "extensions":
+      return hasEnabledPlugins ? "extensions" : "general";
+    case "shortcuts":
+      return hasEnabledPlugins ? "extensions" : "general";
+    default:
+      return "general";
   }
-  return ids;
 }
 
 /**
- * Returns the ordered right-side outline sections for the active desktop
- * settings tab, filtering out conditional cards that are not rendered.
+ * Returns the ordered clean-core disclosure IDs rendered in the Display & Network tab.
+ */
+export function getPrivateNetDisclosureIds(
+  _flags: Pick<SettingsOutlineFlags, "isWebRuntime" | "agentSupported">
+): string[] {
+  return ["sec-net-connection"];
+}
+
+function pluginOutlineIcon(plugin: OfficialPluginDescriptor): SettingsOutlineIcon {
+  switch (plugin.id) {
+    case "kuku.terminal":
+      return "terminal";
+    case "kuku.port-mapping":
+      return "network";
+    case "kuku.mcp-gateway":
+      return "cpu";
+    case "kuku.screen-wall":
+      return "monitor";
+    case "kuku.file-tools":
+      return "folder";
+    case "kuku.touch-keymap":
+    case "kuku.gamepad-vigem":
+      return "keyboard";
+    case "kuku.virtual-display":
+      return "monitor";
+    case "kuku.mic-uplink":
+      return "activity";
+    case "kuku.power-control":
+      return "power";
+    case "kuku.piv-security":
+      return "key";
+    case "kuku.labs-gfx":
+      return "activity";
+    case "kuku.expert-tuning":
+    default:
+      return "sliders";
+  }
+}
+
+/**
+ * Returns the ordered right-side outline sections for the active clean-core settings tab.
+ * Fresh installs with 0 enabled plugins expose at most 4 tabs / 9 core cards.
  */
 export function buildDesktopSettingsOutline(
   menu: SettingsOutlineMenuSection,
   flags: SettingsOutlineFlags
 ): SettingsOutlineItem[] {
-  switch (menu) {
+  const hasExtensions = Boolean(flags.enabledPlugins && flags.enabledPlugins.length > 0);
+  const resolved = normalizeCleanSettingsMenu(menu, hasExtensions);
+
+  switch (resolved) {
     case "general": {
       const items: SettingsOutlineItem[] = [
         {
@@ -118,32 +192,7 @@ export function buildDesktopSettingsOutline(
           labelKey: "desk.secHostStartup",
           icon: "server",
         });
-      }
-      if (
-        !flags.isWebRuntime &&
-        !flags.isNativeMobilePlatform &&
-        Boolean(flags.keepAwakeSupported ?? (!flags.isWebRuntime && !flags.isNativeMobilePlatform))
-      ) {
-        items.push({
-          id: "sec-host-keepawake",
-          labelKey: "desk.secHostKeepAwake",
-          icon: "power",
-          badgeTone: flags.keepAwakeActive ? "online" : undefined,
-        });
-      }
-      if (
-        !flags.isWebRuntime &&
-        !flags.isNativeMobilePlatform &&
-        flags.agentSupported &&
-        (flags.hasPreloginService ?? true)
-      ) {
-        items.push({
-          id: "sec-host-prelogin",
-          labelKey: "desk.secHostPrelogin",
-          icon: "shield",
-        });
-      }
-      if (flags.isWebRuntime) {
+      } else if (flags.isWebRuntime) {
         items.push({
           id: "sec-general-web-state",
           labelKey: "desk.secWebLocalState",
@@ -154,213 +203,24 @@ export function buildDesktopSettingsOutline(
     }
 
     case "display": {
-      const items: SettingsOutlineItem[] = [];
-      if (
-        !flags.isWebRuntime &&
-        !flags.isNativeMobilePlatform &&
-        flags.agentSupported &&
-        (flags.hasVirtualDisplay ?? true)
-      ) {
-        items.push({
-          id: "sec-display-virtual",
-          labelKey: "desk.secDisplayVirtual",
-          icon: "monitor",
-          badgeTone: flags.virtualDisplayActive ? "online" : undefined,
-        });
-      }
-      items.push(
+      return [
         {
           id: "sec-display-stage",
           labelKey: "desk.secDisplayStage",
           icon: "sliders",
-        },
-        {
-          id: "sec-display-clipboard-audio",
-          labelKey: "desk.secDisplayClipboardAudio",
-          icon: "folder",
-        },
-        {
-          id: "sec-display-codec",
-          labelKey: "desk.secDisplayCodec",
-          icon: "cpu",
-        },
-        {
-          id: "sec-general-labs",
-          labelKey: "desk.secDisplayLabs",
-          icon: "activity",
-        },
-        {
-          id: "sec-general-data-saver",
-          labelKey: "kuku.globalDataSaverTitle",
-          icon: "activity",
           badgeTone: flags.dataSaverEnabled ? "online" : undefined,
         },
         {
-          id: "sec-general-network-profile",
-          labelKey: "desk.secGeneralNetProfile",
-          icon: "sliders",
-        }
-      );
-      return items;
-    }
-
-    case "shortcuts": {
-      if (flags.isNativeMobilePlatform) {
-        return [];
-      }
-      const items: SettingsOutlineItem[] = [
-        {
-          id: "sec-shortcuts-custom",
-          labelKey: "desk.secShortcutsCustom",
-          icon: "keyboard",
-        },
-        {
-          id: "sec-general-shortcuts",
-          labelKey: "desk.secGeneralShortcuts",
-          icon: "sliders",
-        },
-      ];
-      if (!flags.isWebRuntime) {
-        items.push({
-          id: "sec-general-bosskey",
-          labelKey: "desk.secGeneralBossKey",
-          icon: "eye-off",
-        });
-      }
-      return items;
-    }
-
-    case "private_net": {
-      const items: SettingsOutlineItem[] = [
-        {
-          id: "sec-net-relay",
-          labelKey: "desk.nodeHead",
-          icon: "route",
-          disclosureId: "sec-net-relay",
+          id: "sec-net-connection",
+          labelKey: "plugins.coreNetConnectionCardTitle",
+          icon: "network",
+          disclosureId: "sec-net-connection",
           badgeTone: flags.privateCloudEnabled ? "online" : undefined,
         },
-        {
-          id: "sec-net-proxy",
-          labelKey: "desk.proxyHead",
-          icon: "network",
-          disclosureId: "sec-net-proxy",
-        },
-        {
-          id: "sec-net-encryption",
-          labelKey: "desk.secDirectEncryption",
-          icon: "lock",
-        },
-        {
-          id: "sec-net-qos",
-          labelKey: "desk.secNetQos",
-          icon: "activity",
-          disclosureId: "sec-net-qos",
-        },
       ];
-      if (!flags.isWebRuntime && flags.agentSupported) {
-        items.push({
-          id: "sec-net-p2p",
-          labelKey: "desk.secNetP2p",
-          icon: "network",
-          disclosureId: "sec-net-p2p",
-        });
-      }
-      return items;
     }
 
     case "security": {
-      const items: SettingsOutlineItem[] = [
-        {
-          id: "sec-sec-app-lock",
-          labelKey: "kuku.appLockCardTitle",
-          icon: "lock",
-          badgeTone: flags.appLockEnabled ? "online" : undefined,
-        },
-      ];
-      if (flags.agentSupported) {
-        items.push(
-          {
-            id: "sec-sec-host-shield",
-            labelKey: "desk.secHostShield",
-            icon: "shield",
-            badgeTone: flags.hostListening ? "online" : undefined,
-          },
-          {
-            id: "sec-sec-guard-lan",
-            labelKey: "desk.secSecGuardLan",
-            icon: "network",
-            indent: true,
-          }
-        );
-      }
-      items.push({
-        id: "sec-sec-privacy",
-        labelKey: "desk.secPrivacyDefaults",
-        icon: "eye-off",
-      });
-      if (flags.agentSupported) {
-        items.push({
-          id: "sec-sec-auth-policy",
-          labelKey: "desk.secAuthPolicy",
-          icon: "key",
-        });
-        if (!flags.isWebRuntime) {
-          items.push({
-            id: "sec-sec-host-totp",
-            labelKey: "desk.secSecHostTotp",
-            icon: "shield",
-            indent: true,
-            badgeTone: flags.hostTotpEnabled ? "online" : undefined,
-          });
-        }
-        items.push(
-          {
-            id: "sec-sec-agent-only",
-            labelKey: "desk.secSecAgentOnly",
-            icon: "lock",
-            indent: true,
-            badgeTone: flags.agentOnlyEnabled ? "online" : undefined,
-          },
-          {
-            id: "sec-sec-trusted-audit",
-            labelKey: "desk.secSecTrustedAudit",
-            icon: "history",
-            indent: true,
-          }
-        );
-      }
-      items.push({
-        id: "sec-sec-encryption",
-        labelKey: "desk.secDirectEncryption",
-        icon: "lock",
-      });
-      if (flags.agentSupported && flags.hasTerminalAndMcp) {
-        items.push({
-          id: "sec-sec-terminal-mcp",
-          labelKey: "desk.secTerminalAndPorts",
-          icon: "terminal",
-        });
-      }
-      if (!flags.isWebRuntime) {
-        items.push({
-          id: "sec-sec-remote-power",
-          labelKey: "desk.secRemotePower",
-          icon: "power",
-          badgeTone: flags.remotePowerActive ? "online" : undefined,
-        });
-      }
-      if (flags.hasMcpGateway) {
-        items.push({
-          id: "sec-sec-mcp-gateway",
-          labelKey: "desk.secMcpGateway",
-          icon: "cpu",
-          badgeTone: flags.mcpGatewayRunning ? "online" : undefined,
-        });
-      }
-      return items;
-    }
-
-    case "permissions": {
       const items: SettingsOutlineItem[] = [
         {
           id: "sec-perm-system",
@@ -368,68 +228,48 @@ export function buildDesktopSettingsOutline(
           icon: "shield",
         },
         {
-          id: "sec-perm-clipboard-files",
-          labelKey: "desk.secPermClipboardFiles",
-          icon: "folder",
+          id: "sec-sec-host-access",
+          labelKey: "plugins.coreHostAccessCardTitle",
+          icon: "key",
+          badgeTone: flags.hostListening ? "online" : undefined,
+        },
+        {
+          id: "sec-sec-app-lock",
+          labelKey: "kuku.appLockCardTitle",
+          icon: "lock",
+          badgeTone: flags.appLockEnabled ? "online" : undefined,
         },
       ];
-      if (flags.agentSupported) {
-        items.push({
-          id: "sec-perm-file-scope",
-          labelKey: "desk.secPermFileScope",
-          icon: "lock",
-        });
-      }
       return items;
     }
 
     case "account": {
-      const items: SettingsOutlineItem[] = [
-        { id: "sec-account-profile", labelKey: "desk.secAccountProfile", icon: "user" },
-      ];
-      if (flags.signedIn) {
-        items.push(
-          {
-            id: "sec-account-totp",
-            labelKey: "desk.secAccountTotp",
-            icon: "key",
-            indent: true,
-          },
-          {
-            id: "sec-account-cloud-sync",
-            labelKey: "desk.secAccountCloudSync",
-            icon: "cloud",
-            indent: true,
-          },
-          {
-            id: "sec-account-oauth",
-            labelKey: "desk.secAccountOAuth",
-            icon: "lock",
-            indent: true,
-          },
-          {
-            id: "sec-account-devices",
-            labelKey: "desk.secAccountDevices",
-            icon: "monitor",
-          }
-        );
-      }
-      if (flags.isWebRuntime) {
+      const cloudEnabled = flags.cloudEnabled !== false;
+      const items: SettingsOutlineItem[] = [];
+      if (cloudEnabled) {
         items.push({
-          id: "sec-account-web-state",
-          labelKey: "desk.secWebLocalState",
-          icon: "database",
+          id: "sec-account-profile",
+          labelKey: "desk.secAccountProfile",
+          icon: "user",
         });
       }
+      items.push({
+        id: "sec-about-app",
+        labelKey: flags.isStoreChannel ? "desk.secAboutApp" : "desk.secAboutUpdate",
+        icon: flags.isStoreChannel ? "info" : "refresh",
+      });
       return items;
     }
 
-    case "about":
-      return [
-        { id: "sec-about-update", labelKey: "desk.secAboutUpdate", icon: "refresh" },
-        { id: "sec-about-app", labelKey: "desk.secAboutApp", icon: "info" },
-        { id: "sec-about-changelog", labelKey: "desk.secAboutChangelog", icon: "history" },
-      ];
+    case "extensions": {
+      const enabled = flags.enabledPlugins ?? [];
+      return enabled.map((plugin) => ({
+        id: `sec-ext-${plugin.id}`,
+        labelKey: plugin.titleKey,
+        icon: pluginOutlineIcon(plugin),
+        pluginId: plugin.id,
+      }));
+    }
   }
 }
 
@@ -460,27 +300,23 @@ export function resolveActiveOutlineSection(
   return active;
 }
 
-const MENU_LABEL_KEYS: Record<SettingsOutlineMenuSection, string> = {
+const MENU_LABEL_KEYS: Record<CleanSettingsMenuSection, string> = {
   general: "desk.gen",
-  display: "desk.displayInfo",
-  shortcuts: "desk.shortcuts",
-  private_net: "desk.net",
-  security: "desk.sec",
-  permissions: "desk.perm",
-  about: "desk.about",
-  account: "desk.acct",
+  display: "plugins.coreTabDisplayNet",
+  security: "plugins.coreTabSecurityPerm",
+  account: "plugins.coreTabAccountAbout",
+  extensions: "plugins.coreTabExtensions",
 };
 
 /**
- * Builds the visibility-filtered settings search catalog across all tabs so users
- * can jump straight to any rendered card or disclosure by Chinese/English keywords.
+ * Builds the visibility-filtered settings search catalog across the 4 clean-core tabs
+ * plus any currently enabled plugins projected under `extensions`.
  */
 export function buildVisibleSettingsSearchCatalog(
   flags: SettingsOutlineFlags
 ): SettingsSearchCatalogEntry[] {
   const cloudEnabled = flags.cloudEnabled !== false;
   const entries: SettingsSearchCatalogEntry[] = [
-    // general
     {
       id: "sec-general-appearance",
       menu: "general",
@@ -500,44 +336,9 @@ export function buildVisibleSettingsSearchCatalog(
       keywordsKey: "desk.searchKwHostStartup",
       icon: "server",
       keywords:
-"startup autostart launch at login tray dock silent remember host",
+        "startup autostart launch at login tray dock silent remember host prelogin login screen lockscreen service",
     });
-  }
-
-  if (
-    !flags.isWebRuntime &&
-    !flags.isNativeMobilePlatform &&
-    Boolean(flags.keepAwakeSupported ?? (!flags.isWebRuntime && !flags.isNativeMobilePlatform))
-  ) {
-    entries.push({
-      id: "sec-host-keepawake",
-      menu: "general",
-      labelKey: "desk.secHostKeepAwake",
-      keywordsKey: "desk.searchKwHostKeepAwake",
-      icon: "power",
-      keywords:
-"keep awake prevent sleep lid closed clamshell macbook caffeinate pmset codex background online",
-    });
-  }
-
-  if (
-    !flags.isWebRuntime &&
-    !flags.isNativeMobilePlatform &&
-    flags.agentSupported &&
-    (flags.hasPreloginService ?? true)
-  ) {
-    entries.push({
-      id: "sec-host-prelogin",
-      menu: "general",
-      labelKey: "desk.secHostPrelogin",
-      keywordsKey: "desk.searchKwHostPrelogin",
-      icon: "shield",
-      keywords:
-"prelogin login screen lockscreen filevault systemd launchdaemon windows service",
-    });
-  }
-
-  if (flags.isWebRuntime) {
+  } else if (flags.isWebRuntime) {
     entries.push({
       id: "sec-general-web-state",
       menu: "general",
@@ -545,24 +346,6 @@ export function buildVisibleSettingsSearchCatalog(
       keywordsKey: "desk.searchKwGeneralWebState",
       icon: "database",
       keywords: "web local state cache storage wipe reset",
-    });
-  }
-
-  // display
-  if (
-    !flags.isWebRuntime &&
-    !flags.isNativeMobilePlatform &&
-    flags.agentSupported &&
-    (flags.hasVirtualDisplay ?? true)
-  ) {
-    entries.push({
-      id: "sec-display-virtual",
-      menu: "display",
-      labelKey: "desk.secDisplayVirtual",
-      keywordsKey: "desk.searchKwDisplayVirtual",
-      icon: "monitor",
-      keywords:
-"virtual display vdd headless dummy monitor resolution 1080p 2k 4k hidpi",
     });
   }
 
@@ -574,295 +357,45 @@ export function buildVisibleSettingsSearchCatalog(
       keywordsKey: "desk.searchKwDisplayStage",
       icon: "sliders",
       keywords:
-"stage window keep connection fit window topbar floating ball orientation pip",
+        "display stage quality preset data saver audio sound clipboard fit window topbar floating ball orientation pip",
     },
     {
-      id: "sec-display-clipboard-audio",
+      id: "sec-net-connection",
       menu: "display",
-      labelKey: "desk.secDisplayClipboardAudio",
-      keywordsKey: "desk.searchKwDisplayClipboardAudio",
-      icon: "folder",
-      keywords:
-"clipboard smart clipboard file clipboard audio sound microphone mic",
-    },
-    {
-      id: "sec-display-codec",
-      menu: "display",
-      labelKey: "desk.secDisplayCodec",
-      keywordsKey: "desk.searchKwDisplayCodec",
-      icon: "cpu",
- keywords:"codec h264 hevc h265 av1 vp9 video",
-    },
-    {
-      id: "sec-general-labs",
-      menu: "display",
-      labelKey: "desk.secDisplayLabs",
-      keywordsKey: "desk.searchKwDisplayLabs",
-      icon: "activity",
- keywords:"hybrid gfx lossless kuku-gfx labs experimental",
-    },
-    {
-      id: "sec-general-data-saver",
-      menu: "display",
-      labelKey: "kuku.globalDataSaverTitle",
-      keywordsKey: "desk.searchKwGeneralDataSaver",
-      icon: "activity",
- keywords:"data saver bandwidth idle zero fps",
-    },
-    {
-      id: "sec-general-network-profile",
-      menu: "display",
-      labelKey: "desk.secGeneralNetProfile",
-      keywordsKey: "desk.searchKwGeneralNetProfile",
-      icon: "sliders",
-      keywords: "dynamic network profile bitrate ceiling cap lan wan relay quality",
-    }
-  );
-
-  // shortcuts
-  if (!flags.isNativeMobilePlatform) {
-    entries.push(
-      {
-        id: "sec-shortcuts-custom",
-        menu: "shortcuts",
-        labelKey: "desk.secShortcutsCustom",
-        keywordsKey: "desk.searchKwShortcutsCustom",
-        icon: "keyboard",
-        keywords:
-"custom shortcut hotkey fullscreen toggle topbar monitor mouse lock exit stage keybinding",
-      },
-      {
-        id: "sec-general-shortcuts",
-        menu: "shortcuts",
-        labelKey: "desk.secGeneralShortcuts",
-        keywordsKey: "desk.searchKwGeneralShortcuts",
-        icon: "sliders",
-        keywords:
-          "minimap shortcut keymap modifier system keys trackpad gesture double tap esc spacebar hand pan",
-      }
-    );
-  }
-
-  if (!flags.isNativeMobilePlatform && !flags.isWebRuntime) {
-    entries.push({
-      id: "sec-general-bosskey",
-      menu: "shortcuts",
-      labelKey: "desk.secGeneralBossKey",
-      keywordsKey: "desk.searchKwGeneralBosskey",
-      icon: "eye-off",
-      keywords: "boss key hide hotkey panic mute tray",
-    });
-  }
-
-  // private_net
-  entries.push(
-    {
-      id: "sec-net-relay",
-      menu: "private_net",
-      labelKey: "desk.nodeHead",
+      labelKey: "plugins.coreNetConnectionCardTitle",
       keywordsKey: "desk.searchKwNetRelay",
-      disclosureId: "sec-net-relay",
-      icon: "route",
+      disclosureId: "sec-net-connection",
+      icon: "network",
       keywords:
-        "relay private cloud self hosted node latency probe import export sync",
+        "network connection relay private cloud self hosted proxy socks p2p route",
     },
-    {
-      id: "sec-net-proxy",
-      menu: "private_net",
-      labelKey: "desk.proxyHead",
-      keywordsKey: "desk.searchKwNetProxy",
-      disclosureId: "sec-net-proxy",
-      icon: "network",
- keywords:"proxy system proxy custom proxy socks bypass",
-    },
-    {
-      id: "sec-net-encryption",
-      menu: "private_net",
-      labelKey: "desk.secDirectEncryption",
-      keywordsKey: "desk.searchKwNetEncryption",
-      icon: "lock",
-      keywords: "encryption cipher direct wan p2p unencrypted",
-    },
-    {
-      id: "sec-net-qos",
-      menu: "private_net",
-      labelKey: "desk.secNetQos",
-      keywordsKey: "desk.searchKwNetQos",
-      disclosureId: "sec-net-qos",
-      icon: "activity",
-      keywords: "routing force relay p2p first tcp websocket",
-    }
-  );
-
-  if (!flags.isWebRuntime && flags.agentSupported) {
-    entries.push({
-      id: "sec-net-p2p",
-      menu: "private_net",
-      labelKey: "desk.secNetP2p",
-      keywordsKey: "desk.searchKwNetP2p",
-      disclosureId: "sec-net-p2p",
-      icon: "network",
-      keywords: "port forwarding external host wan",
-    });
-  }
-
-  // security
-  entries.push({
-    id: "sec-sec-app-lock",
-    menu: "security",
-    labelKey: "kuku.appLockCardTitle",
-    keywordsKey: "desk.searchKwSecAppLock",
-    icon: "lock",
-    keywords:
-"app lock client lock pin password gesture biometric uu lock",
-  });
-
-  if (flags.agentSupported) {
-    entries.push(
-      {
-        id: "sec-sec-host-shield",
-        menu: "security",
-        labelKey: "desk.secHostShield",
-        keywordsKey: "desk.searchKwSecHostShield",
-        icon: "shield",
-        keywords: "host shield listening capture accessibility",
-      },
-      {
-        id: "sec-sec-guard-lan",
-        menu: "security",
-        labelKey: "desk.secSecGuardLan",
-        keywordsKey: "desk.searchKwSecGuardLan",
-        icon: "network",
-        keywords:
-"lan only overlay mesh guard banner",
-      }
-    );
-  }
-
-  entries.push({
-    id: "sec-sec-privacy",
-    menu: "security",
-    labelKey: "desk.secPrivacyDefaults",
-    keywordsKey: "desk.searchKwSecPrivacy",
-    icon: "eye-off",
-    keywords: "privacy blackout screen lock on exit",
-  });
-
-  if (flags.agentSupported) {
-    entries.push({
-      id: "sec-sec-auth-policy",
-      menu: "security",
-      labelKey: "desk.secAuthPolicy",
-      keywordsKey: "desk.searchKwSecAuthPolicy",
-      icon: "key",
-      keywords: "auth password pin dynamic code token zero trust",
-    });
-    if (!flags.isWebRuntime) {
-      entries.push({
-        id: "sec-sec-host-totp",
-        menu: "security",
-        labelKey: "desk.secSecHostTotp",
-        keywordsKey: "desk.searchKwSecHostTotp",
-        icon: "shield",
-        keywords:
-"2fa totp authenticator same account trusted piv recovery code",
-      });
-    }
-    entries.push(
-      {
-        id: "sec-sec-agent-only",
-        menu: "security",
-        labelKey: "desk.secSecAgentOnly",
-        keywordsKey: "desk.searchKwSecAgentOnly",
-        icon: "lock",
- keywords:"agent only outbound lock",
-      },
-      {
-        id: "sec-sec-trusted-audit",
-        menu: "security",
-        labelKey: "desk.secSecTrustedAudit",
-        keywordsKey: "desk.searchKwSecTrustedAudit",
-        icon: "history",
-        keywords:
-"trusted controller whitelist audit log security events",
-      }
-    );
-  }
-
-  entries.push({
-    id: "sec-sec-encryption",
-    menu: "security",
-    labelKey: "desk.secDirectEncryption",
-    keywordsKey: "desk.searchKwSecEncryption",
-    icon: "lock",
-    keywords: "direct encryption cipher security",
-  });
-
-  if (flags.agentSupported && flags.hasTerminalAndMcp) {
-    entries.push({
-      id: "sec-sec-terminal-mcp",
-      menu: "security",
-      labelKey: "desk.secTerminalAndPorts",
-      keywordsKey: "desk.searchKwSecTerminalMcp",
-      icon: "terminal",
-      keywords: "terminal ports tunnel forwarding power",
-    });
-  }
-
-  if (!flags.isWebRuntime) {
-    entries.push({
-      id: "sec-sec-remote-power",
-      menu: "security",
-      labelKey: "desk.secRemotePower",
-      keywordsKey: "desk.searchKwSecRemotePower",
-      icon: "power",
-      keywords: "wake on lan power",
-    });
-  }
-
-  if (flags.hasMcpGateway && !flags.isMobileUi) {
-    entries.push({
-      id: "sec-sec-mcp-gateway",
-      menu: "security",
-      labelKey: "desk.secMcpGateway",
-      keywordsKey: "desk.searchKwSecMcpGateway",
-      icon: "cpu",
-      keywords: "mcp gateway ai agent server",
-    });
-  }
-
-  // permissions
-  entries.push(
     {
       id: "sec-perm-system",
-      menu: "permissions",
+      menu: "security",
       labelKey: "desk.secPermSystem",
       keywordsKey: "desk.searchKwPermSystem",
       icon: "shield",
-      keywords: "permissions capture accessibility firewall admin autostart",
+      keywords: "permissions capture accessibility firewall admin autostart tcc",
     },
     {
-      id: "sec-perm-clipboard-files",
-      menu: "permissions",
-      labelKey: "desk.secPermClipboardFiles",
-      keywordsKey: "desk.searchKwPermClipboardFiles",
-      icon: "folder",
-      keywords: "clipboard file sync transfer",
+      id: "sec-sec-host-access",
+      menu: "security",
+      labelKey: "plugins.coreHostAccessCardTitle",
+      keywordsKey: "desk.searchKwSecAuthPolicy",
+      icon: "key",
+      keywords:
+        "host shield listening password pin dynamic code privacy blackout lock on exit trusted controller",
+    },
+    {
+      id: "sec-sec-app-lock",
+      menu: "security",
+      labelKey: "kuku.appLockCardTitle",
+      keywordsKey: "desk.searchKwSecAppLock",
+      icon: "lock",
+      keywords: "app lock client lock pin password gesture biometric",
     }
   );
 
-  if (flags.agentSupported) {
-    entries.push({
-      id: "sec-perm-file-scope",
-      menu: "permissions",
-      labelKey: "desk.secPermFileScope",
-      keywordsKey: "desk.searchKwPermFileScope",
-      icon: "lock",
-      keywords: "file scope sandbox read write directory",
-    });
-  }
-
-  // account
   if (cloudEnabled) {
     entries.push({
       id: "sec-account-profile",
@@ -870,86 +403,34 @@ export function buildVisibleSettingsSearchCatalog(
       labelKey: "desk.secAccountProfile",
       keywordsKey: "desk.searchKwAccountProfile",
       icon: "user",
-      keywords: "account profile avatar email login sign out",
-    });
-    if (flags.signedIn) {
-      entries.push(
-        {
-          id: "sec-account-totp",
-          menu: "account",
-          labelKey: "desk.secAccountTotp",
-          keywordsKey: "desk.searchKwAccountTotp",
-          icon: "key",
-          keywords:
-"account 2fa totp authenticator recovery 2fa",
-        },
-        {
-          id: "sec-account-cloud-sync",
-          menu: "account",
-          labelKey: "desk.secAccountCloudSync",
-          keywordsKey: "desk.searchKwAccountCloudSync",
-          icon: "cloud",
- keywords:"cloud sync e2ee preferences roaming",
-        },
-        {
-          id: "sec-account-oauth",
-          menu: "account",
-          labelKey: "desk.secAccountOAuth",
-          keywordsKey: "desk.searchKwAccountOAuth",
-          icon: "lock",
- keywords:"oauth password bind github google third party",
-        },
-        {
-          id: "sec-account-devices",
-          menu: "account",
-          labelKey: "desk.secAccountDevices",
-          keywordsKey: "desk.searchKwAccountDevices",
-          icon: "monitor",
-          keywords: "devices sessions sign out",
-        }
-      );
-    }
-    if (flags.isWebRuntime) {
-      entries.push({
-        id: "sec-account-web-state",
-        menu: "account",
-        labelKey: "desk.secWebLocalState",
-        keywordsKey: "desk.searchKwAccountWebState",
-        icon: "database",
-        keywords: "web local state cache",
-      });
-    }
-  }
-
-  // about
-  if (cloudEnabled) {
-    entries.push({
-      id: "sec-about-update",
-      menu: "about",
-      labelKey: "desk.secAboutUpdate",
-      keywordsKey: "desk.searchKwAboutUpdate",
-      icon: "refresh",
- keywords:"rollback update upgrade version",
+      keywords:
+        "account profile avatar email login sign out 2fa totp oauth devices cloud sync",
     });
   }
 
   entries.push({
     id: "sec-about-app",
-    menu: "about",
-    labelKey: "desk.secAboutApp",
-    keywordsKey: "desk.searchKwAboutApp",
-    icon: "info",
-    keywords: "feedback issue bug report version",
+    menu: "account",
+    labelKey: flags.isStoreChannel ? "desk.secAboutApp" : "desk.secAboutUpdate",
+    keywordsKey: flags.isStoreChannel
+      ? "desk.searchKwAboutApp"
+      : "desk.searchKwAboutUpdate",
+    icon: flags.isStoreChannel ? "info" : "refresh",
+    keywords: flags.isStoreChannel
+      ? "about version feedback issue bug report changelog release notes"
+      : "about update upgrade rollback version feedback issue bug report changelog release notes",
   });
 
-  if (cloudEnabled) {
+  // Dynamically project ONLY currently enabled plugins into search
+  for (const plugin of flags.enabledPlugins ?? []) {
     entries.push({
-      id: "sec-about-changelog",
-      menu: "about",
-      labelKey: "desk.secAboutChangelog",
-      keywordsKey: "desk.searchKwAboutChangelog",
-      icon: "history",
-      keywords: "changelog release notes history",
+      id: `sec-ext-${plugin.id}`,
+      menu: "extensions",
+      labelKey: plugin.titleKey,
+      keywordsKey: plugin.keywordsKey,
+      icon: pluginOutlineIcon(plugin),
+      keywords: `${plugin.id} ${plugin.keywords}`,
+      pluginId: plugin.id,
     });
   }
 
@@ -957,7 +438,7 @@ export function buildVisibleSettingsSearchCatalog(
 }
 
 /**
- * Searches visible settings entries by localized title, tab label, and rich bilingual aliases.
+ * Searches visible clean-core settings entries plus enabled plugin projections.
  */
 export function searchSettingsCatalog(
   query: string,

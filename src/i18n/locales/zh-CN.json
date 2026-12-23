@@ -4164,5 +4164,163 @@
     "collapseToolbar": "收起工具栏",
     "expandToolbar": "展开工具栏",
     "resetOtherSettings": "恢复默认设置"
+  },
+  "plugins": {
+    "navTitle": "插件中心",
+    "navTitleStore": "功能模块",
+    "subtitleWebsite": "保持 KuKu 远程轻量极简，按需开启所需扩展。每个插件拥有独立的配置隔离存储。",
+    "subtitleStore": "在本地按需开启或关闭内置可选功能模块，每个模块拥有独立的配置存储。",
+    "catAll": "全部",
+    "catOps": "运维工具",
+    "catDisplay": "画面与显示",
+    "catInput": "输入与外设",
+    "catSecurity": "安全与高级",
+    "coreTabDisplayNet": "画面与网络",
+    "coreTabSecurityPerm": "安全与权限",
+    "coreTabAccountAbout": "账号与关于",
+    "coreTabExtensions": "扩展配置",
+    "coreHostAccessCardTitle": "本机被控与安全",
+    "coreHostAccessCardDesc": "控制是否允许本机接收远程连接，并管理访问密码或动态验证码。",
+    "coreNetConnectionCardTitle": "网络与连接",
+    "coreNetConnectionHint": "默认自动选择直连或官方中继最优路径。如需自建中继、代理或自定义 P2P 端口，请打开高级网络设置。",
+    "openAdvancedNetworkBtn": "高级网络设置",
+    "extensionsTabDesc": "当前已启用 {count} 个扩展，每个模块的配置独立保存。",
+    "mobileEnabledBadge": "已启 {count}",
+    "searchPlaceholder": "搜索模块或功能...",
+    "emptySearchResult": "未找到匹配的模块。",
+    "officialBadge": "官方",
+    "dualPeerBadge": "双端联动",
+    "statusEnabled": "已启用",
+    "statusDisabled": "已停用",
+    "statusNotEnabled": "未启用",
+    "statusQuarantined": "已隔离",
+    "enabledCountBadge": "已启 {enabled} / {total}",
+    "enabledToast": "已启用 {name}",
+    "disabledToast": "已停用 {name}",
+    "openBtn": "打开",
+    "configureBtn": "配置",
+    "removeBtn": "移除",
+    "closeBtn": "关闭",
+    "cancelBtn": "取消",
+    "confirmRemoveBtn": "确认移除",
+    "uninstallTitle": "移除 {name}？",
+    "uninstallDesc": "该模块将被停用并从工具栏隐藏。其独立配置文件默认保留，重新开启即可恢复。",
+    "purgeConfigLabel": "同时清除该模块的独立配置与密钥",
+    "migrationBannerTitle": "检测到已有功能配置",
+    "migrationBannerDesc": "检测到 {count} 个模块在升级前已有使用记录，可一键恢复以保持原有工作流。",
+    "migrationRestoreAllBtn": "一键恢复",
+    "migrationDismissBtn": "保持极简",
+    "migrationRestoredToast": "已恢复 {count} 个模块",
+    "quarantinedTitle": "连续异常已自动保护暂停",
+    "resetQuarantineBtn": "重置并恢复",
+    "quarantineClearedToast": "已重置 {name} 的异常状态",
+    "noSchemaSettings": "该模块暂无额外配置参数。",
+    "resetConfigBtn": "恢复默认",
+    "secretEncryptedBadge": "独立密钥存储",
+    "secretPlaceholder": "与普通配置 JSON 物理隔离保存",
+    "scopeController": "控制端",
+    "scopeHost": "被控端",
+    "scopeShared": "双端通用",
+    "loadingPanel": "正在加载模块面板...",
+    "richPanelActiveHint": "该模块已启用，可在设置中心中调整与设备相关的详细选项。",
+    "openSettingsDetailsBtn": "前往设置详情",
+    "openExtensionsSettingsBtn": "前往扩展配置"
+  },
+  "pluginCatalog": {
+    "terminal": {
+      "title": "远程终端",
+      "desc": "交互式 PTY 终端与 SSH 兜底工具。",
+      "keywords": "终端 terminal shell ssh pty 命令行 bash zsh powershell",
+      "fieldFontSize": "字体大小 (px)",
+      "fieldDefaultShell": "默认 Shell",
+      "shellAuto": "跟随系统",
+      "shellZsh": "Zsh",
+      "shellBash": "Bash",
+      "shellPowerShell": "PowerShell",
+      "allowHostLabel": "允许远程终端接入本机"
+    },
+    "portMapping": {
+      "title": "端口转发",
+      "desc": "通过加密通道将远程 TCP 服务映射到本地端口。",
+      "keywords": "端口 转发 映射 tunnel tcp localhost",
+      "fieldAutoReconnect": "重连后自动恢复活跃隧道",
+      "allowHostLabel": "允许对本机发起端口转发"
+    },
+    "mcpGateway": {
+      "title": "MCP AI 网关",
+      "desc": "向 AI 助手开放经过审计的本机与远程控制能力。",
+      "keywords": "mcp ai 网关 自动化 智能体",
+      "fieldListenPort": "本地网关端口",
+      "allowHostLabel": "允许本机开启 MCP 网关接入"
+    },
+    "screenWall": {
+      "title": "电视墙",
+      "desc": "多画面实时网格监看多台远程设备。",
+      "keywords": "电视墙 多控 网格 监看 缩略图",
+      "fieldRefreshSec": "缩略图刷新间隔 (秒)"
+    },
+    "fileTools": {
+      "title": "文件与应用工具",
+      "desc": "分片文件传输、APK 安装与被控端目录范围控制。",
+      "keywords": "文件 传输 上传 下载 apk 应用 剪贴板",
+      "fieldAutoOpenDir": "接收文件后自动打开目标目录"
+    },
+    "touchKeymap": {
+      "title": "触控虚拟按键",
+      "desc": "移动端可自定义虚拟按键、摇杆与宏方案。",
+      "keywords": "触控 按键 映射 摇杆 宏 游戏",
+      "fieldOpacity": "按键透明度 (%)"
+    },
+    "gamepadVigem": {
+      "title": "手柄透传",
+      "desc": "将实体手柄输入与震动反馈透传到远程主机。",
+      "keywords": "手柄 游戏 xbox ds4 vigem 震动",
+      "fieldRumble": "启用震动反馈",
+      "fieldTargetProfile": "虚拟手柄类型",
+      "profileX360": "Xbox 360",
+      "profileDs4": "DualShock 4"
+    },
+    "virtualDisplay": {
+      "title": "虚拟显示器",
+      "desc": "无头虚拟副屏与无线扩展屏能力。",
+      "keywords": "虚拟 显示器 副屏 无头 vdd hidpi",
+      "fieldAutoDpi": "自动匹配远程 DPI 缩放"
+    },
+    "micUplink": {
+      "title": "麦克风上行",
+      "desc": "将控制端麦克风音频传输至远程主机虚拟麦克风。",
+      "keywords": "麦克风 语音 音频 上行 虚拟麦",
+      "fieldEchoSuppress": "启用回声抑制"
+    },
+    "powerControl": {
+      "title": "远程电源与唤醒",
+      "desc": "局域网 WoL 唤醒与远程电源 Webhook 触发器。",
+      "keywords": "电源 唤醒 wol webhook 重启 关机",
+      "fieldBroadcastAddr": "局域网广播地址",
+      "fieldWebhookSecret": "Webhook 签名密钥"
+    },
+    "pivSecurity": {
+      "title": "硬件 PIV 安全",
+      "desc": "智能卡硬件密钥认证与严格设备校验。",
+      "keywords": "piv 硬件密钥 智能卡 yubikey 安全 认证",
+      "fieldLockOnRemoval": "拔出硬件密钥时立即锁定会话"
+    },
+    "labsGfx": {
+      "title": "实验性图形引擎",
+      "desc": "混合 Tile 编解码与新一代桌面渲染实验开关。",
+      "keywords": "图形 混合 tile 编解码 实验 帧率",
+      "fieldHybridMode": "混合 Tile 渲染模式",
+      "modeAuto": "自动",
+      "modeOff": "关闭"
+    },
+    "expertTuning": {
+      "title": "专家调优",
+      "desc": "解锁高级编码器选择、网络配置、本机防护与诊断面板。",
+      "keywords": "专家 调优 编码 码率 诊断 高级 totp 登录前服务",
+      "fieldDiagBadges": "显示扩展性能诊断徽标",
+      "advancedPanelsTitle": "高级被控与网络面板",
+      "advancedPanelsDesc": "启用专家调优后，设置中心将展开完整的本机防护、TOTP、编码上限及自定义网络配置卡片。",
+      "openAdvancedBtn": "打开高级设置"
+    }
   }
 }

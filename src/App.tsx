@@ -17,7 +17,7 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { getCurrentWindow, ProgressBarStatus } from "@tauri-apps/api/window";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   MobileMouseGestures,
   encodeWheelGesturePhaseFlags,
@@ -153,13 +153,11 @@ import {
 } from "./components/Icons";
 import {
   buildEligibleSecondDisplayHosts,
-  WirelessSecondDisplayModal,
   type WirelessDesktopHostOption,
   type WirelessSecondDisplayLaunchParams,
 } from "./components/WirelessSecondDisplayModal";
 import { DeviceDashboard, type DeviceFilterKind } from "./components/DeviceDashboard";
 import { DesktopSplitHome } from "./components/DesktopSplitHome";
-import { ScreenWallGridView } from "./components/ScreenWallGridView";
 import { shouldExitWallFullscreenOnEscape } from "./utils/workspaceSidebarState";
 import { getSavedDisplaySystemScale } from "./utils/displaySystemScalePolicy";
 import {
@@ -176,7 +174,6 @@ import { CrashReportDialog } from "./components/CrashReportDialog";
 import { PanelErrorBoundary } from "./components/ErrorBoundary";
 import { AutoRollbackRecoveryDialog } from "./components/OtaRollbackFeedbackDialog";
 import { RemoteStageView } from "./components/RemoteStageView";
-import { RemoteTerminalView } from "./components/RemoteTerminalView";
 import { SshFallbackConfigModal } from "./components/SshFallbackConfigModal";
 import { extractSshHostHintFromEndpoints } from "./utils/sshFallbackError";
 import type { DeviceSshFallbackSummary } from "./types/remote";
@@ -198,17 +195,39 @@ import {
   matchCustomStageShortcutAction,
   type CustomStageShortcutAction,
 } from "./utils/customShortcuts";
-import { TransferToolsView } from "./components/TransferToolsView";
 import {
   isBossKeyRecordingActive,
   SettingsCenterView,
   type SettingsMenuSection,
 } from "./components/SettingsCenterView";
-import {
-  PortMappingPanel,
-  type PortMappingDeviceOption,
-  type PortMappingPrefillRequest,
+import type {
+  PortMappingDeviceOption,
+  PortMappingPrefillRequest,
 } from "./components/PortMappingPanel";
+import { PluginSlotErrorBoundary } from "./plugins/PluginSlotHost";
+import { usePluginEnabled } from "./plugins/pluginRegistry";
+import type { LegacyMigrationSignals, OfficialPluginId } from "./plugins/pluginTypes";
+
+const LazyScreenWallGridView = lazy(() =>
+  import("./components/ScreenWallGridView").then((m) => ({ default: m.ScreenWallGridView }))
+);
+const LazyTransferToolsView = lazy(() =>
+  import("./components/TransferToolsView").then((m) => ({ default: m.TransferToolsView }))
+);
+const LazyRemoteTerminalView = lazy(() =>
+  import("./components/RemoteTerminalView").then((m) => ({ default: m.RemoteTerminalView }))
+);
+const LazyPortMappingPanel = lazy(() =>
+  import("./components/PortMappingPanel").then((m) => ({ default: m.PortMappingPanel }))
+);
+const LazyWirelessSecondDisplayModal = lazy(() =>
+  import("./components/WirelessSecondDisplayModal").then((m) => ({
+    default: m.WirelessSecondDisplayModal,
+  }))
+);
+const LazyPluginCenterView = lazy(() =>
+  import("./plugins/PluginCenterView").then((m) => ({ default: m.PluginCenterView }))
+);
 import {
   AvatarPickerModal,
   loadLocalAvatar,
@@ -1136,15 +1155,16 @@ export default function App() {
   const genericFileInputRef = useRef<HTMLInputElement | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [activeSection, setActiveSection] = useState<
-    "devices" | "wall" | "stage" | "apps" | "transfer" | "settings" | "terminal" | "assist"
+    "devices" | "wall" | "stage" | "apps" | "transfer" | "settings" | "plugins" | "terminal" | "assist"
   >("devices");
+  const virtualDisplayPluginEnabled = usePluginEnabled("kuku.virtual-display");
   const [settingsMenuRequest, setSettingsMenuRequest] = useState<{
     // No explicit target means General on desktop, the Profile hub on mobile.
     section?: SettingsMenuSection;
     seq: number;
   }>({ seq: 0 });
   const prevNonSettingsSectionRef = useRef<
-    "devices" | "wall" | "stage" | "apps" | "transfer" | "terminal" | "assist"
+    "devices" | "wall" | "stage" | "apps" | "transfer" | "plugins" | "terminal" | "assist"
   >("devices");
   useEffect(() => {
     if (activeSection !== "settings") {
@@ -21904,6 +21924,7 @@ export default function App() {
           ? () => setActiveSection(prevNonSettingsSectionRef.current || "devices")
           : undefined
       }
+      onOpenPlugins={() => setActiveSection("plugins")}
       account={account}
       policy={policy}
       flavorInfo={flavorInfo}
@@ -22924,37 +22945,43 @@ export default function App() {
         }}
       />
 
-      <PortMappingPanel
-        open={portMappingModalOpen}
-        devices={portMappingDevices}
-        selectedDeviceId={portMappingDeviceId}
-        onSelectDevice={(devId) => setPortMappingDeviceId(devId)}
-        rules={portMappingRules}
-        ephemeralTunnels={ephemeralTunnels}
-        isWebRuntime={isWebControllerRuntime()}
-        isMobilePlatform={isMobileClient()}
-        connectingDevice={connecting}
-        onConnectTunnelOnly={(devId) => handleConnectTunnelOnly(devId)}
-        onRefresh={() => {
-          void refreshPortMappingState();
-        }}
-        onRulesChanged={() => {
-          void refreshPortMappingState();
-          scheduleCloudPrefsUpload();
-        }}
-        onTriggerRemoteUpgrade={(hostId) => {
-          void remoteApi
-            .triggerRemoteHostUpdate(hostId)
-            .then(() => showToast(t("portMapping.upgradeHostBtn")))
-            .catch((e) => showToast(localizeRemoteError(e, t)));
-        }}
-        onClose={() => {
-          setPortMappingModalOpen(false);
-          setPortMappingPrefill(null);
-        }}
-        onShowToast={showToast}
-        prefillRequest={portMappingPrefill}
-      />
+      {portMappingModalOpen && (
+        <PluginSlotErrorBoundary pluginId="kuku.port-mapping">
+          <Suspense fallback={null}>
+            <LazyPortMappingPanel
+              open={portMappingModalOpen}
+              devices={portMappingDevices}
+              selectedDeviceId={portMappingDeviceId}
+              onSelectDevice={(devId) => setPortMappingDeviceId(devId)}
+              rules={portMappingRules}
+              ephemeralTunnels={ephemeralTunnels}
+              isWebRuntime={isWebControllerRuntime()}
+              isMobilePlatform={isMobileClient()}
+              connectingDevice={connecting}
+              onConnectTunnelOnly={(devId) => handleConnectTunnelOnly(devId)}
+              onRefresh={() => {
+                void refreshPortMappingState();
+              }}
+              onRulesChanged={() => {
+                void refreshPortMappingState();
+                scheduleCloudPrefsUpload();
+              }}
+              onTriggerRemoteUpgrade={(hostId) => {
+                void remoteApi
+                  .triggerRemoteHostUpdate(hostId)
+                  .then(() => showToast(t("portMapping.upgradeHostBtn")))
+                  .catch((e) => showToast(localizeRemoteError(e, t)));
+              }}
+              onClose={() => {
+                setPortMappingModalOpen(false);
+                setPortMappingPrefill(null);
+              }}
+              onShowToast={showToast}
+              prefillRequest={portMappingPrefill}
+            />
+          </Suspense>
+        </PluginSlotErrorBoundary>
+      )}
 
       {disconnectConfirmHostId && (
         <DecisionDialog icon={ShieldAlert} warning
@@ -23590,22 +23617,28 @@ export default function App() {
         );
       })()}
 
-      <WirelessSecondDisplayModal
-        open={wirelessSecondDisplayOpen}
-        onClose={() => {
-          setWirelessSecondDisplayOpen(false);
-          setWirelessSecondDisplayError(null);
-        }}
-        t={t}
-        options={eligibleSecondDisplayHosts}
-        initialHostId={wirelessSecondDisplayHostId}
-        isMobile={isMobileUi}
-        busy={wirelessSecondDisplayBusy}
-        error={wirelessSecondDisplayError}
-        onDismissError={() => setWirelessSecondDisplayError(null)}
-        onOpenRemoteDesktop={handleOpenRemoteDesktopFromSecondDisplay}
-        onEnableAndConnect={handleEnableAndConnectSecondDisplay}
-      />
+      {wirelessSecondDisplayOpen && (
+        <PluginSlotErrorBoundary pluginId="kuku.virtual-display">
+          <Suspense fallback={null}>
+            <LazyWirelessSecondDisplayModal
+              open={wirelessSecondDisplayOpen}
+              onClose={() => {
+                setWirelessSecondDisplayOpen(false);
+                setWirelessSecondDisplayError(null);
+              }}
+              t={t}
+              options={eligibleSecondDisplayHosts}
+              initialHostId={wirelessSecondDisplayHostId}
+              isMobile={isMobileUi}
+              busy={wirelessSecondDisplayBusy}
+              error={wirelessSecondDisplayError}
+              onDismissError={() => setWirelessSecondDisplayError(null)}
+              onOpenRemoteDesktop={handleOpenRemoteDesktopFromSecondDisplay}
+              onEnableAndConnect={handleEnableAndConnectSecondDisplay}
+            />
+          </Suspense>
+        </PluginSlotErrorBoundary>
+      )}
 
       {secondDisplayStageProvisioning &&
         (activeSection === "stage" || windowView.kind === "vm") && (
@@ -23911,8 +23944,129 @@ export default function App() {
   const isMobileTerminalActive = Boolean(isMobileUi && activeSection === "terminal");
   const isMobileTerminalFullscreen = Boolean(isMobileTerminalActive && terminalFullscreen);
 
+  const pluginMigrationSignals = useMemo<LegacyMigrationSignals>(() => {
+    let hasCustomTouchKeymapPlans = false;
+    try {
+      hasCustomTouchKeymapPlans = loadTouchKeymapStore().plans.some((p) => !p.builtin);
+    } catch {
+      hasCustomTouchKeymapPlans = false;
+    }
+    return {
+      hasPortMappingRules: portMappingRules.length > 0,
+      hasScreenWallPins: screenWallConfig.items.length > 0,
+      hasCustomTouchKeymapPlans,
+      hasHostTotpOrExpertPrefs: Boolean(agentHostStatus?.host_totp_enabled),
+      hasPowerWolOrWebhook: Boolean(agentHostStatus?.wol_enabled),
+      hasClipboardFileSyncOrFsScope: Boolean(
+        clipboardFileSyncEnabled ||
+          (agentHostStatus?.filesystem_scope &&
+            agentHostStatus.filesystem_scope !== "full_filesystem")
+      ),
+      hasVirtualDisplayActive: Boolean(agentHostStatus?.headless_virtual_display),
+      hasHybridGfxActive: Boolean(hybridGfxEnabled),
+    };
+  }, [
+    portMappingRules.length,
+    screenWallConfig.items.length,
+    agentHostStatus?.host_totp_enabled,
+    agentHostStatus?.wol_enabled,
+    agentHostStatus?.filesystem_scope,
+    agentHostStatus?.headless_virtual_display,
+    clipboardFileSyncEnabled,
+    hybridGfxEnabled,
+  ]);
+
+  const handleOpenPluginWorkspace = useCallback(
+    (pluginId: OfficialPluginId) => {
+      switch (pluginId) {
+        case "kuku.screen-wall":
+          setActiveSection("wall");
+          break;
+        case "kuku.file-tools":
+          setActiveSection("transfer");
+          break;
+        case "kuku.terminal":
+          setActiveSection("terminal");
+          break;
+        case "kuku.port-mapping":
+          setPortMappingModalOpen(true);
+          break;
+        case "kuku.virtual-display":
+          handleOpenWirelessSecondDisplay();
+          break;
+        default:
+          openSettings("extensions");
+          break;
+      }
+    },
+    [handleOpenWirelessSecondDisplay, openSettings]
+  );
+
+  const renderPluginCenterView = () => (
+    <PluginSlotErrorBoundary pluginId="core.plugins">
+      <Suspense
+        fallback={
+          <div className="p-6 text-xs text-muted-foreground">{t("plugins.loadingPanel")}</div>
+        }
+      >
+        <LazyPluginCenterView
+          t={t}
+          isWebRuntime={isWebControllerRuntime()}
+          isNativeMobilePlatform={isNativeMobilePlatform()}
+          migrationSignals={pluginMigrationSignals}
+          onShowToast={showToast}
+          onOpenSettingsSection={(sec) => openSettings(sec)}
+          onOpenPluginWorkspace={handleOpenPluginWorkspace}
+          richPanelContext={{
+            agentHostStatus,
+            cloudNodes,
+            hosts,
+            selfDeviceId: account?.device_id ?? null,
+            hasStaticPin: Boolean(
+              agentHostStatus?.has_static_pin || agentHostStatus?.has_custom_password
+            ),
+            onRefreshAgentStatus: () => {
+              void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+              void remoteApi.getDesktopPermissions().then(setDesktopPermissions).catch(() => {});
+            },
+            onShowToast: showToast,
+            onUpdateTerminalAndMcpOptions: (opts: {
+              allowRemoteTerminal?: boolean;
+              allowGuestPowerControl?: boolean;
+              mcpAllowed?: boolean;
+              filesystemScope?: string;
+            }) => {
+              void remoteApi
+                .setAgentTerminalAndMcpOptions(opts)
+                .then(setAgentHostStatus)
+                .catch((e) => showToast(localizeRemoteError(e, t)));
+            },
+            onUpdatePortMappingOptions: (opts: {
+              allowPortMapping?: boolean;
+              portMappingScope?: string;
+            }) => {
+              void remoteApi
+                .setAgentPortMappingOptions(opts)
+                .then(setAgentHostStatus)
+                .catch((e) => showToast(localizeRemoteError(e, t)));
+            },
+            onOpenPortMapping: () => setPortMappingModalOpen(true),
+            onOpenPluginWorkspace: handleOpenPluginWorkspace,
+            onOpenLegacyFullSettings: () => openSettings("extensions"),
+          }}
+        />
+      </Suspense>
+    </PluginSlotErrorBoundary>
+  );
+
   const renderTransferTools = () => (
-    <TransferToolsView
+    <PluginSlotErrorBoundary pluginId="kuku.file-tools">
+      <Suspense
+        fallback={
+          <div className="p-6 text-xs text-muted-foreground">{t("plugins.loadingPanel")}</div>
+        }
+      >
+        <LazyTransferToolsView
       t={t}
       mode={
         activeSection === "apps"
@@ -24064,6 +24218,8 @@ export default function App() {
         void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
       }}
     />
+      </Suspense>
+    </PluginSlotErrorBoundary>
   );
 
   const renderTerminalView = () => {
@@ -24173,7 +24329,13 @@ export default function App() {
       ...(matchedNodeForTerm?.wan_addrs ?? []),
     ]);
     return (
-      <RemoteTerminalView
+      <PluginSlotErrorBoundary pluginId="kuku.terminal">
+        <Suspense
+          fallback={
+            <div className="p-6 text-xs text-muted-foreground">{t("plugins.loadingPanel")}</div>
+          }
+        >
+          <LazyRemoteTerminalView
         clientPlatform={flavorInfo?.os_platform}
         t={t}
         isMobile={isMobileUi}
@@ -24234,6 +24396,8 @@ export default function App() {
         }
         onShowToast={showToast}
       />
+        </Suspense>
+      </PluginSlotErrorBoundary>
     );
   };
 
@@ -24436,7 +24600,13 @@ export default function App() {
   };
 
   const renderScreenWallView = () => (
-    <ScreenWallGridView
+    <PluginSlotErrorBoundary pluginId="kuku.screen-wall">
+      <Suspense
+        fallback={
+          <div className="p-6 text-xs text-muted-foreground">{t("plugins.loadingPanel")}</div>
+        }
+      >
+        <LazyScreenWallGridView
       t={t}
       config={screenWallConfig}
       onChangeConfig={setScreenWallConfig}
@@ -24486,6 +24656,8 @@ export default function App() {
       isFullscreen={screenWallFullscreen}
       onToggleFullscreen={handleToggleScreenWallFullscreen}
     />
+      </Suspense>
+    </PluginSlotErrorBoundary>
   );
 
   if (!isMobileUi) {
@@ -24539,6 +24711,8 @@ export default function App() {
               ? renderScreenWallView()
               : activeSection === "transfer" || activeSection === "apps"
               ? renderTransferTools()
+              : activeSection === "plugins"
+              ? renderPluginCenterView()
               : activeSection === "settings"
               ? renderSettingsView()
               : activeSection === "terminal"
@@ -24833,7 +25007,7 @@ export default function App() {
               {theme === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
             </Button>
             {announcementsButton}
-            {eligibleSecondDisplayHosts.length > 0 && (
+            {virtualDisplayPluginEnabled && eligibleSecondDisplayHosts.length > 0 && (
               <Button variant="ghost" size="icon"
                 type="button"
                 className="ku-mobile-action"
@@ -25107,6 +25281,8 @@ export default function App() {
         {activeSection === "assist" && renderMobileAssistView()}
 
         {(activeSection === "transfer" || activeSection === "apps") && renderTransferTools()}
+
+        {activeSection === "plugins" && renderPluginCenterView()}
 
         {activeSection === "settings" && renderSettingsView()}
 

@@ -31,6 +31,7 @@ import {
   Network,
   Palette,
   Power,
+  Puzzle,
   RefreshCw,
   Route,
   Search,
@@ -51,6 +52,8 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -172,13 +175,28 @@ import {
 import {
   buildDesktopSettingsOutline,
   getPrivateNetDisclosureIds,
+  normalizeCleanSettingsMenu,
   resolveActiveOutlineSection,
   searchSettingsCatalog,
+  type CleanSettingsMenuSection,
   type SettingsOutlineFlags,
   type SettingsOutlineIcon,
   type SettingsOutlineItem,
   type SettingsSearchResult,
 } from "../utils/settingsOutline";
+import {
+  isStorePluginChannel,
+  useEnabledPlugins,
+  usePluginsSnapshot,
+} from "../plugins/pluginRegistry";
+import { PluginSettingsSchemaForm } from "../plugins/PluginSettingsSchemaForm";
+import { PluginSlotErrorBoundary } from "../plugins/PluginSlotHost";
+
+const LazyOfficialPluginRichPanel = lazy(() =>
+  import("../plugins/OfficialPluginSettingsPanels").then((m) => ({
+    default: m.OfficialPluginRichPanel,
+  }))
+);
 import {
   captureCustomShortcutFromEvent,
   CUSTOM_STAGE_SHORTCUT_ACTIONS,
@@ -198,13 +216,10 @@ import {
 } from "../utils/hostGuardPreferences";
 
 export type SettingsMenuSection =
-  | "account"
+  | CleanSettingsMenuSection
   | "private_net"
-  | "security"
   | "permissions"
   | "shortcuts"
-  | "display"
-  | "general"
   | "about";
 
 interface SettingsCenterViewProps {
@@ -215,6 +230,7 @@ interface SettingsCenterViewProps {
   initialMenuSection?: SettingsMenuSection;
   initialMenuSeq?: number;
   onCloseSettings?: () => void;
+  onOpenPlugins?: () => void;
   account: AccountSessionView | null;
   policy: EntitlementPolicy | undefined;
   flavorInfo: BuildFlavorInfo | null;
@@ -716,12 +732,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
   const cloudEnabled = CLOUD_COMPILED_IN && isCloudEnabled(flavorInfo);
   const isNativeMobilePlatform = isMobileClientPlatform(flavorInfo);
-  const safeInitialMenu =
-    initialMenuSection === "account" && !cloudEnabled
-      ? "private_net"
-      : initialMenuSection === "shortcuts" && isNativeMobilePlatform
-      ? "general"
-      : initialMenuSection;
+  const isStoreChannel = isStorePluginChannel();
+  const pluginSnapshot = usePluginsSnapshot();
+  const enabledPlugins = useEnabledPlugins({
+    isWebRuntime: isWebControllerRuntime(),
+    isNativeMobilePlatform,
+    isStoreChannel,
+  });
+  const hasEnabledPlugins = enabledPlugins.length > 0;
+  const safeInitialMenu = normalizeCleanSettingsMenu(
+    initialMenuSection === "account" && !cloudEnabled ? "display" : initialMenuSection,
+    hasEnabledPlugins
+  );
   const [activeMenu, setActiveMenu] = useState<SettingsMenuSection>(safeInitialMenu);
   const [addSelfHostedModalOpen, setAddSelfHostedModalOpen] = useState(false);
   const [importRelayModalOpen, setImportRelayModalOpen] = useState(false);
@@ -748,11 +770,12 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [agentOnlyUnlockError, setAgentOnlyUnlockError] = useState<string | null>(null);
   const [mobileSubpage, setMobileSubpage] = useState<SettingsMenuSection | null>(() =>
     isMobile && props.initialMenuSection
-      ? props.initialMenuSection === "account" && !cloudEnabled
-        ? "private_net"
-        : props.initialMenuSection === "shortcuts" && isNativeMobilePlatform
-        ? "general"
-        : props.initialMenuSection
+      ? normalizeCleanSettingsMenu(
+          props.initialMenuSection === "account" && !cloudEnabled
+            ? "display"
+            : props.initialMenuSection,
+          hasEnabledPlugins
+        )
       : null
   );
   const discoveredById = useMemo(() => {
@@ -836,15 +859,22 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   };
 
   useEffect(() => {
-    setActiveMenu(initialMenuSection === "account" && !cloudEnabled ? "private_net" : initialMenuSection);
+    const resolved = normalizeCleanSettingsMenu(
+      initialMenuSection === "account" && !cloudEnabled ? "display" : initialMenuSection,
+      hasEnabledPlugins
+    );
+    setActiveMenu(resolved);
     setMobileSubpage(
-      isMobile
-        ? props.initialMenuSection === "account" && !cloudEnabled
-          ? "private_net"
-          : (props.initialMenuSection ?? null)
+      isMobile && props.initialMenuSection
+        ? normalizeCleanSettingsMenu(
+            props.initialMenuSection === "account" && !cloudEnabled
+              ? "display"
+              : props.initialMenuSection,
+            hasEnabledPlugins
+          )
         : null
     );
-  }, [initialMenuSection, initialMenuSeq, isMobile, props.initialMenuSection, cloudEnabled]);
+  }, [initialMenuSection, initialMenuSeq, isMobile, props.initialMenuSection, cloudEnabled, hasEnabledPlugins]);
 
   useEffect(() => {
     if (isMobile || !onCloseSettings) return;
@@ -1976,7 +2006,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   ]);
 
   const menuItems: Array<{
-    key: SettingsMenuSection;
+    key: CleanSettingsMenuSection;
     label: string;
     badge?: boolean;
   }> = [
@@ -1986,55 +2016,40 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     },
     {
       key: "display",
-      label: t("mobile.settingsMenuDisplay"),
-      badge: Boolean(vddStatus && vddStatus.virtual_display_count > 0),
-    },
-    ...(!isNativeMobilePlatform
-      ? [
-          {
-            key: "shortcuts" as const,
-            label: t("mobile.settingsMenuShortcuts"),
-          },
-        ]
-      : []),
-    {
-      key: "private_net",
-      label: t("mobile.settingsMenuPrivateNet"),
+      label: t("plugins.coreTabDisplayNet"),
       badge: Boolean(privateCloud?.enabled),
     },
     {
       key: "security",
-      label: t("mobile.settingsMenuSecurity"),
+      label: t("plugins.coreTabSecurityPerm"),
       badge: Boolean(agentHostStatus?.listening),
     },
     {
-      key: "permissions",
-      label: t("mobile.settingsMenuPermissions"),
+      key: "account",
+      label: t("plugins.coreTabAccountAbout"),
+      badge: Boolean(cloudEnabled && account?.signed_in && account?.cloud_online),
     },
-    {
-      key: "about",
-      label: t("mobile.settingsMenuAbout"),
-    },
-    ...(cloudEnabled
+    ...(hasEnabledPlugins
       ? [
           {
-            key: "account" as const,
-            label: t("mobile.settingsMenuAccount"),
-            badge: Boolean(account?.signed_in && account?.cloud_online),
+            key: "extensions" as const,
+            label: t("plugins.coreTabExtensions"),
+            badge: true,
           },
         ]
       : []),
   ];
 
   const navLabels: Record<SettingsMenuSection, string> = {
-    account: t("desk.acct"),
-    private_net: t("desk.net"),
-    security: t("desk.sec"),
-    permissions: t("desk.perm"),
-    shortcuts: t("desk.shortcuts"),
-    display: t("desk.displayInfo"),
+    account: t("plugins.coreTabAccountAbout"),
+    private_net: t("plugins.coreTabDisplayNet"),
+    security: t("plugins.coreTabSecurityPerm"),
+    permissions: t("plugins.coreTabSecurityPerm"),
+    shortcuts: t("plugins.coreTabExtensions"),
+    display: t("plugins.coreTabDisplayNet"),
     general: t("desk.gen"),
-    about: t("desk.about"),
+    about: t("plugins.coreTabAccountAbout"),
+    extensions: t("plugins.coreTabExtensions"),
   };
 
   const handleCopyLocalPeer = (code: string) => {
@@ -2303,6 +2318,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       hostTotpEnabled: Boolean(hostTotpStatus?.enabled || agentHostStatus?.host_totp_enabled),
       agentOnlyEnabled: Boolean(agentHostStatus?.agent_only_mode_enabled),
       dataSaverEnabled: Boolean(globalDataSaver),
+      isStoreChannel,
+      enabledPlugins,
     }),
     [
       isNativeMobilePlatform,
@@ -2326,6 +2343,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       appLockConfig.enabled,
       hostTotpStatus?.enabled,
       globalDataSaver,
+      isStoreChannel,
+      enabledPlugins,
     ]
   );
 
@@ -2947,34 +2966,67 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       onOpenQrScanner();
     };
     const entries: Array<{
-      key: SettingsMenuSection | "feedback";
+      key: CleanSettingsMenuSection | "plugins" | "feedback";
       icon: LucideIcon;
       title: string;
       detail: ReactNode;
     }> = [
-      { key: "general", icon: SlidersHorizontal, title: t("mobile.settingsMenuGeneral"),
-        detail: <>{theme === "dark" ? t("app.themeDark") : t("app.themeLight")} · {currentLocaleName}</> },
-      { key: "display", icon: Monitor, title: t("mobile.settingsMenuDisplay"),
-        detail: <>{globalPreferredCodec.toUpperCase()}{globalDataSaver ? ` · ${t("stage.dataSaverIdleZeroBadge")}` : ""}</> },
-      { key: "private_net", icon: Network, title: t("mobile.settingsMenuPrivateNet"),
-        detail: privateCloud?.enabled ? t("me.privateNetOn") : selfHostedNodes.length > 0
-          ? t("me.relayCount", { count: selfHostedNodes.length }) : t("me.officialNet") },
-      { key: "security", icon: ShieldCheck, title: t("mobile.settingsMenuSecurity"),
-        detail: appLockConfig.enabled ? t("me.appLockEnabled") :
-          agentHostStatus?.listening ? t("me.hostingOn") : t("me.tapToConfigure") },
-      { key: "permissions", icon: FolderOpen, title: t("mobile.settingsMenuPermissions"),
-        detail: clipboardFileSyncEnabled ? t("permCenter.clipFilesOnShort") : t("permCenter.clipFilesOffShort") },
-      { key: "about", icon: Info, title: t("mobile.settingsMenuAbout"),
-        detail: <>v{flavorInfo?.app_version ?? "0.1.8"}</> },
+      ...(props.onOpenPlugins
+        ? [
+            {
+              key: "plugins" as const,
+              icon: Puzzle,
+              title: isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle"),
+              detail: <>{t("plugins.mobileEnabledBadge", { count: enabledPlugins.length })}</>,
+            },
+          ]
+        : []),
+      {
+        key: "general",
+        icon: SlidersHorizontal,
+        title: t("mobile.settingsMenuGeneral"),
+        detail: <>{theme === "dark" ? t("app.themeDark") : t("app.themeLight")} · {currentLocaleName}</>,
+      },
+      {
+        key: "display",
+        icon: Monitor,
+        title: t("plugins.coreTabDisplayNet"),
+        detail: <>{globalDataSaver ? t("stage.dataSaverIdleZeroBadge") : privateCloud?.enabled ? t("me.privateNetOn") : t("me.officialNet")}</>,
+      },
+      {
+        key: "security",
+        icon: ShieldCheck,
+        title: t("plugins.coreTabSecurityPerm"),
+        detail: appLockConfig.enabled
+          ? t("me.appLockEnabled")
+          : agentHostStatus?.listening
+            ? t("me.hostingOn")
+            : t("me.tapToConfigure"),
+      },
+      {
+        key: "account",
+        icon: CircleUser,
+        title: t("plugins.coreTabAccountAbout"),
+        detail: <>v{flavorInfo?.app_version ?? "0.1.9"}</>,
+      },
+      ...(hasEnabledPlugins
+        ? [
+            {
+              key: "extensions" as const,
+              icon: Puzzle,
+              title: t("plugins.coreTabExtensions"),
+              detail: <>{enabledPlugins.length}</>,
+            },
+          ]
+        : []),
       ...(cloudEnabled
         ? [
-            { key: "account" as const, icon: CircleUser, title: t("mobile.settingsMenuAccount"), detail: (
-              <>
-                {account?.signed_in && account.cloud_online && <span className="mr-1.5 inline-block size-1.5 rounded-full bg-emerald-600 align-middle" />}
-                {account?.signed_in ? account.email || account.display_name || "" : t("me.notSignedIn")}
-              </>
-            ) },
-            { key: "feedback" as const, icon: MessageSquare, title: t("me.menuFeedback"), detail: t("me.feedbackSub") },
+            {
+              key: "feedback" as const,
+              icon: MessageSquare,
+              title: t("me.menuFeedback"),
+              detail: t("me.feedbackSub"),
+            },
           ]
         : []),
     ];
@@ -3118,6 +3170,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             <Button type="button" variant="ghost" key={key} data-mobile-setting={key}
               className="h-auto min-h-[54px] min-w-0 justify-start gap-3 rounded-none px-1 py-2 text-left"
               onClick={() => {
+                if (key === "plugins") {
+                  triggerHapticSafe("light");
+                  props.onOpenPlugins?.();
+                  return;
+                }
                 if (key !== "feedback") return openMobileSubpage(key);
                 triggerHapticSafe("light");
                 onOpenAboutFeedback?.("feedback");
@@ -3628,6 +3685,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 </div>
               )}
             </div>
+            {props.onOpenPlugins && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                title={isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle")}
+                aria-label={isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle")}
+                onClick={props.onOpenPlugins}
+              >
+                <Puzzle />
+              </Button>
+            )}
             {cloudEnabled && !onCloseSettings && props.announcementsButton}
             {cloudEnabled && (
               <Button type="button" variant="ghost" size="icon-sm"
@@ -3697,9 +3766,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               : undefined
           }
         >
-          {/* ================= 1. ACCOUNT & MY DEVICES ================= */}
-          {cloudEnabled && activeMenu === "account" && (
+          {/* ================= 1. ACCOUNT & ABOUT (Clean Core) ================= */}
+          {activeMenu === "account" && (
             <>
+            {cloudEnabled && (
+              <>
               <Card
                 id="sec-account-profile"
                 data-settings-anchor="sec-account-profile"
@@ -3874,7 +3945,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     {cloudEnabled && account.cloud_url && (
                       <div
                         id="sec-account-totp"
-                        data-settings-anchor="sec-account-totp"
                         data-flash={flashingAnchor === "sec-account-totp" ? "true" : undefined}
                         style={{ marginTop: 12 }}
                       >
@@ -3908,7 +3978,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       onDisableSessionPrefsSync && (
                         <div
                           id="sec-account-cloud-sync"
-                          data-settings-anchor="sec-account-cloud-sync"
                           data-flash={flashingAnchor === "sec-account-cloud-sync" ? "true" : undefined}
                         >
                         <SessionPrefsCloudSyncCard
@@ -3974,7 +4043,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
                 <div
                   id="sec-account-oauth"
-                  data-settings-anchor="sec-account-oauth"
                   data-flash={flashingAnchor === "sec-account-oauth" ? "true" : undefined}
                   style={{
                     marginTop: 4,
@@ -4272,7 +4340,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   return (
                     <Card
                       id="sec-account-devices"
-                      data-settings-anchor="sec-account-devices"
                       data-flash={flashingAnchor === "sec-account-devices" ? "true" : undefined}
                       className="ku-signed-devices overflow-visible p-5 shadow-none"
                       style={{ display: "flex", flexDirection: "column", gap: 10 }}
@@ -4446,12 +4513,77 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               {isWebControllerRuntime() && (
                 <div
                   id="sec-account-web-state"
-                  data-settings-anchor="sec-account-web-state"
                   data-flash={flashingAnchor === "sec-account-web-state" ? "true" : undefined}
                 >
                   <WebLocalStateCard t={t} onAfterWipe={onSignOut} />
                 </div>
               )}
+              </>
+            )}
+
+              <Card
+                id="sec-about-app"
+                data-settings-anchor="sec-about-app"
+                data-flash={flashingAnchor === "sec-about-app" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: 16, fontWeight: 700 }}>{t("app.brand")}</div>
+                    <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 4 }}>
+                      {t("app.aboutCurrentVersion", {
+                        version: flavorInfo?.app_version ?? "0.1.9",
+                      })}{" "}
+                      · {t("app.aboutPlatformBadge", { platform: flavorInfo?.os_platform ?? "native" })}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    {cloudEnabled && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => onOpenAboutFeedback?.("feedback")}
+                      >
+                        {t("app.aboutFeedbackEntryBtn")}
+                      </Button>
+                    )}
+                    {!isStoreChannel && cloudEnabled && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={changelogsLoading}
+                        onClick={() => void refreshChangelogs(true)}
+                      >
+                        {t("app.aboutChangelogHeading")}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+                {!isStoreChannel && cloudEnabled && (
+                  <div
+                    id="sec-about-update"
+                    className="border-t border-border/60 pt-3"
+                  >
+                    <AppUpdateCard
+                      currentVersion={flavorInfo?.app_version ?? "0.1.9"}
+                      language={language}
+                      t={t}
+                      onShowToast={onShowToast}
+                      hasActiveRemoteSession={Boolean(hosts?.some((h) => h.connected))}
+                    />
+                  </div>
+                )}
+              </Card>
             </>
           )}
 
@@ -6333,9 +6465,88 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             </>
           )}
 
-          {/* ================= 3. HOST & SECURITY PROTECTION ================= */}
+          {/* ================= 3. SECURITY & PERMISSIONS (Clean Core) ================= */}
           {activeMenu === "security" && (
             <>
+              <Card
+                id="sec-perm-system"
+                data-settings-anchor="sec-perm-system"
+                data-flash={flashingAnchor === "sec-perm-system" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 10 }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <div>
+                    <div style={{ fontSize: 14.5, fontWeight: 700 }}>{t("permCenter.systemTitle")}</div>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+                      {t("permCenter.systemDesc")}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <Button type="button" variant="outline" size="sm" onClick={onRequestCapturePerm}>
+                      {t("agentShield.capturePermBtn")}
+                    </Button>
+                    <Button type="button" variant="outline" size="sm" onClick={onOpenA11yWizard}>
+                      {t("agentShield.a11yPermBtn")}
+                    </Button>
+                  </div>
+                </div>
+              </Card>
+
+              <Card
+                id="sec-sec-host-access"
+                data-settings-anchor="sec-sec-host-access"
+                data-flash={flashingAnchor === "sec-sec-host-access" ? "true" : undefined}
+                className="overflow-visible p-5 shadow-none"
+                style={{ display: "flex", flexDirection: "column", gap: 12 }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <div>
+                    <div style={{ fontSize: 14.5, fontWeight: 700 }}>{t("plugins.coreHostAccessCardTitle")}</div>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+                      {t("plugins.coreHostAccessCardDesc")}
+                    </div>
+                  </div>
+                  {agentHostStatus?.supported && (
+                    <Switch
+                      checked={Boolean(agentHostStatus.listening)}
+                      onCheckedChange={(checked) => {
+                        if (checked) onResumeAgentHost();
+                        else onEmergencyStopAgent();
+                      }}
+                    />
+                  )}
+                </div>
+                {agentHostStatus?.supported && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-3">
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      <Input
+                        type="password"
+                        value={agentPinDraft}
+                        onChange={(ev) => setAgentPinDraft(ev.target.value)}
+                        placeholder={t("agentShield.pinSetPlaceholderActive")}
+                        className="h-8 max-w-xs text-xs"
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => onSaveAgentPin(agentPinDraft.trim() || null)}
+                      >
+                        {t("agentShield.pinSetBtn")}
+                      </Button>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={onRotateDynamicToken}
+                    >
+                      {t("kuku.secDynamicTokenRotate")}
+                    </Button>
+                  </div>
+                )}
+              </Card>
+
               <Card
                 id="sec-sec-app-lock"
                 data-settings-anchor="sec-sec-app-lock"
@@ -6419,13 +6630,15 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 </div>
               </Card>
 
-              {!isWebControllerRuntime() && !agentHostStatus && (
-                <Card
-                  id="sec-sec-host-shield"
-                  data-settings-anchor="sec-sec-host-shield"
-                  data-flash={flashingAnchor === "sec-sec-host-shield" ? "true" : undefined}
-                  className="overflow-visible p-5 shadow-none"
-                  style={{ display: "flex", flexDirection: "column", gap: 10 }}
+              {Boolean(pluginSnapshot.plugins["kuku.expert-tuning"]?.enabled) && (
+                <>
+                  {!isWebControllerRuntime() && !agentHostStatus && (
+                    <Card
+                      id="sec-sec-host-shield"
+                      data-settings-anchor="sec-sec-host-shield"
+                      data-flash={flashingAnchor === "sec-sec-host-shield" ? "true" : undefined}
+                      className="overflow-visible p-5 shadow-none"
+                      style={{ display: "flex", flexDirection: "column", gap: 10 }}
                 >
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                     <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("mobile.meShieldSection")}</span>
@@ -8552,8 +8765,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </>
                   );
                 })()}
+                </>
+              )}
 
-              {!isWebControllerRuntime() && (
+              {Boolean(pluginSnapshot.plugins["kuku.power-control"]?.enabled) && !isWebControllerRuntime() && (
                 <Card
                   id="sec-sec-remote-power"
                   data-settings-anchor="sec-sec-remote-power"
@@ -8587,7 +8802,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 </Card>
               )}
 
-              {!isNativeMobilePlatform && mcpGateway && (
+              {Boolean(pluginSnapshot.plugins["kuku.mcp-gateway"]?.enabled) && !isNativeMobilePlatform && mcpGateway && (
                 <Card
                   id="sec-sec-mcp-gateway"
                   data-settings-anchor="sec-sec-mcp-gateway"
@@ -9439,7 +9654,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 </div>
               </Card>
             )}
-            {!isNativeMobilePlatform && !isWebControllerRuntime() && (keepAwakeStatus === null || keepAwakeStatus.supported) && (
+            {Boolean(pluginSnapshot.plugins["kuku.expert-tuning"]?.enabled) && !isNativeMobilePlatform && !isWebControllerRuntime() && (keepAwakeStatus === null || keepAwakeStatus.supported) && (
               <Card
                 id="sec-host-keepawake"
                 data-settings-anchor="sec-host-keepawake"
@@ -9561,7 +9776,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 )}
               </Card>
             )}
-            {!isNativeMobilePlatform && agentHostStatus?.supported && hasPreloginService && (
+            {Boolean(pluginSnapshot.plugins["kuku.expert-tuning"]?.enabled) && !isNativeMobilePlatform && agentHostStatus?.supported && hasPreloginService && (
               <Card
                 id="sec-host-prelogin"
                 data-settings-anchor="sec-host-prelogin"
@@ -10062,10 +10277,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             </>
           )}
 
-          {/* ================= 4B. DISPLAY, VIDEO & STAGE ================= */}
+          {/* ================= 4B. DISPLAY & NETWORK (Clean Core) ================= */}
           {activeMenu === "display" && (
             <>
-              {(isWinDesktop || isMacDesktop) && agentHostStatus?.supported && (vddStatus === null || vddStatus.supported) && (
+              {Boolean(pluginSnapshot.plugins["kuku.virtual-display"]?.enabled) && (isWinDesktop || isMacDesktop) && agentHostStatus?.supported && (vddStatus === null || vddStatus.supported) && (
                 <Card
                   id="sec-display-virtual"
                   data-settings-anchor="sec-display-virtual"
@@ -11240,9 +11455,82 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       </div>
                     );
                   })()}
+
+                  <div className="flex flex-col gap-3 border-t border-border/60 pt-3">
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("stage.smartClipPrefTitle")}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 11,
+                            color: "var(--text-muted)",
+                            marginTop: 2,
+                            lineHeight: 1.45,
+                          }}
+                        >
+                          {t("stage.smartClipPrefDesc")}
+                        </div>
+                      </div>
+                      <Switch
+                        checked={stagePrefs.smartClipboardEnabled ?? true}
+                        onCheckedChange={(checked) =>
+                          updateStagePrefs({ smartClipboardEnabled: checked })
+                        }
+                      />
+                    </label>
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("kuku.globalDataSaverTitle")}
+                          </span>
+                          {globalDataSaver && (
+                            <Badge variant="secondary" style={{ fontSize: 10, padding: "1px 5px" }}>
+                              {t("stage.dataSaverIdleZeroBadge")}
+                            </Badge>
+                          )}
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 11,
+                            color: "var(--text-muted)",
+                            marginTop: 2,
+                            lineHeight: 1.45,
+                          }}
+                        >
+                          {globalDataSaver
+                            ? t("kuku.globalDataSaverDescOn")
+                            : t("kuku.globalDataSaverDescOff")}
+                        </div>
+                      </div>
+                      <Switch
+                        aria-label={t("kuku.globalDataSaverTitle")}
+                        checked={globalDataSaver}
+                        onCheckedChange={handleToggleGlobalDataSaver}
+                      />
+                    </label>
+                  </div>
                 </Card>
 
-
+              {Boolean(pluginSnapshot.plugins["kuku.expert-tuning"]?.enabled) && (
               <Card
                 id="sec-display-clipboard-audio"
                 data-settings-anchor="sec-display-clipboard-audio"
@@ -11370,7 +11658,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
 
               </Card>
+              )}
 
+            {Boolean(pluginSnapshot.plugins["kuku.labs-gfx"]?.enabled) && (
             <Card
               id="sec-general-labs"
               data-settings-anchor="sec-general-labs"
@@ -11584,8 +11874,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 </div>
               )}
             </Card>
+            )}
 
 
+              {Boolean(pluginSnapshot.plugins["kuku.expert-tuning"]?.enabled) && (
               <Card
                 id="sec-general-data-saver"
                 data-settings-anchor="sec-general-data-saver"
@@ -11634,7 +11926,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   />
                 </label>
               </Card>
+              )}
 
+              {Boolean(pluginSnapshot.plugins["kuku.expert-tuning"]?.enabled) && (
               <Card
                 id="sec-display-codec"
                 data-settings-anchor="sec-display-codec"
@@ -11695,8 +11989,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   </div>
                 </div>
               </Card>
+              )}
 
-              {(() => {
+              {Boolean(pluginSnapshot.plugins["kuku.expert-tuning"]?.enabled) && (() => {
                 const hasActiveLocalOverride =
                   localNetOverride.lan_auto_bitrate_kbps != null ||
                   localNetOverride.wan_p2p_auto_bitrate_kbps != null ||
@@ -11900,6 +12195,121 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               })()}
 
 
+              <SettingsDisclosure
+                id="sec-net-connection"
+                icon={Network}
+                title={t("plugins.coreNetConnectionCardTitle")}
+                hint={
+                  privateCloud?.enabled
+                    ? t("me.privateNetOn")
+                    : selfHostedNodes.length > 0
+                      ? t("me.relayCount", { count: selfHostedNodes.length })
+                      : t("me.officialNet")
+                }
+                open={Boolean(disclosureOpenMap["sec-net-connection"])}
+                onOpenChange={(next) => setDisclosureOpen("sec-net-connection", next)}
+                flashing={!isMobile && flashingAnchor === "sec-net-connection"}
+              >
+                <div className="flex flex-col gap-3 px-5 pb-4 text-xs text-muted-foreground">
+                  <p className="leading-relaxed">{t("plugins.coreNetConnectionHint")}</p>
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setActiveMenu("private_net")}
+                    >
+                      {t("plugins.openAdvancedNetworkBtn")}
+                    </Button>
+                    {props.onOpenPlugins && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={props.onOpenPlugins}
+                      >
+                        {isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle")}
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              </SettingsDisclosure>
+
+            </>
+          )}
+
+          {/* ================= 5. DYNAMIC EXTENSIONS (ONLY when plugins enabled) ================= */}
+          {activeMenu === "extensions" && hasEnabledPlugins && (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
+                <div>
+                  <h2 className="text-base font-semibold">{t("plugins.coreTabExtensions")}</h2>
+                  <p className="text-xs text-muted-foreground">
+                    {t("plugins.extensionsTabDesc", { count: enabledPlugins.length })}
+                  </p>
+                </div>
+                {props.onOpenPlugins && (
+                  <Button type="button" variant="outline" size="sm" onClick={props.onOpenPlugins}>
+                    <Puzzle className="mr-1.5 size-3.5" />
+                    {isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle")}
+                  </Button>
+                )}
+              </div>
+              {enabledPlugins.map((plugin) => (
+                <Card
+                  key={plugin.id}
+                  id={`sec-ext-${plugin.id}`}
+                  data-settings-anchor={`sec-ext-${plugin.id}`}
+                  data-flash={flashingAnchor === `sec-ext-${plugin.id}` ? "true" : undefined}
+                  className="flex flex-col gap-3 p-5 shadow-none"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <h3 className="text-sm font-semibold">{t(plugin.titleKey)}</h3>
+                        <Badge variant="outline" className="text-[10px] font-normal">
+                          v{plugin.version}
+                        </Badge>
+                      </div>
+                      <p className="mt-0.5 text-xs text-muted-foreground">{t(plugin.descKey)}</p>
+                    </div>
+                  </div>
+                  <PluginSlotErrorBoundary pluginId={plugin.id}>
+                    <PluginSettingsSchemaForm plugin={plugin} t={t} />
+                    {plugin.hasRichSettingsPanel && (
+                      <Suspense
+                        fallback={
+                          <div className="text-xs text-muted-foreground">
+                            {t("plugins.loadingPanel")}
+                          </div>
+                        }
+                      >
+                        <LazyOfficialPluginRichPanel
+                          pluginId={plugin.id}
+                          t={t}
+                          context={{
+                            agentHostStatus,
+                            cloudNodes,
+                            hosts,
+                            selfDeviceId: account?.device_id ?? null,
+                            hostTotpStatus,
+                            hasStaticPin: Boolean(
+                              agentHostStatus?.has_static_pin ||
+                                agentHostStatus?.has_custom_password
+                            ),
+                            onRefreshAgentStatus,
+                            onRefreshHostTotp: refreshHostTotpStatus,
+                            onShowToast,
+                            onUpdateTerminalAndMcpOptions: props.onUpdateTerminalAndMcpOptions,
+                            onUpdatePortMappingOptions: props.onUpdatePortMappingOptions,
+                            onOpenLegacyFullSettings: () => setActiveMenu("private_net"),
+                          }}
+                        />
+                      </Suspense>
+                    )}
+                  </PluginSlotErrorBoundary>
+                </Card>
+              ))}
             </>
           )}
 
@@ -12715,7 +13125,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           {/* ================= 5. ABOUT, CHANGELOG & USER FEEDBACK ================= */}
           {activeMenu === "about" && (
             <>
-              {cloudEnabled && (
+              {cloudEnabled && !isStoreChannel && (
                 <div
                   id="sec-about-update"
                   data-settings-anchor="sec-about-update"

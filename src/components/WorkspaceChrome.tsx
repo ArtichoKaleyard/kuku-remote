@@ -2,7 +2,7 @@ import { useId, type ReactNode } from "react";
 import {
   ArrowRight, ChevronDown, ChevronRight, ChevronsUpDown, CircleHelp,
   CircleUserRound, Files, House, Info, LayoutGrid, Lock, LogOut, Monitor, MonitorCog,
-  MonitorUp, Moon, PanelLeftClose, PanelLeftOpen, Pencil, Plus, RefreshCw, Settings2, ShieldCheck, Sun,
+  MonitorUp, Moon, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Puzzle, RefreshCw, Settings2, ShieldCheck, Sun,
   Wrench, LoaderCircle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -20,6 +20,11 @@ import type { DesktopSplitHomeProps } from "./DesktopSplitHome";
 import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
 import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import { isWebControllerRuntime } from "../api/remote";
+import {
+  isStorePluginChannel,
+  usePluginEnabled,
+  usePluginsSnapshot,
+} from "../plugins/pluginRegistry";
 
 type T = DesktopSplitHomeProps["t"];
 export type WorkPane = "device" | "manager" | "assist" | "toolbox";
@@ -42,6 +47,13 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, onJumpToReceive
   const cloudEnabled = CLOUD_COMPILED_IN && (model.cloudEnabled ?? true);
   const signedIn = Boolean((cloudEnabled && account?.signed_in) || privateCloud?.enabled);
   const temporary = cloudEnabled && account?.signed_in && account.trust_mode === "temporary";
+  const fileToolsEnabled = usePluginEnabled("kuku.file-tools");
+  const screenWallEnabled = usePluginEnabled("kuku.screen-wall");
+  const pluginSnap = usePluginsSnapshot();
+  const enabledPluginCount = Object.values(pluginSnap.plugins).filter(
+    (s) => s.installed && s.enabled && !s.quarantined
+  ).length;
+  const isStoreChannel = isStorePluginChannel();
   const current = activeSection === "devices" ? pane :
     activeSection === "apps" ? "transfer" :
     // The terminal belongs to a device: its sidebar device cell is highlighted instead of a rail link.
@@ -50,9 +62,10 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, onJumpToReceive
     ["device", House, t("bento.navHome")],
     ["assist", MonitorUp, t("bento.navRemoteConnect")],
     ["manager", MonitorCog, t("bento.navDeviceMgr")],
-    ["transfer", Files, t("proHome.toolbarTransfer")],
-    ["wall", LayoutGrid, t("proHome.toolbarWall")],
+    ...(fileToolsEnabled ? ([["transfer", Files, t("proHome.toolbarTransfer")]] as const) : []),
+    ...(screenWallEnabled ? ([["wall", LayoutGrid, t("proHome.toolbarWall")]] as const) : []),
     ["toolbox", Wrench, t("bento.navToolbox")],
+    ["plugins", Puzzle, isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle")],
   ] as const;
   const identity = <>
     {signedIn ? <UserAvatar avatar={resolveEffectiveAvatar(account, localAvatar)}
@@ -74,11 +87,16 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, onJumpToReceive
           <Button type="button" key={id} variant="ghost" data-page={id}
             className="ku-nav-action" aria-current={current === id ? "page" : undefined}
             onClick={() => {
-              if (id === "wall" || id === "transfer") onChangeSection(activeSection === id ? "devices" : id);
-              else { onChangeSection("devices"); setPane(id); }
+              if (id === "wall" || id === "transfer" || id === "plugins") {
+                onChangeSection(activeSection === id ? "devices" : id);
+              } else {
+                onChangeSection("devices");
+                setPane(id);
+              }
             }}>
             <Icon className="size-[17px]" /><span className="min-w-0 flex-1 truncate text-left">{label}</span>
             {id === "wall" && model.wallCount > 0 && <Badge variant="secondary" className="ml-auto shrink-0">{model.wallCount}</Badge>}
+            {id === "plugins" && enabledPluginCount > 0 && <Badge variant="secondary" className="ml-auto shrink-0">{enabledPluginCount}</Badge>}
           </Button>
         )}
       </nav>
@@ -172,10 +190,12 @@ export function WorkspaceHeader({ model, pane, showAdd, showRefresh, railCollaps
   const { t, activeSection, onOpenFeedback, theme,
     onToggleTheme, onOpenAddModal, onRefreshSync, scanning } = model;
   const cloudEnabled = CLOUD_COMPILED_IN && (model.cloudEnabled ?? true);
+  const isStoreChannel = isStorePluginChannel();
   const title = { devices: {device:t("bento.navHome"),manager:t("bento.navDeviceMgr"),
     assist:t("bento.navRemoteConnect"),toolbox:t("bento.navToolbox")}[pane],
     assist:t("bento.navRemoteConnect"), wall:t("proHome.toolbarWall"), stage:t("bento.navRemoteConnect"),
-    transfer:t("proHome.toolbarTransfer"), apps:t("proHome.toolbarTransfer"), settings:t("desk.settings"), terminal:t("desk.terminal"),
+    transfer:t("proHome.toolbarTransfer"), apps:t("proHome.toolbarTransfer"), settings:t("desk.settings"),
+    plugins:isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle"), terminal:t("desk.terminal"),
   }[activeSection];
   return <header className="ku-topbar" data-tauri-drag-region>
     {onToggleRail && (

@@ -1,0 +1,120 @@
+export type BundleProfileMode = "minimal" | "store" | "offline-full";
+
+export type PluginSlotId =
+  | "settings.section"
+  | "stage.toolbar"
+  | "stage.overlay"
+  | "stage.sidebar"
+  | "device.action"
+  | "nav.workspace";
+
+export type PluginTrustTier = "official" | "verified" | "local_dev";
+export type PluginRuntimeTier = 1 | 2 | 3;
+export type PluginTopology = "controller_only" | "host_only" | "dual_peer";
+export type PluginCategory = "ops" | "display" | "input" | "security";
+export type PluginSettingScope = "controller" | "host" | "shared";
+export type PluginSettingFieldType =
+  | "boolean"
+  | "select"
+  | "number"
+  | "string"
+  | "hotkey"
+  | "secret";
+
+export interface PluginSettingOptionDescriptor {
+  value: string;
+  labelKey: string;
+}
+
+export interface PluginSettingFieldDescriptor {
+  key: string;
+  type: PluginSettingFieldType;
+  scope: PluginSettingScope;
+  defaultValue: boolean | number | string;
+  min?: number;
+  max?: number;
+  step?: number;
+  options?: readonly PluginSettingOptionDescriptor[];
+  labelKey: string;
+  descKey?: string;
+}
+
+export type OfficialPluginId =
+  | "kuku.terminal"
+  | "kuku.port-mapping"
+  | "kuku.mcp-gateway"
+  | "kuku.screen-wall"
+  | "kuku.file-tools"
+  | "kuku.touch-keymap"
+  | "kuku.gamepad-vigem"
+  | "kuku.virtual-display"
+  | "kuku.mic-uplink"
+  | "kuku.power-control"
+  | "kuku.piv-security"
+  | "kuku.labs-gfx"
+  | "kuku.expert-tuning";
+
+export interface OfficialPluginDescriptor {
+  id: OfficialPluginId;
+  version: string;
+  trustTier: PluginTrustTier;
+  runtimeTier: PluginRuntimeTier;
+  topology: PluginTopology;
+  category: PluginCategory;
+  titleKey: string;
+  descKey: string;
+  keywordsKey: string;
+  keywords: string;
+  supportsWeb: boolean;
+  supportsMobile: boolean;
+  supportsDesktop: boolean;
+  storeBundled: boolean;
+  hasRichSettingsPanel: boolean;
+  slots: readonly PluginSlotId[];
+  permissions: readonly string[];
+  settingsSchema: readonly PluginSettingFieldDescriptor[];
+}
+
+export interface PluginRuntimeState {
+  installed: boolean;
+  enabled: boolean;
+  version: string;
+  source: "bundled" | "market";
+  faultCount: number;
+  firstFaultAtMs: number;
+  quarantined: boolean;
+  lastError: string | null;
+}
+
+export interface PluginsStateDocument {
+  schemaVersion: 1;
+  profile: BundleProfileMode;
+  plugins: Record<string, PluginRuntimeState>;
+  migrationDismissed: boolean;
+}
+
+export interface PluginPlatformContext {
+  isWebRuntime: boolean;
+  isNativeMobilePlatform: boolean;
+  bundleProfile?: BundleProfileMode;
+  isStoreChannel?: boolean;
+}
+
+export interface LegacyMigrationSignals {
+  hasCustomShortcutsOrBossKey?: boolean;
+  hasPortMappingRules?: boolean;
+  hasMcpGatewayEnabled?: boolean;
+  hasScreenWallPins?: boolean;
+  hasPowerWolOrWebhook?: boolean;
+  hasCustomTouchKeymapPlans?: boolean;
+  hasHostTotpOrExpertPrefs?: boolean;
+  hasClipboardFileSyncOrFsScope?: boolean;
+  hasVirtualDisplayActive?: boolean;
+  hasHybridGfxActive?: boolean;
+}
+
+export interface PluginKeyValueStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}

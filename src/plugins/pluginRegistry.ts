@@ -1,0 +1,589 @@
+import { useSyncExternalStore } from "react";
+import {
+  getOfficialPluginDescriptor,
+  OFFICIAL_PLUGIN_CATALOG,
+} from "./officialCatalog.ts";
+import type {
+  BundleProfileMode,
+  LegacyMigrationSignals,
+  OfficialPluginDescriptor,
+  OfficialPluginId,
+  PluginKeyValueStorage,
+  PluginPlatformContext,
+  PluginRuntimeState,
+  PluginsStateDocument,
+} from "./pluginTypes.ts";
+
+export const PLUGINS_STATE_STORAGE_KEY = "kuku_plugins_state_v1";
+export const PLUGIN_CONFIG_STORAGE_PREFIX = "kuku_plugin_cfg_v1:";
+export const PLUGIN_SECRET_STORAGE_PREFIX = "kuku_plugin_secret_v1:";
+export const PLUGIN_QUARANTINE_WINDOW_MS = 5 * 60 * 1000;
+export const PLUGIN_QUARANTINE_STRIKE_LIMIT = 2;
+
+export function getRuntimeBundleProfile(): BundleProfileMode {
+  if (typeof __KUKU_BUNDLE_PROFILE__ !== "undefined") {
+    if (
+      __KUKU_BUNDLE_PROFILE__ === "store" ||
+      __KUKU_BUNDLE_PROFILE__ === "offline-full"
+    ) {
+      return __KUKU_BUNDLE_PROFILE__;
+    }
+  }
+  return "minimal";
+}
+
+export function isStorePluginChannel(): boolean {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined") {
+    return Boolean(__KUKU_STORE_CHANNEL__);
+  }
+  return getRuntimeBundleProfile() === "store";
+}
+
+function isBundledInProfile(
+  plugin: OfficialPluginDescriptor,
+  profile: BundleProfileMode
+): boolean {
+  if (profile === "offline-full") return true;
+  if (profile === "store") return plugin.storeBundled;
+  return false;
+}
+
+function createInitialPluginState(
+  plugin: OfficialPluginDescriptor,
+  profile: BundleProfileMode
+): PluginRuntimeState {
+  const bundled = isBundledInProfile(plugin, profile);
+  return {
+    installed: bundled,
+    enabled: false,
+    version: plugin.version,
+    source: bundled ? "bundled" : "market",
+    faultCount: 0,
+    firstFaultAtMs: 0,
+    quarantined: false,
+    lastError: null,
+  };
+}
+
+function buildDefaultStateDocument(
+  profile: BundleProfileMode
+): PluginsStateDocument {
+  const plugins: Record<string, PluginRuntimeState> = {};
+  for (const desc of OFFICIAL_PLUGIN_CATALOG) {
+    plugins[desc.id] = createInitialPluginState(desc, profile);
+  }
+  return {
+    schemaVersion: 1,
+    profile,
+    plugins,
+    migrationDismissed: false,
+  };
+}
+
+function createMemoryStorage(): PluginKeyValueStorage {
+  const map = new Map<string, string>();
+  return {
+    getItem: (key) => map.get(key) ?? null,
+    setItem: (key, value) => {
+      map.set(key, value);
+    },
+    removeItem: (key) => {
+      map.delete(key);
+    },
+  };
+}
+
+function getBrowserStorage(): PluginKeyValueStorage {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {
+    // Ignore storage access errors in restricted contexts.
+  }
+  return createMemoryStorage();
+}
+
+function sanitizeRuntimeState(
+  raw: unknown,
+  desc: OfficialPluginDescriptor,
+  profile: BundleProfileMode
+): PluginRuntimeState {
+  const base = createInitialPluginState(desc, profile);
+  if (!raw || typeof raw !== "object") return base;
+  const obj = raw as Record<string, unknown>;
+  const bundled = isBundledInProfile(desc, profile);
+  const installed = bundled ? true : Boolean(obj.installed);
+  const quarantined = Boolean(obj.quarantined);
+  const enabled = installed && !quarantined ? Boolean(obj.enabled) : false;
+  return {
+    installed,
+    enabled,
+    version:
+      typeof obj.version === "string" && obj.version.trim()
+        ? obj.version.trim()
+        : desc.version,
+    source: bundled ? "bundled" : obj.source === "bundled" ? "bundled" : "market",
+    faultCount:
+      typeof obj.faultCount === "number" && Number.isFinite(obj.faultCount)
+        ? Math.max(0, Math.floor(obj.faultCount))
+        : 0,
+    firstFaultAtMs:
+      typeof obj.firstFaultAtMs === "number" && Number.isFinite(obj.firstFaultAtMs)
+        ? Math.max(0, Math.floor(obj.firstFaultAtMs))
+        : 0,
+    quarantined,
+    lastError: typeof obj.lastError === "string" ? obj.lastError : null,
+  };
+}
+
+function sanitizeConfigValue(
+  desc: OfficialPluginDescriptor,
+  rawPlain: Record<string, unknown>,
+  rawSecrets: Record<string, unknown>
+): Record<string, boolean | number | string> {
+  const out: Record<string, boolean | number | string> = {};
+  for (const field of desc.settingsSchema) {
+    const src = field.type === "secret" ? rawSecrets : rawPlain;
+    const candidate = src[field.key];
+    if (field.type === "boolean") {
+      out[field.key] =
+        typeof candidate === "boolean" ? candidate : Boolean(field.defaultValue);
+    } else if (field.type === "number") {
+      let num =
+        typeof candidate === "number" && Number.isFinite(candidate)
+          ? candidate
+          : Number(field.defaultValue);
+      if (typeof field.min === "number") num = Math.max(field.min, num);
+      if (typeof field.max === "number") num = Math.min(field.max, num);
+      out[field.key] = num;
+    } else if (field.type === "select") {
+      const allowed = new Set((field.options ?? []).map((o) => o.value));
+      out[field.key] =
+        typeof candidate === "string" && allowed.has(candidate)
+          ? candidate
+          : String(field.defaultValue);
+    } else {
+      out[field.key] =
+        typeof candidate === "string" ? candidate : String(field.defaultValue);
+    }
+  }
+  return out;
+}
+
+export function isPluginEligibleForPlatform(
+  desc: OfficialPluginDescriptor,
+  ctx: PluginPlatformContext
+): boolean {
+  const profile = ctx.bundleProfile ?? getRuntimeBundleProfile();
+  const isStore = ctx.isStoreChannel ?? profile === "store";
+  if (isStore && !desc.storeBundled) return false;
+  if (ctx.isWebRuntime && !desc.supportsWeb) return false;
+  if (ctx.isNativeMobilePlatform && !desc.supportsMobile) return false;
+  if (!ctx.isWebRuntime && !ctx.isNativeMobilePlatform && !desc.supportsDesktop) {
+    return false;
+  }
+  return true;
+}
+
+export function detectLegacyPluginMigrations(
+  signals: LegacyMigrationSignals,
+  state: PluginsStateDocument,
+  ctx: PluginPlatformContext
+): OfficialPluginId[] {
+  if (state.migrationDismissed) return [];
+  const candidates: OfficialPluginId[] = [];
+  const pushIfNeeded = (id: OfficialPluginId, cond: boolean | undefined) => {
+    if (!cond) return;
+    const desc = getOfficialPluginDescriptor(id);
+    if (!desc || !isPluginEligibleForPlatform(desc, ctx)) return;
+    const rt = state.plugins[id];
+    if (rt?.enabled || rt?.quarantined) return;
+    if (!candidates.includes(id)) candidates.push(id);
+  };
+
+  pushIfNeeded("kuku.port-mapping", signals.hasPortMappingRules);
+  pushIfNeeded("kuku.mcp-gateway", signals.hasMcpGatewayEnabled);
+  pushIfNeeded("kuku.screen-wall", signals.hasScreenWallPins);
+  pushIfNeeded("kuku.power-control", signals.hasPowerWolOrWebhook);
+  pushIfNeeded("kuku.touch-keymap", signals.hasCustomTouchKeymapPlans);
+  pushIfNeeded("kuku.file-tools", signals.hasClipboardFileSyncOrFsScope);
+  pushIfNeeded("kuku.virtual-display", signals.hasVirtualDisplayActive);
+  pushIfNeeded("kuku.labs-gfx", signals.hasHybridGfxActive);
+  pushIfNeeded(
+    "kuku.expert-tuning",
+    Boolean(signals.hasCustomShortcutsOrBossKey || signals.hasHostTotpOrExpertPrefs)
+  );
+  return candidates;
+}
+
+export interface PluginRegistryStore {
+  getProfile(): BundleProfileMode;
+  getState(): PluginsStateDocument;
+  subscribe(listener: () => void): () => void;
+  getPluginState(id: string): PluginRuntimeState | null;
+  isPluginEnabled(id: string): boolean;
+  getVisibleCatalog(ctx: PluginPlatformContext): OfficialPluginDescriptor[];
+  getEnabledPlugins(ctx: PluginPlatformContext): OfficialPluginDescriptor[];
+  enablePlugin(id: OfficialPluginId): boolean;
+  disablePlugin(id: OfficialPluginId): boolean;
+  uninstallPlugin(id: OfficialPluginId, opts?: { purgeConfig?: boolean }): boolean;
+  recordPluginFault(id: string, message: string, nowMs?: number): PluginRuntimeState | null;
+  clearPluginQuarantine(id: string): boolean;
+  restoreDetectedPlugins(ids: readonly OfficialPluginId[]): void;
+  dismissMigrationPrompt(): void;
+  getPluginConfig(id: string): Record<string, boolean | number | string>;
+  readRawPlainConfig(id: string): Record<string, unknown>;
+  readRawSecretConfig(id: string): Record<string, unknown>;
+  updatePluginConfig(
+    id: string,
+    patch: Record<string, unknown>
+  ): Record<string, boolean | number | string>;
+  resetPluginConfig(id: string): Record<string, boolean | number | string>;
+}
+
+export function createPluginRegistryStore(
+  storage: PluginKeyValueStorage = createMemoryStorage(),
+  options?: { profile?: BundleProfileMode }
+): PluginRegistryStore {
+  const profile: BundleProfileMode = options?.profile ?? "minimal";
+  const listeners = new Set<() => void>();
+
+  const loadState = (): PluginsStateDocument => {
+    const fallback = buildDefaultStateDocument(profile);
+    try {
+      const raw = storage.getItem(PLUGINS_STATE_STORAGE_KEY);
+      if (!raw) return fallback;
+      const parsed = JSON.parse(raw) as Partial<PluginsStateDocument>;
+      const plugins: Record<string, PluginRuntimeState> = {};
+      for (const desc of OFFICIAL_PLUGIN_CATALOG) {
+        plugins[desc.id] = sanitizeRuntimeState(
+          parsed.plugins?.[desc.id],
+          desc,
+          profile
+        );
+      }
+      return {
+        schemaVersion: 1,
+        profile,
+        plugins,
+        migrationDismissed: Boolean(parsed.migrationDismissed),
+      };
+    } catch {
+      return fallback;
+    }
+  };
+
+  let snapshot: PluginsStateDocument = loadState();
+
+  const persistState = (next: PluginsStateDocument) => {
+    snapshot = next;
+    try {
+      storage.setItem(PLUGINS_STATE_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore quota failures in restricted sandboxes.
+    }
+    for (const listener of listeners) {
+      listener();
+    }
+  };
+
+  const readJsonObject = (key: string): Record<string, unknown> => {
+    try {
+      const raw = storage.getItem(key);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as unknown;
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : {};
+    } catch {
+      return {};
+    }
+  };
+
+  const writeJsonObject = (key: string, value: Record<string, unknown>) => {
+    try {
+      if (Object.keys(value).length === 0) {
+        storage.removeItem(key);
+      } else {
+        storage.setItem(key, JSON.stringify(value));
+      }
+    } catch {
+      // Ignore storage write errors.
+    }
+  };
+
+  const notifyOnly = () => {
+    for (const listener of listeners) {
+      listener();
+    }
+  };
+
+  return {
+    getProfile: () => profile,
+    getState: () => snapshot,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getPluginState: (id) => snapshot.plugins[id] ?? null,
+    isPluginEnabled: (id) => {
+      const st = snapshot.plugins[id];
+      return Boolean(st && st.installed && st.enabled && !st.quarantined);
+    },
+    getVisibleCatalog: (ctx) =>
+      OFFICIAL_PLUGIN_CATALOG.filter((desc) =>
+        isPluginEligibleForPlatform(desc, {
+          ...ctx,
+          bundleProfile: ctx.bundleProfile ?? profile,
+        })
+      ),
+    getEnabledPlugins: (ctx) =>
+      OFFICIAL_PLUGIN_CATALOG.filter((desc) => {
+        if (
+          !isPluginEligibleForPlatform(desc, {
+            ...ctx,
+            bundleProfile: ctx.bundleProfile ?? profile,
+          })
+        ) {
+          return false;
+        }
+        const st = snapshot.plugins[desc.id];
+        return Boolean(st && st.installed && st.enabled && !st.quarantined);
+      }),
+    enablePlugin: (id) => {
+      const desc = getOfficialPluginDescriptor(id);
+      if (!desc) return false;
+      const cur = snapshot.plugins[id] ?? createInitialPluginState(desc, profile);
+      if (cur.quarantined) return false;
+      if (profile === "store" && !desc.storeBundled) return false;
+      persistState({
+        ...snapshot,
+        plugins: {
+          ...snapshot.plugins,
+          [id]: {
+            ...cur,
+            installed: true,
+            enabled: true,
+            source: isBundledInProfile(desc, profile) ? "bundled" : "market",
+            lastError: null,
+          },
+        },
+      });
+      return true;
+    },
+    disablePlugin: (id) => {
+      const desc = getOfficialPluginDescriptor(id);
+      if (!desc) return false;
+      const cur = snapshot.plugins[id] ?? createInitialPluginState(desc, profile);
+      persistState({
+        ...snapshot,
+        plugins: {
+          ...snapshot.plugins,
+          [id]: {
+            ...cur,
+            enabled: false,
+          },
+        },
+      });
+      return true;
+    },
+    uninstallPlugin: (id, opts) => {
+      const desc = getOfficialPluginDescriptor(id);
+      if (!desc) return false;
+      const cur = snapshot.plugins[id] ?? createInitialPluginState(desc, profile);
+      const bundled = isBundledInProfile(desc, profile);
+      if (opts?.purgeConfig) {
+        storage.removeItem(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`);
+        storage.removeItem(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`);
+      }
+      persistState({
+        ...snapshot,
+        plugins: {
+          ...snapshot.plugins,
+          [id]: {
+            ...cur,
+            installed: bundled,
+            enabled: false,
+            faultCount: 0,
+            firstFaultAtMs: 0,
+            quarantined: false,
+            lastError: null,
+          },
+        },
+      });
+      return true;
+    },
+    recordPluginFault: (id, message, nowMs = Date.now()) => {
+      const desc = getOfficialPluginDescriptor(id);
+      if (!desc) return null;
+      const cur = snapshot.plugins[id] ?? createInitialPluginState(desc, profile);
+      const withinWindow =
+        cur.firstFaultAtMs > 0 &&
+        nowMs - cur.firstFaultAtMs <= PLUGIN_QUARANTINE_WINDOW_MS;
+      const nextCount = withinWindow ? cur.faultCount + 1 : 1;
+      const nextFirst = withinWindow ? cur.firstFaultAtMs : nowMs;
+      const shouldQuarantine = nextCount >= PLUGIN_QUARANTINE_STRIKE_LIMIT;
+      const nextEntry: PluginRuntimeState = {
+        ...cur,
+        faultCount: nextCount,
+        firstFaultAtMs: nextFirst,
+        quarantined: shouldQuarantine || cur.quarantined,
+        enabled: shouldQuarantine ? false : cur.enabled,
+        lastError: message.slice(0, 400),
+      };
+      persistState({
+        ...snapshot,
+        plugins: {
+          ...snapshot.plugins,
+          [id]: nextEntry,
+        },
+      });
+      return nextEntry;
+    },
+    clearPluginQuarantine: (id) => {
+      const desc = getOfficialPluginDescriptor(id);
+      if (!desc) return false;
+      const cur = snapshot.plugins[id];
+      if (!cur) return false;
+      persistState({
+        ...snapshot,
+        plugins: {
+          ...snapshot.plugins,
+          [id]: {
+            ...cur,
+            faultCount: 0,
+            firstFaultAtMs: 0,
+            quarantined: false,
+            lastError: null,
+          },
+        },
+      });
+      return true;
+    },
+    restoreDetectedPlugins: (ids) => {
+      const nextPlugins = { ...snapshot.plugins };
+      let changed = false;
+      for (const id of ids) {
+        const desc = getOfficialPluginDescriptor(id);
+        if (!desc) continue;
+        if (profile === "store" && !desc.storeBundled) continue;
+        const cur = nextPlugins[id] ?? createInitialPluginState(desc, profile);
+        if (cur.quarantined) continue;
+        nextPlugins[id] = {
+          ...cur,
+          installed: true,
+          enabled: true,
+          source: isBundledInProfile(desc, profile) ? "bundled" : "market",
+          lastError: null,
+        };
+        changed = true;
+      }
+      if (changed || !snapshot.migrationDismissed) {
+        persistState({
+          ...snapshot,
+          plugins: nextPlugins,
+          migrationDismissed: true,
+        });
+      }
+    },
+    dismissMigrationPrompt: () => {
+      if (snapshot.migrationDismissed) return;
+      persistState({
+        ...snapshot,
+        migrationDismissed: true,
+      });
+    },
+    getPluginConfig: (id) => {
+      const desc = getOfficialPluginDescriptor(id);
+      if (!desc) return {};
+      return sanitizeConfigValue(
+        desc,
+        readJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`),
+        readJsonObject(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`)
+      );
+    },
+    readRawPlainConfig: (id) => readJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`),
+    readRawSecretConfig: (id) => readJsonObject(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`),
+    updatePluginConfig: (id, patch) => {
+      const desc = getOfficialPluginDescriptor(id);
+      if (!desc) return {};
+      const curPlain = readJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`);
+      const curSecret = readJsonObject(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`);
+      const fieldMap = new Map(desc.settingsSchema.map((f) => [f.key, f]));
+      for (const [k, v] of Object.entries(patch)) {
+        const field = fieldMap.get(k);
+        if (!field) continue;
+        if (field.type === "secret") {
+          if (typeof v === "string" && v.length > 0) {
+            curSecret[k] = v;
+          } else {
+            delete curSecret[k];
+          }
+        } else {
+          curPlain[k] = v;
+        }
+      }
+      const clean = sanitizeConfigValue(desc, curPlain, curSecret);
+      const nextPlain: Record<string, unknown> = {};
+      const nextSecret: Record<string, unknown> = {};
+      for (const field of desc.settingsSchema) {
+        if (field.type === "secret") {
+          const val = clean[field.key];
+          if (typeof val === "string" && val.length > 0) {
+            nextSecret[field.key] = val;
+          }
+        } else {
+          nextPlain[field.key] = clean[field.key];
+        }
+      }
+      writeJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`, nextPlain);
+      writeJsonObject(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`, nextSecret);
+      notifyOnly();
+      return clean;
+    },
+    resetPluginConfig: (id) => {
+      const desc = getOfficialPluginDescriptor(id);
+      if (!desc) return {};
+      storage.removeItem(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`);
+      storage.removeItem(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`);
+      notifyOnly();
+      return sanitizeConfigValue(desc, {}, {});
+    },
+  };
+}
+
+export const pluginRegistry: PluginRegistryStore = createPluginRegistryStore(
+  getBrowserStorage(),
+  { profile: getRuntimeBundleProfile() }
+);
+
+export function usePluginsSnapshot(): PluginsStateDocument {
+  return useSyncExternalStore(
+    pluginRegistry.subscribe,
+    pluginRegistry.getState,
+    pluginRegistry.getState
+  );
+}
+
+export function usePluginEnabled(id: OfficialPluginId): boolean {
+  const snap = usePluginsSnapshot();
+  const st = snap.plugins[id];
+  return Boolean(st && st.installed && st.enabled && !st.quarantined);
+}
+
+export function useEnabledPlugins(
+  ctx: PluginPlatformContext
+): OfficialPluginDescriptor[] {
+  usePluginsSnapshot();
+  return pluginRegistry.getEnabledPlugins(ctx);
+}
+
+export function usePluginConfig(
+  id: OfficialPluginId
+): Record<string, boolean | number | string> {
+  usePluginsSnapshot();
+  return pluginRegistry.getPluginConfig(id);
+}

@@ -2448,6 +2448,8 @@ export function WorkbenchDeviceManagerView({
   );
 }
 
+import { isStorePluginChannel, usePluginEnabled } from "../plugins/pluginRegistry";
+
 export function WorkbenchToolboxView({
   t,
   selectedItem,
@@ -2458,6 +2460,7 @@ export function WorkbenchToolboxView({
   onOpenSecondDisplay,
   onInstallApk,
   onOpenSettings,
+  onOpenPlugins,
   onOpenPortMapping,
   portMappingTotalActiveCount = 0,
 }: {
@@ -2470,6 +2473,7 @@ export function WorkbenchToolboxView({
   onOpenSecondDisplay: () => void;
   onInstallApk: () => void;
   onOpenSettings: () => void;
+  onOpenPlugins?: () => void;
   onOpenPortMapping?: (
     deviceId?: string,
     options?: { autoConnectIfOnline?: boolean }
@@ -2477,6 +2481,12 @@ export function WorkbenchToolboxView({
   portMappingTotalActiveCount?: number;
   portMappingActiveCountByDevice?: Record<string, number>;
 }) {
+  const fileToolsEnabled = usePluginEnabled("kuku.file-tools");
+  const terminalEnabled = usePluginEnabled("kuku.terminal");
+  const screenWallEnabled = usePluginEnabled("kuku.screen-wall");
+  const virtualDisplayEnabled = usePluginEnabled("kuku.virtual-display");
+  const portMappingEnabled = usePluginEnabled("kuku.port-mapping");
+  const isStoreChannel = isStorePluginChannel();
   const apkReady = selectedItem?.kind === "connected"
     && (selectedItem.platformKind === "android" || selectedItem.platformKind === "vm");
   const groups = [
@@ -2484,23 +2494,39 @@ export function WorkbenchToolboxView({
       label: t("desk.deviceTools"),
       target: selectedItem?.displayTitle,
       tools: [
-        { id: "transfer", title: t("proHome.toolFileTransfer"), desc: t("desk.sendFile"),
-          icon: FolderOpen, onClick: onOpenTransfer, disabled: false },
-        { id: "terminal", title: t("terminal.toolRemoteTerminal"),
-          desc: selectedItem?.online ? t("desk.terminalIntro") : t("desk.needOnline"),
-          icon: SquareTerminal, onClick: onOpenTerminal, disabled: !selectedItem?.online },
-        { id: "apk", title: t("proHome.toolInstallApk"), desc: apkReady ? t("desk.apkIntro") : t("desk.apkSupport"),
-          icon: PackagePlus, onClick: onInstallApk, disabled: !apkReady },
+        ...(fileToolsEnabled
+          ? [
+              { id: "transfer", title: t("proHome.toolFileTransfer"), desc: t("desk.sendFile"),
+                icon: FolderOpen, onClick: onOpenTransfer, disabled: false },
+              { id: "apk", title: t("proHome.toolInstallApk"), desc: apkReady ? t("desk.apkIntro") : t("desk.apkSupport"),
+                icon: PackagePlus, onClick: onInstallApk, disabled: !apkReady },
+            ]
+          : []),
+        ...(terminalEnabled
+          ? [
+              { id: "terminal", title: t("terminal.toolRemoteTerminal"),
+                desc: selectedItem?.online ? t("desk.terminalIntro") : t("desk.needOnline"),
+                icon: SquareTerminal, onClick: onOpenTerminal, disabled: !selectedItem?.online },
+            ]
+          : []),
       ],
     },
     {
       label: t("desk.displayTools"),
       tools: [
-        { id: "wall", title: t("proHome.toolbarWall"), desc: t("desk.viewWall"),
-          icon: LayoutGrid, onClick: onOpenWall, disabled: false },
-        { id: "second-display", title: t("secondDisplay.title"),
-          desc: hasSecondDisplay ? t("desk.viewSecond") : t("desk.needScreen"),
-          icon: MonitorUp, onClick: onOpenSecondDisplay, disabled: !hasSecondDisplay },
+        ...(screenWallEnabled
+          ? [
+              { id: "wall", title: t("proHome.toolbarWall"), desc: t("desk.viewWall"),
+                icon: LayoutGrid, onClick: onOpenWall, disabled: false },
+            ]
+          : []),
+        ...(virtualDisplayEnabled
+          ? [
+              { id: "second-display", title: t("secondDisplay.title"),
+                desc: hasSecondDisplay ? t("desk.viewSecond") : t("desk.needScreen"),
+                icon: MonitorUp, onClick: onOpenSecondDisplay, disabled: !hasSecondDisplay },
+            ]
+          : []),
       ],
     },
     {
@@ -2508,11 +2534,22 @@ export function WorkbenchToolboxView({
       tools: [
         { id: "security", title: t("desk.securityTools"), desc: t("desk.manageAccess"),
           icon: ShieldCheck, onClick: onOpenSettings, disabled: false },
-        { id: "ports", title: t("portMapping.entryBtn"), desc: t("desk.mapPorts"),
-          icon: Network, onClick: () => onOpenPortMapping?.(selectedItem?.deviceId, { autoConnectIfOnline: Boolean(selectedItem?.deviceId) }), disabled: false },
+        ...(portMappingEnabled
+          ? [
+              { id: "ports", title: t("portMapping.entryBtn"), desc: t("desk.mapPorts"),
+                icon: Network, onClick: () => onOpenPortMapping?.(selectedItem?.deviceId, { autoConnectIfOnline: Boolean(selectedItem?.deviceId) }), disabled: false },
+            ]
+          : []),
+        ...(onOpenPlugins
+          ? [
+              { id: "plugins", title: isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle"),
+                desc: isStoreChannel ? t("plugins.subtitleStore") : t("plugins.subtitleWebsite"),
+                icon: LayoutGrid, onClick: onOpenPlugins, disabled: false },
+            ]
+          : []),
       ],
     },
-  ];
+  ].filter((g) => g.tools.length > 0);
 
   return (
     <section className="ku-page ku-toolbox">

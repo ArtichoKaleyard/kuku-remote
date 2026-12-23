@@ -4165,5 +4165,163 @@
     "collapseToolbar": "收合工具列",
     "expandToolbar": "展開工具列",
     "resetOtherSettings": "恢復預設設定"
+  },
+  "plugins": {
+    "navTitle": "外掛中心",
+    "navTitleStore": "功能模組",
+    "subtitleWebsite": "保持 KuKu 遠端輕量極簡，依需求開啟擴充功能。每個外掛擁有獨立的設定隔離儲存。",
+    "subtitleStore": "在本機依需求開啟或關閉內建可選功能模組，每個模組擁有獨立的設定儲存。",
+    "catAll": "全部",
+    "catOps": "維運工具",
+    "catDisplay": "畫面與顯示",
+    "catInput": "輸入與外設",
+    "catSecurity": "安全與進階",
+    "coreTabDisplayNet": "畫面與網路",
+    "coreTabSecurityPerm": "安全與權限",
+    "coreTabAccountAbout": "帳號與關於",
+    "coreTabExtensions": "擴充設定",
+    "coreHostAccessCardTitle": "本機被控與安全",
+    "coreHostAccessCardDesc": "控制是否允許本機接收遠端連線，並管理存取密碼或動態驗證碼。",
+    "coreNetConnectionCardTitle": "網路與連線",
+    "coreNetConnectionHint": "預設自動選擇直連或官方中繼最佳路徑。如需自建中繼、代理或自訂 P2P 連接埠，請開啟進階網路設定。",
+    "openAdvancedNetworkBtn": "進階網路設定",
+    "extensionsTabDesc": "目前已啟用 {count} 個擴充，每個模組的設定獨立儲存。",
+    "mobileEnabledBadge": "已啟 {count}",
+    "searchPlaceholder": "搜尋模組或功能...",
+    "emptySearchResult": "找不到符合的模組。",
+    "officialBadge": "官方",
+    "dualPeerBadge": "雙端聯動",
+    "statusEnabled": "已啟用",
+    "statusDisabled": "已停用",
+    "statusNotEnabled": "未啟用",
+    "statusQuarantined": "已隔離",
+    "enabledCountBadge": "已啟 {enabled} / {total}",
+    "enabledToast": "已啟用 {name}",
+    "disabledToast": "已停用 {name}",
+    "openBtn": "開啟",
+    "configureBtn": "設定",
+    "removeBtn": "移除",
+    "closeBtn": "關閉",
+    "cancelBtn": "取消",
+    "confirmRemoveBtn": "確認移除",
+    "uninstallTitle": "移除 {name}？",
+    "uninstallDesc": "該模組將被停用並從工具列隱藏。其獨立設定檔預設保留，重新開啟即可恢復。",
+    "purgeConfigLabel": "同時清除該模組的獨立設定與金鑰",
+    "migrationBannerTitle": "偵測到已有功能設定",
+    "migrationBannerDesc": "偵測到 {count} 個模組在升級前已有使用紀錄，可一鍵恢復以維持原有工作流程。",
+    "migrationRestoreAllBtn": "一鍵恢復",
+    "migrationDismissBtn": "保持極簡",
+    "migrationRestoredToast": "已恢復 {count} 個模組",
+    "quarantinedTitle": "連續異常已自動保護暫停",
+    "resetQuarantineBtn": "重設並恢復",
+    "quarantineClearedToast": "已重設 {name} 的異常狀態",
+    "noSchemaSettings": "該模組尚無額外設定參數。",
+    "resetConfigBtn": "恢復預設",
+    "secretEncryptedBadge": "獨立金鑰儲存",
+    "secretPlaceholder": "與一般設定 JSON 實體隔離儲存",
+    "scopeController": "控制端",
+    "scopeHost": "被控端",
+    "scopeShared": "雙端通用",
+    "loadingPanel": "正在載入模組面板...",
+    "richPanelActiveHint": "該模組已啟用，可在設定中心中調整與裝置相關的詳細選項。",
+    "openSettingsDetailsBtn": "前往設定詳情",
+    "openExtensionsSettingsBtn": "前往擴充設定"
+  },
+  "pluginCatalog": {
+    "terminal": {
+      "title": "遠端終端機",
+      "desc": "互動式 PTY 終端機與 SSH 備援工具。",
+      "keywords": "終端機 terminal shell ssh pty 指令 bash zsh powershell",
+      "fieldFontSize": "字型大小 (px)",
+      "fieldDefaultShell": "預設 Shell",
+      "shellAuto": "跟隨系統",
+      "shellZsh": "Zsh",
+      "shellBash": "Bash",
+      "shellPowerShell": "PowerShell",
+      "allowHostLabel": "允許遠端終端機接入本機"
+    },
+    "portMapping": {
+      "title": "連接埠轉發",
+      "desc": "透過加密通道將遠端 TCP 服務對應至本機連接埠。",
+      "keywords": "連接埠 轉發 對應 tunnel tcp localhost",
+      "fieldAutoReconnect": "重新連線後自動恢復活躍通道",
+      "allowHostLabel": "允許對本機發起連接埠轉發"
+    },
+    "mcpGateway": {
+      "title": "MCP AI 閘道",
+      "desc": "向 AI 助手開放經過稽核的本機與遠端控制能力。",
+      "keywords": "mcp ai 閘道 自動化 代理",
+      "fieldListenPort": "本機閘道連接埠",
+      "allowHostLabel": "允許本機開啟 MCP 閘道接入"
+    },
+    "screenWall": {
+      "title": "電視牆",
+      "desc": "多畫面即時格狀監看多台遠端裝置。",
+      "keywords": "電視牆 多控 格狀 監看 縮圖",
+      "fieldRefreshSec": "縮圖更新間隔 (秒)"
+    },
+    "fileTools": {
+      "title": "檔案與應用工具",
+      "desc": "分片檔案傳輸、APK 安裝與被控端目錄範圍控制。",
+      "keywords": "檔案 傳輸 上傳 下載 apk 應用 剪貼簿",
+      "fieldAutoOpenDir": "接收檔案後自動開啟目標資料夾"
+    },
+    "touchKeymap": {
+      "title": "觸控虛擬按鍵",
+      "desc": "行動端可自訂虛擬按鍵、搖桿與巨集方案。",
+      "keywords": "觸控 按鍵 對應 搖桿 巨集 遊戲",
+      "fieldOpacity": "按鍵不透明度 (%)"
+    },
+    "gamepadVigem": {
+      "title": "手把透傳",
+      "desc": "將實體手把輸入與震動回饋透傳至遠端主機。",
+      "keywords": "手把 遊戲 xbox ds4 vigem 震動",
+      "fieldRumble": "啟用震動回饋",
+      "fieldTargetProfile": "虛擬手把類型",
+      "profileX360": "Xbox 360",
+      "profileDs4": "DualShock 4"
+    },
+    "virtualDisplay": {
+      "title": "虛擬顯示器",
+      "desc": "無頭虛擬副螢幕與無線延伸螢幕能力。",
+      "keywords": "虛擬 顯示器 副螢幕 無頭 vdd hidpi",
+      "fieldAutoDpi": "自動符合遠端 DPI 縮放"
+    },
+    "micUplink": {
+      "title": "麥克風上行",
+      "desc": "將控制端麥克風音訊傳送至遠端主機虛擬麥克風。",
+      "keywords": "麥克風 語音 音訊 上行 虛擬麥",
+      "fieldEchoSuppress": "啟用回音抑制"
+    },
+    "powerControl": {
+      "title": "遠端電源與喚醒",
+      "desc": "區域網路 WoL 喚醒與遠端電源 Webhook 觸發器。",
+      "keywords": "電源 喚醒 wol webhook 重新啟動 關機",
+      "fieldBroadcastAddr": "區域網路廣播位址",
+      "fieldWebhookSecret": "Webhook 簽章金鑰"
+    },
+    "pivSecurity": {
+      "title": "硬體 PIV 安全",
+      "desc": "智慧卡硬體金鑰認證與嚴格裝置驗證。",
+      "keywords": "piv 硬體金鑰 智慧卡 yubikey 安全 認證",
+      "fieldLockOnRemoval": "拔出硬體金鑰時立即鎖定工作階段"
+    },
+    "labsGfx": {
+      "title": "實驗性圖形引擎",
+      "desc": "混合 Tile 編解碼與新一代桌面算圖實驗開關。",
+      "keywords": "圖形 混合 tile 編解碼 實驗 幀率",
+      "fieldHybridMode": "混合 Tile 算圖模式",
+      "modeAuto": "自動",
+      "modeOff": "關閉"
+    },
+    "expertTuning": {
+      "title": "專家調校",
+      "desc": "解鎖進階編碼器選擇、網路設定、本機防護與診斷面板。",
+      "keywords": "專家 調校 編碼 位元率 診斷 進階 totp 登入前服務",
+      "fieldDiagBadges": "顯示擴充效能診斷徽章",
+      "advancedPanelsTitle": "進階被控與網路面板",
+      "advancedPanelsDesc": "啟用專家調校後，設定中心將展開完整的本機防護、TOTP、編碼上限及自訂網路設定卡片。",
+      "openAdvancedBtn": "開啟進階設定"
+    }
   }
 }
