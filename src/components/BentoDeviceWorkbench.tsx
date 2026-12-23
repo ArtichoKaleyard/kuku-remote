@@ -634,6 +634,12 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     selectedOfficialNodeId = null,
   } = props;
 
+  const portMappingEnabled = usePluginEnabled("kuku.port-mapping");
+  const fileToolsEnabled = usePluginEnabled("kuku.file-tools");
+  const terminalEnabled = usePluginEnabled("kuku.terminal");
+  const screenWallEnabled = usePluginEnabled("kuku.screen-wall");
+  const virtualDisplayEnabled = usePluginEnabled("kuku.virtual-display");
+
   const routeDeviceId =
     selectedItem.kind === "connected"
       ? selectedItem.host.host_id
@@ -1610,21 +1616,23 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           {!isHeadless && <Button variant="ghost" disabled={unavailable || connecting} onClick={() => handleHeroEnter(true)}>
             <Eye />{t("desk.homeView")}<ChevronRight />
           </Button>}
-          <Button variant="ghost" disabled={!selectedItem.online || connecting} onClick={() => onOpenTransfer(selectedItem)}>
-            <FolderOpen />{t("proHome.toolbarTransfer")}<ChevronRight />
-          </Button>
-          {supportsTerminal && !isHeadless && <Button variant="ghost" disabled={!selectedItem.online || connecting} onClick={()=>onOpenTerminal(selectedItem)}>
+          {fileToolsEnabled && (
+            <Button variant="ghost" disabled={!selectedItem.online || connecting} onClick={() => onOpenTransfer(selectedItem)}>
+              <FolderOpen />{t("proHome.toolbarTransfer")}<ChevronRight />
+            </Button>
+          )}
+          {terminalEnabled && supportsTerminal && !isHeadless && <Button variant="ghost" disabled={!selectedItem.online || connecting} onClick={()=>onOpenTerminal(selectedItem)}>
             <SquareTerminal />{t("bento.toolOpenTerminal")}<ChevronRight />
           </Button>}
-          {onOpenPortMapping && <Button variant="ghost" onClick={() => onOpenPortMapping(selectedItem.deviceId, { autoConnectIfOnline: true })}>
+          {portMappingEnabled && onOpenPortMapping && <Button variant="ghost" onClick={() => onOpenPortMapping(selectedItem.deviceId, { autoConnectIfOnline: true })}>
             <Network />{t("portMapping.entryBtn")}
             {morePorts > 0 && <Badge variant="secondary">{morePorts}</Badge>}
             <ChevronRight />
           </Button>}
-          {isAndroidOrVm && <Button variant="ghost" disabled={selectedItem.kind !== "connected" || apkInstalling} onClick={onInstallApkQuick}>
+          {fileToolsEnabled && isAndroidOrVm && <Button variant="ghost" disabled={selectedItem.kind !== "connected" || apkInstalling} onClick={onInstallApkQuick}>
             <PackagePlus />{t("proHome.toolInstallApk")}<ChevronRight />
           </Button>}
-          {!isHeadless && <Button variant="ghost" aria-pressed={onWall} onClick={onToggleWallPin}>
+          {screenWallEnabled && !isHeadless && <Button variant="ghost" aria-pressed={onWall} onClick={onToggleWallPin}>
             <LayoutGrid />{onWall?t("desk.removeWall"):t("proHome.toolMultiScreen")}<ChevronRight />
           </Button>}
         </div>
@@ -1814,12 +1822,16 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
         </TabsContent>
         <TabsContent value="tools">
           <div className="ku-tool-actions">
-            {isHeadless && <Button variant="outline" disabled={!selectedItem.online || connecting} onClick={()=>onOpenTerminal(selectedItem)}>
+            {terminalEnabled && isHeadless && <Button variant="outline" disabled={!selectedItem.online || connecting} onClick={()=>onOpenTerminal(selectedItem)}>
               <SquareTerminal />{t("bento.toolOpenTerminal")}</Button>}
-            <Button variant="outline" disabled={sendDisabled} onClick={() => quickSendFileRef.current?.click()}>
-              <Upload />{t("bento.toolSendFile")}</Button>
-            <Button variant="outline" disabled={!selectedItem.online || connecting} onClick={() => onOpenTransfer(selectedItem)}>
-              <Download />{t("bento.toolReceiveFile")}</Button>
+            {fileToolsEnabled && (
+              <>
+                <Button variant="outline" disabled={sendDisabled} onClick={() => quickSendFileRef.current?.click()}>
+                  <Upload />{t("bento.toolSendFile")}</Button>
+                <Button variant="outline" disabled={!selectedItem.online || connecting} onClick={() => onOpenTransfer(selectedItem)}>
+                  <Download />{t("bento.toolReceiveFile")}</Button>
+              </>
+            )}
             {!isHeadless && <>
               <Button variant="outline" disabled={sendDisabled} onClick={() => void handleQuickScreenshot()}>
                 <Camera />{quickBusyLabel==="screenshot"?"…":t("bento.toolScreenshot")}</Button>
@@ -1827,9 +1839,9 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                 onClick={() => onStartControlWithRecording ? onStartControlWithRecording(selectedItem,preferredMonitorTarget) : handleHeroEnter(false)}>
                 <Video />{t("bento.toolRecordScreen")}</Button>
             </>}
-            {supportsSecondDisplay && onOpenWirelessSecondDisplay && <Button variant="outline" disabled={!selectedItem.online}
+            {virtualDisplayEnabled && supportsSecondDisplay && onOpenWirelessSecondDisplay && <Button variant="outline" disabled={!selectedItem.online}
               onClick={() => onOpenWirelessSecondDisplay(selectedItem.deviceId)}><MonitorUp />{t("secondDisplay.shortBtn")}</Button>}
-            {onOpenPortMapping && <Button variant="outline" onClick={() => onOpenPortMapping(selectedItem.deviceId, { autoConnectIfOnline: true })}>
+            {portMappingEnabled && onOpenPortMapping && <Button variant="outline" onClick={() => onOpenPortMapping(selectedItem.deviceId, { autoConnectIfOnline: true })}>
               <Network />{t("portMapping.entryBtn")}{morePorts>0 && <Badge variant="secondary">{morePorts}</Badge>}</Button>}
           </div>
           <Separator className="my-4" />
@@ -2009,6 +2021,8 @@ export function WorkbenchDeviceManagerView({
   isDeviceInGroup?: (deviceId: string, groupId: string) => boolean;
   onToggleDeviceInGroup?: (deviceId: string, groupId: string) => void;
 }) {
+  const portMappingEnabled = usePluginEnabled("kuku.port-mapping");
+  const fileToolsEnabled = usePluginEnabled("kuku.file-tools");
   const [filter, setFilter] = useState("all");
   const [, setWebhookTick] = useState(0);
   const [webhookModalTarget, setWebhookModalTarget] = useState<{
@@ -2252,9 +2266,11 @@ export function WorkbenchDeviceManagerView({
               <FolderCog />{t("desk.groups")}
             </DropdownMenuItem>
           )}
-          <DropdownMenuItem disabled={!item.online || item.kind === "bookmark"} onSelect={()=>onOpenTransfer(item)}>
-            <FolderOpen />{t("proHome.toolbarTransfer")}</DropdownMenuItem>
-          {onOpenPortMapping && Boolean(item.deviceId) && (
+          {fileToolsEnabled && (
+            <DropdownMenuItem disabled={!item.online || item.kind === "bookmark"} onSelect={()=>onOpenTransfer(item)}>
+              <FolderOpen />{t("proHome.toolbarTransfer")}</DropdownMenuItem>
+          )}
+          {portMappingEnabled && onOpenPortMapping && Boolean(item.deviceId) && (
             <DropdownMenuItem
               onSelect={() =>
                 onOpenPortMapping(item.deviceId, { autoConnectIfOnline: true })

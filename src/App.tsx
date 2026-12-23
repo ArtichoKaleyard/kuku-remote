@@ -1169,6 +1169,8 @@ export default function App() {
     "devices" | "wall" | "stage" | "apps" | "transfer" | "settings" | "plugins" | "terminal" | "assist"
   >("devices");
   const virtualDisplayPluginEnabled = usePluginEnabled("kuku.virtual-display");
+  const portMappingPluginEnabled = usePluginEnabled("kuku.port-mapping");
+  const terminalPluginEnabled = usePluginEnabled("kuku.terminal");
   const [settingsMenuRequest, setSettingsMenuRequest] = useState<{
     // No explicit target means General on desktop, the Profile hub on mobile.
     section?: SettingsMenuSection;
@@ -21111,9 +21113,15 @@ export default function App() {
         }
         setActiveSection("transfer");
       }}
-      onOpenPortMapping={() => handleOpenPortMapping(activeHost?.host_id)}
+      onOpenPortMapping={
+        portMappingPluginEnabled
+          ? () => handleOpenPortMapping(activeHost?.host_id)
+          : undefined
+      }
       portMappingActiveCount={
-        activeHost ? portMappingActiveCountByDevice[activeHost.host_id] ?? 0 : 0
+        portMappingPluginEnabled && activeHost
+          ? portMappingActiveCountByDevice[activeHost.host_id] ?? 0
+          : 0
       }
       onDisconnectSession={() => {
         const targetHid =
@@ -24406,14 +24414,21 @@ export default function App() {
           setSelectedTargetId(termTarget.id);
           setActiveSection("transfer");
         }}
-        onOpenPortMapping={(prefill) =>
-          handleOpenPortMapping(termHost.host_id, {
-            deviceId: termHost.host_id,
-            targetPort: prefill?.targetPort,
-            name: prefill?.name,
-          })
+        onOpenPortMapping={
+          portMappingPluginEnabled
+            ? (prefill) =>
+                handleOpenPortMapping(termHost.host_id, {
+                  deviceId: termHost.host_id,
+                  targetPort: prefill?.targetPort,
+                  name: prefill?.name,
+                })
+            : undefined
         }
-        portMappingActiveCount={portMappingActiveCountByDevice[termHost.host_id] ?? 0}
+        portMappingActiveCount={
+          portMappingPluginEnabled
+            ? portMappingActiveCountByDevice[termHost.host_id] ?? 0
+            : 0
+        }
         initialTransportMode={
           sshTerminalContext?.mode === "ssh_fallback" ? "ssh_fallback" : "krp"
         }
@@ -24967,32 +24982,51 @@ export default function App() {
           }
           localAvatar={localAvatar}
           onOpenAvatarPicker={() => setAvatarPickerOpen(true)}
-          hasWirelessSecondDisplayTarget={eligibleSecondDisplayHosts.length > 0}
-          onOpenWirelessSecondDisplay={(preferredHostId) =>
-            handleOpenWirelessSecondDisplay(preferredHostId)
+          hasWirelessSecondDisplayTarget={
+            virtualDisplayPluginEnabled && eligibleSecondDisplayHosts.length > 0
           }
-          onOpenPortMapping={(devId, opts) => handleOpenPortMapping(devId, undefined, opts)}
-          portMappingActiveCountByDevice={portMappingActiveCountByDevice}
-          portMappingTotalActiveCount={portMappingTotalActiveCount}
+          onOpenWirelessSecondDisplay={
+            virtualDisplayPluginEnabled
+              ? (preferredHostId) => handleOpenWirelessSecondDisplay(preferredHostId)
+              : undefined
+          }
+          onOpenPortMapping={
+            portMappingPluginEnabled
+              ? (devId, opts) => handleOpenPortMapping(devId, undefined, opts)
+              : undefined
+          }
+          portMappingActiveCountByDevice={
+            portMappingPluginEnabled ? portMappingActiveCountByDevice : undefined
+          }
+          portMappingTotalActiveCount={
+            portMappingPluginEnabled ? portMappingTotalActiveCount : 0
+          }
           sshFallbackByDevice={sshFallbackByDevice}
-          onOpenSshFallbackConfig={(dev) =>
-            setSshFallbackModalTarget({
-              deviceId: dev.deviceId,
-              displayName: dev.displayName,
-              defaultHostHint: extractSshHostHintFromEndpoints([dev.defaultHostHint]),
-            })
+          onOpenSshFallbackConfig={
+            terminalPluginEnabled
+              ? (dev) =>
+                  setSshFallbackModalTarget({
+                    deviceId: dev.deviceId,
+                    displayName: dev.displayName,
+                    defaultHostHint: extractSshHostHintFromEndpoints([dev.defaultHostHint]),
+                  })
+              : undefined
           }
-          onOpenSshFallbackTerminal={(dev) => {
-            const matchedNode = cloudNodes.find((n) => n.device_id === dev.deviceId);
-            setSshTerminalContext({
-              deviceId: dev.deviceId,
-              displayName: dev.displayName,
-              osPlatform: dev.osPlatform,
-              mode: "ssh_fallback",
-              meshNode: matchedNode,
-            });
-            setActiveSection("terminal");
-          }}
+          onOpenSshFallbackTerminal={
+            terminalPluginEnabled
+              ? (dev) => {
+                  const matchedNode = cloudNodes.find((n) => n.device_id === dev.deviceId);
+                  setSshTerminalContext({
+                    deviceId: dev.deviceId,
+                    displayName: dev.displayName,
+                    osPlatform: dev.osPlatform,
+                    mode: "ssh_fallback",
+                    meshNode: matchedNode,
+                  });
+                  setActiveSection("terminal");
+                }
+              : undefined
+          }
           onWakeSuccess={handleWolWakeSuccess}
           onReconnectWithRouteMode={(devId, nextMode) =>
             handleReconnectWithRouteMode(devId, nextMode)
@@ -25287,32 +25321,51 @@ export default function App() {
               handleReconnectWithEndpoint(devId, payload)
             }
             onShowToast={showToast}
-            hasWirelessSecondDisplayTarget={eligibleSecondDisplayHosts.length > 0}
-            onOpenWirelessSecondDisplay={(preferredHostId) =>
-              handleOpenWirelessSecondDisplay(preferredHostId)
+            hasWirelessSecondDisplayTarget={
+              virtualDisplayPluginEnabled && eligibleSecondDisplayHosts.length > 0
             }
-            onOpenPortMapping={(devId, opts) => handleOpenPortMapping(devId, undefined, opts)}
-            portMappingActiveCountByDevice={portMappingActiveCountByDevice}
-            portMappingTotalActiveCount={portMappingTotalActiveCount}
+            onOpenWirelessSecondDisplay={
+              virtualDisplayPluginEnabled
+                ? (preferredHostId) => handleOpenWirelessSecondDisplay(preferredHostId)
+                : undefined
+            }
+            onOpenPortMapping={
+              portMappingPluginEnabled
+                ? (devId, opts) => handleOpenPortMapping(devId, undefined, opts)
+                : undefined
+            }
+            portMappingActiveCountByDevice={
+              portMappingPluginEnabled ? portMappingActiveCountByDevice : undefined
+            }
+            portMappingTotalActiveCount={
+              portMappingPluginEnabled ? portMappingTotalActiveCount : 0
+            }
             sshFallbackByDevice={sshFallbackByDevice}
-            onOpenSshFallbackConfig={(dev) =>
-              setSshFallbackModalTarget({
-                deviceId: dev.deviceId,
-                displayName: dev.displayName,
-                defaultHostHint: extractSshHostHintFromEndpoints([dev.defaultHostHint]),
-              })
+            onOpenSshFallbackConfig={
+              terminalPluginEnabled
+                ? (dev) =>
+                    setSshFallbackModalTarget({
+                      deviceId: dev.deviceId,
+                      displayName: dev.displayName,
+                      defaultHostHint: extractSshHostHintFromEndpoints([dev.defaultHostHint]),
+                    })
+                : undefined
             }
-            onOpenSshFallbackTerminal={(dev) => {
-              const matchedNode = cloudNodes.find((n) => n.device_id === dev.deviceId);
-              setSshTerminalContext({
-                deviceId: dev.deviceId,
-                displayName: dev.displayName,
-                osPlatform: dev.osPlatform,
-                mode: "ssh_fallback",
-                meshNode: matchedNode,
-              });
-              setActiveSection("terminal");
-            }}
+            onOpenSshFallbackTerminal={
+              terminalPluginEnabled
+                ? (dev) => {
+                    const matchedNode = cloudNodes.find((n) => n.device_id === dev.deviceId);
+                    setSshTerminalContext({
+                      deviceId: dev.deviceId,
+                      displayName: dev.displayName,
+                      osPlatform: dev.osPlatform,
+                      mode: "ssh_fallback",
+                      meshNode: matchedNode,
+                    });
+                    setActiveSection("terminal");
+                  }
+                : undefined
+            }
             onWakeSuccess={handleWolWakeSuccess}
             backHandlerRef={dashboardBackHandlerRef}
             agentOnlyModeEnabled={Boolean(agentHostStatus?.agent_only_mode_enabled)}

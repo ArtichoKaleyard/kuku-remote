@@ -356,12 +356,13 @@ export function PluginCenterView({
   const pageSubtitle = isStore ? t("plugins.subtitleStore") : t("plugins.subtitleWebsite");
 
   return (
-    <section className="ku-page mx-auto flex w-full max-w-5xl flex-col gap-4 px-5 py-5">
-      <header className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
+    <div className="kr-pro-content kr-scroll ku-plugins-root">
+      <section className="ku-plugins-page">
+      <header className="ku-plugins-header">
+        <div className="ku-plugins-header-main">
+          <div className="ku-plugins-title-row">
             <Puzzle className="size-5 text-primary" />
-            <h2 className="text-lg font-semibold tracking-tight">{pageTitle}</h2>
+            <h2 className="ku-plugins-title">{pageTitle}</h2>
             <Badge variant="secondary" className="font-normal">
               {t("plugins.enabledCountBadge", {
                 enabled: enabledCount,
@@ -369,12 +370,12 @@ export function PluginCenterView({
               })}
             </Badge>
           </div>
-          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+          <p className="ku-plugins-subtitle">
             {pageSubtitle}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="ku-plugins-header-actions">
           {!isStore && !isWebRuntime && (
             <Button
               type="button"
@@ -423,8 +424,8 @@ export function PluginCenterView({
       </header>
 
       {detectedMigrations.length > 0 && (
-        <Card className="border-amber-500/40 bg-amber-500/10 p-4 shadow-none">
-          <div className="flex flex-wrap items-start justify-between gap-3">
+        <Card className="ku-plugins-migration shadow-none">
+          <div className="ku-plugins-migration-inner">
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2 text-sm font-semibold">
                 <Sparkles className="size-4 text-amber-600 dark:text-amber-400" />
@@ -439,7 +440,7 @@ export function PluginCenterView({
                 {detectedMigrations.map((id) => {
                   const desc = getOfficialPluginDescriptor(id);
                   return (
-                    <Badge key={id} variant="outline" className="text-[11px]">
+                    <Badge key={id} variant="outline">
                       {desc ? t(desc.titleKey) : id}
                     </Badge>
                   );
@@ -474,10 +475,10 @@ export function PluginCenterView({
         </Card>
       )}
 
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="relative min-w-[220px] flex-1">
+      <div className="ku-plugins-toolbar">
+        <div className="ku-plugins-search">
           <Search
-            className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground"
+            className="ku-plugins-search-icon"
             aria-hidden="true"
           />
           <Input
@@ -485,10 +486,10 @@ export function PluginCenterView({
             value={searchQuery}
             onChange={(ev) => setSearchQuery(ev.target.value)}
             placeholder={t("plugins.searchPlaceholder")}
-            className="h-9 pl-8 text-xs"
+            className="ku-plugins-search-input text-xs"
           />
         </div>
-        <div className="flex flex-wrap items-center gap-1">
+        <div className="ku-plugins-cats">
           {CATEGORY_ORDER.map((cat) => (
             <Button
               key={cat}
@@ -505,11 +506,11 @@ export function PluginCenterView({
       </div>
 
       {filteredPlugins.length === 0 ? (
-        <Card className="p-8 text-center text-xs text-muted-foreground shadow-none">
+        <Card className="ku-plugins-empty">
           {t("plugins.emptySearchResult")}
         </Card>
       ) : (
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+        <div className="ku-plugins-grid">
           {filteredPlugins.map((plugin) => {
             const st = snapshot.plugins[plugin.id];
             const isInstalled = Boolean(st?.installed);
@@ -526,27 +527,27 @@ export function PluginCenterView({
               <Card
                 key={plugin.id}
                 data-plugin-card={plugin.id}
-                className="flex flex-col gap-3 p-4 shadow-none"
+                className="ku-plugins-card"
               >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <h3 className="text-sm font-semibold">{t(plugin.titleKey)}</h3>
-                      <Badge variant="outline" className="h-4 px-1.5 text-[10px] font-normal">
+                <div className="ku-plugins-card-head">
+                  <div className="ku-plugins-card-info">
+                    <div className="ku-plugins-card-meta">
+                      <h3 className="ku-plugins-card-title">{t(plugin.titleKey)}</h3>
+                      <Badge variant="outline" className="font-normal">
                         v{plugin.version}
                       </Badge>
-                      <Badge variant="secondary" className="h-4 gap-0.5 px-1.5 text-[10px] font-normal">
-                        <ShieldCheck className="size-2.5" />
+                      <Badge variant="secondary" className="font-normal">
+                        <ShieldCheck />
                         {t("plugins.officialBadge")}
                       </Badge>
                       {plugin.topology === "dual_peer" && (
-                        <Badge variant="outline" className="h-4 gap-0.5 px-1.5 text-[10px] font-normal">
-                          <Layers className="size-2.5" />
+                        <Badge variant="outline" className="font-normal">
+                          <Layers />
                           {t("plugins.dualPeerBadge")}
                         </Badge>
                       )}
                     </div>
-                    <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                    <p className="ku-plugins-card-desc">
                       {t(plugin.descKey)}
                     </p>
                   </div>
@@ -561,7 +562,7 @@ export function PluginCenterView({
                 </div>
 
                 {isQuarantined && (
-                  <div className="flex items-start justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs">
+                  <div className="ku-plugins-quarantine">
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 font-semibold text-destructive">
                         <ShieldAlert className="size-3.5" />
@@ -591,8 +592,8 @@ export function PluginCenterView({
                   </div>
                 )}
 
-                <div className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5">
-                  <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                <div className="ku-plugins-card-foot">
+                  <div className="ku-plugins-card-status">
                     <CheckCircle2
                       className={`size-3.5 ${isEnabled ? "text-emerald-500" : "text-muted-foreground/50"}`}
                     />
@@ -609,7 +610,7 @@ export function PluginCenterView({
                     </span>
                   </div>
 
-                  <div className="flex items-center gap-1">
+                  <div className="ku-plugins-card-actions">
                     {canOpenWorkspace && (
                       <Button
                         type="button"
@@ -919,6 +920,7 @@ export function PluginCenterView({
           </DialogContent>
         </Dialog>
       )}
-    </section>
+      </section>
+    </div>
   );
 }

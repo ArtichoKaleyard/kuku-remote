@@ -33,7 +33,7 @@ export function PluginSettingsSchemaForm({
   }
 
   return (
-    <div className="flex flex-col gap-3">
+    <div className="ku-plugins-schema-list">
       {fields.map((field) => {
         const val = values[field.key];
         const scopeLabel =
@@ -46,7 +46,7 @@ export function PluginSettingsSchemaForm({
         return (
           <div
             key={field.key}
-            className="flex flex-col gap-2 rounded-lg border border-border/70 bg-muted/20 px-3 py-2.5"
+            className="ku-plugins-schema-item"
           >
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0 flex-1">
@@ -54,12 +54,12 @@ export function PluginSettingsSchemaForm({
                   <span className="text-xs font-semibold text-foreground">
                     {t(field.labelKey)}
                   </span>
-                  <Badge variant="outline" className="h-4 px-1.5 text-[10px] font-normal">
+                  <Badge variant="outline" className="font-normal">
                     {scopeLabel}
                   </Badge>
                   {field.type === "secret" && (
-                    <Badge variant="secondary" className="h-4 gap-0.5 px-1.5 text-[10px] font-normal">
-                      <Shield className="size-2.5" />
+                    <Badge variant="secondary" className="font-normal">
+                      <Shield />
                       {t("plugins.secretEncryptedBadge")}
                     </Badge>
                   )}

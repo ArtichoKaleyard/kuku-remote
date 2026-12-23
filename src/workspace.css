@@ -1400,3 +1400,202 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 @supports not (color: color-mix(in lab, red, red)) {
   .ring-foreground\/10 { --tw-ring-color: var(--border); }
 }
+
+/* Plugin Center & isolated plugin settings layout */
+.ku-plugins-root {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  background: var(--background);
+}
+.ku-plugins-page {
+  width: 100%;
+  max-width: 1040px;
+  margin: 0 auto;
+  padding: clamp(20px, 2.8vw, 36px) clamp(18px, 2.6vw, 32px) 48px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.ku-plugins-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.ku-plugins-header-main {
+  min-width: 0;
+  flex: 1 1 320px;
+}
+.ku-plugins-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.ku-plugins-title {
+  margin: 0;
+  font-size: 20px;
+  line-height: 1.3;
+  font-weight: 620;
+  letter-spacing: -0.02em;
+  color: var(--foreground);
+}
+.ku-plugins-subtitle {
+  margin: 6px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted-foreground);
+}
+.ku-plugins-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.ku-plugins-migration {
+  padding: 14px 16px !important;
+  --card-spacing: 10px;
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  background: rgba(245, 158, 11, 0.08);
+}
+.ku-plugins-migration-inner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.ku-plugins-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+.ku-plugins-search {
+  position: relative;
+  flex: 1 1 240px;
+  min-width: 200px;
+}
+.ku-plugins-search-icon {
+  position: absolute;
+  left: 11px;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+  color: var(--muted-foreground);
+  width: 15px;
+  height: 15px;
+}
+.ku-plugins-search-input {
+  padding-left: 34px !important;
+  height: 36px;
+}
+.ku-plugins-cats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.ku-plugins-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 380px), 1fr));
+  gap: 14px;
+}
+.ku-plugins-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px !important;
+  --card-spacing: 12px;
+  box-shadow: none;
+}
+.ku-plugins-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.ku-plugins-card-info {
+  min-width: 0;
+  flex: 1;
+}
+.ku-plugins-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.ku-plugins-card-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--foreground);
+}
+.ku-plugins-card-desc {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--muted-foreground);
+}
+.ku-plugins-card-foot {
+  margin-top: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.ku-plugins-card-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.ku-plugins-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.ku-plugins-empty {
+  padding: 36px 20px !important;
+  text-align: center;
+  font-size: 13px;
+  color: var(--muted-foreground);
+  box-shadow: none;
+}
+.ku-plugins-quarantine {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--destructive-border);
+  background: var(--destructive-soft);
+  font-size: 12px;
+}
+.ku-plugins-schema-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ku-plugins-schema-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--muted) 35%, transparent);
+}
+
