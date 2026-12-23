@@ -101,6 +101,15 @@ import { LandscapeEdgeTriggers, MobileGestureGuide } from "./MobileGestureGuide"
 import { TouchVirtualMouseOverlay } from "./TouchVirtualMouseOverlay";
 import { usePluginEnabled } from "../plugins/pluginRegistry";
 import { PluginSlotErrorBoundary } from "../plugins/PluginSlotHost";
+import { PluginStageOverlay } from "../plugins/PluginStageOverlay";
+import {
+  detectMultiTouchSwipe,
+  emitPluginBusEvent,
+  isWithinMoveTolerance,
+  openPluginFloatingPanel,
+  usePluginGestureBindings,
+  usePluginStageCursor,
+} from "../plugins/pluginRuntimeBus";
 
 const LazyTouchKeymapOverlay = lazy(() =>
   import("./TouchKeymapOverlay").then((m) => ({ default: m.TouchKeymapOverlay }))
@@ -1385,6 +1394,60 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const micUplinkPluginEnabled = usePluginEnabled("kuku.mic-uplink");
   const labsGfxPluginEnabled = usePluginEnabled("kuku.labs-gfx");
   const gamepadPluginEnabled = usePluginEnabled("kuku.gamepad-vigem");
+  const pluginStageCursor = usePluginStageCursor();
+  const pluginGestureBindings = usePluginGestureBindings();
+  const [pluginPointerPos, setPluginPointerPos] = useState<{ x: number; y: number } | null>(null);
+  const [pluginLongPressRing, setPluginLongPressRing] = useState<{
+    x: number;
+    y: number;
+    progress: number;
+  } | null>(null);
+  const pluginLpTimerRef = useRef<number | null>(null);
+  const pluginLpRafRef = useRef<number | null>(null);
+  const pluginLpStartRef = useRef<{ x: number; y: number; button: number; ts: number } | null>(null);
+  const pluginTouchStartRef = useRef<{ x: number; y: number; fingers: number; ts: number } | null>(null);
+
+  const cancelPluginLongPress = useCallback(() => {
+    if (pluginLpTimerRef.current !== null) {
+      window.clearTimeout(pluginLpTimerRef.current);
+      pluginLpTimerRef.current = null;
+    }
+    if (pluginLpRafRef.current !== null) {
+      window.cancelAnimationFrame(pluginLpRafRef.current);
+      pluginLpRafRef.current = null;
+    }
+    pluginLpStartRef.current = null;
+    setPluginLongPressRing(null);
+  }, []);
+
+  const executePluginGestureBinding = useCallback(
+    (binding: (typeof pluginGestureBindings)[number], x: number, y: number) => {
+      emitPluginBusEvent({
+        name: "gesture.triggered",
+        targetPluginId: binding.pluginId,
+        params: { id: binding.id, trigger: binding.trigger, x, y },
+      });
+      if (!activeHost || !activeTarget) return;
+      if (binding.action === "right_click") {
+        void remoteApi.sendRemotePointer(activeHost.host_id, false, 2, Math.round(x), Math.round(y));
+        window.setTimeout(() => {
+          void remoteApi.sendRemotePointer(activeHost.host_id, false, 0, Math.round(x), Math.round(y));
+        }, 40);
+      } else if (binding.action === "middle_click") {
+        void remoteApi.sendRemotePointer(activeHost.host_id, false, 4, Math.round(x), Math.round(y));
+        window.setTimeout(() => {
+          void remoteApi.sendRemotePointer(activeHost.host_id, false, 0, Math.round(x), Math.round(y));
+        }, 40);
+      } else if (binding.action === "key_combo" && binding.keyCombo) {
+        void remoteApi.sendRemoteKeyCombo(activeHost.host_id, activeTarget.id, binding.keyCombo);
+      } else if (binding.action === "open_floating") {
+        openPluginFloatingPanel({ pluginId: binding.pluginId });
+      }
+    },
+    [activeHost, activeTarget]
+  );
+
+  useEffect(() => () => cancelPluginLongPress(), [cancelPluginLongPress]);
   const [touchKeymapEditorOpen, setTouchKeymapEditorOpen] = useState(false);
   const [touchKeymapDrawerOpen, setTouchKeymapDrawerOpen] = useState(false);
   const [touchKeymapEditingPlan, setTouchKeymapEditingPlan] = useState<TouchKeymapPlan | null>(null);
@@ -4648,24 +4711,119 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         display: "flex",
         flexDirection: "column",
         position: "relative",
-        cursor: desktopLockedPointerActive ? "none" : undefined,
+        cursor:
+          desktopLockedPointerActive || pluginStageCursor?.hideNativeCursor
+            ? "none"
+            : undefined,
       }}
       onPointerDown={(e) => {
         if (shouldForwardLockedMainEvent(e.target)) {
           onCanvasPointer("down", e);
+        }
+        if (pluginGestureBindings.length > 0 && stageBoxRef?.current) {
+          const lp = pluginGestureBindings.find((g) => g.trigger === "mouse_long_press");
+          if (lp) {
+            const btnMatch =
+              (lp.button === "right" && e.button === 2) ||
+              (lp.button === "middle" && e.button === 1) ||
+              ((!lp.button || lp.button === "left") && e.button === 0);
+            if (btnMatch) {
+              const rect = stageBoxRef.current.getBoundingClientRect();
+              const rx = e.clientX - rect.left;
+              const ry = e.clientY - rect.top;
+              cancelPluginLongPress();
+              pluginLpStartRef.current = { x: rx, y: ry, button: e.button, ts: Date.now() };
+              const holdMs = lp.holdMs;
+              const tick = () => {
+                const start = pluginLpStartRef.current;
+                if (!start) return;
+                const progress = Math.min(1, (Date.now() - start.ts) / holdMs);
+                setPluginLongPressRing({ x: start.x, y: start.y, progress });
+                if (progress < 1) {
+                  pluginLpRafRef.current = window.requestAnimationFrame(tick);
+                }
+              };
+              pluginLpRafRef.current = window.requestAnimationFrame(tick);
+              pluginLpTimerRef.current = window.setTimeout(() => {
+                const start = pluginLpStartRef.current;
+                cancelPluginLongPress();
+                if (start) {
+                  executePluginGestureBinding(lp, start.x, start.y);
+                }
+              }, holdMs);
+            }
+          }
         }
       }}
       onPointerMove={(e) => {
         if (shouldForwardLockedMainEvent(e.target)) {
           onCanvasPointer("move", e);
         }
+        if ((pluginStageCursor || pluginLpStartRef.current) && stageBoxRef?.current) {
+          const rect = stageBoxRef.current.getBoundingClientRect();
+          const rx = e.clientX - rect.left;
+          const ry = e.clientY - rect.top;
+          if (pluginStageCursor) {
+            setPluginPointerPos({ x: rx, y: ry });
+          }
+          if (pluginLpStartRef.current) {
+            const lp = pluginGestureBindings.find((g) => g.trigger === "mouse_long_press");
+            if (
+              lp &&
+              !isWithinMoveTolerance(
+                rx - pluginLpStartRef.current.x,
+                ry - pluginLpStartRef.current.y,
+                lp.moveTolerancePx
+              )
+            ) {
+              cancelPluginLongPress();
+            }
+          }
+        }
       }}
       onPointerUp={(e) => {
+        cancelPluginLongPress();
         if (shouldForwardLockedMainEvent(e.target)) {
           onCanvasPointer("up", e);
         }
       }}
+      onTouchStart={(e) => {
+        if (pluginGestureBindings.length === 0) return;
+        if (e.touches.length === 2 || e.touches.length === 3) {
+          const t0 = e.touches[0];
+          pluginTouchStartRef.current = {
+            x: t0.clientX,
+            y: t0.clientY,
+            fingers: e.touches.length,
+            ts: Date.now(),
+          };
+        }
+      }}
+      onTouchEnd={(e) => {
+        const start = pluginTouchStartRef.current;
+        if (!start || pluginGestureBindings.length === 0) return;
+        if (e.touches.length > 0) return;
+        pluginTouchStartRef.current = null;
+        const ct = e.changedTouches[0];
+        if (!ct) return;
+        const dx = ct.clientX - start.x;
+        const dy = ct.clientY - start.y;
+        const elapsed = Date.now() - start.ts;
+        let matchedTrigger: string | null = null;
+        if (start.fingers === 2 && elapsed < 320 && isWithinMoveTolerance(dx, dy, 24)) {
+          matchedTrigger = "two_finger_tap";
+        } else if (start.fingers === 3 && elapsed < 320 && isWithinMoveTolerance(dx, dy, 24)) {
+          matchedTrigger = "three_finger_tap";
+        } else if (start.fingers === 3) {
+          matchedTrigger = detectMultiTouchSwipe(dx, dy, 3);
+        }
+        if (matchedTrigger) {
+          const hit = pluginGestureBindings.find((g) => g.trigger === matchedTrigger);
+          if (hit) executePluginGestureBinding(hit, ct.clientX, ct.clientY);
+        }
+      }}
       onPointerCancel={(e) => {
+        cancelPluginLongPress();
         if (shouldForwardLockedMainEvent(e.target)) {
           onCanvasPointer("up", e);
         }
@@ -6520,10 +6678,19 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               : "auto",
                             background: "transparent",
                             touchAction: "none",
-                            cursor: isDesktopTarget ? desktopCanvasCursor : "default",
+                            cursor: pluginStageCursor?.hideNativeCursor
+                              ? "none"
+                              : isDesktopTarget
+                              ? desktopCanvasCursor
+                              : "default",
                             opacity: hasFirstFrame && !isStopped ? (isHandoffHolding ? 0.96 : 1) : 0,
                             transition: "opacity 0.18s ease",
                           }}
+                        />
+                        <PluginStageOverlay
+                          t={t}
+                          pointerPos={pluginPointerPos}
+                          longPressProgress={pluginLongPressRing}
                         />
                         {isDesktopTarget &&
                           hasFirstFrame &&

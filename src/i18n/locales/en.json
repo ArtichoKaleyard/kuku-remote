@@ -4252,7 +4252,9 @@
     "devModeEnabledToast": "Developer mode enabled",
     "devModeDisabledToast": "Developer mode disabled",
     "customInstalledTitle": "Installed Third-Party Plugins",
-    "openSandboxBtn": "Open"
+    "openSandboxBtn": "Open",
+    "openFloatingBtn": "Float",
+    "stopInputInjectBtn": "Stop Plugin Input"
   },
   "pluginCatalog": {
     "terminal": {

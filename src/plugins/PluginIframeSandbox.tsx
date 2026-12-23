@@ -1,10 +1,38 @@
 import { useEffect, useMemo, useRef } from "react";
 import { remoteApi } from "../api/remote";
-import type { ConnectedHostView } from "../types/remote";
+import type { ConnectedHostView, RemoteTargetSummary } from "../types/remote";
 import { getOfficialPluginDescriptor } from "./officialCatalog";
 import { pluginRegistry } from "./pluginRegistry";
+import {
+  applyPluginTheme,
+  canDeliverPluginNotification,
+  closePluginBinaryStream,
+  closePluginFloatingPanel,
+  getPluginMediaQosPolicy,
+  getPluginNetworkPolicy,
+  listPluginGestures,
+  listPluginThemes,
+  markPluginInputInjected,
+  openPluginBinaryStream,
+  openPluginFloatingPanel,
+  registerPluginGesture,
+  registerPluginTheme,
+  resetPluginStageCursor,
+  resetPluginTheme,
+  setPluginMediaQosPolicy,
+  setPluginNetworkPolicy,
+  setPluginStageCursor,
+  subscribePluginBusEvents,
+  triggerPluginInputEmergencyStop,
+  unregisterPluginGesture,
+  updatePluginFloatingBounds,
+  validatePluginFetchUrl,
+  writePluginBinaryStream,
+  type RuntimeGestureAction,
+  type RuntimeGestureTrigger,
+} from "./pluginRuntimeBus";
 
-export const HOST_PLUGIN_ABI_VERSION = "1.1.0";
+export const HOST_PLUGIN_ABI_VERSION = "1.2.0";
 
 export interface PluginIframeSandboxHostContext {
   appVersion?: string;
@@ -14,8 +42,35 @@ export interface PluginIframeSandboxHostContext {
   hosts?: ConnectedHostView[];
   activeHostId?: string | null;
   activeTargetId?: string | null;
+  activeHost?: ConnectedHostView | null;
+  activeTarget?: RemoteTargetSummary | null;
+  stageStats?: {
+    fps?: number;
+    rttMs?: number;
+    transportKind?: string;
+    viewportWidth?: number;
+    viewportHeight?: number;
+  };
+  captureStageSnapshot?: (opts: {
+    maxWidth?: number;
+    quality?: number;
+    format?: "image/jpeg" | "image/png";
+  }) => Promise<{
+    dataUrl: string;
+    width: number;
+    height: number;
+    format: "image/jpeg" | "image/png";
+    capturedAtMs: number;
+  }>;
+  injectStageInput?: (action: Record<string, unknown>) => Promise<void>;
+  onEmergencyStopInput?: () => void;
   onToast?: (msg: string) => void;
   onOpenSlot?: (target: "devices" | "settings" | "transfer" | "terminal") => void;
+  onSendBinaryExt?: (
+    schema: string,
+    dataBase64: string,
+    compression: "none" | "gzip" | "deflate"
+  ) => Promise<void>;
 }
 
 export interface PluginIframeSandboxProps {
@@ -102,15 +157,37 @@ function sanitizeHosts(hosts: ConnectedHostView[] | undefined) {
   }));
 }
 
-const ABI_CAPABILITIES = [
+const ABI_CAPABILITIES: readonly string[] = [
   "host.info",
   "config.get",
   "config.set",
   "config.reset",
   "ui.toast",
   "ui.openSlot",
+  "ui.openFloating",
+  "ui.closeFloating",
+  "ui.setFloatingBounds",
+  "notifications.send",
+  "theme.list",
+  "theme.register",
+  "theme.apply",
+  "theme.reset",
   "devices.list",
   "devices.getActive",
+  "session.getState",
+  "session.snapshotFrame",
+  "session.injectInput",
+  "session.emergencyStop",
+  "stage.setCursor",
+  "stage.resetCursor",
+  "gesture.register",
+  "gesture.unregister",
+  "gesture.list",
+  "network.getStats",
+  "network.getPolicy",
+  "network.setPolicy",
+  "media.getQos",
+  "media.setQos",
   "fs.listLocal",
   "fs.listRemote",
   "fs.createLocalDir",
@@ -118,8 +195,17 @@ const ABI_CAPABILITIES = [
   "fs.pushFile",
   "fs.pullFile",
   "ext.send",
+  "ext.sendBinary",
+  "stream.open",
+  "stream.write",
+  "stream.close",
+  "net.fetch",
   "events",
 ];
+
+const MAX_SNAPSHOT_INTERVAL_MS = 500;
+const MAX_INPUT_INJECT_INTERVAL_MS = 33;
+const MAX_FETCH_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 function PluginIframeSandboxInner({
   pluginId,
@@ -133,6 +219,8 @@ function PluginIframeSandboxInner({
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const hostContextRef = useRef<PluginIframeSandboxHostContext | undefined>(hostContext);
   hostContextRef.current = hostContext;
+  const lastSnapshotAtRef = useRef(0);
+  const lastInjectAtRef = useRef(0);
   const permSet = useMemo(() => new Set(permissions), [permissions]);
   const safeEntry = useMemo(() => sanitizeEntryPath(entryPath), [entryPath]);
   const safeId = encodeURIComponent(pluginId.trim());
@@ -172,6 +260,20 @@ function PluginIframeSandboxInner({
       // Ignore detached iframe windows.
     }
   }, [hostContext?.hosts?.length, hostContext?.activeHostId, hostContext?.activeTargetId]);
+
+  useEffect(() => {
+    return subscribePluginBusEvents((ev) => {
+      if (ev.targetPluginId && ev.targetPluginId !== pluginId) return;
+      try {
+        iframeRef.current?.contentWindow?.postMessage(
+          { jsonrpc: "2.0", method: `event.${ev.name}`, params: ev.params },
+          "*"
+        );
+      } catch {
+        // Ignore detached iframe windows.
+      }
+    });
+  }, [pluginId]);
 
   useEffect(() => {
     const reply = (
@@ -231,7 +333,7 @@ function PluginIframeSandboxInner({
               theme: ctx?.theme ?? "light",
               plugin_id: pluginId,
               granted_permissions: [...permSet],
-              capabilities: ABI_CAPABILITIES,
+              capabilities: [...ABI_CAPABILITIES],
             },
           });
           return;
@@ -242,24 +344,18 @@ function PluginIframeSandboxInner({
 
         if (method === "ui.toast") {
           if (!hasUiScope) {
-            reply(msg.id, {
-              error: { code: -32001, message: "missing ui.* permission" },
-            });
+            reply(msg.id, { error: { code: -32001, message: "missing ui.* permission" } });
             return;
           }
           const message = typeof params.message === "string" ? params.message.slice(0, 300) : "";
-          if (message) {
-            ctx?.onToast?.(message);
-          }
+          if (message) ctx?.onToast?.(message);
           reply(msg.id, { result: { ok: true } });
           return;
         }
 
         if (method === "ui.openSlot") {
           if (!hasUiScope) {
-            reply(msg.id, {
-              error: { code: -32001, message: "missing ui.* permission" },
-            });
+            reply(msg.id, { error: { code: -32001, message: "missing ui.* permission" } });
             return;
           }
           const target = params.target;
@@ -269,12 +365,135 @@ function PluginIframeSandboxInner({
             target !== "transfer" &&
             target !== "terminal"
           ) {
-            reply(msg.id, {
-              error: { code: -32602, message: "invalid slot target" },
-            });
+            reply(msg.id, { error: { code: -32602, message: "invalid slot target" } });
             return;
           }
           ctx?.onOpenSlot?.(target);
+          reply(msg.id, { result: { ok: true } });
+          return;
+        }
+
+        if (method === "ui.openFloating") {
+          if (!hasUiScope) {
+            reply(msg.id, { error: { code: -32001, message: "missing ui.* permission" } });
+            return;
+          }
+          openPluginFloatingPanel({
+            pluginId,
+            title: typeof params.title === "string" ? params.title : title,
+            entryPath: typeof params.entryPath === "string" ? params.entryPath : safeEntry,
+            permissions: [...permSet],
+            x: typeof params.x === "number" ? params.x : undefined,
+            y: typeof params.y === "number" ? params.y : undefined,
+            width: typeof params.width === "number" ? params.width : undefined,
+            height: typeof params.height === "number" ? params.height : undefined,
+            minimized: typeof params.minimized === "boolean" ? params.minimized : false,
+          });
+          reply(msg.id, { result: { ok: true } });
+          return;
+        }
+
+        if (method === "ui.closeFloating") {
+          closePluginFloatingPanel(pluginId);
+          reply(msg.id, { result: { ok: true } });
+          return;
+        }
+
+        if (method === "ui.setFloatingBounds") {
+          updatePluginFloatingBounds(pluginId, {
+            x: typeof params.x === "number" ? params.x : undefined,
+            y: typeof params.y === "number" ? params.y : undefined,
+            width: typeof params.width === "number" ? params.width : undefined,
+            height: typeof params.height === "number" ? params.height : undefined,
+          });
+          reply(msg.id, { result: { ok: true } });
+          return;
+        }
+
+        if (method === "notifications.send") {
+          if (!permSet.has("ui.notifications")) {
+            reply(msg.id, {
+              error: { code: -32001, message: "missing ui.notifications permission" },
+            });
+            return;
+          }
+          if (!canDeliverPluginNotification(pluginId)) {
+            reply(msg.id, {
+              result: { delivered: false, channel: "rate_limited" },
+            });
+            return;
+          }
+          const nTitle = typeof params.title === "string" ? params.title.slice(0, 100) : pluginId;
+          const nBody = typeof params.body === "string" ? params.body.slice(0, 300) : "";
+          if (
+            typeof Notification !== "undefined" &&
+            Notification.permission === "granted"
+          ) {
+            try {
+              new Notification(nTitle, {
+                body: nBody,
+                tag: typeof params.tag === "string" ? params.tag : `kuku-plugin:${pluginId}`,
+              });
+              reply(msg.id, { result: { delivered: true, channel: "os" } });
+              return;
+            } catch {
+              // Fall back to in-app toast below.
+            }
+          }
+          ctx?.onToast?.(nBody ? `${nTitle}: ${nBody}` : nTitle);
+          reply(msg.id, { result: { delivered: true, channel: "toast" } });
+          return;
+        }
+
+        if (method === "theme.list") {
+          reply(msg.id, { result: listPluginThemes() });
+          return;
+        }
+
+        if (method === "theme.register") {
+          if (!permSet.has("theme.write")) {
+            reply(msg.id, { error: { code: -32001, message: "missing theme.write permission" } });
+            return;
+          }
+          const tid = typeof params.id === "string" ? params.id.trim() : "";
+          if (!tid) {
+            reply(msg.id, { error: { code: -32602, message: "theme id is required" } });
+            return;
+          }
+          const tokens =
+            params.tokens && typeof params.tokens === "object" && !Array.isArray(params.tokens)
+              ? (params.tokens as Record<string, string>)
+              : {};
+          const pack = registerPluginTheme(pluginId, {
+            id: tid,
+            name: typeof params.name === "string" ? params.name : tid,
+            mode:
+              params.mode === "light" || params.mode === "dark" || params.mode === "auto"
+                ? params.mode
+                : "auto",
+            tokens,
+          });
+          reply(msg.id, { result: { ok: true, id: pack.id } });
+          return;
+        }
+
+        if (method === "theme.apply") {
+          if (!permSet.has("theme.write")) {
+            reply(msg.id, { error: { code: -32001, message: "missing theme.write permission" } });
+            return;
+          }
+          const themeId = typeof params.themeId === "string" ? params.themeId.trim() : "";
+          const ok = applyPluginTheme(pluginId, themeId);
+          reply(msg.id, { result: { ok, id: themeId } });
+          return;
+        }
+
+        if (method === "theme.reset") {
+          if (!permSet.has("theme.write")) {
+            reply(msg.id, { error: { code: -32001, message: "missing theme.write permission" } });
+            return;
+          }
+          resetPluginTheme(pluginId);
           reply(msg.id, { result: { ok: true } });
           return;
         }
@@ -312,6 +531,225 @@ function PluginIframeSandboxInner({
           return;
         }
 
+        if (method === "session.getState") {
+          if (!permSet.has("session.lifecycle:read") && !permSet.has("device.list:read")) {
+            reply(msg.id, {
+              error: { code: -32001, message: "missing session.lifecycle:read permission" },
+            });
+            return;
+          }
+          reply(msg.id, {
+            result: {
+              connected: Boolean(ctx?.activeHost?.connected && ctx?.activeTarget),
+              hostId: ctx?.activeHost?.host_id ?? ctx?.activeHostId ?? null,
+              hostName: ctx?.activeHost?.host_name ?? null,
+              targetId: ctx?.activeTarget?.id ?? ctx?.activeTargetId ?? null,
+              targetName: ctx?.activeTarget?.name ?? null,
+              viewportWidth: ctx?.stageStats?.viewportWidth ?? ctx?.activeTarget?.resolution?.[0] ?? 0,
+              viewportHeight: ctx?.stageStats?.viewportHeight ?? ctx?.activeTarget?.resolution?.[1] ?? 0,
+              fps: ctx?.stageStats?.fps ?? 0,
+              rttMs: ctx?.stageStats?.rttMs ?? ctx?.activeHost?.rtt_ms ?? 0,
+              transportKind: ctx?.stageStats?.transportKind ?? ctx?.activeHost?.transport_kind ?? "unknown",
+            },
+          });
+          return;
+        }
+
+        if (method === "session.snapshotFrame") {
+          if (!permSet.has("session.frame:snapshot")) {
+            reply(msg.id, {
+              error: { code: -32001, message: "missing session.frame:snapshot permission" },
+            });
+            return;
+          }
+          const now = Date.now();
+          if (now - lastSnapshotAtRef.current < MAX_SNAPSHOT_INTERVAL_MS) {
+            reply(msg.id, { error: { code: -32008, message: "snapshot rate limit exceeded (max 2/s)" } });
+            return;
+          }
+          if (!ctx?.captureStageSnapshot) {
+            reply(msg.id, { error: { code: -32004, message: "no active stage snapshot provider" } });
+            return;
+          }
+          lastSnapshotAtRef.current = now;
+          void ctx
+            .captureStageSnapshot({
+              maxWidth: typeof params.maxWidth === "number" ? params.maxWidth : 720,
+              quality: typeof params.quality === "number" ? params.quality : 0.72,
+              format: params.format === "image/png" ? "image/png" : "image/jpeg",
+            })
+            .then((snap) => reply(msg.id, { result: snap }))
+            .catch((err: unknown) =>
+              reply(msg.id, { error: { code: -32005, message: String(err) } })
+            );
+          return;
+        }
+
+        if (method === "session.injectInput") {
+          if (!permSet.has("session.input:inject")) {
+            reply(msg.id, {
+              error: { code: -32001, message: "missing session.input:inject permission" },
+            });
+            return;
+          }
+          const now = Date.now();
+          if (now - lastInjectAtRef.current < MAX_INPUT_INJECT_INTERVAL_MS) {
+            reply(msg.id, { error: { code: -32008, message: "input injection rate limit exceeded (max 30/s)" } });
+            return;
+          }
+          if (!markPluginInputInjected()) {
+            reply(msg.id, { error: { code: -32009, message: "input injection halted by emergency stop" } });
+            return;
+          }
+          if (!ctx?.injectStageInput) {
+            reply(msg.id, { error: { code: -32004, message: "input injection bridge unavailable" } });
+            return;
+          }
+          lastInjectAtRef.current = now;
+          void ctx
+            .injectStageInput(params)
+            .then(() => reply(msg.id, { result: { ok: true } }))
+            .catch((err: unknown) =>
+              reply(msg.id, { error: { code: -32005, message: String(err) } })
+            );
+          return;
+        }
+
+        if (method === "session.emergencyStop") {
+          triggerPluginInputEmergencyStop();
+          ctx?.onEmergencyStopInput?.();
+          reply(msg.id, { result: { stopped: true } });
+          return;
+        }
+
+        if (method === "stage.setCursor") {
+          if (!permSet.has("stage.cursor")) {
+            reply(msg.id, { error: { code: -32001, message: "missing stage.cursor permission" } });
+            return;
+          }
+          const styleRaw = params.style;
+          const style =
+            styleRaw === "crosshair" ||
+            styleRaw === "spotlight" ||
+            styleRaw === "ring" ||
+            styleRaw === "custom_svg"
+              ? styleRaw
+              : "default";
+          setPluginStageCursor(pluginId, {
+            style,
+            color: typeof params.color === "string" ? params.color : undefined,
+            sizePx: typeof params.sizePx === "number" ? params.sizePx : undefined,
+            hotspotX: typeof params.hotspotX === "number" ? params.hotspotX : undefined,
+            hotspotY: typeof params.hotspotY === "number" ? params.hotspotY : undefined,
+            svgDataUri: typeof params.svgDataUri === "string" ? params.svgDataUri : undefined,
+            hideNativeCursor: Boolean(params.hideNativeCursor),
+          });
+          reply(msg.id, { result: { ok: true } });
+          return;
+        }
+
+        if (method === "stage.resetCursor") {
+          resetPluginStageCursor(pluginId);
+          reply(msg.id, { result: { ok: true } });
+          return;
+        }
+
+        if (method === "gesture.register") {
+          if (!permSet.has("gesture.bind")) {
+            reply(msg.id, { error: { code: -32001, message: "missing gesture.bind permission" } });
+            return;
+          }
+          const gid = typeof params.id === "string" ? params.id.trim() : "";
+          const trigger = params.trigger as RuntimeGestureTrigger;
+          const action = params.action as RuntimeGestureAction;
+          if (!gid || !trigger || !action) {
+            reply(msg.id, { error: { code: -32602, message: "invalid gesture binding" } });
+            return;
+          }
+          const saved = registerPluginGesture(pluginId, {
+            id: gid,
+            trigger,
+            button:
+              params.button === "left" || params.button === "right" || params.button === "middle"
+                ? params.button
+                : "left",
+            holdMs: typeof params.holdMs === "number" ? params.holdMs : undefined,
+            moveTolerancePx:
+              typeof params.moveTolerancePx === "number" ? params.moveTolerancePx : undefined,
+            action,
+            keyCombo: typeof params.keyCombo === "string" ? params.keyCombo : undefined,
+          });
+          reply(msg.id, { result: { ok: true, id: saved.id } });
+          return;
+        }
+
+        if (method === "gesture.unregister") {
+          unregisterPluginGesture(pluginId, typeof params.id === "string" ? params.id : "");
+          reply(msg.id, { result: { ok: true } });
+          return;
+        }
+
+        if (method === "gesture.list") {
+          reply(msg.id, { result: listPluginGestures(pluginId) });
+          return;
+        }
+
+        if (method === "network.getStats") {
+          if (!permSet.has("network.policy:read") && !permSet.has("network.policy:write")) {
+            reply(msg.id, {
+              error: { code: -32001, message: "missing network.policy:read permission" },
+            });
+            return;
+          }
+          reply(msg.id, {
+            result: {
+              transportKind: ctx?.stageStats?.transportKind ?? ctx?.activeHost?.transport_kind ?? "unknown",
+              rttMs: ctx?.stageStats?.rttMs ?? ctx?.activeHost?.rtt_ms ?? 0,
+              fps: ctx?.stageStats?.fps ?? 0,
+              connected: Boolean(ctx?.activeHost?.connected),
+            },
+          });
+          return;
+        }
+
+        if (method === "network.getPolicy") {
+          if (!permSet.has("network.policy:read") && !permSet.has("network.policy:write")) {
+            reply(msg.id, {
+              error: { code: -32001, message: "missing network.policy:read permission" },
+            });
+            return;
+          }
+          reply(msg.id, { result: getPluginNetworkPolicy() });
+          return;
+        }
+
+        if (method === "network.setPolicy") {
+          if (!permSet.has("network.policy:write")) {
+            reply(msg.id, {
+              error: { code: -32001, message: "missing network.policy:write permission" },
+            });
+            return;
+          }
+          reply(msg.id, { result: setPluginNetworkPolicy(params) });
+          return;
+        }
+
+        if (method === "media.getQos") {
+          reply(msg.id, { result: getPluginMediaQosPolicy() });
+          return;
+        }
+
+        if (method === "media.setQos") {
+          if (!permSet.has("media.qos:write")) {
+            reply(msg.id, {
+              error: { code: -32001, message: "missing media.qos:write permission" },
+            });
+            return;
+          }
+          reply(msg.id, { result: setPluginMediaQosPolicy(params) });
+          return;
+        }
+
         const hasConfigScope =
           permSet.has("storage.local") || permSet.has("ui.settings");
 
@@ -322,11 +760,9 @@ function PluginIframeSandboxInner({
             });
             return;
           }
-          const cfg = stripSecretFields(
-            pluginId,
-            pluginRegistry.getPluginConfig(pluginId)
-          );
-          reply(msg.id, { result: cfg });
+          reply(msg.id, {
+            result: stripSecretFields(pluginId, pluginRegistry.getPluginConfig(pluginId)),
+          });
           return;
         }
 
@@ -341,11 +777,9 @@ function PluginIframeSandboxInner({
             params.patch && typeof params.patch === "object" && !Array.isArray(params.patch)
               ? (params.patch as Record<string, unknown>)
               : params;
-          const updated = stripSecretFields(
-            pluginId,
-            pluginRegistry.updatePluginConfig(pluginId, patch)
-          );
-          reply(msg.id, { result: updated });
+          reply(msg.id, {
+            result: stripSecretFields(pluginId, pluginRegistry.updatePluginConfig(pluginId, patch)),
+          });
           return;
         }
 
@@ -356,11 +790,9 @@ function PluginIframeSandboxInner({
             });
             return;
           }
-          const reset = stripSecretFields(
-            pluginId,
-            pluginRegistry.resetPluginConfig(pluginId)
-          );
-          reply(msg.id, { result: reset });
+          reply(msg.id, {
+            result: stripSecretFields(pluginId, pluginRegistry.resetPluginConfig(pluginId)),
+          });
           return;
         }
 
@@ -490,6 +922,123 @@ function PluginIframeSandboxInner({
           return;
         }
 
+        if (method === "stream.open") {
+          if (!permSet.has("krp.stream:binary")) {
+            reply(msg.id, { error: { code: -32001, message: "missing krp.stream:binary permission" } });
+            return;
+          }
+          const tag = typeof params.tag === "string" ? params.tag : "data";
+          const comp =
+            params.compression === "gzip" || params.compression === "deflate"
+              ? params.compression
+              : "none";
+          const st = openPluginBinaryStream(pluginId, tag, comp);
+          reply(msg.id, { result: { streamId: st.streamId } });
+          return;
+        }
+
+        if (method === "stream.write") {
+          if (!permSet.has("krp.stream:binary")) {
+            reply(msg.id, { error: { code: -32001, message: "missing krp.stream:binary permission" } });
+            return;
+          }
+          const streamId = typeof params.streamId === "string" ? params.streamId : "";
+          const dataBase64 = typeof params.dataBase64 === "string" ? params.dataBase64 : "";
+          const wr = writePluginBinaryStream(pluginId, streamId, dataBase64);
+          reply(msg.id, { result: wr });
+          return;
+        }
+
+        if (method === "stream.close") {
+          closePluginBinaryStream(pluginId, typeof params.streamId === "string" ? params.streamId : "");
+          reply(msg.id, { result: { ok: true } });
+          return;
+        }
+
+        if (method === "ext.sendBinary") {
+          if (!permSet.has("krp.stream:binary") || !permSet.has("krp.ext:send")) {
+            reply(msg.id, {
+              error: { code: -32001, message: "missing krp.stream:binary or krp.ext:send permission" },
+            });
+            return;
+          }
+          const schema = typeof params.schema === "string" ? params.schema.trim() : "";
+          const requiredPrefix = `ext.plugin.${pluginId}.`;
+          if (!schema.startsWith(requiredPrefix)) {
+            reply(msg.id, { error: { code: -32002, message: `schema must start with '${requiredPrefix}'` } });
+            return;
+          }
+          const dataBase64 = typeof params.dataBase64 === "string" ? params.dataBase64 : "";
+          const comp =
+            params.compression === "gzip" || params.compression === "deflate"
+              ? params.compression
+              : "none";
+          if (!ctx?.onSendBinaryExt) {
+            reply(msg.id, { result: { ok: true, queued: false } });
+            return;
+          }
+          void ctx
+            .onSendBinaryExt(schema, dataBase64, comp)
+            .then(() => reply(msg.id, { result: { ok: true } }))
+            .catch((err: unknown) =>
+              reply(msg.id, { error: { code: -32005, message: String(err) } })
+            );
+          return;
+        }
+
+        if (method === "net.fetch") {
+          const rawUrl = typeof params.url === "string" ? params.url : "";
+          const checked = validatePluginFetchUrl(rawUrl, permSet);
+          if (!checked.ok) {
+            reply(msg.id, { error: { code: -32002, message: checked.error } });
+            return;
+          }
+          const ctrl = new AbortController();
+          const timeoutMs =
+            typeof params.timeoutMs === "number"
+              ? Math.max(1000, Math.min(15000, params.timeoutMs))
+              : 10000;
+          const timer = window.setTimeout(() => ctrl.abort(), timeoutMs);
+          const fetchMethod =
+            params.method === "POST" ||
+            params.method === "PUT" ||
+            params.method === "PATCH" ||
+            params.method === "DELETE"
+              ? params.method
+              : "GET";
+          const fetchHeaders =
+            params.headers && typeof params.headers === "object" && !Array.isArray(params.headers)
+              ? (params.headers as Record<string, string>)
+              : undefined;
+          const fetchBody = typeof params.body === "string" ? params.body : undefined;
+          void fetch(checked.url, {
+            method: fetchMethod,
+            headers: fetchHeaders,
+            body: fetchMethod === "GET" ? undefined : fetchBody,
+            signal: ctrl.signal,
+            credentials: "omit",
+          })
+            .then(async (resp) => {
+              const rawText = await resp.text();
+              const headers: Record<string, string> = {};
+              resp.headers.forEach((v, k) => {
+                headers[k] = v;
+              });
+              reply(msg.id, {
+                result: {
+                  status: resp.status,
+                  headers,
+                  bodyText: rawText.slice(0, MAX_FETCH_RESPONSE_BYTES),
+                },
+              });
+            })
+            .catch((err: unknown) =>
+              reply(msg.id, { error: { code: -32005, message: String(err) } })
+            )
+            .finally(() => window.clearTimeout(timer));
+          return;
+        }
+
         if (method === "ext.send") {
           if (!permSet.has("krp.ext:send")) {
             reply(msg.id, {
@@ -544,7 +1093,7 @@ function PluginIframeSandboxInner({
     return () => {
       window.removeEventListener("message", handleMessage);
     };
-  }, [pluginId, permSet, onSendExt]);
+  }, [pluginId, permSet, onSendExt, title, safeEntry]);
 
   return (
     <iframe
@@ -559,7 +1108,7 @@ function PluginIframeSandboxInner({
 }
 
 /**
- * Tier-2 sandboxed UI plugin host (ABI v1.1).
+ * Tier-2 sandboxed UI plugin host (ABI v1.2.0).
  * Renders plugin assets inside a zero-same-origin iframe (`sandbox="allow-scripts"`)
  * backed by a strict JSON-RPC 2.0 `postMessage` bridge scoped to declared permissions.
  *

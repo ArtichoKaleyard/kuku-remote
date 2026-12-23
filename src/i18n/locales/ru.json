@@ -4253,7 +4253,9 @@
     "devModeEnabledToast": "Режим разработчика включён",
     "devModeDisabledToast": "Режим разработчика выключен",
     "customInstalledTitle": "Установленные сторонние плагины",
-    "openSandboxBtn": "Открыть"
+    "openSandboxBtn": "Открыть",
+    "openFloatingBtn": "Плавающее",
+    "stopInputInjectBtn": "Остановить ввод плагина"
   },
   "pluginCatalog": {
     "terminal": {

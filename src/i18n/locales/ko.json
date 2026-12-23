@@ -4253,7 +4253,9 @@
     "devModeEnabledToast": "개발자 모드가 활성화되었습니다",
     "devModeDisabledToast": "개발자 모드가 비활성화되었습니다",
     "customInstalledTitle": "설치된 타사 플러그인",
-    "openSandboxBtn": "열기"
+    "openSandboxBtn": "열기",
+    "openFloatingBtn": "플로팅",
+    "stopInputInjectBtn": "플러그인 입력 중지"
   },
   "pluginCatalog": {
     "terminal": {

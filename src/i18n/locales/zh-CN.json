@@ -4252,7 +4252,9 @@
     "devModeEnabledToast": "开发者模式已开启",
     "devModeDisabledToast": "开发者模式已关闭",
     "customInstalledTitle": "已安装的第三方插件",
-    "openSandboxBtn": "打开"
+    "openSandboxBtn": "打开",
+    "openFloatingBtn": "悬浮窗",
+    "stopInputInjectBtn": "停止插件输入"
   },
   "pluginCatalog": {
     "terminal": {

@@ -4253,7 +4253,9 @@
     "devModeEnabledToast": "開發者模式已開啟",
     "devModeDisabledToast": "開發者模式已關閉",
     "customInstalledTitle": "已安裝的第三方外掛",
-    "openSandboxBtn": "開啟"
+    "openSandboxBtn": "開啟",
+    "openFloatingBtn": "懸浮窗",
+    "stopInputInjectBtn": "停止外掛輸入"
   },
   "pluginCatalog": {
     "terminal": {

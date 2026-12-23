@@ -4253,7 +4253,9 @@
     "devModeEnabledToast": "開発者モードを有効にしました",
     "devModeDisabledToast": "開発者モードを無効にしました",
     "customInstalledTitle": "インストール済みのサードパーティプラグイン",
-    "openSandboxBtn": "開く"
+    "openSandboxBtn": "開く",
+    "openFloatingBtn": "フローティング",
+    "stopInputInjectBtn": "プラグイン入力を停止"
   },
   "pluginCatalog": {
     "terminal": {

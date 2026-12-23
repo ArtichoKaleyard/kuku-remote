@@ -1,0 +1,152 @@
+interface NodeTestApi {
+  describe(name: string, fn: () => void | Promise<void>): Promise<void>;
+  it(name: string, fn: () => void | Promise<void>): Promise<void>;
+}
+
+interface NodeAssertStrict {
+  equal<T>(actual: T, expected: T, message?: string): void;
+  deepEqual<T>(actual: T, expected: T, message?: string): void;
+  ok(value: unknown, message?: string): asserts value;
+}
+
+const NODE_TEST_SPEC: string = "node:test";
+const NODE_ASSERT_SPEC: string = "node:assert/strict";
+const { describe, it }: NodeTestApi = (await import(NODE_TEST_SPEC)) as NodeTestApi;
+const assert: NodeAssertStrict = (
+  (await import(NODE_ASSERT_SPEC)) as { default: NodeAssertStrict }
+).default;
+import {
+  applyPluginTheme,
+  canDeliverPluginNotification,
+  closePluginBinaryStream,
+  detectMultiTouchSwipe,
+  getActivePluginThemeKey,
+  getPluginMediaQosPolicy,
+  getPluginNetworkPolicy,
+  isSafeCssValue,
+  isWithinMoveTolerance,
+  listPluginGestures,
+  openPluginBinaryStream,
+  openPluginFloatingPanel,
+  registerPluginGesture,
+  registerPluginTheme,
+  revokePluginRuntimeResources,
+  sanitizeSvgDataUri,
+  sanitizeThemeTokens,
+  setPluginMediaQosPolicy,
+  setPluginNetworkPolicy,
+  setPluginStageCursor,
+  validatePluginFetchUrl,
+  writePluginBinaryStream,
+} from "./pluginRuntimeBus.ts";
+
+describe("pluginRuntimeBus (ABI v1.2)", () => {
+  it("sanitizes theme pack tokens and blocks CSS injection", () => {
+    assert.equal(isSafeCssValue("#0ea5e9"), true);
+    assert.equal(isSafeCssValue("red; background:url(javascript:alert(1))"), false);
+    const cleaned = sanitizeThemeTokens({
+      "--primary": "#0ea5e9",
+      "--evil": "#fff",
+      "--background": "url(https://evil.example/bg.png)",
+    });
+    assert.deepEqual(cleaned, { "--primary": "#0ea5e9" });
+
+    registerPluginTheme("dev.acme.theme", {
+      id: "ocean",
+      name: "Ocean",
+      tokens: { "--primary": "#0ea5e9", "--bad": "1" },
+    });
+    assert.equal(applyPluginTheme("dev.acme.theme", "ocean"), true);
+    assert.equal(getActivePluginThemeKey(), "dev.acme.theme:ocean");
+    revokePluginRuntimeResources("dev.acme.theme");
+    assert.equal(getActivePluginThemeKey(), null);
+  });
+
+  it("sanitizes SVG cursor data URIs and blocks script injection", () => {
+    const okSvg = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'><circle r='6'/></svg>";
+    const badSvg = "data:image/svg+xml,<svg><script>alert(1)</script></svg>";
+    assert.ok(sanitizeSvgDataUri(okSvg));
+    assert.equal(sanitizeSvgDataUri(badSvg), undefined);
+    assert.equal(sanitizeSvgDataUri("https://evil.example/c.svg"), undefined);
+
+    const spec = setPluginStageCursor("dev.acme.cur", {
+      style: "custom_svg",
+      svgDataUri: badSvg,
+      sizePx: 999,
+    });
+    assert.equal(spec.style, "ring");
+    assert.equal(spec.sizePx, 96);
+    revokePluginRuntimeResources("dev.acme.cur");
+  });
+
+  it("recognizes multi-touch swipes and enforces long-press move tolerance", () => {
+    assert.equal(isWithinMoveTolerance(6, 8, 10), true);
+    assert.equal(isWithinMoveTolerance(12, 8, 10), false);
+    assert.equal(detectMultiTouchSwipe(0, -80, 3), "three_finger_swipe_up");
+    assert.equal(detectMultiTouchSwipe(90, 10, 3), "three_finger_swipe_right");
+    assert.equal(detectMultiTouchSwipe(0, -80, 2), null);
+    assert.equal(detectMultiTouchSwipe(0, -20, 3), null);
+
+    registerPluginGesture("dev.acme.g", {
+      id: "lp",
+      trigger: "mouse_long_press",
+      holdMs: 99999,
+      action: "right_click",
+    });
+    assert.equal(listPluginGestures("dev.acme.g")[0]?.holdMs, 3000);
+    revokePluginRuntimeResources("dev.acme.g");
+    assert.equal(listPluginGestures("dev.acme.g").length, 0);
+  });
+
+  it("blocks SSRF targets and undeclared domains in validatePluginFetchUrl", () => {
+    assert.equal(
+      validatePluginFetchUrl("https://api.openai.com/v1/chat", ["net.https:api.openai.com"]).ok,
+      true
+    );
+    assert.equal(
+      validatePluginFetchUrl("https://sub.example.com/a", ["net.https:*.example.com"]).ok,
+      true
+    );
+    assert.equal(
+      validatePluginFetchUrl("http://api.openai.com/v1", ["net.https:api.openai.com"]).ok,
+      false
+    );
+    assert.equal(
+      validatePluginFetchUrl("https://127.0.0.1/admin", ["net.https:127.0.0.1"]).ok,
+      false
+    );
+    assert.equal(
+      validatePluginFetchUrl("https://10.0.0.1/internal", ["net.https:10.0.0.1"]).ok,
+      false
+    );
+    assert.equal(
+      validatePluginFetchUrl("https://evil.example/", ["net.https:api.openai.com"]).ok,
+      false
+    );
+  });
+
+  it("rate limits notifications, clamps network/QoS policies, and limits streams", () => {
+    const t0 = 1_700_000_000_000;
+    assert.equal(canDeliverPluginNotification("dev.acme.n", t0), true);
+    assert.equal(canDeliverPluginNotification("dev.acme.n", t0 + 100), true);
+    assert.equal(canDeliverPluginNotification("dev.acme.n", t0 + 200), true);
+    assert.equal(canDeliverPluginNotification("dev.acme.n", t0 + 300), false);
+    assert.equal(canDeliverPluginNotification("dev.acme.n", t0 + 7000), true);
+
+    const np = setPluginNetworkPolicy({ relay_fallback_ms: 50, p2p_retry_limit: 99 });
+    assert.equal(np.relay_fallback_ms, 400);
+    assert.equal(np.p2p_retry_limit, 10);
+    assert.equal(getPluginNetworkPolicy().relay_fallback_ms, 400);
+
+    const qos = setPluginMediaQosPolicy({ target_fps: 240, max_bitrate_kbps: 100 });
+    assert.equal(qos.target_fps, 144);
+    assert.equal(qos.max_bitrate_kbps, 300);
+    assert.equal(getPluginMediaQosPolicy().target_fps, 144);
+
+    openPluginFloatingPanel({ pluginId: "dev.acme.f", width: 9999, height: 10 });
+    const s = openPluginBinaryStream("dev.acme.f", "sync", "gzip");
+    assert.equal(writePluginBinaryStream("dev.acme.f", s.streamId, "SGVsbG8=").ok, true);
+    closePluginBinaryStream("dev.acme.f", s.streamId);
+    revokePluginRuntimeResources("dev.acme.f");
+  });
+});

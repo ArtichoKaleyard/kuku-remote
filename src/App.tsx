@@ -226,6 +226,9 @@ import {
   saveFolderMappingRules,
   type FolderMappingRule,
 } from "./plugins/folderMappingEngine";
+import { PluginFloatingDock } from "./plugins/PluginFloatingDock";
+import type { PluginIframeSandboxHostContext } from "./plugins/PluginIframeSandbox";
+import { emitPluginBusEvent } from "./plugins/pluginRuntimeBus";
 import type { LegacyMigrationSignals, OfficialPluginId } from "./plugins/pluginTypes";
 
 const LazyScreenWallGridView = lazy(() =>
@@ -24174,6 +24177,104 @@ export default function App() {
     [handleOpenWirelessSecondDisplay, openSettings]
   );
 
+  const pluginSandboxHostContext = useMemo<PluginIframeSandboxHostContext>(
+    () => ({
+      appVersion: "0.1.9",
+      platform: isNativeMobilePlatform() ? "mobile" : isWebControllerRuntime() ? "web" : "desktop",
+      theme,
+      hosts,
+      activeHostId: activeHost?.host_id ?? null,
+      activeTargetId: activeTarget?.id ?? null,
+      activeHost,
+      activeTarget,
+      stageStats: {
+        rttMs: activeHost?.rtt_ms ?? 0,
+        transportKind: activeHost?.transport_kind ?? "unknown",
+        viewportWidth: activeTarget?.resolution?.[0] ?? 0,
+        viewportHeight: activeTarget?.resolution?.[1] ?? 0,
+      },
+      onToast: showToast,
+      onOpenSlot: (target) => {
+        if (target === "settings") openSettings();
+        else setActiveSection(target);
+      },
+      captureStageSnapshot: async (opts) => {
+        const src = canvasRef.current;
+        if (!src || src.width === 0 || src.height === 0) {
+          throw new Error("active stage canvas is empty");
+        }
+        const maxW = Math.max(120, Math.min(1920, opts.maxWidth ?? 720));
+        const scale = src.width > maxW ? maxW / src.width : 1;
+        const w = Math.max(1, Math.round(src.width * scale));
+        const h = Math.max(1, Math.round(src.height * scale));
+        const off = document.createElement("canvas");
+        off.width = w;
+        off.height = h;
+        const ctx2d = off.getContext("2d");
+        if (!ctx2d) throw new Error("2d context unavailable");
+        ctx2d.drawImage(src, 0, 0, w, h);
+        const fmt = opts.format === "image/png" ? "image/png" : "image/jpeg";
+        return {
+          dataUrl: off.toDataURL(fmt, opts.quality ?? 0.72),
+          width: w,
+          height: h,
+          format: fmt,
+          capturedAtMs: Date.now(),
+        };
+      },
+      injectStageInput: async (action) => {
+        if (!activeHost || !activeTarget) {
+          throw new Error("no active remote session");
+        }
+        const kind = String(action.kind ?? "");
+        const x = Number(action.x ?? 0);
+        const y = Number(action.y ?? 0);
+        const btn =
+          action.button === "right" ? 2 : action.button === "middle" ? 4 : 1;
+        if (kind === "mouse_move") {
+          await remoteApi.sendRemotePointer(activeHost.host_id, Boolean(action.relative), 0, Math.round(x), Math.round(y));
+        } else if (kind === "mouse_down") {
+          await remoteApi.sendRemotePointer(activeHost.host_id, false, btn, Math.round(x), Math.round(y));
+        } else if (kind === "mouse_up") {
+          await remoteApi.sendRemotePointer(activeHost.host_id, false, 0, Math.round(x), Math.round(y));
+        } else if (kind === "mouse_click") {
+          await remoteApi.sendRemotePointer(activeHost.host_id, false, btn, Math.round(x), Math.round(y));
+          await remoteApi.sendRemotePointer(activeHost.host_id, false, 0, Math.round(x), Math.round(y));
+        } else if (kind === "mouse_long_press") {
+          const holdMs = Math.max(200, Math.min(3000, Number(action.holdMs ?? 550)));
+          await remoteApi.sendRemotePointer(activeHost.host_id, false, btn, Math.round(x), Math.round(y));
+          await new Promise((r) => window.setTimeout(r, holdMs));
+          await remoteApi.sendRemotePointer(activeHost.host_id, false, 0, Math.round(x), Math.round(y));
+        } else if (kind === "mouse_wheel") {
+          await remoteApi.sendRemoteWheel(activeHost.host_id, Boolean(action.lineUnits), Number(action.dx ?? 0), Number(action.dy ?? 0));
+        } else if (kind === "trackpad_gesture") {
+          await remoteApi.sendRemoteTrackpadGesture(
+            activeHost.host_id,
+            Number(action.gestureKind ?? 0),
+            Number(action.phase ?? 0),
+            Number(action.value ?? 0),
+            Number(action.auxValue ?? 0)
+          );
+        } else if (kind === "key_combo" && typeof action.combo === "string") {
+          await remoteApi.sendRemoteKeyCombo(activeHost.host_id, activeTarget.id, action.combo);
+        } else if (kind === "text_type" && typeof action.text === "string") {
+          await remoteApi.sendRemoteText(activeHost.host_id, action.text);
+        }
+      },
+    }),
+    [theme, hosts, activeHost, activeTarget, showToast, openSettings]
+  );
+
+  useEffect(() => {
+    emitPluginBusEvent({
+      name: activeHost?.connected && activeTarget ? "session.connected" : "session.disconnected",
+      params: {
+        hostId: activeHost?.host_id ?? null,
+        targetId: activeTarget?.id ?? null,
+      },
+    });
+  }, [activeHost?.host_id, activeHost?.connected, activeTarget?.id]);
+
   const renderPluginCenterView = () => (
     <PluginSlotErrorBoundary pluginId="core.plugins">
       <Suspense
@@ -24194,6 +24295,7 @@ export default function App() {
           onShowToast={showToast}
           onOpenSettingsSection={(sec) => openSettings(sec)}
           onOpenPluginWorkspace={handleOpenPluginWorkspace}
+          sandboxHostContext={pluginSandboxHostContext}
           richPanelContext={{
             agentHostStatus,
             cloudNodes,
@@ -24861,6 +24963,7 @@ export default function App() {
         >
           {renderStageView(false)}
           {sharedModals}
+      <PluginFloatingDock hostContext={pluginSandboxHostContext} />
         </div>
       );
     }
@@ -25183,6 +25286,7 @@ export default function App() {
           onOpenAppLockSetup={() => setAppLockSetupOpen(true)}
         />
         {sharedModals}
+      <PluginFloatingDock hostContext={pluginSandboxHostContext} />
       </div>
     );
   }
@@ -25689,6 +25793,7 @@ export default function App() {
       </div>
 
       {sharedModals}
+      <PluginFloatingDock hostContext={pluginSandboxHostContext} />
       {CLOUD_COMPILED_IN && cloudEnabled && autoRollbackNotice && (
         <AutoRollbackRecoveryDialog
           notice={autoRollbackNotice}

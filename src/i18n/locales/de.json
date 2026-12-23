@@ -4253,7 +4253,9 @@
     "devModeEnabledToast": "Entwicklermodus aktiviert",
     "devModeDisabledToast": "Entwicklermodus deaktiviert",
     "customInstalledTitle": "Installierte Drittanbieter-Plugins",
-    "openSandboxBtn": "Öffnen"
+    "openSandboxBtn": "Öffnen",
+    "openFloatingBtn": "Schwebend",
+    "stopInputInjectBtn": "Plugin-Eingabe stoppen"
   },
   "pluginCatalog": {
     "terminal": {

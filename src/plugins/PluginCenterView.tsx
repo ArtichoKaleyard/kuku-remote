@@ -39,7 +39,8 @@ import {
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { getOfficialPluginDescriptor, isOfficialPluginId } from "./officialCatalog";
-import { PluginIframeSandbox } from "./PluginIframeSandbox";
+import { PluginIframeSandbox, type PluginIframeSandboxHostContext } from "./PluginIframeSandbox";
+import { openPluginFloatingPanel } from "./pluginRuntimeBus";
 import {
   detectLegacyPluginMigrations,
   isStorePluginChannel,
@@ -83,6 +84,7 @@ export interface PluginCenterViewProps {
   onOpenSettingsSection?: (section: "general" | "display" | "security" | "account" | "extensions") => void;
   onOpenPluginWorkspace?: (pluginId: OfficialPluginId) => void;
   richPanelContext?: Record<string, unknown>;
+  sandboxHostContext?: PluginIframeSandboxHostContext;
 }
 
 const CATEGORY_ORDER: readonly ("all" | PluginCategory)[] = [
@@ -126,6 +128,7 @@ export function PluginCenterView({
   onOpenSettingsSection,
   onOpenPluginWorkspace,
   richPanelContext,
+  sandboxHostContext,
 }: PluginCenterViewProps) {
   const snapshot = usePluginsSnapshot();
   const isStore = isStorePluginChannel();
@@ -1094,16 +1097,52 @@ export function PluginCenterView({
                     </div>
                     <div className="ku-plugins-card-actions">
                       {isEnabled && (
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          className="h-7 gap-1 px-2 text-xs"
-                          onClick={() => setSandboxPluginId(id)}
-                        >
-                          <Play className="size-3" />
-                          {t("plugins.openSandboxBtn")}
-                        </Button>
+                        <>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-7 gap-1 px-2 text-xs"
+                            onClick={() => setSandboxPluginId(id)}
+                          >
+                            <Play className="size-3" />
+                            {t("plugins.openSandboxBtn")}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 gap-1 px-2 text-xs"
+                            onClick={() => {
+                              openPluginFloatingPanel({
+                                pluginId: id,
+                                title: id,
+                                permissions: [
+                                  "storage.local",
+                                  "ui.settings",
+                                  "ui.workspace",
+                                  "ui.notifications",
+                                  "device.list:read",
+                                  "session.lifecycle:read",
+                                  "session.frame:snapshot",
+                                  "session.input:inject",
+                                  "gesture.bind",
+                                  "stage.cursor",
+                                  "theme.write",
+                                  "network.policy:read",
+                                  "network.policy:write",
+                                  "media.qos:write",
+                                  "fs.scoped:readwrite",
+                                  "krp.ext:send",
+                                  "krp.stream:binary",
+                                ],
+                              });
+                              onShowToast?.(t("plugins.openFloatingBtn"));
+                            }}
+                          >
+                            {t("plugins.openFloatingBtn")}
+                          </Button>
+                        </>
                       )}
                       {!isEnabled && (
                         <Button
@@ -1148,15 +1187,28 @@ export function PluginCenterView({
                   "storage.local",
                   "ui.settings",
                   "ui.workspace",
+                  "ui.notifications",
                   "device.list:read",
+                  "session.lifecycle:read",
+                  "session.frame:snapshot",
+                  "session.input:inject",
+                  "gesture.bind",
+                  "stage.cursor",
+                  "theme.write",
+                  "network.policy:read",
+                  "network.policy:write",
+                  "media.qos:write",
                   "fs.scoped:readwrite",
                   "krp.ext:send",
+                  "krp.stream:binary",
                 ]}
                 title={sandboxPluginId}
-                hostContext={{
-                  hosts: (richPanelContext?.hosts as ConnectedHostView[] | undefined) ?? [],
-                  onToast: onShowToast,
-                }}
+                hostContext={
+                  sandboxHostContext ?? {
+                    hosts: (richPanelContext?.hosts as ConnectedHostView[] | undefined) ?? [],
+                    onToast: onShowToast,
+                  }
+                }
               />
             )}
           </DialogContent>
