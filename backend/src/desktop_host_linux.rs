@@ -1858,12 +1858,42 @@ fn probe_x11_root_monitor() -> Vec<DesktopMonitorInfo> {
     }
 }
 
+/// Selects active DRM sysfs connectors when present, otherwise falls back to connected-but-
+/// disabled connectors (GNOME/Mutter DPMS-Off) so monitor enumeration and wake input never deadlock.
+#[cfg(any(target_os = "linux", test))]
+pub fn select_drm_sysfs_entries_with_dpms_fallback(
+    enabled_entries: &[(String, String, String)],
+    disabled_entries: &[(String, String, String)],
+) -> Vec<DesktopMonitorInfo> {
+    let active = parse_drm_sysfs_monitors(enabled_entries);
+    if !active.is_empty() {
+        return active;
+    }
+    parse_drm_sysfs_monitors(disabled_entries)
+}
+
+/// Returns `true` when DRM capture is genuinely available even if all CRTCs are temporarily
+/// powered off by KMS DPMS blanking at GDM pre-login or the GNOME lockscreen.
+#[cfg(any(target_os = "linux", test))]
+pub fn is_drm_capture_capable_even_if_dpms_off(
+    active_crtcs: u32,
+    monitors_len: usize,
+    cards_found: u32,
+    cap_sys_admin_ok: bool,
+    sysfs_connected: bool,
+) -> bool {
+    active_crtcs > 0
+        || monitors_len > 0
+        || (cards_found > 0 && cap_sys_admin_ok && sysfs_connected)
+}
+
 #[cfg(target_os = "linux")]
 fn probe_drm_sysfs_monitors_live() -> Vec<DesktopMonitorInfo> {
     let Ok(rd) = std::fs::read_dir("/sys/class/drm") else {
         return Vec::new();
     };
-    let mut raw_entries: Vec<(String, String, String)> = Vec::new();
+    let mut enabled_entries: Vec<(String, String, String)> = Vec::new();
+    let mut disabled_entries: Vec<(String, String, String)> = Vec::new();
     for item in rd.flatten() {
         let name = item.file_name().to_string_lossy().into_owned();
         if !name.starts_with("card") || !name.contains('-') {
@@ -1873,17 +1903,18 @@ fn probe_drm_sysfs_monitors_live() -> Vec<DesktopMonitorInfo> {
         let Ok(status) = std::fs::read_to_string(dir.join("status")) else {
             continue;
         };
-        if let Ok(enabled) = std::fs::read_to_string(dir.join("enabled"))
-            && enabled.trim().eq_ignore_ascii_case("disabled")
-        {
-            continue;
-        }
+        let is_disabled = std::fs::read_to_string(dir.join("enabled"))
+            .is_ok_and(|e| e.trim().eq_ignore_ascii_case("disabled"));
         let Ok(modes) = std::fs::read_to_string(dir.join("modes")) else {
             continue;
         };
-        raw_entries.push((name, status, modes));
+        if is_disabled {
+            disabled_entries.push((name, status, modes));
+        } else {
+            enabled_entries.push((name, status, modes));
+        }
     }
-    parse_drm_sysfs_monitors(&raw_entries)
+    select_drm_sysfs_entries_with_dpms_fallback(&enabled_entries, &disabled_entries)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -2183,13 +2214,15 @@ fn niri_logical_monitors() -> Vec<DesktopMonitorInfo> {
 
 #[cfg(target_os = "linux")]
 fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
-    if crate::linux_service::is_linux_prelogin_service_mode() {
+    let prelogin = crate::linux_service::is_linux_prelogin_service_mode();
+    if prelogin {
         let drm = crate::linux::drm_capture::list_drm_monitors();
         if !drm.is_empty() {
             return drm;
         }
     }
-    if super::is_linux_prefer_drm_capture()
+    if !prelogin
+        && super::is_linux_prefer_drm_capture()
         && let Some(resp) = crate::linux::helper_ipc::helper_list_drm_monitors()
         && !resp.monitors.is_empty()
     {
@@ -2252,7 +2285,8 @@ fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
     if !drm_mons.is_empty() {
         return drm_mons;
     }
-    if let Some(resp) = crate::linux::helper_ipc::helper_list_drm_monitors()
+    if !prelogin
+        && let Some(resp) = crate::linux::helper_ipc::helper_list_drm_monitors()
         && !resp.monitors.is_empty()
     {
         return resp.monitors;
@@ -2324,8 +2358,13 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
             Duration::from_secs(5)
         };
         let generation = if let Ok(g) = lk.lock() {
+            let effective_ttl = if g.monitors.is_empty() {
+                Duration::from_millis(400)
+            } else {
+                ttl
+            };
             if let Some(ts) = g.fetched_at
-                && ts.elapsed() < ttl
+                && ts.elapsed() < effective_ttl
             {
                 return g.monitors.clone();
             }
@@ -2558,12 +2597,27 @@ static HELPER_DRM_SCREEN_CACHE: OnceLock<Mutex<(Option<Instant>, bool)>> = OnceL
 fn helper_has_screen_capture_ready() -> bool {
     let cell = HELPER_DRM_SCREEN_CACHE.get_or_init(|| Mutex::new((None, false)));
     if let Ok(g) = cell.lock()
-        && g.0.is_some_and(|ts| ts.elapsed() < Duration::from_secs(3))
+        && let Some(ts) = g.0
     {
-        return g.1;
+        let ttl = if g.1 {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_millis(500)
+        };
+        if ts.elapsed() < ttl {
+            return g.1;
+        }
     }
-    let ready = crate::linux::helper_ipc::helper_list_drm_monitors()
-        .is_some_and(|resp| resp.probe.active_crtcs > 0 || !resp.monitors.is_empty());
+    let sysfs_connected = !probe_drm_sysfs_monitors_live().is_empty();
+    let ready = crate::linux::helper_ipc::helper_list_drm_monitors().is_some_and(|resp| {
+        is_drm_capture_capable_even_if_dpms_off(
+            resp.probe.active_crtcs,
+            resp.monitors.len(),
+            resp.probe.cards_found,
+            resp.probe.cap_sys_admin_ok,
+            sysfs_connected,
+        )
+    });
     if let Ok(mut g) = cell.lock() {
         *g = (Some(Instant::now()), ready);
     }
@@ -2578,7 +2632,14 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
     let uinput_ok = probe_uinput_writable();
     if prelogin {
         let drm = crate::linux::drm_capture::probe_drm_kms_status();
-        let screen_ok = drm.active_crtcs > 0;
+        let sysfs_connected = !probe_drm_sysfs_monitors_live().is_empty();
+        let screen_ok = is_drm_capture_capable_even_if_dpms_off(
+            drm.active_crtcs,
+            0,
+            drm.cards_found,
+            drm.cap_sys_admin_ok,
+            sysfs_connected,
+        );
         let input_ok = uinput_ok;
         return DesktopPermissionStatus {
             supported: false,
@@ -2633,8 +2694,19 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
         wayland && crate::linux::pipewire_capture::is_portal_silent_restore_failed();
     let portal_ready = portal_active
         || (portal_probe.screencast_available && pw_ok && portal_tok_saved && !portal_silent_failed);
-    let root_drm_ok = unsafe { libc::geteuid() == 0 }
-        && crate::linux::drm_capture::probe_drm_kms_status().active_crtcs > 0;
+    let root_drm_ok = if unsafe { libc::geteuid() == 0 } {
+        let drm = crate::linux::drm_capture::probe_drm_kms_status();
+        let sysfs_connected = !probe_drm_sysfs_monitors_live().is_empty();
+        is_drm_capture_capable_even_if_dpms_off(
+            drm.active_crtcs,
+            0,
+            drm.cards_found,
+            drm.cap_sys_admin_ok,
+            sysfs_connected,
+        )
+    } else {
+        false
+    };
     let wayland_capture_ok = has_wayland_env() && command_exists("grim");
     let cli_input_ok = if wayland {
         command_exists("ydotool")
@@ -3873,6 +3945,8 @@ fn linux_capture_worker_loop() {
                 last_prelogin_drm_warn_at = Some(Instant::now());
                 let drm_status = crate::linux::drm_capture::probe_drm_kms_status();
                 let egl_in_cooldown = crate::linux::egl_detile::is_egl_detile_in_cooldown();
+                let last_err =
+                    crate::linux::drm_capture::last_drm_capture_error().unwrap_or_default();
                 tracing::warn!(
                     monitor_id = %mon.id,
                     cards_found = drm_status.cards_found,
@@ -3882,8 +3956,12 @@ fn linux_capture_worker_loop() {
                     egl_detile_cooldown = egl_in_cooldown,
                     nvidia_detected = drm_status.nvidia_detected,
                     nvidia_modeset_ok = drm_status.nvidia_modeset_ok,
+                    last_err = %last_err,
                     "[video.prelogin_drm] capture_drm_monitor_into returned None"
                 );
+                if drm_status.active_crtcs == 0 && drm_status.cards_found > 0 {
+                    maybe_wake_linux_dpms_display("prelogin_drm_zero_crtc");
+                }
             }
         } else if (prefer_drm || session_locked)
             && crate::linux::helper_ipc::is_helper_connected_or_available()
@@ -3907,22 +3985,35 @@ fn linux_capture_worker_loop() {
                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
             {
                 last_lock_drm_fallback_warn_at = Some(Instant::now());
+                let last_err =
+                    crate::linux::helper_ipc::last_helper_capture_error().unwrap_or_default();
                 let msg = format!(
-                    "helper_capture_drm_into returned None monitor_id={} session_locked={} prefer_drm={} wayland_sess={}; falling back",
-                    mon.id, session_locked, prefer_drm, wayland_sess
+                    "helper_capture_drm_into returned None monitor_id={} session_locked={} prefer_drm={} wayland_sess={} err={}; falling back",
+                    mon.id, session_locked, prefer_drm, wayland_sess, last_err
                 );
                 tracing::warn!(
                     monitor_id = %mon.id,
                     session_locked,
                     prefer_drm,
                     wayland_sess,
+                    last_err = %last_err,
                     "[video.linux] {msg}"
                 );
                 kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "video.capture", &msg);
+                if last_err.is_empty() || last_err.contains("no_active_crtcs") {
+                    maybe_wake_linux_dpms_display("helper_drm_none");
+                }
             }
         }
 
-        if !prelogin_mode && captured_dims.is_none() && wayland_sess {
+        let skip_silent_portal_while_locked = session_locked
+            && tried_helper_drm
+            && !crate::linux::pipewire_capture::is_portal_session_active();
+        if !prelogin_mode
+            && captured_dims.is_none()
+            && wayland_sess
+            && !skip_silent_portal_while_locked
+        {
             x11_sess = None;
             x11_multi_sessions.clear();
             match crate::linux::pipewire_capture::capture_portal_monitor_arc(
@@ -4159,6 +4250,7 @@ fn linux_capture_worker_loop() {
             }
 
             if captured_dims.is_none()
+                && !tried_helper_drm
                 && crate::linux::helper_ipc::is_helper_connected_or_available()
                 && let Some(d) = crate::linux::helper_ipc::helper_capture_drm_into(
                     &mon,
@@ -7233,7 +7325,11 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                             let _ = spawn_fire_and_forget("xset", &["dpms", "force", "on"]);
                             let _ = spawn_fire_and_forget("xset", &["s", "reset"]);
                         }
-                        if is_wayland_session() || ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire) {
+                        if is_wayland_session()
+                            || crate::linux_service::is_linux_prelogin_service_mode()
+                            || ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire)
+                            || crate::linux::helper_ipc::is_helper_connected_or_available()
+                        {
                             let mon = list_monitors()
                                 .into_iter()
                                 .next()
@@ -9125,20 +9221,20 @@ async fn watch_screensaver_bus() -> bool {
             && let Ok(active) = reply.body().deserialize::<bool>()
         {
             LINUX_SESSION_LOCKED_CACHE.store(active, Ordering::Release);
-            subscribed = true;
-        }
-        if let Ok(mut sigs) = proxy.receive_signal("ActiveChanged").await {
-            subscribed = true;
-            LINUX_LOCK_WATCHER_HEALTHY.store(true, Ordering::Release);
-            tokio::spawn(async move {
-                let _proxy_keep = proxy;
-                while let Some(msg) = next_zbus_stream_item(&mut sigs).await {
-                    if let Ok(active) = msg.body().deserialize::<bool>() {
-                        LINUX_SESSION_LOCKED_CACHE.store(active, Ordering::Release);
+            if let Ok(mut sigs) = proxy.receive_signal("ActiveChanged").await {
+                subscribed = true;
+                LINUX_LOCK_WATCHER_HEALTHY.store(true, Ordering::Release);
+                tokio::spawn(async move {
+                    let _proxy_keep = proxy;
+                    while let Some(msg) = next_zbus_stream_item(&mut sigs).await {
+                        if let Ok(active) = msg.body().deserialize::<bool>() {
+                            LINUX_SESSION_LOCKED_CACHE.store(active, Ordering::Release);
+                        }
                     }
-                }
-            });
-            break;
+                    LINUX_LOCK_WATCHER_HEALTHY.store(false, Ordering::Release);
+                });
+                break;
+            }
         }
     }
     subscribed
@@ -9872,6 +9968,39 @@ pub fn set_privacy_blackout(enabled: bool) -> Result<(), String> {
 // Unit Tests (Cross-Platform Pure Parsers, Swizzle, PPM & KeySym Coverage)
 // ============================================================================
 
+/// Triggers a rate-limited (4s cooldown) non-destructive wake nudge for DPMS-blanked
+/// Linux displays on GDM pre-login or GNOME/Mutter lockscreen.
+#[cfg(target_os = "linux")]
+pub fn maybe_wake_linux_dpms_display(reason: &str) {
+    static LAST_DPMS_WAKE_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let prev = LAST_DPMS_WAKE_MS.load(Ordering::Relaxed);
+    if now_ms > 0 && now_ms.saturating_sub(prev) < 4_000 {
+        return;
+    }
+    if LAST_DPMS_WAKE_MS
+        .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let reason_owned = reason.to_owned();
+    let _ = std::thread::Builder::new()
+        .name("kuku-dpms-wake".to_owned())
+        .spawn(move || {
+            tracing::info!(
+                reason = %reason_owned,
+                "[video.linux] triggered DPMS display wake nudge"
+            );
+            let _ = send_key_combo("wake_screen");
+            crate::linux::drm_capture::invalidate_drm_caches(None);
+            invalidate_monitor_cache();
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10409,6 +10538,45 @@ DP-2 disconnected (normal left inverted right x axis y axis)
         assert!(should_emit_captured_frame(true, true, false, 42, 42));
         assert!(should_emit_captured_frame(true, false, true, 42, 42));
         assert!(should_emit_captured_frame(true, false, false, 99, 42));
+    }
+
+    #[test]
+    fn drm_sysfs_dpms_fallback_uses_connected_disabled_when_all_blanked() {
+        let enabled = vec![(
+            "card0-DP-1".to_owned(),
+            "connected\n".to_owned(),
+            "2560x1440\n".to_owned(),
+        )];
+        let disabled = vec![(
+            "card0-HDMI-A-1".to_owned(),
+            "connected\n".to_owned(),
+            "1920x1080\n".to_owned(),
+        )];
+        let active = select_drm_sysfs_entries_with_dpms_fallback(&enabled, &disabled);
+        assert_eq!(active.len(), 1);
+        assert!(active[0].name.contains("DP-1"));
+
+        let blanked = select_drm_sysfs_entries_with_dpms_fallback(&[], &disabled);
+        assert_eq!(blanked.len(), 1);
+        assert!(blanked[0].name.contains("HDMI-A-1"));
+        assert_eq!((blanked[0].width, blanked[0].height), (1920, 1080));
+
+        let disc = vec![(
+            "card0-DP-2".to_owned(),
+            "disconnected\n".to_owned(),
+            "1920x1080\n".to_owned(),
+        )];
+        assert!(select_drm_sysfs_entries_with_dpms_fallback(&[], &disc).is_empty());
+    }
+
+    #[test]
+    fn drm_capture_capable_helper_handles_dpms_blanked_crtcs() {
+        assert!(is_drm_capture_capable_even_if_dpms_off(0, 0, 1, true, true));
+        assert!(is_drm_capture_capable_even_if_dpms_off(1, 0, 0, false, false));
+        assert!(is_drm_capture_capable_even_if_dpms_off(0, 1, 0, false, false));
+        assert!(!is_drm_capture_capable_even_if_dpms_off(0, 0, 0, true, true));
+        assert!(!is_drm_capture_capable_even_if_dpms_off(0, 0, 1, false, true));
+        assert!(!is_drm_capture_capable_even_if_dpms_off(0, 0, 1, true, false));
     }
 
     #[test]

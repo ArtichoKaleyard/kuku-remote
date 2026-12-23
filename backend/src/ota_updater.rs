@@ -222,8 +222,10 @@ pub fn sweep_stale_ota_artifacts_in_dirs(exe_dir: Option<&Path>, data_dir: Optio
         for exact in [
             "kuku-remote-app.old.exe",
             "kuku-remote-app.staging.exe",
+            "kuku-remote-app.staging.tmp",
             "kuku-remote.old.exe",
             "kuku-remote.staging.exe",
+            "kuku-remote.staging.tmp",
         ] {
             let p = parent.join(exact);
             if p.is_file() {
@@ -240,6 +242,8 @@ pub fn sweep_stale_ota_artifacts_in_dirs(exe_dir: Option<&Path>, data_dir: Optio
                 let is_stale_exe_or_stage = ((lower.starts_with("kuku-remote")
                     && (lower.ends_with(".old.exe")
                         || lower.ends_with(".staging.exe")
+                        || lower.ends_with(".staging.tmp")
+                        || lower.ends_with(".staging.bin")
                         || lower.ends_with(".staging")))
                     || name.starts_with(".kuku-remote-stage-"))
                     && path.is_file();
@@ -292,6 +296,8 @@ pub fn sweep_stale_ota_artifacts_in_dirs(exe_dir: Option<&Path>, data_dir: Optio
                 if (lower.contains(".part.")
                     || lower.ends_with(".staging")
                     || lower.ends_with(".staging.exe")
+                    || lower.ends_with(".staging.bin")
+                    || lower.ends_with(".staging.tmp")
                     || (lower.starts_with("core-patch-") && lower.ends_with(".pkg"))
                     || (lower.starts_with("ui-bundle-") && lower.ends_with(".tar.gz")))
                     && path.is_file()
@@ -3353,6 +3359,8 @@ async fn download_and_apply_desktop_core_patch_unboxed(
     let patch_bg = saved_patch.clone();
     let ver_bg = clean_ver.clone();
     let allow_rb = artifact.allow_rollback;
+    #[cfg(target_os = "windows")]
+    let artifact_bg = artifact.clone();
 
     let apply_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
         #[cfg(target_os = "windows")]
@@ -3363,6 +3371,7 @@ async fn download_and_apply_desktop_core_patch_unboxed(
                 &patch_bg,
                 &ver_bg,
                 allow_rb,
+                &artifact_bg,
             )
         }
         #[cfg(target_os = "macos")]
@@ -3510,7 +3519,7 @@ pub fn run_elevated_windows_helper_and_wait_with_timeout(
         lpFile: file.as_ptr(),
         lpParameters: args.as_ptr(),
         lpDirectory: std::ptr::null(),
-        nShow: 0,
+        nShow: 1, // SW_SHOWNORMAL (windows_subsystem = "windows", no visible flash)
         hInstApp: std::ptr::null_mut(),
         lpIDList: std::ptr::null_mut(),
         lpClass: std::ptr::null(),
@@ -3556,7 +3565,7 @@ pub(crate) fn swap_windows_core_exe_with_service_refresh(
     let exe_dir = clean_target_exe.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing exe parent dir")
     })?;
-    let dir_staging = exe_dir.join("kuku-remote-app.staging.exe");
+    let dir_staging = exe_dir.join("kuku-remote-app.staging.tmp");
     let old_exe = exe_dir.join("kuku-remote-app.old.exe");
 
     // Copy into target_dir so the new binary cleanly inherits Program Files NTFS ACLs!
@@ -3584,54 +3593,12 @@ pub(crate) fn swap_windows_core_exe_with_service_refresh(
     }
 
     if svc_status.service_installed {
-        let sys_root = PathBuf::from(crate::win_service::WINDOWS_SYSTEM_HOST_DATA_DIR);
-        if let Some(old_ver) = old_version_for_system_backup {
-            let clean_old = old_ver.trim().trim_start_matches(['v', 'V']);
-            if !clean_old.is_empty() && old_exe.is_file() {
-                let sys_rb_root = sys_root.join(crate::ota_rollback::ROLLBACK_DIR_NAME);
-                let sys_core_root = sys_rb_root.join("core");
-                let sys_ver_dir = sys_core_root.join(format!("v{clean_old}"));
-                if sys_core_root.is_dir()
-                    && let Ok(entries) = fs::read_dir(&sys_core_root)
-                {
-                    for entry in entries.flatten() {
-                        let p = entry.path();
-                        if p.is_dir() && p != sys_ver_dir {
-                            let _ = fs::remove_dir_all(&p);
-                        }
-                    }
-                }
-                let sys_backup_exe = sys_ver_dir.join("kuku-remote-app.exe");
-                if fs::create_dir_all(&sys_ver_dir).is_ok()
-                    && fs::copy(&old_exe, &sys_backup_exe).is_ok()
-                    && let Ok((sha, _)) = compute_file_sha256_streaming(&sys_backup_exe)
-                {
-                    let manifest = crate::ota_rollback::TrustedSystemRollbackManifest {
-                        from_version: clean_old.to_owned(),
-                        to_version: new_version.trim().trim_start_matches(['v', 'V']).to_owned(),
-                        target_exe: clean_target_str.clone(),
-                        backup_path: sys_backup_exe.to_string_lossy().into_owned(),
-                        backup_sha256: sha,
-                        created_at_ms: now_epoch_ms(),
-                    };
-                    if let Ok(bytes) = serde_json::to_vec_pretty(&manifest) {
-                        let manifest_tmp = sys_rb_root.join("trusted_rollback_manifest.json.tmp");
-                        let manifest_path = sys_rb_root.join("trusted_rollback_manifest.json");
-                        if fs::write(&manifest_tmp, bytes).is_ok() {
-                            let _ = fs::rename(&manifest_tmp, &manifest_path);
-                        }
-                    }
-                }
-            }
-        }
-        let stamp_path = sys_root.join("service_stamp.json");
-        let stamp = serde_json::json!({
-            "version": new_version,
-            "exe": clean_target_str,
-        });
-        if let Ok(bytes) = serde_json::to_vec(&stamp) {
-            let _ = fs::write(&stamp_path, bytes);
-        }
+        crate::win_service::archive_windows_system_rollback_backup_and_stamp(
+            &old_exe,
+            old_version_for_system_backup,
+            new_version,
+            &clean_target_str,
+        );
         // Trigger StartServiceW without blocking the offline relaunch critical path for 3.5s.
         let _ = crate::win_service::start_and_wait_windows_service_running(0);
     }
@@ -3646,13 +3613,7 @@ pub fn run_elevated_windows_core_ota_helper(
     new_version: &str,
     old_version: Option<&str>,
 ) -> i32 {
-    use std::io::Read as _;
-    let mut magic = [0u8; 2];
-    let ok_mz = fs::File::open(staged_exe)
-        .and_then(|mut f| f.read_exact(&mut magic))
-        .is_ok()
-        && &magic == b"MZ";
-    if !ok_mz {
+    if crate::win_service::verify_windows_pe64_file(staged_exe).is_err() {
         return 2;
     }
     match swap_windows_core_exe_with_service_refresh(
@@ -3743,6 +3704,25 @@ pub async fn prepare_pre_installer_handoff(
     ui.stop_host_network_handles();
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn windows_core_ota_staged_payload_path(data_dir: &Path, new_version: &str) -> std::path::PathBuf {
+    data_dir
+        .join("updates")
+        .join(format!("kuku-remote-app-core-{new_version}.staging.bin"))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn select_windows_core_ota_elevated_helper_exe(
+    current_exe: &Path,
+    target_exe: &Path,
+) -> std::path::PathBuf {
+    if !current_exe.as_os_str().is_empty() {
+        current_exe.to_path_buf()
+    } else {
+        target_exe.to_path_buf()
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn apply_windows_core_patch_in_place(
     ui: &dyn crate::ui_port::UiPort,
@@ -3750,51 +3730,11 @@ fn apply_windows_core_patch_in_place(
     saved_gz_path: &Path,
     new_version: &str,
     allow_rollback: bool,
+    artifact: &kuku_proto::SignedClientOtaArtifact,
 ) -> Result<(), String> {
-    use std::io::{ErrorKind, Read as _, Write as _};
+    use std::io::{ErrorKind, Write as _};
 
     let cur_exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序路径: {e}"))?;
-    let user_staged_exe = data_dir
-        .join("updates")
-        .join(format!("kuku-remote-app-core-{new_version}.staging.exe"));
-    if let Some(parent) = user_staged_exe.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-
-    {
-        let gz_file =
-            fs::File::open(saved_gz_path).map_err(|e| format!("读取核心补丁失败: {e}"))?;
-        let mut gz = flate2::read::GzDecoder::new(std::io::BufReader::with_capacity(
-            256 * 1024,
-            gz_file,
-        ))
-        .take(128 * 1024 * 1024);
-        let out_file = fs::File::create(&user_staged_exe)
-            .map_err(|e| format!("创建更新暂存文件失败: {e}"))?;
-        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, out_file);
-        let written = std::io::copy(&mut gz, &mut writer).map_err(|e| {
-            let _ = fs::remove_file(&user_staged_exe);
-            format!("解压 Windows 核心补丁失败: {e}")
-        })?;
-        writer.flush().map_err(|e| {
-            let _ = fs::remove_file(&user_staged_exe);
-            format!("刷新 Windows 核心补丁文件失败: {e}")
-        })?;
-        if written < 512 * 1024 {
-            let _ = fs::remove_file(&user_staged_exe);
-            return Err("Windows 核心补丁体积异常过小".into());
-        }
-    }
-    let mut magic = [0u8; 2];
-    {
-        let mut verify_f = fs::File::open(&user_staged_exe)
-            .map_err(|e| format!("校验 Windows 暂存文件失败: {e}"))?;
-        if verify_f.read_exact(&mut magic).is_err() || &magic != b"MZ" {
-            let _ = fs::remove_file(&user_staged_exe);
-            return Err("Windows 核心补丁可执行文件头校验失败".into());
-        }
-    }
-
     let old_ver = kuku_proto::native_build_version();
     let backup_exec = crate::ota_rollback::archive_core_backup_and_record_tx(
         data_dir,
@@ -3802,44 +3742,117 @@ fn apply_windows_core_patch_in_place(
         new_version,
         &cur_exe,
         allow_rollback,
-    )
-    .inspect_err(|_| {
-        let _ = fs::remove_file(&user_staged_exe);
-    })?;
+    )?;
 
-    match swap_windows_core_exe_with_service_refresh(
-        &user_staged_exe,
-        &cur_exe,
-        new_version,
-        Some(&old_ver),
-    ) {
-        Ok(()) => {}
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-            let params = format!(
-                "--apply-windows-core-ota \"{}\" \"{}\" \"{}\" \"{}\"",
-                user_staged_exe.display(),
-                cur_exe.display(),
-                new_version,
-                old_ver
-            );
-            if let Err(uac_err) = run_elevated_windows_helper_and_wait(&user_staged_exe, &params) {
-                crate::ota_rollback::clear_uncommitted_core_tx(data_dir, new_version);
-                let _ = fs::remove_file(&user_staged_exe);
-                return Err(uac_err);
+    // Plan B fast path: when running as a non-admin user with `KuKuRemoteService` available,
+    // send the signed `.pkg` descriptor to Session-0 SYSTEM service so it performs TOCTOU-isolated
+    // Ed25519 + SHA-256 verification and atomic replacement with 0 UAC prompts and 0 `%APPDATA%`
+    // executable launches. Only fall back to UAC if the service is absent/older/unauthorized;
+    // NEVER fall back on cryptographic, downgrade, hash, or reparse-point failures.
+    let mut applied_via_service = false;
+    if !crate::desktop_host::is_process_elevated()
+        && crate::win_service::is_windows_service_privilege_bridge_ready()
+    {
+        match crate::win_service::request_apply_signed_core_ota_via_service(artifact, saved_gz_path)
+        {
+            Ok(()) => {
+                applied_via_service = true;
             }
-        }
-        Err(err) => {
-            crate::ota_rollback::clear_uncommitted_core_tx(data_dir, new_version);
-            let _ = fs::remove_file(&user_staged_exe);
-            return Err(format!("替换新版核心程序失败: {err}"));
+            Err(err)
+                if crate::win_service::should_fallback_to_uac_after_service_core_ota_error(
+                    &err,
+                ) =>
+            {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "ota.core",
+                    &format!(
+                        "KuKuRemoteService unattended core OTA unavailable ({err}); falling back to UAC"
+                    ),
+                );
+            }
+            Err(err) => {
+                crate::ota_rollback::clear_uncommitted_core_tx(data_dir, new_version);
+                return Err(format!("系统服务校验或应用核心更新失败: {err}"));
+            }
         }
     }
 
-    if crate::win_service::get_windows_prelogin_status().service_installed {
+    if !applied_via_service {
+        let user_staged_payload = windows_core_ota_staged_payload_path(data_dir, new_version);
+        if let Some(parent) = user_staged_payload.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+
+        {
+            use std::io::Read as _;
+            let gz_file =
+                fs::File::open(saved_gz_path).map_err(|e| format!("读取核心补丁失败: {e}"))?;
+            let mut gz = flate2::read::GzDecoder::new(std::io::BufReader::with_capacity(
+                256 * 1024,
+                gz_file,
+            ))
+            .take(128 * 1024 * 1024);
+            let out_file = fs::File::create(&user_staged_payload)
+                .map_err(|e| format!("创建更新暂存文件失败: {e}"))?;
+            let mut writer = std::io::BufWriter::with_capacity(256 * 1024, out_file);
+            let written = std::io::copy(&mut gz, &mut writer).map_err(|e| {
+                let _ = fs::remove_file(&user_staged_payload);
+                crate::ota_rollback::clear_uncommitted_core_tx(data_dir, new_version);
+                format!("解压 Windows 核心补丁失败: {e}")
+            })?;
+            writer.flush().map_err(|e| {
+                let _ = fs::remove_file(&user_staged_payload);
+                crate::ota_rollback::clear_uncommitted_core_tx(data_dir, new_version);
+                format!("刷新 Windows 核心补丁文件失败: {e}")
+            })?;
+            if written < 512 * 1024 {
+                let _ = fs::remove_file(&user_staged_payload);
+                crate::ota_rollback::clear_uncommitted_core_tx(data_dir, new_version);
+                return Err("Windows 核心补丁体积异常过小".into());
+            }
+        }
+        if let Err(err) = crate::win_service::verify_windows_pe64_file(&user_staged_payload) {
+            let _ = fs::remove_file(&user_staged_payload);
+            crate::ota_rollback::clear_uncommitted_core_tx(data_dir, new_version);
+            return Err(format!("Windows 核心补丁 PE64 可执行文件头校验失败: {err}"));
+        }
+
+        match swap_windows_core_exe_with_service_refresh(
+            &user_staged_payload,
+            &cur_exe,
+            new_version,
+            Some(&old_ver),
+        ) {
+            Ok(()) => {}
+            Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+                let params = format!(
+                    "--apply-windows-core-ota \"{}\" \"{}\" \"{}\" \"{}\"",
+                    user_staged_payload.display(),
+                    cur_exe.display(),
+                    new_version,
+                    old_ver
+                );
+                let helper_exe = select_windows_core_ota_elevated_helper_exe(&cur_exe, &cur_exe);
+                if let Err(uac_err) = run_elevated_windows_helper_and_wait(&helper_exe, &params) {
+                    crate::ota_rollback::clear_uncommitted_core_tx(data_dir, new_version);
+                    let _ = fs::remove_file(&user_staged_payload);
+                    return Err(uac_err);
+                }
+            }
+            Err(err) => {
+                crate::ota_rollback::clear_uncommitted_core_tx(data_dir, new_version);
+                let _ = fs::remove_file(&user_staged_payload);
+                return Err(format!("替换新版核心程序失败: {err}"));
+            }
+        }
+        let _ = fs::remove_file(&user_staged_payload);
+    }
+
+    if applied_via_service || crate::win_service::get_windows_prelogin_status().service_installed {
         crate::ota_rollback::mark_system_service_backup_ready(data_dir, new_version);
     }
 
-    let _ = fs::remove_file(&user_staged_exe);
     let _ = fs::remove_file(saved_gz_path);
     emit_app_update_progress(
         Some(ui),
@@ -5725,11 +5738,13 @@ mod tests {
         let live_exe = exe_dir.join("kuku-remote-app.exe");
         let old_exe = exe_dir.join("kuku-remote-app.old.exe");
         let staging_exe = exe_dir.join("kuku-remote-app.staging.exe");
+        let staging_tmp = exe_dir.join("kuku-remote-app.staging.tmp");
         let linux_stage = exe_dir.join(".kuku-remote-stage-123");
         let mac_backup = exe_dir.join(".KuKu-Remote-backup.app");
         std::fs::write(&live_exe, b"MZ-live").unwrap();
         std::fs::write(&old_exe, b"MZ-old").unwrap();
         std::fs::write(&staging_exe, b"MZ-staging").unwrap();
+        std::fs::write(&staging_tmp, b"MZ-staging-tmp").unwrap();
         std::fs::write(&linux_stage, b"\x7fELF").unwrap();
         std::fs::create_dir_all(&mac_backup).unwrap();
 
@@ -5737,12 +5752,15 @@ mod tests {
         let live_state = data_dir.join("hot_ui/state.json");
         let part_pkg = data_dir.join("updates/core-patch.pkg.part.deadbeef");
         let stale_win_stage = data_dir.join("updates/kuku-remote-app-core-0.1.8.0070.staging.exe");
+        let stale_win_stage_bin =
+            data_dir.join("updates/kuku-remote-app-core-0.1.9.032.staging.bin");
         let stale_core_pkg = data_dir.join("updates/core-patch-win-x64-0.1.8.0070.pkg");
         let stale_ui_tgz = data_dir.join("updates/ui-bundle-0.1.8.0070.tar.gz");
         std::fs::write(&tmp_state, b"{}").unwrap();
         std::fs::write(&live_state, b"{\"healthy_confirmed\":true}").unwrap();
         std::fs::write(&part_pkg, b"partial").unwrap();
         std::fs::write(&stale_win_stage, b"MZ-stale").unwrap();
+        std::fs::write(&stale_win_stage_bin, b"MZ-stale-bin").unwrap();
         std::fs::write(&stale_core_pkg, b"pkg-stale").unwrap();
         std::fs::write(&stale_ui_tgz, b"tgz-stale").unwrap();
 
@@ -5751,6 +5769,7 @@ mod tests {
         assert!(live_exe.is_file(), "live binary must remain untouched");
         assert!(!old_exe.exists(), ".old.exe must be swept");
         assert!(!staging_exe.exists(), ".staging.exe must be swept");
+        assert!(!staging_tmp.exists(), ".staging.tmp must be swept");
         assert!(!linux_stage.exists(), "Linux stage artifact must be swept");
         assert!(!mac_backup.exists(), "macOS backup bundle must be swept");
         assert!(
@@ -5765,10 +5784,36 @@ mod tests {
         assert!(live_state.is_file(), "state.json must remain untouched");
         assert!(!part_pkg.exists(), ".part.* download temp file must be swept");
         assert!(!stale_win_stage.exists(), "updates/*.staging.exe must be swept");
+        assert!(
+            !stale_win_stage_bin.exists(),
+            "updates/*.staging.bin must be swept"
+        );
         assert!(!stale_core_pkg.exists(), "updates/core-patch-*.pkg must be swept");
         assert!(!stale_ui_tgz.exists(), "updates/ui-bundle-*.tar.gz must be swept");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_core_ota_stages_non_exe_payload_and_elevates_installed_binary() {
+        let data_dir = Path::new(r"C:\Users\zhang\AppData\Roaming\KuKuRemote");
+        let staged = windows_core_ota_staged_payload_path(data_dir, "0.1.9.033");
+        let staged_str = staged.to_string_lossy().to_ascii_lowercase();
+        assert!(
+            staged_str.ends_with(".staging.bin"),
+            "staged OTA payload must not use .exe extension: {staged_str}"
+        );
+        assert!(!staged_str.ends_with(".exe"));
+
+        let installed = Path::new(r"C:\Program Files\KuKu Remote\kuku-remote-app.exe");
+        assert_eq!(
+            select_windows_core_ota_elevated_helper_exe(installed, &staged),
+            installed
+        );
+        assert_eq!(
+            select_windows_core_ota_elevated_helper_exe(Path::new(""), installed),
+            installed
+        );
     }
 
     #[tokio::test]

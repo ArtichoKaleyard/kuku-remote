@@ -95,6 +95,8 @@ pub struct CaptureDrmFrameResp {
     pub height: u32,
     pub byte_len: u32,
     pub fd_updated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[cfg(target_os = "linux")]
@@ -640,6 +642,7 @@ fn handle_helper_client(
                             height: h,
                             byte_len: need as u32,
                             fd_updated: send_fd.is_some(),
+                            error: None,
                         };
                         if let Ok(bytes) = serde_json::to_vec(&resp)
                             && send_frame_with_optional_fd(
@@ -655,12 +658,19 @@ fn handle_helper_client(
                         continue;
                     }
                 }
+                let reason = if captured.is_some() {
+                    "helper_shm_alloc_failed".to_owned()
+                } else {
+                    super::drm_capture::last_drm_capture_error()
+                        .unwrap_or_else(|| "drm_capture_returned_none".to_owned())
+                };
                 let fail_resp = CaptureDrmFrameResp {
                     ok: false,
                     width: 0,
                     height: 0,
                     byte_len: 0,
                     fd_updated: false,
+                    error: Some(reason),
                 };
                 if let Ok(bytes) = serde_json::to_vec(&fail_resp)
                     && write_exact_frame(&mut stream, OP_CAPTURE_DRM_FRAME, &bytes).is_err()
@@ -994,6 +1004,7 @@ const HELPER_CAPTURE_READ_TIMEOUT_MS: u64 = 5500;
 fn with_helper_slot<T>(
     slot: &HelperClientSlot,
     read_timeout_ms: u64,
+    is_capture_slot: bool,
     f: impl FnOnce(&mut HelperClientConn) -> Result<T, String>,
 ) -> Option<T> {
     let mut g = slot.conn.lock().ok()?;
@@ -1056,7 +1067,23 @@ fn with_helper_slot<T>(
             set_helper_avail_cache(true);
             Some(v)
         }
-        Err(_) => {
+        Err(e) => {
+            static LAST_HELPER_ERR_LOG_MS: AtomicU64 = AtomicU64::new(0);
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let prev = LAST_HELPER_ERR_LOG_MS.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(prev) >= 5_000
+                && LAST_HELPER_ERR_LOG_MS
+                    .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                tracing::warn!(error = %e, "[video.linux] helper IPC call failed");
+            }
+            if is_capture_slot {
+                set_last_helper_capture_error(format!("helper_ipc_err:{e}"));
+            }
             *g = None;
             invalidate_helper_avail_cache();
             None
@@ -1065,11 +1092,39 @@ fn with_helper_slot<T>(
 }
 
 #[cfg(target_os = "linux")]
+static LAST_HELPER_CAPTURE_ERR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn set_last_helper_capture_error(msg: impl Into<String>) {
+    let cell = LAST_HELPER_CAPTURE_ERR.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = cell.lock() {
+        *g = Some(msg.into());
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn clear_last_helper_capture_error() {
+    if let Some(cell) = LAST_HELPER_CAPTURE_ERR.get()
+        && let Ok(mut g) = cell.lock()
+    {
+        *g = None;
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn last_helper_capture_error() -> Option<String> {
+    LAST_HELPER_CAPTURE_ERR
+        .get()
+        .and_then(|cell| cell.lock().ok())
+        .and_then(|g| g.clone())
+}
+
+#[cfg(target_os = "linux")]
 fn with_capture_helper_client<T>(
     f: impl FnOnce(&mut HelperClientConn) -> Result<T, String>,
 ) -> Option<T> {
     let slot = HELPER_CAPTURE_CLIENT.get_or_init(HelperClientSlot::new);
-    with_helper_slot(slot, HELPER_CAPTURE_READ_TIMEOUT_MS, f)
+    with_helper_slot(slot, HELPER_CAPTURE_READ_TIMEOUT_MS, true, f)
 }
 
 #[cfg(target_os = "linux")]
@@ -1077,7 +1132,7 @@ fn with_control_helper_client<T>(
     f: impl FnOnce(&mut HelperClientConn) -> Result<T, String>,
 ) -> Option<T> {
     let slot = HELPER_CONTROL_CLIENT.get_or_init(HelperClientSlot::new);
-    with_helper_slot(slot, HELPER_IPC_DEFAULT_TIMEOUT_MS, f)
+    with_helper_slot(slot, HELPER_IPC_DEFAULT_TIMEOUT_MS, false, f)
 }
 
 #[cfg(target_os = "linux")]
@@ -1085,11 +1140,14 @@ fn with_privacy_helper_client<T>(
     f: impl FnOnce(&mut HelperClientConn) -> Result<T, String>,
 ) -> Option<T> {
     let slot = HELPER_PRIVACY_CLIENT.get_or_init(HelperClientSlot::new);
-    with_helper_slot(slot, HELPER_IPC_DEFAULT_TIMEOUT_MS, f)
+    with_helper_slot(slot, HELPER_IPC_DEFAULT_TIMEOUT_MS, false, f)
 }
 
 #[cfg(target_os = "linux")]
 pub fn is_helper_connected_or_available() -> bool {
+    if crate::linux_service::is_linux_prelogin_service_mode() {
+        return false;
+    }
     let cell = HELPER_AVAIL_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(g) = cell.lock()
         && let Some((ts, val)) = *g
@@ -1141,6 +1199,9 @@ pub fn helper_yield_prelogin_host() -> bool {
 
 #[cfg(target_os = "linux")]
 pub fn helper_list_drm_monitors() -> Option<ListDrmMonitorsResp> {
+    if crate::linux_service::is_linux_prelogin_service_mode() {
+        return None;
+    }
     // Small JSON probe (no memfd); route over control slot (1500ms timeout) so
     // permission_status()/list_monitors()/wake_capture() never stall behind frame capture I/O.
     with_control_helper_client(|conn| {
@@ -1157,6 +1218,9 @@ pub fn helper_capture_drm_into(
     include_cursor: bool,
     out_rgba: &mut Vec<u8>,
 ) -> Option<(u32, u32)> {
+    if crate::linux_service::is_linux_prelogin_service_mode() {
+        return None;
+    }
     with_capture_helper_client(|conn| {
         let req = CaptureDrmFrameReq {
             monitor: monitor.clone(),
@@ -1173,6 +1237,10 @@ pub fn helper_capture_drm_into(
         let resp: CaptureDrmFrameResp =
             serde_json::from_slice(&resp_bytes).map_err(|e| e.to_string())?;
         if !resp.ok || resp.byte_len == 0 {
+            set_last_helper_capture_error(
+                resp.error
+                    .unwrap_or_else(|| "helper_capture_not_ok".to_owned()),
+            );
             return Ok(None);
         }
         let len = resp.byte_len as usize;
@@ -1208,6 +1276,7 @@ pub fn helper_capture_drm_into(
         unsafe {
             ptr::copy_nonoverlapping(conn.shm_ptr.cast::<u8>(), out_rgba.as_mut_ptr(), len);
         }
+        clear_last_helper_capture_error();
         Ok(Some((resp.width, resp.height)))
     })
     .flatten()

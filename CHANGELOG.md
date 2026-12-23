@@ -2,6 +2,20 @@
 
 All notable bug fixes, enhancements, and release notes are documented in this file.
 
+## [v0.1.9.035] - 2026-12-23
+
+> **Unattended Ed25519-verified Windows Core OTA via KuKuRemoteService & Kaspersky PDM fix & Fix Linux pre-login and lockscreen DPMS-off zero-monitor deadlock and missing DRM diagnostics** · Windows 核心热更新支持离线 Ed25519 服务免 UAC 更新并消除卡巴斯基 PDM 误报、修复 Linux 预登录与锁屏息屏（DPMS Off）零显示器死锁及诊断缺失问题
+
+### 🐛 Bug Fixes
+- **`capture`**: Fix the #60/#61 zero-frame deadlock on Linux GNOME/Mutter Wayland + NVIDIA when GDM pre-login or the lockscreen powers off the display via KMS DPMS-Off (crtc.mode_valid=0, sysfs enabled=disabled), verified from v0.1.9.034 host logs: 1) Add two-pass DPMS-tolerant /sys/class/drm fallback keeping connected-but-disabled connectors when none are enabled, and lower empty monitor cache TTL to 400ms; 2) Keep screen_capture_granted=true during temporary DPMS blanking when DRM cards, CAP_SYS_ADMIN, and connected sysfs outputs exist; 3) Widen wake_screen and trigger a 4s rate-limited DPMS wake nudge on pre-login/locked connect and zero-CRTC DRM failures, while allowing pointer/key/wheel input through synthetic display-0 fallback when monitor list is transiently empty; 4) Prevent kuku-remote-prelogin self-IPC against helper.sock and evict stale DRM_CARD_POOL FDs on GETRESOURCES failure (e.g. simpledrm->nvidia-drm handoff); 5) Fix watch_screensaver_bus marking the watcher healthy before GetActive and ActiveChanged succeed (and reset health on stream end), and skip futile silent Portal restore attempts while locked with Helper DRM active; 6) Propagate structured failure reasons across DRM and Helper IPC capture-slot responses.
+
+### ✨ Improvements & Architecture
+- **`ota`**: 1) Adds KuKuRemoteService pipe op SVC_OP_APPLY_SIGNED_CORE_OTA (0x05): non-admin Windows Core OTA isolates the downloaded .pkg into SYSTEM-only ota_stage (blocking reparse points & TOCTOU swaps), verifies the compiled-in offline Ed25519 signature, anti-downgrade, HTTPS-only URL, platform, and SHA-256, atomically swaps the service's own protected binary with a rollback backup, and exits non-zero for SCM restart (0 UAC prompts, 0 %APPDATA% exe launches). 2) Legacy/unavailable services safely fall back to elevating the already-installed Program Files binary with non-executable .staging.bin/.staging.tmp payloads and SW_SHOWNORMAL (eliminating Kaspersky PDM:Trojan.Win32.Generic heuristics), while strictly blocking UAC fallback on any crypto/integrity/downgrade failure; manual rollback also prefers the installed binary.
+
+### 📋 中文更新说明
+- **[优化 · `ota`]** 1) 新增 KuKuRemoteService 管道操作 SVC_OP_APPLY_SIGNED_CORE_OTA（0x05）：普通用户下将签名 .pkg 交由 SYSTEM 服务先拷入独占目录防 TOCTOU/重解析点劫持，再用内置离线 Ed25519 公钥（OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX）亲验签名、防降级、HTTPS 与 SHA-256，校验通过后原地原子替换服务自身二进制、备份回退快照并触发 SCM 重启（0 UAC 弹窗、0 %APPDATA% 可执行启动）；2) 旧版服务缺失/未授权时安全回退至提权调用已安装主程序 + .staging.bin/.staging.tmp + SW_SHOWNORMAL，彻底消除卡巴斯基 PDM:Trojan.Win32.Generic 行为拦截；安全/签名/降级/哈希校验失败严禁回退 UAC；手动回退同样优先调用已安装主程序。
+- **[修复 · `capture`]** 基于 v0.1.9.034 实机日志彻底修复 #60/#61 Linux GNOME/Mutter Wayland + NVIDIA 在预登录与锁屏息屏（crtc.mode_valid=0、sysfs enabled=disabled）时的零帧死锁：1) /sys/class/drm 增加两遍 DPMS 息屏兜底（无 enabled 时保留 connected 显示器），并将空显示器列表缓存 TTL 缩短至 400ms；2) 息屏期间只要存在 DRM 显卡、CAP_SYS_ADMIN 且 sysfs 仍连接，不误将 screen_capture_granted 置为 false；3) 放宽 wake_screen 并新增 4s 节流 DPMS 自动唤醒（在预登录/锁屏连接及 DRM 零 CRTC 时触发），且在显示器列表临时为空时放行鼠标/键盘/滚轮输入以支持远程唤醒；4) 禁止 kuku-remote-prelogin 守护进程自连 helper.sock，并在 GETRESOURCES 失败时及时驱逐 DRM_CARD_POOL 陈旧 FD（防 simpledrm→nvidia-drm 切换后卡死）；5) 修复 watch_screensaver_bus 在 GetActive/ActiveChanged 失败时误锁健康状态并禁用 loginctl 轮询的问题，锁屏且 Helper DRM 失败时跳过无效静默 Portal 恢复；6) 为 Helper IPC 与 DRM/EGL 链路补充结构化 error 原因透传（仅限捕获槽位记录，避免控制槽位覆盖）。
+
 ## [v0.1.9.034] - 2026-12-23
 
 > **Fix 1366x768 screens being downscaled to 1364x766 during encoding, Fix mobile reboot/shutdown confirmation dialog obscured behind detail sheet and add VM power confirmation, Fix Android LAN KuKu-GFX overload/overheating, UDP rebind spin loop, and IPv6 direct activation & 2 More Updates** · 修复 1366×768 屏幕编码分辨率被误缩至 1364×766 导致模糊的问题、修复移动端重启/关机确认弹窗被遮挡及虚拟机电源操作二次确认、修复 Android 局域网 KuKu-GFX 卡顿发热、UDP 重绑自旋与 IPv6 直连激活问题等 5 项更新

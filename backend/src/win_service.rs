@@ -1146,6 +1146,12 @@ async fn refresh_headless_session_if_needed(state: &crate::RemoteAppState) -> bo
 static SERVICE_STOP_REQUESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 #[cfg(target_os = "windows")]
+static SERVICE_RESTART_FOR_OTA: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "windows")]
+static SERVICE_OTA_APPLY_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+#[cfg(target_os = "windows")]
 static SERVICE_STATUS_HANDLE_RAW: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
 #[cfg(target_os = "windows")]
@@ -1711,7 +1717,7 @@ fn process_pending_system_ota_rollback_request(handoff: &Path) {
     let Some(exe_dir) = target_exe.parent() else {
         return;
     };
-    let dir_staging = exe_dir.join("kuku-remote-app.staging.exe");
+    let dir_staging = exe_dir.join("kuku-remote-app.staging.tmp");
     let mut old_exe = exe_dir.join("kuku-remote-app.old.exe");
     if fs::copy(&canon_backup, &dir_staging).is_err() {
         return;
@@ -1794,6 +1800,22 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
 
     let sys_dir = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
     append_service_supervisor_log(&sys_dir, "kuku_service_main entered; SCM state=SERVICE_RUNNING");
+    // Sweep any leftover files in ota_stage from an interrupted Core OTA update.
+    if let Ok(entries) = fs::read_dir(sys_dir.join("ota_stage")) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && {
+                    let lower = name.to_ascii_lowercase();
+                    lower.starts_with("core-")
+                        && (lower.ends_with(".pkg") || lower.ends_with(".bin"))
+                }
+            {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
 
     if let Err(err) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let handoff = PathBuf::from(HANDOFF_DIR);
@@ -2063,7 +2085,9 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
             *g = false;
         }
 
-        report_scm_state(SERVICE_STOP_PENDING, 0);
+        if !SERVICE_RESTART_FOR_OTA.load(std::sync::atomic::Ordering::SeqCst) {
+            report_scm_state(SERVICE_STOP_PENDING, 0);
+        }
         let existing_yield = fs::read_to_string(&yield_flag).ok();
         if should_overwrite_yield_flag_with_stop(existing_yield.as_deref()) {
             let _ = fs::write(&yield_flag, b"stop");
@@ -2090,6 +2114,13 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
     })) {
         let msg = format_win_panic_any(err.as_ref());
         append_service_supervisor_log(&sys_dir, &format!("kuku_service_main panicked: {msg}"));
+    }
+    if SERVICE_RESTART_FOR_OTA.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        append_service_supervisor_log(
+            &sys_dir,
+            "Exiting non-zero to trigger SCM restart onto newly applied signed Core OTA binary",
+        );
+        std::process::exit(1);
     }
     report_scm_state(SERVICE_STOPPED, 0);
 }
@@ -2244,6 +2275,474 @@ const SVC_OP_ENSURE_FIREWALL: u8 = 0x02;
 const SVC_OP_SYNC_USER_HOST_PROFILE: u8 = 0x03;
 #[cfg(any(target_os = "windows", test))]
 const SVC_OP_CLEAR_SYSTEM_CLOUD_SESSION: u8 = 0x04;
+#[cfg(any(target_os = "windows", test))]
+const SVC_OP_APPLY_SIGNED_CORE_OTA: u8 = 0x05;
+#[cfg(any(target_os = "windows", test))]
+const MAX_SERVICE_CTL_CORE_OTA_REQ_BYTES: usize = 32 * 1024;
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct WindowsServiceSignedCoreOtaRequest {
+    pub artifact: kuku_proto::SignedClientOtaArtifact,
+    pub pkg_path: String,
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn encode_service_ctl_apply_core_ota_request(
+    req: &WindowsServiceSignedCoreOtaRequest,
+) -> Result<Vec<u8>, &'static str> {
+    let body = serde_json::to_vec(req).map_err(|_| "encode_core_ota_req_failed")?;
+    if body.is_empty() || body.len() > MAX_SERVICE_CTL_CORE_OTA_REQ_BYTES {
+        return Err("invalid_core_ota_req_len");
+    }
+    let mut out = Vec::with_capacity(9 + body.len());
+    out.extend_from_slice(&encode_service_ctl_request(SVC_OP_APPLY_SIGNED_CORE_OTA));
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn decode_service_ctl_apply_core_ota_request(
+    body: &[u8],
+) -> Result<WindowsServiceSignedCoreOtaRequest, &'static str> {
+    if body.is_empty() || body.len() > MAX_SERVICE_CTL_CORE_OTA_REQ_BYTES {
+        return Err("invalid_core_ota_req_len");
+    }
+    serde_json::from_slice(body).map_err(|_| "invalid_core_ota_req_json")
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_safe_service_ota_pkg_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.contains('\0') {
+        return false;
+    }
+    let norm = normalize_win_image_path_for_match(trimmed);
+    if norm.starts_with(r"\\") || norm.split('\\').any(|seg| seg == "..") {
+        return false;
+    }
+    let bytes = norm.as_bytes();
+    if bytes.len() < 4
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || bytes[2] != b'\\'
+    {
+        return false;
+    }
+    norm.contains(r"\appdata\")
+        && norm.contains("kuku")
+        && norm.contains(r"\updates\")
+        && norm.ends_with(".pkg")
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn validate_signed_core_ota_for_service(
+    artifact: &kuku_proto::SignedClientOtaArtifact,
+    expected_platform: &str,
+    current_native_version: &str,
+    authority_pubkey_hex: &str,
+    now_ms: u64,
+) -> Result<String, String> {
+    if artifact.kind != kuku_proto::OtaArtifactKind::CorePatch {
+        return Err(format!("ota_kind_rejected: {:?}", artifact.kind));
+    }
+    if !artifact.product.trim().eq_ignore_ascii_case("kuku-remote") {
+        return Err(format!("ota_product_rejected: {}", artifact.product.trim()));
+    }
+    if !artifact
+        .platform
+        .trim()
+        .eq_ignore_ascii_case(expected_platform.trim())
+    {
+        return Err(format!(
+            "ota_platform_mismatch: expected {expected_platform}, got {}",
+            artifact.platform.trim()
+        ));
+    }
+    // Strictly enforce HTTPS (allow_loopback = false) and verify offline Ed25519 signature.
+    artifact.verify_with_authority_pubkey(authority_pubkey_hex, now_ms, false)?;
+    let clean_ver = artifact.version.trim().trim_start_matches(['v', 'V']);
+    if clean_ver.is_empty() || !kuku_proto::is_newer_semver(clean_ver, current_native_version) {
+        return Err(format!(
+            "ota_downgrade_blocked: current={current_native_version} target={clean_ver}"
+        ));
+    }
+    let min_nat = artifact.min_native_version.trim();
+    if !min_nat.is_empty() && kuku_proto::is_newer_semver(min_nat, current_native_version) {
+        return Err(format!(
+            "ota_min_native_version_unmet: current={current_native_version} required={min_nat}"
+        ));
+    }
+    Ok(clean_ver.to_owned())
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn should_fallback_to_uac_after_service_core_ota_error(err: &str) -> bool {
+    err.starts_with("service_ctl_pipe_unavailable")
+        || err.starts_with("unsupported_op_")
+        || err.starts_with("service_exe_not_protected")
+        || err.starts_with("service_ctl_caller_unauthorized")
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn verify_windows_pe64_header(hdr: &[u8]) -> Result<(), String> {
+    if hdr.len() < 64 || &hdr[0..2] != b"MZ" {
+        return Err("ota_mz_header_invalid".to_owned());
+    }
+    let e_lfanew = u32::from_le_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]) as usize;
+    if e_lfanew < 64 || e_lfanew.saturating_add(6) > hdr.len() {
+        return Err("ota_pe_header_invalid".to_owned());
+    }
+    if &hdr[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+        return Err("ota_pe_signature_invalid".to_owned());
+    }
+    let machine = u16::from_le_bytes([hdr[e_lfanew + 4], hdr[e_lfanew + 5]]);
+    if machine != 0x8664 {
+        return Err(format!("ota_pe_arch_mismatch: 0x{machine:04x}"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn verify_windows_pe64_file(path: &Path) -> Result<(), String> {
+    use std::io::Read as _;
+    let mut f = fs::File::open(path).map_err(|_| "ota_pe_open_failed".to_owned())?;
+    let mut buf = [0u8; 4096];
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        let n = f
+            .read(&mut buf[filled..])
+            .map_err(|_| "ota_pe_read_failed".to_owned())?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    verify_windows_pe64_header(&buf[..filled])
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_system_only_dir_native(dir: &Path) -> Result<(), String> {
+    const SDDL_REVISION_1: u32 = 1;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    if let Some(parent) = dir.parent()
+        && parent != dir
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    // Protected DACL granting Full Control strictly to SYSTEM (SY) and Builtin Administrators (BA).
+    let sddl_wide: Vec<u16> = "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let dir_wide: Vec<u16> = dir
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut p_sd: *mut std::ffi::c_void = std::ptr::null_mut();
+    let sd_ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut p_sd,
+            std::ptr::null_mut(),
+        )
+    };
+    if sd_ok == 0 || p_sd.is_null() {
+        return Err("ota_stage_sddl_failed".to_owned());
+    }
+
+    let sa = WinSecurityAttributes {
+        n_length: std::mem::size_of::<WinSecurityAttributes>() as u32,
+        lp_security_descriptor: p_sd,
+        b_inherit_handle: 0,
+    };
+    let created = unsafe { CreateDirectoryW(dir_wide.as_ptr(), &sa) };
+    let create_err = if created == 0 {
+        unsafe { GetLastError() }
+    } else {
+        0
+    };
+    let sec_ok = if created != 0 || create_err == ERROR_ALREADY_EXISTS {
+        unsafe {
+            SetFileSecurityW(
+                dir_wide.as_ptr(),
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                p_sd,
+            ) != 0
+        }
+    } else {
+        false
+    };
+    unsafe {
+        let _ = LocalFree(p_sd);
+    }
+    if !sec_ok {
+        return Err("ota_stage_acl_failed".to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn archive_windows_system_rollback_backup_and_stamp(
+    old_exe: &Path,
+    old_version: Option<&str>,
+    new_version: &str,
+    target_norm: &str,
+) {
+    let sys_root = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
+    let clean_new = new_version.trim().trim_start_matches(['v', 'V']);
+    if let Some(old_ver) = old_version {
+        let clean_old = old_ver.trim().trim_start_matches(['v', 'V']);
+        if !clean_old.is_empty() && old_exe.is_file() {
+            let sys_rb_root = sys_root.join(crate::ota_rollback::ROLLBACK_DIR_NAME);
+            let sys_core_root = sys_rb_root.join("core");
+            let sys_ver_dir = sys_core_root.join(format!("v{clean_old}"));
+            if sys_core_root.is_dir()
+                && let Ok(entries) = fs::read_dir(&sys_core_root)
+            {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() && p != sys_ver_dir {
+                        let _ = fs::remove_dir_all(&p);
+                    }
+                }
+            }
+            let sys_backup_exe = sys_ver_dir.join("kuku-remote-app.exe");
+            if fs::create_dir_all(&sys_ver_dir).is_ok()
+                && fs::copy(old_exe, &sys_backup_exe).is_ok()
+                && let Ok((bak_sha, _)) =
+                    crate::ota_updater::compute_file_sha256_streaming(&sys_backup_exe)
+            {
+                let manifest = crate::ota_rollback::TrustedSystemRollbackManifest {
+                    from_version: clean_old.to_owned(),
+                    to_version: clean_new.to_owned(),
+                    target_exe: target_norm.to_owned(),
+                    backup_path: sys_backup_exe.to_string_lossy().into_owned(),
+                    backup_sha256: bak_sha,
+                    created_at_ms: crate::ota_updater::now_epoch_ms(),
+                };
+                if let Ok(bytes) = serde_json::to_vec_pretty(&manifest) {
+                    let manifest_tmp = sys_rb_root.join("trusted_rollback_manifest.json.tmp");
+                    let manifest_path = sys_rb_root.join("trusted_rollback_manifest.json");
+                    if fs::write(&manifest_tmp, bytes).is_ok() {
+                        let _ = fs::rename(&manifest_tmp, &manifest_path);
+                    }
+                }
+            }
+        }
+    }
+    let stamp_path = sys_root.join("service_stamp.json");
+    let stamp = serde_json::json!({
+        "version": clean_new,
+        "exe": target_norm,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&stamp) {
+        let _ = fs::write(&stamp_path, bytes);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn apply_signed_core_ota_as_system(
+    req: &WindowsServiceSignedCoreOtaRequest,
+) -> Result<(), String> {
+    use sha2::Digest as _;
+    use std::io::{Read as _, Write as _};
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let lock = SERVICE_OTA_APPLY_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let Ok(_guard) = lock.try_lock() else {
+        return Err("ota_already_in_progress".to_owned());
+    };
+
+    if !is_safe_service_ota_pkg_path(&req.pkg_path) {
+        return Err("ota_pkg_path_rejected".to_owned());
+    }
+    let cur_ver = kuku_proto::native_build_version();
+    let expected_platform = crate::ops::current_update_platform_slot();
+    let clean_ver = validate_signed_core_ota_for_service(
+        &req.artifact,
+        expected_platform,
+        &cur_ver,
+        kuku_proto::OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX,
+        crate::ota_updater::now_epoch_ms(),
+    )?;
+
+    // Target executable is strictly locked to the running service's own protected binary.
+    let cur_exe_raw = std::env::current_exe().map_err(|_| "service_exe_unavailable".to_owned())?;
+    let cur_exe_canon = fs::canonicalize(&cur_exe_raw).unwrap_or(cur_exe_raw);
+    let target_norm =
+        crate::autostart::normalize_windows_exe_path(&cur_exe_canon.to_string_lossy());
+    let target_match = normalize_win_image_path_for_match(&target_norm);
+    let roots = win_protected_install_roots();
+    let in_protected_root = roots.iter().any(|root| {
+        let nr = normalize_win_image_path_for_match(root);
+        is_path_under_win_root(&target_match, &nr)
+    });
+    if !in_protected_root || !cur_exe_canon.is_file() {
+        return Err("service_exe_not_protected".to_owned());
+    }
+    let target_exe = PathBuf::from(&target_norm);
+    let exe_dir = target_exe
+        .parent()
+        .ok_or_else(|| "service_exe_parent_missing".to_owned())?;
+
+    // Reject parent junctions and leaf symlinks/reparse points both via canonical path check
+    // and directly on the opened handle (`FILE_FLAG_OPEN_REPARSE_POINT`).
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let src_pkg = PathBuf::from(req.pkg_path.trim());
+    let canon_src = fs::canonicalize(&src_pkg).map_err(|_| "ota_pkg_missing".to_owned())?;
+    if !is_safe_service_ota_pkg_path(&canon_src.to_string_lossy()) {
+        return Err("ota_reparse_point_rejected".to_owned());
+    }
+    let src_f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&src_pkg)
+        .map_err(|_| "ota_pkg_open_failed".to_owned())?;
+    let src_meta = src_f.metadata().map_err(|_| "ota_pkg_missing".to_owned())?;
+    if !src_meta.is_file()
+        || src_meta.file_type().is_symlink()
+        || (src_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return Err("ota_reparse_point_rejected".to_owned());
+    }
+
+    // Isolate raw package into SYSTEM/Administrators-only staging directory with native Win32
+    // SDDL APIs (zero `icacls.exe` child process spawn, zero TOCTOU against `%APPDATA%`).
+    let sys_root = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
+    let ota_stage_dir = sys_root.join("ota_stage");
+    ensure_system_only_dir_native(&sys_root)?;
+    ensure_system_only_dir_native(&ota_stage_dir)?;
+
+    let nonce = uuid::Uuid::new_v4();
+    let isolated_pkg = ota_stage_dir.join(format!("core-{clean_ver}-{nonce}.pkg"));
+    let dir_staging = exe_dir.join("kuku-remote-app.staging.tmp");
+    struct StageCleanup {
+        pkg: PathBuf,
+        dir_staging: Option<PathBuf>,
+    }
+    impl Drop for StageCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.pkg);
+            if let Some(ref p) = self.dir_staging {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    let mut cleanup = StageCleanup {
+        pkg: isolated_pkg.clone(),
+        dir_staging: Some(dir_staging.clone()),
+    };
+
+    // Single-pass bounded copy + SHA-256 verification into isolated SYSTEM-only staging file.
+    let expected_size = req.artifact.file_size_bytes;
+    let expected_sha = req.artifact.sha256_hex.trim().to_ascii_lowercase();
+    {
+        let mut limited = src_f.take(expected_size.saturating_add(1));
+        let dst_f =
+            fs::File::create(&isolated_pkg).map_err(|_| "ota_stage_create_failed".to_owned())?;
+        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, dst_f);
+        let mut hasher = sha2::Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut copied = 0u64;
+        loop {
+            let n = limited
+                .read(&mut buf)
+                .map_err(|_| "ota_stage_copy_failed".to_owned())?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            writer
+                .write_all(&buf[..n])
+                .map_err(|_| "ota_stage_copy_failed".to_owned())?;
+            copied = copied.saturating_add(n as u64);
+        }
+        writer
+            .flush()
+            .map_err(|_| "ota_stage_flush_failed".to_owned())?;
+        if copied != expected_size {
+            return Err(format!(
+                "ota_size_mismatch: expected={expected_size} actual={copied}"
+            ));
+        }
+        let digest = hasher.finalize();
+        let mut actual_sha = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut actual_sha, "{b:02x}");
+        }
+        if actual_sha != expected_sha {
+            return Err("ota_sha256_mismatch".to_owned());
+        }
+    }
+
+    // Stream-decompress directly from isolated verified `.pkg` into protected Program Files
+    // `kuku-remote-app.staging.tmp` (eliminating redundant 30 MiB write in ProgramData).
+    {
+        let pkg_f = fs::File::open(&isolated_pkg).map_err(|_| "ota_pkg_reopen_failed".to_owned())?;
+        let mut gz = flate2::read::GzDecoder::new(std::io::BufReader::with_capacity(
+            256 * 1024,
+            pkg_f,
+        ))
+        .take(128 * 1024 * 1024);
+        let out_f =
+            fs::File::create(&dir_staging).map_err(|e| format!("ota_install_copy_failed: {e}"))?;
+        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, out_f);
+        let written = std::io::copy(&mut gz, &mut writer)
+            .map_err(|_| "ota_decompress_failed".to_owned())?;
+        writer
+            .flush()
+            .map_err(|_| "ota_bin_flush_failed".to_owned())?;
+        if written < 512 * 1024 {
+            return Err("ota_bin_too_small".to_owned());
+        }
+    }
+
+    verify_windows_pe64_file(&dir_staging)?;
+
+    // Atomic in-place swap inside protected Program Files install directory.
+    let now_ms = crate::ota_updater::now_epoch_ms();
+    let mut old_exe = exe_dir.join("kuku-remote-app.old.exe");
+    let _ = fs::remove_file(&old_exe);
+    if old_exe.exists() {
+        old_exe = exe_dir.join(format!("kuku-remote-app.old.{now_ms}.exe"));
+    }
+    if let Err(e) = fs::rename(&target_exe, &old_exe) {
+        return Err(format!("ota_rename_old_failed: {e}"));
+    }
+    if let Err(e) = fs::rename(&dir_staging, &target_exe) {
+        let _ = fs::rename(&old_exe, &target_exe);
+        return Err(format!("ota_rename_new_failed: {e}"));
+    }
+    // Successfully moved into place; do not remove target_exe in Drop guard.
+    cleanup.dir_staging = None;
+
+    // Persist SYSTEM-protected N-1 rollback snapshot so future crash recovery stays LPE-safe & 0-UAC.
+    archive_windows_system_rollback_backup_and_stamp(
+        &old_exe,
+        Some(&cur_ver),
+        &clean_ver,
+        &target_norm,
+    );
+    let clean_old = cur_ver.trim().trim_start_matches(['v', 'V']);
+    append_service_supervisor_log(
+        &sys_root,
+        &format!("Applied signed Core OTA {clean_old} -> {clean_ver} via KuKuRemoteService"),
+    );
+    Ok(())
+}
 
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn is_safe_service_sync_user_data_dir(raw: &str) -> bool {
@@ -2431,6 +2930,11 @@ unsafe extern "system" {
         security_descriptor: *mut *mut std::ffi::c_void,
         security_descriptor_size: *mut u32,
     ) -> i32;
+    fn SetFileSecurityW(
+        lp_file_name: *const u16,
+        security_information: u32,
+        p_security_descriptor: *mut std::ffi::c_void,
+    ) -> i32;
     fn OpenProcessToken(
         process_handle: *mut std::ffi::c_void,
         desired_access: u32,
@@ -2458,6 +2962,10 @@ unsafe extern "system" {
         n_default_time_out: u32,
         lp_security_attributes: *const WinSecurityAttributes,
     ) -> *mut std::ffi::c_void;
+    fn CreateDirectoryW(
+        lp_path_name: *const u16,
+        lp_security_attributes: *const WinSecurityAttributes,
+    ) -> i32;
     fn ConnectNamedPipe(
         h_named_pipe: *mut std::ffi::c_void,
         lp_overlapped: *mut std::ffi::c_void,
@@ -3043,6 +3551,7 @@ fn spawn_service_control_pipe_server() {
                     if stream.read_exact(&mut req).is_err() {
                         return;
                     }
+                    let mut schedule_scm_restart = false;
                     let resp = match decode_service_ctl_request(&req) {
                         Ok(SVC_OP_REATTACH_SESSION_TO_CONSOLE) => {
                             match reattach_session_to_console_as_system(verified.sid) {
@@ -3101,12 +3610,46 @@ fn spawn_service_control_pipe_server() {
                             clear_system_host_cloud_session_as_system();
                             encode_service_ctl_response(true, "")
                         }
+                        Ok(SVC_OP_APPLY_SIGNED_CORE_OTA) => {
+                            let mut len_buf = [0u8; 4];
+                            if stream.read_exact(&mut len_buf).is_err() {
+                                return;
+                            }
+                            let plen = u32::from_le_bytes(len_buf) as usize;
+                            if plen == 0 || plen > MAX_SERVICE_CTL_CORE_OTA_REQ_BYTES {
+                                encode_service_ctl_response(false, "invalid_core_ota_req_len")
+                            } else {
+                                let mut pbuf = vec![0u8; plen];
+                                if stream.read_exact(&mut pbuf).is_err() {
+                                    return;
+                                }
+                                match decode_service_ctl_apply_core_ota_request(&pbuf) {
+                                    Ok(ota_req) => match apply_signed_core_ota_as_system(&ota_req) {
+                                        Ok(()) => {
+                                            schedule_scm_restart = true;
+                                            encode_service_ctl_response(true, "")
+                                        }
+                                        Err(err) => encode_service_ctl_response(false, &err),
+                                    },
+                                    Err(err) => encode_service_ctl_response(false, err),
+                                }
+                            }
+                        }
                         Ok(other) => {
                             encode_service_ctl_response(false, &format!("unsupported_op_{other}"))
                         }
                         Err(err) => encode_service_ctl_response(false, err),
                     };
                     let _ = stream.write_all(&resp);
+                    let _ = stream.flush();
+                    if schedule_scm_restart {
+                        std::thread::spawn(|| {
+                            std::thread::sleep(std::time::Duration::from_millis(400));
+                            SERVICE_RESTART_FOR_OTA.store(true, Ordering::SeqCst);
+                            SERVICE_STOP_REQUESTED.store(true, Ordering::SeqCst);
+                            notify_service_loop_wakeup();
+                        });
+                    }
                 });
             }
             SERVICE_CTL_PIPE_STARTED.store(false, Ordering::Release);
@@ -3138,11 +3681,19 @@ pub fn request_clear_system_cloud_session_via_service() -> Result<(), String> {
     Err("Windows service cloud session clear is only supported on Windows".to_owned())
 }
 
+#[cfg(not(target_os = "windows"))]
+pub fn request_apply_signed_core_ota_via_service(
+    _artifact: &kuku_proto::SignedClientOtaArtifact,
+    _pkg_path: &Path,
+) -> Result<(), String> {
+    Err("Windows service signed Core OTA is only supported on Windows".to_owned())
+}
+
 #[cfg(target_os = "windows")]
-fn send_service_ctl_raw(payload: &[u8]) -> Result<(), String> {
+fn send_service_ctl_raw_with_wait(payload: &[u8], wait_ms: u32) -> Result<(), String> {
     use std::io::{Read, Write};
 
-    let mut pipe = open_uac_client_named_pipe(SERVICE_CTL_PIPE_NAME, 400)
+    let mut pipe = open_uac_client_named_pipe(SERVICE_CTL_PIPE_NAME, wait_ms)
         .map_err(|err| format!("service_ctl_pipe_unavailable (win32_err={err})"))?;
     pipe.write_all(payload)
         .map_err(|e| format!("service_ctl_write_failed: {e}"))?;
@@ -3159,6 +3710,25 @@ fn send_service_ctl_raw(payload: &[u8]) -> Result<(), String> {
             .map_err(|e| format!("service_ctl_read_body_failed: {e}"))?;
     }
     decode_service_ctl_response(&hdr, &body)
+}
+
+#[cfg(target_os = "windows")]
+fn send_service_ctl_raw(payload: &[u8]) -> Result<(), String> {
+    send_service_ctl_raw_with_wait(payload, 400)
+}
+
+#[cfg(target_os = "windows")]
+pub fn request_apply_signed_core_ota_via_service(
+    artifact: &kuku_proto::SignedClientOtaArtifact,
+    pkg_path: &Path,
+) -> Result<(), String> {
+    let req = WindowsServiceSignedCoreOtaRequest {
+        artifact: artifact.clone(),
+        pkg_path: pkg_path.to_string_lossy().into_owned(),
+    };
+    let payload =
+        encode_service_ctl_apply_core_ota_request(&req).map_err(|e| e.to_owned())?;
+    send_service_ctl_raw_with_wait(&payload, 1_500)
 }
 
 #[cfg(target_os = "windows")]
@@ -5274,5 +5844,271 @@ mod tests {
         assert!(should_overwrite_yield_flag_with_stop(Some("user_logged_in")));
         assert!(should_overwrite_yield_flag_with_stop(Some("")));
         assert!(should_overwrite_yield_flag_with_stop(None));
+    }
+
+    fn make_signed_test_core_ota(
+        secret_bytes: [u8; 32],
+        kind: kuku_proto::OtaArtifactKind,
+        platform: &str,
+        version: &str,
+        url: &str,
+        issued_at_ms: u64,
+        expires_at_ms: u64,
+    ) -> (kuku_proto::SignedClientOtaArtifact, String) {
+        let mut secret_hex = String::with_capacity(64);
+        for b in secret_bytes {
+            secret_hex.push_str(&format!("{b:02x}"));
+        }
+        let signing = ed25519_dalek::SigningKey::from_bytes(&secret_bytes);
+        let mut pub_hex = String::with_capacity(64);
+        for b in signing.verifying_key().to_bytes() {
+            pub_hex.push_str(&format!("{b:02x}"));
+        }
+        let mut art = kuku_proto::SignedClientOtaArtifact {
+            id: "ota-test-1".to_owned(),
+            product: "kuku-remote".to_owned(),
+            kind,
+            platform: platform.to_owned(),
+            channel: "stable".to_owned(),
+            version: version.to_owned(),
+            baseline_semver: "0.1.9".to_owned(),
+            required_ipc_abi: 19,
+            min_native_version: String::new(),
+            download_url: url.to_owned(),
+            mirror_urls: Vec::new(),
+            sha256_hex: "a".repeat(64),
+            file_size_bytes: 1_024 * 1024,
+            enabled: true,
+            allow_rollback: true,
+            issued_at_ms,
+            expires_at_ms,
+            signature_hex: String::new(),
+        };
+        art.sign_with_secret_hex(&secret_hex)
+            .expect("sign test core ota");
+        (art, pub_hex)
+    }
+
+    #[test]
+    fn service_ctl_apply_core_ota_request_roundtrip_and_size_bounds() {
+        let (art, _pub_hex) = make_signed_test_core_ota(
+            [7u8; 32],
+            kuku_proto::OtaArtifactKind::CorePatch,
+            "win-x64",
+            "0.1.9.035",
+            "https://downloads.kukuvm.com/core-patch-win-x64-0.1.9.035.pkg",
+            1_000,
+            60_000,
+        );
+        let req = WindowsServiceSignedCoreOtaRequest {
+            artifact: art,
+            pkg_path: r"C:\Users\zhang\AppData\Roaming\KuKuRemote\updates\core-patch-win-x64-0.1.9.035.pkg".to_owned(),
+        };
+        let pkt = encode_service_ctl_apply_core_ota_request(&req).expect("encode core ota req");
+        assert_eq!(
+            decode_service_ctl_request(&pkt[0..5].try_into().unwrap()),
+            Ok(SVC_OP_APPLY_SIGNED_CORE_OTA)
+        );
+        let body_len = u32::from_le_bytes(pkt[5..9].try_into().unwrap()) as usize;
+        assert_eq!(body_len, pkt.len() - 9);
+        let decoded = decode_service_ctl_apply_core_ota_request(&pkt[9..]).expect("decode");
+        assert_eq!(decoded.artifact.version, "0.1.9.035");
+        assert_eq!(decoded.pkg_path, req.pkg_path);
+
+        assert!(decode_service_ctl_apply_core_ota_request(&[]).is_err());
+        let oversized = vec![b'x'; MAX_SERVICE_CTL_CORE_OTA_REQ_BYTES + 1];
+        assert!(decode_service_ctl_apply_core_ota_request(&oversized).is_err());
+    }
+
+    #[test]
+    fn service_ota_pkg_path_validation_enforces_appdata_updates_pkg() {
+        assert!(is_safe_service_ota_pkg_path(
+            r"C:\Users\zhang\AppData\Roaming\KuKuRemote\updates\core-patch-win-x64-0.1.9.035.pkg"
+        ));
+        assert!(is_safe_service_ota_pkg_path(
+            r"D:\Users\alice\AppData\Local\com.kukuvm.remote\updates\core-patch-win-x64-lite-0.1.9.035.pkg"
+        ));
+        assert!(!is_safe_service_ota_pkg_path(
+            r"\\server\share\AppData\KuKuRemote\updates\patch.pkg"
+        ));
+        assert!(!is_safe_service_ota_pkg_path(
+            r"C:\Users\zhang\AppData\Roaming\KuKuRemote\updates\..\evil.pkg"
+        ));
+        assert!(!is_safe_service_ota_pkg_path(
+            r"C:\Users\zhang\AppData\Roaming\KuKuRemote\updates\patch.staging.exe"
+        ));
+        assert!(!is_safe_service_ota_pkg_path(r"C:\Temp\patch.pkg"));
+        assert!(!is_safe_service_ota_pkg_path(
+            r"C:\Program Files\KuKu Remote\updates\patch.pkg"
+        ));
+        assert!(!is_safe_service_ota_pkg_path(
+            "C:\\Users\\zhang\\AppData\\Roaming\\KuKuRemote\\updates\\patch.pkg\0"
+        ));
+    }
+
+    #[test]
+    fn service_signed_core_ota_validator_enforces_ed25519_anti_downgrade_and_platform() {
+        let seed = [42u8; 32];
+        let (valid, pub_hex) = make_signed_test_core_ota(
+            seed,
+            kuku_proto::OtaArtifactKind::CorePatch,
+            "win-x64",
+            "v0.1.9.035",
+            "https://downloads.kukuvm.com/core-patch-win-x64-0.1.9.035.pkg",
+            1_000,
+            60_000,
+        );
+        assert_eq!(
+            validate_signed_core_ota_for_service(&valid, "win-x64", "0.1.9.034", &pub_hex, 20_000),
+            Ok("0.1.9.035".to_owned())
+        );
+
+        // Tampered signature / wrong pubkey rejected
+        let mut tampered = valid.clone();
+        tampered.version = "0.1.9.099".to_owned();
+        assert!(
+            validate_signed_core_ota_for_service(&tampered, "win-x64", "0.1.9.034", &pub_hex, 20_000)
+                .is_err()
+        );
+        let (_, wrong_pub) = make_signed_test_core_ota(
+            [9u8; 32],
+            kuku_proto::OtaArtifactKind::CorePatch,
+            "win-x64",
+            "0.1.9.035",
+            "https://downloads.kukuvm.com/core-patch-win-x64-0.1.9.035.pkg",
+            1_000,
+            60_000,
+        );
+        assert!(
+            validate_signed_core_ota_for_service(&valid, "win-x64", "0.1.9.034", &wrong_pub, 20_000)
+                .is_err()
+        );
+
+        // Same-version and downgrade rejected
+        assert!(
+            validate_signed_core_ota_for_service(&valid, "win-x64", "0.1.9.035", &pub_hex, 20_000)
+                .unwrap_err()
+                .starts_with("ota_downgrade_blocked")
+        );
+        assert!(
+            validate_signed_core_ota_for_service(&valid, "win-x64", "0.1.9.040", &pub_hex, 20_000)
+                .unwrap_err()
+                .starts_with("ota_downgrade_blocked")
+        );
+
+        // Wrong kind, platform, product, expired TTL, and loopback HTTP rejected
+        let (ui_art, ui_pub) = make_signed_test_core_ota(
+            seed,
+            kuku_proto::OtaArtifactKind::UiBundle,
+            "win-x64",
+            "0.1.9.035",
+            "https://downloads.kukuvm.com/ui.tar.gz",
+            1_000,
+            60_000,
+        );
+        assert!(
+            validate_signed_core_ota_for_service(&ui_art, "win-x64", "0.1.9.034", &ui_pub, 20_000)
+                .unwrap_err()
+                .starts_with("ota_kind_rejected")
+        );
+        assert!(
+            validate_signed_core_ota_for_service(&valid, "darwin-arm64", "0.1.9.034", &pub_hex, 20_000)
+                .unwrap_err()
+                .starts_with("ota_platform_mismatch")
+        );
+        let mut wrong_prod = valid.clone();
+        wrong_prod.product = "kukuvm".to_owned();
+        assert!(
+            validate_signed_core_ota_for_service(&wrong_prod, "win-x64", "0.1.9.034", &pub_hex, 20_000)
+                .unwrap_err()
+                .starts_with("ota_product_rejected")
+        );
+        assert!(
+            validate_signed_core_ota_for_service(&valid, "win-x64", "0.1.9.034", &pub_hex, 90_000)
+                .is_err()
+        );
+        let (http_art, http_pub) = make_signed_test_core_ota(
+            seed,
+            kuku_proto::OtaArtifactKind::CorePatch,
+            "win-x64",
+            "0.1.9.035",
+            "http://127.0.0.1:8080/core.pkg",
+            1_000,
+            60_000,
+        );
+        assert!(
+            validate_signed_core_ota_for_service(&http_art, "win-x64", "0.1.9.034", &http_pub, 20_000)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn service_core_ota_uac_fallback_blocks_security_errors_and_allows_legacy_unavailable() {
+        assert!(should_fallback_to_uac_after_service_core_ota_error(
+            "service_ctl_pipe_unavailable (win32_err=2)"
+        ));
+        assert!(should_fallback_to_uac_after_service_core_ota_error("unsupported_op_5"));
+        assert!(should_fallback_to_uac_after_service_core_ota_error(
+            "service_exe_not_protected"
+        ));
+        assert!(should_fallback_to_uac_after_service_core_ota_error(
+            "service_ctl_caller_unauthorized"
+        ));
+
+        for sec_err in [
+            "invalid client ota ed25519 signature: Verification equation was not satisfied",
+            "ota_downgrade_blocked: current=0.1.9.035 target=0.1.9.034",
+            "ota_sha256_mismatch",
+            "ota_size_mismatch: expected=100 actual=101",
+            "ota_reparse_point_rejected",
+            "ota_kind_rejected: UiBundle",
+            "ota_product_rejected: other",
+            "ota_platform_mismatch: expected win-x64, got darwin-arm64",
+            "ota_pkg_path_rejected",
+            "ota_mz_header_invalid",
+            "ota_decompress_failed",
+        ] {
+            assert!(
+                !should_fallback_to_uac_after_service_core_ota_error(sec_err),
+                "must NOT fall back to UAC on security/integrity error: {sec_err}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_pe64_header_validation_accepts_x64_and_rejects_corrupt_or_wrong_arch() {
+        let mut pe = vec![0u8; 256];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        assert!(verify_windows_pe64_header(&pe).is_ok());
+
+        // Truncated / non-MZ / invalid e_lfanew / bad PE signature
+        assert!(verify_windows_pe64_header(&pe[..16]).is_err());
+        let mut bad_mz = pe.clone();
+        bad_mz[0] = b'X';
+        assert!(verify_windows_pe64_header(&bad_mz).is_err());
+
+        let mut bad_off = pe.clone();
+        bad_off[60..64].copy_from_slice(&0x10u32.to_le_bytes());
+        assert!(verify_windows_pe64_header(&bad_off).is_err());
+
+        let mut oob_off = pe.clone();
+        oob_off[60..64].copy_from_slice(&0x1000u32.to_le_bytes());
+        assert!(verify_windows_pe64_header(&oob_off).is_err());
+
+        let mut bad_pe = pe.clone();
+        bad_pe[0x80..0x84].copy_from_slice(b"NE\0\0");
+        assert!(verify_windows_pe64_header(&bad_pe).is_err());
+
+        // Wrong architectures (x86 0x014c, ARM64 0xaa64)
+        let mut x86 = pe.clone();
+        x86[0x84..0x86].copy_from_slice(&0x014cu16.to_le_bytes());
+        assert!(verify_windows_pe64_header(&x86).is_err());
+
+        let mut arm64 = pe;
+        arm64[0x84..0x86].copy_from_slice(&0xaa64u16.to_le_bytes());
+        assert!(verify_windows_pe64_header(&arm64).is_err());
     }
 }

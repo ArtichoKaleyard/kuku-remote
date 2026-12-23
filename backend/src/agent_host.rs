@@ -6033,9 +6033,16 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         self.controller_connect_gen.fetch_add(1, Ordering::AcqRel);
         #[cfg(target_os = "linux")]
         if self.is_desktop_host() {
-            // Clear any stale 2.5s negative screen-capture/DRM cache so a newly
+            // Clear any stale negative screen-capture/DRM/monitor caches so a newly
             // awakened display or resumed session probes fresh immediately.
             desktop_host::platform::invalidate_negative_screen_capture_cache();
+            desktop_host::platform::invalidate_monitor_cache();
+            crate::linux::drm_capture::invalidate_drm_caches(None);
+            if crate::linux_service::is_linux_prelogin_service_mode()
+                || desktop_host::platform::is_session_locked_fast()
+            {
+                desktop_host::platform::maybe_wake_linux_dpms_display("controller_connected");
+            }
         }
         let now = now_epoch_ms();
         let allow_overlay = self.is_lan_allow_overlay_mesh();
@@ -7437,8 +7444,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         let mons = desktop_host::list_monitors();
                         let portal_active =
                             crate::linux::pipewire_capture::is_portal_session_active();
-                        let helper_ok =
-                            crate::linux::helper_ipc::is_helper_connected_or_available();
+                        let helper_ok = !prelogin
+                            && crate::linux::helper_ipc::is_helper_connected_or_available();
                         tracing::warn!(
                             target_id,
                             prelogin,
@@ -7484,8 +7491,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         let mons = desktop_host::list_monitors();
                         let portal_active =
                             crate::linux::pipewire_capture::is_portal_session_active();
-                        let helper_ok =
-                            crate::linux::helper_ipc::is_helper_connected_or_available();
+                        let helper_ok = !prelogin
+                            && crate::linux::helper_ipc::is_helper_connected_or_available();
                         tracing::warn!(
                             target_id,
                             prelogin,
@@ -7623,8 +7630,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         let mons = desktop_host::list_monitors();
                         let portal_active =
                             crate::linux::pipewire_capture::is_portal_session_active();
-                        let helper_ok =
-                            crate::linux::helper_ipc::is_helper_connected_or_available();
+                        let helper_ok = !prelogin
+                            && crate::linux::helper_ipc::is_helper_connected_or_available();
                         tracing::warn!(
                             target_id,
                             prelogin,
@@ -7677,8 +7684,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         let mons = desktop_host::list_monitors();
                         let portal_active =
                             crate::linux::pipewire_capture::is_portal_session_active();
-                        let helper_ok =
-                            crate::linux::helper_ipc::is_helper_connected_or_available();
+                        let helper_ok = !prelogin
+                            && crate::linux::helper_ipc::is_helper_connected_or_available();
                         tracing::warn!(
                             target_id,
                             prelogin,
@@ -8670,10 +8677,38 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         keys.remove(usb_hid_usage);
                     }
                 }
-            if let Some(mon) = self.resolve_desktop_monitor(target_id)
-                && let Ok(mut st) = self.desktop_input_state.lock() {
-                    desktop_host::dispatch_input(&mon, &mut st, &packet)?;
+            let resolved_mon = self.resolve_desktop_monitor(target_id);
+            #[cfg(target_os = "linux")]
+            let resolved_mon = resolved_mon.or_else(|| {
+                if matches!(
+                    packet,
+                    KrpInputPacket::PointerMouse { .. }
+                        | KrpInputPacket::HidKey { .. }
+                        | KrpInputPacket::WheelScroll { .. }
+                ) {
+                    Some(desktop_host::DesktopMonitorInfo {
+                        id: "display-0".into(),
+                        name: "Primary".into(),
+                        width: 1920,
+                        height: 1080,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                        origin_x: 0,
+                        origin_y: 0,
+                        refresh_rate: 60,
+                        is_primary: true,
+                        is_virtual: false,
+                        native_id: 1,
+                    })
+                } else {
+                    None
                 }
+            });
+            if let Some(mon) = resolved_mon
+                && let Ok(mut st) = self.desktop_input_state.lock()
+            {
+                desktop_host::dispatch_input(&mon, &mut st, &packet)?;
+            }
             self.input_events_received.fetch_add(1, Ordering::SeqCst);
             return Ok(());
         }

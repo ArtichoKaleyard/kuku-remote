@@ -228,7 +228,35 @@ fn compute_mode_refresh(mode: &DrmModeModeInfo) -> u32 {
 }
 
 #[cfg(target_os = "linux")]
-fn query_card_crtcs(card_path: &str, fd: c_int) -> Vec<DrmMonitorDesc> {
+static LAST_DRM_CAPTURE_ERR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn set_last_drm_capture_error(msg: impl Into<String>) {
+    let cell = LAST_DRM_CAPTURE_ERR.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = cell.lock() {
+        *g = Some(msg.into());
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn clear_last_drm_capture_error() {
+    if let Some(cell) = LAST_DRM_CAPTURE_ERR.get()
+        && let Ok(mut g) = cell.lock()
+    {
+        *g = None;
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn last_drm_capture_error() -> Option<String> {
+    LAST_DRM_CAPTURE_ERR
+        .get()
+        .and_then(|cell| cell.lock().ok())
+        .and_then(|g| g.clone())
+}
+
+#[cfg(target_os = "linux")]
+fn query_card_crtcs(card_path: &str, fd: c_int) -> Result<Vec<DrmMonitorDesc>, i32> {
     let mut res = DrmModeCardRes::default();
     if drm_ioctl_retry(
         fd,
@@ -236,7 +264,7 @@ fn query_card_crtcs(card_path: &str, fd: c_int) -> Vec<DrmMonitorDesc> {
         (&raw mut res).cast::<c_void>(),
     ) < 0
     {
-        return Vec::new();
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
     }
     let mut crtc_ids = vec![0u32; (res.count_crtcs as usize).min(64)];
     let mut conn_ids = vec![0u32; (res.count_connectors as usize).min(64)];
@@ -265,7 +293,7 @@ fn query_card_crtcs(card_path: &str, fd: c_int) -> Vec<DrmMonitorDesc> {
         (&raw mut res).cast::<c_void>(),
     ) < 0
     {
-        return Vec::new();
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
     }
 
     let actual_crtcs = (res.count_crtcs as usize).min(crtc_ids.len());
@@ -345,20 +373,31 @@ fn query_card_crtcs(card_path: &str, fd: c_int) -> Vec<DrmMonitorDesc> {
             is_primary: false,
         });
     }
-    out
+    Ok(out)
 }
 
 #[cfg(target_os = "linux")]
 pub fn enumerate_drm_monitor_descs_fresh() -> Vec<DrmMonitorDesc> {
     let mut all = Vec::new();
+    let mut stale_cards: Vec<(String, i32)> = Vec::new();
     for idx in 0..8 {
         let path = format!("/dev/dri/card{idx}");
         if !std::path::Path::new(&path).exists() {
             continue;
         }
-        if let Some(crtcs) = with_cached_drm_card(&path, |c| query_card_crtcs(&path, c.fd.as_raw_fd())) {
-            all.extend(crtcs);
+        match with_cached_drm_card(&path, |c| query_card_crtcs(&path, c.fd.as_raw_fd())) {
+            Some(Ok(crtcs)) => all.extend(crtcs),
+            Some(Err(errno)) => stale_cards.push((path, errno)),
+            None => {}
         }
+    }
+    for (stale_path, errno) in stale_cards {
+        tracing::warn!(
+            card = %stale_path,
+            errno,
+            "[video.prelogin_drm] evicting stale DRM card FD after GETRESOURCES failure"
+        );
+        invalidate_drm_caches(Some(&stale_path));
     }
     all.sort_by(|a, b| {
         a.origin_x
@@ -731,6 +770,8 @@ fn export_fb_to_rgba(
         if drm_ioctl_retry(fd, DRM_IOCTL_MODE_GETFB, (&raw mut fb1).cast::<c_void>()) < 0
             || fb1.handle == 0
         {
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            set_last_drm_capture_error(format!("getfb_failed(errno={errno})"));
             return None;
         }
         let fmt = if fb1.depth == 32 {
@@ -755,6 +796,7 @@ fn export_fb_to_rgba(
         handles,
     };
     if width == 0 || height == 0 {
+        set_last_drm_capture_error("fb_zero_dimensions");
         return None;
     }
 
@@ -783,6 +825,8 @@ fn export_fb_to_rgba(
         ) < 0
             || prime.fd < 0
         {
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            set_last_drm_capture_error(format!("prime_handle_to_fd_failed(errno={errno})"));
             return None;
         }
         raw_fds[i] = prime.fd;
@@ -790,6 +834,7 @@ fn export_fb_to_rgba(
         num_planes += 1;
     }
     if num_planes == 0 {
+        set_last_drm_capture_error("fb_zero_planes");
         return None;
     }
 
@@ -809,7 +854,15 @@ fn export_fb_to_rgba(
         crop: effective_crop,
     };
 
-    detile_dmabuf_to_rgba(Some(card_path), &desc, max_short_edge, keep_alpha, out_rgba)
+    let detiled =
+        detile_dmabuf_to_rgba(Some(card_path), &desc, max_short_edge, keep_alpha, out_rgba);
+    if detiled.is_none() {
+        set_last_drm_capture_error(format!(
+            "detile_dmabuf_failed(fmt=0x{fourcc:08x},mod=0x{:x})",
+            modifiers[0]
+        ));
+    }
+    detiled
 }
 
 #[cfg(target_os = "linux")]
@@ -821,7 +874,10 @@ fn capture_single_drm_desc_into(
 ) -> Option<(u32, u32)> {
     with_cached_drm_card(&desc.card_path, |card| {
         let (primary_opt, cursor_opt) = find_crtc_planes(card, desc.crtc_id, include_cursor);
-        let primary = primary_opt?;
+        let Some(primary) = primary_opt else {
+            set_last_drm_capture_error("no_primary_plane_fb");
+            return None;
+        };
         let fd = card.fd.as_raw_fd();
 
         let crop = if primary.src_w > 0 && primary.src_h > 0 {
@@ -889,6 +945,7 @@ pub fn capture_drm_monitor_into(
 ) -> Option<(u32, u32)> {
     let descs = enumerate_drm_monitor_descs();
     if descs.is_empty() {
+        set_last_drm_capture_error("no_active_crtcs");
         return None;
     }
 
@@ -921,6 +978,7 @@ pub fn capture_drm_monitor_into(
             if !sources.is_empty()
                 && composite_monitors_into_rgba_canvas(&vbounds, cw, ch, &sources, out_rgba)
             {
+                clear_last_drm_capture_error();
                 return Some((cw, ch));
             }
         }
@@ -952,7 +1010,9 @@ pub fn capture_drm_monitor_into(
         .or_else(|| descs.first())?;
 
     let res = capture_single_drm_desc_into(matched, max_short_edge, include_cursor, out_rgba);
-    if res.is_none() {
+    if res.is_some() {
+        clear_last_drm_capture_error();
+    } else {
         invalidate_drm_caches(Some(&matched.card_path));
     }
     res
