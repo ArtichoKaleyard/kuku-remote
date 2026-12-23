@@ -4255,7 +4255,11 @@
     "customInstalledTitle": "설치된 타사 플러그인",
     "openSandboxBtn": "열기",
     "openFloatingBtn": "플로팅",
-    "stopInputInjectBtn": "플러그인 입력 중지"
+    "stopInputInjectBtn": "플러그인 입력 중지",
+    "cloudMarketTitle": "클라우드 플러그인 마켓",
+    "cloudBuiltInBadge": "공식 내장",
+    "cloudInstalledBadge": "설치됨",
+    "permissionsCountBadge": "권한 {count}개"
   },
   "pluginCatalog": {
     "terminal": {

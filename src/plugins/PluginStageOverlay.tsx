@@ -1,6 +1,9 @@
 import { ShieldAlert } from "lucide-react";
+import { useEffect, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import {
+  subscribeStageLongPressProgress,
+  subscribeStagePointerPosition,
   triggerPluginInputEmergencyStop,
   usePluginInputInjectActive,
   usePluginStageCursor,
@@ -8,36 +11,69 @@ import {
 
 export interface PluginStageOverlayProps {
   t: (key: string, params?: Record<string, string | number>) => string;
-  pointerPos: { x: number; y: number } | null;
-  longPressProgress: { x: number; y: number; progress: number } | null;
 }
 
-export function PluginStageOverlay({
-  t,
-  pointerPos,
-  longPressProgress,
-}: PluginStageOverlayProps) {
+const RING_CIRCUMFERENCE = 2 * Math.PI * 18;
+
+/**
+ * Zero-re-render 144Hz stage overlay for ABI v1.2 custom cursors, long-press hold rings,
+ * and the plugin input injection emergency-stop pill.
+ */
+export function PluginStageOverlay({ t }: PluginStageOverlayProps) {
   const cursor = usePluginStageCursor();
   const injectActive = usePluginInputInjectActive();
+  const cursorElRef = useRef<HTMLDivElement | null>(null);
+  const lpElRef = useRef<HTMLDivElement | null>(null);
+  const lpCircleRef = useRef<SVGCircleElement | null>(null);
 
-  if (!cursor && !longPressProgress && !injectActive) {
-    return null;
-  }
+  useEffect(() => {
+    if (!cursor) return;
+    return subscribeStagePointerPosition((pos) => {
+      const el = cursorElRef.current;
+      if (!el) return;
+      if (!pos) {
+        el.style.display = "none";
+        return;
+      }
+      const x = pos.x - cursor.sizePx / 2 + cursor.hotspotX;
+      const y = pos.y - cursor.sizePx / 2 + cursor.hotspotY;
+      el.style.display = "block";
+      el.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    });
+  }, [cursor]);
+
+  useEffect(() => {
+    return subscribeStageLongPressProgress((state) => {
+      const el = lpElRef.current;
+      const circle = lpCircleRef.current;
+      if (!el || !circle) return;
+      if (!state) {
+        el.style.display = "none";
+        return;
+      }
+      const clamped = Math.min(1, Math.max(0, state.progress));
+      el.style.display = "block";
+      el.style.transform = `translate3d(${state.x - 22}px, ${state.y - 22}px, 0)`;
+      circle.setAttribute("stroke-dashoffset", String(RING_CIRCUMFERENCE * (1 - clamped)));
+    });
+  }, []);
 
   return (
     <div
       className="pointer-events-none absolute inset-0 z-20 overflow-hidden"
       aria-hidden="true"
     >
-      {cursor && pointerPos && (
+      {cursor && (
         <div
+          ref={cursorElRef}
           style={{
+            display: "none",
             position: "absolute",
-            left: pointerPos.x - cursor.sizePx / 2 + cursor.hotspotX,
-            top: pointerPos.y - cursor.sizePx / 2 + cursor.hotspotY,
+            left: 0,
+            top: 0,
             width: cursor.sizePx,
             height: cursor.sizePx,
-            transform: "translateZ(0)",
+            willChange: "transform",
           }}
         >
           {cursor.style === "custom_svg" && cursor.svgDataUri ? (
@@ -75,39 +111,41 @@ export function PluginStageOverlay({
         </div>
       )}
 
-      {longPressProgress && (
-        <div
-          style={{
-            position: "absolute",
-            left: longPressProgress.x - 22,
-            top: longPressProgress.y - 22,
-            width: 44,
-            height: 44,
-          }}
-        >
-          <svg width="44" height="44" viewBox="0 0 44 44">
-            <circle
-              cx="22"
-              cy="22"
-              r="18"
-              fill="none"
-              stroke="rgba(59,130,246,0.22)"
-              strokeWidth="3.5"
-            />
-            <circle
-              cx="22"
-              cy="22"
-              r="18"
-              fill="none"
-              stroke="rgb(59,130,246)"
-              strokeWidth="3.5"
-              strokeDasharray={String(2 * Math.PI * 18)}
-              strokeDashoffset={String(2 * Math.PI * 18 * (1 - Math.min(1, Math.max(0, longPressProgress.progress))))}
-              transform="rotate(-90 22 22)"
-            />
-          </svg>
-        </div>
-      )}
+      <div
+        ref={lpElRef}
+        style={{
+          display: "none",
+          position: "absolute",
+          left: 0,
+          top: 0,
+          width: 44,
+          height: 44,
+          willChange: "transform",
+        }}
+      >
+        <svg width="44" height="44" viewBox="0 0 44 44">
+          <circle
+            cx="22"
+            cy="22"
+            r="18"
+            fill="none"
+            stroke="rgba(59,130,246,0.22)"
+            strokeWidth="3.5"
+          />
+          <circle
+            ref={lpCircleRef}
+            cx="22"
+            cy="22"
+            r="18"
+            fill="none"
+            stroke="rgb(59,130,246)"
+            strokeWidth="3.5"
+            strokeDasharray={String(RING_CIRCUMFERENCE)}
+            strokeDashoffset={String(RING_CIRCUMFERENCE)}
+            transform="rotate(-90 22 22)"
+          />
+        </svg>
+      </div>
 
       {injectActive && (
         <div className="pointer-events-auto absolute right-3 top-3">

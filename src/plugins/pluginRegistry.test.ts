@@ -392,4 +392,80 @@ void describe("PluginRegistry clean-core microkernel", () => {
     assert.deepEqual(ro.toUpload, []);
     assert.deepEqual(ro.toDownload.map((x) => x.name), ["b.txt"]);
   });
+
+  void it("supports full custom third-party .kpk lifecycle with least-privilege manifest persistence", () => {
+    const { storage } = makeMemoryStorage();
+    const store = createPluginRegistryStore(storage, { profile: "minimal" });
+    store.applyNativeSnapshot({
+      state: {
+        plugins: {
+          "dev.acme.custom": {
+            installed: true,
+            enabled: false,
+            version: "1.2.3",
+            source: "market",
+            quarantined: false,
+            faultCount: 0,
+            firstFaultAtMs: 0,
+            lastError: null,
+          },
+        },
+      },
+      installedManifests: {
+        "dev.acme.custom": {
+          id: "dev.acme.custom",
+          version: "1.2.3",
+          publisher: "acme",
+          display_name: { "zh-CN": "Custom Tool ZH", en: "Custom Tool" },
+          description: { "zh-CN": "Test ZH", en: "Test" },
+          category: "ops",
+          permissions: ["storage.local", "ui.settings"],
+          slots: [{ id: "floating.panel", entry: "ui/index.html" }],
+        },
+      },
+    });
+
+    assert.equal(store.getPluginState("dev.acme.custom")?.installed, true);
+    assert.deepEqual(store.getCustomManifest("dev.acme.custom")?.permissions, [
+      "storage.local",
+      "ui.settings",
+    ]);
+
+    // Reload from same storage must keep custom plugin & verified manifest.
+    const reloaded = createPluginRegistryStore(storage, { profile: "minimal" });
+    assert.equal(reloaded.getCustomManifest("dev.acme.custom")?.version, "1.2.3");
+
+    // Enable, save/read/reset isolated config, 2-strike quarantine, reset, uninstall.
+    assert.equal(reloaded.enablePlugin("dev.acme.custom"), true);
+    assert.equal(reloaded.isPluginEnabled("dev.acme.custom"), true);
+    reloaded.updatePluginConfig("dev.acme.custom", { endpoint: "https://example.com", retries: 3 });
+    assert.equal(reloaded.getPluginConfig("dev.acme.custom").retries, 3);
+    reloaded.resetPluginConfig("dev.acme.custom");
+    assert.deepEqual(reloaded.getPluginConfig("dev.acme.custom"), {});
+
+    const f1 = reloaded.recordPluginFault("dev.acme.custom", "boom1", 1000);
+    assert.equal(f1?.quarantined, false);
+    const f2 = reloaded.recordPluginFault("dev.acme.custom", "boom2", 2000);
+    assert.equal(f2?.quarantined, true);
+    assert.equal(reloaded.isPluginEnabled("dev.acme.custom"), false);
+    assert.equal(reloaded.clearPluginQuarantine("dev.acme.custom"), true);
+    assert.equal(reloaded.enablePlugin("dev.acme.custom"), true);
+
+    assert.equal(reloaded.uninstallPlugin("dev.acme.custom", { purgeConfig: true }), true);
+    assert.equal(reloaded.getPluginState("dev.acme.custom"), null);
+    assert.equal(reloaded.getCustomManifest("dev.acme.custom"), null);
+
+    // Store profile MUST strictly ignore custom third-party plugins.
+    const storeMem = makeMemoryStorage();
+    const storeProfile = createPluginRegistryStore(storeMem.storage, { profile: "store" });
+    storeProfile.applyNativeSnapshot({
+      state: {
+        plugins: {
+          "dev.acme.custom": { installed: true, enabled: true, version: "1.0.0" },
+        },
+      },
+    });
+    assert.equal(storeProfile.getPluginState("dev.acme.custom"), null);
+    assert.equal(storeProfile.enablePlugin("dev.acme.custom"), false);
+  });
 });

@@ -4255,7 +4255,11 @@
     "customInstalledTitle": "Установленные сторонние плагины",
     "openSandboxBtn": "Открыть",
     "openFloatingBtn": "Плавающее",
-    "stopInputInjectBtn": "Остановить ввод плагина"
+    "stopInputInjectBtn": "Остановить ввод плагина",
+    "cloudMarketTitle": "Облачный магазин плагинов",
+    "cloudBuiltInBadge": "Официальный",
+    "cloudInstalledBadge": "Установлен",
+    "permissionsCountBadge": "Прав: {count}"
   },
   "pluginCatalog": {
     "terminal": {

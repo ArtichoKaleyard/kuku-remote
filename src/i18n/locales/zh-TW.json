@@ -4255,7 +4255,11 @@
     "customInstalledTitle": "已安裝的第三方外掛",
     "openSandboxBtn": "開啟",
     "openFloatingBtn": "懸浮窗",
-    "stopInputInjectBtn": "停止外掛輸入"
+    "stopInputInjectBtn": "停止外掛輸入",
+    "cloudMarketTitle": "雲端外掛市場",
+    "cloudBuiltInBadge": "官方內建",
+    "cloudInstalledBadge": "已安裝",
+    "permissionsCountBadge": "{count} 項權限"
   },
   "pluginCatalog": {
     "terminal": {

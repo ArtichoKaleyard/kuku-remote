@@ -182,6 +182,8 @@ pub struct PluginHostSnapshotView {
     pub state: PluginHostStateDoc,
     pub legacy_migration_candidates: Vec<String>,
     pub revoked_plugin_ids: Vec<String>,
+    #[serde(default)]
+    pub installed_manifests: BTreeMap<String, KpkManifest>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -284,6 +286,31 @@ fn load_or_create_vault_key_unlocked(data_dir: &Path) -> Result<[u8; 32], String
     Ok(key)
 }
 
+fn load_installed_manifests_unlocked(
+    data_dir: &Path,
+    state: &PluginHostStateDoc,
+) -> BTreeMap<String, KpkManifest> {
+    if is_store_channel_build() {
+        return BTreeMap::new();
+    }
+    let mut out = BTreeMap::new();
+    let pkgs_dir = plugins_root(data_dir).join(PLUGINS_PACKAGES_SUBDIR);
+    for (id, entry) in &state.plugins {
+        if !entry.installed {
+            continue;
+        }
+        let manifest_path = pkgs_dir
+            .join(format!("{id}@{}", entry.version))
+            .join("manifest.json");
+        if let Ok(raw) = fs::read_to_string(&manifest_path)
+            && let Ok(parsed) = serde_json::from_str::<KpkManifest>(&raw)
+        {
+            out.insert(id.clone(), parsed);
+        }
+    }
+    out
+}
+
 /// Returns a complete snapshot of the plugin host state, enforcing privileged hard-disable locks.
 pub fn get_plugin_host_snapshot(data_dir: &Path) -> PluginHostSnapshotView {
     if are_plugins_hard_disabled_for_dir(data_dir) {
@@ -295,6 +322,7 @@ pub fn get_plugin_host_snapshot(data_dir: &Path) -> PluginHostSnapshotView {
             state: PluginHostStateDoc::default(),
             legacy_migration_candidates: Vec::new(),
             revoked_plugin_ids: Vec::new(),
+            installed_manifests: BTreeMap::new(),
         };
     }
     let _guard = PLUGIN_HOST_LOCK.lock().ok();
@@ -304,6 +332,7 @@ pub fn get_plugin_host_snapshot(data_dir: &Path) -> PluginHostSnapshotView {
         .iter()
         .map(|r| r.plugin_id.clone())
         .collect();
+    let installed_manifests = load_installed_manifests_unlocked(data_dir, &state);
     PluginHostSnapshotView {
         hard_disabled: false,
         store_channel: is_store_channel_build(),
@@ -312,6 +341,7 @@ pub fn get_plugin_host_snapshot(data_dir: &Path) -> PluginHostSnapshotView {
         state,
         legacy_migration_candidates: detect_legacy_disk_migrations(data_dir),
         revoked_plugin_ids,
+        installed_manifests,
     }
 }
 
@@ -1079,6 +1109,17 @@ mod tests {
 
         let installed = install_verified_kpk_bytes(&dir, &zip, &pk_hex, true).unwrap();
         assert_eq!(installed.id, "dev.alice.widget");
+
+        let snap = get_plugin_host_snapshot(&dir);
+        let snap_manifest = snap
+            .installed_manifests
+            .get("dev.alice.widget")
+            .expect("installed_manifests must expose verified manifest");
+        assert_eq!(snap_manifest.version, "1.0.0");
+        assert_eq!(
+            snap_manifest.permissions,
+            vec!["storage.local".to_owned(), "ui.settings".to_owned()]
+        );
 
         let resp = resolve_kukuplugin_asset(&dir, "GET", "dev.alice.widget", "/ui/index.js");
         assert_eq!(resp.status, 200);

@@ -107,6 +107,8 @@ import {
   emitPluginBusEvent,
   isWithinMoveTolerance,
   openPluginFloatingPanel,
+  publishStageLongPressProgress,
+  publishStagePointerPosition,
   usePluginGestureBindings,
   usePluginStageCursor,
 } from "../plugins/pluginRuntimeBus";
@@ -1396,12 +1398,6 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const gamepadPluginEnabled = usePluginEnabled("kuku.gamepad-vigem");
   const pluginStageCursor = usePluginStageCursor();
   const pluginGestureBindings = usePluginGestureBindings();
-  const [pluginPointerPos, setPluginPointerPos] = useState<{ x: number; y: number } | null>(null);
-  const [pluginLongPressRing, setPluginLongPressRing] = useState<{
-    x: number;
-    y: number;
-    progress: number;
-  } | null>(null);
   const pluginLpTimerRef = useRef<number | null>(null);
   const pluginLpRafRef = useRef<number | null>(null);
   const pluginLpStartRef = useRef<{ x: number; y: number; button: number; ts: number } | null>(null);
@@ -1417,7 +1413,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       pluginLpRafRef.current = null;
     }
     pluginLpStartRef.current = null;
-    setPluginLongPressRing(null);
+    publishStageLongPressProgress(null);
   }, []);
 
   const executePluginGestureBinding = useCallback(
@@ -4738,7 +4734,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                 const start = pluginLpStartRef.current;
                 if (!start) return;
                 const progress = Math.min(1, (Date.now() - start.ts) / holdMs);
-                setPluginLongPressRing({ x: start.x, y: start.y, progress });
+                publishStageLongPressProgress({ x: start.x, y: start.y, progress });
                 if (progress < 1) {
                   pluginLpRafRef.current = window.requestAnimationFrame(tick);
                 }
@@ -4764,7 +4760,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           const rx = e.clientX - rect.left;
           const ry = e.clientY - rect.top;
           if (pluginStageCursor) {
-            setPluginPointerPos({ x: rx, y: ry });
+            publishStagePointerPosition({ x: rx, y: ry });
           }
           if (pluginLpStartRef.current) {
             const lp = pluginGestureBindings.find((g) => g.trigger === "mouse_long_press");
@@ -6687,11 +6683,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             transition: "opacity 0.18s ease",
                           }}
                         />
-                        <PluginStageOverlay
-                          t={t}
-                          pointerPos={pluginPointerPos}
-                          longPressProgress={pluginLongPressRing}
-                        />
+                        <PluginStageOverlay t={t} />
                         {isDesktopTarget &&
                           hasFirstFrame &&
                           !isStopped &&

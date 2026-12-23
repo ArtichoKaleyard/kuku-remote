@@ -5,9 +5,11 @@ import {
 } from "./officialCatalog.ts";
 import type {
   BundleProfileMode,
+  InstalledCustomPluginManifest,
   LegacyMigrationSignals,
   OfficialPluginDescriptor,
   OfficialPluginId,
+  PluginCategory,
   PluginKeyValueStorage,
   PluginPlatformContext,
   PluginRuntimeState,
@@ -76,6 +78,7 @@ function buildDefaultStateDocument(
     schemaVersion: 1,
     profile,
     plugins,
+    customManifests: {},
     migrationDismissed: false,
   };
 }
@@ -253,6 +256,85 @@ export interface NativePluginHostSnapshotLike {
       }
     >;
   };
+  installedManifests?: Record<
+    string,
+    {
+      id?: string;
+      version?: string;
+      publisher?: string;
+      display_name?: Record<string, string>;
+      description?: Record<string, string>;
+      category?: string;
+      permissions?: string[];
+      slots?: Array<{ id: string; mode?: string; entry?: string }>;
+    }
+  >;
+}
+
+const MAX_CUSTOM_CONFIG_KEYS = 64;
+
+function sanitizeCustomPluginState(raw: unknown): PluginRuntimeState | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const installed = Boolean(obj.installed);
+  if (!installed) return null;
+  const quarantined = Boolean(obj.quarantined);
+  return {
+    installed: true,
+    enabled: !quarantined && Boolean(obj.enabled),
+    version:
+      typeof obj.version === "string" && obj.version.trim()
+        ? obj.version.trim()
+        : "1.0.0",
+    source: "market",
+    faultCount:
+      typeof obj.faultCount === "number" && Number.isFinite(obj.faultCount)
+        ? Math.max(0, Math.floor(obj.faultCount))
+        : 0,
+    firstFaultAtMs:
+      typeof obj.firstFaultAtMs === "number" && Number.isFinite(obj.firstFaultAtMs)
+        ? Math.max(0, Math.floor(obj.firstFaultAtMs))
+        : 0,
+    quarantined,
+    lastError: typeof obj.lastError === "string" ? obj.lastError.slice(0, 400) : null,
+  };
+}
+
+function normalizeCustomManifest(
+  id: string,
+  raw: NonNullable<NativePluginHostSnapshotLike["installedManifests"]>[string]
+): InstalledCustomPluginManifest {
+  const catRaw = raw.category;
+  const category: PluginCategory =
+    catRaw === "display" || catRaw === "input" || catRaw === "security"
+      ? catRaw
+      : "ops";
+  return {
+    id,
+    version:
+      typeof raw.version === "string" && raw.version.trim()
+        ? raw.version.trim()
+        : "1.0.0",
+    publisher:
+      typeof raw.publisher === "string" && raw.publisher.trim()
+        ? raw.publisher.trim()
+        : "community",
+    displayName:
+      raw.display_name && typeof raw.display_name === "object"
+        ? { ...raw.display_name }
+        : { en: id, "zh-CN": id },
+    description:
+      raw.description && typeof raw.description === "object"
+        ? { ...raw.description }
+        : {},
+    category,
+    permissions: Array.isArray(raw.permissions)
+      ? raw.permissions.filter((p): p is string => typeof p === "string")
+      : [],
+    slots: Array.isArray(raw.slots)
+      ? raw.slots.filter((s) => s && typeof s.id === "string")
+      : [],
+  };
 }
 
 export interface PluginRegistryStore {
@@ -262,12 +344,13 @@ export interface PluginRegistryStore {
   attachNativeSyncBridge(bridge: NativePluginSyncBridge | null): void;
   applyNativeSnapshot(snapshot: NativePluginHostSnapshotLike): void;
   getPluginState(id: string): PluginRuntimeState | null;
+  getCustomManifest(id: string): InstalledCustomPluginManifest | null;
   isPluginEnabled(id: string): boolean;
   getVisibleCatalog(ctx: PluginPlatformContext): OfficialPluginDescriptor[];
   getEnabledPlugins(ctx: PluginPlatformContext): OfficialPluginDescriptor[];
-  enablePlugin(id: OfficialPluginId): boolean;
-  disablePlugin(id: OfficialPluginId): boolean;
-  uninstallPlugin(id: OfficialPluginId, opts?: { purgeConfig?: boolean }): boolean;
+  enablePlugin(id: string): boolean;
+  disablePlugin(id: string): boolean;
+  uninstallPlugin(id: string, opts?: { purgeConfig?: boolean }): boolean;
   recordPluginFault(id: string, message: string, nowMs?: number): PluginRuntimeState | null;
   clearPluginQuarantine(id: string): boolean;
   restoreDetectedPlugins(ids: readonly OfficialPluginId[]): void;
@@ -310,17 +393,34 @@ export function createPluginRegistryStore(
       if (!raw) return fallback;
       const parsed = JSON.parse(raw) as Partial<PluginsStateDocument>;
       const plugins: Record<string, PluginRuntimeState> = {};
+      const officialIds = new Set<string>();
       for (const desc of OFFICIAL_PLUGIN_CATALOG) {
+        officialIds.add(desc.id);
         plugins[desc.id] = sanitizeRuntimeState(
           parsed.plugins?.[desc.id],
           desc,
           profile
         );
       }
+      const customManifests: Record<string, InstalledCustomPluginManifest> = {};
+      if (profile !== "store" && parsed.plugins) {
+        for (const [id, entry] of Object.entries(parsed.plugins)) {
+          if (officialIds.has(id)) continue;
+          const clean = sanitizeCustomPluginState(entry);
+          if (clean) {
+            plugins[id] = clean;
+            const cm = parsed.customManifests?.[id];
+            if (cm && typeof cm === "object") {
+              customManifests[id] = cm;
+            }
+          }
+        }
+      }
       return {
         schemaVersion: 1,
         profile,
         plugins,
+        customManifests,
         migrationDismissed: Boolean(parsed.migrationDismissed),
       };
     } catch {
@@ -390,33 +490,74 @@ export function createPluginRegistryStore(
         return;
       }
       const incoming = nativeSnap.state.plugins;
-      const nextPlugins = { ...snapshot.plugins };
+      const officialIds = new Set<string>(OFFICIAL_PLUGIN_CATALOG.map((d) => d.id));
+      const nextPlugins: Record<string, PluginRuntimeState> = {};
+      const nextCustomManifests: Record<string, InstalledCustomPluginManifest> =
+        profile === "store" ? {} : { ...(snapshot.customManifests ?? {}) };
       let changed = false;
+
       for (const desc of OFFICIAL_PLUGIN_CATALOG) {
+        const cur = snapshot.plugins[desc.id] ?? createInitialPluginState(desc, profile);
         const remote = incoming[desc.id];
-        if (!remote) continue;
+        if (!remote) {
+          nextPlugins[desc.id] = cur;
+          continue;
+        }
         const sanitized = sanitizeRuntimeState(remote, desc, profile);
-        const cur = nextPlugins[desc.id];
         if (
-          !cur ||
           cur.installed !== sanitized.installed ||
           cur.enabled !== sanitized.enabled ||
           cur.quarantined !== sanitized.quarantined ||
           cur.version !== sanitized.version ||
           cur.lastError !== sanitized.lastError
         ) {
-          nextPlugins[desc.id] = sanitized;
           changed = true;
         }
+        nextPlugins[desc.id] = sanitized;
       }
+
+      if (profile !== "store") {
+        // Hydrate installed custom third-party `.kpk` plugins & verified manifests.
+        for (const [id, remote] of Object.entries(incoming)) {
+          if (officialIds.has(id)) continue;
+          const sanitized = sanitizeCustomPluginState(remote);
+          if (!sanitized) {
+            if (snapshot.plugins[id]) {
+              changed = true;
+              delete nextCustomManifests[id];
+            }
+            continue;
+          }
+          const cur = snapshot.plugins[id];
+          if (
+            !cur ||
+            cur.installed !== sanitized.installed ||
+            cur.enabled !== sanitized.enabled ||
+            cur.quarantined !== sanitized.quarantined ||
+            cur.version !== sanitized.version ||
+            cur.lastError !== sanitized.lastError
+          ) {
+            changed = true;
+          }
+          nextPlugins[id] = sanitized;
+          const incomingManifest = nativeSnap.installedManifests?.[id];
+          if (incomingManifest) {
+            nextCustomManifests[id] = normalizeCustomManifest(id, incomingManifest);
+            changed = true;
+          }
+        }
+      }
+
       if (changed) {
         persistState({
           ...snapshot,
           plugins: nextPlugins,
+          customManifests: nextCustomManifests,
         });
       }
     },
     getPluginState: (id) => snapshot.plugins[id] ?? null,
+    getCustomManifest: (id) => snapshot.customManifests?.[id] ?? null,
     isPluginEnabled: (id) => {
       const st = snapshot.plugins[id];
       return Boolean(st && st.installed && st.enabled && !st.quarantined);
@@ -443,7 +584,25 @@ export function createPluginRegistryStore(
       }),
     enablePlugin: (id) => {
       const desc = getOfficialPluginDescriptor(id);
-      if (!desc) return false;
+      if (!desc) {
+        if (profile === "store") return false;
+        const cur = snapshot.plugins[id];
+        if (!cur || !cur.installed || cur.quarantined) return false;
+        persistState({
+          ...snapshot,
+          plugins: {
+            ...snapshot.plugins,
+            [id]: { ...cur, enabled: true, lastError: null },
+          },
+        });
+        if (nativeBridge?.setState) {
+          const b = nativeBridge.setState;
+          fireBridge(() =>
+            b({ pluginId: id, installed: true, enabled: true, version: cur.version, source: "market" })
+          );
+        }
+        return true;
+      }
       const cur = snapshot.plugins[id] ?? createInitialPluginState(desc, profile);
       if (cur.quarantined) return false;
       if (profile === "store" && !desc.storeBundled) return false;
@@ -477,7 +636,24 @@ export function createPluginRegistryStore(
     },
     disablePlugin: (id) => {
       const desc = getOfficialPluginDescriptor(id);
-      if (!desc) return false;
+      if (!desc) {
+        const cur = snapshot.plugins[id];
+        if (!cur) return false;
+        persistState({
+          ...snapshot,
+          plugins: {
+            ...snapshot.plugins,
+            [id]: { ...cur, enabled: false },
+          },
+        });
+        if (nativeBridge?.setState) {
+          const b = nativeBridge.setState;
+          fireBridge(() =>
+            b({ pluginId: id, installed: cur.installed, enabled: false, version: cur.version, source: cur.source })
+          );
+        }
+        return true;
+      }
       const cur = snapshot.plugins[id] ?? createInitialPluginState(desc, profile);
       persistState({
         ...snapshot,
@@ -505,7 +681,37 @@ export function createPluginRegistryStore(
     },
     uninstallPlugin: (id, opts) => {
       const desc = getOfficialPluginDescriptor(id);
-      if (!desc) return false;
+      if (!desc) {
+        const cur = snapshot.plugins[id];
+        if (!cur) return false;
+        if (opts?.purgeConfig) {
+          storage.removeItem(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`);
+          storage.removeItem(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`);
+        }
+        const nextPlugins = { ...snapshot.plugins };
+        delete nextPlugins[id];
+        const nextCustomManifests = { ...(snapshot.customManifests ?? {}) };
+        delete nextCustomManifests[id];
+        persistState({
+          ...snapshot,
+          plugins: nextPlugins,
+          customManifests: nextCustomManifests,
+        });
+        if (nativeBridge?.setState) {
+          const b = nativeBridge.setState;
+          fireBridge(() =>
+            b({
+              pluginId: id,
+              installed: false,
+              enabled: false,
+              version: cur.version,
+              source: cur.source,
+              purgeConfig: Boolean(opts?.purgeConfig),
+            })
+          );
+        }
+        return true;
+      }
       const cur = snapshot.plugins[id] ?? createInitialPluginState(desc, profile);
       const bundled = isBundledInProfile(desc, profile);
       if (opts?.purgeConfig) {
@@ -544,8 +750,12 @@ export function createPluginRegistryStore(
     },
     recordPluginFault: (id, message, nowMs = Date.now()) => {
       const desc = getOfficialPluginDescriptor(id);
-      if (!desc) return null;
-      const cur = snapshot.plugins[id] ?? createInitialPluginState(desc, profile);
+      const existing = snapshot.plugins[id];
+      if (!desc && !existing) return null;
+      const cur =
+        existing ??
+        (desc ? createInitialPluginState(desc, profile) : undefined);
+      if (!cur) return null;
       const withinWindow =
         cur.firstFaultAtMs > 0 &&
         nowMs - cur.firstFaultAtMs <= PLUGIN_QUARANTINE_WINDOW_MS;
@@ -574,8 +784,6 @@ export function createPluginRegistryStore(
       return nextEntry;
     },
     clearPluginQuarantine: (id) => {
-      const desc = getOfficialPluginDescriptor(id);
-      if (!desc) return false;
       const cur = snapshot.plugins[id];
       if (!cur) return false;
       persistState({
@@ -632,7 +840,20 @@ export function createPluginRegistryStore(
     },
     getPluginConfig: (id) => {
       const desc = getOfficialPluginDescriptor(id);
-      if (!desc) return {};
+      if (!desc) {
+        if (profile === "store" || !snapshot.plugins[id]) return {};
+        const plain = readJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`);
+        const out: Record<string, boolean | number | string> = {};
+        let count = 0;
+        for (const [k, v] of Object.entries(plain)) {
+          if (count >= MAX_CUSTOM_CONFIG_KEYS) break;
+          if (typeof v === "boolean" || typeof v === "number" || typeof v === "string") {
+            out[k] = v;
+            count += 1;
+          }
+        }
+        return out;
+      }
       return sanitizeConfigValue(
         desc,
         readJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`),
@@ -643,7 +864,27 @@ export function createPluginRegistryStore(
     readRawSecretConfig: (id) => readJsonObject(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`),
     updatePluginConfig: (id, patch) => {
       const desc = getOfficialPluginDescriptor(id);
-      if (!desc) return {};
+      if (!desc) {
+        if (profile === "store" || !snapshot.plugins[id]) return {};
+        const curPlain = readJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`);
+        for (const [k, v] of Object.entries(patch)) {
+          if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+          if (typeof v === "boolean" || (typeof v === "number" && Number.isFinite(v)) || typeof v === "string") {
+            if (Object.keys(curPlain).length < MAX_CUSTOM_CONFIG_KEYS || k in curPlain) {
+              curPlain[k] = typeof v === "string" ? v.slice(0, 4096) : v;
+            }
+          } else if (v === null) {
+            delete curPlain[k];
+          }
+        }
+        writeJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`, curPlain);
+        if (nativeBridge?.saveConfig) {
+          const b = nativeBridge.saveConfig;
+          fireBridge(() => b({ pluginId: id, plain: { ...curPlain }, secrets: {} }));
+        }
+        notifyOnly();
+        return curPlain as Record<string, boolean | number | string>;
+      }
       const curPlain = readJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`);
       const curSecret = readJsonObject(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`);
       const fieldMap = new Map(desc.settingsSchema.map((f) => [f.key, f]));
@@ -696,10 +937,10 @@ export function createPluginRegistryStore(
     },
     resetPluginConfig: (id) => {
       const desc = getOfficialPluginDescriptor(id);
-      if (!desc) return {};
       storage.removeItem(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`);
       storage.removeItem(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`);
       notifyOnly();
+      if (!desc) return {};
       return sanitizeConfigValue(desc, {}, {});
     },
   };
@@ -746,10 +987,12 @@ export function usePluginsSnapshot(): PluginsStateDocument {
   );
 }
 
-export function usePluginEnabled(id: OfficialPluginId): boolean {
-  const snap = usePluginsSnapshot();
-  const st = snap.plugins[id];
-  return Boolean(st && st.installed && st.enabled && !st.quarantined);
+export function usePluginEnabled(id: string): boolean {
+  return useSyncExternalStore(
+    pluginRegistry.subscribe,
+    () => pluginRegistry.isPluginEnabled(id),
+    () => false
+  );
 }
 
 export function useEnabledPlugins(

@@ -4255,7 +4255,11 @@
     "customInstalledTitle": "インストール済みのサードパーティプラグイン",
     "openSandboxBtn": "開く",
     "openFloatingBtn": "フローティング",
-    "stopInputInjectBtn": "プラグイン入力を停止"
+    "stopInputInjectBtn": "プラグイン入力を停止",
+    "cloudMarketTitle": "クラウドプラグイン市場",
+    "cloudBuiltInBadge": "公式内蔵",
+    "cloudInstalledBadge": "導入済",
+    "permissionsCountBadge": "権限 {count}件"
   },
   "pluginCatalog": {
     "terminal": {

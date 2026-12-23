@@ -173,6 +173,7 @@ export function PluginCenterView({
   } | null>(null);
   const [syncBusy, setSyncBusy] = useState(false);
   const [cloudCatalogCount, setCloudCatalogCount] = useState<number | null>(null);
+  const [cloudCatalogItems, setCloudCatalogItems] = useState<Array<Record<string, unknown>>>([]);
   const [reportPluginId, setReportPluginId] = useState<string | null>(null);
   const [reportReason, setReportReason] = useState("security");
   const [reportDetail, setReportDetail] = useState("");
@@ -403,6 +404,7 @@ export function PluginCenterView({
         hostApi: 1,
       });
       setCloudCatalogCount(items.length);
+      setCloudCatalogItems(items);
       let disabledCount = 0;
       const crlJson = await remoteMod.fetchCloudPluginRevocations(effectiveCloudBase);
       if (crlJson && killSwitchPubkeyHex && /^[0-9a-fA-F]{64}$/.test(killSwitchPubkeyHex.trim())) {
@@ -1064,33 +1066,109 @@ export function PluginCenterView({
           </DialogContent>
         </Dialog>
       )}
+      {!isStore && cloudCatalogItems.length > 0 && (
+        <section className="flex flex-col gap-2.5 pt-2">
+          <h3 className="text-sm font-semibold">{t("plugins.cloudMarketTitle")}</h3>
+          <div className="ku-plugins-grid">
+            {cloudCatalogItems.map((item, idx) => {
+              const cid = String(item.plugin_id ?? item.id ?? `cloud-${idx}`);
+              const cname = String(item.display_name_zh ?? item.display_name_en ?? item.name ?? cid);
+              const cdesc = String(item.summary_zh ?? item.summary_en ?? item.description ?? "");
+              const cver = String(item.latest_version ?? item.version ?? "1.0.0");
+              const cpub = String(item.publisher ?? "kuku-official");
+              const isOfficial = isOfficialPluginId(cid);
+              const isInst = Boolean(snapshot.plugins[cid]?.installed);
+              return (
+                <Card key={cid} className="ku-plugins-card">
+                  <div className="ku-plugins-card-head">
+                    <div className="ku-plugins-card-info">
+                      <div className="ku-plugins-card-meta">
+                        <h3 className="ku-plugins-card-title">{cname}</h3>
+                        <Badge variant="outline" className="font-normal">
+                          v{cver}
+                        </Badge>
+                        <Badge variant="secondary" className="font-normal">
+                          {isOfficial
+                            ? t("plugins.cloudBuiltInBadge")
+                            : isInst
+                              ? t("plugins.cloudInstalledBadge")
+                              : cpub}
+                        </Badge>
+                      </div>
+                      {cdesc && <p className="ku-plugins-card-desc">{cdesc}</p>}
+                    </div>
+                  </div>
+                </Card>
+              );
+            })}
+          </div>
+        </section>
+      )}
       {!isStore && customInstalledPlugins.length > 0 && (
         <section className="flex flex-col gap-2.5 pt-2">
           <h3 className="text-sm font-semibold">{t("plugins.customInstalledTitle")}</h3>
           <div className="ku-plugins-grid">
             {customInstalledPlugins.map(([id, st]) => {
               const isEnabled = Boolean(st.enabled && !st.quarantined);
+              const cm = snapshot.customManifests?.[id];
+              const displayTitle = cm?.displayName?.["zh-CN"] || cm?.displayName?.en || id;
+              const displayDesc = cm?.description?.["zh-CN"] || cm?.description?.en || "";
+              const perms = cm?.permissions?.length
+                ? cm.permissions
+                : ["storage.local", "ui.settings"];
+              const entryPath =
+                cm?.slots?.find((s) => typeof s.entry === "string" && s.entry.trim())?.entry ||
+                "ui/index.html";
               return (
                 <Card key={id} className="ku-plugins-card">
                   <div className="ku-plugins-card-head">
                     <div className="ku-plugins-card-info">
                       <div className="ku-plugins-card-meta">
-                        <h3 className="ku-plugins-card-title font-mono">{id}</h3>
+                        <h3 className="ku-plugins-card-title">{displayTitle}</h3>
                         <Badge variant="outline" className="font-normal">
                           v{st.version}
                         </Badge>
+                        <Badge variant="secondary" className="font-normal">
+                          {t("plugins.permissionsCountBadge", { count: perms.length })}
+                        </Badge>
                       </div>
+                      {displayDesc && <p className="ku-plugins-card-desc">{displayDesc}</p>}
                     </div>
                     {!st.quarantined && (
                       <Switch
                         checked={isEnabled}
                         onCheckedChange={(checked) => {
-                          if (checked) pluginRegistry.enablePlugin(id as OfficialPluginId);
-                          else pluginRegistry.disablePlugin(id as OfficialPluginId);
+                          if (checked) pluginRegistry.enablePlugin(id);
+                          else pluginRegistry.disablePlugin(id);
                         }}
                       />
                     )}
                   </div>
+                  {st.quarantined && (
+                    <div className="ku-plugins-quarantine">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 font-semibold text-destructive">
+                          <ShieldAlert className="size-3.5" />
+                          <span>{t("plugins.quarantinedTitle")}</span>
+                        </div>
+                        {st.lastError && (
+                          <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                            {st.lastError}
+                          </p>
+                        )}
+                      </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 shrink-0 gap-1 text-[11px]"
+                        onClick={() => pluginRegistry.clearPluginQuarantine(id)}
+                      >
+                        <RotateCcw className="size-3" />
+                        {t("plugins.resetQuarantineBtn")}
+                      </Button>
+                    </div>
+                  )}
                   <div className="ku-plugins-card-foot">
                     <div className="ku-plugins-card-status">
                       <span>{isEnabled ? t("plugins.statusEnabled") : t("plugins.statusDisabled")}</span>
@@ -1116,26 +1194,9 @@ export function PluginCenterView({
                             onClick={() => {
                               openPluginFloatingPanel({
                                 pluginId: id,
-                                title: id,
-                                permissions: [
-                                  "storage.local",
-                                  "ui.settings",
-                                  "ui.workspace",
-                                  "ui.notifications",
-                                  "device.list:read",
-                                  "session.lifecycle:read",
-                                  "session.frame:snapshot",
-                                  "session.input:inject",
-                                  "gesture.bind",
-                                  "stage.cursor",
-                                  "theme.write",
-                                  "network.policy:read",
-                                  "network.policy:write",
-                                  "media.qos:write",
-                                  "fs.scoped:readwrite",
-                                  "krp.ext:send",
-                                  "krp.stream:binary",
-                                ],
+                                title: displayTitle,
+                                entryPath,
+                                permissions: perms,
                               });
                               onShowToast?.(t("plugins.openFloatingBtn"));
                             }}
@@ -1151,9 +1212,7 @@ export function PluginCenterView({
                           size="sm"
                           className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-destructive"
                           onClick={() =>
-                            pluginRegistry.uninstallPlugin(id as OfficialPluginId, {
-                              purgeConfig: false,
-                            })
+                            pluginRegistry.uninstallPlugin(id, { purgeConfig: false })
                           }
                         >
                           <Trash2 className="size-3" />
@@ -1178,39 +1237,37 @@ export function PluginCenterView({
         >
           <DialogContent className="w-[min(calc(100dvw-24px),46rem)] max-h-[85dvh] max-w-2xl overflow-y-auto">
             <DialogHeader>
-              <DialogTitle className="font-mono text-sm">{sandboxPluginId ?? ""}</DialogTitle>
+              <DialogTitle className="font-mono text-sm">
+                {(sandboxPluginId &&
+                  (snapshot.customManifests?.[sandboxPluginId]?.displayName?.["zh-CN"] ||
+                    snapshot.customManifests?.[sandboxPluginId]?.displayName?.en)) ||
+                  sandboxPluginId ||
+                  ""}
+              </DialogTitle>
             </DialogHeader>
-            {sandboxPluginId && (
-              <PluginIframeSandbox
-                pluginId={sandboxPluginId}
-                permissions={[
-                  "storage.local",
-                  "ui.settings",
-                  "ui.workspace",
-                  "ui.notifications",
-                  "device.list:read",
-                  "session.lifecycle:read",
-                  "session.frame:snapshot",
-                  "session.input:inject",
-                  "gesture.bind",
-                  "stage.cursor",
-                  "theme.write",
-                  "network.policy:read",
-                  "network.policy:write",
-                  "media.qos:write",
-                  "fs.scoped:readwrite",
-                  "krp.ext:send",
-                  "krp.stream:binary",
-                ]}
-                title={sandboxPluginId}
-                hostContext={
-                  sandboxHostContext ?? {
-                    hosts: (richPanelContext?.hosts as ConnectedHostView[] | undefined) ?? [],
-                    onToast: onShowToast,
+            {sandboxPluginId && (() => {
+              const cm = snapshot.customManifests?.[sandboxPluginId];
+              const perms = cm?.permissions?.length
+                ? cm.permissions
+                : ["storage.local", "ui.settings"];
+              const entryPath =
+                cm?.slots?.find((s) => typeof s.entry === "string" && s.entry.trim())?.entry ||
+                "ui/index.html";
+              return (
+                <PluginIframeSandbox
+                  pluginId={sandboxPluginId}
+                  entryPath={entryPath}
+                  permissions={perms}
+                  title={cm?.displayName?.en || sandboxPluginId}
+                  hostContext={
+                    sandboxHostContext ?? {
+                      hosts: (richPanelContext?.hosts as ConnectedHostView[] | undefined) ?? [],
+                      onToast: onShowToast,
+                    }
                   }
-                }
-              />
-            )}
+                />
+              );
+            })()}
           </DialogContent>
         </Dialog>
       )}

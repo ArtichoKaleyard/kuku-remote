@@ -281,6 +281,42 @@ const stateSubscribers = new Set<() => void>();
 let streamCounter = 1;
 let inputInjectEmergencyStopped = false;
 let lastInputInjectAtMs = 0;
+let inputInjectExpireTimer: ReturnType<typeof setTimeout> | null = null;
+
+type PointerPosListener = (pos: { x: number; y: number } | null) => void;
+type LongPressListener = (state: { x: number; y: number; progress: number } | null) => void;
+const pointerPosListeners = new Set<PointerPosListener>();
+const longPressListeners = new Set<LongPressListener>();
+let lastPointerPos: { x: number; y: number } | null = null;
+let lastLongPressState: { x: number; y: number; progress: number } | null = null;
+
+export function publishStagePointerPosition(pos: { x: number; y: number } | null): void {
+  lastPointerPos = pos;
+  for (const fn of pointerPosListeners) fn(pos);
+}
+
+export function subscribeStagePointerPosition(fn: PointerPosListener): () => void {
+  pointerPosListeners.add(fn);
+  if (lastPointerPos) fn(lastPointerPos);
+  return () => {
+    pointerPosListeners.delete(fn);
+  };
+}
+
+export function publishStageLongPressProgress(
+  state: { x: number; y: number; progress: number } | null
+): void {
+  lastLongPressState = state;
+  for (const fn of longPressListeners) fn(state);
+}
+
+export function subscribeStageLongPressProgress(fn: LongPressListener): () => void {
+  longPressListeners.add(fn);
+  if (lastLongPressState) fn(lastLongPressState);
+  return () => {
+    longPressListeners.delete(fn);
+  };
+}
 
 let cachedGestures: RuntimeGestureBinding[] = [];
 let cachedPanels: RuntimeFloatingPanel[] = [];
@@ -526,6 +562,15 @@ export function usePluginGestureBindings(): RuntimeGestureBinding[] {
 export function markPluginInputInjected(): boolean {
   if (inputInjectEmergencyStopped) return false;
   lastInputInjectAtMs = Date.now();
+  if (inputInjectExpireTimer !== null) {
+    clearTimeout(inputInjectExpireTimer);
+  }
+  inputInjectExpireTimer = setTimeout(() => {
+    inputInjectExpireTimer = null;
+    if (Date.now() - lastInputInjectAtMs >= 5000) {
+      rebuildCachesAndNotify();
+    }
+  }, 5050);
   rebuildCachesAndNotify();
   return true;
 }
@@ -533,6 +578,10 @@ export function markPluginInputInjected(): boolean {
 export function triggerPluginInputEmergencyStop(): void {
   inputInjectEmergencyStopped = true;
   lastInputInjectAtMs = 0;
+  if (inputInjectExpireTimer !== null) {
+    clearTimeout(inputInjectExpireTimer);
+    inputInjectExpireTimer = null;
+  }
   rebuildCachesAndNotify();
 }
 

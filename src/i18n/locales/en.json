@@ -4254,7 +4254,11 @@
     "customInstalledTitle": "Installed Third-Party Plugins",
     "openSandboxBtn": "Open",
     "openFloatingBtn": "Float",
-    "stopInputInjectBtn": "Stop Plugin Input"
+    "stopInputInjectBtn": "Stop Plugin Input",
+    "cloudMarketTitle": "Cloud Plugin Marketplace",
+    "cloudBuiltInBadge": "Official",
+    "cloudInstalledBadge": "Installed",
+    "permissionsCountBadge": "{count} perms"
   },
   "pluginCatalog": {
     "terminal": {

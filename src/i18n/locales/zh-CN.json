@@ -4254,7 +4254,11 @@
     "customInstalledTitle": "已安装的第三方插件",
     "openSandboxBtn": "打开",
     "openFloatingBtn": "悬浮窗",
-    "stopInputInjectBtn": "停止插件输入"
+    "stopInputInjectBtn": "停止插件输入",
+    "cloudMarketTitle": "云端插件市场",
+    "cloudBuiltInBadge": "官方内置",
+    "cloudInstalledBadge": "已安装",
+    "permissionsCountBadge": "{count} 项权限"
   },
   "pluginCatalog": {
     "terminal": {

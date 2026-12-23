@@ -28,6 +28,8 @@ import {
   listPluginGestures,
   openPluginBinaryStream,
   openPluginFloatingPanel,
+  publishStageLongPressProgress,
+  publishStagePointerPosition,
   registerPluginGesture,
   registerPluginTheme,
   revokePluginRuntimeResources,
@@ -36,6 +38,8 @@ import {
   setPluginMediaQosPolicy,
   setPluginNetworkPolicy,
   setPluginStageCursor,
+  subscribeStageLongPressProgress,
+  subscribeStagePointerPosition,
   validatePluginFetchUrl,
   writePluginBinaryStream,
 } from "./pluginRuntimeBus.ts";
@@ -148,5 +152,24 @@ describe("pluginRuntimeBus (ABI v1.2)", () => {
     assert.equal(writePluginBinaryStream("dev.acme.f", s.streamId, "SGVsbG8=").ok, true);
     closePluginBinaryStream("dev.acme.f", s.streamId);
     revokePluginRuntimeResources("dev.acme.f");
+  });
+
+  it("publishes high-frequency cursor and long-press updates without state churn", () => {
+    let seenPos: { x: number; y: number } | null = null;
+    let seenLp: { x: number; y: number; progress: number } | null = null;
+    const offPos = subscribeStagePointerPosition((p) => {
+      seenPos = p;
+    });
+    const offLp = subscribeStageLongPressProgress((s) => {
+      seenLp = s;
+    });
+    publishStagePointerPosition({ x: 120, y: 240 });
+    publishStageLongPressProgress({ x: 120, y: 240, progress: 0.5 });
+    assert.deepEqual(seenPos, { x: 120, y: 240 });
+    assert.deepEqual(seenLp, { x: 120, y: 240, progress: 0.5 });
+    publishStageLongPressProgress(null);
+    assert.equal(seenLp, null);
+    offPos();
+    offLp();
   });
 });

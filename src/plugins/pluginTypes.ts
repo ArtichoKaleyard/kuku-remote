@@ -89,10 +89,22 @@ export interface PluginRuntimeState {
   lastError: string | null;
 }
 
+export interface InstalledCustomPluginManifest {
+  id: string;
+  version: string;
+  publisher: string;
+  displayName: Record<string, string>;
+  description: Record<string, string>;
+  category: PluginCategory;
+  permissions: string[];
+  slots: Array<{ id: string; mode?: string; entry?: string }>;
+}
+
 export interface PluginsStateDocument {
   schemaVersion: 1;
   profile: BundleProfileMode;
   plugins: Record<string, PluginRuntimeState>;
+  customManifests?: Record<string, InstalledCustomPluginManifest>;
   migrationDismissed: boolean;
 }
 
