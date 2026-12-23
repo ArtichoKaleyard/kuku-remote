@@ -15327,3 +15327,23 @@ pub fn install_plugin_kpk_base64(
         auto_enable.unwrap_or(false),
     )
 }
+
+#[tauri::command]
+pub fn sync_plugin_revocations_json(
+    state: State<'_, RemoteAppState>,
+    crl_json: String,
+    kill_switch_pubkey_hex: String,
+) -> Result<Vec<String>, String> {
+    let crl: kuku_remote::plugin_pkg::SignedPluginRevocationList =
+        serde_json::from_str(&crl_json).map_err(|e| format!("invalid CRL payload: {e}"))?;
+    kuku_remote_backend::plugin_host::apply_signed_revocation_list(
+        &state.data_dir,
+        &crl,
+        kill_switch_pubkey_hex.trim(),
+    )
+}
+
+#[tauri::command]
+pub fn detect_legacy_disk_plugin_migrations(state: State<'_, RemoteAppState>) -> Vec<String> {
+    kuku_remote_backend::plugin_host::detect_legacy_disk_migrations(&state.data_dir)
+}

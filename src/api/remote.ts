@@ -5310,7 +5310,7 @@ export async function installNativePluginKpkBase64(
   kpkBase64: string,
   authorityPubkeyHex: string,
   autoEnable = false
-): Promise<unknown> {
+): Promise<{ id: string; version: string; [key: string]: unknown }> {
   if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
     throw new Error("Dynamic plugin installation is disabled in store builds");
   }
@@ -5319,4 +5319,89 @@ export async function installNativePluginKpkBase64(
     authorityPubkeyHex,
     autoEnable,
   });
+}
+
+export async function syncNativePluginRevocationsJson(
+  crlJson: string,
+  killSwitchPubkeyHex: string
+): Promise<string[]> {
+  return invoke<string[]>("sync_plugin_revocations_json", {
+    crlJson,
+    killSwitchPubkeyHex,
+  });
+}
+
+export async function detectNativeLegacyDiskPluginMigrations(): Promise<string[]> {
+  return invoke<string[]>("detect_legacy_disk_plugin_migrations");
+}
+
+export async function fetchCloudPluginCatalog(
+  cloudBaseUrl: string,
+  params: {
+    platform: string;
+    flavor: string;
+    channel: string;
+    hostApi?: number;
+  }
+): Promise<Array<Record<string, unknown>>> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    return [];
+  }
+  const base = cloudBaseUrl.trim().replace(/\/+$/, "");
+  if (!base) return [];
+  const qs = new URLSearchParams({
+    product: "kuku_remote",
+    platform: params.platform,
+    flavor: params.flavor,
+    channel: params.channel,
+    host_api: String(params.hostApi ?? 1),
+  });
+  const resp = await fetch(`${base}/v1/plugins/catalog?${qs.toString()}`);
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  const json = (await resp.json()) as { items?: Array<Record<string, unknown>> };
+  return Array.isArray(json.items) ? json.items : [];
+}
+
+export async function fetchCloudPluginRevocations(
+  cloudBaseUrl: string
+): Promise<string | null> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    return null;
+  }
+  const base = cloudBaseUrl.trim().replace(/\/+$/, "");
+  if (!base) return null;
+  const resp = await fetch(`${base}/v1/plugins/revocations`);
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  return await resp.text();
+}
+
+export async function submitCloudPluginAbuseReport(
+  cloudBaseUrl: string,
+  pluginId: string,
+  reason: string,
+  detail: string,
+  authToken?: string
+): Promise<boolean> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    return false;
+  }
+  const base = cloudBaseUrl.trim().replace(/\/+$/, "");
+  if (!base) return false;
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (authToken && authToken.trim()) {
+    headers.authorization = `Bearer ${authToken.trim()}`;
+  }
+  const resp = await fetch(
+    `${base}/v1/plugins/${encodeURIComponent(pluginId)}/report`,
+    {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ reason, detail }),
+    }
+  );
+  return resp.ok;
 }

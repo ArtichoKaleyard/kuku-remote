@@ -1,8 +1,11 @@
 import {
   CheckCircle2,
   ChevronRight,
+  Flag,
   Layers,
+  PackagePlus,
   Puzzle,
+  RefreshCw,
   RotateCcw,
   Search,
   Settings2,
@@ -53,6 +56,9 @@ export interface PluginCenterViewProps {
   isNativeMobilePlatform: boolean;
   migrationSignals?: LegacyMigrationSignals;
   initialFocusPluginId?: OfficialPluginId | null;
+  cloudApiBase?: string;
+  killSwitchPubkeyHex?: string;
+  authToken?: string;
   onShowToast?: (msg: string) => void;
   onOpenSettingsSection?: (section: "general" | "display" | "security" | "account" | "extensions") => void;
   onOpenPluginWorkspace?: (pluginId: OfficialPluginId) => void;
@@ -89,6 +95,9 @@ export function PluginCenterView({
   isNativeMobilePlatform,
   migrationSignals,
   initialFocusPluginId,
+  cloudApiBase,
+  killSwitchPubkeyHex,
+  authToken,
   onShowToast,
   onOpenSettingsSection,
   onOpenPluginWorkspace,
@@ -125,6 +134,22 @@ export function PluginCenterView({
   );
   const [uninstallPluginId, setUninstallPluginId] = useState<OfficialPluginId | null>(null);
   const [purgeOnUninstall, setPurgeOnUninstall] = useState(false);
+  const [installDialogOpen, setInstallDialogOpen] = useState(false);
+  const [installFileName, setInstallFileName] = useState("");
+  const [installBase64, setInstallBase64] = useState("");
+  const [installPubkeyHex, setInstallPubkeyHex] = useState("");
+  const [installAutoEnable, setInstallAutoEnable] = useState(true);
+  const [installBusy, setInstallBusy] = useState(false);
+  const [installFeedback, setInstallFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [cloudCatalogCount, setCloudCatalogCount] = useState<number | null>(null);
+  const [reportPluginId, setReportPluginId] = useState<string | null>(null);
+  const [reportReason, setReportReason] = useState("security");
+  const [reportDetail, setReportDetail] = useState("");
+  const [reportBusy, setReportBusy] = useState(false);
 
   const enabledCount = useMemo(
     () =>
@@ -181,6 +206,152 @@ export function PluginCenterView({
     setPurgeOnUninstall(false);
   };
 
+  const MAX_LOCAL_KPK_BYTES = 15 * 1024 * 1024;
+  const effectiveCloudBase = (cloudApiBase ?? "").trim();
+
+  const handleSelectKpkFile = (ev: React.ChangeEvent<HTMLInputElement>) => {
+    const file = ev.target.files?.[0];
+    setInstallFeedback(null);
+    if (!file) return;
+    if (file.size > MAX_LOCAL_KPK_BYTES) {
+      setInstallFeedback({ ok: false, message: t("plugins.kpkTooLargeErr") });
+      ev.target.value = "";
+      return;
+    }
+    setInstallFileName(file.name);
+    const reader = new FileReader();
+    reader.onload = () => {
+      const raw = typeof reader.result === "string" ? reader.result : "";
+      const commaIdx = raw.indexOf(",");
+      setInstallBase64(commaIdx >= 0 ? raw.slice(commaIdx + 1) : raw);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleInstallLocalKpk = async () => {
+    if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+      return;
+    }
+    if (!installBase64) {
+      setInstallFeedback({ ok: false, message: t("plugins.kpkSelectFileErr") });
+      return;
+    }
+    const pubkey = installPubkeyHex.trim();
+    if (!/^[0-9a-fA-F]{64}$/.test(pubkey)) {
+      setInstallFeedback({ ok: false, message: t("plugins.kpkInvalidPubkeyErr") });
+      return;
+    }
+    setInstallBusy(true);
+    setInstallFeedback(null);
+    try {
+      const remoteMod = await import("@/api/remote");
+      const manifest = await remoteMod.installNativePluginKpkBase64(
+        installBase64,
+        pubkey,
+        installAutoEnable
+      );
+      const msg = t("plugins.kpkInstallSuccess", {
+        id: manifest.id,
+        version: manifest.version,
+      });
+      setInstallFeedback({ ok: true, message: msg });
+      onShowToast?.(msg);
+      const snap = await remoteMod.getNativePluginHostSnapshot();
+      if (snap && typeof snap === "object") {
+        pluginRegistry.applyNativeSnapshot(
+          snap as Parameters<typeof pluginRegistry.applyNativeSnapshot>[0]
+        );
+      }
+    } catch (err) {
+      setInstallFeedback({
+        ok: false,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setInstallBusy(false);
+    }
+  };
+
+  const handleSyncCloudMarket = async () => {
+    if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+      return;
+    }
+    if (!effectiveCloudBase) {
+      onShowToast?.(t("plugins.cloudBaseMissingToast"));
+      return;
+    }
+    setSyncBusy(true);
+    try {
+      const remoteMod = await import("@/api/remote");
+      const items = await remoteMod.fetchCloudPluginCatalog(effectiveCloudBase, {
+        platform: isNativeMobilePlatform ? "android_full" : isWebRuntime ? "web" : "desktop",
+        flavor: "full",
+        channel: "website",
+        hostApi: 1,
+      });
+      setCloudCatalogCount(items.length);
+      let disabledCount = 0;
+      const crlJson = await remoteMod.fetchCloudPluginRevocations(effectiveCloudBase);
+      if (crlJson && killSwitchPubkeyHex && /^[0-9a-fA-F]{64}$/.test(killSwitchPubkeyHex.trim())) {
+        try {
+          const disabled = await remoteMod.syncNativePluginRevocationsJson(
+            crlJson,
+            killSwitchPubkeyHex.trim()
+          );
+          disabledCount = disabled.length;
+        } catch {
+          // Ignore non-native web preview CRL persistence errors.
+        }
+      }
+      onShowToast?.(
+        t("plugins.marketSyncedToast", {
+          count: items.length,
+          revoked: disabledCount,
+        })
+      );
+    } catch (err) {
+      onShowToast?.(
+        t("plugins.marketSyncFailedToast", {
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    } finally {
+      setSyncBusy(false);
+    }
+  };
+
+  const handleSubmitReport = async () => {
+    if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+      return;
+    }
+    if (!reportPluginId || !effectiveCloudBase) {
+      onShowToast?.(t("plugins.cloudBaseMissingToast"));
+      return;
+    }
+    setReportBusy(true);
+    try {
+      const remoteMod = await import("@/api/remote");
+      const ok = await remoteMod.submitCloudPluginAbuseReport(
+        effectiveCloudBase,
+        reportPluginId,
+        reportReason.trim() || "security",
+        reportDetail.trim(),
+        authToken
+      );
+      if (ok) {
+        onShowToast?.(t("plugins.reportSubmittedToast"));
+        setReportPluginId(null);
+        setReportDetail("");
+      } else {
+        onShowToast?.(t("plugins.reportFailedToast"));
+      }
+    } catch {
+      onShowToast?.(t("plugins.reportFailedToast"));
+    } finally {
+      setReportBusy(false);
+    }
+  };
+
   const pageTitle = isStore ? t("plugins.navTitleStore") : t("plugins.navTitle");
   const pageSubtitle = isStore ? t("plugins.subtitleStore") : t("plugins.subtitleWebsite");
 
@@ -204,6 +375,38 @@ export function PluginCenterView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {!isStore && !isWebRuntime && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="gap-1.5"
+              onClick={() => {
+                setInstallFeedback(null);
+                setInstallDialogOpen(true);
+              }}
+            >
+              <PackagePlus className="size-3.5" />
+              {t("plugins.installLocalKpkBtn")}
+            </Button>
+          )}
+          {!isStore && effectiveCloudBase && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="gap-1.5"
+              disabled={syncBusy}
+              onClick={() => {
+                void handleSyncCloudMarket();
+              }}
+            >
+              <RefreshCw className={`size-3.5 ${syncBusy ? "animate-spin" : ""}`} />
+              {cloudCatalogCount !== null
+                ? t("plugins.syncMarketCountBtn", { count: cloudCatalogCount })
+                : t("plugins.syncMarketBtn")}
+            </Button>
+          )}
           {enabledCount > 0 && onOpenSettingsSection && (
             <Button
               type="button"
@@ -431,6 +634,22 @@ export function PluginCenterView({
                         {t("plugins.configureBtn")}
                       </Button>
                     )}
+                    {!isStore && effectiveCloudBase && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                        onClick={() => {
+                          setReportPluginId(plugin.id);
+                          setReportReason("security");
+                          setReportDetail("");
+                        }}
+                      >
+                        <Flag className="size-3" />
+                        {t("plugins.reportBtn")}
+                      </Button>
+                    )}
                     {!isStore && isInstalled && !isEnabled && (
                       <Button
                         type="button"
@@ -560,6 +779,146 @@ export function PluginCenterView({
           )}
         </DialogContent>
       </Dialog>
+
+      {!isStore && (
+        <Dialog
+          open={installDialogOpen}
+          onOpenChange={(open) => {
+            if (!open) setInstallDialogOpen(false);
+          }}
+        >
+          <DialogContent className="max-w-md">
+            <DialogHeader>
+              <DialogTitle>{t("plugins.installKpkTitle")}</DialogTitle>
+              <DialogDescription>{t("plugins.installKpkDesc")}</DialogDescription>
+            </DialogHeader>
+
+            <div className="flex flex-col gap-3 text-xs">
+              <div className="flex flex-col gap-1">
+                <label className="font-medium">{t("plugins.kpkFileLabel")}</label>
+                <input
+                  type="file"
+                  accept=".kpk,.zip"
+                  onChange={handleSelectKpkFile}
+                  className="text-xs"
+                />
+                {installFileName && (
+                  <span className="text-[11px] text-muted-foreground">{installFileName}</span>
+                )}
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label className="font-medium">{t("plugins.kpkPubkeyLabel")}</label>
+                <Input
+                  type="text"
+                  value={installPubkeyHex}
+                  onChange={(ev) => setInstallPubkeyHex(ev.target.value)}
+                  placeholder={t("plugins.kpkPubkeyPlaceholder")}
+                  className="h-8 font-mono text-[11px]"
+                />
+              </div>
+
+              <label className="flex cursor-pointer items-center gap-2 text-xs">
+                <input
+                  type="checkbox"
+                  checked={installAutoEnable}
+                  onChange={(ev) => setInstallAutoEnable(ev.target.checked)}
+                />
+                <span>{t("plugins.kpkAutoEnableLabel")}</span>
+              </label>
+
+              {installFeedback && (
+                <div
+                  className={`rounded-md border px-3 py-2 text-[11px] ${
+                    installFeedback.ok
+                      ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                      : "border-destructive/40 bg-destructive/10 text-destructive"
+                  }`}
+                >
+                  {installFeedback.message}
+                </div>
+              )}
+            </div>
+
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={() => setInstallDialogOpen(false)}
+              >
+                {t("plugins.cancelBtn")}
+              </Button>
+              <Button
+                type="button"
+                disabled={installBusy}
+                onClick={() => {
+                  void handleInstallLocalKpk();
+                }}
+              >
+                {t("plugins.kpkVerifyInstallBtn")}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
+
+      {!isStore && (
+        <Dialog
+          open={Boolean(reportPluginId)}
+          onOpenChange={(open) => {
+            if (!open) setReportPluginId(null);
+          }}
+        >
+          <DialogContent className="max-w-md">
+            <DialogHeader>
+              <DialogTitle>{t("plugins.reportTitle")}</DialogTitle>
+              <DialogDescription>
+                {reportPluginId ?? ""}
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="flex flex-col gap-3 text-xs">
+              <div className="flex flex-col gap-1">
+                <label className="font-medium">{t("plugins.reportReasonLabel")}</label>
+                <Input
+                  type="text"
+                  value={reportReason}
+                  onChange={(ev) => setReportReason(ev.target.value)}
+                  className="h-8 text-xs"
+                />
+              </div>
+              <div className="flex flex-col gap-1">
+                <label className="font-medium">{t("plugins.reportDetailLabel")}</label>
+                <textarea
+                  value={reportDetail}
+                  onChange={(ev) => setReportDetail(ev.target.value)}
+                  rows={3}
+                  className="rounded-md border border-input bg-background px-2.5 py-1.5 text-xs"
+                />
+              </div>
+            </div>
+
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={() => setReportPluginId(null)}
+              >
+                {t("plugins.cancelBtn")}
+              </Button>
+              <Button
+                type="button"
+                disabled={reportBusy}
+                onClick={() => {
+                  void handleSubmitReport();
+                }}
+              >
+                {t("plugins.reportSubmitBtn")}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
     </section>
   );
 }

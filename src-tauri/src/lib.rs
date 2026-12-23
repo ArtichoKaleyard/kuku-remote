@@ -4131,6 +4131,8 @@ pub fn run() {
             commands::record_plugin_runtime_fault,
             commands::clear_plugin_runtime_quarantine,
             commands::install_plugin_kpk_base64,
+            commands::sync_plugin_revocations_json,
+            commands::detect_legacy_disk_plugin_migrations,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build KuKu Remote Tauri application");

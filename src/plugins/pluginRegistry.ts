@@ -217,10 +217,49 @@ export function detectLegacyPluginMigrations(
   return candidates;
 }
 
+export interface NativePluginSyncBridge {
+  setState?(params: {
+    pluginId: string;
+    installed: boolean;
+    enabled: boolean;
+    version: string;
+    source?: string;
+    purgeConfig?: boolean;
+  }): void | Promise<unknown>;
+  saveConfig?(params: {
+    pluginId: string;
+    plain: Record<string, unknown>;
+    secrets: Record<string, string>;
+  }): void | Promise<unknown>;
+  recordFault?(pluginId: string, message: string): void | Promise<unknown>;
+  clearQuarantine?(pluginId: string): void | Promise<unknown>;
+}
+
+export interface NativePluginHostSnapshotLike {
+  hardDisabled?: boolean;
+  state?: {
+    plugins?: Record<
+      string,
+      {
+        installed?: boolean;
+        enabled?: boolean;
+        version?: string;
+        source?: string;
+        faultCount?: number;
+        firstFaultAtMs?: number;
+        quarantined?: boolean;
+        lastError?: string | null;
+      }
+    >;
+  };
+}
+
 export interface PluginRegistryStore {
   getProfile(): BundleProfileMode;
   getState(): PluginsStateDocument;
   subscribe(listener: () => void): () => void;
+  attachNativeSyncBridge(bridge: NativePluginSyncBridge | null): void;
+  applyNativeSnapshot(snapshot: NativePluginHostSnapshotLike): void;
   getPluginState(id: string): PluginRuntimeState | null;
   isPluginEnabled(id: string): boolean;
   getVisibleCatalog(ctx: PluginPlatformContext): OfficialPluginDescriptor[];
@@ -248,6 +287,20 @@ export function createPluginRegistryStore(
 ): PluginRegistryStore {
   const profile: BundleProfileMode = options?.profile ?? "minimal";
   const listeners = new Set<() => void>();
+  let nativeBridge: NativePluginSyncBridge | null = null;
+
+  const fireBridge = (fn: () => void | Promise<unknown>) => {
+    try {
+      const maybe = fn();
+      if (maybe && typeof (maybe as Promise<unknown>).catch === "function") {
+        (maybe as Promise<unknown>).catch(() => {
+          // Best-effort non-blocking native mirror.
+        });
+      }
+    } catch {
+      // Ignore bridge errors to keep UI registry synchronous and resilient.
+    }
+  };
 
   const loadState = (): PluginsStateDocument => {
     const fallback = buildDefaultStateDocument(profile);
@@ -328,6 +381,40 @@ export function createPluginRegistryStore(
         listeners.delete(listener);
       };
     },
+    attachNativeSyncBridge: (bridge) => {
+      nativeBridge = bridge;
+    },
+    applyNativeSnapshot: (nativeSnap) => {
+      if (!nativeSnap || nativeSnap.hardDisabled || !nativeSnap.state?.plugins) {
+        return;
+      }
+      const incoming = nativeSnap.state.plugins;
+      const nextPlugins = { ...snapshot.plugins };
+      let changed = false;
+      for (const desc of OFFICIAL_PLUGIN_CATALOG) {
+        const remote = incoming[desc.id];
+        if (!remote) continue;
+        const sanitized = sanitizeRuntimeState(remote, desc, profile);
+        const cur = nextPlugins[desc.id];
+        if (
+          !cur ||
+          cur.installed !== sanitized.installed ||
+          cur.enabled !== sanitized.enabled ||
+          cur.quarantined !== sanitized.quarantined ||
+          cur.version !== sanitized.version ||
+          cur.lastError !== sanitized.lastError
+        ) {
+          nextPlugins[desc.id] = sanitized;
+          changed = true;
+        }
+      }
+      if (changed) {
+        persistState({
+          ...snapshot,
+          plugins: nextPlugins,
+        });
+      }
+    },
     getPluginState: (id) => snapshot.plugins[id] ?? null,
     isPluginEnabled: (id) => {
       const st = snapshot.plugins[id];
@@ -359,6 +446,7 @@ export function createPluginRegistryStore(
       const cur = snapshot.plugins[id] ?? createInitialPluginState(desc, profile);
       if (cur.quarantined) return false;
       if (profile === "store" && !desc.storeBundled) return false;
+      const nextSource = isBundledInProfile(desc, profile) ? "bundled" : "market";
       persistState({
         ...snapshot,
         plugins: {
@@ -367,11 +455,23 @@ export function createPluginRegistryStore(
             ...cur,
             installed: true,
             enabled: true,
-            source: isBundledInProfile(desc, profile) ? "bundled" : "market",
+            source: nextSource,
             lastError: null,
           },
         },
       });
+      if (nativeBridge?.setState) {
+        const b = nativeBridge.setState;
+        fireBridge(() =>
+          b({
+            pluginId: id,
+            installed: true,
+            enabled: true,
+            version: cur.version,
+            source: nextSource,
+          })
+        );
+      }
       return true;
     },
     disablePlugin: (id) => {
@@ -388,6 +488,18 @@ export function createPluginRegistryStore(
           },
         },
       });
+      if (nativeBridge?.setState) {
+        const b = nativeBridge.setState;
+        fireBridge(() =>
+          b({
+            pluginId: id,
+            installed: cur.installed,
+            enabled: false,
+            version: cur.version,
+            source: cur.source,
+          })
+        );
+      }
       return true;
     },
     uninstallPlugin: (id, opts) => {
@@ -414,6 +526,19 @@ export function createPluginRegistryStore(
           },
         },
       });
+      if (nativeBridge?.setState) {
+        const b = nativeBridge.setState;
+        fireBridge(() =>
+          b({
+            pluginId: id,
+            installed: bundled,
+            enabled: false,
+            version: cur.version,
+            source: cur.source,
+            purgeConfig: Boolean(opts?.purgeConfig),
+          })
+        );
+      }
       return true;
     },
     recordPluginFault: (id, message, nowMs = Date.now()) => {
@@ -441,6 +566,10 @@ export function createPluginRegistryStore(
           [id]: nextEntry,
         },
       });
+      if (nativeBridge?.recordFault) {
+        const b = nativeBridge.recordFault;
+        fireBridge(() => b(id, message.slice(0, 400)));
+      }
       return nextEntry;
     },
     clearPluginQuarantine: (id) => {
@@ -461,6 +590,10 @@ export function createPluginRegistryStore(
           },
         },
       });
+      if (nativeBridge?.clearQuarantine) {
+        const b = nativeBridge.clearQuarantine;
+        fireBridge(() => b(id));
+      }
       return true;
     },
     restoreDetectedPlugins: (ids) => {
@@ -541,6 +674,22 @@ export function createPluginRegistryStore(
       }
       writeJsonObject(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`, nextPlain);
       writeJsonObject(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`, nextSecret);
+      if (nativeBridge?.saveConfig) {
+        const b = nativeBridge.saveConfig;
+        const secretStrings: Record<string, string> = {};
+        for (const [sk, sv] of Object.entries(nextSecret)) {
+          if (typeof sv === "string") {
+            secretStrings[sk] = sv;
+          }
+        }
+        fireBridge(() =>
+          b({
+            pluginId: id,
+            plain: { ...nextPlain },
+            secrets: secretStrings,
+          })
+        );
+      }
       notifyOnly();
       return clean;
     },
@@ -559,6 +708,34 @@ export const pluginRegistry: PluginRegistryStore = createPluginRegistryStore(
   getBrowserStorage(),
   { profile: getRuntimeBundleProfile() }
 );
+
+/**
+ * Best-effort hydration from the native desktop plugin host without overwriting
+ * explicit user toggles on fresh or browser-only sessions.
+ */
+export async function hydratePluginRegistryFromNativeHost(api: {
+  getSnapshot: () => Promise<NativePluginHostSnapshotLike>;
+  detectDiskMigrations?: () => Promise<string[]>;
+}): Promise<string[]> {
+  let diskIds: string[] = [];
+  try {
+    const snap = await api.getSnapshot();
+    pluginRegistry.applyNativeSnapshot(snap);
+  } catch {
+    // Non-Tauri web preview or unavailable IPC.
+  }
+  if (api.detectDiskMigrations) {
+    try {
+      const detected = await api.detectDiskMigrations();
+      if (Array.isArray(detected)) {
+        diskIds = detected.filter((id) => typeof id === "string");
+      }
+    } catch {
+      // Ignore unavailable migration IPC.
+    }
+  }
+  return diskIds;
+}
 
 export function usePluginsSnapshot(): PluginsStateDocument {
   return useSyncExternalStore(

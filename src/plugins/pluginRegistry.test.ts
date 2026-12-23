@@ -208,4 +208,48 @@ void describe("PluginRegistry clean-core microkernel", () => {
       assert.deepEqual(manifest.permissions ?? [], [...desc.permissions]);
     }
   });
+
+  void it("mirrors lifecycle and config mutations to an attached native sync bridge", () => {
+    const { storage } = makeMemoryStorage();
+    const store = createPluginRegistryStore(storage, { profile: "minimal" });
+    const events: string[] = [];
+    store.attachNativeSyncBridge({
+      setState: (p) => {
+        events.push(`state:${p.pluginId}:${p.installed}:${p.enabled}:${Boolean(p.purgeConfig)}`);
+      },
+      saveConfig: (p) => {
+        events.push(`cfg:${p.pluginId}:${String(p.plain.font_size ?? "")}:${p.secrets.webhook_secret ?? ""}`);
+      },
+      recordFault: (id, msg) => {
+        events.push(`fault:${id}:${msg}`);
+      },
+      clearQuarantine: (id) => {
+        events.push(`clear:${id}`);
+      },
+    });
+
+    store.enablePlugin("kuku.terminal");
+    store.updatePluginConfig("kuku.terminal", { font_size: 18 });
+    store.updatePluginConfig("kuku.power-control", { webhook_secret: "shh" });
+    store.recordPluginFault("kuku.terminal", "crash-1", 1000);
+    store.recordPluginFault("kuku.terminal", "crash-2", 2000);
+    store.clearPluginQuarantine("kuku.terminal");
+    store.disablePlugin("kuku.terminal");
+    store.uninstallPlugin("kuku.terminal", { purgeConfig: true });
+
+    assert.ok(events.includes("state:kuku.terminal:true:true:false"));
+    assert.ok(events.includes("cfg:kuku.terminal:18:"));
+    assert.ok(events.includes("cfg:kuku.power-control::shh"));
+    assert.ok(events.includes("fault:kuku.terminal:crash-1"));
+    assert.ok(events.includes("fault:kuku.terminal:crash-2"));
+    assert.ok(events.includes("clear:kuku.terminal"));
+    assert.ok(events.includes("state:kuku.terminal:true:false:false"));
+    assert.ok(events.includes("state:kuku.terminal:false:false:true"));
+
+    // Store profile refuses enabling non-store-bundled plugin.
+    const storeMem = makeMemoryStorage();
+    const storeProfile = createPluginRegistryStore(storeMem.storage, { profile: "store" });
+    assert.equal(storeProfile.enablePlugin("kuku.mcp-gateway"), false);
+    assert.equal(storeProfile.enablePlugin("kuku.screen-wall"), true);
+  });
 });
