@@ -73,6 +73,7 @@ import {
   type WorkbenchPlatformKind,
 } from "./BentoDeviceWorkbench";
 import { hasActiveDevicePowerWebhook } from "../utils/devicePowerWebhook";
+import { usePluginEnabled } from "../plugins/pluginRegistry";
 import { isNodeWolConfigured } from "../utils/wolVisibility";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import type { DeviceRouteModeOverride } from "../utils/deviceRouteOverride";
@@ -387,6 +388,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     onResetMacosTcc,
     onRelaunchApp,
   } = props;
+  const powerControlEnabled = usePluginEnabled("kuku.power-control");
+  const terminalEnabled = usePluginEnabled("kuku.terminal");
 
   const [paneMode, setPaneMode] = useState<"device" | "manager" | "assist" | "toolbox">("device");
   const [mgrRemarkModal, setMgrRemarkModal] = useState<{
@@ -1886,7 +1889,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 if (target) setDeleteConfirmTarget(target);
               }}
               wakingDeviceId={wakingDeviceId}
-              onWakeDevice={(item) => {
+              onWakeDevice={powerControlEnabled ? (item) => {
                 if (item.kind !== "cloud" || wakingDeviceId) return;
                 const wolReady = isNodeWolConfigured(item.node);
                 const macs = wolReady ? item.node.wol_macs ?? [] : [];
@@ -1905,7 +1908,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 })
                   .catch((e) => onShowToast(localizeRemoteError(e, t)))
                   .finally(() => setWakingDeviceId(null));
-              }}
+              } : undefined}
             />
           ) : paneMode === "toolbox" ? (
             <WorkbenchToolboxView
@@ -2294,7 +2297,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
 
                     {/* Horizontal Tool Bar (`NowDeviceToolBarView`) */}
                     <div className="kr-pro-device-toolbar">
-                      {(isDesktop ||
+                      {terminalEnabled && (isDesktop ||
                         (selectedItem.kind === "connected" &&
                           Boolean(selectedItem.target.capabilities.terminal))) && (() => {
                         const sshCfg = sshFallbackByDevice?.[selectedItem.deviceId];

@@ -1171,6 +1171,7 @@ export default function App() {
   const virtualDisplayPluginEnabled = usePluginEnabled("kuku.virtual-display");
   const portMappingPluginEnabled = usePluginEnabled("kuku.port-mapping");
   const terminalPluginEnabled = usePluginEnabled("kuku.terminal");
+  const fileToolsPluginEnabled = usePluginEnabled("kuku.file-tools");
   const [settingsMenuRequest, setSettingsMenuRequest] = useState<{
     // No explicit target means General on desktop, the Profile hub on mobile.
     section?: SettingsMenuSection;
@@ -21102,17 +21103,21 @@ export default function App() {
         setMiniPipOpen(true);
         setActiveSection("devices");
       }}
-      onOpenFileTransfer={() => {
-        setCssRotated90(0);
-        if (singleWindow) {
-          void remoteApi.showMainAppWindow("transfer").catch(() => {});
-          return;
-        }
-        if (isMobileUi && activeHost && activeTarget) {
-          setMiniPipOpen(true);
-        }
-        setActiveSection("transfer");
-      }}
+      onOpenFileTransfer={
+        fileToolsPluginEnabled
+          ? () => {
+              setCssRotated90(0);
+              if (singleWindow) {
+                void remoteApi.showMainAppWindow("transfer").catch(() => {});
+                return;
+              }
+              if (isMobileUi && activeHost && activeTarget) {
+                setMiniPipOpen(true);
+              }
+              setActiveSection("transfer");
+            }
+          : undefined
+      }
       onOpenPortMapping={
         portMappingPluginEnabled
           ? () => handleOpenPortMapping(activeHost?.host_id)
@@ -24409,11 +24414,15 @@ export default function App() {
         onAllTerminalsClosed={(hid) =>
           setHostSessionScopes((prev) => clearHostSessionChannel(prev, hid, "terminal"))
         }
-        onOpenFileTransfer={() => {
-          setSelectedHostId(termHost.host_id);
-          setSelectedTargetId(termTarget.id);
-          setActiveSection("transfer");
-        }}
+        onOpenFileTransfer={
+          fileToolsPluginEnabled
+            ? () => {
+                setSelectedHostId(termHost.host_id);
+                setSelectedTargetId(termTarget.id);
+                setActiveSection("transfer");
+              }
+            : undefined
+        }
         onOpenPortMapping={
           portMappingPluginEnabled
             ? (prefill) =>
@@ -25513,6 +25522,7 @@ export default function App() {
             </span>
             <span>{t("mobile.tabAssist")}</span>
           </Button>
+          {fileToolsPluginEnabled && (
           <Button variant="ghost" size="sm"
             type="button"
             data-page="transfer"
@@ -25523,6 +25533,7 @@ export default function App() {
             <FolderTransferIcon size={19} />
             <span>{t("mobile.tabTools")}</span>
           </Button>
+          )}
           <Button variant="ghost" size="sm"
             type="button"
             data-page="settings"

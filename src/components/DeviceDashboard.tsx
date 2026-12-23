@@ -71,6 +71,7 @@ import {
   type WakeOnLanInlineFeedback,
 } from "./BentoDeviceWorkbench";
 import { PowerWebhookModal } from "./PowerWebhookModal";
+import { usePluginEnabled } from "../plugins/pluginRegistry";
 import {
   DEVICE_POWER_WEBHOOK_EVENT,
   hasActiveDevicePowerWebhook,
@@ -401,6 +402,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onOpenSecuritySettings,
   } = props;
   const effectiveCloudEnabled = CLOUD_COMPILED_IN && (cloudEnabled ?? true);
+  const powerControlEnabled = usePluginEnabled("kuku.power-control");
+  const terminalEnabled = usePluginEnabled("kuku.terminal");
 
   type MobileDeviceSheetTarget =
     | { kind: "connected"; host: ConnectedHostView; target: RemoteTargetSummary; isDesktop: boolean }
@@ -630,6 +633,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     | { kind: "cloud"; node: MeshNodeSummary; bucket: HostBucket };
 
   const canWakeCloudNode = (node: MeshNodeSummary): boolean => {
+    if (!powerControlEnabled) return false;
     const marker = markerForDevice({ kind: "cloud", node });
     return canShowWakeButtonForCloudNode(node, marker, {
       hasActiveWebhook: hasActiveDevicePowerWebhook(node.device_id),
@@ -2852,6 +2856,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             });
                           };
                           return (
+                            powerControlEnabled ? (
                             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                               <Button
                                 variant="outline"
@@ -2874,9 +2879,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                 <span>{t("bento.toolShutdown")}</span>
                               </Button>
                             </div>
+                            ) : null
                           );
                         })()}
-                      {!isVmDevice && Boolean(devId) && (
+                      {powerControlEnabled && !isVmDevice && Boolean(devId) && (
                         <Button
                           variant="outline"
                           size="default"
@@ -2986,7 +2992,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               {t("terminal.toolRemoteTerminal")}
                             </Button>
                           )}
-                          {isDesktop && Boolean(devId) && sshFallbackByDevice?.[devId]?.enabled && onOpenSshFallbackTerminal && (
+                          {terminalEnabled && isDesktop && Boolean(devId) && sshFallbackByDevice?.[devId]?.enabled && onOpenSshFallbackTerminal && (
                             <Button variant="outline" size="default"
                               type="button"
                               onClick={() => {
@@ -3007,7 +3013,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               {t("sshFallback.openTerminalBtn")}
                             </Button>
                           )}
-                          {isDesktop && Boolean(devId) && onOpenSshFallbackConfig && (
+                          {terminalEnabled && isDesktop && Boolean(devId) && onOpenSshFallbackConfig && (
                             <Button variant="outline" size="default"
                               type="button"
                               onClick={() => {
@@ -3317,6 +3323,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           onDeleteGroup={deleteGroup}
           onToggleDeviceInGroup={toggleDeviceInGroup}
         />
+        {powerControlEnabled && (
         <PowerWebhookModal
           open={Boolean(webhookModalTarget)}
           onOpenChange={(open) => {
@@ -3328,6 +3335,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           onSaved={() => setWebhookRefreshTick((n) => n + 1)}
           t={t}
         />
+        )}
         <AlertDialog
           open={Boolean(powerConfirmAction)}
           onOpenChange={(open) => {

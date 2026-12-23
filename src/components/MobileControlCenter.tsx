@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { capturePointerSafe, isWebControllerRuntime, remoteApi } from "../api/remote";
+import { usePluginEnabled } from "../plugins/pluginRegistry";
 import { KrSelect } from "./KrSelect";
 import { supportsCaptureExcludedPrivacyBlackout } from "../types/remote";
 import type {
@@ -257,7 +258,7 @@ interface MobileControlCenterProps {
   onResetViewport?: () => void;
   onToggleFullscreen: () => void;
   onEnterMiniWindow: () => void;
-  onOpenFileTransfer: () => void;
+  onOpenFileTransfer?: () => void;
   onOpenPortMapping?: () => void;
   portMappingActiveCount?: number;
   onOpenGestureGuide: () => void;
@@ -595,6 +596,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     backHandlerRef,
     initialPage = "main",
   } = props;
+  const gamepadPluginEnabled = usePluginEnabled("kuku.gamepad-vigem");
 
   const [page, setPage] = useState<ControlCenterPage>(initialPage);
   const [crcManageMode, setCrcManageMode] = useState(false);
@@ -3558,12 +3560,14 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 </>
               )}
 
-              <div className="kr-kuku-row-item">
-                <span>{t("kuku.periphGamepad")}</span>
-                <span style={{ fontSize: 12.5, color: gamepadConnected ? "var(--ku-good)" : "var(--muted-foreground)" }}>
-                  {gamepadConnected ? t("kuku.periphConnected") : t("kuku.periphNone")}
-                </span>
-              </div>
+              {gamepadPluginEnabled && (
+                <div className="kr-kuku-row-item">
+                  <span>{t("kuku.periphGamepad")}</span>
+                  <span style={{ fontSize: 12.5, color: gamepadConnected ? "var(--ku-good)" : "var(--muted-foreground)" }}>
+                    {gamepadConnected ? t("kuku.periphConnected") : t("kuku.periphNone")}
+                  </span>
+                </div>
+              )}
             </div>
 
             <div className="kr-kuku-card-group">
@@ -3584,6 +3588,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
             {renderBackHeader(t("kuku.menuMore"))}
 
             <div className="kr-kuku-card-group">
+              {onOpenFileTransfer && (
               <Button variant="ghost" size="sm"
                 type="button"
                 className="kr-kuku-nav-row"
@@ -3598,6 +3603,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 </span>
                 <span className="kr-kuku-nav-right"><ChevronRight /></span>
               </Button>
+              )}
 
               {onOpenPortMapping && (
                 <Button variant="ghost" size="sm"

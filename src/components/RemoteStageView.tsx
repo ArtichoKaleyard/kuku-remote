@@ -1383,6 +1383,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   );
   const touchKeymapPluginEnabled = usePluginEnabled("kuku.touch-keymap");
   const micUplinkPluginEnabled = usePluginEnabled("kuku.mic-uplink");
+  const labsGfxPluginEnabled = usePluginEnabled("kuku.labs-gfx");
+  const gamepadPluginEnabled = usePluginEnabled("kuku.gamepad-vigem");
   const [touchKeymapEditorOpen, setTouchKeymapEditorOpen] = useState(false);
   const [touchKeymapDrawerOpen, setTouchKeymapDrawerOpen] = useState(false);
   const [touchKeymapEditingPlan, setTouchKeymapEditingPlan] = useState<TouchKeymapPlan | null>(null);
@@ -4792,13 +4794,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           preferYuv444={preferYuv444}
           liveYuv444={liveYuv444}
           onTogglePreferYuv444={onTogglePreferYuv444}
-          hybridGfxEnabled={hybridGfxEnabled}
-          liveHybridGfxActive={liveHybridGfxActive}
+          hybridGfxEnabled={labsGfxPluginEnabled && hybridGfxEnabled}
+          liveHybridGfxActive={labsGfxPluginEnabled && liveHybridGfxActive}
           hybridPipelineMode={hybridPipelineMode}
           hybridSharpCoveragePct={hybridSharpCoveragePct}
           hybridTileKbps={hybridTileKbps}
           hybridTileDecodeMs={hybridTileDecodeMs}
-          onToggleHybridGfx={onToggleHybridGfx}
+          onToggleHybridGfx={labsGfxPluginEnabled ? onToggleHybridGfx : undefined}
           dataSaver={dataSaver}
           onToggleDataSaver={onToggleDataSaver}
           preferredCodec={preferredCodec}
@@ -4847,19 +4849,27 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onToggleRotateScreen={onToggleRotateScreen}
           viewport={viewport}
           onResetViewport={onResetViewport}
-          gamepadConnected={gamepadConnected}
+          gamepadConnected={gamepadPluginEnabled && gamepadConnected}
           activeKeymap={activeKeymap}
           presets={presets}
           onToggleKeymapMaster={onToggleKeymapMaster}
-          touchKeymapEnabled={touchKeymapStore.enabled}
-          onToggleTouchKeymap={() =>
-            updateTouchKeymapStore((prev) => ({ ...prev, enabled: !prev.enabled }))
+          touchKeymapEnabled={touchKeymapPluginEnabled && touchKeymapStore.enabled}
+          onToggleTouchKeymap={
+            touchKeymapPluginEnabled
+              ? () => updateTouchKeymapStore((prev) => ({ ...prev, enabled: !prev.enabled }))
+              : undefined
           }
-          onOpenTouchKeymapEditor={() => {
-            setTouchKeymapEditingPlan(activeTouchKeymapPlan);
-            setTouchKeymapEditorOpen(true);
-          }}
-          onOpenTouchKeymapPlans={() => setTouchKeymapDrawerOpen(true)}
+          onOpenTouchKeymapEditor={
+            touchKeymapPluginEnabled
+              ? () => {
+                  setTouchKeymapEditingPlan(activeTouchKeymapPlan);
+                  setTouchKeymapEditorOpen(true);
+                }
+              : undefined
+          }
+          onOpenTouchKeymapPlans={
+            touchKeymapPluginEnabled ? () => setTouchKeymapDrawerOpen(true) : undefined
+          }
           stickyModifiers={stickyModifiers}
           onToggleStickyModifier={onToggleStickyModifier}
           onTapVirtualHidKey={(u) => onTapVirtualHidKey?.(u)}
@@ -4878,12 +4888,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           portMappingActiveCount={portMappingActiveCount}
           remoteAudioEnabled={remoteAudioEnabled}
           onToggleRemoteAudio={onToggleRemoteAudio}
-          micUplinkActive={micUplinkActive}
+          micUplinkActive={micUplinkPluginEnabled && micUplinkActive}
           micUplinkSupported={micUplinkPluginEnabled ? micUplinkSupported : false}
           micUplinkMode={micUplinkMode}
-          onToggleMicUplink={onToggleMicUplink}
-          onMicUplinkPttChange={onMicUplinkPttChange}
-          onChangeMicUplinkMode={onChangeMicUplinkMode}
+          onToggleMicUplink={micUplinkPluginEnabled ? onToggleMicUplink : undefined}
+          onMicUplinkPttChange={micUplinkPluginEnabled ? onMicUplinkPttChange : undefined}
+          onChangeMicUplinkMode={micUplinkPluginEnabled ? onChangeMicUplinkMode : undefined}
           hostMuted={hostMuted}
           onToggleHostMuted={onToggleHostMuted}
           blackoutEnabled={blackoutEnabled}
@@ -8326,7 +8336,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     onToggleSmartMacWinMap={() => onToggleSmartMacWinMap?.()}
                     winToMacModifierMap={winToMacModifierMap}
                     onToggleWinToMacModifierMap={onToggleWinToMacModifierMap}
-                    gamepadConnected={gamepadConnected}
+                    gamepadConnected={gamepadPluginEnabled && gamepadConnected}
                     viewOnlyMode={viewOnlyMode}
                     onToggleViewOnlyMode={() => onToggleViewOnlyMode?.()}
                     landscapeRotated={isLandscapeStage}
@@ -8372,23 +8382,38 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     activeKeymap={activeKeymap}
                     onToggleKeymapMaster={() => onToggleKeymapMaster?.()}
                     onSelectPreset={(p) => onSelectPreset?.(p)}
-                    touchKeymapStore={touchKeymapStore}
-                    activeTouchKeymapPlan={activeTouchKeymapPlan}
-                    onToggleTouchKeymap={() =>
-                      updateTouchKeymapStore((prev) => ({ ...prev, enabled: !prev.enabled }))
+                    touchKeymapStore={touchKeymapPluginEnabled ? touchKeymapStore : undefined}
+                    activeTouchKeymapPlan={touchKeymapPluginEnabled ? activeTouchKeymapPlan : undefined}
+                    onToggleTouchKeymap={
+                      touchKeymapPluginEnabled
+                        ? () => updateTouchKeymapStore((prev) => ({ ...prev, enabled: !prev.enabled }))
+                        : undefined
                     }
-                    onSelectTouchKeymapPlan={handleSelectTouchKeymapPlan}
-                    onChangeTouchKeymapOpacity={(opacity) =>
-                      updateTouchKeymapStore((prev) => ({ ...prev, globalOpacity: opacity }))
+                    onSelectTouchKeymapPlan={
+                      touchKeymapPluginEnabled ? handleSelectTouchKeymapPlan : undefined
                     }
-                    onChangeTouchKeymapSettings={(patch) =>
-                      updateTouchKeymapStore((prev) => ({ ...prev, ...patch }))
+                    onChangeTouchKeymapOpacity={
+                      touchKeymapPluginEnabled
+                        ? (opacity) =>
+                            updateTouchKeymapStore((prev) => ({ ...prev, globalOpacity: opacity }))
+                        : undefined
                     }
-                    onOpenTouchKeymapEditor={() => {
-                      setTouchKeymapEditingPlan(activeTouchKeymapPlan);
-                      setTouchKeymapEditorOpen(true);
-                    }}
-                    onOpenTouchKeymapPlans={() => setTouchKeymapDrawerOpen(true)}
+                    onChangeTouchKeymapSettings={
+                      touchKeymapPluginEnabled
+                        ? (patch) => updateTouchKeymapStore((prev) => ({ ...prev, ...patch }))
+                        : undefined
+                    }
+                    onOpenTouchKeymapEditor={
+                      touchKeymapPluginEnabled
+                        ? () => {
+                            setTouchKeymapEditingPlan(activeTouchKeymapPlan);
+                            setTouchKeymapEditorOpen(true);
+                          }
+                        : undefined
+                    }
+                    onOpenTouchKeymapPlans={
+                      touchKeymapPluginEnabled ? () => setTouchKeymapDrawerOpen(true) : undefined
+                    }
                     autoClipboard={autoClipboard}
                     onToggleAutoClipboard={onToggleAutoClipboard}
                     onPushClipboard={onPushClipboard}

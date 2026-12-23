@@ -639,6 +639,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
   const terminalEnabled = usePluginEnabled("kuku.terminal");
   const screenWallEnabled = usePluginEnabled("kuku.screen-wall");
   const virtualDisplayEnabled = usePluginEnabled("kuku.virtual-display");
+  const powerControlEnabled = usePluginEnabled("kuku.power-control");
 
   const routeDeviceId =
     selectedItem.kind === "connected"
@@ -896,6 +897,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     selectedItem.kind === "cloud" ? selectedItem.node : matchedCloudNode;
   const hasConfiguredWol = isNodeWolConfigured(wolSourceNode);
   const canWakeOnLan =
+    powerControlEnabled &&
     selectedItem.kind === "cloud" &&
     canShowWakeButtonForCloudNode(selectedItem.node, marker, {
       hasActiveWebhook: webhookActive,
@@ -1399,7 +1401,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                   () => onShowToast(t("desk.copyFailed"))
                 );
               }}><Copy />{t("bento.copyDeviceAddr")}</DropdownMenuItem>}
-              {!isVm && Boolean(selectedItem.deviceId) && (
+              {powerControlEnabled && !isVm && Boolean(selectedItem.deviceId) && (
                 <DropdownMenuItem
                   onSelect={() =>
                     setWebhookModalTarget({
@@ -1426,7 +1428,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                   <MonitorUp />{t("secondDisplay.shortBtn")}
                 </DropdownMenuItem>
               )}
-              {!unavailable && isDesktop && (
+              {powerControlEnabled && !unavailable && isDesktop && (
                 <>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem
@@ -1863,11 +1865,11 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                   onClick={() => {if (selectedItem.kind==="connected") onControlTarget(selectedItem.host.host_id,selectedItem.target.id,"blackout_on");}}>
                   <MonitorOff />{t("bento.toolBlackout")}</Button>
               ) : null
-            ) : <>
+            ) : powerControlEnabled ? <>
               <Button variant="destructive" disabled={sendDisabled} title={!supportsPowerControl && !isVm ? t("bento.powerUpgradeHostHint") : t("bento.toolReboot")} onClick={requestReboot}><RotateCcw />{t("bento.toolReboot")}</Button>
               <Button variant="destructive" disabled={(!selectedItem.online && !isVm) || Boolean(quickBusyLabel)} onClick={requestShutdown}>
                 <Power />{t("bento.toolShutdown")}</Button>
-            </>}
+            </> : null}
           </div>
         </TabsContent>
         <TabsContent value="stats">
@@ -1949,6 +1951,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           <DialogFooter><Button onClick={()=>setGuideModalOpen(false)}>{t("bento.gotItBtn")}</Button></DialogFooter>
         </DialogContent>
       </Dialog>
+      {powerControlEnabled && (
       <PowerWebhookModal
         open={Boolean(webhookModalTarget)}
         onOpenChange={(open) => {
@@ -1963,6 +1966,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
         }}
         t={t}
       />
+      )}
     </div>
   );
 }
@@ -2023,6 +2027,7 @@ export function WorkbenchDeviceManagerView({
 }) {
   const portMappingEnabled = usePluginEnabled("kuku.port-mapping");
   const fileToolsEnabled = usePluginEnabled("kuku.file-tools");
+  const powerControlEnabled = usePluginEnabled("kuku.power-control");
   const [filter, setFilter] = useState("all");
   const [, setWebhookTick] = useState(0);
   const [webhookModalTarget, setWebhookModalTarget] = useState<{
@@ -2092,6 +2097,7 @@ export function WorkbenchDeviceManagerView({
         : markerCaption(marker, platform);
     const canEnter = item.kind === "bookmark" ? true : (item.online || item.platformKind==="vm") && !paused;
     const itemCanWake =
+      powerControlEnabled &&
       item.kind === "cloud" &&
       canShowWakeButtonForCloudNode(item.node, marker, {
         hasActiveWebhook: hasActiveDevicePowerWebhook(item.deviceId),
@@ -2217,7 +2223,7 @@ export function WorkbenchDeviceManagerView({
               <Power />{t("bento.wolWakeBtn")}
             </DropdownMenuItem>
           )}
-          {item.platformKind !== "vm" && Boolean(item.deviceId) && (
+          {powerControlEnabled && item.platformKind !== "vm" && Boolean(item.deviceId) && (
             <DropdownMenuItem
               onSelect={() =>
                 setWebhookModalTarget({
@@ -2449,6 +2455,7 @@ export function WorkbenchDeviceManagerView({
             </Table>}
         </TabsContent>
       </Tabs>
+      {powerControlEnabled && (
       <PowerWebhookModal
         open={Boolean(webhookModalTarget)}
         onOpenChange={(open) => {
@@ -2460,6 +2467,7 @@ export function WorkbenchDeviceManagerView({
         onSaved={() => setWebhookTick((v) => v + 1)}
         t={t}
       />
+      )}
     </section>
   );
 }
