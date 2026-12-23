@@ -32,6 +32,11 @@ const { fileURLToPath } = (await import(NODE_URL_SPEC)) as {
   fileURLToPath(url: string): string;
 };
 
+import {
+  isEmulatorHostEnabled,
+  isKnownEmulatorHost,
+  registerEmulatorProvider,
+} from "./emulatorProviders.ts";
 import { OFFICIAL_PLUGIN_CATALOG } from "./officialCatalog.ts";
 import {
   PLUGIN_CONFIG_STORAGE_PREFIX,
@@ -62,8 +67,8 @@ function makeMemoryStorage(): {
 }
 
 void describe("PluginRegistry clean-core microkernel", () => {
-  void it("defaults all 13 official plugins to disabled on a fresh install", () => {
-    assert.equal(OFFICIAL_PLUGIN_CATALOG.length, 13);
+  void it("defaults all 15 official plugins to disabled on a fresh install", () => {
+    assert.equal(OFFICIAL_PLUGIN_CATALOG.length, 15);
     const { storage } = makeMemoryStorage();
     const store = createPluginRegistryStore(storage, { profile: "minimal" });
     for (const desc of OFFICIAL_PLUGIN_CATALOG) {
@@ -175,6 +180,7 @@ void describe("PluginRegistry clean-core microkernel", () => {
         hasPortMappingRules: true,
         hasScreenWallPins: true,
         hasHostTotpOrExpertPrefs: true,
+        hasKuKuVmHosts: true,
       },
       store.getState(),
       ctx
@@ -182,9 +188,10 @@ void describe("PluginRegistry clean-core microkernel", () => {
     assert.ok(detected.includes("kuku.port-mapping"));
     assert.ok(detected.includes("kuku.screen-wall"));
     assert.ok(detected.includes("kuku.expert-tuning"));
+    assert.ok(detected.includes("kuku.vm-kukuvm"));
   });
 
-  void it("matches all 13 monorepo plugin manifest.json files when present", () => {
+  void it("matches all 15 monorepo plugin manifest.json files when present", () => {
     const here = path.default.dirname(fileURLToPath(import.meta.url));
     const pluginsRoot = path.default.resolve(here, "../../../kuku-plugins/plugins");
     if (!fs.default.existsSync(pluginsRoot)) {
@@ -251,5 +258,99 @@ void describe("PluginRegistry clean-core microkernel", () => {
     const storeProfile = createPluginRegistryStore(storeMem.storage, { profile: "store" });
     assert.equal(storeProfile.enablePlugin("kuku.mcp-gateway"), false);
     assert.equal(storeProfile.enablePlugin("kuku.screen-wall"), true);
+  });
+
+  void it("gates KuKuVM hosts via extensible emulator provider registry", () => {
+    const vmInput = {
+      targets: [
+        {
+          id: "vm-1",
+          name: "Android 15",
+          status: "running",
+          resolution: [1080, 1920] as [number, number],
+          refresh_rate: 60,
+          android_api: 35,
+          capabilities: {
+            node_kind: "kuku_vm_instance" as const,
+            media: {
+              codecs: ["h264"],
+              supports_yuv444: false,
+              supports_audio_capture: true,
+              max_refresh_rate: 144,
+            },
+            input: {
+              multitouch_slots: 10,
+              hid_keyboard: true,
+              gamepad: true,
+              relative_mouse: false,
+              cursor_shape_sync: false,
+            },
+            transfer: { clipboard_sync: true, chunked_file_transfer: true },
+            android: {
+              silent_apk_install: true,
+              split_apks_install: true,
+              launch_package: true,
+              supports_root_su: false,
+              supports_vm_lifecycle: true,
+              supports_vm_hardware_ctl: true,
+              supports_amoled_blackout_keepawake: false,
+            },
+            desktop: null,
+          },
+        },
+      ],
+      osPlatform: "macOS",
+      nodeKind: "kuku_vm_instance",
+    };
+    const macDesktopInput = {
+      targets: [],
+      osPlatform: "macOS",
+      nodeKind: "macos_desktop",
+    };
+
+    assert.equal(isKnownEmulatorHost(vmInput), true);
+    assert.equal(isKnownEmulatorHost(macDesktopInput), false);
+
+    const { storage } = makeMemoryStorage();
+    const store = createPluginRegistryStore(storage, { profile: "minimal" });
+    assert.equal(isEmulatorHostEnabled(vmInput, store.getState()), false);
+    store.enablePlugin("kuku.vm-kukuvm");
+    assert.equal(isEmulatorHostEnabled(vmInput, store.getState()), true);
+
+    const unregister = registerEmulatorProvider({
+      pluginId: "dev.vm-mumu",
+      engineId: "mumu",
+      displayName: "MuMu Player",
+      capabilities: {
+        supportsStartStop: true,
+        supportsClone: false,
+        supportsMultiInstance: true,
+        supportsHeadlessBoot: false,
+        supportsAdbBridge: true,
+      },
+      matchHost: (inp) => Boolean(inp.hostName?.toLowerCase().includes("mumu")),
+    });
+    try {
+      assert.equal(
+        isKnownEmulatorHost({
+          targets: [],
+          osPlatform: "Windows",
+          nodeKind: "android_device",
+          hostName: "MuMu Player 12",
+        }),
+        true
+      );
+    } finally {
+      unregister();
+    }
+    assert.equal(
+      isKnownEmulatorHost({
+        targets: [],
+        osPlatform: "Windows",
+        nodeKind: "android_device",
+        hostName: "MuMu Player 12",
+      }),
+      false
+    );
   });
 });

@@ -636,6 +636,8 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
 
   const portMappingEnabled = usePluginEnabled("kuku.port-mapping");
   const fileToolsEnabled = usePluginEnabled("kuku.file-tools");
+  const appLauncherEnabled = usePluginEnabled("kuku.app-launcher");
+  const emulatorSupportEnabled = useEmulatorSupportEnabled();
   const terminalEnabled = usePluginEnabled("kuku.terminal");
   const screenWallEnabled = usePluginEnabled("kuku.screen-wall");
   const virtualDisplayEnabled = usePluginEnabled("kuku.virtual-display");
@@ -1631,7 +1633,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
             {morePorts > 0 && <Badge variant="secondary">{morePorts}</Badge>}
             <ChevronRight />
           </Button>}
-          {fileToolsEnabled && isAndroidOrVm && <Button variant="ghost" disabled={selectedItem.kind !== "connected" || apkInstalling} onClick={onInstallApkQuick}>
+          {(fileToolsEnabled || appLauncherEnabled) && isAndroidOrVm && <Button variant="ghost" disabled={selectedItem.kind !== "connected" || apkInstalling} onClick={onInstallApkQuick}>
             <PackagePlus />{t("proHome.toolInstallApk")}<ChevronRight />
           </Button>}
           {screenWallEnabled && !isHeadless && <Button variant="ghost" aria-pressed={onWall} onClick={onToggleWallPin}>
@@ -1639,7 +1641,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           </Button>}
         </div>
       </Card>
-      {isAndroidOrVm && (loadingApps || (selectedItem.kind==="connected" && remoteApps.length>0)) && <>
+      {appLauncherEnabled && isAndroidOrVm && (loadingApps || (selectedItem.kind==="connected" && remoteApps.length>0)) && <>
         <h3 className="font-medium">{t("desk.moreApps")}</h3>
         <div className="flex flex-wrap gap-3">
           {loadingApps && <span role="status">{t("drawer.loadingApps")}</span>}
@@ -1865,7 +1867,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                   onClick={() => {if (selectedItem.kind==="connected") onControlTarget(selectedItem.host.host_id,selectedItem.target.id,"blackout_on");}}>
                   <MonitorOff />{t("bento.toolBlackout")}</Button>
               ) : null
-            ) : powerControlEnabled ? <>
+            ) : powerControlEnabled && (!isVm || emulatorSupportEnabled) ? <>
               <Button variant="destructive" disabled={sendDisabled} title={!supportsPowerControl && !isVm ? t("bento.powerUpgradeHostHint") : t("bento.toolReboot")} onClick={requestReboot}><RotateCcw />{t("bento.toolReboot")}</Button>
               <Button variant="destructive" disabled={(!selectedItem.online && !isVm) || Boolean(quickBusyLabel)} onClick={requestShutdown}>
                 <Power />{t("bento.toolShutdown")}</Button>
@@ -2473,6 +2475,7 @@ export function WorkbenchDeviceManagerView({
 }
 
 import { isStorePluginChannel, usePluginEnabled } from "../plugins/pluginRegistry";
+import { useEmulatorSupportEnabled } from "../plugins/emulatorProviders";
 
 export function WorkbenchToolboxView({
   t,

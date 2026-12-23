@@ -850,7 +850,9 @@ select {
 }
 :where(.kr-shell.kr-is-mobile) .kr-mobile-tabs {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: none;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   align-items: end;
   padding: 4px calc(6px + max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)))
     calc(6px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)))
@@ -951,7 +953,9 @@ select {
   }
   .kr-mobile-tabs {
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: none;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
     align-items: end;
     padding: 4px calc(6px + max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)))
       calc(6px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)))

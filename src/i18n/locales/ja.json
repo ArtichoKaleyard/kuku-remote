@@ -4285,8 +4285,8 @@
       "fieldRefreshSec": "Thumbnail refresh interval (sec)"
     },
     "fileTools": {
-      "title": "File & App Tools",
-      "desc": "Chunked file transfers, APK installation, and host directory scope.",
+      "title": "ファイル転送ツール",
+      "desc": "分割ファイル転送、クリップボードファイル、ホスト側ディレクトリ範囲制御。",
       "keywords": "file transfer upload download apk app clipboard",
       "fieldAutoOpenDir": "Open destination folder after receiving a file"
     },
@@ -4346,6 +4346,23 @@
       "advancedPanelsTitle": "Advanced Host & Network Panels",
       "advancedPanelsDesc": "Enabling Expert Tuning unlocks full host shield, TOTP, codec ceiling, and custom network profile cards inside Settings.",
       "openAdvancedBtn": "Open Advanced Settings"
+    },
+    "vmKukuvm": {
+      "title": "KuKuVM・エミュレーター対応",
+      "desc": "拡張可能な EmulatorProvider 契約を通じて KuKuVM インスタンスの起動・停止・複製・グループ管理を行います。",
+      "keywords": "kukuvm vm emulator android qemu mumu ldplayer avd",
+      "fieldAutoExpand": "VM ホストグループを自動展開",
+      "fieldShowStopped": "停止中のエミュレーターを表示",
+      "engineSummary": "登録済みエミュレータープロバイダー",
+      "detectedHosts": "{count} 台のエミュレーターホストを検出",
+      "extensibleHint": "今後の MuMu・LDPlayer・BlueStacks・Android AVD・Waydroid 向けプラグインも同じ EmulatorProvider 契約を再利用します。"
+    },
+    "appLauncher": {
+      "title": "アプリランチャーとアイコン",
+      "desc": "リモート Android 端末のアプリ一覧・ワンタップ起動・ショートカット作成に対応。",
+      "keywords": "アプリ ランチャー アイコン ショートカット android apk",
+      "fieldAutoLoad": "接続時にアプリ一覧を自動取得",
+      "fieldShowSystem": "システムアプリを表示"
     }
   }
 }

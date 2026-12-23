@@ -4285,8 +4285,8 @@
       "fieldRefreshSec": "Thumbnail refresh interval (sec)"
     },
     "fileTools": {
-      "title": "File & App Tools",
-      "desc": "Chunked file transfers, APK installation, and host directory scope.",
+      "title": "Herramientas de transferencia",
+      "desc": "Transferencias por fragmentos, portapapeles de archivos y ámbito de carpetas.",
       "keywords": "file transfer upload download apk app clipboard",
       "fieldAutoOpenDir": "Open destination folder after receiving a file"
     },
@@ -4346,6 +4346,23 @@
       "advancedPanelsTitle": "Advanced Host & Network Panels",
       "advancedPanelsDesc": "Enabling Expert Tuning unlocks full host shield, TOTP, codec ceiling, and custom network profile cards inside Settings.",
       "openAdvancedBtn": "Open Advanced Settings"
+    },
+    "vmKukuvm": {
+      "title": "Soporte KuKuVM y emuladores",
+      "desc": "Administra instancias KuKuVM (iniciar/detener/clonar/agrupar) mediante el contrato extensible EmulatorProvider.",
+      "keywords": "kukuvm vm emulador android qemu mumu ldplayer avd",
+      "fieldAutoExpand": "Expandir automáticamente grupos VM",
+      "fieldShowStopped": "Mostrar instancias detenidas",
+      "engineSummary": "Proveedores de emuladores registrados",
+      "detectedHosts": "{count} host(s) de emulador detectados",
+      "extensibleHint": "Los futuros plugins de MuMu, LDPlayer, BlueStacks, Android AVD y Waydroid compartirán este mismo contrato EmulatorProvider."
+    },
+    "appLauncher": {
+      "title": "Lanzador de apps e iconos",
+      "desc": "Explora y abre aplicaciones en dispositivos Android remotos con accesos directos.",
+      "keywords": "apps lanzador icono acceso directo android apk",
+      "fieldAutoLoad": "Cargar lista de apps al conectar",
+      "fieldShowSystem": "Mostrar aplicaciones del sistema"
     }
   }
 }

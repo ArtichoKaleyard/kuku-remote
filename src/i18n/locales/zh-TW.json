@@ -4285,8 +4285,8 @@
       "fieldRefreshSec": "縮圖更新間隔 (秒)"
     },
     "fileTools": {
-      "title": "檔案與應用工具",
-      "desc": "分片檔案傳輸、APK 安裝與被控端目錄範圍控制。",
+      "title": "檔案傳輸工具",
+      "desc": "分片檔案傳輸、剪貼簿檔案與被控端目錄範圍控制。",
       "keywords": "檔案 傳輸 上傳 下載 apk 應用 剪貼簿",
       "fieldAutoOpenDir": "接收檔案後自動開啟目標資料夾"
     },
@@ -4346,6 +4346,23 @@
       "advancedPanelsTitle": "進階被控與網路面板",
       "advancedPanelsDesc": "啟用專家調校後，設定中心將展開完整的本機防護、TOTP、編碼上限及自訂網路設定卡片。",
       "openAdvancedBtn": "開啟進階設定"
+    },
+    "vmKukuvm": {
+      "title": "KuKuVM 與模擬器支援",
+      "desc": "管理 KuKuVM 實例啟停、複製與多開分組，並透過可擴充 EmulatorProvider 介面相容更多模擬器。",
+      "keywords": "kukuvm 虛擬機 模擬器 android qemu mumu 雷電 avd",
+      "fieldAutoExpand": "自動展開虛擬機主機分組",
+      "fieldShowStopped": "顯示已停止的模擬器實例",
+      "engineSummary": "已註冊模擬器引擎",
+      "detectedHosts": "偵測到 {count} 台模擬器主機",
+      "extensibleHint": "後續 MuMu、雷電、BlueStacks、Android AVD、Waydroid 等模擬器外掛將共用同一套 EmulatorProvider 介面，按需載入互不耦合。"
+    },
+    "appLauncher": {
+      "title": "應用程式啟動器與圖示",
+      "desc": "瀏覽並一鍵啟動遠端 Android 裝置應用程式，支援桌面捷徑與 APK 快速安裝。",
+      "keywords": "應用 啟動器 圖示 捷徑 android apk",
+      "fieldAutoLoad": "連線裝置後自動載入應用清單",
+      "fieldShowSystem": "顯示系統內建應用"
     }
   }
 }

@@ -12,6 +12,10 @@ import type {
   HostTotpStatusView,
   MeshNodeSummary,
 } from "../types/remote";
+import {
+  isKnownEmulatorHost,
+  listRegisteredEmulatorProviders,
+} from "./emulatorProviders";
 import type { OfficialPluginId } from "./pluginTypes";
 
 export interface OfficialPluginRichContext {
@@ -235,6 +239,50 @@ export function OfficialPluginRichPanel({
           </Card>
         </div>
       );
+
+    case "kuku.vm-kukuvm": {
+      const providers = listRegisteredEmulatorProviders();
+      const connectedVmHosts = (ctx.hosts ?? []).filter((h) =>
+        isKnownEmulatorHost({
+          targets: h.targets,
+          osPlatform: h.host_platform,
+          nodeKind: h.targets[0]?.capabilities.node_kind,
+          hostName: h.host_name,
+        })
+      ).length;
+      const cloudVmHosts = (ctx.cloudNodes ?? []).filter((n) =>
+        isKnownEmulatorHost({
+          targets: n.targets,
+          osPlatform: n.os_platform,
+          nodeKind: n.node_kind,
+          hostName: n.display_name,
+        })
+      ).length;
+      return (
+        <Card className="flex flex-col gap-3 p-4 shadow-none">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-semibold">
+              {t("pluginCatalog.vmKukuvm.engineSummary")}
+            </div>
+            <Badge variant="secondary" className="font-normal">
+              {t("pluginCatalog.vmKukuvm.detectedHosts", {
+                count: connectedVmHosts + cloudVmHosts,
+              })}
+            </Badge>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {providers.map((p) => (
+              <Badge key={`${p.pluginId}:${p.engineId}`} variant="outline" className="font-normal">
+                {p.displayName} · EmulatorProvider v1
+              </Badge>
+            ))}
+          </div>
+          <p className="text-[11px] leading-relaxed text-muted-foreground">
+            {t("pluginCatalog.vmKukuvm.extensibleHint")}
+          </p>
+        </Card>
+      );
+    }
 
     case "kuku.virtual-display":
     case "kuku.labs-gfx":

@@ -1,7 +1,7 @@
 import { useId, type ReactNode } from "react";
 import {
   ArrowRight, ChevronDown, ChevronRight, ChevronsUpDown, CircleHelp,
-  CircleUserRound, Files, House, Info, LayoutGrid, Lock, LogOut, Monitor, MonitorCog,
+  CircleUserRound, Files, Grid2x2, House, Info, LayoutGrid, Lock, LogOut, Monitor, MonitorCog,
   MonitorUp, Moon, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Puzzle, RefreshCw, Settings2, ShieldCheck, Sun,
   Wrench, LoaderCircle,
 } from "lucide-react";
@@ -48,6 +48,7 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, onJumpToReceive
   const signedIn = Boolean((cloudEnabled && account?.signed_in) || privateCloud?.enabled);
   const temporary = cloudEnabled && account?.signed_in && account.trust_mode === "temporary";
   const fileToolsEnabled = usePluginEnabled("kuku.file-tools");
+  const appLauncherEnabled = usePluginEnabled("kuku.app-launcher");
   const screenWallEnabled = usePluginEnabled("kuku.screen-wall");
   const pluginSnap = usePluginsSnapshot();
   const enabledPluginCount = Object.values(pluginSnap.plugins).filter(
@@ -55,13 +56,14 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, onJumpToReceive
   ).length;
   const isStoreChannel = isStorePluginChannel();
   const current = activeSection === "devices" ? pane :
-    activeSection === "apps" ? "transfer" :
+    activeSection === "apps" ? (appLauncherEnabled ? "apps" : "transfer") :
     // The terminal belongs to a device: its sidebar device cell is highlighted instead of a rail link.
     activeSection === "terminal" ? null : activeSection;
   const links = [
     ["device", House, t("bento.navHome")],
     ["assist", MonitorUp, t("bento.navRemoteConnect")],
     ["manager", MonitorCog, t("bento.navDeviceMgr")],
+    ...(appLauncherEnabled ? ([["apps", Grid2x2, t("mobile.tabApps")]] as const) : []),
     ...(fileToolsEnabled ? ([["transfer", Files, t("proHome.toolbarTransfer")]] as const) : []),
     ...(screenWallEnabled ? ([["wall", LayoutGrid, t("proHome.toolbarWall")]] as const) : []),
     ["toolbox", Wrench, t("bento.navToolbox")],
@@ -87,7 +89,7 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, onJumpToReceive
           <Button type="button" key={id} variant="ghost" data-page={id}
             className="ku-nav-action" aria-current={current === id ? "page" : undefined}
             onClick={() => {
-              if (id === "wall" || id === "transfer" || id === "plugins") {
+              if (id === "wall" || id === "transfer" || id === "apps" || id === "plugins") {
                 onChangeSection(activeSection === id ? "devices" : id);
               } else {
                 onChangeSection("devices");

@@ -1,4 +1,5 @@
 import {
+  ArrowLeft,
   CheckCircle2,
   ChevronRight,
   Flag,
@@ -14,7 +15,7 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { lazy, Suspense, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState, type MutableRefObject } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -54,6 +55,9 @@ export interface PluginCenterViewProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   isWebRuntime: boolean;
   isNativeMobilePlatform: boolean;
+  isMobile?: boolean;
+  onBackMobile?: () => void;
+  backHandlerRef?: MutableRefObject<(() => boolean) | null>;
   migrationSignals?: LegacyMigrationSignals;
   initialFocusPluginId?: OfficialPluginId | null;
   cloudApiBase?: string;
@@ -93,6 +97,9 @@ export function PluginCenterView({
   t,
   isWebRuntime,
   isNativeMobilePlatform,
+  isMobile = false,
+  onBackMobile,
+  backHandlerRef,
   migrationSignals,
   initialFocusPluginId,
   cloudApiBase,
@@ -150,6 +157,33 @@ export function PluginCenterView({
   const [reportReason, setReportReason] = useState("security");
   const [reportDetail, setReportDetail] = useState("");
   const [reportBusy, setReportBusy] = useState(false);
+
+  useEffect(() => {
+    if (!backHandlerRef) return;
+    backHandlerRef.current = () => {
+      if (configPluginId) {
+        setConfigPluginId(null);
+        return true;
+      }
+      if (uninstallPluginId) {
+        setUninstallPluginId(null);
+        setPurgeOnUninstall(false);
+        return true;
+      }
+      if (installDialogOpen) {
+        setInstallDialogOpen(false);
+        return true;
+      }
+      if (reportPluginId) {
+        setReportPluginId(null);
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      backHandlerRef.current = null;
+    };
+  }, [backHandlerRef, configPluginId, uninstallPluginId, installDialogOpen, reportPluginId]);
 
   const enabledCount = useMemo(
     () =>
@@ -354,12 +388,14 @@ export function PluginCenterView({
 
   const pageTitle = isStore ? t("plugins.navTitleStore") : t("plugins.navTitle");
   const pageSubtitle = isStore ? t("plugins.subtitleStore") : t("plugins.subtitleWebsite");
+  const showMobileSubbar = Boolean(isMobile && onBackMobile);
 
-  return (
+  const mainContent = (
     <div className="kr-pro-content kr-scroll ku-plugins-root">
       <section className="ku-plugins-page">
       <header className="ku-plugins-header">
         <div className="ku-plugins-header-main">
+          {!showMobileSubbar && (
           <div className="ku-plugins-title-row">
             <Puzzle className="size-5 text-primary" />
             <h2 className="ku-plugins-title">{pageTitle}</h2>
@@ -370,7 +406,8 @@ export function PluginCenterView({
               })}
             </Badge>
           </div>
-          <p className="ku-plugins-subtitle">
+          )}
+          <p className={showMobileSubbar ? "ku-plugins-subtitle ku-plugins-subtitle-mobile" : "ku-plugins-subtitle"}>
             {pageSubtitle}
           </p>
         </div>
@@ -520,6 +557,7 @@ export function PluginCenterView({
               isEnabled &&
               (plugin.id === "kuku.screen-wall" ||
                 plugin.id === "kuku.file-tools" ||
+                plugin.id === "kuku.app-launcher" ||
                 plugin.id === "kuku.terminal") &&
               Boolean(onOpenPluginWorkspace);
 
@@ -680,7 +718,7 @@ export function PluginCenterView({
           if (!open) setConfigPluginId(null);
         }}
       >
-        <DialogContent className="max-h-[82vh] max-w-xl overflow-y-auto">
+        <DialogContent className="w-[min(calc(100dvw-24px),36rem)] max-h-[82dvh] max-w-xl overflow-y-auto">
           {configPlugin && (
             <>
               <DialogHeader>
@@ -737,7 +775,7 @@ export function PluginCenterView({
           }
         }}
       >
-        <DialogContent className="max-w-md">
+        <DialogContent className="w-[min(calc(100dvw-24px),28rem)] max-h-[82dvh] max-w-md overflow-y-auto">
           {uninstallPlugin && (
             <>
               <DialogHeader>
@@ -788,7 +826,7 @@ export function PluginCenterView({
             if (!open) setInstallDialogOpen(false);
           }}
         >
-          <DialogContent className="max-w-md">
+          <DialogContent className="w-[min(calc(100dvw-24px),28rem)] max-h-[82dvh] max-w-md overflow-y-auto">
             <DialogHeader>
               <DialogTitle>{t("plugins.installKpkTitle")}</DialogTitle>
               <DialogDescription>{t("plugins.installKpkDesc")}</DialogDescription>
@@ -870,7 +908,7 @@ export function PluginCenterView({
             if (!open) setReportPluginId(null);
           }}
         >
-          <DialogContent className="max-w-md">
+          <DialogContent className="w-[min(calc(100dvw-24px),28rem)] max-h-[82dvh] max-w-md overflow-y-auto">
             <DialogHeader>
               <DialogTitle>{t("plugins.reportTitle")}</DialogTitle>
               <DialogDescription>
@@ -921,6 +959,34 @@ export function PluginCenterView({
         </Dialog>
       )}
       </section>
+    </div>
+  );
+
+  if (!showMobileSubbar) {
+    return mainContent;
+  }
+
+  return (
+    <div className="ku-plugins-mobile-shell">
+      <header className="kr-me-subbar ku-me-subbar">
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="size-10 shrink-0"
+          aria-label={t("mobile.tabMe")}
+          onClick={onBackMobile}
+        >
+          <ArrowLeft />
+        </Button>
+        <h2 className="min-w-0 flex-1 truncate text-center text-base font-semibold">
+          {pageTitle}
+        </h2>
+        <Badge variant="secondary" className="shrink-0 font-normal">
+          {enabledCount}/{visibleCatalog.length}
+        </Badge>
+      </header>
+      {mainContent}
     </div>
   );
 }

@@ -4284,8 +4284,8 @@
       "fieldRefreshSec": "缩略图刷新间隔 (秒)"
     },
     "fileTools": {
-      "title": "文件与应用工具",
-      "desc": "分片文件传输、APK 安装与被控端目录范围控制。",
+      "title": "文件传输工具",
+      "desc": "分片文件传输、剪贴板文件与被控端目录范围控制。",
       "keywords": "文件 传输 上传 下载 apk 应用 剪贴板",
       "fieldAutoOpenDir": "接收文件后自动打开目标目录"
     },
@@ -4345,6 +4345,23 @@
       "advancedPanelsTitle": "高级被控与网络面板",
       "advancedPanelsDesc": "启用专家调优后，设置中心将展开完整的本机防护、TOTP、编码上限及自定义网络配置卡片。",
       "openAdvancedBtn": "打开高级设置"
+    },
+    "vmKukuvm": {
+      "title": "KuKuVM 与模拟器支持",
+      "desc": "管理 KuKuVM 实例启停、克隆与多开分组，并通过可扩展 EmulatorProvider 契约兼容更多模拟器。",
+      "keywords": "kukuvm 虚拟机 模拟器 安卓 qemu mumu 雷电 avd",
+      "fieldAutoExpand": "自动展开虚拟机主机分组",
+      "fieldShowStopped": "显示已停止的模拟器实例",
+      "engineSummary": "已注册模拟器引擎",
+      "detectedHosts": "检测到 {count} 台模拟器主机",
+      "extensibleHint": "后续 MuMu、雷电、BlueStacks、Android AVD、Waydroid 等模拟器插件将复用同一套 EmulatorProvider 接口，按需加载互不耦合。"
+    },
+    "appLauncher": {
+      "title": "应用启动器与图标",
+      "desc": "浏览并一键启动远程 Android 设备应用，支持桌面快捷方式与 APK 快速安装。",
+      "keywords": "应用 启动器 图标 快捷方式 安卓 apk",
+      "fieldAutoLoad": "连接设备后自动拉取应用列表",
+      "fieldShowSystem": "显示系统内置应用"
     }
   }
 }

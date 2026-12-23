@@ -45,6 +45,8 @@ export type OfficialPluginId =
   | "kuku.mcp-gateway"
   | "kuku.screen-wall"
   | "kuku.file-tools"
+  | "kuku.app-launcher"
+  | "kuku.vm-kukuvm"
   | "kuku.touch-keymap"
   | "kuku.gamepad-vigem"
   | "kuku.virtual-display"
@@ -111,6 +113,7 @@ export interface LegacyMigrationSignals {
   hasClipboardFileSyncOrFsScope?: boolean;
   hasVirtualDisplayActive?: boolean;
   hasHybridGfxActive?: boolean;
+  hasKuKuVmHosts?: boolean;
 }
 
 export interface PluginKeyValueStorage {

@@ -73,7 +73,12 @@ import {
   type WorkbenchPlatformKind,
 } from "./BentoDeviceWorkbench";
 import { hasActiveDevicePowerWebhook } from "../utils/devicePowerWebhook";
-import { usePluginEnabled } from "../plugins/pluginRegistry";
+import { usePluginEnabled, usePluginsSnapshot } from "../plugins/pluginRegistry";
+import {
+  isEmulatorHostEnabled,
+  isKnownEmulatorHost,
+  useEmulatorSupportEnabled,
+} from "../plugins/emulatorProviders";
 import { isNodeWolConfigured } from "../utils/wolVisibility";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import type { DeviceRouteModeOverride } from "../utils/deviceRouteOverride";
@@ -119,7 +124,7 @@ export interface DesktopSplitHomeProps {
     | "terminal"
     | "assist";
   onChangeSection: (
-    sec: "devices" | "wall" | "stage" | "transfer" | "terminal" | "plugins"
+    sec: "devices" | "wall" | "stage" | "apps" | "transfer" | "terminal" | "plugins"
   ) => void;
   transferSubView?: ReactNode;
   cloudEnabled?: boolean;
@@ -390,6 +395,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   } = props;
   const powerControlEnabled = usePluginEnabled("kuku.power-control");
   const terminalEnabled = usePluginEnabled("kuku.terminal");
+  const pluginSnap = usePluginsSnapshot();
+  const emulatorSupportEnabled = useEmulatorSupportEnabled();
 
   const [paneMode, setPaneMode] = useState<"device" | "manager" | "assist" | "toolbox">("device");
   const [mgrRemarkModal, setMgrRemarkModal] = useState<{
@@ -553,6 +560,25 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
 
     for (const h of liveHosts) {
       const vmHost = isVmEntry(h.targets);
+      if (
+        isKnownEmulatorHost({
+          targets: h.targets,
+          osPlatform: h.host_platform,
+          nodeKind: h.targets[0]?.capabilities.node_kind,
+          hostName: h.host_name,
+        }) &&
+        !isEmulatorHostEnabled(
+          {
+            targets: h.targets,
+            osPlatform: h.host_platform,
+            nodeKind: h.targets[0]?.capabilities.node_kind,
+            hostName: h.host_name,
+          },
+          pluginSnap
+        )
+      ) {
+        continue;
+      }
       if (vmHost) {
         for (const tg of h.targets) {
           const devId = `${h.host_id}:${tg.id}`;
@@ -656,6 +682,25 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             }
           : n;
       const vmHost = isVmEntry(effectiveNode.targets, effectiveNode.node_kind);
+      if (
+        isKnownEmulatorHost({
+          targets: effectiveNode.targets,
+          osPlatform: effectiveNode.os_platform,
+          nodeKind: effectiveNode.node_kind,
+          hostName: effectiveNode.display_name,
+        }) &&
+        !isEmulatorHostEnabled(
+          {
+            targets: effectiveNode.targets,
+            osPlatform: effectiveNode.os_platform,
+            nodeKind: effectiveNode.node_kind,
+            hostName: effectiveNode.display_name,
+          },
+          pluginSnap
+        )
+      ) {
+        continue;
+      }
       if (vmHost && effectiveNode.targets.length > 0) {
         for (const tg of effectiveNode.targets) {
           const devId = `${effectiveNode.device_id}:${tg.id}`;
@@ -713,7 +758,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       lastSeenMs: item.kind === "cloud" ? item.lastSeenMs : undefined,
       title: item.displayTitle,
     }));
-  }, [hosts, cloudNodes, discoveredById, selfDeviceId, account?.device_id, deviceMetaMap]);
+  }, [hosts, cloudNodes, discoveredById, selfDeviceId, account?.device_id, deviceMetaMap, pluginSnap]);
 
   const filteredItems = useMemo(
     () =>
@@ -1441,7 +1486,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             </div>
 
             {/* Group 2: Virtual Devices (KuKuVM) */}
-            {vmDevices.length > 0 && (
+            {emulatorSupportEnabled && vmDevices.length > 0 && (
               <div className="kr-pro-sec">
                 <div className="kr-pro-sec-header">
                   <Button variant="ghost"

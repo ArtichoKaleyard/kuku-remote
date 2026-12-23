@@ -4285,8 +4285,8 @@
       "fieldRefreshSec": "Thumbnail refresh interval (sec)"
     },
     "fileTools": {
-      "title": "File & App Tools",
-      "desc": "Chunked file transfers, APK installation, and host directory scope.",
+      "title": "파일 전송 도구",
+      "desc": "분할 파일 전송, 클립보드 파일 및 호스트 디렉터리 범위 제어.",
       "keywords": "file transfer upload download apk app clipboard",
       "fieldAutoOpenDir": "Open destination folder after receiving a file"
     },
@@ -4346,6 +4346,23 @@
       "advancedPanelsTitle": "Advanced Host & Network Panels",
       "advancedPanelsDesc": "Enabling Expert Tuning unlocks full host shield, TOTP, codec ceiling, and custom network profile cards inside Settings.",
       "openAdvancedBtn": "Open Advanced Settings"
+    },
+    "vmKukuvm": {
+      "title": "KuKuVM 및 에뮬레이터 지원",
+      "desc": "확장 가능한 EmulatorProvider 규약으로 KuKuVM 인스턴스 시작·중지·복제·그룹화를 관리합니다.",
+      "keywords": "kukuvm vm emulator android qemu mumu ldplayer avd",
+      "fieldAutoExpand": "VM 호스트 그룹 자동 펼치기",
+      "fieldShowStopped": "중지된 에뮬레이터 인스턴스 표시",
+      "engineSummary": "등록된 에뮬레이터 공급자",
+      "detectedHosts": "에뮬레이터 호스트 {count}대 감지됨",
+      "extensibleHint": "향후 MuMu, LDPlayer, BlueStacks, Android AVD, Waydroid 플러그인도 동일한 EmulatorProvider 인터페이스를 공유합니다."
+    },
+    "appLauncher": {
+      "title": "앱 런처 및 아이콘",
+      "desc": "원격 Android 기기의 앱을 탐색·실행하고 바로가기 및 빠른 APK 설치를 제공합니다.",
+      "keywords": "앱 런처 아이콘 바로가기 android apk",
+      "fieldAutoLoad": "연결 시 앱 목록 자동 불러오기",
+      "fieldShowSystem": "시스템 앱 표시"
     }
   }
 }

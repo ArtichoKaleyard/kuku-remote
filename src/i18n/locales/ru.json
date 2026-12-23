@@ -4285,8 +4285,8 @@
       "fieldRefreshSec": "Thumbnail refresh interval (sec)"
     },
     "fileTools": {
-      "title": "File & App Tools",
-      "desc": "Chunked file transfers, APK installation, and host directory scope.",
+      "title": "Инструменты передачи файлов",
+      "desc": "Фрагментированная передача файлов, буфер обмена файлами и область каталогов.",
       "keywords": "file transfer upload download apk app clipboard",
       "fieldAutoOpenDir": "Open destination folder after receiving a file"
     },
@@ -4346,6 +4346,23 @@
       "advancedPanelsTitle": "Advanced Host & Network Panels",
       "advancedPanelsDesc": "Enabling Expert Tuning unlocks full host shield, TOTP, codec ceiling, and custom network profile cards inside Settings.",
       "openAdvancedBtn": "Open Advanced Settings"
+    },
+    "vmKukuvm": {
+      "title": "Поддержка KuKuVM и эмуляторов",
+      "desc": "Управление экземплярами KuKuVM (запуск/остановка/клонирование/группы) через расширяемый интерфейс EmulatorProvider.",
+      "keywords": "kukuvm vm эмулятор android qemu mumu ldplayer avd",
+      "fieldAutoExpand": "Автоматически раскрывать группы ВМ",
+      "fieldShowStopped": "Показывать остановленные экземпляры",
+      "engineSummary": "Зарегистрированные провайдеры эмуляторов",
+      "detectedHosts": "Обнаружено хостов эмулятора: {count}",
+      "extensibleHint": "Будущие плагины для MuMu, LDPlayer, BlueStacks, Android AVD и Waydroid используют тот же контракт EmulatorProvider."
+    },
+    "appLauncher": {
+      "title": "Запуск приложений и значки",
+      "desc": "Просмотр и запуск приложений на удалённых Android-устройствах, ярлыки и быстрая установка APK.",
+      "keywords": "приложения запуск значки ярлык android apk",
+      "fieldAutoLoad": "Загружать список приложений при подключении",
+      "fieldShowSystem": "Показывать системные приложения"
     }
   }
 }

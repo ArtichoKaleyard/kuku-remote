@@ -4285,8 +4285,8 @@
       "fieldRefreshSec": "Thumbnail refresh interval (sec)"
     },
     "fileTools": {
-      "title": "File & App Tools",
-      "desc": "Chunked file transfers, APK installation, and host directory scope.",
+      "title": "Dateiübertragungs-Tools",
+      "desc": "Stückweise Dateiübertragung, Zwischenablage-Dateien und Host-Verzeichnisbereich.",
       "keywords": "file transfer upload download apk app clipboard",
       "fieldAutoOpenDir": "Open destination folder after receiving a file"
     },
@@ -4346,6 +4346,23 @@
       "advancedPanelsTitle": "Advanced Host & Network Panels",
       "advancedPanelsDesc": "Enabling Expert Tuning unlocks full host shield, TOTP, codec ceiling, and custom network profile cards inside Settings.",
       "openAdvancedBtn": "Open Advanced Settings"
+    },
+    "vmKukuvm": {
+      "title": "KuKuVM- & Emulator-Unterstützung",
+      "desc": "KuKuVM-Instanzen (Start/Stopp/Klon/Gruppen) über die erweiterbare EmulatorProvider-Schnittstelle verwalten.",
+      "keywords": "kukuvm vm emulator android qemu mumu ldplayer avd",
+      "fieldAutoExpand": "VM-Hostgruppen automatisch erweitern",
+      "fieldShowStopped": "Gestoppte Emulator-Instanzen anzeigen",
+      "engineSummary": "Registrierte Emulator-Anbieter",
+      "detectedHosts": "{count} Emulator-Host(s) erkannt",
+      "extensibleHint": "Künftige Plugins für MuMu, LDPlayer, BlueStacks, Android AVD und Waydroid nutzen denselben EmulatorProvider-Vertrag."
+    },
+    "appLauncher": {
+      "title": "App-Starter & Symbole",
+      "desc": "Apps auf entfernten Android-Geräten anzeigen, starten und Verknüpfungen anlegen.",
+      "keywords": "apps starter symbol verknüpfung android apk",
+      "fieldAutoLoad": "App-Liste beim Verbinden automatisch laden",
+      "fieldShowSystem": "System-Apps anzeigen"
     }
   }
 }

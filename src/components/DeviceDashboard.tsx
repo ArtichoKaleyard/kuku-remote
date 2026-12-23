@@ -71,7 +71,12 @@ import {
   type WakeOnLanInlineFeedback,
 } from "./BentoDeviceWorkbench";
 import { PowerWebhookModal } from "./PowerWebhookModal";
-import { usePluginEnabled } from "../plugins/pluginRegistry";
+import { usePluginEnabled, usePluginsSnapshot } from "../plugins/pluginRegistry";
+import {
+  isEmulatorHostEnabled,
+  isKnownEmulatorHost,
+  useEmulatorSupportEnabled,
+} from "../plugins/emulatorProviders";
 import {
   DEVICE_POWER_WEBHOOK_EVENT,
   hasActiveDevicePowerWebhook,
@@ -404,6 +409,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   const effectiveCloudEnabled = CLOUD_COMPILED_IN && (cloudEnabled ?? true);
   const powerControlEnabled = usePluginEnabled("kuku.power-control");
   const terminalEnabled = usePluginEnabled("kuku.terminal");
+  const pluginSnap = usePluginsSnapshot();
+  const emulatorSupportEnabled = useEmulatorSupportEnabled();
 
   type MobileDeviceSheetTarget =
     | { kind: "connected"; host: ConnectedHostView; target: RemoteTargetSummary; isDesktop: boolean }
@@ -767,7 +774,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     return "phone";
   };
 
-  const allHostEntries: UnifiedHostGroup[] = [
+  const allHostEntries: UnifiedHostGroup[] = ([
     ...liveHosts.map((host) => ({
       kind: "connected" as const,
       host,
@@ -793,7 +800,26 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
         node,
         bucket: classifyBucket(node.targets, node.os_platform, node.node_kind, isNodeWolConfigured(node)),
       })),
-  ];
+  ] as UnifiedHostGroup[]).filter((entry) => {
+    const matchInput =
+      entry.kind === "connected"
+        ? {
+            targets: entry.host.targets,
+            osPlatform: entry.host.host_platform,
+            nodeKind: entry.host.targets[0]?.capabilities.node_kind,
+            hostName: entry.host.host_name,
+          }
+        : {
+            targets: entry.node.targets,
+            osPlatform: entry.node.os_platform,
+            nodeKind: entry.node.node_kind,
+            hostName: entry.node.display_name,
+          };
+    if (isKnownEmulatorHost(matchInput)) {
+      return isEmulatorHostEnabled(matchInput, pluginSnap);
+    }
+    return true;
+  });
 
   const vmHostEntries = allHostEntries.filter((e) => e.bucket === "vm");
   const desktopHostEntries = allHostEntries.filter((e) => e.bucket === "desktop");
@@ -907,7 +933,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   }, [allHostEntries, unconnectedDiscovered, unconnectedBookmarks]);
 
   const showVmSection =
-    effectiveFilter === "all" || effectiveFilter === "vm" || isCustomGroupFilter;
+    emulatorSupportEnabled &&
+    (effectiveFilter === "all" || effectiveFilter === "vm" || isCustomGroupFilter);
   const showDesktopSection =
     effectiveFilter === "all" || effectiveFilter === "desktop" || isCustomGroupFilter;
   const showPhoneSection =
@@ -976,7 +1003,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
       id: group.id, name: group.name,
       count: assignableDevices.filter(device => isDeviceInGroup(device.id, group.id)).length,
     })),
-    { id: "vm", name: t("mobile.filterVm"), count: vmHostEntries.length },
+    ...(emulatorSupportEnabled
+      ? [{ id: "vm", name: t("mobile.filterVm"), count: vmHostEntries.length }]
+      : []),
     { id: "desktop", name: t("mobile.filterDesktop"), count: totalDesktops },
     { id: "phone", name: t("mobile.filterPhone"), count: totalPhones },
     { id: "history", name: t("mobile.filterHistory"), count: unconnectedDiscovered.length + unconnectedBookmarks.length },
@@ -1121,6 +1150,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             );
           })}
 
+          {emulatorSupportEnabled && (
           <Button variant="ghost" size="sm"
             className={`kr-filter-btn ${effectiveFilter === "vm" ? "active" : ""}`}
             onClick={() => setDeviceFilter("vm")}
@@ -1130,6 +1160,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
               {t("mobile.filterVmSub", { hosts: vmHostEntries.length, vms: totalVms })}
             </span>
           </Button>
+          )}
 
           <Button variant="ghost" size="sm"
             className={`kr-filter-btn ${effectiveFilter === "desktop" ? "active" : ""}`}

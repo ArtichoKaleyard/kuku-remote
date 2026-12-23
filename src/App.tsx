@@ -217,6 +217,10 @@ import {
   usePluginEnabled,
   type NativePluginHostSnapshotLike,
 } from "./plugins/pluginRegistry";
+import {
+  isKnownEmulatorHost,
+  useEmulatorSupportEnabled,
+} from "./plugins/emulatorProviders";
 import type { LegacyMigrationSignals, OfficialPluginId } from "./plugins/pluginTypes";
 
 const LazyScreenWallGridView = lazy(() =>
@@ -1172,6 +1176,8 @@ export default function App() {
   const portMappingPluginEnabled = usePluginEnabled("kuku.port-mapping");
   const terminalPluginEnabled = usePluginEnabled("kuku.terminal");
   const fileToolsPluginEnabled = usePluginEnabled("kuku.file-tools");
+  const appLauncherPluginEnabled = usePluginEnabled("kuku.app-launcher");
+  const emulatorSupportEnabled = useEmulatorSupportEnabled();
   const [settingsMenuRequest, setSettingsMenuRequest] = useState<{
     // No explicit target means General on desktop, the Profile hub on mobile.
     section?: SettingsMenuSection;
@@ -1188,6 +1194,16 @@ export default function App() {
   const [assistTargetInput, setAssistTargetInput] = useState("");
   const [assistCodeInput, setAssistCodeInput] = useState("");
   const [deviceFilter, setDeviceFilter] = useState<DeviceFilterKind>("all");
+  useEffect(() => {
+    if (activeSection === "apps" && !appLauncherPluginEnabled) {
+      setActiveSection("devices");
+    }
+  }, [activeSection, appLauncherPluginEnabled]);
+  useEffect(() => {
+    if (deviceFilter === "vm" && !emulatorSupportEnabled) {
+      setDeviceFilter("all");
+    }
+  }, [deviceFilter, emulatorSupportEnabled]);
   const [searchQuery, setSearchQuery] = useState("");
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [addDeviceModalOpen, setAddDeviceModalOpen] = useState(false);
@@ -1890,6 +1906,7 @@ export default function App() {
   const inFlightConnectKeyRef = useRef<string | null>(null);
   const stageRevealTimerRef = useRef<number | null>(null);
   const settingsBackHandlerRef = useRef<(() => boolean) | null>(null);
+  const pluginsBackHandlerRef = useRef<(() => boolean) | null>(null);
   const settingsResetRootRef = useRef<(() => void) | null>(null);
   const [scanning, setScanning] = useState(false);
   const [connecting, setConnecting] = useState(false);
@@ -3412,6 +3429,13 @@ export default function App() {
       return "handled";
     }
     if (activeSection === "settings" && settingsBackHandlerRef.current?.()) {
+      return "handled";
+    }
+    if (activeSection === "plugins") {
+      if (pluginsBackHandlerRef.current?.()) {
+        return "handled";
+      }
+      openSettings();
       return "handled";
     }
     if (activeSection === "devices" && dashboardBackHandlerRef.current?.()) {
@@ -23519,6 +23543,7 @@ export default function App() {
         t={t}
       />
 
+      {emulatorSupportEnabled && (
       <VmSwitchGuardModal
         prompt={vmSwitchPrompt}
         onStopOthersAndStart={() => {
@@ -23544,6 +23569,7 @@ export default function App() {
         onCancel={() => setVmSwitchPrompt(null)}
         t={t}
       />
+      )}
 
       {!isMobileUi && mcpControlStates.length > 0 && (() => {
         const hasGlobalPaused = mcpControlStates.some(
@@ -24021,6 +24047,23 @@ export default function App() {
       ),
       hasVirtualDisplayActive: Boolean(agentHostStatus?.headless_virtual_display),
       hasHybridGfxActive: Boolean(hybridGfxEnabled),
+      hasKuKuVmHosts:
+        hosts.some((h) =>
+          isKnownEmulatorHost({
+            targets: h.targets,
+            osPlatform: h.host_platform,
+            nodeKind: h.targets[0]?.capabilities.node_kind,
+            hostName: h.host_name,
+          })
+        ) ||
+        cloudNodes.some((n) =>
+          isKnownEmulatorHost({
+            targets: n.targets,
+            osPlatform: n.os_platform,
+            nodeKind: n.node_kind,
+            hostName: n.display_name,
+          })
+        ),
     };
   }, [
     portMappingRules.length,
@@ -24032,6 +24075,8 @@ export default function App() {
     clipboardFileSyncEnabled,
     hybridGfxEnabled,
     diskMigrationIds,
+    hosts,
+    cloudNodes,
   ]);
 
   const handleOpenPluginWorkspace = useCallback(
@@ -24042,6 +24087,9 @@ export default function App() {
           break;
         case "kuku.file-tools":
           setActiveSection("transfer");
+          break;
+        case "kuku.app-launcher":
+          setActiveSection("apps");
           break;
         case "kuku.terminal":
           setActiveSection("terminal");
@@ -24071,6 +24119,9 @@ export default function App() {
           t={t}
           isWebRuntime={isWebControllerRuntime()}
           isNativeMobilePlatform={isNativeMobilePlatform()}
+          isMobile={isMobileUi}
+          onBackMobile={() => openSettings()}
+          backHandlerRef={pluginsBackHandlerRef}
           migrationSignals={pluginMigrationSignals}
           cloudApiBase={account?.cloud_url ?? ""}
           onShowToast={showToast}
@@ -24119,7 +24170,9 @@ export default function App() {
   );
 
   const renderTransferTools = () => (
-    <PluginSlotErrorBoundary pluginId="kuku.file-tools">
+    <PluginSlotErrorBoundary
+      pluginId={activeSection === "apps" ? "kuku.app-launcher" : "kuku.file-tools"}
+    >
       <Suspense
         fallback={
           <div className="p-6 text-xs text-muted-foreground">{t("plugins.loadingPanel")}</div>
@@ -24130,7 +24183,7 @@ export default function App() {
       mode={
         activeSection === "apps"
           ? "apps-only"
-          : isMobileClient()
+          : !appLauncherPluginEnabled || isMobileClient()
           ? "files-only"
           : "all"
       }
@@ -24779,7 +24832,8 @@ export default function App() {
           transferSubView={
             activeSection === "wall"
               ? renderScreenWallView()
-              : activeSection === "transfer" || activeSection === "apps"
+              : (activeSection === "transfer" && fileToolsPluginEnabled) ||
+                (activeSection === "apps" && appLauncherPluginEnabled)
               ? renderTransferTools()
               : activeSection === "plugins"
               ? renderPluginCenterView()
@@ -25068,7 +25122,7 @@ export default function App() {
       {/* Main Content Column */}
       <div className="kr-main-col">
         {/* Clean Safe-Area Mobile Header (hidden on native two-level Me tab so Me hub & subbar own top safe-area) */}
-        {activeSection !== "settings" && (
+        {activeSection !== "settings" && activeSection !== "plugins" && (
         <header className="kr-mobile-header ku-mobile-header" data-tauri-drag-region={macOverlay || undefined}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: "1 1 auto", overflow: "hidden" }}>
             <span aria-label={t("app.brand")} role="img" style={{ flexShrink: 0, display: "inline-flex" }}><KuKuBotLogo size={24} /></span>
@@ -25388,7 +25442,9 @@ export default function App() {
 
         {activeSection === "assist" && renderMobileAssistView()}
 
-        {(activeSection === "transfer" || activeSection === "apps") && renderTransferTools()}
+        {((activeSection === "transfer" && fileToolsPluginEnabled) ||
+          (activeSection === "apps" && appLauncherPluginEnabled)) &&
+          renderTransferTools()}
 
         {activeSection === "plugins" && renderPluginCenterView()}
 
@@ -25487,6 +25543,7 @@ export default function App() {
             <MonitorIcon size={19} />
             <span>{t("mobile.tabDevices")}</span>
           </Button>
+          {appLauncherPluginEnabled && (
           <Button variant="ghost" size="sm"
             type="button"
             data-page="apps"
@@ -25510,6 +25567,7 @@ export default function App() {
               />
             )}
           </Button>
+          )}
           <Button variant="ghost" size="sm"
             type="button"
             data-page="assist"
@@ -25537,8 +25595,8 @@ export default function App() {
           <Button variant="ghost" size="sm"
             type="button"
             data-page="settings"
-            aria-current={activeSection === "settings" ? "page" : undefined}
-            className={`kr-mobile-tab-btn ${activeSection === "settings" ? "active" : ""}`}
+            aria-current={activeSection === "settings" || activeSection === "plugins" ? "page" : undefined}
+            className={`kr-mobile-tab-btn ${activeSection === "settings" || activeSection === "plugins" ? "active" : ""}`}
             onClick={() => {
               if (activeSection === "settings") {
                 settingsResetRootRef.current?.();

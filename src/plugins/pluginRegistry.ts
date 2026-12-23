@@ -210,6 +210,7 @@ export function detectLegacyPluginMigrations(
   pushIfNeeded("kuku.file-tools", signals.hasClipboardFileSyncOrFsScope);
   pushIfNeeded("kuku.virtual-display", signals.hasVirtualDisplayActive);
   pushIfNeeded("kuku.labs-gfx", signals.hasHybridGfxActive);
+  pushIfNeeded("kuku.vm-kukuvm", signals.hasKuKuVmHosts);
   pushIfNeeded(
     "kuku.expert-tuning",
     Boolean(signals.hasCustomShortcutsOrBossKey || signals.hasHostTotpOrExpertPrefs)

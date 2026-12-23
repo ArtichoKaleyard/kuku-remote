@@ -4284,8 +4284,8 @@
       "fieldRefreshSec": "Thumbnail refresh interval (sec)"
     },
     "fileTools": {
-      "title": "File & App Tools",
-      "desc": "Chunked file transfers, APK installation, and host directory scope.",
+      "title": "File Transfer Tools",
+      "desc": "Chunked file transfers, clipboard files, and host directory scope.",
       "keywords": "file transfer upload download apk app clipboard",
       "fieldAutoOpenDir": "Open destination folder after receiving a file"
     },
@@ -4345,6 +4345,23 @@
       "advancedPanelsTitle": "Advanced Host & Network Panels",
       "advancedPanelsDesc": "Enabling Expert Tuning unlocks full host shield, TOTP, codec ceiling, and custom network profile cards inside Settings.",
       "openAdvancedBtn": "Open Advanced Settings"
+    },
+    "vmKukuvm": {
+      "title": "KuKuVM & Emulator Support",
+      "desc": "Manage KuKuVM instance start/stop/clone/grouping via the extensible EmulatorProvider contract for future emulators.",
+      "keywords": "kukuvm vm emulator android qemu mumu ldplayer bluestacks avd",
+      "fieldAutoExpand": "Auto-expand VM host groups",
+      "fieldShowStopped": "Show stopped emulator instances",
+      "engineSummary": "Registered Emulator Providers",
+      "detectedHosts": "{count} emulator host(s) detected",
+      "extensibleHint": "Future plugins for MuMu, LDPlayer, BlueStacks, Android AVD, and Waydroid share this EmulatorProvider contract and load independently on demand."
+    },
+    "appLauncher": {
+      "title": "App Launcher & Icons",
+      "desc": "Browse and launch apps on remote Android devices with shortcuts and quick APK install.",
+      "keywords": "apps launcher icon shortcut android apk start",
+      "fieldAutoLoad": "Auto-load app list when connecting",
+      "fieldShowSystem": "Show system apps"
     }
   }
 }
