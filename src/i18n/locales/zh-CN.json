@@ -4248,7 +4248,11 @@
     "reportDetailLabel": "详情说明",
     "reportSubmitBtn": "提交举报",
     "reportSubmittedToast": "举报已提交，感谢反馈。",
-    "reportFailedToast": "提交举报失败。"
+    "reportFailedToast": "提交举报失败。",
+    "devModeEnabledToast": "开发者模式已开启",
+    "devModeDisabledToast": "开发者模式已关闭",
+    "customInstalledTitle": "已安装的第三方插件",
+    "openSandboxBtn": "打开"
   },
   "pluginCatalog": {
     "terminal": {
@@ -4362,6 +4366,44 @@
       "keywords": "应用 启动器 图标 快捷方式 安卓 apk",
       "fieldAutoLoad": "连接设备后自动拉取应用列表",
       "fieldShowSystem": "显示系统内置应用"
+    },
+    "folderMapping": {
+      "title": "文件夹映射与同步",
+      "desc": "类似端口映射的跨端目录映射与按需差异同步，支持双向、推送、拉取与只读镜像模式。",
+      "keywords": "文件夹 目录 映射 同步 镜像",
+      "fieldDefaultDirection": "默认同步方向",
+      "fieldDefaultExcludes": "默认忽略规则",
+      "fieldReadonlyGuard": "保护远程只读镜像目录"
     }
+  },
+  "folderMapping": {
+    "entryBtn": "文件夹映射",
+    "openBtn": "打开文件夹映射",
+    "title": "文件夹映射",
+    "subtitle": "在本地与远程设备之间配置目录映射规则，预览差异并按需同步。",
+    "ruleCountBadge": "{count} 条规则",
+    "newRuleTitle": "新建映射规则",
+    "targetDeviceLabel": "目标设备",
+    "noConnectedDevice": "暂无已连接设备",
+    "ruleNameLabel": "规则名称",
+    "ruleNamePlaceholder": "例如：项目工作区",
+    "localPathLabel": "本地目录",
+    "remotePathLabel": "远程目录",
+    "browseBtn": "当前目录",
+    "directionLabel": "同步方向",
+    "dirBidirectional": "双向同步",
+    "dirPush": "本地 → 远程",
+    "dirPull": "远程 → 本地",
+    "dirReadonly": "只读镜像（仅拉取）",
+    "excludesLabel": "忽略规则（逗号分隔）",
+    "addRuleBtn": "添加规则",
+    "pathsRequired": "请填写本地和远程目录路径",
+    "ruleAddedToast": "已添加文件夹映射规则",
+    "emptyRules": "尚未配置文件夹映射规则",
+    "previewBtn": "预览差异",
+    "syncNowBtn": "立即同步",
+    "deleteBtn": "删除",
+    "previewSummary": "待上传 {upload} · 待下载 {download} · 跳过 {skipped} · 忽略 {excluded}",
+    "syncResultSummary": "同步完成：上传 {uploaded}，下载 {downloaded}，跳过 {skipped}，错误 {errors}"
   }
 }

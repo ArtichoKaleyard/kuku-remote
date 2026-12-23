@@ -9,7 +9,7 @@ import { copyTextSafe, remoteApi } from "../api/remote";
 import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import {
   BookOpen, Camera, ChevronRight, CircleHelp, Copy, Download, Ellipsis, Eye, EyeOff,
-  FolderOpen, History, Info, LayoutGrid, LoaderCircle, Lock, Monitor, MonitorOff,
+  FolderOpen, FolderSync, History, Info, LayoutGrid, LoaderCircle, Lock, Monitor, MonitorOff,
   MonitorUp, Network, PackagePlus, ShieldCheck, Pencil, Power, RefreshCw, RotateCcw,
   SquareTerminal, Star, Trash2, Unplug, Upload, Video, Webhook,
 } from "lucide-react";
@@ -555,6 +555,8 @@ export interface BentoDeviceHomeViewProps {
     options?: { autoConnectIfOnline?: boolean }
   ) => void;
   portMappingActiveCountByDevice?: Record<string, number>;
+  onOpenFolderMapping?: (deviceId?: string) => void;
+  folderMappingRuleCountByDevice?: Record<string, number>;
   onSetDeviceRemark: (deviceId: string, remark: string) => void;
   onToggleDeviceFavorite: (deviceId: string) => void;
   onOpenChangelogModal: () => void;
@@ -615,6 +617,8 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
     onOpenWirelessSecondDisplay,
     onOpenPortMapping,
     portMappingActiveCountByDevice,
+    onOpenFolderMapping,
+    folderMappingRuleCountByDevice,
     onSetDeviceRemark,
     onToggleDeviceFavorite,
     onOpenChangelogModal,
@@ -636,6 +640,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
 
   const portMappingEnabled = usePluginEnabled("kuku.port-mapping");
   const fileToolsEnabled = usePluginEnabled("kuku.file-tools");
+  const folderMappingEnabled = usePluginEnabled("kuku.folder-mapping");
   const appLauncherEnabled = usePluginEnabled("kuku.app-launcher");
   const emulatorSupportEnabled = useEmulatorSupportEnabled();
   const terminalEnabled = usePluginEnabled("kuku.terminal");
@@ -1633,6 +1638,13 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
             {morePorts > 0 && <Badge variant="secondary">{morePorts}</Badge>}
             <ChevronRight />
           </Button>}
+          {folderMappingEnabled && onOpenFolderMapping && <Button variant="ghost" onClick={() => onOpenFolderMapping(selectedItem.deviceId)}>
+            <FolderSync />{t("folderMapping.entryBtn")}
+            {(folderMappingRuleCountByDevice?.[selectedItem.deviceId] ?? 0) > 0 && (
+              <Badge variant="secondary">{folderMappingRuleCountByDevice?.[selectedItem.deviceId]}</Badge>
+            )}
+            <ChevronRight />
+          </Button>}
           {(fileToolsEnabled || appLauncherEnabled) && isAndroidOrVm && <Button variant="ghost" disabled={selectedItem.kind !== "connected" || apkInstalling} onClick={onInstallApkQuick}>
             <PackagePlus />{t("proHome.toolInstallApk")}<ChevronRight />
           </Button>}
@@ -2016,6 +2028,8 @@ export function WorkbenchDeviceManagerView({
     options?: { autoConnectIfOnline?: boolean }
   ) => void;
   portMappingActiveCountByDevice?: Record<string, number>;
+  onOpenFolderMapping?: (deviceId?: string) => void;
+  folderMappingRuleCountByDevice?: Record<string, number>;
   canDeleteDevice?: (item: WorkbenchDeviceItem) => boolean;
   onRequestDeleteDevice?: (item: WorkbenchDeviceItem) => void;
   onWakeDevice?: (item: WorkbenchDeviceItem) => void;

@@ -4248,7 +4248,11 @@
     "reportDetailLabel": "Details",
     "reportSubmitBtn": "Submit Report",
     "reportSubmittedToast": "Report submitted. Thank you.",
-    "reportFailedToast": "Failed to submit report."
+    "reportFailedToast": "Failed to submit report.",
+    "devModeEnabledToast": "Developer mode enabled",
+    "devModeDisabledToast": "Developer mode disabled",
+    "customInstalledTitle": "Installed Third-Party Plugins",
+    "openSandboxBtn": "Open"
   },
   "pluginCatalog": {
     "terminal": {
@@ -4362,6 +4366,44 @@
       "keywords": "apps launcher icon shortcut android apk start",
       "fieldAutoLoad": "Auto-load app list when connecting",
       "fieldShowSystem": "Show system apps"
+    },
+    "folderMapping": {
+      "title": "Folder Mapping & Sync",
+      "desc": "Cross-device folder mapping and on-demand diff sync with bidirectional, push, pull, and read-only mirror modes.",
+      "keywords": "folder mapping sync directory mirror",
+      "fieldDefaultDirection": "Default sync direction",
+      "fieldDefaultExcludes": "Default exclude patterns",
+      "fieldReadonlyGuard": "Protect read-only mirror targets"
     }
+  },
+  "folderMapping": {
+    "entryBtn": "Folder Mapping",
+    "openBtn": "Open Folder Mapping",
+    "title": "Folder Mapping",
+    "subtitle": "Map local and remote directories, preview diffs, and sync on demand.",
+    "ruleCountBadge": "{count} rule(s)",
+    "newRuleTitle": "New Mapping Rule",
+    "targetDeviceLabel": "Target Device",
+    "noConnectedDevice": "No connected devices",
+    "ruleNameLabel": "Rule Name",
+    "ruleNamePlaceholder": "e.g. Project Workspace",
+    "localPathLabel": "Local Directory",
+    "remotePathLabel": "Remote Directory",
+    "browseBtn": "Current",
+    "directionLabel": "Sync Direction",
+    "dirBidirectional": "Bidirectional",
+    "dirPush": "Local -> Remote",
+    "dirPull": "Remote -> Local",
+    "dirReadonly": "Read-only Mirror (pull only)",
+    "excludesLabel": "Exclude patterns (comma-separated)",
+    "addRuleBtn": "Add Rule",
+    "pathsRequired": "Please enter both local and remote paths",
+    "ruleAddedToast": "Folder mapping rule added",
+    "emptyRules": "No folder mapping rules configured yet",
+    "previewBtn": "Preview Diff",
+    "syncNowBtn": "Sync Now",
+    "deleteBtn": "Delete",
+    "previewSummary": "Upload {upload} · Download {download} · Skip {skipped} · Excluded {excluded}",
+    "syncResultSummary": "Sync complete: uploaded {uploaded}, downloaded {downloaded}, skipped {skipped}, errors {errors}"
   }
 }

@@ -4249,7 +4249,11 @@
     "reportDetailLabel": "Details",
     "reportSubmitBtn": "Submit Report",
     "reportSubmittedToast": "Report submitted. Thank you.",
-    "reportFailedToast": "Failed to submit report."
+    "reportFailedToast": "Failed to submit report.",
+    "devModeEnabledToast": "Mode développeur activé",
+    "devModeDisabledToast": "Mode développeur désactivé",
+    "customInstalledTitle": "Plugins tiers installés",
+    "openSandboxBtn": "Ouvrir"
   },
   "pluginCatalog": {
     "terminal": {
@@ -4363,6 +4367,44 @@
       "keywords": "apps lanceur icône raccourci android apk",
       "fieldAutoLoad": "Charger automatiquement la liste à la connexion",
       "fieldShowSystem": "Afficher les applications système"
+    },
+    "folderMapping": {
+      "title": "Mappage de dossiers & sync",
+      "desc": "Mappage de répertoires entre appareils avec modes bidirectionnel, envoi, récupération et miroir lecture seule.",
+      "keywords": "folder mapping sync directory mirror",
+      "fieldDefaultDirection": "Sens de sync par défaut",
+      "fieldDefaultExcludes": "Exclusions par défaut",
+      "fieldReadonlyGuard": "Protéger les miroirs lecture seule"
     }
+  },
+  "folderMapping": {
+    "entryBtn": "Mappage dossiers",
+    "openBtn": "Ouvrir le mappage",
+    "title": "Mappage de dossiers",
+    "subtitle": "Associez des dossiers locaux et distants, prévisualisez les écarts et synchronisez à la demande.",
+    "ruleCountBadge": "{count} règle(s)",
+    "newRuleTitle": "Nouvelle règle",
+    "targetDeviceLabel": "Appareil cible",
+    "noConnectedDevice": "Aucun appareil connecté",
+    "ruleNameLabel": "Nom de la règle",
+    "ruleNamePlaceholder": "ex. Projet",
+    "localPathLabel": "Dossier local",
+    "remotePathLabel": "Dossier distant",
+    "browseBtn": "Actuel",
+    "directionLabel": "Sens de sync",
+    "dirBidirectional": "Bidirectionnel",
+    "dirPush": "Local → Distant",
+    "dirPull": "Distant → Local",
+    "dirReadonly": "Miroir lecture seule",
+    "excludesLabel": "Exclusions (séparées par virgules)",
+    "addRuleBtn": "Ajouter",
+    "pathsRequired": "Veuillez saisir les chemins local et distant",
+    "ruleAddedToast": "Règle ajoutée",
+    "emptyRules": "Aucune règle configurée",
+    "previewBtn": "Aperçu",
+    "syncNowBtn": "Synchroniser",
+    "deleteBtn": "Supprimer",
+    "previewSummary": "Envoi {upload} · Réception {download} · Ignorés {skipped} · Exclus {excluded}",
+    "syncResultSummary": "Terminé : {uploaded} envoyés, {downloaded} reçus, {skipped} ignorés, {errors} erreurs"
   }
 }

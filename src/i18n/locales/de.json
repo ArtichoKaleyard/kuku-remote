@@ -4249,7 +4249,11 @@
     "reportDetailLabel": "Details",
     "reportSubmitBtn": "Submit Report",
     "reportSubmittedToast": "Report submitted. Thank you.",
-    "reportFailedToast": "Failed to submit report."
+    "reportFailedToast": "Failed to submit report.",
+    "devModeEnabledToast": "Entwicklermodus aktiviert",
+    "devModeDisabledToast": "Entwicklermodus deaktiviert",
+    "customInstalledTitle": "Installierte Drittanbieter-Plugins",
+    "openSandboxBtn": "Öffnen"
   },
   "pluginCatalog": {
     "terminal": {
@@ -4363,6 +4367,44 @@
       "keywords": "apps starter symbol verknüpfung android apk",
       "fieldAutoLoad": "App-Liste beim Verbinden automatisch laden",
       "fieldShowSystem": "System-Apps anzeigen"
+    },
+    "folderMapping": {
+      "title": "Ordnerzuordnung & Sync",
+      "desc": "Geräteübergreifende Ordnerzuordnung mit bidirektionaler, Push-, Pull- und schreibgeschützter Spiegelung.",
+      "keywords": "folder mapping sync directory mirror",
+      "fieldDefaultDirection": "Standard-Sync-Richtung",
+      "fieldDefaultExcludes": "Standard-Ausschlussmuster",
+      "fieldReadonlyGuard": "Schreibgeschützte Spiegel schützen"
     }
+  },
+  "folderMapping": {
+    "entryBtn": "Ordnerzuordnung",
+    "openBtn": "Ordnerzuordnung öffnen",
+    "title": "Ordnerzuordnung",
+    "subtitle": "Lokale und entfernte Ordner zuordnen, Änderungen prüfen und bei Bedarf synchronisieren.",
+    "ruleCountBadge": "{count} Regel(n)",
+    "newRuleTitle": "Neue Zuordnungsregel",
+    "targetDeviceLabel": "Zielgerät",
+    "noConnectedDevice": "Keine verbundenen Geräte",
+    "ruleNameLabel": "Regelname",
+    "ruleNamePlaceholder": "z. B. Projektordner",
+    "localPathLabel": "Lokaler Pfad",
+    "remotePathLabel": "Entfernter Pfad",
+    "browseBtn": "Aktuell",
+    "directionLabel": "Sync-Richtung",
+    "dirBidirectional": "Bidirektional",
+    "dirPush": "Lokal → Entfernt",
+    "dirPull": "Entfernt → Lokal",
+    "dirReadonly": "Nur-Lese-Spiegel",
+    "excludesLabel": "Ausschlüsse (kommagetrennt)",
+    "addRuleBtn": "Regel hinzufügen",
+    "pathsRequired": "Bitte lokalen und entfernten Pfad angeben",
+    "ruleAddedToast": "Ordnerzuordnungsregel hinzugefügt",
+    "emptyRules": "Noch keine Regeln eingerichtet",
+    "previewBtn": "Diff prüfen",
+    "syncNowBtn": "Jetzt synchronisieren",
+    "deleteBtn": "Löschen",
+    "previewSummary": "Upload {upload} · Download {download} · Überspr. {skipped} · Ausgeschl. {excluded}",
+    "syncResultSummary": "Sync fertig: {uploaded} hochgeladen, {downloaded} heruntergeladen, {skipped} überspr., {errors} Fehler"
   }
 }

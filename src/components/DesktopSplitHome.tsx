@@ -234,6 +234,8 @@ export interface DesktopSplitHomeProps {
   ) => void;
   portMappingActiveCountByDevice?: Record<string, number>;
   portMappingTotalActiveCount?: number;
+  onOpenFolderMapping?: (deviceId?: string) => void;
+  folderMappingRuleCountByDevice?: Record<string, number>;
   sshFallbackByDevice?: Record<string, DeviceSshFallbackSummary>;
   onOpenSshFallbackConfig?: (device: {
     deviceId: string;
@@ -378,6 +380,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     onOpenPortMapping,
     portMappingActiveCountByDevice,
     portMappingTotalActiveCount = 0,
+    onOpenFolderMapping,
+    folderMappingRuleCountByDevice,
     sshFallbackByDevice,
     onOpenSshFallbackConfig,
     onOpenSshFallbackTerminal,
@@ -2187,6 +2191,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       onOpenWirelessSecondDisplay={onOpenWirelessSecondDisplay}
                       onOpenPortMapping={onOpenPortMapping}
                       portMappingActiveCountByDevice={portMappingActiveCountByDevice}
+                      onOpenFolderMapping={onOpenFolderMapping}
+                      folderMappingRuleCountByDevice={folderMappingRuleCountByDevice}
                       onSetDeviceRemark={onSetDeviceRemark}
                       onToggleDeviceFavorite={onToggleDeviceFavorite}
                       onOpenChangelogModal={() => {

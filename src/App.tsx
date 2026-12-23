@@ -221,6 +221,11 @@ import {
   isKnownEmulatorHost,
   useEmulatorSupportEnabled,
 } from "./plugins/emulatorProviders";
+import {
+  loadFolderMappingRules,
+  saveFolderMappingRules,
+  type FolderMappingRule,
+} from "./plugins/folderMappingEngine";
 import type { LegacyMigrationSignals, OfficialPluginId } from "./plugins/pluginTypes";
 
 const LazyScreenWallGridView = lazy(() =>
@@ -234,6 +239,9 @@ const LazyRemoteTerminalView = lazy(() =>
 );
 const LazyPortMappingPanel = lazy(() =>
   import("./components/PortMappingPanel").then((m) => ({ default: m.PortMappingPanel }))
+);
+const LazyFolderMappingPanel = lazy(() =>
+  import("./components/FolderMappingPanel").then((m) => ({ default: m.FolderMappingPanel }))
 );
 const LazyWirelessSecondDisplayModal = lazy(() =>
   import("./components/WirelessSecondDisplayModal").then((m) => ({
@@ -941,6 +949,11 @@ export default function App() {
   const [portMappingDeviceId, setPortMappingDeviceId] = useState<string>("");
   const [portMappingPrefill, setPortMappingPrefill] =
     useState<PortMappingPrefillRequest | null>(null);
+  const [folderMappingModalOpen, setFolderMappingModalOpen] = useState<boolean>(false);
+  const [folderMappingDeviceId, setFolderMappingDeviceId] = useState<string>("");
+  const [folderMappingRules, setFolderMappingRules] = useState<FolderMappingRule[]>(() =>
+    loadFolderMappingRules()
+  );
   const [sshFallbackByDevice, setSshFallbackByDevice] = useState<
     Record<string, DeviceSshFallbackSummary>
   >({});
@@ -1176,6 +1189,7 @@ export default function App() {
   const portMappingPluginEnabled = usePluginEnabled("kuku.port-mapping");
   const terminalPluginEnabled = usePluginEnabled("kuku.terminal");
   const fileToolsPluginEnabled = usePluginEnabled("kuku.file-tools");
+  const folderMappingPluginEnabled = usePluginEnabled("kuku.folder-mapping");
   const appLauncherPluginEnabled = usePluginEnabled("kuku.app-launcher");
   const emulatorSupportEnabled = useEmulatorSupportEnabled();
   const [settingsMenuRequest, setSettingsMenuRequest] = useState<{
@@ -1186,9 +1200,15 @@ export default function App() {
   const prevNonSettingsSectionRef = useRef<
     "devices" | "wall" | "stage" | "apps" | "transfer" | "plugins" | "terminal" | "assist"
   >("devices");
+  const prevNonPluginSectionRef = useRef<
+    "devices" | "wall" | "stage" | "apps" | "transfer" | "settings" | "terminal" | "assist"
+  >("devices");
   useEffect(() => {
     if (activeSection !== "settings") {
       prevNonSettingsSectionRef.current = activeSection;
+    }
+    if (activeSection !== "plugins") {
+      prevNonPluginSectionRef.current = activeSection;
     }
   }, [activeSection]);
   const [assistTargetInput, setAssistTargetInput] = useState("");
@@ -3381,6 +3401,10 @@ export default function App() {
     if (portMappingModalOpen) {
       setPortMappingModalOpen(false);
       setPortMappingPrefill(null);
+      return "handled";
+    }
+    if (folderMappingModalOpen) {
+      setFolderMappingModalOpen(false);
       return "handled";
     }
     if (wirelessSecondDisplayOpen) {
@@ -18896,6 +18920,28 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [portMappingModalOpen, refreshPortMappingState]);
 
+  const folderMappingRuleCountByDevice = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const r of folderMappingRules) {
+      if (r.enabled) {
+        counts[r.deviceId] = (counts[r.deviceId] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [folderMappingRules]);
+
+  const handleOpenFolderMapping = useCallback((deviceId?: string) => {
+    if (deviceId) {
+      setFolderMappingDeviceId(deviceId);
+    }
+    setFolderMappingModalOpen(true);
+  }, []);
+
+  const handleFolderMappingRulesChanged = useCallback((next: FolderMappingRule[]) => {
+    setFolderMappingRules(next);
+    saveFolderMappingRules(next);
+  }, []);
+
   const { portMappingActiveCountByDevice, portMappingTotalActiveCount } = useMemo(() => {
     const counts: Record<string, number> = {};
     let total = 0;
@@ -22993,6 +23039,23 @@ export default function App() {
         }}
       />
 
+      {folderMappingPluginEnabled && folderMappingModalOpen && (
+        <PluginSlotErrorBoundary pluginId="kuku.folder-mapping">
+          <Suspense fallback={null}>
+            <LazyFolderMappingPanel
+              open={folderMappingModalOpen}
+              t={t}
+              hosts={hosts}
+              selectedDeviceId={folderMappingDeviceId}
+              rules={folderMappingRules}
+              onRulesChanged={handleFolderMappingRulesChanged}
+              onClose={() => setFolderMappingModalOpen(false)}
+              onShowToast={showToast}
+            />
+          </Suspense>
+        </PluginSlotErrorBoundary>
+      )}
+
       {portMappingModalOpen && (
         <PluginSlotErrorBoundary pluginId="kuku.port-mapping">
           <Suspense fallback={null}>
@@ -24097,6 +24160,9 @@ export default function App() {
         case "kuku.port-mapping":
           setPortMappingModalOpen(true);
           break;
+        case "kuku.folder-mapping":
+          setFolderMappingModalOpen(true);
+          break;
         case "kuku.virtual-display":
           handleOpenWirelessSecondDisplay();
           break;
@@ -24120,6 +24186,7 @@ export default function App() {
           isWebRuntime={isWebControllerRuntime()}
           isNativeMobilePlatform={isNativeMobilePlatform()}
           isMobile={isMobileUi}
+          onBack={() => setActiveSection(prevNonPluginSectionRef.current || "devices")}
           onBackMobile={() => openSettings()}
           backHandlerRef={pluginsBackHandlerRef}
           migrationSignals={pluginMigrationSignals}
@@ -24140,6 +24207,8 @@ export default function App() {
               void remoteApi.getDesktopPermissions().then(setDesktopPermissions).catch(() => {});
             },
             onShowToast: showToast,
+            onOpenFolderMapping: () => handleOpenFolderMapping(),
+            folderMappingRuleCount: folderMappingRules.length,
             onUpdateTerminalAndMcpOptions: (opts: {
               allowRemoteTerminal?: boolean;
               allowGuestPowerControl?: boolean;
@@ -25057,6 +25126,14 @@ export default function App() {
             portMappingPluginEnabled
               ? (devId, opts) => handleOpenPortMapping(devId, undefined, opts)
               : undefined
+          }
+          onOpenFolderMapping={
+            folderMappingPluginEnabled
+              ? (devId) => handleOpenFolderMapping(devId)
+              : undefined
+          }
+          folderMappingRuleCountByDevice={
+            folderMappingPluginEnabled ? folderMappingRuleCountByDevice : undefined
           }
           portMappingActiveCountByDevice={
             portMappingPluginEnabled ? portMappingActiveCountByDevice : undefined

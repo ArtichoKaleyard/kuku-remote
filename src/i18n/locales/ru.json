@@ -4249,7 +4249,11 @@
     "reportDetailLabel": "Details",
     "reportSubmitBtn": "Submit Report",
     "reportSubmittedToast": "Report submitted. Thank you.",
-    "reportFailedToast": "Failed to submit report."
+    "reportFailedToast": "Failed to submit report.",
+    "devModeEnabledToast": "Режим разработчика включён",
+    "devModeDisabledToast": "Режим разработчика выключен",
+    "customInstalledTitle": "Установленные сторонние плагины",
+    "openSandboxBtn": "Открыть"
   },
   "pluginCatalog": {
     "terminal": {
@@ -4363,6 +4367,44 @@
       "keywords": "приложения запуск значки ярлык android apk",
       "fieldAutoLoad": "Загружать список приложений при подключении",
       "fieldShowSystem": "Показывать системные приложения"
+    },
+    "folderMapping": {
+      "title": "Сопоставление папок и синхронизация",
+      "desc": "Межустройственное сопоставление каталогов с двусторонней синхронизацией, отправкой, получением и зеркалом только для чтения.",
+      "keywords": "folder mapping sync directory mirror",
+      "fieldDefaultDirection": "Направление по умолчанию",
+      "fieldDefaultExcludes": "Исключения по умолчанию",
+      "fieldReadonlyGuard": "Защищать зеркала только для чтения"
     }
+  },
+  "folderMapping": {
+    "entryBtn": "Сопоставление папок",
+    "openBtn": "Открыть сопоставление",
+    "title": "Сопоставление папок",
+    "subtitle": "Свяжите локальные и удалённые каталоги, просмотрите различия и синхронизируйте по требованию.",
+    "ruleCountBadge": "Правил: {count}",
+    "newRuleTitle": "Новое правило",
+    "targetDeviceLabel": "Целевое устройство",
+    "noConnectedDevice": "Нет подключённых устройств",
+    "ruleNameLabel": "Название правила",
+    "ruleNamePlaceholder": "напр. Проект",
+    "localPathLabel": "Локальная папка",
+    "remotePathLabel": "Удалённая папка",
+    "browseBtn": "Текущая",
+    "directionLabel": "Направление",
+    "dirBidirectional": "Двустороннее",
+    "dirPush": "Локально → Удалённо",
+    "dirPull": "Удалённо → Локально",
+    "dirReadonly": "Зеркало только чтение",
+    "excludesLabel": "Исключения (через запятую)",
+    "addRuleBtn": "Добавить",
+    "pathsRequired": "Укажите локальный и удалённый пути",
+    "ruleAddedToast": "Правило добавлено",
+    "emptyRules": "Правила ещё не настроены",
+    "previewBtn": "Сравнить",
+    "syncNowBtn": "Синхронизировать",
+    "deleteBtn": "Удалить",
+    "previewSummary": "Отправить {upload} · Скачать {download} · Пропуск {skipped} · Искл. {excluded}",
+    "syncResultSummary": "Готово: отправлено {uploaded}, скачано {downloaded}, пропущено {skipped}, ошибок {errors}"
   }
 }

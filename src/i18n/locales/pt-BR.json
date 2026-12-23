@@ -4249,7 +4249,11 @@
     "reportDetailLabel": "Details",
     "reportSubmitBtn": "Submit Report",
     "reportSubmittedToast": "Report submitted. Thank you.",
-    "reportFailedToast": "Failed to submit report."
+    "reportFailedToast": "Failed to submit report.",
+    "devModeEnabledToast": "Modo desenvolvedor ativado",
+    "devModeDisabledToast": "Modo desenvolvedor desativado",
+    "customInstalledTitle": "Plugins de terceiros instalados",
+    "openSandboxBtn": "Abrir"
   },
   "pluginCatalog": {
     "terminal": {
@@ -4363,6 +4367,44 @@
       "keywords": "apps inicializador icone atalho android apk",
       "fieldAutoLoad": "Carregar lista de apps ao conectar",
       "fieldShowSystem": "Mostrar apps do sistema"
+    },
+    "folderMapping": {
+      "title": "Mapeamento de pastas e sync",
+      "desc": "Mapeamento de diretórios entre dispositivos com modos bidirecional, envio, recebimento e espelho somente leitura.",
+      "keywords": "folder mapping sync directory mirror",
+      "fieldDefaultDirection": "Direção padrão",
+      "fieldDefaultExcludes": "Exclusões padrão",
+      "fieldReadonlyGuard": "Proteger espelhos somente leitura"
     }
+  },
+  "folderMapping": {
+    "entryBtn": "Mapear pastas",
+    "openBtn": "Abrir mapeamento",
+    "title": "Mapeamento de pastas",
+    "subtitle": "Mapeie pastas locais e remotas, visualize diferenças e sincronize sob demanda.",
+    "ruleCountBadge": "{count} regra(s)",
+    "newRuleTitle": "Nova regra",
+    "targetDeviceLabel": "Dispositivo destino",
+    "noConnectedDevice": "Nenhum dispositivo conectado",
+    "ruleNameLabel": "Nome da regra",
+    "ruleNamePlaceholder": "ex. Projeto",
+    "localPathLabel": "Pasta local",
+    "remotePathLabel": "Pasta remota",
+    "browseBtn": "Atual",
+    "directionLabel": "Direção",
+    "dirBidirectional": "Bidirecional",
+    "dirPush": "Local → Remoto",
+    "dirPull": "Remoto → Local",
+    "dirReadonly": "Espelho somente leitura",
+    "excludesLabel": "Exclusões (separadas por vírgula)",
+    "addRuleBtn": "Adicionar",
+    "pathsRequired": "Informe os caminhos local e remoto",
+    "ruleAddedToast": "Regra adicionada",
+    "emptyRules": "Nenhuma regra configurada",
+    "previewBtn": "Ver diferenças",
+    "syncNowBtn": "Sincronizar",
+    "deleteBtn": "Excluir",
+    "previewSummary": "Enviar {upload} · Baixar {download} · Pular {skipped} · Excluídos {excluded}",
+    "syncResultSummary": "Concluído: {uploaded} enviados, {downloaded} baixados, {skipped} pulados, {errors} erros"
   }
 }

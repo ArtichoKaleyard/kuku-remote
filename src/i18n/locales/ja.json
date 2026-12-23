@@ -4249,7 +4249,11 @@
     "reportDetailLabel": "Details",
     "reportSubmitBtn": "Submit Report",
     "reportSubmittedToast": "Report submitted. Thank you.",
-    "reportFailedToast": "Failed to submit report."
+    "reportFailedToast": "Failed to submit report.",
+    "devModeEnabledToast": "開発者モードを有効にしました",
+    "devModeDisabledToast": "開発者モードを無効にしました",
+    "customInstalledTitle": "インストール済みのサードパーティプラグイン",
+    "openSandboxBtn": "開く"
   },
   "pluginCatalog": {
     "terminal": {
@@ -4363,6 +4367,44 @@
       "keywords": "アプリ ランチャー アイコン ショートカット android apk",
       "fieldAutoLoad": "接続時にアプリ一覧を自動取得",
       "fieldShowSystem": "システムアプリを表示"
+    },
+    "folderMapping": {
+      "title": "フォルダーマッピング・同期",
+      "desc": "双方向・送信・受信・読み取り専用ミラーに対応したディレクトリマッピングと差分同期。",
+      "keywords": "folder mapping sync directory mirror",
+      "fieldDefaultDirection": "既定の同期方向",
+      "fieldDefaultExcludes": "既定の除外パターン",
+      "fieldReadonlyGuard": "読み取り専用ミラーを保護"
     }
+  },
+  "folderMapping": {
+    "entryBtn": "フォルダーマッピング",
+    "openBtn": "フォルダーマッピングを開く",
+    "title": "フォルダーマッピング",
+    "subtitle": "ローカルとリモートのディレクトリを対応付け、差分プレビューとオンデマンド同期を実行します。",
+    "ruleCountBadge": "{count} 件のルール",
+    "newRuleTitle": "新規マッピングルール",
+    "targetDeviceLabel": "対象デバイス",
+    "noConnectedDevice": "接続中のデバイスがありません",
+    "ruleNameLabel": "ルール名",
+    "ruleNamePlaceholder": "例: プロジェクト",
+    "localPathLabel": "ローカルパス",
+    "remotePathLabel": "リモートパス",
+    "browseBtn": "現在地",
+    "directionLabel": "同期方向",
+    "dirBidirectional": "双方向",
+    "dirPush": "ローカル → リモート",
+    "dirPull": "リモート → ローカル",
+    "dirReadonly": "読み取り専用ミラー",
+    "excludesLabel": "除外パターン（カンマ区切り）",
+    "addRuleBtn": "ルールを追加",
+    "pathsRequired": "ローカルとリモートのパスを入力してください",
+    "ruleAddedToast": "フォルダーマッピングルールを追加しました",
+    "emptyRules": "ルールはまだありません",
+    "previewBtn": "差分プレビュー",
+    "syncNowBtn": "今すぐ同期",
+    "deleteBtn": "削除",
+    "previewSummary": "送信 {upload} · 受信 {download} · スキップ {skipped} · 除外 {excluded}",
+    "syncResultSummary": "同期完了: 送信 {uploaded}、受信 {downloaded}、スキップ {skipped}、エラー {errors}"
   }
 }

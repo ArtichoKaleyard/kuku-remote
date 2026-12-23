@@ -4249,7 +4249,11 @@
     "reportDetailLabel": "Details",
     "reportSubmitBtn": "Submit Report",
     "reportSubmittedToast": "Report submitted. Thank you.",
-    "reportFailedToast": "Failed to submit report."
+    "reportFailedToast": "Failed to submit report.",
+    "devModeEnabledToast": "개발자 모드가 활성화되었습니다",
+    "devModeDisabledToast": "개발자 모드가 비활성화되었습니다",
+    "customInstalledTitle": "설치된 타사 플러그인",
+    "openSandboxBtn": "열기"
   },
   "pluginCatalog": {
     "terminal": {
@@ -4363,6 +4367,44 @@
       "keywords": "앱 런처 아이콘 바로가기 android apk",
       "fieldAutoLoad": "연결 시 앱 목록 자동 불러오기",
       "fieldShowSystem": "시스템 앱 표시"
+    },
+    "folderMapping": {
+      "title": "폴더 매핑 및 동기화",
+      "desc": "양방향, 업로드, 다운로드, 읽기 전용 미러 모드를 지원하는 디렉터리 매핑 및 차이 동기화.",
+      "keywords": "folder mapping sync directory mirror",
+      "fieldDefaultDirection": "기본 동기화 방향",
+      "fieldDefaultExcludes": "기본 제외 패턴",
+      "fieldReadonlyGuard": "읽기 전용 미러 대상 보호"
     }
+  },
+  "folderMapping": {
+    "entryBtn": "폴더 매핑",
+    "openBtn": "폴더 매핑 열기",
+    "title": "폴더 매핑",
+    "subtitle": "로컬 및 원격 디렉터리를 매핑하고 차이를 미리 본 뒤 필요할 때 동기화합니다.",
+    "ruleCountBadge": "규칙 {count}개",
+    "newRuleTitle": "새 매핑 규칙",
+    "targetDeviceLabel": "대상 기기",
+    "noConnectedDevice": "연결된 기기가 없습니다",
+    "ruleNameLabel": "규칙 이름",
+    "ruleNamePlaceholder": "예: 프로젝트 작업공간",
+    "localPathLabel": "로컬 경로",
+    "remotePathLabel": "원격 경로",
+    "browseBtn": "현재",
+    "directionLabel": "동기화 방향",
+    "dirBidirectional": "양방향",
+    "dirPush": "로컬 → 원격",
+    "dirPull": "원격 → 로컬",
+    "dirReadonly": "읽기 전용 미러",
+    "excludesLabel": "제외 패턴 (쉼표 구분)",
+    "addRuleBtn": "규칙 추가",
+    "pathsRequired": "로컬 및 원격 경로를 모두 입력하세요",
+    "ruleAddedToast": "폴더 매핑 규칙이 추가되었습니다",
+    "emptyRules": "구성된 폴더 매핑 규칙이 없습니다",
+    "previewBtn": "차이 미리보기",
+    "syncNowBtn": "지금 동기화",
+    "deleteBtn": "삭제",
+    "previewSummary": "업로드 {upload} · 다운로드 {download} · 건너뜀 {skipped} · 제외 {excluded}",
+    "syncResultSummary": "동기화 완료: 업로드 {uploaded}, 다운로드 {downloaded}, 건너뜀 {skipped}, 오류 {errors}"
   }
 }

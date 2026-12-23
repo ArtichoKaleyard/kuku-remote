@@ -33,6 +33,10 @@ const { fileURLToPath } = (await import(NODE_URL_SPEC)) as {
 };
 
 import {
+  computeFolderMappingPlan,
+  matchesExcludePatterns,
+} from "./folderMappingEngine.ts";
+import {
   isEmulatorHostEnabled,
   isKnownEmulatorHost,
   registerEmulatorProvider,
@@ -67,8 +71,8 @@ function makeMemoryStorage(): {
 }
 
 void describe("PluginRegistry clean-core microkernel", () => {
-  void it("defaults all 15 official plugins to disabled on a fresh install", () => {
-    assert.equal(OFFICIAL_PLUGIN_CATALOG.length, 15);
+  void it("defaults all 16 official plugins to disabled on a fresh install", () => {
+    assert.equal(OFFICIAL_PLUGIN_CATALOG.length, 16);
     const { storage } = makeMemoryStorage();
     const store = createPluginRegistryStore(storage, { profile: "minimal" });
     for (const desc of OFFICIAL_PLUGIN_CATALOG) {
@@ -191,7 +195,7 @@ void describe("PluginRegistry clean-core microkernel", () => {
     assert.ok(detected.includes("kuku.vm-kukuvm"));
   });
 
-  void it("matches all 15 monorepo plugin manifest.json files when present", () => {
+  void it("matches all 16 monorepo plugin manifest.json files when present", () => {
     const here = path.default.dirname(fileURLToPath(import.meta.url));
     const pluginsRoot = path.default.resolve(here, "../../../kuku-plugins/plugins");
     if (!fs.default.existsSync(pluginsRoot)) {
@@ -352,5 +356,40 @@ void describe("PluginRegistry clean-core microkernel", () => {
       }),
       false
     );
+  });
+
+  void it("computes folder mapping diff plans and honors excludes and readonly_mirror", () => {
+    assert.equal(matchesExcludePatterns(".git", ".git,node_modules,*.tmp"), true);
+    assert.equal(matchesExcludePatterns("cache.tmp", ".git,node_modules,*.tmp"), true);
+    assert.equal(matchesExcludePatterns("report.md", ".git,node_modules,*.tmp"), false);
+
+    const local = [
+      { name: "a.txt", path: "/loc/a.txt", is_dir: false, size_bytes: 10, modified_ms: 5000 },
+      { name: "same.txt", path: "/loc/same.txt", is_dir: false, size_bytes: 20, modified_ms: 2000 },
+      { name: "skip.tmp", path: "/loc/skip.tmp", is_dir: false, size_bytes: 5, modified_ms: 9000 },
+      { name: "sub", path: "/loc/sub", is_dir: true, size_bytes: 0, modified_ms: 9000 },
+    ];
+    const remote = [
+      { name: "b.txt", path: "/rem/b.txt", is_dir: false, size_bytes: 30, modified_ms: 6000 },
+      { name: "same.txt", path: "/rem/same.txt", is_dir: false, size_bytes: 20, modified_ms: 2200 },
+    ];
+
+    const bi = computeFolderMappingPlan(local, remote, "bidirectional", "*.tmp", "/loc", "/rem");
+    assert.deepEqual(bi.toUpload.map((x) => x.name), ["a.txt"]);
+    assert.deepEqual(bi.toDownload.map((x) => x.name), ["b.txt"]);
+    assert.equal(bi.skippedCount, 1);
+    assert.equal(bi.excludedCount, 1);
+
+    const push = computeFolderMappingPlan(local, remote, "local_to_remote", "*.tmp", "/loc", "/rem");
+    assert.deepEqual(push.toUpload.map((x) => x.name), ["a.txt"]);
+    assert.deepEqual(push.toDownload, []);
+
+    const pull = computeFolderMappingPlan(local, remote, "remote_to_local", "*.tmp", "/loc", "/rem");
+    assert.deepEqual(pull.toUpload, []);
+    assert.deepEqual(pull.toDownload.map((x) => x.name), ["b.txt"]);
+
+    const ro = computeFolderMappingPlan(local, remote, "readonly_mirror", "*.tmp", "/loc", "/rem");
+    assert.deepEqual(ro.toUpload, []);
+    assert.deepEqual(ro.toDownload.map((x) => x.name), ["b.txt"]);
   });
 });

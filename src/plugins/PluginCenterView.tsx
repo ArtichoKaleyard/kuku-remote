@@ -5,6 +5,7 @@ import {
   Flag,
   Layers,
   PackagePlus,
+  Play,
   Puzzle,
   RefreshCw,
   RotateCcw,
@@ -15,7 +16,15 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { lazy, Suspense, useEffect, useMemo, useState, type MutableRefObject } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MutableRefObject,
+} from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -29,7 +38,8 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { getOfficialPluginDescriptor } from "./officialCatalog";
+import { getOfficialPluginDescriptor, isOfficialPluginId } from "./officialCatalog";
+import { PluginIframeSandbox } from "./PluginIframeSandbox";
 import {
   detectLegacyPluginMigrations,
   isStorePluginChannel,
@@ -44,6 +54,11 @@ import type {
   OfficialPluginId,
   PluginCategory,
 } from "./pluginTypes";
+import type { ConnectedHostView } from "../types/remote";
+
+const PLUGIN_DEV_MODE_STORAGE_KEY = "kuku_plugins_dev_mode_v1";
+const DEV_MODE_TAP_TARGET = 7;
+const DEV_MODE_TAP_WINDOW_MS = 2500;
 
 const LazyOfficialPluginRichPanel = lazy(() =>
   import("./OfficialPluginSettingsPanels").then((m) => ({
@@ -56,6 +71,7 @@ export interface PluginCenterViewProps {
   isWebRuntime: boolean;
   isNativeMobilePlatform: boolean;
   isMobile?: boolean;
+  onBack?: () => void;
   onBackMobile?: () => void;
   backHandlerRef?: MutableRefObject<(() => boolean) | null>;
   migrationSignals?: LegacyMigrationSignals;
@@ -98,6 +114,7 @@ export function PluginCenterView({
   isWebRuntime,
   isNativeMobilePlatform,
   isMobile = false,
+  onBack,
   onBackMobile,
   backHandlerRef,
   migrationSignals,
@@ -157,10 +174,58 @@ export function PluginCenterView({
   const [reportReason, setReportReason] = useState("security");
   const [reportDetail, setReportDetail] = useState("");
   const [reportBusy, setReportBusy] = useState(false);
+  const [sandboxPluginId, setSandboxPluginId] = useState<string | null>(null);
+  const [developerMode, setDeveloperMode] = useState<boolean>(() => {
+    if (isStore || isWebRuntime) return false;
+    try {
+      return typeof window !== "undefined" &&
+        window.localStorage.getItem(PLUGIN_DEV_MODE_STORAGE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const devTapCountRef = useRef(0);
+  const devTapLastMsRef = useRef(0);
+
+  const handleTitleTap = () => {
+    if (isStore || isWebRuntime) return;
+    const now = Date.now();
+    if (now - devTapLastMsRef.current > DEV_MODE_TAP_WINDOW_MS) {
+      devTapCountRef.current = 1;
+    } else {
+      devTapCountRef.current += 1;
+    }
+    devTapLastMsRef.current = now;
+    if (devTapCountRef.current < DEV_MODE_TAP_TARGET) {
+      return;
+    }
+    devTapCountRef.current = 0;
+    const next = !developerMode;
+    setDeveloperMode(next);
+    try {
+      if (typeof window !== "undefined") {
+        if (next) {
+          window.localStorage.setItem(PLUGIN_DEV_MODE_STORAGE_KEY, "1");
+        } else {
+          window.localStorage.removeItem(PLUGIN_DEV_MODE_STORAGE_KEY);
+          setInstallDialogOpen(false);
+        }
+      }
+    } catch {
+      // Ignore storage errors in restricted webviews.
+    }
+    onShowToast?.(
+      t(next ? "plugins.devModeEnabledToast" : "plugins.devModeDisabledToast")
+    );
+  };
 
   useEffect(() => {
     if (!backHandlerRef) return;
     backHandlerRef.current = () => {
+      if (sandboxPluginId) {
+        setSandboxPluginId(null);
+        return true;
+      }
       if (configPluginId) {
         setConfigPluginId(null);
         return true;
@@ -183,7 +248,14 @@ export function PluginCenterView({
     return () => {
       backHandlerRef.current = null;
     };
-  }, [backHandlerRef, configPluginId, uninstallPluginId, installDialogOpen, reportPluginId]);
+  }, [
+    backHandlerRef,
+    sandboxPluginId,
+    configPluginId,
+    uninstallPluginId,
+    installDialogOpen,
+    reportPluginId,
+  ]);
 
   const enabledCount = useMemo(
     () =>
@@ -263,7 +335,11 @@ export function PluginCenterView({
   };
 
   const handleInstallLocalKpk = async () => {
-    if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    if (
+      (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) ||
+      !developerMode ||
+      isWebRuntime
+    ) {
       return;
     }
     if (!installBase64) {
@@ -386,9 +462,17 @@ export function PluginCenterView({
     }
   };
 
+  const customInstalledPlugins = useMemo(() => {
+    if (isStore) return [];
+    return Object.entries(snapshot.plugins).filter(
+      ([id, st]) => !isOfficialPluginId(id) && Boolean(st?.installed)
+    );
+  }, [isStore, snapshot.plugins]);
+
   const pageTitle = isStore ? t("plugins.navTitleStore") : t("plugins.navTitle");
   const pageSubtitle = isStore ? t("plugins.subtitleStore") : t("plugins.subtitleWebsite");
-  const showMobileSubbar = Boolean(isMobile && onBackMobile);
+  const effectiveBack = onBackMobile ?? onBack;
+  const showMobileSubbar = Boolean(isMobile && effectiveBack);
 
   const mainContent = (
     <div className="kr-pro-content kr-scroll ku-plugins-root">
@@ -397,8 +481,26 @@ export function PluginCenterView({
         <div className="ku-plugins-header-main">
           {!showMobileSubbar && (
           <div className="ku-plugins-title-row">
+            {onBack && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="shrink-0"
+                aria-label={t("proHome.toolbarBackHome")}
+                title={t("proHome.toolbarBackHome")}
+                onClick={onBack}
+              >
+                <ArrowLeft className="size-4" />
+              </Button>
+            )}
             <Puzzle className="size-5 text-primary" />
-            <h2 className="ku-plugins-title">{pageTitle}</h2>
+            <h2
+              className="ku-plugins-title select-none"
+              onClick={handleTitleTap}
+            >
+              {pageTitle}
+            </h2>
             <Badge variant="secondary" className="font-normal">
               {t("plugins.enabledCountBadge", {
                 enabled: enabledCount,
@@ -413,7 +515,7 @@ export function PluginCenterView({
         </div>
 
         <div className="ku-plugins-header-actions">
-          {!isStore && !isWebRuntime && (
+          {!isStore && !isWebRuntime && developerMode && (
             <Button
               type="button"
               variant="outline"
@@ -557,6 +659,7 @@ export function PluginCenterView({
               isEnabled &&
               (plugin.id === "kuku.screen-wall" ||
                 plugin.id === "kuku.file-tools" ||
+                plugin.id === "kuku.folder-mapping" ||
                 plugin.id === "kuku.app-launcher" ||
                 plugin.id === "kuku.terminal") &&
               Boolean(onOpenPluginWorkspace);
@@ -819,7 +922,7 @@ export function PluginCenterView({
         </DialogContent>
       </Dialog>
 
-      {!isStore && (
+      {!isStore && developerMode && (
         <Dialog
           open={installDialogOpen}
           onOpenChange={(open) => {
@@ -958,6 +1061,108 @@ export function PluginCenterView({
           </DialogContent>
         </Dialog>
       )}
+      {!isStore && customInstalledPlugins.length > 0 && (
+        <section className="flex flex-col gap-2.5 pt-2">
+          <h3 className="text-sm font-semibold">{t("plugins.customInstalledTitle")}</h3>
+          <div className="ku-plugins-grid">
+            {customInstalledPlugins.map(([id, st]) => {
+              const isEnabled = Boolean(st.enabled && !st.quarantined);
+              return (
+                <Card key={id} className="ku-plugins-card">
+                  <div className="ku-plugins-card-head">
+                    <div className="ku-plugins-card-info">
+                      <div className="ku-plugins-card-meta">
+                        <h3 className="ku-plugins-card-title font-mono">{id}</h3>
+                        <Badge variant="outline" className="font-normal">
+                          v{st.version}
+                        </Badge>
+                      </div>
+                    </div>
+                    {!st.quarantined && (
+                      <Switch
+                        checked={isEnabled}
+                        onCheckedChange={(checked) => {
+                          if (checked) pluginRegistry.enablePlugin(id as OfficialPluginId);
+                          else pluginRegistry.disablePlugin(id as OfficialPluginId);
+                        }}
+                      />
+                    )}
+                  </div>
+                  <div className="ku-plugins-card-foot">
+                    <div className="ku-plugins-card-status">
+                      <span>{isEnabled ? t("plugins.statusEnabled") : t("plugins.statusDisabled")}</span>
+                    </div>
+                    <div className="ku-plugins-card-actions">
+                      {isEnabled && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-7 gap-1 px-2 text-xs"
+                          onClick={() => setSandboxPluginId(id)}
+                        >
+                          <Play className="size-3" />
+                          {t("plugins.openSandboxBtn")}
+                        </Button>
+                      )}
+                      {!isEnabled && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-destructive"
+                          onClick={() =>
+                            pluginRegistry.uninstallPlugin(id as OfficialPluginId, {
+                              purgeConfig: false,
+                            })
+                          }
+                        >
+                          <Trash2 className="size-3" />
+                          {t("plugins.removeBtn")}
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                </Card>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {!isStore && (
+        <Dialog
+          open={Boolean(sandboxPluginId)}
+          onOpenChange={(open) => {
+            if (!open) setSandboxPluginId(null);
+          }}
+        >
+          <DialogContent className="w-[min(calc(100dvw-24px),46rem)] max-h-[85dvh] max-w-2xl overflow-y-auto">
+            <DialogHeader>
+              <DialogTitle className="font-mono text-sm">{sandboxPluginId ?? ""}</DialogTitle>
+            </DialogHeader>
+            {sandboxPluginId && (
+              <PluginIframeSandbox
+                pluginId={sandboxPluginId}
+                permissions={[
+                  "storage.local",
+                  "ui.settings",
+                  "ui.workspace",
+                  "device.list:read",
+                  "fs.scoped:readwrite",
+                  "krp.ext:send",
+                ]}
+                title={sandboxPluginId}
+                hostContext={{
+                  hosts: (richPanelContext?.hosts as ConnectedHostView[] | undefined) ?? [],
+                  onToast: onShowToast,
+                }}
+              />
+            )}
+          </DialogContent>
+        </Dialog>
+      )}
+
       </section>
     </div>
   );
@@ -975,11 +1180,14 @@ export function PluginCenterView({
           size="icon"
           className="size-10 shrink-0"
           aria-label={t("mobile.tabMe")}
-          onClick={onBackMobile}
+          onClick={effectiveBack}
         >
           <ArrowLeft />
         </Button>
-        <h2 className="min-w-0 flex-1 truncate text-center text-base font-semibold">
+        <h2
+          className="min-w-0 flex-1 truncate text-center text-base font-semibold select-none"
+          onClick={handleTitleTap}
+        >
           {pageTitle}
         </h2>
         <Badge variant="secondary" className="shrink-0 font-normal">

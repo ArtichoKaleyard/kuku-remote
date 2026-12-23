@@ -39,6 +39,8 @@ export interface OfficialPluginRichContext {
     portMappingScope?: string;
   }) => Promise<void> | void;
   onOpenPortMapping?: () => void;
+  onOpenFolderMapping?: () => void;
+  folderMappingRuleCount?: number;
   onOpenPluginWorkspace?: (pluginId: OfficialPluginId) => void;
   onOpenLegacyFullSettings?: () => void;
 }
@@ -238,6 +240,36 @@ export function OfficialPluginRichPanel({
             )}
           </Card>
         </div>
+      );
+
+    case "kuku.folder-mapping":
+      return (
+        <Card className="flex flex-col gap-3 p-4 shadow-none">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-semibold">
+              {t("pluginCatalog.folderMapping.title")}
+            </div>
+            <Badge variant="secondary" className="font-normal">
+              {t("folderMapping.ruleCountBadge", {
+                count: ctx.folderMappingRuleCount ?? 0,
+              })}
+            </Badge>
+          </div>
+          <p className="text-[11px] leading-relaxed text-muted-foreground">
+            {t("folderMapping.subtitle")}
+          </p>
+          {ctx.onOpenFolderMapping && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="self-start"
+              onClick={ctx.onOpenFolderMapping}
+            >
+              {t("folderMapping.openBtn")}
+            </Button>
+          )}
+        </Card>
       );
 
     case "kuku.vm-kukuvm": {

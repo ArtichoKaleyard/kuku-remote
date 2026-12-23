@@ -45,6 +45,7 @@ export type OfficialPluginId =
   | "kuku.mcp-gateway"
   | "kuku.screen-wall"
   | "kuku.file-tools"
+  | "kuku.folder-mapping"
   | "kuku.app-launcher"
   | "kuku.vm-kukuvm"
   | "kuku.touch-keymap"

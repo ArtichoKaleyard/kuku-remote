@@ -4249,7 +4249,11 @@
     "reportDetailLabel": "Details",
     "reportSubmitBtn": "Submit Report",
     "reportSubmittedToast": "Report submitted. Thank you.",
-    "reportFailedToast": "Failed to submit report."
+    "reportFailedToast": "Failed to submit report.",
+    "devModeEnabledToast": "Modo desarrollador activado",
+    "devModeDisabledToast": "Modo desarrollador desactivado",
+    "customInstalledTitle": "Plugins de terceros instalados",
+    "openSandboxBtn": "Abrir"
   },
   "pluginCatalog": {
     "terminal": {
@@ -4363,6 +4367,44 @@
       "keywords": "apps lanzador icono acceso directo android apk",
       "fieldAutoLoad": "Cargar lista de apps al conectar",
       "fieldShowSystem": "Mostrar aplicaciones del sistema"
+    },
+    "folderMapping": {
+      "title": "Mapeo de carpetas y sync",
+      "desc": "Mapeo de directorios entre dispositivos con sincronización bidireccional, subida, bajada y espejo de solo lectura.",
+      "keywords": "folder mapping sync directory mirror",
+      "fieldDefaultDirection": "Dirección predeterminada",
+      "fieldDefaultExcludes": "Exclusiones predeterminadas",
+      "fieldReadonlyGuard": "Proteger espejos de solo lectura"
     }
+  },
+  "folderMapping": {
+    "entryBtn": "Mapeo carpetas",
+    "openBtn": "Abrir mapeo",
+    "title": "Mapeo de carpetas",
+    "subtitle": "Vincula carpetas locales y remotas, revisa diferencias y sincroniza bajo demanda.",
+    "ruleCountBadge": "{count} regla(s)",
+    "newRuleTitle": "Nueva regla",
+    "targetDeviceLabel": "Dispositivo destino",
+    "noConnectedDevice": "Sin dispositivos conectados",
+    "ruleNameLabel": "Nombre de la regla",
+    "ruleNamePlaceholder": "p. ej. Proyecto",
+    "localPathLabel": "Carpeta local",
+    "remotePathLabel": "Carpeta remota",
+    "browseBtn": "Actual",
+    "directionLabel": "Dirección",
+    "dirBidirectional": "Bidireccional",
+    "dirPush": "Local → Remoto",
+    "dirPull": "Remoto → Local",
+    "dirReadonly": "Espejo solo lectura",
+    "excludesLabel": "Exclusiones (separadas por comas)",
+    "addRuleBtn": "Añadir",
+    "pathsRequired": "Introduce las rutas local y remota",
+    "ruleAddedToast": "Regla añadida",
+    "emptyRules": "Aún no hay reglas configuradas",
+    "previewBtn": "Ver diferencias",
+    "syncNowBtn": "Sincronizar",
+    "deleteBtn": "Eliminar",
+    "previewSummary": "Subir {upload} · Bajar {download} · Omitir {skipped} · Excluidos {excluded}",
+    "syncResultSummary": "Completado: {uploaded} subidos, {downloaded} bajados, {skipped} omitidos, {errors} errores"
   }
 }

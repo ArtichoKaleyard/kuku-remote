@@ -4249,7 +4249,11 @@
     "reportDetailLabel": "Details",
     "reportSubmitBtn": "Submit Report",
     "reportSubmittedToast": "Report submitted. Thank you.",
-    "reportFailedToast": "Failed to submit report."
+    "reportFailedToast": "Failed to submit report.",
+    "devModeEnabledToast": "開發者模式已開啟",
+    "devModeDisabledToast": "開發者模式已關閉",
+    "customInstalledTitle": "已安裝的第三方外掛",
+    "openSandboxBtn": "開啟"
   },
   "pluginCatalog": {
     "terminal": {
@@ -4363,6 +4367,44 @@
       "keywords": "應用 啟動器 圖示 捷徑 android apk",
       "fieldAutoLoad": "連線裝置後自動載入應用清單",
       "fieldShowSystem": "顯示系統內建應用"
+    },
+    "folderMapping": {
+      "title": "資料夾對應與同步",
+      "desc": "類似連接埠轉發的跨端目錄對應與按需差異同步，支援雙向、推送、拉取與唯讀鏡像模式。",
+      "keywords": "資料夾 目錄 對應 同步 鏡像",
+      "fieldDefaultDirection": "預設同步方向",
+      "fieldDefaultExcludes": "預設忽略規則",
+      "fieldReadonlyGuard": "保護遠端唯讀鏡像目錄"
     }
+  },
+  "folderMapping": {
+    "entryBtn": "資料夾對應",
+    "openBtn": "開啟資料夾對應",
+    "title": "資料夾對應",
+    "subtitle": "在本機與遠端裝置之間設定目錄對應規則，預覽差異並按需同步。",
+    "ruleCountBadge": "{count} 條規則",
+    "newRuleTitle": "新增對應規則",
+    "targetDeviceLabel": "目標裝置",
+    "noConnectedDevice": "暫無已連線裝置",
+    "ruleNameLabel": "規則名稱",
+    "ruleNamePlaceholder": "例如：專案工作區",
+    "localPathLabel": "本機目錄",
+    "remotePathLabel": "遠端目錄",
+    "browseBtn": "目前目錄",
+    "directionLabel": "同步方向",
+    "dirBidirectional": "雙向同步",
+    "dirPush": "本機 → 遠端",
+    "dirPull": "遠端 → 本機",
+    "dirReadonly": "唯讀鏡像（僅拉取）",
+    "excludesLabel": "忽略規則（逗號分隔）",
+    "addRuleBtn": "新增規則",
+    "pathsRequired": "請填寫本機和遠端目錄路徑",
+    "ruleAddedToast": "已新增資料夾對應規則",
+    "emptyRules": "尚未設定資料夾對應規則",
+    "previewBtn": "預覽差異",
+    "syncNowBtn": "立即同步",
+    "deleteBtn": "刪除",
+    "previewSummary": "待上傳 {upload} · 待下載 {download} · 略過 {skipped} · 忽略 {excluded}",
+    "syncResultSummary": "同步完成：上傳 {uploaded}，下載 {downloaded}，略過 {skipped}，錯誤 {errors}"
   }
 }
