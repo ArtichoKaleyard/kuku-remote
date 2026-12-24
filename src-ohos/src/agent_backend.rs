@@ -369,6 +369,7 @@ pub struct OhosAgentHostBackend {
     pending_approvals: Mutex<Vec<PendingApprovalSlot>>,
     active_controllers: RwLock<Vec<ActiveControllerSessionView>>,
     session_client_ids: RwLock<HashMap<String, String>>,
+    #[allow(clippy::type_complexity)]
     active_outbound_client_checker: RwLock<Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>>,
     shield_paused: AtomicBool,
     blackout_enabled: AtomicBool,
