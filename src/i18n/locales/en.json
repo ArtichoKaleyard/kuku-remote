@@ -4258,7 +4258,11 @@
     "cloudMarketTitle": "Cloud Plugin Marketplace",
     "cloudBuiltInBadge": "Official",
     "cloudInstalledBadge": "Installed",
-    "permissionsCountBadge": "{count} perms"
+    "permissionsCountBadge": "{count} perms",
+    "moreSlotTools": "Plugin Tools",
+    "toolboxExtGroup": "Plugin Extensions",
+    "surfaceCloseBtn": "Close",
+    "slotActionOpen": "Open"
   },
   "pluginCatalog": {
     "terminal": {

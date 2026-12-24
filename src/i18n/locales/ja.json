@@ -4259,7 +4259,11 @@
     "cloudMarketTitle": "クラウドプラグイン市場",
     "cloudBuiltInBadge": "公式内蔵",
     "cloudInstalledBadge": "導入済",
-    "permissionsCountBadge": "権限 {count}件"
+    "permissionsCountBadge": "権限 {count}件",
+    "moreSlotTools": "プラグインツール",
+    "toolboxExtGroup": "プラグイン拡張",
+    "surfaceCloseBtn": "閉じる",
+    "slotActionOpen": "開く"
   },
   "pluginCatalog": {
     "terminal": {

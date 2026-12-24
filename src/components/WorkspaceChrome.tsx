@@ -25,6 +25,7 @@ import {
   usePluginEnabled,
   usePluginsSnapshot,
 } from "../plugins/pluginRegistry";
+import { PluginSlotMount } from "../plugins/PluginSlotMount";
 
 type T = DesktopSplitHomeProps["t"];
 export type WorkPane = "device" | "manager" | "assist" | "toolbox";
@@ -101,6 +102,12 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, onJumpToReceive
             {id === "plugins" && enabledPluginCount > 0 && <Badge variant="secondary" className="ml-auto shrink-0">{enabledPluginCount}</Badge>}
           </Button>
         )}
+        <PluginSlotMount
+          slotId="nav.workspace"
+          variant="rail"
+          t={t}
+          platform={isWebControllerRuntime() ? "web" : "desktop"}
+        />
       </nav>
       {children}
     </div>

@@ -4259,7 +4259,11 @@
     "cloudMarketTitle": "雲端外掛市場",
     "cloudBuiltInBadge": "官方內建",
     "cloudInstalledBadge": "已安裝",
-    "permissionsCountBadge": "{count} 項權限"
+    "permissionsCountBadge": "{count} 項權限",
+    "moreSlotTools": "外掛工具",
+    "toolboxExtGroup": "外掛擴充",
+    "surfaceCloseBtn": "關閉",
+    "slotActionOpen": "開啟"
   },
   "pluginCatalog": {
     "terminal": {

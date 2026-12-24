@@ -4259,7 +4259,11 @@
     "cloudMarketTitle": "Mercado de plugins en la nube",
     "cloudBuiltInBadge": "Oficial",
     "cloudInstalledBadge": "Instalado",
-    "permissionsCountBadge": "{count} permisos"
+    "permissionsCountBadge": "{count} permisos",
+    "moreSlotTools": "Herramientas de plugins",
+    "toolboxExtGroup": "Extensiones de plugins",
+    "surfaceCloseBtn": "Cerrar",
+    "slotActionOpen": "Abrir"
   },
   "pluginCatalog": {
     "terminal": {

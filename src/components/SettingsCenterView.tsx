@@ -78,6 +78,8 @@ import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
 import { TotpTwoFactorPanel, type TotpStatusData } from "./TotpTwoFactorPanel";
 import { HostConnectionTotpPanel } from "./HostConnectionTotpPanel";
 import { ThemePaletteControls } from "../theme/ThemePaletteControls";
+import type { PluginIframeSandboxHostContext } from "../plugins/PluginIframeSandbox";
+import { PluginSlotMount } from "../plugins/PluginSlotMount";
 import { resolveIncomingControllerTransport } from "../utils/lanTransport";
 import { isLocalMacClient } from "../utils/hidKeyMap";
 import { normalizeLocaleCode } from "../i18n/localeUtils";
@@ -231,6 +233,7 @@ interface SettingsCenterViewProps {
   initialMenuSeq?: number;
   onCloseSettings?: () => void;
   onOpenPlugins?: () => void;
+  sandboxHostContext?: PluginIframeSandboxHostContext;
   account: AccountSessionView | null;
   policy: EntitlementPolicy | undefined;
   flavorInfo: BuildFlavorInfo | null;
@@ -739,7 +742,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     isNativeMobilePlatform,
     isStoreChannel,
   });
-  const hasEnabledPlugins = enabledPlugins.length > 0;
+  const customSettingsPluginCount = useMemo(() => {
+    if (isStoreChannel || !pluginSnapshot.customManifests) return 0;
+    let count = 0;
+    for (const [pid, st] of Object.entries(pluginSnapshot.plugins)) {
+      if (!st.installed || !st.enabled || st.quarantined) continue;
+      if (pluginSnapshot.customManifests[pid]?.slots.some((s) => s.id === "settings.section")) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [isStoreChannel, pluginSnapshot]);
+  const hasEnabledPlugins = enabledPlugins.length > 0 || customSettingsPluginCount > 0;
   const safeInitialMenu = normalizeCleanSettingsMenu(
     initialMenuSection === "account" && !cloudEnabled ? "display" : initialMenuSection,
     hasEnabledPlugins
@@ -12310,6 +12324,20 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   </PluginSlotErrorBoundary>
                 </Card>
               ))}
+              <PluginSlotMount
+                slotId="settings.section"
+                variant="settings"
+                t={t}
+                locale={language}
+                platform={
+                  isNativeMobilePlatform
+                    ? "mobile"
+                    : isWebControllerRuntime()
+                    ? "web"
+                    : "desktop"
+                }
+                hostContext={props.sandboxHostContext}
+              />
             </>
           )}
 

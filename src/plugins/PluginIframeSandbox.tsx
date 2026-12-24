@@ -8,6 +8,7 @@ import {
   canDeliverPluginNotification,
   closePluginBinaryStream,
   closePluginFloatingPanel,
+  collectHostDesignTokens,
   getPluginMediaQosPolicy,
   getPluginNetworkPolicy,
   listPluginGestures,
@@ -21,6 +22,7 @@ import {
   resetPluginTheme,
   setPluginMediaQosPolicy,
   setPluginNetworkPolicy,
+  setPluginSlotState,
   setPluginStageCursor,
   subscribePluginBusEvents,
   triggerPluginInputEmergencyStop,
@@ -31,8 +33,9 @@ import {
   type RuntimeGestureAction,
   type RuntimeGestureTrigger,
 } from "./pluginRuntimeBus";
+import { sanitizeLocalizedTextMap, sanitizeSlotPlainText } from "./pluginI18n";
 
-export const HOST_PLUGIN_ABI_VERSION = "1.2.0";
+export const HOST_PLUGIN_ABI_VERSION = "1.3.0";
 
 export interface PluginIframeSandboxHostContext {
   appVersion?: string;
@@ -167,6 +170,8 @@ const ABI_CAPABILITIES: readonly string[] = [
   "ui.openFloating",
   "ui.closeFloating",
   "ui.setFloatingBounds",
+  "ui.setSlotState",
+  "ui.getDesignTokens",
   "notifications.send",
   "theme.list",
   "theme.register",
@@ -239,8 +244,25 @@ function PluginIframeSandboxInner({
     };
     if (hostContext?.theme) {
       pushEvent("theme.changed", { theme: hostContext.theme });
+      pushEvent("theme.tokensChanged", collectHostDesignTokens(hostContext.theme));
     }
   }, [hostContext?.theme]);
+
+  useEffect(() => {
+    if (!hostContext?.locale) return;
+    try {
+      iframeRef.current?.contentWindow?.postMessage(
+        {
+          jsonrpc: "2.0",
+          method: "event.locale.changed",
+          params: { locale: hostContext.locale, dir: "ltr" },
+        },
+        "*"
+      );
+    } catch {
+      // Ignore detached iframe windows.
+    }
+  }, [hostContext?.locale]);
 
   useEffect(() => {
     try {
@@ -407,6 +429,49 @@ function PluginIframeSandboxInner({
             height: typeof params.height === "number" ? params.height : undefined,
           });
           reply(msg.id, { result: { ok: true } });
+          return;
+        }
+
+        if (method === "ui.setSlotState") {
+          if (!hasUiScope) {
+            reply(msg.id, { error: { code: -32001, message: "missing ui.* permission" } });
+            return;
+          }
+          const slotId = typeof params.slotId === "string" ? params.slotId.trim() : "";
+          if (!slotId) {
+            reply(msg.id, { error: { code: -32602, message: "slotId is required" } });
+            return;
+          }
+          const patchLabel =
+            typeof params.label === "string"
+              ? sanitizeSlotPlainText(params.label, 24)
+              : sanitizeLocalizedTextMap(params.label, 24);
+          const patchTooltip =
+            typeof params.tooltip === "string"
+              ? sanitizeSlotPlainText(params.tooltip, 80)
+              : sanitizeLocalizedTextMap(params.tooltip, 80);
+          const rawBadge = params.badge;
+          const badge =
+            rawBadge === null
+              ? null
+              : typeof rawBadge === "number" && Number.isFinite(rawBadge)
+              ? Math.max(0, Math.min(999, Math.round(rawBadge)))
+              : typeof rawBadge === "string"
+              ? sanitizeSlotPlainText(rawBadge, 12)
+              : undefined;
+          setPluginSlotState(pluginId, slotId, {
+            ...(patchLabel !== undefined ? { label: patchLabel } : {}),
+            ...(patchTooltip !== undefined ? { tooltip: patchTooltip } : {}),
+            ...(badge !== undefined ? { badge } : {}),
+            ...(typeof params.active === "boolean" ? { active: params.active } : {}),
+            ...(typeof params.disabled === "boolean" ? { disabled: params.disabled } : {}),
+          });
+          reply(msg.id, { result: { ok: true } });
+          return;
+        }
+
+        if (method === "ui.getDesignTokens") {
+          reply(msg.id, { result: collectHostDesignTokens(ctx?.theme) });
           return;
         }
 
@@ -1102,6 +1167,32 @@ function PluginIframeSandboxInner({
       src={iframeSrc}
       sandbox="allow-scripts"
       referrerPolicy="no-referrer"
+      onLoad={() => {
+        const ctx = hostContextRef.current;
+        try {
+          const win = iframeRef.current?.contentWindow;
+          win?.postMessage(
+            {
+              jsonrpc: "2.0",
+              method: "event.theme.tokensChanged",
+              params: collectHostDesignTokens(ctx?.theme),
+            },
+            "*"
+          );
+          if (ctx?.locale) {
+            win?.postMessage(
+              {
+                jsonrpc: "2.0",
+                method: "event.locale.changed",
+                params: { locale: ctx.locale, dir: "ltr" },
+              },
+              "*"
+            );
+          }
+        } catch {
+          // Ignore detached iframe windows.
+        }
+      }}
       className={className ?? "h-[360px] w-full rounded-lg border border-border/70 bg-background"}
     />
   );

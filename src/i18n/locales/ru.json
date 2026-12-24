@@ -4259,7 +4259,11 @@
     "cloudMarketTitle": "Облачный магазин плагинов",
     "cloudBuiltInBadge": "Официальный",
     "cloudInstalledBadge": "Установлен",
-    "permissionsCountBadge": "Прав: {count}"
+    "permissionsCountBadge": "Прав: {count}",
+    "moreSlotTools": "Инструменты плагинов",
+    "toolboxExtGroup": "Расширения плагинов",
+    "surfaceCloseBtn": "Закрыть",
+    "slotActionOpen": "Открыть"
   },
   "pluginCatalog": {
     "terminal": {

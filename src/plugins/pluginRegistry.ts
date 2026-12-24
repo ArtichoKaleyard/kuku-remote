@@ -3,6 +3,11 @@ import {
   getOfficialPluginDescriptor,
   OFFICIAL_PLUGIN_CATALOG,
 } from "./officialCatalog.ts";
+import {
+  PLUGIN_ICON_WHITELIST,
+  sanitizeLocalizedTextMap,
+  sanitizeSlotPlainText,
+} from "./pluginI18n.ts";
 import type {
   BundleProfileMode,
   InstalledCustomPluginManifest,
@@ -13,6 +18,11 @@ import type {
   PluginKeyValueStorage,
   PluginPlatformContext,
   PluginRuntimeState,
+  PluginSlotActionKind,
+  PluginSlotManifestEntry,
+  PluginSlotPinPriority,
+  PluginSlotUiMeta,
+  PluginSlotWhenClause,
   PluginsStateDocument,
 } from "./pluginTypes.ts";
 
@@ -266,7 +276,7 @@ export interface NativePluginHostSnapshotLike {
       description?: Record<string, string>;
       category?: string;
       permissions?: string[];
-      slots?: Array<{ id: string; mode?: string; entry?: string }>;
+      slots?: Array<{ id: string; mode?: string; entry?: string; ui?: Record<string, unknown> }>;
     }
   >;
 }
@@ -300,6 +310,101 @@ function sanitizeCustomPluginState(raw: unknown): PluginRuntimeState | null {
   };
 }
 
+function sanitizeSlotEntry(raw: unknown): PluginSlotManifestEntry | null {
+  if (!raw || typeof raw !== "object") return null;
+  const s = raw as Record<string, unknown>;
+  if (typeof s.id !== "string" || !s.id.trim()) return null;
+  const out: PluginSlotManifestEntry = { id: s.id.trim() };
+  if (typeof s.mode === "string" && s.mode.trim()) {
+    out.mode = s.mode.trim();
+  }
+  if (typeof s.entry === "string" && s.entry.trim()) {
+    out.entry = s.entry.trim();
+  }
+  if (s.ui && typeof s.ui === "object" && !Array.isArray(s.ui)) {
+    const uiObj = s.ui as Record<string, unknown>;
+    const label = sanitizeLocalizedTextMap(uiObj.label, 24);
+    if (label) {
+      const ui: PluginSlotUiMeta = { label };
+      const shortLabel = sanitizeLocalizedTextMap(uiObj.short_label, 10);
+      if (shortLabel) ui.short_label = shortLabel;
+      const tooltip = sanitizeLocalizedTextMap(uiObj.tooltip, 80);
+      if (tooltip) ui.tooltip = tooltip;
+      if (typeof uiObj.icon === "string" && PLUGIN_ICON_WHITELIST.has(uiObj.icon.trim())) {
+        ui.icon = uiObj.icon.trim();
+      }
+      const act = uiObj.action;
+      if (
+        act === "open_floating" ||
+        act === "open_drawer" ||
+        act === "open_modal" ||
+        act === "open_workspace" ||
+        act === "toggle" ||
+        act === "command"
+      ) {
+        ui.action = act as PluginSlotActionKind;
+      }
+      if (typeof uiObj.order === "number" && Number.isFinite(uiObj.order)) {
+        ui.order = Math.max(0, Math.min(1000, Math.round(uiObj.order)));
+      }
+      if (
+        uiObj.pin_priority === "auto" ||
+        uiObj.pin_priority === "primary" ||
+        uiObj.pin_priority === "overflow"
+      ) {
+        ui.pin_priority = uiObj.pin_priority as PluginSlotPinPriority;
+      }
+      if (uiObj.when && typeof uiObj.when === "object" && !Array.isArray(uiObj.when)) {
+        const w = uiObj.when as Record<string, unknown>;
+        const when: PluginSlotWhenClause = {};
+        if (w.session === "any" || w.session === "connected" || w.session === "disconnected") {
+          when.session = w.session;
+        }
+        if (Array.isArray(w.platforms)) {
+          const plats = w.platforms.filter(
+            (p): p is "desktop" | "mobile" | "web" =>
+              p === "desktop" || p === "mobile" || p === "web"
+          );
+          if (plats.length > 0) when.platforms = plats;
+        }
+        if (Array.isArray(w.host_os)) {
+          const osList = w.host_os.filter(
+            (o): o is "windows" | "macos" | "linux" | "android" | "ios" | "harmony" =>
+              o === "windows" ||
+              o === "macos" ||
+              o === "linux" ||
+              o === "android" ||
+              o === "ios" ||
+              o === "harmony"
+          );
+          if (osList.length > 0) when.host_os = osList;
+        }
+        ui.when = when;
+      }
+      if (uiObj.floating && typeof uiObj.floating === "object" && !Array.isArray(uiObj.floating)) {
+        const fl = uiObj.floating as Record<string, unknown>;
+        const width =
+          typeof fl.width === "number" && Number.isFinite(fl.width)
+            ? Math.max(240, Math.min(720, Math.round(fl.width)))
+            : undefined;
+        const height =
+          typeof fl.height === "number" && Number.isFinite(fl.height)
+            ? Math.max(220, Math.min(760, Math.round(fl.height)))
+            : undefined;
+        if (width !== undefined || height !== undefined) ui.floating = { width, height };
+      }
+      if (uiObj.drawer && typeof uiObj.drawer === "object" && !Array.isArray(uiObj.drawer)) {
+        const dr = uiObj.drawer as Record<string, unknown>;
+        if (typeof dr.width === "number" && Number.isFinite(dr.width)) {
+          ui.drawer = { width: Math.max(280, Math.min(520, Math.round(dr.width))) };
+        }
+      }
+      out.ui = ui;
+    }
+  }
+  return out;
+}
+
 function normalizeCustomManifest(
   id: string,
   raw: NonNullable<NativePluginHostSnapshotLike["installedManifests"]>[string]
@@ -313,26 +418,22 @@ function normalizeCustomManifest(
     id,
     version:
       typeof raw.version === "string" && raw.version.trim()
-        ? raw.version.trim()
+        ? sanitizeSlotPlainText(raw.version, 24)
         : "1.0.0",
     publisher:
       typeof raw.publisher === "string" && raw.publisher.trim()
-        ? raw.publisher.trim()
+        ? sanitizeSlotPlainText(raw.publisher, 48)
         : "community",
     displayName:
-      raw.display_name && typeof raw.display_name === "object"
-        ? { ...raw.display_name }
-        : { en: id, "zh-CN": id },
+      sanitizeLocalizedTextMap(raw.display_name, 48) ?? { en: id, "zh-CN": id },
     description:
-      raw.description && typeof raw.description === "object"
-        ? { ...raw.description }
-        : {},
+      sanitizeLocalizedTextMap(raw.description, 240) ?? {},
     category,
     permissions: Array.isArray(raw.permissions)
       ? raw.permissions.filter((p): p is string => typeof p === "string")
       : [],
     slots: Array.isArray(raw.slots)
-      ? raw.slots.filter((s) => s && typeof s.id === "string")
+      ? raw.slots.map(sanitizeSlotEntry).filter((s): s is PluginSlotManifestEntry => s !== null)
       : [],
   };
 }

@@ -44,6 +44,149 @@ const TEXT_EXTENSIONS: &[&str] = &[
 
 const SCRIPT_EXTENSIONS: &[&str] = &[".js", ".mjs", ".html", ".htm"];
 
+const PLUGIN_ICON_WHITELIST: &[&str] = &[
+    "puzzle", "sparkles", "bot", "folder-sync", "folder", "terminal",
+    "network", "globe", "palette", "keyboard", "gamepad", "monitor",
+    "mic", "power", "shield", "bell", "activity", "sliders",
+    "wrench", "eye", "camera", "scissors", "clipboard", "clock",
+    "compass", "cpu", "database", "download", "upload", "file-text",
+    "flame", "heart", "layers", "lock", "search", "star", "zap",
+];
+
+const PLUGIN_SLOT_ACTIONS: &[&str] = &[
+    "open_floating",
+    "open_drawer",
+    "open_modal",
+    "open_workspace",
+    "toggle",
+    "command",
+];
+
+fn validate_slot_localized_text(
+    val: &serde_json::Value,
+    field_name: &str,
+    max_chars: usize,
+    require_base_locales: bool,
+    findings: &mut Vec<KpkSecurityFinding>,
+) {
+    let Some(obj) = val.as_object() else {
+        push_err(
+            findings,
+            "gate4_manifest_and_scopes",
+            Some("manifest.json"),
+            format!("slots[].ui.{field_name} must be an object mapping locale -> string"),
+        );
+        return;
+    };
+    if require_base_locales {
+        for req in ["en", "zh-CN"] {
+            let ok = obj
+                .get(req)
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if !ok {
+                push_err(
+                    findings,
+                    "gate4_manifest_and_scopes",
+                    Some("manifest.json"),
+                    format!("slots[].ui.{field_name} must include non-empty '{req}'"),
+                );
+            }
+        }
+    }
+    for (loc, v) in obj {
+        let Some(text) = v.as_str() else {
+            push_err(
+                findings,
+                "gate4_manifest_and_scopes",
+                Some("manifest.json"),
+                format!("slots[].ui.{field_name}.{loc} must be a string"),
+            );
+            continue;
+        };
+        let char_len = text.chars().count();
+        if char_len == 0 || char_len > max_chars {
+            push_err(
+                findings,
+                "gate4_manifest_and_scopes",
+                Some("manifest.json"),
+                format!("slots[].ui.{field_name}.{loc} length {char_len} exceeds 1..={max_chars}"),
+            );
+        }
+        if text.contains('<') || text.contains('>') || text.chars().any(|c| c.is_control()) {
+            push_err(
+                findings,
+                "gate4_manifest_and_scopes",
+                Some("manifest.json"),
+                format!("slots[].ui.{field_name}.{loc} must be plain text without HTML or control chars"),
+            );
+        }
+    }
+}
+
+fn validate_slot_ui_entry(
+    slot: &serde_json::Value,
+    idx: usize,
+    findings: &mut Vec<KpkSecurityFinding>,
+) {
+    let Some(ui) = slot.get("ui") else {
+        return;
+    };
+    let Some(ui_obj) = ui.as_object() else {
+        push_err(
+            findings,
+            "gate4_manifest_and_scopes",
+            Some("manifest.json"),
+            format!("slots[{idx}].ui must be an object"),
+        );
+        return;
+    };
+    match ui_obj.get("label") {
+        Some(lbl) => validate_slot_localized_text(lbl, "label", 24, true, findings),
+        None => push_err(
+            findings,
+            "gate4_manifest_and_scopes",
+            Some("manifest.json"),
+            format!("slots[{idx}].ui.label is required"),
+        ),
+    }
+    if let Some(short_lbl) = ui_obj.get("short_label") {
+        validate_slot_localized_text(short_lbl, "short_label", 10, false, findings);
+    }
+    if let Some(tip) = ui_obj.get("tooltip") {
+        validate_slot_localized_text(tip, "tooltip", 80, false, findings);
+    }
+    if let Some(icon_val) = ui_obj.get("icon") {
+        let ok = icon_val
+            .as_str()
+            .map(|s| PLUGIN_ICON_WHITELIST.contains(&s))
+            .unwrap_or(false);
+        if !ok {
+            push_err(
+                findings,
+                "gate4_manifest_and_scopes",
+                Some("manifest.json"),
+                format!("slots[{idx}].ui.icon is not in the approved Lucide whitelist"),
+            );
+        }
+    }
+    if let Some(act_val) = ui_obj.get("action") {
+        let ok = act_val
+            .as_str()
+            .map(|s| PLUGIN_SLOT_ACTIONS.contains(&s))
+            .unwrap_or(false);
+        if !ok {
+            push_err(
+                findings,
+                "gate4_manifest_and_scopes",
+                Some("manifest.json"),
+                format!("slots[{idx}].ui.action must be a valid slot action kind"),
+            );
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct KpkSettingField {
     pub key: String,
@@ -630,6 +773,9 @@ pub fn scan_kpk_archive_bytes(
                         format!("runtime_tier {} must be 1, 2, or 3", m.runtime_tier),
                     );
                 }
+                for (idx, slot) in m.slots.iter().enumerate() {
+                    validate_slot_ui_entry(slot, idx, &mut findings);
+                }
                 for perm in &m.permissions {
                     let lower = perm.trim().to_ascii_lowercase();
                     if FORBIDDEN_PERMISSION_PREFIXES
@@ -1145,5 +1291,83 @@ mod tests {
         assert!(is_plugin_version_revoked(&crl.items, "dev.alice.bad", "1.2.3").is_some());
         assert!(is_plugin_version_revoked(&crl.items, "dev.alice.bad", "1.2.4").is_none());
         assert!(is_plugin_version_revoked(&crl.items, "dev.bob.all", "9.9.9").is_some());
+    }
+
+    #[test]
+    fn validates_abi_v1_3_slot_ui_and_button_i18n() {
+        let good = serde_json::json!({
+            "schema_version": 1,
+            "id": "dev.alice.uislot",
+            "version": "1.0.0",
+            "publisher": "alice",
+            "trust_tier": "verified",
+            "runtime_tier": 2,
+            "topology": "controller_only",
+            "min_app_semver": "0.1.9",
+            "host_plugin_api": 1,
+            "supported_platforms": ["macos", "windows"],
+            "category": "ops",
+            "license": "AGPL-3.0-only",
+            "permissions": ["ui.toolbar"],
+            "declared_domains": [],
+            "slots": [{
+                "id": "stage.toolbar",
+                "mode": "entry",
+                "entry": "ui/index.html",
+                "ui": {
+                    "label": { "zh-CN": "AI 助手", "en": "AI Assistant" },
+                    "short_label": { "zh-CN": "AI", "en": "AI" },
+                    "tooltip": { "zh-CN": "打开 AI 悬浮窗", "en": "Open AI floating dock" },
+                    "icon": "sparkles",
+                    "action": "open_floating"
+                }
+            }],
+            "settings_schema": [],
+            "display_name": { "en": "UI Slot", "zh-CN": "槽位插件" },
+            "description": { "en": "UI slot test" },
+            "search_keywords": ["ui"]
+        })
+        .to_string();
+        let (good_zip, _) = pack_signed(&[("manifest.json", good.as_bytes())], None);
+        let good_res = scan_kpk_archive_bytes(&good_zip, None);
+        assert!(good_res.passed, "expected pass, got: {:?}", good_res.findings);
+
+        let bad = serde_json::json!({
+            "schema_version": 1,
+            "id": "dev.alice.badslot",
+            "version": "1.0.0",
+            "publisher": "alice",
+            "trust_tier": "verified",
+            "runtime_tier": 2,
+            "topology": "controller_only",
+            "min_app_semver": "0.1.9",
+            "host_plugin_api": 1,
+            "supported_platforms": ["macos"],
+            "category": "ops",
+            "license": "AGPL-3.0-only",
+            "permissions": ["ui.toolbar"],
+            "declared_domains": [],
+            "slots": [{
+                "id": "stage.toolbar",
+                "ui": {
+                    "label": { "en": "<b>This label is way too long for a button</b>" },
+                    "icon": "unknown-icon-xyz",
+                    "action": "evil_exec"
+                }
+            }],
+            "settings_schema": [],
+            "display_name": { "en": "Bad Slot" },
+            "description": { "en": "Bad slot test" },
+            "search_keywords": ["bad"]
+        })
+        .to_string();
+        let (bad_zip, _) = pack_signed(&[("manifest.json", bad.as_bytes())], None);
+        let bad_res = scan_kpk_archive_bytes(&bad_zip, None);
+        assert!(!bad_res.passed);
+        assert!(bad_res.findings.iter().any(|f| f.message.contains("zh-CN")));
+        assert!(bad_res.findings.iter().any(|f| f.message.contains("exceeds")));
+        assert!(bad_res.findings.iter().any(|f| f.message.contains("plain text")));
+        assert!(bad_res.findings.iter().any(|f| f.message.contains("whitelist")));
+        assert!(bad_res.findings.iter().any(|f| f.message.contains("action kind")));
     }
 }

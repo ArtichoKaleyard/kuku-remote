@@ -5,7 +5,7 @@ import { Table, TableBody, TableCell, TableHeader, TableHead, TableRow } from "@
 import { Skeleton } from "@/components/ui/skeleton";
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription } from "@/components/ui/empty";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { copyTextSafe, remoteApi } from "../api/remote";
+import { copyTextSafe, isWebControllerRuntime, remoteApi } from "../api/remote";
 import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import {
   BookOpen, Camera, ChevronRight, CircleHelp, Copy, Download, Ellipsis, Eye, EyeOff,
@@ -53,6 +53,7 @@ import {
   type DeviceUserMetaMap,
 } from "../utils/deviceMetadata";
 import { KukuLogo } from "./Icons";
+import { PluginSlotMount } from "../plugins/PluginSlotMount";
 import {
   formatCleanPeerAddr,
   isHostOnLan,
@@ -1651,6 +1652,16 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
           {screenWallEnabled && !isHeadless && <Button variant="ghost" aria-pressed={onWall} onClick={onToggleWallPin}>
             <LayoutGrid />{onWall?t("desk.removeWall"):t("proHome.toolMultiScreen")}<ChevronRight />
           </Button>}
+          <PluginSlotMount
+            slotId="device.action"
+            variant="device-action"
+            t={t}
+            platform={isWebControllerRuntime() ? "web" : "desktop"}
+            connected={selectedItem.online}
+            deviceId={selectedItem.deviceId}
+            hostId={selectedItem.kind === "connected" ? selectedItem.host.host_id : selectedItem.node.device_id}
+            hostOs={selectedItem.platformKind}
+          />
         </div>
       </Card>
       {appLauncherEnabled && isAndroidOrVm && (loadingApps || (selectedItem.kind==="connected" && remoteApps.length>0)) && <>
@@ -2622,6 +2633,15 @@ export function WorkbenchToolboxView({
           </ItemGroup>
         </section>
       ))}
+      <PluginSlotMount
+        slotId="nav.workspace"
+        variant="toolbox"
+        t={t}
+        platform={isWebControllerRuntime() ? "web" : "desktop"}
+        connected={Boolean(selectedItem?.online)}
+        deviceId={selectedItem?.deviceId ?? null}
+        hostOs={selectedItem?.platformKind ?? null}
+      />
     </section>
   );
 }

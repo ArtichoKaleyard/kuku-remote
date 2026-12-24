@@ -6,7 +6,53 @@ export type PluginSlotId =
   | "stage.overlay"
   | "stage.sidebar"
   | "device.action"
-  | "nav.workspace";
+  | "nav.workspace"
+  | "floating.panel"
+  | "theme.pack";
+
+export type PluginSlotActionKind =
+  | "open_floating"
+  | "open_drawer"
+  | "open_modal"
+  | "open_workspace"
+  | "toggle"
+  | "command";
+
+export type PluginSlotPinPriority = "auto" | "primary" | "overflow";
+
+export interface PluginSlotWhenClause {
+  session?: "any" | "connected" | "disconnected";
+  platforms?: Array<"desktop" | "mobile" | "web">;
+  host_os?: Array<"windows" | "macos" | "linux" | "android" | "ios" | "harmony">;
+}
+
+export interface PluginSlotUiMeta {
+  label: Record<string, string>;
+  short_label?: Record<string, string>;
+  tooltip?: Record<string, string>;
+  icon?: string;
+  action?: PluginSlotActionKind;
+  order?: number;
+  pin_priority?: PluginSlotPinPriority;
+  when?: PluginSlotWhenClause;
+  floating?: { width?: number; height?: number };
+  drawer?: { width?: number };
+}
+
+export interface PluginSlotManifestEntry {
+  id: string;
+  mode?: string;
+  entry?: string;
+  ui?: PluginSlotUiMeta;
+}
+
+export interface PluginSlotDynamicState {
+  label?: Record<string, string> | string;
+  tooltip?: Record<string, string> | string;
+  badge?: string | number | null;
+  active?: boolean;
+  disabled?: boolean;
+}
 
 export type PluginTrustTier = "official" | "verified" | "local_dev";
 export type PluginRuntimeTier = 1 | 2 | 3;
@@ -97,7 +143,7 @@ export interface InstalledCustomPluginManifest {
   description: Record<string, string>;
   category: PluginCategory;
   permissions: string[];
-  slots: Array<{ id: string; mode?: string; entry?: string }>;
+  slots: PluginSlotManifestEntry[];
 }
 
 export interface PluginsStateDocument {

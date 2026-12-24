@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import type { PluginSlotDynamicState, PluginSlotManifestEntry } from "./pluginTypes.ts";
 import { pluginRegistry } from "./pluginRegistry.ts";
 
 export const ALLOWED_THEME_TOKENS: ReadonlySet<string> = new Set([
@@ -108,6 +109,14 @@ export interface RuntimeBinaryStream {
   compression: "none" | "gzip" | "deflate";
   bytesWritten: number;
   openedAtMs: number;
+}
+
+export interface RuntimePluginSurface {
+  pluginId: string;
+  title: string;
+  entryPath: string;
+  permissions: string[];
+  width?: number;
 }
 
 export interface PluginBusEvent {
@@ -274,6 +283,10 @@ let appliedThemeTokens: string[] = [];
 let activeCursor: RuntimeCursorSpec | null = null;
 const gestures = new Map<string, RuntimeGestureBinding>();
 const floatingPanels = new Map<string, RuntimeFloatingPanel>();
+const slotDynamicStates = new Map<string, Record<string, PluginSlotDynamicState>>();
+let activeDrawer: RuntimePluginSurface | null = null;
+let activeModal: RuntimePluginSurface | null = null;
+let activeWorkspace: RuntimePluginSurface | null = null;
 const streams = new Map<string, RuntimeBinaryStream>();
 const notifTimestamps = new Map<string, number[]>();
 const eventSubscribers = new Set<(ev: PluginBusEvent) => void>();
@@ -320,6 +333,7 @@ export function subscribeStageLongPressProgress(fn: LongPressListener): () => vo
 
 let cachedGestures: RuntimeGestureBinding[] = [];
 let cachedPanels: RuntimeFloatingPanel[] = [];
+let cachedSlotStates: Record<string, Record<string, PluginSlotDynamicState>> = {};
 
 const DEFAULT_NET_POLICY: RuntimeNetworkPolicy = {
   prefer_lan: true,
@@ -363,6 +377,11 @@ function saveJsonStorage(key: string, value: unknown): void {
 function rebuildCachesAndNotify(): void {
   cachedGestures = [...gestures.values()];
   cachedPanels = [...floatingPanels.values()];
+  const nextSlots: Record<string, Record<string, PluginSlotDynamicState>> = {};
+  for (const [pid, map] of slotDynamicStates.entries()) {
+    nextSlots[pid] = { ...map };
+  }
+  cachedSlotStates = nextSlots;
   for (const fn of stateSubscribers) {
     fn();
   }
@@ -665,6 +684,242 @@ export function usePluginFloatingPanels(): RuntimeFloatingPanel[] {
   );
 }
 
+// ---------- ABI v1.3 Dynamic Slot State & Host Surfaces ----------
+
+export function setPluginSlotState(
+  pluginId: string,
+  slotId: string,
+  patch: PluginSlotDynamicState
+): void {
+  const cur = slotDynamicStates.get(pluginId) ?? {};
+  const prev = cur[slotId] ?? {};
+  const next: PluginSlotDynamicState = { ...prev };
+  if (patch.label !== undefined) next.label = patch.label;
+  if (patch.tooltip !== undefined) next.tooltip = patch.tooltip;
+  if (patch.badge !== undefined) next.badge = patch.badge;
+  if (patch.active !== undefined) next.active = Boolean(patch.active);
+  if (patch.disabled !== undefined) next.disabled = Boolean(patch.disabled);
+  slotDynamicStates.set(pluginId, { ...cur, [slotId]: next });
+  rebuildCachesAndNotify();
+}
+
+export function getPluginSlotState(
+  pluginId: string,
+  slotId: string
+): PluginSlotDynamicState | null {
+  return slotDynamicStates.get(pluginId)?.[slotId] ?? null;
+}
+
+export function usePluginSlotStates(): Record<string, Record<string, PluginSlotDynamicState>> {
+  return useSyncExternalStore(
+    subscribeState,
+    () => cachedSlotStates,
+    () => ({})
+  );
+}
+
+export function openPluginDrawer(surface: RuntimePluginSurface): void {
+  activeDrawer = {
+    ...surface,
+    width: surface.width !== undefined ? clamp(surface.width, 280, 520) : 360,
+  };
+  rebuildCachesAndNotify();
+}
+
+export function closePluginDrawer(): void {
+  if (activeDrawer) {
+    activeDrawer = null;
+    rebuildCachesAndNotify();
+  }
+}
+
+export function useActivePluginDrawer(): RuntimePluginSurface | null {
+  return useSyncExternalStore(
+    subscribeState,
+    () => activeDrawer,
+    () => null
+  );
+}
+
+export function openPluginModal(surface: RuntimePluginSurface): void {
+  activeModal = { ...surface };
+  rebuildCachesAndNotify();
+}
+
+export function closePluginModal(): void {
+  if (activeModal) {
+    activeModal = null;
+    rebuildCachesAndNotify();
+  }
+}
+
+export function useActivePluginModal(): RuntimePluginSurface | null {
+  return useSyncExternalStore(
+    subscribeState,
+    () => activeModal,
+    () => null
+  );
+}
+
+export function openPluginWorkspace(surface: RuntimePluginSurface): void {
+  activeWorkspace = { ...surface };
+  rebuildCachesAndNotify();
+}
+
+export function closePluginWorkspace(): void {
+  if (activeWorkspace) {
+    activeWorkspace = null;
+    rebuildCachesAndNotify();
+  }
+}
+
+export function useActivePluginWorkspace(): RuntimePluginSurface | null {
+  return useSyncExternalStore(
+    subscribeState,
+    () => activeWorkspace,
+    () => null
+  );
+}
+
+export function dispatchPluginSlotAction(params: {
+  pluginId: string;
+  slot: PluginSlotManifestEntry;
+  title: string;
+  permissions: string[];
+  deviceId?: string | null;
+  hostId?: string | null;
+  hostOs?: string | null;
+}): void {
+  const { pluginId, slot, title, permissions, deviceId, hostId, hostOs } = params;
+  const action =
+    slot.ui?.action ??
+    (slot.id === "floating.panel"
+      ? "open_floating"
+      : slot.id === "stage.sidebar"
+      ? "open_drawer"
+      : slot.id === "nav.workspace"
+      ? "open_workspace"
+      : "open_modal");
+  const entryPath = slot.entry?.trim() || "ui/index.html";
+  if (action === "open_floating") {
+    openPluginFloatingPanel({
+      pluginId,
+      title,
+      entryPath,
+      permissions,
+      width: slot.ui?.floating?.width,
+      height: slot.ui?.floating?.height,
+    });
+    return;
+  }
+  if (action === "open_drawer") {
+    openPluginDrawer({
+      pluginId,
+      title,
+      entryPath,
+      permissions,
+      width: slot.ui?.drawer?.width,
+    });
+    return;
+  }
+  if (action === "open_workspace") {
+    openPluginWorkspace({ pluginId, title, entryPath, permissions });
+    return;
+  }
+  if (action === "toggle") {
+    const prev = getPluginSlotState(pluginId, slot.id);
+    const nextActive = !prev?.active;
+    setPluginSlotState(pluginId, slot.id, { active: nextActive });
+    emitPluginBusEvent({
+      name: "slot.clicked",
+      targetPluginId: pluginId,
+      params: {
+        slotId: slot.id,
+        active: nextActive,
+        deviceId: deviceId ?? null,
+        hostId: hostId ?? null,
+        hostOs: hostOs ?? null,
+      },
+    });
+    return;
+  }
+  if (action === "command") {
+    emitPluginBusEvent({
+      name: "slot.clicked",
+      targetPluginId: pluginId,
+      params: {
+        slotId: slot.id,
+        deviceId: deviceId ?? null,
+        hostId: hostId ?? null,
+        hostOs: hostOs ?? null,
+      },
+    });
+    return;
+  }
+  openPluginModal({ pluginId, title, entryPath, permissions });
+}
+
+export function collectHostDesignTokens(themeOverride?: string): {
+  theme: string;
+  dir: "ltr" | "rtl";
+  tokens: Record<string, string>;
+} {
+  const isDark =
+    themeOverride === "dark" ||
+    (typeof document !== "undefined" &&
+      document.documentElement.classList.contains("dark"));
+  const resolvedTheme = isDark ? "dark" : "light";
+  const fallback = isDark
+    ? {
+        "--kuku-bg": "#0f172a",
+        "--kuku-surface": "#1e293b",
+        "--kuku-fg": "#f8fafc",
+        "--kuku-muted": "#94a3b8",
+        "--kuku-border": "#334155",
+        "--kuku-primary": "#3b82f6",
+        "--kuku-primary-fg": "#ffffff",
+        "--kuku-danger": "#ef4444",
+        "--kuku-radius": "8px",
+        "--kuku-font": "system-ui, sans-serif",
+      }
+    : {
+        "--kuku-bg": "#f8fafc",
+        "--kuku-surface": "#ffffff",
+        "--kuku-fg": "#0f172a",
+        "--kuku-muted": "#64748b",
+        "--kuku-border": "#e2e8f0",
+        "--kuku-primary": "#2563eb",
+        "--kuku-primary-fg": "#ffffff",
+        "--kuku-danger": "#dc2626",
+        "--kuku-radius": "8px",
+        "--kuku-font": "system-ui, sans-serif",
+      };
+  if (typeof window === "undefined" || typeof document === "undefined") {
+    return { theme: resolvedTheme, dir: "ltr", tokens: fallback };
+  }
+  const cs = window.getComputedStyle(document.documentElement);
+  const pick = (name: string, fb: string) => {
+    const val = cs.getPropertyValue(name).trim();
+    return val || fb;
+  };
+  return {
+    theme: resolvedTheme,
+    dir: document.documentElement.dir === "rtl" ? "rtl" : "ltr",
+    tokens: {
+      "--kuku-bg": pick("--background", fallback["--kuku-bg"]),
+      "--kuku-surface": pick("--card", fallback["--kuku-surface"]),
+      "--kuku-fg": pick("--foreground", fallback["--kuku-fg"]),
+      "--kuku-muted": pick("--muted-foreground", fallback["--kuku-muted"]),
+      "--kuku-border": pick("--border", fallback["--kuku-border"]),
+      "--kuku-primary": pick("--primary", fallback["--kuku-primary"]),
+      "--kuku-primary-fg": pick("--primary-foreground", fallback["--kuku-primary-fg"]),
+      "--kuku-danger": pick("--destructive", fallback["--kuku-danger"]),
+      "--kuku-radius": pick("--radius", fallback["--kuku-radius"]),
+      "--kuku-font": pick("--font-sans", fallback["--kuku-font"]),
+    },
+  };
+}
+
 // ---------- Network & Media QoS Policies ----------
 
 export function getPluginNetworkPolicy(): RuntimeNetworkPolicy {
@@ -828,6 +1083,21 @@ export function revokePluginRuntimeResources(pluginId: string): void {
     }
   }
   if (floatingPanels.delete(pluginId)) {
+    changed = true;
+  }
+  if (slotDynamicStates.delete(pluginId)) {
+    changed = true;
+  }
+  if (activeDrawer?.pluginId === pluginId) {
+    activeDrawer = null;
+    changed = true;
+  }
+  if (activeModal?.pluginId === pluginId) {
+    activeModal = null;
+    changed = true;
+  }
+  if (activeWorkspace?.pluginId === pluginId) {
+    activeWorkspace = null;
     changed = true;
   }
   for (const [sid, st] of [...streams.entries()]) {

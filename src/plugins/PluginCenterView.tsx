@@ -40,6 +40,7 @@ import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { getOfficialPluginDescriptor, isOfficialPluginId } from "./officialCatalog";
 import { PluginIframeSandbox, type PluginIframeSandboxHostContext } from "./PluginIframeSandbox";
+import { resolvePluginLocalizedText } from "./pluginI18n";
 import { openPluginFloatingPanel } from "./pluginRuntimeBus";
 import {
   detectLegacyPluginMigrations,
@@ -72,6 +73,7 @@ export interface PluginCenterViewProps {
   isWebRuntime: boolean;
   isNativeMobilePlatform: boolean;
   isMobile?: boolean;
+  currentLocale?: string;
   onBack?: () => void;
   onBackMobile?: () => void;
   backHandlerRef?: MutableRefObject<(() => boolean) | null>;
@@ -116,6 +118,7 @@ export function PluginCenterView({
   isWebRuntime,
   isNativeMobilePlatform,
   isMobile = false,
+  currentLocale,
   onBack,
   onBackMobile,
   backHandlerRef,
@@ -1111,8 +1114,9 @@ export function PluginCenterView({
             {customInstalledPlugins.map(([id, st]) => {
               const isEnabled = Boolean(st.enabled && !st.quarantined);
               const cm = snapshot.customManifests?.[id];
-              const displayTitle = cm?.displayName?.["zh-CN"] || cm?.displayName?.en || id;
-              const displayDesc = cm?.description?.["zh-CN"] || cm?.description?.en || "";
+              const activeLocale = currentLocale ?? sandboxHostContext?.locale;
+              const displayTitle = resolvePluginLocalizedText(cm?.displayName, activeLocale, id, 48);
+              const displayDesc = resolvePluginLocalizedText(cm?.description, activeLocale, "", 240);
               const perms = cm?.permissions?.length
                 ? cm.permissions
                 : ["storage.local", "ui.settings"];
@@ -1238,11 +1242,14 @@ export function PluginCenterView({
           <DialogContent className="w-[min(calc(100dvw-24px),46rem)] max-h-[85dvh] max-w-2xl overflow-y-auto">
             <DialogHeader>
               <DialogTitle className="font-mono text-sm">
-                {(sandboxPluginId &&
-                  (snapshot.customManifests?.[sandboxPluginId]?.displayName?.["zh-CN"] ||
-                    snapshot.customManifests?.[sandboxPluginId]?.displayName?.en)) ||
-                  sandboxPluginId ||
-                  ""}
+                {sandboxPluginId
+                  ? resolvePluginLocalizedText(
+                      snapshot.customManifests?.[sandboxPluginId]?.displayName,
+                      currentLocale ?? sandboxHostContext?.locale,
+                      sandboxPluginId,
+                      48
+                    )
+                  : ""}
               </DialogTitle>
             </DialogHeader>
             {sandboxPluginId && (() => {
@@ -1253,12 +1260,18 @@ export function PluginCenterView({
               const entryPath =
                 cm?.slots?.find((s) => typeof s.entry === "string" && s.entry.trim())?.entry ||
                 "ui/index.html";
+              const resolvedTitle = resolvePluginLocalizedText(
+                cm?.displayName,
+                currentLocale ?? sandboxHostContext?.locale,
+                sandboxPluginId,
+                48
+              );
               return (
                 <PluginIframeSandbox
                   pluginId={sandboxPluginId}
                   entryPath={entryPath}
                   permissions={perms}
-                  title={cm?.displayName?.en || sandboxPluginId}
+                  title={resolvedTitle}
                   hostContext={
                     sandboxHostContext ?? {
                       hosts: (richPanelContext?.hosts as ConnectedHostView[] | undefined) ?? [],

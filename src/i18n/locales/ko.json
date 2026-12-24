@@ -4259,7 +4259,11 @@
     "cloudMarketTitle": "클라우드 플러그인 마켓",
     "cloudBuiltInBadge": "공식 내장",
     "cloudInstalledBadge": "설치됨",
-    "permissionsCountBadge": "권한 {count}개"
+    "permissionsCountBadge": "권한 {count}개",
+    "moreSlotTools": "플러그인 도구",
+    "toolboxExtGroup": "플러그인 확장",
+    "surfaceCloseBtn": "닫기",
+    "slotActionOpen": "열기"
   },
   "pluginCatalog": {
     "terminal": {

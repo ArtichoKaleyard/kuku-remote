@@ -4258,7 +4258,11 @@
     "cloudMarketTitle": "云端插件市场",
     "cloudBuiltInBadge": "官方内置",
     "cloudInstalledBadge": "已安装",
-    "permissionsCountBadge": "{count} 项权限"
+    "permissionsCountBadge": "{count} 项权限",
+    "moreSlotTools": "插件工具",
+    "toolboxExtGroup": "插件扩展",
+    "surfaceCloseBtn": "关闭",
+    "slotActionOpen": "打开"
   },
   "pluginCatalog": {
     "terminal": {

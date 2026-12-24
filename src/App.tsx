@@ -227,6 +227,7 @@ import {
   type FolderMappingRule,
 } from "./plugins/folderMappingEngine";
 import { PluginFloatingDock } from "./plugins/PluginFloatingDock";
+import { PluginSurfaceHost } from "./plugins/PluginSurfaceHost";
 import type { PluginIframeSandboxHostContext } from "./plugins/PluginIframeSandbox";
 import { emitPluginBusEvent } from "./plugins/pluginRuntimeBus";
 import type { LegacyMigrationSignals, OfficialPluginId } from "./plugins/pluginTypes";
@@ -22022,6 +22023,7 @@ export default function App() {
           : undefined
       }
       onOpenPlugins={() => setActiveSection("plugins")}
+      sandboxHostContext={pluginSandboxHostContext}
       account={account}
       policy={policy}
       flavorInfo={flavorInfo}
@@ -24181,6 +24183,7 @@ export default function App() {
     () => ({
       appVersion: "0.1.9",
       platform: isNativeMobilePlatform() ? "mobile" : isWebControllerRuntime() ? "web" : "desktop",
+      locale: language,
       theme,
       hosts,
       activeHostId: activeHost?.host_id ?? null,
@@ -24287,6 +24290,7 @@ export default function App() {
           isWebRuntime={isWebControllerRuntime()}
           isNativeMobilePlatform={isNativeMobilePlatform()}
           isMobile={isMobileUi}
+          currentLocale={language}
           onBack={() => setActiveSection(prevNonPluginSectionRef.current || "devices")}
           onBackMobile={() => openSettings()}
           backHandlerRef={pluginsBackHandlerRef}
@@ -24963,7 +24967,12 @@ export default function App() {
         >
           {renderStageView(false)}
           {sharedModals}
-      <PluginFloatingDock hostContext={pluginSandboxHostContext} />
+          <PluginFloatingDock hostContext={pluginSandboxHostContext} />
+          <PluginSurfaceHost
+            hostContext={pluginSandboxHostContext}
+            isMobile={isMobileUi}
+            closeLabel={t("plugins.surfaceCloseBtn")}
+          />
         </div>
       );
     }
@@ -25286,7 +25295,12 @@ export default function App() {
           onOpenAppLockSetup={() => setAppLockSetupOpen(true)}
         />
         {sharedModals}
-      <PluginFloatingDock hostContext={pluginSandboxHostContext} />
+        <PluginFloatingDock hostContext={pluginSandboxHostContext} />
+        <PluginSurfaceHost
+          hostContext={pluginSandboxHostContext}
+          isMobile={isMobileUi}
+          closeLabel={t("plugins.surfaceCloseBtn")}
+        />
       </div>
     );
   }
@@ -25794,6 +25808,11 @@ export default function App() {
 
       {sharedModals}
       <PluginFloatingDock hostContext={pluginSandboxHostContext} />
+      <PluginSurfaceHost
+        hostContext={pluginSandboxHostContext}
+        isMobile={isMobileUi}
+        closeLabel={t("plugins.surfaceCloseBtn")}
+      />
       {CLOUD_COMPILED_IN && cloudEnabled && autoRollbackNotice && (
         <AutoRollbackRecoveryDialog
           notice={autoRollbackNotice}

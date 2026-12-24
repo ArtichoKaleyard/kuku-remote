@@ -20,9 +20,11 @@ import {
   canDeliverPluginNotification,
   closePluginBinaryStream,
   detectMultiTouchSwipe,
+  dispatchPluginSlotAction,
   getActivePluginThemeKey,
   getPluginMediaQosPolicy,
   getPluginNetworkPolicy,
+  getPluginSlotState,
   isSafeCssValue,
   isWithinMoveTolerance,
   listPluginGestures,
@@ -37,7 +39,9 @@ import {
   sanitizeThemeTokens,
   setPluginMediaQosPolicy,
   setPluginNetworkPolicy,
+  setPluginSlotState,
   setPluginStageCursor,
+  subscribePluginBusEvents,
   subscribeStageLongPressProgress,
   subscribeStagePointerPosition,
   validatePluginFetchUrl,
@@ -171,5 +175,69 @@ describe("pluginRuntimeBus (ABI v1.2)", () => {
     assert.equal(seenLp, null);
     offPos();
     offLp();
+  });
+
+  it("manages ABI v1.3 dynamic slot states, dispatch actions, and revokes on cleanup", () => {
+    const pid = "dev.acme.slotbus";
+    setPluginSlotState(pid, "stage.toolbar", { badge: "2", active: false, label: "Sync" });
+    assert.deepEqual(getPluginSlotState(pid, "stage.toolbar"), {
+      badge: "2",
+      active: false,
+      label: "Sync",
+    });
+
+    let clickedActive: boolean | undefined;
+    const offEv = subscribePluginBusEvents((ev) => {
+      if (ev.name === "slot.clicked" && ev.targetPluginId === pid) {
+        clickedActive = Boolean(ev.params.active);
+      }
+    });
+
+    dispatchPluginSlotAction({
+      pluginId: pid,
+      slot: {
+        id: "stage.toolbar",
+        ui: { label: { en: "Sync", "zh-CN": "Sync" }, action: "toggle" },
+      },
+      title: "Sync",
+      permissions: ["ui.toolbar"],
+    });
+    assert.equal(clickedActive, true);
+    assert.equal(getPluginSlotState(pid, "stage.toolbar")?.active, true);
+
+    dispatchPluginSlotAction({
+      pluginId: pid,
+      slot: {
+        id: "stage.sidebar",
+        entry: "ui/index.html",
+        ui: { label: { en: "Drawer", "zh-CN": "Drawer" }, action: "open_drawer", drawer: { width: 400 } },
+      },
+      title: "Drawer",
+      permissions: ["ui.workspace"],
+    });
+    dispatchPluginSlotAction({
+      pluginId: pid,
+      slot: {
+        id: "device.action",
+        entry: "ui/index.html",
+        ui: { label: { en: "Modal", "zh-CN": "Modal" }, action: "open_modal" },
+      },
+      title: "Modal",
+      permissions: ["ui.workspace"],
+    });
+    dispatchPluginSlotAction({
+      pluginId: pid,
+      slot: {
+        id: "nav.workspace",
+        entry: "ui/index.html",
+        ui: { label: { en: "Space", "zh-CN": "Space" }, action: "open_workspace" },
+      },
+      title: "Space",
+      permissions: ["ui.workspace"],
+    });
+
+    revokePluginRuntimeResources(pid);
+    assert.equal(getPluginSlotState(pid, "stage.toolbar"), null);
+    offEv();
   });
 });

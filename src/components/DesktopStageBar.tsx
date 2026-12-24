@@ -11,6 +11,7 @@ import {
   remoteApi,
 } from "../api/remote";
 import { KrSelect } from "./KrSelect";
+import { PluginSlotMount } from "../plugins/PluginSlotMount";
 import { supportsCaptureExcludedPrivacyBlackout } from "../types/remote";
 import type {
   AccountSessionView,
@@ -4190,6 +4191,16 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                   )}
                 </Button>
               )}
+              <PluginSlotMount
+                slotId="stage.toolbar"
+                variant="stage-bar"
+                t={t}
+                platform={isWebControllerRuntime() ? "web" : "desktop"}
+                connected={Boolean(activeHost?.connected)}
+                hostId={activeHost?.host_id ?? null}
+                deviceId={activeTarget?.id ?? null}
+                hostOs={activeHost?.host_platform ?? null}
+              />
 
               <Button variant="ghost" size="icon-xs"
                 type="button"
@@ -5884,6 +5895,17 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           {portMappingActiveCount > 0 ? ` (${portMappingActiveCount})` : ""}
                         </Button>
                       )}
+                      <PluginSlotMount
+                        slotId="stage.toolbar"
+                        variant="stage-grid"
+                        t={t}
+                        platform={isWebControllerRuntime() ? "web" : "desktop"}
+                        connected={Boolean(activeHost?.connected)}
+                        hostId={activeHost?.host_id ?? null}
+                        deviceId={activeTarget?.id ?? null}
+                        hostOs={activeHost?.host_platform ?? null}
+                        onAfterAction={() => setOpenMenu("none")}
+                      />
                       <Button variant="outline" size="xs"
                         type="button"
                         className="kr-pro-chip-btn"

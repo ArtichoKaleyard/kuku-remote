@@ -4259,7 +4259,11 @@
     "cloudMarketTitle": "Place de marché cloud",
     "cloudBuiltInBadge": "Officiel",
     "cloudInstalledBadge": "Installé",
-    "permissionsCountBadge": "{count} droits"
+    "permissionsCountBadge": "{count} droits",
+    "moreSlotTools": "Outils de plugins",
+    "toolboxExtGroup": "Extensions de plugins",
+    "surfaceCloseBtn": "Fermer",
+    "slotActionOpen": "Ouvrir"
   },
   "pluginCatalog": {
     "terminal": {
