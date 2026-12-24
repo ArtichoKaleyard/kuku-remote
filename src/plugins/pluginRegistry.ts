@@ -294,6 +294,7 @@ export interface NativePluginHostSnapshotLike {
       repository_url?: string;
       support_url?: string;
       permissions?: string[];
+      declared_domains?: string[];
       slots?: Array<{ id: string; mode?: string; entry?: string; ui?: Record<string, unknown> }>;
     }
   >;
@@ -457,6 +458,9 @@ function normalizeCustomManifest(
         : undefined,
     permissions: Array.isArray(raw.permissions)
       ? raw.permissions.filter((p): p is string => typeof p === "string")
+      : [],
+    declaredDomains: Array.isArray(raw.declared_domains)
+      ? raw.declared_domains.filter((d): d is string => typeof d === "string")
       : [],
     slots: Array.isArray(raw.slots)
       ? raw.slots.map(sanitizeSlotEntry).filter((s): s is PluginSlotManifestEntry => s !== null)

@@ -4311,7 +4311,17 @@
     "configResetToast": "已恢復 {name} 的預設設定。",
     "installedBuiltInFallbackToast": "雲端暫無獨立包，已啟用本機 {name} 模組。",
     "uninstallBundledBlockedToast": "內建外掛無法解除安裝，可停用或恢復預設設定。",
-    "missingVerifyPubkeyErr": "未取得外掛市場驗簽公鑰，請先點擊同步市場。"
+    "missingVerifyPubkeyErr": "未取得外掛市場驗簽公鑰，請先點擊同步市場。",
+    "checkUpdatesBtn": "檢查更新",
+    "updateAllBtn": "一鍵更新全部 ({count})",
+    "updatingAllBtn": "批次更新中...",
+    "batchUpdatedToast": "已更新 {updated} 個外掛。",
+    "noUpdatesToast": "所有已安裝外掛均為最新版本。",
+    "permDiffTitle": "確認新增權限",
+    "permDiffDesc": "安裝或升級 {name}（{from} → {to}）需要以下新增權限或網路網域，請確認是否繼續。",
+    "permDiffAddedPerms": "新增權限",
+    "permDiffAddedDomains": "新增網路網域",
+    "permDiffConfirmBtn": "確認並安裝"
   },
   "pluginCatalog": {
     "terminal": {

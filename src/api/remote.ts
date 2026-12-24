@@ -5528,6 +5528,8 @@ export interface CloudPluginReleaseInfo {
   signatureHex: string;
   downloadUrl: string;
   fileSizeBytes: number;
+  permissions?: string[];
+  declaredDomains?: string[];
 }
 
 export interface CloudPluginFeedbackItem {

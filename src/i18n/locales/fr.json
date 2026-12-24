@@ -4311,7 +4311,17 @@
     "configResetToast": "Paramètres par défaut restaurés pour {name}.",
     "installedBuiltInFallbackToast": "Aucun paquet cloud publié ; module local {name} activé.",
     "uninstallBundledBlockedToast": "Les plugins intégrés ne peuvent pas être désinstallés.",
-    "missingVerifyPubkeyErr": "Clé de vérification manquante. Synchronisez d'abord le catalogue."
+    "missingVerifyPubkeyErr": "Clé de vérification manquante. Synchronisez d'abord le catalogue.",
+    "checkUpdatesBtn": "Vérifier les MàJ",
+    "updateAllBtn": "Tout mettre à jour ({count})",
+    "updatingAllBtn": "Mise à jour...",
+    "batchUpdatedToast": "{updated} plugin(s) mis à jour.",
+    "noUpdatesToast": "Tous les plugins sont à jour.",
+    "permDiffTitle": "Confirmer les nouvelles permissions",
+    "permDiffDesc": "{name} ({from} → {to}) demande les nouvelles permissions ou domaines suivants.",
+    "permDiffAddedPerms": "Permissions ajoutées",
+    "permDiffAddedDomains": "Domaines ajoutés",
+    "permDiffConfirmBtn": "Approuver et installer"
   },
   "pluginCatalog": {
     "terminal": {

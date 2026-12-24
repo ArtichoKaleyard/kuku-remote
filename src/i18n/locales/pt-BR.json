@@ -4311,7 +4311,17 @@
     "configResetToast": "Configurações padrão restauradas para {name}.",
     "installedBuiltInFallbackToast": "Sem pacote na nuvem ainda; módulo local {name} ativado.",
     "uninstallBundledBlockedToast": "Plugins embutidos não podem ser desinstalados.",
-    "missingVerifyPubkeyErr": "Chave de verificação ausente. Sincronize o catálogo primeiro."
+    "missingVerifyPubkeyErr": "Chave de verificação ausente. Sincronize o catálogo primeiro.",
+    "checkUpdatesBtn": "Verificar atualizações",
+    "updateAllBtn": "Atualizar tudo ({count})",
+    "updatingAllBtn": "Atualizando...",
+    "batchUpdatedToast": "{updated} plugin(s) atualizado(s).",
+    "noUpdatesToast": "Todos os plugins estão atualizados.",
+    "permDiffTitle": "Confirmar novas permissões",
+    "permDiffDesc": "{name} ({from} → {to}) solicita as seguintes permissões ou domínios novos.",
+    "permDiffAddedPerms": "Permissões adicionadas",
+    "permDiffAddedDomains": "Domínios adicionados",
+    "permDiffConfirmBtn": "Aprovar e instalar"
   },
   "pluginCatalog": {
     "terminal": {

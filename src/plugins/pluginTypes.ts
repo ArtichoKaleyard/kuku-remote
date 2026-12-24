@@ -148,6 +148,7 @@ export interface InstalledCustomPluginManifest {
   repositoryUrl?: string;
   supportUrl?: string;
   permissions: string[];
+  declaredDomains?: string[];
   slots: PluginSlotManifestEntry[];
 }
 

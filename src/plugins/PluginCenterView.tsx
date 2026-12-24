@@ -209,6 +209,17 @@ export function PluginCenterView({
   const [reportDetail, setReportDetail] = useState("");
   const [reportBusy, setReportBusy] = useState(false);
   const [installingCloudId, setInstallingCloudId] = useState<string | null>(null);
+  const [updatingAllBusy, setUpdatingAllBusy] = useState(false);
+  const [pendingInstallConfirm, setPendingInstallConfirm] = useState<{
+    pluginId: string;
+    name: string;
+    fromVersion: string;
+    toVersion: string;
+    release: import("../api/remote").CloudPluginReleaseInfo;
+    pubkey: string;
+    addedPermissions: string[];
+    addedDomains: string[];
+  } | null>(null);
   const [feedbackTarget, setFeedbackTarget] = useState<{
     pluginId: string;
     name: string;
@@ -343,6 +354,10 @@ export function PluginCenterView({
         setReviewsTarget(null);
         return true;
       }
+      if (pendingInstallConfirm) {
+        setPendingInstallConfirm(null);
+        return true;
+      }
       return false;
     };
     return () => {
@@ -356,6 +371,7 @@ export function PluginCenterView({
     installDialogOpen,
     reportPluginId,
     reviewsTarget,
+    pendingInstallConfirm,
   ]);
 
   const enabledCount = useMemo(
@@ -672,13 +688,96 @@ export function PluginCenterView({
     }
   };
 
-  const handleInstallCloudPlugin = async (pluginId: string) => {
+  const updatablePlugins = useMemo(() => {
+    if (isStore || isWebRuntime) return [] as Array<{ pluginId: string; name: string; version: string }>;
+    const list: Array<{ pluginId: string; name: string; version: string }> = [];
+    for (const [id, st] of Object.entries(snapshot.plugins)) {
+      if (!st?.installed || pluginRegistry.isPluginBundled(id)) continue;
+      const meta = cloudMetaById.get(id);
+      if (meta?.latestVersion && compareSemver3(meta.latestVersion, st.version) > 0) {
+        const desc = getOfficialPluginDescriptor(id);
+        const cm = snapshot.customManifests?.[id];
+        const name = desc
+          ? t(desc.titleKey)
+          : resolvePluginLocalizedText(
+              cm?.displayName,
+              currentLocale ?? sandboxHostContext?.locale,
+              id,
+              48
+            );
+        list.push({ pluginId: id, name, version: meta.latestVersion });
+      }
+    }
+    return list;
+  }, [isStore, isWebRuntime, snapshot.plugins, snapshot.customManifests, cloudMetaById, t, currentLocale, sandboxHostContext?.locale]);
+
+  const executeVerifiedCloudReleaseInstall = async (
+    rel: import("../api/remote").CloudPluginReleaseInfo,
+    pubkey: string
+  ) => {
+    const remoteMod = await import("@/api/remote");
+    const bytes = await remoteMod.downloadCloudPluginKpkBytes(effectiveCloudBase, rel);
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    const manifest = await remoteMod.installNativePluginKpkBase64(btoa(binary), pubkey, true);
+    const snap = await remoteMod.getNativePluginHostSnapshot();
+    if (snap && typeof snap === "object") {
+      pluginRegistry.applyNativeSnapshot(
+        snap as Parameters<typeof pluginRegistry.applyNativeSnapshot>[0]
+      );
+    }
+    void remoteMod.recordCloudPluginDownload(
+      effectiveCloudBase,
+      manifest.id,
+      {
+        releaseId: rel.id,
+        pluginVersion: manifest.version,
+        clientPlatform: isNativeMobilePlatform ? "mobile" : "desktop",
+        appVersion: sandboxHostContext?.appVersion ?? "0.1.9",
+        source: "cloud_kpk",
+      },
+      authToken
+    );
+    onShowToast?.(
+      t("plugins.cloudInstalledToast", {
+        id: manifest.id,
+        version: manifest.version,
+      })
+    );
+  };
+
+  const computePluginPermissionDiff = (
+    pluginId: string,
+    rel: import("../api/remote").CloudPluginReleaseInfo
+  ): { addedPermissions: string[]; addedDomains: string[]; fromVersion: string } => {
+    const st = snapshot.plugins[pluginId];
+    const desc = getOfficialPluginDescriptor(pluginId);
+    const cm = snapshot.customManifests?.[pluginId];
+    const isExisting = Boolean(st?.installed);
+    const oldPerms = new Set<string>(
+      isExisting ? (desc?.permissions ?? cm?.permissions ?? []) : []
+    );
+    const oldDomains = new Set<string>(
+      isExisting ? (cm?.declaredDomains ?? []) : []
+    );
+    const addedPermissions = (rel.permissions ?? []).filter((p) => !oldPerms.has(p));
+    const addedDomains = (rel.declaredDomains ?? []).filter((d) => !oldDomains.has(d));
+    return {
+      addedPermissions,
+      addedDomains,
+      fromVersion: isExisting ? (st?.version ?? "0.0.0") : "new",
+    };
+  };
+
+  const handleInstallCloudPlugin = async (pluginId: string, skipConfirm = false): Promise<boolean> => {
     if (
       (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) ||
       !effectiveCloudBase ||
       isWebRuntime
     ) {
-      return;
+      return false;
     }
     setInstallingCloudId(pluginId);
     try {
@@ -700,37 +799,74 @@ export function PluginCenterView({
         plat,
         1
       );
-      const bytes = await remoteMod.downloadCloudPluginKpkBytes(effectiveCloudBase, rel);
-      let binary = "";
-      for (let i = 0; i < bytes.length; i += 0x8000) {
-        binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      if (!skipConfirm) {
+        const diff = computePluginPermissionDiff(pluginId, rel);
+        if (diff.addedPermissions.length > 0 || diff.addedDomains.length > 0) {
+          const desc = getOfficialPluginDescriptor(pluginId);
+          const cm = snapshot.customManifests?.[pluginId];
+          const displayName = desc
+            ? t(desc.titleKey)
+            : resolvePluginLocalizedText(
+                cm?.displayName,
+                currentLocale ?? sandboxHostContext?.locale,
+                pluginId,
+                48
+              );
+          setPendingInstallConfirm({
+            pluginId,
+            name: displayName,
+            fromVersion: diff.fromVersion,
+            toVersion: rel.version,
+            release: rel,
+            pubkey,
+            addedPermissions: diff.addedPermissions,
+            addedDomains: diff.addedDomains,
+          });
+          return false;
+        }
       }
-      const b64 = btoa(binary);
-      const manifest = await remoteMod.installNativePluginKpkBase64(b64, pubkey, true);
-      const snap = await remoteMod.getNativePluginHostSnapshot();
-      if (snap && typeof snap === "object") {
-        pluginRegistry.applyNativeSnapshot(
-          snap as Parameters<typeof pluginRegistry.applyNativeSnapshot>[0]
-        );
-      }
-      void remoteMod.recordCloudPluginDownload(
-        effectiveCloudBase,
-        manifest.id,
-        {
-          releaseId: rel.id,
-          pluginVersion: manifest.version,
-          clientPlatform: isNativeMobilePlatform ? "mobile" : "desktop",
-          appVersion: sandboxHostContext?.appVersion ?? "0.1.9",
-          source: "cloud_kpk",
-        },
-        authToken
-      );
+      await executeVerifiedCloudReleaseInstall(rel, pubkey);
+      return true;
+    } catch (err) {
       onShowToast?.(
-        t("plugins.cloudInstalledToast", {
-          id: manifest.id,
-          version: manifest.version,
+        t("plugins.cloudInstallFailedToast", {
+          error: err instanceof Error ? err.message : String(err),
         })
       );
+      return false;
+    } finally {
+      setInstallingCloudId(null);
+    }
+  };
+
+  const handleUpdateAllPlugins = async () => {
+    if (isStore || isWebRuntime || updatablePlugins.length === 0) return;
+    setUpdatingAllBusy(true);
+    let updated = 0;
+    try {
+      for (const item of updatablePlugins) {
+        const ok = await handleInstallCloudPlugin(item.pluginId, false);
+        if (ok) {
+          updated += 1;
+        } else {
+          break;
+        }
+      }
+      if (updated > 0) {
+        onShowToast?.(t("plugins.batchUpdatedToast", { updated }));
+      }
+    } finally {
+      setUpdatingAllBusy(false);
+    }
+  };
+
+  const handleConfirmPendingInstall = async () => {
+    if (!pendingInstallConfirm) return;
+    const req = pendingInstallConfirm;
+    setPendingInstallConfirm(null);
+    setInstallingCloudId(req.pluginId);
+    try {
+      await executeVerifiedCloudReleaseInstall(req.release, req.pubkey);
     } catch (err) {
       onShowToast?.(
         t("plugins.cloudInstallFailedToast", {
@@ -1046,6 +1182,22 @@ export function PluginCenterView({
           )}
           {!isStore && effectiveCloudBase && (
             <>
+              {!isWebRuntime && updatablePlugins.length > 0 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  className="gap-1.5"
+                  disabled={updatingAllBusy || Boolean(installingCloudId)}
+                  onClick={() => {
+                    void handleUpdateAllPlugins();
+                  }}
+                >
+                  <Download className="size-3.5" />
+                  {updatingAllBusy
+                    ? t("plugins.updatingAllBtn")
+                    : t("plugins.updateAllBtn", { count: updatablePlugins.length })}
+                </Button>
+              )}
               <Button
                 type="button"
                 variant="outline"
@@ -1059,7 +1211,7 @@ export function PluginCenterView({
                 <RefreshCw className={`size-3.5 ${syncBusy ? "animate-spin" : ""}`} />
                 {cloudCatalogCount !== null
                   ? t("plugins.syncMarketCountBtn", { count: cloudCatalogCount })
-                  : t("plugins.syncMarketBtn")}
+                  : t("plugins.checkUpdatesBtn")}
               </Button>
               <Button
                 type="button"
@@ -2385,6 +2537,78 @@ export function PluginCenterView({
                 {t("plugins.closeBtn")}
               </Button>
             </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
+
+      {!isStore && (
+        <Dialog
+          open={Boolean(pendingInstallConfirm)}
+          onOpenChange={(open) => {
+            if (!open) setPendingInstallConfirm(null);
+          }}
+        >
+          <DialogContent className="w-[min(calc(100dvw-24px),30rem)] max-h-[82dvh] max-w-lg overflow-y-auto">
+            {pendingInstallConfirm && (
+              <>
+                <DialogHeader>
+                  <DialogTitle className="flex items-center gap-2">
+                    <ShieldAlert className="size-4 text-amber-600 dark:text-amber-400" />
+                    <span>{t("plugins.permDiffTitle")}</span>
+                  </DialogTitle>
+                  <DialogDescription>
+                    {t("plugins.permDiffDesc", {
+                      name: pendingInstallConfirm.name,
+                      from: pendingInstallConfirm.fromVersion,
+                      to: pendingInstallConfirm.toVersion,
+                    })}
+                  </DialogDescription>
+                </DialogHeader>
+                <div className="flex flex-col gap-3 text-xs">
+                  {pendingInstallConfirm.addedPermissions.length > 0 && (
+                    <div className="flex flex-col gap-1.5">
+                      <span className="font-medium">{t("plugins.permDiffAddedPerms")}</span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {pendingInstallConfirm.addedPermissions.map((perm) => (
+                          <Badge key={perm} variant="destructive" className="font-mono text-[10.5px]">
+                            + {perm}
+                          </Badge>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  {pendingInstallConfirm.addedDomains.length > 0 && (
+                    <div className="flex flex-col gap-1.5">
+                      <span className="font-medium">{t("plugins.permDiffAddedDomains")}</span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {pendingInstallConfirm.addedDomains.map((dom) => (
+                          <Badge key={dom} variant="outline" className="border-amber-500/60 font-mono text-[10.5px] text-amber-700 dark:text-amber-300">
+                            + {dom}
+                          </Badge>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+                <DialogFooter>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    onClick={() => setPendingInstallConfirm(null)}
+                  >
+                    {t("plugins.cancelBtn")}
+                  </Button>
+                  <Button
+                    type="button"
+                    onClick={() => {
+                      void handleConfirmPendingInstall();
+                    }}
+                  >
+                    {t("plugins.permDiffConfirmBtn")}
+                  </Button>
+                </DialogFooter>
+              </>
+            )}
           </DialogContent>
         </Dialog>
       )}

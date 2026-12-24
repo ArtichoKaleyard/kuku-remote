@@ -4310,7 +4310,17 @@
     "configResetToast": "已恢复 {name} 的默认配置。",
     "installedBuiltInFallbackToast": "云端暂无独立包，已启用本地 {name} 模块。",
     "uninstallBundledBlockedToast": "内置插件无法卸载，可在列表中关闭或恢复默认配置。",
-    "missingVerifyPubkeyErr": "未获取到插件市场验签公钥，请先点击同步市场。"
+    "missingVerifyPubkeyErr": "未获取到插件市场验签公钥，请先点击同步市场。",
+    "checkUpdatesBtn": "检查更新",
+    "updateAllBtn": "一键更新全部 ({count})",
+    "updatingAllBtn": "批量更新中...",
+    "batchUpdatedToast": "已更新 {updated} 个插件。",
+    "noUpdatesToast": "所有已安装插件均为最新版本。",
+    "permDiffTitle": "确认新增权限",
+    "permDiffDesc": "安装或升级 {name}（{from} → {to}）需要以下新增权限或网络域名，请确认是否继续。",
+    "permDiffAddedPerms": "新增权限",
+    "permDiffAddedDomains": "新增网络域名",
+    "permDiffConfirmBtn": "确认并安装"
   },
   "pluginCatalog": {
     "terminal": {

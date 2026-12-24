@@ -4311,7 +4311,17 @@
     "configResetToast": "Standardeinstellungen für {name} wiederhergestellt.",
     "installedBuiltInFallbackToast": "Kein Cloud-Paket verfügbar; lokales Modul {name} aktiviert.",
     "uninstallBundledBlockedToast": "Integrierte Plugins können nicht deinstalliert werden. Deaktivieren oder zurücksetzen.",
-    "missingVerifyPubkeyErr": "Prüfschlüssel fehlt. Bitte zuerst synchronisieren."
+    "missingVerifyPubkeyErr": "Prüfschlüssel fehlt. Bitte zuerst synchronisieren.",
+    "checkUpdatesBtn": "Updates prüfen",
+    "updateAllBtn": "Alle aktualisieren ({count})",
+    "updatingAllBtn": "Aktualisiere...",
+    "batchUpdatedToast": "{updated} Plugin(s) aktualisiert.",
+    "noUpdatesToast": "Alle Plugins sind aktuell.",
+    "permDiffTitle": "Neue Berechtigungen bestätigen",
+    "permDiffDesc": "{name} ({from} → {to}) benötigt folgende neue Berechtigungen oder Domains.",
+    "permDiffAddedPerms": "Neue Berechtigungen",
+    "permDiffAddedDomains": "Neue Domains",
+    "permDiffConfirmBtn": "Bestätigen & installieren"
   },
   "pluginCatalog": {
     "terminal": {

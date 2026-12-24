@@ -4311,7 +4311,17 @@
     "configResetToast": "Se restableció la configuración de {name}.",
     "installedBuiltInFallbackToast": "No hay paquete en la nube; se activó el módulo local {name}.",
     "uninstallBundledBlockedToast": "Los complementos integrados no se pueden desinstalar.",
-    "missingVerifyPubkeyErr": "Falta la clave de verificación. Sincroniza el catálogo primero."
+    "missingVerifyPubkeyErr": "Falta la clave de verificación. Sincroniza el catálogo primero.",
+    "checkUpdatesBtn": "Buscar actualizaciones",
+    "updateAllBtn": "Actualizar todo ({count})",
+    "updatingAllBtn": "Actualizando...",
+    "batchUpdatedToast": "Se actualizaron {updated} complemento(s).",
+    "noUpdatesToast": "Todos los complementos están al día.",
+    "permDiffTitle": "Confirmar nuevos permisos",
+    "permDiffDesc": "{name} ({from} → {to}) solicita los siguientes permisos o dominios nuevos.",
+    "permDiffAddedPerms": "Permisos añadidos",
+    "permDiffAddedDomains": "Dominios añadidos",
+    "permDiffConfirmBtn": "Aprobar e instalar"
   },
   "pluginCatalog": {
     "terminal": {

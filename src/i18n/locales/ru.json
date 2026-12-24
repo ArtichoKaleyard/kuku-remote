@@ -4311,7 +4311,17 @@
     "configResetToast": "Настройки {name} сброшены по умолчанию.",
     "installedBuiltInFallbackToast": "Облачный пакет не опубликован; активирован локальный модуль {name}.",
     "uninstallBundledBlockedToast": "Встроенные плагины нельзя удалить. Их можно отключить или сбросить.",
-    "missingVerifyPubkeyErr": "Отсутствует ключ проверки. Сначала синхронизируйте каталог."
+    "missingVerifyPubkeyErr": "Отсутствует ключ проверки. Сначала синхронизируйте каталог.",
+    "checkUpdatesBtn": "Проверить обновления",
+    "updateAllBtn": "Обновить все ({count})",
+    "updatingAllBtn": "Обновление...",
+    "batchUpdatedToast": "Обновлено плагинов: {updated}.",
+    "noUpdatesToast": "Все плагины актуальны.",
+    "permDiffTitle": "Подтверждение новых разрешений",
+    "permDiffDesc": "Для {name} ({from} → {to}) требуются новые разрешения или домены.",
+    "permDiffAddedPerms": "Новые разрешения",
+    "permDiffAddedDomains": "Новые домены",
+    "permDiffConfirmBtn": "Подтвердить и установить"
   },
   "pluginCatalog": {
     "terminal": {

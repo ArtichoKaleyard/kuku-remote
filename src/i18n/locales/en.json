@@ -4310,7 +4310,17 @@
     "configResetToast": "Reset {name} to default settings.",
     "installedBuiltInFallbackToast": "No standalone cloud package published yet; activated local {name} module.",
     "uninstallBundledBlockedToast": "Bundled plugins cannot be uninstalled. You can disable them or reset defaults.",
-    "missingVerifyPubkeyErr": "Marketplace verification key missing. Please sync the marketplace first."
+    "missingVerifyPubkeyErr": "Marketplace verification key missing. Please sync the marketplace first.",
+    "checkUpdatesBtn": "Check Updates",
+    "updateAllBtn": "Update All ({count})",
+    "updatingAllBtn": "Updating...",
+    "batchUpdatedToast": "Updated {updated} plugin(s).",
+    "noUpdatesToast": "All installed plugins are up to date.",
+    "permDiffTitle": "Confirm New Permissions",
+    "permDiffDesc": "Installing or updating {name} ({from} → {to}) requests the following new permissions or network domains.",
+    "permDiffAddedPerms": "Added permissions",
+    "permDiffAddedDomains": "Added network domains",
+    "permDiffConfirmBtn": "Approve & Install"
   },
   "pluginCatalog": {
     "terminal": {
