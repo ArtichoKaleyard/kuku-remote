@@ -61,7 +61,7 @@ use super::pipewire_dl::{
 use super::portal_dbus::PortalStreamInfo;
 #[cfg(target_os = "linux")]
 use super::portal_dbus::{
-    PORTAL_CURSOR_METADATA, PortalNegotiatedSession, PortalSessionKind,
+    PORTAL_CURSOR_EMBEDDED, PORTAL_CURSOR_METADATA, PortalNegotiatedSession, PortalSessionKind,
     open_portal_session_blocking,
 };
 #[cfg(target_os = "linux")]
@@ -1491,7 +1491,9 @@ pub(crate) fn classify_portal_cursor_rgba(
         };
     }
     let vis: Vec<bool> = rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .take(pixel_count)
         .map(|px| px[3] >= 64)
         .collect();

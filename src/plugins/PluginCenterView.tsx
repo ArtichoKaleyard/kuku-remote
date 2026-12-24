@@ -860,6 +860,7 @@ export function PluginCenterView({
       isInstalled: boolean;
       installedVersion?: string;
       hasUpdate: boolean;
+      needsCloudDownload: boolean;
     };
 
     const out: MarketEntry[] = [];
@@ -881,9 +882,14 @@ export function PluginCenterView({
         : String(item.summary_zh ?? item.summary_en ?? item.description ?? "").trim() ||
           t("plugins.noDescriptionFallback");
       const description = resolvePluginLocalizedText(i18nDesc, activeLocale, fallbackDesc, 240);
+      const cloudLatestVersion =
+        typeof (item.latestVersion ?? item.latest_version) === "string" &&
+        String(item.latestVersion ?? item.latest_version).trim()
+          ? String(item.latestVersion ?? item.latest_version).trim()
+          : undefined;
       const version =
-        String(item.latestVersion ?? item.latest_version ?? item.version ?? offDesc?.version ?? "1.0.0").trim() ||
-        "1.0.0";
+        cloudLatestVersion ??
+        (String(item.version ?? offDesc?.version ?? "1.0.0").trim() || "1.0.0");
       const publisher = String(item.publisher ?? "kuku-official").trim() || "kuku-official";
       const trustTier: "official" | "community" =
         offDesc || String(item.trustTier ?? item.trust_tier ?? "") === "official"
@@ -901,7 +907,11 @@ export function PluginCenterView({
         !isWebRuntime &&
         isInstalled &&
         !isBundled &&
-        compareSemver3(version, curSt?.version) > 0;
+        Boolean(cloudLatestVersion && compareSemver3(cloudLatestVersion, curSt?.version) > 0);
+      const needsCloudDownload =
+        !offDesc ||
+        (!isWebRuntime &&
+          Boolean(cloudLatestVersion && compareSemver3(cloudLatestVersion, offDesc.version) > 0));
       out.push({
         pluginId: cid,
         name,
@@ -921,6 +931,7 @@ export function PluginCenterView({
         isInstalled,
         installedVersion: curSt?.version,
         hasUpdate,
+        needsCloudDownload,
       });
     }
 
@@ -948,6 +959,7 @@ export function PluginCenterView({
         isInstalled,
         installedVersion: curSt?.version,
         hasUpdate: false,
+        needsCloudDownload: false,
       });
     }
 
@@ -1145,14 +1157,26 @@ export function PluginCenterView({
     }
   };
 
-  const handleInstallOfficialPlugin = async (plugin: OfficialPluginDescriptor) => {
+  const handleInstallOfficialPlugin = async (
+    plugin: OfficialPluginDescriptor,
+    opts?: { forceCloudDownload?: boolean }
+  ) => {
     if (isStore) return;
     const isBundled = pluginRegistry.isPluginBundled(plugin.id);
-    if (isBundled) {
+    if (isBundled && !opts?.forceCloudDownload) {
       handleTogglePlugin(plugin, true);
       return;
     }
-    if (!isWebRuntime && effectiveCloudBase) {
+    const cloudLatestVersion = cloudMetaById.get(plugin.id)?.latestVersion;
+    const hasNewerCloudRelease = Boolean(
+      cloudLatestVersion && compareSemver3(cloudLatestVersion, plugin.version) > 0
+    );
+    const shouldTryCloudKpk =
+      !isWebRuntime &&
+      Boolean(effectiveCloudBase) &&
+      (Boolean(opts?.forceCloudDownload) || hasNewerCloudRelease);
+    let attemptedCloudFallback = false;
+    if (shouldTryCloudKpk) {
       setInstallingCloudId(plugin.id);
       try {
         const remoteMod = await import("@/api/remote");
@@ -1203,7 +1227,16 @@ export function PluginCenterView({
           );
           return;
         }
-      } catch {
+      } catch (err) {
+        if (opts?.forceCloudDownload) {
+          onShowToast?.(
+            t("plugins.cloudInstallFailedToast", {
+              error: err instanceof Error ? err.message : String(err),
+            })
+          );
+          return;
+        }
+        attemptedCloudFallback = true;
         // No published cloud .kpk release yet or offline; gracefully activate built-in module.
       } finally {
         setInstallingCloudId(null);
@@ -1215,7 +1248,12 @@ export function PluginCenterView({
     });
     if (ok) {
       onShowToast?.(
-        t("plugins.installedBuiltInFallbackToast", { name: t(plugin.titleKey) })
+        t(
+          attemptedCloudFallback
+            ? "plugins.installedBuiltInFallbackToast"
+            : "plugins.enabledToast",
+          { name: t(plugin.titleKey) }
+        )
       );
       if (effectiveCloudBase) {
         void (async () => {
@@ -1900,7 +1938,7 @@ export function PluginCenterView({
                           className="h-7 gap-1 px-2 text-xs"
                           disabled={installingCloudId === plugin.id}
                           onClick={() => {
-                            void handleInstallOfficialPlugin(plugin);
+                            void handleInstallOfficialPlugin(plugin, { forceCloudDownload: true });
                           }}
                         >
                           <Download className="size-3" />
@@ -2254,10 +2292,19 @@ export function PluginCenterView({
                             }
                           }}
                         >
-                          <Download className="size-3.5" />
-                          {installingCloudId === item.pluginId
-                            ? t("plugins.downloadingBtn")
-                            : t("plugins.downloadInstallBtn")}
+                          {item.needsCloudDownload ? (
+                            <>
+                              <Download className="size-3.5" />
+                              {installingCloudId === item.pluginId
+                                ? t("plugins.downloadingBtn")
+                                : t("plugins.downloadInstallBtn")}
+                            </>
+                          ) : (
+                            <>
+                              <PackagePlus className="size-3.5" />
+                              {t("plugins.cloudInstallBtn")}
+                            </>
+                          )}
                         </Button>
                       ) : item.hasUpdate ? (
                         <Button
@@ -2267,7 +2314,9 @@ export function PluginCenterView({
                           disabled={installingCloudId === item.pluginId}
                           onClick={() => {
                             if (item.officialDesc) {
-                              void handleInstallOfficialPlugin(item.officialDesc);
+                              void handleInstallOfficialPlugin(item.officialDesc, {
+                                forceCloudDownload: true,
+                              });
                             } else {
                               void handleInstallCloudPlugin(item.pluginId);
                             }
@@ -2467,7 +2516,7 @@ export function PluginCenterView({
                       onClick={() => {
                         const offDesc = getOfficialPluginDescriptor(upd.pluginId);
                         if (offDesc) {
-                          void handleInstallOfficialPlugin(offDesc);
+                          void handleInstallOfficialPlugin(offDesc, { forceCloudDownload: true });
                         } else {
                           void handleInstallCloudPlugin(upd.pluginId);
                         }
