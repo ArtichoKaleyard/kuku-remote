@@ -5,9 +5,11 @@
 [![GitHub Release](https://img.shields.io/github/v/release/kukuvm/kuku-remote)](https://github.com/kukuvm/kuku-remote/releases/latest)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](./LICENSE)
 
-[English](README.md) | [简体中文](./README.zh-CN.md) | **Русский** | [Сайт](https://remote.kukuvm.com) | [Зеркало для Китая](https://yc.kukuvm.com) | [Веб-контроллер](https://web-remote.kukuvm.com) | [Собственный ретранслятор (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [Безопасность](./SECURITY.md)
+[English](./README.md) | [简体中文](./README.zh-CN.md) | [繁體中文](./README.zh-TW.md) | [日本語](./README.ja.md) | [한국어](./README.ko.md) | **Русский** | [Deutsch](./README.de.md) | [Français](./README.fr.md) | [Español](./README.es.md) | [Português (Brasil)](./README.pt-BR.md)
 
-**KuKu Remote** — это удалённый рабочий стол с открытым исходным кодом и сквозным шифрованием для **Windows, macOS, Linux, Android, iOS/iPadOS и браузера**, написанное на **Rust**. Оно транслирует рабочие столы с частотой до **144 Гц**, управляет телефонами без root-доступа и открывает **постоянный удалённый терминал без SSH**, включая удобный для ИИ-агентов **MCP-шлюз**. Редакция **KuKu Remote Lite**, работающая только на CPU, позволяет не списывать устаревшие машины (Windows 7, macOS 11, Linux с glibc 2.28).
+[Сайт](https://remote.kukuvm.com) | [Зеркало для Китая](https://yc.kukuvm.com) | [Веб-контроллер](https://web-remote.kukuvm.com) | [Собственный ретранслятор (`kuku-relay`)](https://github.com/kukuvm/kuku-relay) | [Безопасность](./SECURITY.md)
+
+**KuKu Remote** — это удалённый рабочий стол с открытым исходным кодом и сквозным шифрованием для **Windows, macOS, Linux, Android, iOS/iPadOS и браузера**, написанный на **Rust**. Он транслирует рабочие столы с частотой до **144 Гц**, управляет телефонами без root-доступа и открывает **постоянный удалённый терминал без SSH**, включая удобный для ИИ-агентов **MCP-шлюз**. Редакция **KuKu Remote Lite**, работающая только на CPU, позволяет не списывать устаревшие машины (Windows 7, macOS 11, Linux с glibc 2.28).
 
 Каждый официальный установщик из [GitHub Releases](https://github.com/kukuvm/kuku-remote/releases/latest) собирается из этого репозитория на раннерах GitHub и сопровождается аттестацией **GitHub Artifact Attestation**, которую можно проверить.
 
@@ -130,14 +132,14 @@
 
 <p align="center"><img src="./assets/readme/en/toolbox.png" alt="Инструменты" width="900" /></p>
 
-Терминал, беспроводной второй дисплей, передача файлов, стена экранов, установщик APK и **AI MCP Gateway & Security Center** — всё в одном месте. **Проброс портов** пересылает TCP-порты (`-L`) или прокси SOCKS5 (`-D`) через зашифрованный сеанс, с облачной синхронизацией, импортом/экспортом JSON и политикой на стороне хоста.
+Терминал, беспроводной второй дисплей, передача файлов, стена экранов, установщик APK и **ИИ MCP-шлюз и центр безопасности** — всё в одном месте. **Проброс портов** пересылает TCP-порты (`-L`) или прокси SOCKS5 (`-D`) через зашифрованный сеанс, с облачной синхронизацией, импортом/экспортом JSON и политикой на стороне хоста.
 
 ### Безопасность и конфиденциальность
 
 <p align="center"><img src="./assets/readme/en/settings-security.png" alt="Настройки безопасности хоста" width="900" /></p>
 
 - Проверка хоста: динамический код безопасности, собственный пароль, **ручное подтверждение**, необязательная проверка даже для вашего собственного аккаунта и **сопряжённые доверенные контроллеры**.
-- **Затемнение экрана хоста** (Ctrl+Alt+Shift+B) гасит физический экран и скрывает курсор на время вашей работы; можно **включить по умолчанию** и **автоматически блокировать хост при отключении** — настройки запоминаются для каждого устройства.
+- **Приватное затемнение экрана хоста** (Ctrl+Alt+Shift+B) гасит физический экран и скрывает курсор на время вашей работы; можно **включить по умолчанию** и **автоматически блокировать хост при отключении** — настройки запоминаются для каждого устройства.
 - **Баннер защиты хоста** с экстренной остановкой, **предупреждение о мошенничестве** перед включением хостинга, **блокировка приложения** (PIN / графический ключ / биометрия) на мобильных устройствах, **«Босс-клавиша»**, мгновенно скрывающая все окна, ограничения управления питанием для гостей и локальный журнал аудита безопасности.
 
 ### Персонализация
@@ -272,20 +274,20 @@ gh attestation verify <downloaded-file> --repo kukuvm/kuku-remote
 
 ```text
 .
-├── Cargo.toml        # Standalone Rust workspace (AGPL-3.0-only)
-├── VERSION           # Build version X.Y.Z.BBB
-├── crate/            # KRP v1 transport, KRP-UDP (FEC/NACK), X25519 E2EE, PTY & MCP core
-├── backend/          # kuku-remote-backend: shared engine for the full client and Lite (capture, encode, hosting, vaults)
-├── src/              # React 19 + TypeScript UI (desktop, mobile and web controller)
-├── src-tauri/        # Tauri 2 shell: commands, windows, tray, boss key, keyboard hooks, mobile entry
-├── src-lite/         # KuKu Remote Lite: pure-CPU cpui UI
-├── web-wasm/         # Pure-Rust WASM E2EE & APK microkernel for the Web Controller
-├── agent-cli/        # Headless daemon (kuku-remote-agent)
-├── cli/              # kuku CLI (kuku remote …, kuku mcp stdio)
-├── plugins/          # Native Kotlin (Android 3 flavors) & Swift (iOS) plugins
-├── src-ohos/, ohos/  # HarmonyOS NEXT runtime (preview)
-├── assets/           # README images and macOS DMG artwork
-└── scripts/          # Packaging, compatibility checks and README demo capture
+├── Cargo.toml        # Автономный workspace Rust (AGPL-3.0-only)
+├── VERSION           # Номер версии сборки X.Y.Z.BBB
+├── crate/            # Транспорт KRP v1, KRP-UDP (FEC/NACK), сквозное шифрование X25519, ядро PTY и MCP
+├── backend/          # kuku-remote-backend: общий движок для полной версии и Lite (захват, кодирование, хостинг, хранилища)
+├── src/              # Интерфейс React 19 + TypeScript (десктоп, мобильные устройства и веб-контроллер)
+├── src-tauri/        # Оболочка Tauri 2: команды, окна, трей, «босс-клавиша», перехват клавиатуры, мобильная точка входа
+├── src-lite/         # KuKu Remote Lite: интерфейс cpui только на CPU
+├── web-wasm/         # Микроядро WASM на чистом Rust (E2EE и APK) для веб-контроллера
+├── agent-cli/        # Демон без графического интерфейса (kuku-remote-agent)
+├── cli/              # CLI kuku (kuku remote …, kuku mcp stdio)
+├── plugins/          # Нативные плагины Kotlin (3 варианта Android) и Swift (iOS)
+├── src-ohos/, ohos/  # Среда выполнения HarmonyOS NEXT (предварительная версия)
+├── assets/           # Изображения для README и оформление macOS DMG
+└── scripts/          # Сборка пакетов, проверки совместимости и захват демо для README
 ```
 
 ## Другие открытые репозитории KuKu
@@ -298,7 +300,7 @@ gh attestation verify <downloaded-file> --repo kukuvm/kuku-remote
 | [`kukuvm/kuku-core`](https://github.com/kukuvm/kuku-core) | Доменные модели мультитача, раскладок клавиш, макросов и ввода |
 | [`kukuvm/kuku-apk`](https://github.com/kukuvm/kuku-apk) | Инспектор APK / APKS / AXML / ARSC на чистом Rust |
 
-> **Область открытости**: все клиенты KuKu Remote (полный, Lite, веб, мобильные), `kuku-remote-agent`, CLI, библиотеки протокола и APK, а также `kuku-relay` имеют открытый исходный код. Управляемая плоскость управления KuKu Cloud и движок [KuKuVM](https://kukuvm.com) для macOS закрыты.
+> **Область открытости**: все клиенты KuKu Remote (полный, Lite, веб, мобильные), `kuku-remote-agent`, CLI, библиотеки протокола и APK, а также `kuku-relay` имеют открытый исходный код. Облачный сервис управления KuKu Cloud и движок [KuKuVM](https://kukuvm.com) для macOS имеют закрытый исходный код.
 
 ---
 
@@ -308,7 +310,7 @@ gh attestation verify <downloaded-file> --repo kukuvm/kuku-remote
 
 ```bash
 pnpm install --frozen-lockfile
-pnpm tauri dev                          # full client
+pnpm tauri dev                          # полный клиент
 cargo run -p kuku-remote-lite           # KuKu Remote Lite
 cargo build --release -p kuku-remote-agent
 ```
@@ -317,7 +319,7 @@ cargo build --release -p kuku-remote-agent
 
 ## Благодарности
 
-Спасибо **[LINUX DO](https://linux.do/)** и всем, кто вносит код, отчёты и идеи, включая [@WilliamWang1721](https://github.com/WilliamWang1721), [@jtao1395](https://github.com/jtao1395) и [@ultraypy](https://github.com/ultraypy).
+Спасибо **[LINUX DO](https://linux.do/)** и всем, кто вносит код, отчёты и идеи, включая [@WilliamWang1721](https://github.com/WilliamWang1721), [@jtao1395](https://github.com/jtao1395), [@ultraypy](https://github.com/ultraypy) и [@MonteNegroX](https://github.com/MonteNegroX).
 
 ---
 
