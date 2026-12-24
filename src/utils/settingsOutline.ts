@@ -160,7 +160,14 @@ function pluginOutlineIcon(plugin: OfficialPluginDescriptor): SettingsOutlineIco
       return "key";
     case "kuku.labs-gfx":
       return "activity";
-    case "kuku.expert-tuning":
+    case "kuku.codec-qos":
+      return "sliders";
+    case "kuku.unattended-host":
+      return "power";
+    case "kuku.host-totp":
+      return "shield";
+    case "kuku.hotkeys":
+      return "keyboard";
     default:
       return "sliders";
   }

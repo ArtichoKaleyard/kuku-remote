@@ -27,6 +27,7 @@ import type {
 } from "./pluginTypes.ts";
 
 export const PLUGINS_STATE_STORAGE_KEY = "kuku_plugins_state_v1";
+const RETIRED_OFFICIAL_PLUGIN_IDS = new Set<string>(["kuku.expert-tuning"]);
 export const PLUGIN_CONFIG_STORAGE_PREFIX = "kuku_plugin_cfg_v1:";
 export const PLUGIN_SECRET_STORAGE_PREFIX = "kuku_plugin_secret_v1:";
 export const PLUGIN_QUARANTINE_WINDOW_MS = 5 * 60 * 1000;
@@ -225,9 +226,12 @@ export function detectLegacyPluginMigrations(
   pushIfNeeded("kuku.labs-gfx", signals.hasHybridGfxActive);
   pushIfNeeded("kuku.vm-kukuvm", signals.hasKuKuVmHosts);
   pushIfNeeded(
-    "kuku.expert-tuning",
-    Boolean(signals.hasCustomShortcutsOrBossKey || signals.hasHostTotpOrExpertPrefs)
+    "kuku.host-totp",
+    Boolean(signals.hasHostTotp || signals.hasHostTotpOrExpertPrefs)
   );
+  pushIfNeeded("kuku.hotkeys", signals.hasCustomShortcutsOrBossKey);
+  pushIfNeeded("kuku.codec-qos", signals.hasCodecQosPrefs);
+  pushIfNeeded("kuku.unattended-host", signals.hasUnattendedPrefs);
   return candidates;
 }
 
@@ -506,7 +510,7 @@ export function createPluginRegistryStore(
       const customManifests: Record<string, InstalledCustomPluginManifest> = {};
       if (profile !== "store" && parsed.plugins) {
         for (const [id, entry] of Object.entries(parsed.plugins)) {
-          if (officialIds.has(id)) continue;
+          if (officialIds.has(id) || RETIRED_OFFICIAL_PLUGIN_IDS.has(id)) continue;
           const clean = sanitizeCustomPluginState(entry);
           if (clean) {
             plugins[id] = clean;
@@ -620,7 +624,7 @@ export function createPluginRegistryStore(
       if (profile !== "store") {
         // Hydrate installed custom third-party `.kpk` plugins & verified manifests.
         for (const [id, remote] of Object.entries(incoming)) {
-          if (officialIds.has(id)) continue;
+          if (officialIds.has(id) || RETIRED_OFFICIAL_PLUGIN_IDS.has(id)) continue;
           const sanitized = sanitizeCustomPluginState(remote);
           if (!sanitized) {
             if (snapshot.plugins[id]) {

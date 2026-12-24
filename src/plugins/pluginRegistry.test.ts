@@ -71,8 +71,8 @@ function makeMemoryStorage(): {
 }
 
 void describe("PluginRegistry clean-core microkernel", () => {
-  void it("defaults all 16 official plugins to disabled on a fresh install", () => {
-    assert.equal(OFFICIAL_PLUGIN_CATALOG.length, 16);
+  void it("defaults all 19 official plugins to disabled on a fresh install", () => {
+    assert.equal(OFFICIAL_PLUGIN_CATALOG.length, 19);
     const { storage } = makeMemoryStorage();
     const store = createPluginRegistryStore(storage, { profile: "minimal" });
     for (const desc of OFFICIAL_PLUGIN_CATALOG) {
@@ -183,7 +183,10 @@ void describe("PluginRegistry clean-core microkernel", () => {
       {
         hasPortMappingRules: true,
         hasScreenWallPins: true,
-        hasHostTotpOrExpertPrefs: true,
+        hasHostTotp: true,
+        hasCustomShortcutsOrBossKey: true,
+        hasCodecQosPrefs: true,
+        hasUnattendedPrefs: true,
         hasKuKuVmHosts: true,
       },
       store.getState(),
@@ -191,11 +194,14 @@ void describe("PluginRegistry clean-core microkernel", () => {
     );
     assert.ok(detected.includes("kuku.port-mapping"));
     assert.ok(detected.includes("kuku.screen-wall"));
-    assert.ok(detected.includes("kuku.expert-tuning"));
+    assert.ok(detected.includes("kuku.host-totp"));
+    assert.ok(detected.includes("kuku.hotkeys"));
+    assert.ok(detected.includes("kuku.codec-qos"));
+    assert.ok(detected.includes("kuku.unattended-host"));
     assert.ok(detected.includes("kuku.vm-kukuvm"));
   });
 
-  void it("matches all 16 monorepo plugin manifest.json files when present", () => {
+  void it("matches all 19 monorepo plugin manifest.json files when present", () => {
     const here = path.default.dirname(fileURLToPath(import.meta.url));
     const pluginsRoot = path.default.resolve(here, "../../../kuku-plugins/plugins");
     if (!fs.default.existsSync(pluginsRoot)) {
@@ -467,5 +473,23 @@ void describe("PluginRegistry clean-core microkernel", () => {
     });
     assert.equal(storeProfile.getPluginState("dev.acme.custom"), null);
     assert.equal(storeProfile.enablePlugin("dev.acme.custom"), false);
+  });
+
+  void it("ignores retired kuku.expert-tuning entries from legacy persisted state", () => {
+    const legacyMem = makeMemoryStorage();
+    legacyMem.storage.setItem(
+      "kuku_plugins_state_v1",
+      JSON.stringify({
+        schemaVersion: 1,
+        profile: "minimal",
+        plugins: {
+          "kuku.expert-tuning": { installed: true, enabled: true, version: "1.0.0" },
+        },
+        migrationDismissed: false,
+      })
+    );
+    const store = createPluginRegistryStore(legacyMem.storage, { profile: "minimal" });
+    assert.equal(store.getPluginState("kuku.expert-tuning"), null);
+    assert.equal(store.isPluginEnabled("kuku.expert-tuning"), false);
   });
 });

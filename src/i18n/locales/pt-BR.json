@@ -4352,15 +4352,6 @@
       "modeAuto": "Auto",
       "modeOff": "Off"
     },
-    "expertTuning": {
-      "title": "Expert Tuning",
-      "desc": "Advanced codec selection, network profiles, host shield, and diagnostics.",
-      "keywords": "expert tuning codec bitrate diagnostics advanced totp prelogin",
-      "fieldDiagBadges": "Show extended performance badges",
-      "advancedPanelsTitle": "Advanced Host & Network Panels",
-      "advancedPanelsDesc": "Enabling Expert Tuning unlocks full host shield, TOTP, codec ceiling, and custom network profile cards inside Settings.",
-      "openAdvancedBtn": "Open Advanced Settings"
-    },
     "vmKukuvm": {
       "title": "Suporte a KuKuVM e emuladores",
       "desc": "Gerencie instâncias KuKuVM (iniciar/parar/clonar/grupos) pelo contrato extensível EmulatorProvider.",
@@ -4385,6 +4376,30 @@
       "fieldDefaultDirection": "Direção padrão",
       "fieldDefaultExcludes": "Exclusões padrão",
       "fieldReadonlyGuard": "Proteger espelhos somente leitura"
+    },
+    "codecQos": {
+      "title": "Ajuste de codec e bitrate",
+      "desc": "Seleção de codec/GPU, economia de dados, limites LAN/WAN/relay e diagnóstico.",
+      "keywords": "codec gpu nvenc qos bitrate data saver",
+      "fieldDiagBadges": "Mostrar selos de diagnóstico"
+    },
+    "unattendedHost": {
+      "title": "Autônomo e manter ativo",
+      "desc": "Impedir suspensão do sistema e serviço de pré-login / tela bloqueada.",
+      "keywords": "unattended keep awake sleep prelogin daemon service"
+    },
+    "hostTotp": {
+      "title": "Autenticador TOTP do host",
+      "desc": "Verificação offline de 6 dígitos, códigos de recuperação e política de confiança.",
+      "keywords": "totp authenticator 2fa otp recovery"
+    },
+    "hotkeys": {
+      "title": "Atalhos e tecla chefe",
+      "desc": "Atalhos remotos personalizados e tecla chefe (silenciar e ocultar bandeja).",
+      "keywords": "shortcut hotkey boss key tray",
+      "panelDesc": "Configure atalhos remotos personalizados e a tecla chefe instantânea.",
+      "openPanelBtn": "Abrir atalhos e tecla chefe",
+      "backToExtensions": "Voltar para extensões"
     }
   },
   "folderMapping": {

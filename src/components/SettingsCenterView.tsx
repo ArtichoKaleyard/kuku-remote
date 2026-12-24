@@ -6644,7 +6644,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 </div>
               </Card>
 
-              {Boolean(pluginSnapshot.plugins["kuku.expert-tuning"]?.enabled) && (
+              {/* Core Host Shield & Auth Policy (always visible in Security) */}
                 <>
                   {!isWebControllerRuntime() && !agentHostStatus && (
                     <Card
@@ -8780,7 +8780,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   );
                 })()}
                 </>
-              )}
 
               {Boolean(pluginSnapshot.plugins["kuku.power-control"]?.enabled) && !isWebControllerRuntime() && (
                 <Card
@@ -9668,7 +9667,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 </div>
               </Card>
             )}
-            {Boolean(pluginSnapshot.plugins["kuku.expert-tuning"]?.enabled) && !isNativeMobilePlatform && !isWebControllerRuntime() && (keepAwakeStatus === null || keepAwakeStatus.supported) && (
+            {Boolean(pluginSnapshot.plugins["kuku.unattended-host"]?.enabled) && !isNativeMobilePlatform && !isWebControllerRuntime() && (keepAwakeStatus === null || keepAwakeStatus.supported) && (
               <Card
                 id="sec-host-keepawake"
                 data-settings-anchor="sec-host-keepawake"
@@ -9790,7 +9789,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 )}
               </Card>
             )}
-            {Boolean(pluginSnapshot.plugins["kuku.expert-tuning"]?.enabled) && !isNativeMobilePlatform && agentHostStatus?.supported && hasPreloginService && (
+            {Boolean(pluginSnapshot.plugins["kuku.unattended-host"]?.enabled) && !isNativeMobilePlatform && agentHostStatus?.supported && hasPreloginService && (
               <Card
                 id="sec-host-prelogin"
                 data-settings-anchor="sec-host-prelogin"
@@ -11544,7 +11543,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   </div>
                 </Card>
 
-              {Boolean(pluginSnapshot.plugins["kuku.expert-tuning"]?.enabled) && (
               <Card
                 id="sec-display-clipboard-audio"
                 data-settings-anchor="sec-display-clipboard-audio"
@@ -11672,7 +11670,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
 
               </Card>
-              )}
 
             {Boolean(pluginSnapshot.plugins["kuku.labs-gfx"]?.enabled) && (
             <Card
@@ -11891,7 +11888,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             )}
 
 
-              {Boolean(pluginSnapshot.plugins["kuku.expert-tuning"]?.enabled) && (
+              {Boolean(pluginSnapshot.plugins["kuku.codec-qos"]?.enabled) && (
               <Card
                 id="sec-general-data-saver"
                 data-settings-anchor="sec-general-data-saver"
@@ -11942,7 +11939,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               </Card>
               )}
 
-              {Boolean(pluginSnapshot.plugins["kuku.expert-tuning"]?.enabled) && (
+              {Boolean(pluginSnapshot.plugins["kuku.codec-qos"]?.enabled) && (
               <Card
                 id="sec-display-codec"
                 data-settings-anchor="sec-display-codec"
@@ -12005,7 +12002,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               </Card>
               )}
 
-              {Boolean(pluginSnapshot.plugins["kuku.expert-tuning"]?.enabled) && (() => {
+              {Boolean(pluginSnapshot.plugins["kuku.codec-qos"]?.enabled) && (() => {
                 const hasActiveLocalOverride =
                   localNetOverride.lan_auto_bitrate_kbps != null ||
                   localNetOverride.wan_p2p_auto_bitrate_kbps != null ||
@@ -12317,6 +12314,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             onUpdateTerminalAndMcpOptions: props.onUpdateTerminalAndMcpOptions,
                             onUpdatePortMappingOptions: props.onUpdatePortMappingOptions,
                             onOpenLegacyFullSettings: () => setActiveMenu("private_net"),
+                            onOpenShortcutsSettings: () => setActiveMenu("shortcuts"),
                           }}
                         />
                       </Suspense>
@@ -12344,6 +12342,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           {/* ================= 4b. SHORTCUTS & KEYBINDINGS ================= */}
           {!isNativeMobilePlatform && activeMenu === "shortcuts" && (
             <>
+              <div className="flex items-center gap-2 pb-1">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-8 gap-1.5 px-2 text-xs"
+                  onClick={() => setActiveMenu(hasEnabledPlugins ? "extensions" : "general")}
+                >
+                  <ArrowLeft className="size-3.5" />
+                  {t("pluginCatalog.hotkeys.backToExtensions")}
+                </Button>
+              </div>
               <Card
                 id="sec-shortcuts-custom"
                 data-settings-anchor="sec-shortcuts-custom"

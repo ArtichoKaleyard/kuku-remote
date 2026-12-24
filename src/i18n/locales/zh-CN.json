@@ -4351,15 +4351,6 @@
       "modeAuto": "自动",
       "modeOff": "关闭"
     },
-    "expertTuning": {
-      "title": "专家调优",
-      "desc": "解锁高级编码器选择、网络配置、本机防护与诊断面板。",
-      "keywords": "专家 调优 编码 码率 诊断 高级 totp 登录前服务",
-      "fieldDiagBadges": "显示扩展性能诊断徽标",
-      "advancedPanelsTitle": "高级被控与网络面板",
-      "advancedPanelsDesc": "启用专家调优后，设置中心将展开完整的本机防护、TOTP、编码上限及自定义网络配置卡片。",
-      "openAdvancedBtn": "打开高级设置"
-    },
     "vmKukuvm": {
       "title": "KuKuVM 与模拟器支持",
       "desc": "管理 KuKuVM 实例启停、克隆与多开分组，并通过可扩展 EmulatorProvider 契约兼容更多模拟器。",
@@ -4384,6 +4375,30 @@
       "fieldDefaultDirection": "默认同步方向",
       "fieldDefaultExcludes": "默认忽略规则",
       "fieldReadonlyGuard": "保护远程只读镜像目录"
+    },
+    "codecQos": {
+      "title": "编解码与码率调优",
+      "desc": "视频编码器与 GPU 选择、省流模式、LAN/WAN/中继码率上限与高级诊断徽标。",
+      "keywords": "编码 显卡 nvenc qos 码率 省流",
+      "fieldDiagBadges": "显示高级诊断徽标"
+    },
+    "unattendedHost": {
+      "title": "无人值守与防休眠",
+      "desc": "系统防休眠保活、开机预登录与锁屏前后台守护服务控制。",
+      "keywords": "无人值守 防休眠 预登录 锁屏 守护服务"
+    },
+    "hostTotp": {
+      "title": "主机 TOTP 验证器",
+      "desc": "本机离线身份验证器（6 位动态口令）二次连接验证、恢复码与受信任控制端策略。",
+      "keywords": "totp 验证器 2fa 动态口令 恢复码"
+    },
+    "hotkeys": {
+      "title": "快捷键与老板键",
+      "desc": "自定义远程控制快捷键映射与一键老板键（静音与隐藏托盘）。",
+      "keywords": "快捷键 老板键 热键 托盘",
+      "panelDesc": "配置自定义远程控制快捷键及一键静音/隐藏托盘老板键。",
+      "openPanelBtn": "打开快捷键与老板键",
+      "backToExtensions": "返回扩展设置"
     }
   },
   "folderMapping": {

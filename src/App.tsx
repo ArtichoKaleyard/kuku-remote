@@ -24101,9 +24101,9 @@ export default function App() {
         portMappingRules.length > 0 || diskMigrationIds.includes("kuku.port-mapping"),
       hasScreenWallPins: screenWallConfig.items.length > 0,
       hasCustomTouchKeymapPlans,
-      hasHostTotpOrExpertPrefs:
+      hasHostTotp:
         Boolean(agentHostStatus?.host_totp_enabled) ||
-        diskMigrationIds.includes("kuku.expert-tuning"),
+        diskMigrationIds.includes("kuku.host-totp"),
       hasPowerWolOrWebhook:
         Boolean(agentHostStatus?.wol_enabled) ||
         diskMigrationIds.includes("kuku.power-control"),

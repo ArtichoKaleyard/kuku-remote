@@ -4352,15 +4352,6 @@
       "modeAuto": "自動",
       "modeOff": "關閉"
     },
-    "expertTuning": {
-      "title": "專家調校",
-      "desc": "解鎖進階編碼器選擇、網路設定、本機防護與診斷面板。",
-      "keywords": "專家 調校 編碼 位元率 診斷 進階 totp 登入前服務",
-      "fieldDiagBadges": "顯示擴充效能診斷徽章",
-      "advancedPanelsTitle": "進階被控與網路面板",
-      "advancedPanelsDesc": "啟用專家調校後，設定中心將展開完整的本機防護、TOTP、編碼上限及自訂網路設定卡片。",
-      "openAdvancedBtn": "開啟進階設定"
-    },
     "vmKukuvm": {
       "title": "KuKuVM 與模擬器支援",
       "desc": "管理 KuKuVM 實例啟停、複製與多開分組，並透過可擴充 EmulatorProvider 介面相容更多模擬器。",
@@ -4385,6 +4376,30 @@
       "fieldDefaultDirection": "預設同步方向",
       "fieldDefaultExcludes": "預設忽略規則",
       "fieldReadonlyGuard": "保護遠端唯讀鏡像目錄"
+    },
+    "codecQos": {
+      "title": "編解碼與位元率調校",
+      "desc": "視訊編碼器與 GPU 選擇、省流模式、LAN/WAN/中繼位元率上限與進階診斷徽標。",
+      "keywords": "編碼 顯卡 nvenc qos 位元率 省流",
+      "fieldDiagBadges": "顯示進階診斷徽標"
+    },
+    "unattendedHost": {
+      "title": "無人值守與防休眠",
+      "desc": "系統防休眠保活、開機預登入與鎖定畫面背景守護服務控制。",
+      "keywords": "無人值守 防休眠 預登入 鎖屏 守護服務"
+    },
+    "hostTotp": {
+      "title": "主機 TOTP 驗證器",
+      "desc": "本機離線驗證器（6 位動態密碼）二次連線驗證、復原碼與受信任控制端策略。",
+      "keywords": "totp 驗證器 2fa 動態密碼 復原碼"
+    },
+    "hotkeys": {
+      "title": "快速鍵與老闆鍵",
+      "desc": "自訂遠端控制快速鍵與一鍵老闆鍵（靜音與隱藏系統匣）。",
+      "keywords": "快速鍵 老闆鍵 熱鍵 系統匣",
+      "panelDesc": "設定自訂遠端控制快速鍵及一鍵靜音/隱藏系統匣老闆鍵。",
+      "openPanelBtn": "開啟快速鍵與老闆鍵",
+      "backToExtensions": "返回擴充設定"
     }
   },
   "folderMapping": {

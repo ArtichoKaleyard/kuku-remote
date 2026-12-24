@@ -4352,15 +4352,6 @@
       "modeAuto": "Auto",
       "modeOff": "Off"
     },
-    "expertTuning": {
-      "title": "Expert Tuning",
-      "desc": "Advanced codec selection, network profiles, host shield, and diagnostics.",
-      "keywords": "expert tuning codec bitrate diagnostics advanced totp prelogin",
-      "fieldDiagBadges": "Show extended performance badges",
-      "advancedPanelsTitle": "Advanced Host & Network Panels",
-      "advancedPanelsDesc": "Enabling Expert Tuning unlocks full host shield, TOTP, codec ceiling, and custom network profile cards inside Settings.",
-      "openAdvancedBtn": "Open Advanced Settings"
-    },
     "vmKukuvm": {
       "title": "Soporte KuKuVM y emuladores",
       "desc": "Administra instancias KuKuVM (iniciar/detener/clonar/agrupar) mediante el contrato extensible EmulatorProvider.",
@@ -4385,6 +4376,30 @@
       "fieldDefaultDirection": "Dirección predeterminada",
       "fieldDefaultExcludes": "Exclusiones predeterminadas",
       "fieldReadonlyGuard": "Proteger espejos de solo lectura"
+    },
+    "codecQos": {
+      "title": "Ajuste de códec y bitrate",
+      "desc": "Selector de códec/GPU, ahorro de datos, límites LAN/WAN/relay y diagnósticos.",
+      "keywords": "codec gpu nvenc qos bitrate data saver",
+      "fieldDiagBadges": "Mostrar insignias de diagnóstico"
+    },
+    "unattendedHost": {
+      "title": "Desatendido y evitar suspensión",
+      "desc": "Control de vigilia del sistema y servicio de pre-inicio / pantalla bloqueada.",
+      "keywords": "unattended keep awake sleep prelogin daemon service"
+    },
+    "hostTotp": {
+      "title": "Autenticador TOTP del host",
+      "desc": "Verificación local sin conexión de 6 dígitos, códigos de recuperación y confianza.",
+      "keywords": "totp authenticator 2fa otp recovery"
+    },
+    "hotkeys": {
+      "title": "Atajos y tecla jefe",
+      "desc": "Atajos remotos personalizados y tecla jefe (silenciar y ocultar bandeja).",
+      "keywords": "shortcut hotkey boss key tray",
+      "panelDesc": "Configura atajos remotos personalizados y la tecla jefe instantánea.",
+      "openPanelBtn": "Abrir atajos y tecla jefe",
+      "backToExtensions": "Volver a extensiones"
     }
   },
   "folderMapping": {

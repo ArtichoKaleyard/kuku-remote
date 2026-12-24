@@ -101,7 +101,10 @@ export type OfficialPluginId =
   | "kuku.power-control"
   | "kuku.piv-security"
   | "kuku.labs-gfx"
-  | "kuku.expert-tuning";
+  | "kuku.codec-qos"
+  | "kuku.unattended-host"
+  | "kuku.host-totp"
+  | "kuku.hotkeys";
 
 export interface OfficialPluginDescriptor {
   id: OfficialPluginId;
@@ -168,7 +171,10 @@ export interface LegacyMigrationSignals {
   hasScreenWallPins?: boolean;
   hasPowerWolOrWebhook?: boolean;
   hasCustomTouchKeymapPlans?: boolean;
+  hasHostTotp?: boolean;
   hasHostTotpOrExpertPrefs?: boolean;
+  hasCodecQosPrefs?: boolean;
+  hasUnattendedPrefs?: boolean;
   hasClipboardFileSyncOrFsScope?: boolean;
   hasVirtualDisplayActive?: boolean;
   hasHybridGfxActive?: boolean;

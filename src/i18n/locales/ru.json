@@ -4352,15 +4352,6 @@
       "modeAuto": "Auto",
       "modeOff": "Off"
     },
-    "expertTuning": {
-      "title": "Expert Tuning",
-      "desc": "Advanced codec selection, network profiles, host shield, and diagnostics.",
-      "keywords": "expert tuning codec bitrate diagnostics advanced totp prelogin",
-      "fieldDiagBadges": "Show extended performance badges",
-      "advancedPanelsTitle": "Advanced Host & Network Panels",
-      "advancedPanelsDesc": "Enabling Expert Tuning unlocks full host shield, TOTP, codec ceiling, and custom network profile cards inside Settings.",
-      "openAdvancedBtn": "Open Advanced Settings"
-    },
     "vmKukuvm": {
       "title": "Поддержка KuKuVM и эмуляторов",
       "desc": "Управление экземплярами KuKuVM (запуск/остановка/клонирование/группы) через расширяемый интерфейс EmulatorProvider.",
@@ -4385,6 +4376,30 @@
       "fieldDefaultDirection": "Направление по умолчанию",
       "fieldDefaultExcludes": "Исключения по умолчанию",
       "fieldReadonlyGuard": "Защищать зеркала только для чтения"
+    },
+    "codecQos": {
+      "title": "Кодеки и битрейт",
+      "desc": "Выбор кодека/GPU, экономия трафика, лимиты LAN/WAN/relay и бейджи диагностики.",
+      "keywords": "codec gpu nvenc qos bitrate data saver",
+      "fieldDiagBadges": "Показывать бейджи диагностики"
+    },
+    "unattendedHost": {
+      "title": "Автономный режим и бодрствование",
+      "desc": "Запрет сна системы и фоновая служба до входа / на экране блокировки.",
+      "keywords": "unattended keep awake sleep prelogin daemon service"
+    },
+    "hostTotp": {
+      "title": "TOTP-аутентификатор хоста",
+      "desc": "Офлайн-проверка 6-значным кодом, резервные коды и доверенные контроллеры.",
+      "keywords": "totp authenticator 2fa otp recovery"
+    },
+    "hotkeys": {
+      "title": "Горячие клавиши и кнопка босса",
+      "desc": "Пользовательские сочетания клавиш и кнопка босса (звук и скрытие в трей).",
+      "keywords": "shortcut hotkey boss key tray",
+      "panelDesc": "Настройте сочетания клавиш удалённого управления и кнопку босса.",
+      "openPanelBtn": "Открыть горячие клавиши",
+      "backToExtensions": "Назад к расширениям"
     }
   },
   "folderMapping": {

@@ -4351,15 +4351,6 @@
       "modeAuto": "Auto",
       "modeOff": "Off"
     },
-    "expertTuning": {
-      "title": "Expert Tuning",
-      "desc": "Advanced codec selection, network profiles, host shield, and diagnostics.",
-      "keywords": "expert tuning codec bitrate diagnostics advanced totp prelogin",
-      "fieldDiagBadges": "Show extended performance badges",
-      "advancedPanelsTitle": "Advanced Host & Network Panels",
-      "advancedPanelsDesc": "Enabling Expert Tuning unlocks full host shield, TOTP, codec ceiling, and custom network profile cards inside Settings.",
-      "openAdvancedBtn": "Open Advanced Settings"
-    },
     "vmKukuvm": {
       "title": "KuKuVM & Emulator Support",
       "desc": "Manage KuKuVM instance start/stop/clone/grouping via the extensible EmulatorProvider contract for future emulators.",
@@ -4384,6 +4375,30 @@
       "fieldDefaultDirection": "Default sync direction",
       "fieldDefaultExcludes": "Default exclude patterns",
       "fieldReadonlyGuard": "Protect read-only mirror targets"
+    },
+    "codecQos": {
+      "title": "Codec & Bitrate Tuning",
+      "desc": "Video codec & GPU picker, Data Saver, LAN/WAN/relay bitrate ceilings, and diagnostics badges.",
+      "keywords": "codec gpu nvenc qos bitrate data saver",
+      "fieldDiagBadges": "Show advanced diagnostics badges"
+    },
+    "unattendedHost": {
+      "title": "Unattended & Keep-Awake",
+      "desc": "System keep-awake guard and pre-login / lockscreen background host service controls.",
+      "keywords": "unattended keep awake sleep prelogin daemon service"
+    },
+    "hostTotp": {
+      "title": "Host TOTP Authenticator",
+      "desc": "Offline host-side 6-digit authenticator verification, recovery codes, and trusted-controller policy.",
+      "keywords": "totp authenticator 2fa otp recovery"
+    },
+    "hotkeys": {
+      "title": "Hotkeys & Boss Key",
+      "desc": "Custom remote shortcut bindings and one-key Boss Key (mute audio & hide tray).",
+      "keywords": "shortcut hotkey boss key tray",
+      "panelDesc": "Configure custom remote control shortcuts and instant Boss Key hiding/muting.",
+      "openPanelBtn": "Open Hotkeys & Boss Key",
+      "backToExtensions": "Back to Extensions"
     }
   },
   "folderMapping": {

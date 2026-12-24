@@ -4352,15 +4352,6 @@
       "modeAuto": "Auto",
       "modeOff": "Off"
     },
-    "expertTuning": {
-      "title": "Expert Tuning",
-      "desc": "Advanced codec selection, network profiles, host shield, and diagnostics.",
-      "keywords": "expert tuning codec bitrate diagnostics advanced totp prelogin",
-      "fieldDiagBadges": "Show extended performance badges",
-      "advancedPanelsTitle": "Advanced Host & Network Panels",
-      "advancedPanelsDesc": "Enabling Expert Tuning unlocks full host shield, TOTP, codec ceiling, and custom network profile cards inside Settings.",
-      "openAdvancedBtn": "Open Advanced Settings"
-    },
     "vmKukuvm": {
       "title": "KuKuVM 및 에뮬레이터 지원",
       "desc": "확장 가능한 EmulatorProvider 규약으로 KuKuVM 인스턴스 시작·중지·복제·그룹화를 관리합니다.",
@@ -4385,6 +4376,30 @@
       "fieldDefaultDirection": "기본 동기화 방향",
       "fieldDefaultExcludes": "기본 제외 패턴",
       "fieldReadonlyGuard": "읽기 전용 미러 대상 보호"
+    },
+    "codecQos": {
+      "title": "코덱 및 비트레이트 튜닝",
+      "desc": "비디오 코덱/GPU 선택, 데이터 절약, LAN/WAN/릴레이 한도 및 진단 배지.",
+      "keywords": "codec gpu nvenc qos bitrate data saver",
+      "fieldDiagBadges": "고급 진단 배지 표시"
+    },
+    "unattendedHost": {
+      "title": "무인 호스트 및 절전 방지",
+      "desc": "시스템 절전 방지 및 로그인 전/잠금화면 백그라운드 호스트 서비스 제어.",
+      "keywords": "unattended keep awake sleep prelogin daemon service"
+    },
+    "hostTotp": {
+      "title": "호스트 TOTP 인증기",
+      "desc": "오프라인 6자리 인증기 2차 검증, 복구 코드 및 신뢰할 수 있는 제어기 정책.",
+      "keywords": "totp authenticator 2fa otp recovery"
+    },
+    "hotkeys": {
+      "title": "단축키 및 보스 키",
+      "desc": "사용자 지정 원격 단축키 및 원키 보스 키(음소거 및 트레이 숨기기).",
+      "keywords": "shortcut hotkey boss key tray",
+      "panelDesc": "사용자 지정 원격 단축키와 즉시 음소거/트레이 숨기기 보스 키를 설정합니다.",
+      "openPanelBtn": "단축키 및 보스 키 열기",
+      "backToExtensions": "확장 설정으로 돌아가기"
     }
   },
   "folderMapping": {

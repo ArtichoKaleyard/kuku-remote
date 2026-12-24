@@ -4352,15 +4352,6 @@
       "modeAuto": "Auto",
       "modeOff": "Off"
     },
-    "expertTuning": {
-      "title": "Expert Tuning",
-      "desc": "Advanced codec selection, network profiles, host shield, and diagnostics.",
-      "keywords": "expert tuning codec bitrate diagnostics advanced totp prelogin",
-      "fieldDiagBadges": "Show extended performance badges",
-      "advancedPanelsTitle": "Advanced Host & Network Panels",
-      "advancedPanelsDesc": "Enabling Expert Tuning unlocks full host shield, TOTP, codec ceiling, and custom network profile cards inside Settings.",
-      "openAdvancedBtn": "Open Advanced Settings"
-    },
     "vmKukuvm": {
       "title": "KuKuVM- & Emulator-Unterstützung",
       "desc": "KuKuVM-Instanzen (Start/Stopp/Klon/Gruppen) über die erweiterbare EmulatorProvider-Schnittstelle verwalten.",
@@ -4385,6 +4376,30 @@
       "fieldDefaultDirection": "Standard-Sync-Richtung",
       "fieldDefaultExcludes": "Standard-Ausschlussmuster",
       "fieldReadonlyGuard": "Schreibgeschützte Spiegel schützen"
+    },
+    "codecQos": {
+      "title": "Codec & Bitraten-Tuning",
+      "desc": "Video-Codec/GPU-Auswahl, Datensparmodus, LAN/WAN/Relay-Limits und Diagnose.",
+      "keywords": "codec gpu nvenc qos bitrate data saver",
+      "fieldDiagBadges": "Erweiterte Diagnose-Badges anzeigen"
+    },
+    "unattendedHost": {
+      "title": "Unbeaufsichtigt & Wachhalten",
+      "desc": "Energiespar-Sperre und Pre-Login-/Sperrbildschirm-Hintergrunddienst.",
+      "keywords": "unattended keep awake sleep prelogin daemon service"
+    },
+    "hostTotp": {
+      "title": "Host-TOTP-Authentifikator",
+      "desc": "Offline 6-stelliger TOTP-Check, Wiederherstellungscodes und Vertrauensrichtlinie.",
+      "keywords": "totp authenticator 2fa otp recovery"
+    },
+    "hotkeys": {
+      "title": "Tastenkürzel & Boss-Taste",
+      "desc": "Eigene Fernsteuerungs-Kürzel und Boss-Taste (Stummschalten & Tray ausblenden).",
+      "keywords": "shortcut hotkey boss key tray",
+      "panelDesc": "Eigene Fernsteuerungs-Tastenkürzel und sofortige Boss-Taste konfigurieren.",
+      "openPanelBtn": "Tastenkürzel öffnen",
+      "backToExtensions": "Zurück zu Erweiterungen"
     }
   },
   "folderMapping": {

@@ -43,6 +43,7 @@ export interface OfficialPluginRichContext {
   folderMappingRuleCount?: number;
   onOpenPluginWorkspace?: (pluginId: OfficialPluginId) => void;
   onOpenLegacyFullSettings?: () => void;
+  onOpenShortcutsSettings?: () => void;
 }
 
 export function OfficialPluginRichPanel({
@@ -201,45 +202,48 @@ export function OfficialPluginRichPanel({
         </Card>
       );
 
-    case "kuku.expert-tuning":
+    case "kuku.host-totp":
       return (
-        <div className="flex flex-col gap-3">
-          {agent?.supported && ctx.onRefreshHostTotp && (
-            <Card className="p-4 shadow-none">
-              <HostConnectionTotpPanel
-                status={ctx.hostTotpStatus ?? null}
-                hasStaticPin={Boolean(ctx.hasStaticPin)}
-                onRefresh={ctx.onRefreshHostTotp}
-                onSetup={(pw) => remoteApi.setupHostTotp(pw)}
-                onConfirm={(code, mode) => remoteApi.confirmHostTotp(code, mode)}
-                onDisable={(opts) => remoteApi.disableHostTotp(opts)}
-                onRegenerateRecovery={(code) =>
-                  remoteApi.regenerateHostTotpRecovery(code)
-                }
-                onUpdatePolicy={(opts) => remoteApi.setHostTotpPolicy(opts)}
-              />
-            </Card>
-          )}
-          <Card className="flex flex-col gap-2 p-4 shadow-none">
-            <div className="text-xs font-semibold">
-              {t("pluginCatalog.expertTuning.advancedPanelsTitle")}
-            </div>
-            <p className="text-[11px] leading-relaxed text-muted-foreground">
-              {t("pluginCatalog.expertTuning.advancedPanelsDesc")}
+        <Card className="p-4 shadow-none">
+          {agent?.supported && ctx.onRefreshHostTotp ? (
+            <HostConnectionTotpPanel
+              status={ctx.hostTotpStatus ?? null}
+              hasStaticPin={Boolean(ctx.hasStaticPin)}
+              onRefresh={ctx.onRefreshHostTotp}
+              onSetup={(pw) => remoteApi.setupHostTotp(pw)}
+              onConfirm={(code, mode) => remoteApi.confirmHostTotp(code, mode)}
+              onDisable={(opts) => remoteApi.disableHostTotp(opts)}
+              onRegenerateRecovery={(code) =>
+                remoteApi.regenerateHostTotpRecovery(code)
+              }
+              onUpdatePolicy={(opts) => remoteApi.setHostTotpPolicy(opts)}
+            />
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              {t("pluginCatalog.hostTotp.desc")}
             </p>
-            {ctx.onOpenLegacyFullSettings && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="self-start"
-                onClick={ctx.onOpenLegacyFullSettings}
-              >
-                {t("pluginCatalog.expertTuning.openAdvancedBtn")}
-              </Button>
-            )}
-          </Card>
-        </div>
+          )}
+        </Card>
+      );
+
+    case "kuku.hotkeys":
+      return (
+        <Card className="flex flex-col gap-2 p-4 shadow-none">
+          <p className="text-[11px] leading-relaxed text-muted-foreground">
+            {t("pluginCatalog.hotkeys.panelDesc")}
+          </p>
+          {ctx.onOpenShortcutsSettings && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="self-start"
+              onClick={ctx.onOpenShortcutsSettings}
+            >
+              {t("pluginCatalog.hotkeys.openPanelBtn")}
+            </Button>
+          )}
+        </Card>
       );
 
     case "kuku.folder-mapping":

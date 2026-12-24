@@ -921,7 +921,7 @@ pub fn detect_legacy_disk_migrations(data_dir: &Path) -> Vec<String> {
         ids.push("kuku.piv-security".to_owned());
     }
     if data_dir.join("host_totp.enc").is_file() {
-        ids.push("kuku.expert-tuning".to_owned());
+        ids.push("kuku.host-totp".to_owned());
     }
     if let Ok(sec_raw) = fs::read_to_string(data_dir.join("host_security.json"))
         && let Ok(sec) = serde_json::from_str::<serde_json::Value>(&sec_raw)

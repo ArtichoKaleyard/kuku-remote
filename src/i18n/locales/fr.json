@@ -4352,15 +4352,6 @@
       "modeAuto": "Auto",
       "modeOff": "Off"
     },
-    "expertTuning": {
-      "title": "Expert Tuning",
-      "desc": "Advanced codec selection, network profiles, host shield, and diagnostics.",
-      "keywords": "expert tuning codec bitrate diagnostics advanced totp prelogin",
-      "fieldDiagBadges": "Show extended performance badges",
-      "advancedPanelsTitle": "Advanced Host & Network Panels",
-      "advancedPanelsDesc": "Enabling Expert Tuning unlocks full host shield, TOTP, codec ceiling, and custom network profile cards inside Settings.",
-      "openAdvancedBtn": "Open Advanced Settings"
-    },
     "vmKukuvm": {
       "title": "Support KuKuVM et émulateurs",
       "desc": "Gérez les instances KuKuVM (démarrage, arrêt, clonage, groupes) via l'interface extensible EmulatorProvider.",
@@ -4385,6 +4376,30 @@
       "fieldDefaultDirection": "Sens de sync par défaut",
       "fieldDefaultExcludes": "Exclusions par défaut",
       "fieldReadonlyGuard": "Protéger les miroirs lecture seule"
+    },
+    "codecQos": {
+      "title": "Réglage codec et débit",
+      "desc": "Choix codec/GPU, économiseur de données, limites LAN/WAN/relais et diagnostics.",
+      "keywords": "codec gpu nvenc qos bitrate data saver",
+      "fieldDiagBadges": "Afficher les badges de diagnostic"
+    },
+    "unattendedHost": {
+      "title": "Accès autonome et veille active",
+      "desc": "Maintien éveillé du système et service d'arrière-plan avant connexion / verrouillage.",
+      "keywords": "unattended keep awake sleep prelogin daemon service"
+    },
+    "hostTotp": {
+      "title": "Authentificateur TOTP hôte",
+      "desc": "Vérification locale hors ligne à 6 chiffres, codes de secours et contrôleurs de confiance.",
+      "keywords": "totp authenticator 2fa otp recovery"
+    },
+    "hotkeys": {
+      "title": "Raccourcis et touche boss",
+      "desc": "Raccourcis distants personnalisés et touche boss (muet et masquer la barre).",
+      "keywords": "shortcut hotkey boss key tray",
+      "panelDesc": "Configurez les raccourcis distants et la touche boss instantanée.",
+      "openPanelBtn": "Ouvrir les raccourcis",
+      "backToExtensions": "Retour aux extensions"
     }
   },
   "folderMapping": {
