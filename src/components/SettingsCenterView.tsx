@@ -12315,6 +12315,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             onUpdatePortMappingOptions: props.onUpdatePortMappingOptions,
                             onOpenLegacyFullSettings: () => setActiveMenu("private_net"),
                             onOpenShortcutsSettings: () => setActiveMenu("shortcuts"),
+                            onOpenDisplaySettings: () => setActiveMenu("display"),
+                            onOpenGeneralSettings: () => setActiveMenu("general"),
                           }}
                         />
                       </Suspense>

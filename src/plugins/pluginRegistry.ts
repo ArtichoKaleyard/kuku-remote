@@ -279,6 +279,8 @@ export interface NativePluginHostSnapshotLike {
       display_name?: Record<string, string>;
       description?: Record<string, string>;
       category?: string;
+      repository_url?: string;
+      support_url?: string;
       permissions?: string[];
       slots?: Array<{ id: string; mode?: string; entry?: string; ui?: Record<string, unknown> }>;
     }
@@ -433,6 +435,14 @@ function normalizeCustomManifest(
     description:
       sanitizeLocalizedTextMap(raw.description, 240) ?? {},
     category,
+    repositoryUrl:
+      typeof raw.repository_url === "string" && raw.repository_url.startsWith("https://")
+        ? raw.repository_url.slice(0, 256)
+        : undefined,
+    supportUrl:
+      typeof raw.support_url === "string" && raw.support_url.startsWith("https://")
+        ? raw.support_url.slice(0, 256)
+        : undefined,
     permissions: Array.isArray(raw.permissions)
       ? raw.permissions.filter((p): p is string => typeof p === "string")
       : [],

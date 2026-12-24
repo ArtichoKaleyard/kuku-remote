@@ -1638,9 +1638,8 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
   font-size: 16px;
 }
 .kr-is-mobile .ku-plugins-cats {
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  scrollbar-width: none;
+  flex-wrap: wrap;
+  overflow-x: visible;
   width: 100%;
   padding-bottom: 2px;
 }
@@ -1681,9 +1680,8 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
     font-size: 16px;
   }
   .ku-plugins-cats {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    scrollbar-width: none;
+    flex-wrap: wrap;
+    overflow-x: visible;
     width: 100%;
     padding-bottom: 2px;
   }

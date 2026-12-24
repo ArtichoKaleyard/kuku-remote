@@ -226,6 +226,10 @@ pub struct KpkManifest {
     pub category: String,
     #[serde(default)]
     pub license: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support_url: Option<String>,
     #[serde(default)]
     pub permissions: Vec<String>,
     #[serde(default)]
@@ -775,6 +779,24 @@ pub fn scan_kpk_archive_bytes(
                 }
                 for (idx, slot) in m.slots.iter().enumerate() {
                     validate_slot_ui_entry(slot, idx, &mut findings);
+                }
+                for (field, val) in [
+                    ("repository_url", m.repository_url.as_deref()),
+                    ("support_url", m.support_url.as_deref()),
+                ] {
+                    if let Some(u) = val
+                        && !u.is_empty()
+                        && (u.len() > 256
+                            || !u.starts_with("https://")
+                            || u.chars().any(|c| c.is_whitespace() || c.is_control()))
+                    {
+                        push_err(
+                            &mut findings,
+                            "gate4_manifest_and_scopes",
+                            Some("manifest.json"),
+                            format!("{field} must be a valid https:// URL (<= 256 chars)"),
+                        );
+                    }
                 }
                 for perm in &m.permissions {
                     let lower = perm.trim().to_ascii_lowercase();

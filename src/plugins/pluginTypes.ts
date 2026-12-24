@@ -145,6 +145,8 @@ export interface InstalledCustomPluginManifest {
   displayName: Record<string, string>;
   description: Record<string, string>;
   category: PluginCategory;
+  repositoryUrl?: string;
+  supportUrl?: string;
   permissions: string[];
   slots: PluginSlotManifestEntry[];
 }

@@ -133,7 +133,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
     storeBundled: true,
     hasRichSettingsPanel: false,
     slots: ["nav.workspace", "settings.section"],
-    permissions: ["storage.local", "ui.settings", "ui.workspace", "device.list:read"],
+    permissions: ["storage.local", "ui.settings", "ui.workspace", "device.list:read", "krp.ext:send"],
     settingsSchema: [
       {
         key: "refresh_interval_sec",
@@ -329,7 +329,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
     storeBundled: true,
     hasRichSettingsPanel: false,
     slots: ["stage.overlay", "stage.toolbar", "settings.section"],
-    permissions: ["storage.local", "ui.settings", "ui.toolbar", "session.input:inject"],
+    permissions: ["storage.local", "ui.settings", "ui.toolbar", "session.input:inject", "krp.ext:send"],
     settingsSchema: [
       {
         key: "default_opacity",
@@ -554,9 +554,9 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
     supportsMobile: true,
     supportsDesktop: true,
     storeBundled: true,
-    hasRichSettingsPanel: false,
+    hasRichSettingsPanel: true,
     slots: ["settings.section"],
-    permissions: ["storage.local", "ui.settings"],
+    permissions: ["storage.local", "ui.settings", "network.policy:read", "network.policy:write", "media.qos:write"],
     settingsSchema: [
       {
         key: "show_diagnostics_badges",
@@ -582,7 +582,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
     supportsMobile: false,
     supportsDesktop: true,
     storeBundled: true,
-    hasRichSettingsPanel: false,
+    hasRichSettingsPanel: true,
     slots: ["settings.section"],
     permissions: ["storage.local", "ui.settings"],
     settingsSchema: [],

@@ -24338,6 +24338,9 @@ export default function App() {
             onOpenPortMapping: () => setPortMappingModalOpen(true),
             onOpenPluginWorkspace: handleOpenPluginWorkspace,
             onOpenLegacyFullSettings: () => openSettings("extensions"),
+            onOpenShortcutsSettings: () => openSettings("shortcuts"),
+            onOpenDisplaySettings: () => openSettings("display"),
+            onOpenGeneralSettings: () => openSettings("general"),
           }}
         />
       </Suspense>

@@ -1,3 +1,4 @@
+import { useCallback, useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -44,6 +45,62 @@ export interface OfficialPluginRichContext {
   onOpenPluginWorkspace?: (pluginId: OfficialPluginId) => void;
   onOpenLegacyFullSettings?: () => void;
   onOpenShortcutsSettings?: () => void;
+  onOpenDisplaySettings?: () => void;
+  onOpenGeneralSettings?: () => void;
+}
+
+function HostTotpSelfHydratingPanel({
+  ctx,
+  t,
+}: {
+  ctx: OfficialPluginRichContext;
+  t: (key: string, params?: Record<string, string | number>) => string;
+}) {
+  const [localStatus, setLocalStatus] = useState<HostTotpStatusView | null>(
+    ctx.hostTotpStatus ?? null
+  );
+  const refreshLocal = useCallback(async () => {
+    if (ctx.onRefreshHostTotp) {
+      await ctx.onRefreshHostTotp();
+      return;
+    }
+    try {
+      const next = await remoteApi.getHostTotpStatus();
+      setLocalStatus(next);
+    } catch {
+      // Ignore unsupported host status errors.
+    }
+  }, [ctx.onRefreshHostTotp]);
+
+  useEffect(() => {
+    if (ctx.hostTotpStatus) {
+      setLocalStatus(ctx.hostTotpStatus);
+      return;
+    }
+    if (ctx.agentHostStatus?.supported) {
+      void refreshLocal();
+    }
+  }, [ctx.hostTotpStatus, ctx.agentHostStatus?.supported, refreshLocal]);
+
+  if (!ctx.agentHostStatus?.supported) {
+    return (
+      <p className="text-xs text-muted-foreground">
+        {t("pluginCatalog.hostTotp.desc")}
+      </p>
+    );
+  }
+  return (
+    <HostConnectionTotpPanel
+      status={ctx.hostTotpStatus ?? localStatus}
+      hasStaticPin={Boolean(ctx.hasStaticPin)}
+      onRefresh={refreshLocal}
+      onSetup={(pw) => remoteApi.setupHostTotp(pw)}
+      onConfirm={(code, mode) => remoteApi.confirmHostTotp(code, mode)}
+      onDisable={(opts) => remoteApi.disableHostTotp(opts)}
+      onRegenerateRecovery={(code) => remoteApi.regenerateHostTotpRecovery(code)}
+      onUpdatePolicy={(opts) => remoteApi.setHostTotpPolicy(opts)}
+    />
+  );
 }
 
 export function OfficialPluginRichPanel({
@@ -205,23 +262,46 @@ export function OfficialPluginRichPanel({
     case "kuku.host-totp":
       return (
         <Card className="p-4 shadow-none">
-          {agent?.supported && ctx.onRefreshHostTotp ? (
-            <HostConnectionTotpPanel
-              status={ctx.hostTotpStatus ?? null}
-              hasStaticPin={Boolean(ctx.hasStaticPin)}
-              onRefresh={ctx.onRefreshHostTotp}
-              onSetup={(pw) => remoteApi.setupHostTotp(pw)}
-              onConfirm={(code, mode) => remoteApi.confirmHostTotp(code, mode)}
-              onDisable={(opts) => remoteApi.disableHostTotp(opts)}
-              onRegenerateRecovery={(code) =>
-                remoteApi.regenerateHostTotpRecovery(code)
-              }
-              onUpdatePolicy={(opts) => remoteApi.setHostTotpPolicy(opts)}
-            />
-          ) : (
-            <p className="text-xs text-muted-foreground">
-              {t("pluginCatalog.hostTotp.desc")}
-            </p>
+          <HostTotpSelfHydratingPanel ctx={ctx} t={t} />
+        </Card>
+      );
+
+    case "kuku.codec-qos":
+      return (
+        <Card className="flex flex-col gap-2 p-4 shadow-none">
+          <p className="text-[11px] leading-relaxed text-muted-foreground">
+            {t("pluginCatalog.codecQos.desc")}
+          </p>
+          {ctx.onOpenDisplaySettings && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="self-start"
+              onClick={ctx.onOpenDisplaySettings}
+            >
+              {t("plugins.openSettingsDetailsBtn")}
+            </Button>
+          )}
+        </Card>
+      );
+
+    case "kuku.unattended-host":
+      return (
+        <Card className="flex flex-col gap-2 p-4 shadow-none">
+          <p className="text-[11px] leading-relaxed text-muted-foreground">
+            {t("pluginCatalog.unattendedHost.desc")}
+          </p>
+          {ctx.onOpenGeneralSettings && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="self-start"
+              onClick={ctx.onOpenGeneralSettings}
+            >
+              {t("plugins.openSettingsDetailsBtn")}
+            </Button>
           )}
         </Card>
       );

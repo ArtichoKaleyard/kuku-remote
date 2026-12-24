@@ -25,6 +25,9 @@ export function PluginSettingsSchemaForm({
     : plugin.settingsSchema;
 
   if (fields.length === 0) {
+    if (plugin.hasRichSettingsPanel) {
+      return null;
+    }
     return (
       <div className="rounded-lg border border-border/70 bg-muted/30 px-3 py-2.5 text-xs text-muted-foreground">
         {t("plugins.noSchemaSettings")}

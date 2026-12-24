@@ -2,8 +2,10 @@ import {
   ArrowLeft,
   CheckCircle2,
   ChevronRight,
+  ExternalLink,
   Flag,
   Layers,
+  MessageSquare,
   PackagePlus,
   Play,
   Puzzle,
@@ -181,6 +183,33 @@ export function PluginCenterView({
   const [reportReason, setReportReason] = useState("security");
   const [reportDetail, setReportDetail] = useState("");
   const [reportBusy, setReportBusy] = useState(false);
+  const [installingCloudId, setInstallingCloudId] = useState<string | null>(null);
+  const [feedbackTarget, setFeedbackTarget] = useState<{
+    pluginId: string;
+    name: string;
+    publisher: string;
+    version: string;
+    repoUrl?: string;
+  } | null>(null);
+  const [feedbackCategory, setFeedbackCategory] = useState("bug");
+  const [feedbackTitle, setFeedbackTitle] = useState("");
+  const [feedbackContent, setFeedbackContent] = useState("");
+  const [feedbackBusy, setFeedbackBusy] = useState(false);
+  const [myFeedbackOpen, setMyFeedbackOpen] = useState(false);
+  const [myFeedbackLoading, setMyFeedbackLoading] = useState(false);
+  const [myFeedbackItems, setMyFeedbackItems] = useState<
+    Array<{
+      id: string;
+      pluginId: string;
+      category: string;
+      title: string;
+      content: string;
+      status: string;
+      authorReply?: string | null;
+      authorRepliedBy?: string | null;
+      createdAtMs: number;
+    }>
+  >([]);
   const [sandboxPluginId, setSandboxPluginId] = useState<string | null>(null);
   const [developerMode, setDeveloperMode] = useState<boolean>(() => {
     if (isStore || isWebRuntime) return false;
@@ -470,6 +499,118 @@ export function PluginCenterView({
     }
   };
 
+  const handleInstallCloudPlugin = async (pluginId: string) => {
+    if (
+      (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) ||
+      !effectiveCloudBase ||
+      isWebRuntime
+    ) {
+      return;
+    }
+    setInstallingCloudId(pluginId);
+    try {
+      const remoteMod = await import("@/api/remote");
+      const plat = isNativeMobilePlatform ? "android" : "desktop";
+      const rel = await remoteMod.fetchCloudPluginLatestRelease(
+        effectiveCloudBase,
+        pluginId,
+        plat,
+        1
+      );
+      const bytes = await remoteMod.downloadCloudPluginKpkBytes(effectiveCloudBase, rel);
+      let binary = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      }
+      const b64 = btoa(binary);
+      const pubkey =
+        killSwitchPubkeyHex && /^[0-9a-fA-F]{64}$/.test(killSwitchPubkeyHex.trim())
+          ? killSwitchPubkeyHex.trim()
+          : "";
+      const manifest = await remoteMod.installNativePluginKpkBase64(b64, pubkey, true);
+      const snap = await remoteMod.getNativePluginHostSnapshot();
+      if (snap && typeof snap === "object") {
+        pluginRegistry.applyNativeSnapshot(
+          snap as Parameters<typeof pluginRegistry.applyNativeSnapshot>[0]
+        );
+      }
+      onShowToast?.(
+        t("plugins.cloudInstalledToast", {
+          id: manifest.id,
+          version: manifest.version,
+        })
+      );
+    } catch (err) {
+      onShowToast?.(
+        t("plugins.cloudInstallFailedToast", {
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    } finally {
+      setInstallingCloudId(null);
+    }
+  };
+
+  const handleSubmitFeedback = async () => {
+    if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) return;
+    if (!feedbackTarget || !effectiveCloudBase) {
+      onShowToast?.(t("plugins.cloudBaseMissingToast"));
+      return;
+    }
+    if (!feedbackTitle.trim() || !feedbackContent.trim()) {
+      onShowToast?.(t("plugins.feedbackFieldsRequired"));
+      return;
+    }
+    setFeedbackBusy(true);
+    try {
+      const remoteMod = await import("@/api/remote");
+      const ok = await remoteMod.submitCloudPluginFeedback(
+        effectiveCloudBase,
+        feedbackTarget.pluginId,
+        {
+          category: feedbackCategory,
+          title: feedbackTitle.trim(),
+          content: feedbackContent.trim(),
+          pluginVersion: feedbackTarget.version,
+          clientPlatform: isNativeMobilePlatform ? "mobile" : isWebRuntime ? "web" : "desktop",
+          appVersion: sandboxHostContext?.appVersion ?? "0.1.9",
+        },
+        authToken
+      );
+      if (ok) {
+        onShowToast?.(t("plugins.feedbackSubmittedToast"));
+        setFeedbackTarget(null);
+        setFeedbackTitle("");
+        setFeedbackContent("");
+      } else {
+        onShowToast?.(t("plugins.feedbackFailedToast"));
+      }
+    } catch {
+      onShowToast?.(t("plugins.feedbackFailedToast"));
+    } finally {
+      setFeedbackBusy(false);
+    }
+  };
+
+  const handleOpenMyFeedback = async () => {
+    if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) return;
+    setMyFeedbackOpen(true);
+    if (!effectiveCloudBase || !authToken) {
+      setMyFeedbackItems([]);
+      return;
+    }
+    setMyFeedbackLoading(true);
+    try {
+      const remoteMod = await import("@/api/remote");
+      const items = await remoteMod.fetchMyCloudPluginFeedback(effectiveCloudBase, authToken);
+      setMyFeedbackItems(items);
+    } catch {
+      setMyFeedbackItems([]);
+    } finally {
+      setMyFeedbackLoading(false);
+    }
+  };
+
   const customInstalledPlugins = useMemo(() => {
     if (isStore) return [];
     return Object.entries(snapshot.plugins).filter(
@@ -539,21 +680,35 @@ export function PluginCenterView({
             </Button>
           )}
           {!isStore && effectiveCloudBase && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="gap-1.5"
-              disabled={syncBusy}
-              onClick={() => {
-                void handleSyncCloudMarket();
-              }}
-            >
-              <RefreshCw className={`size-3.5 ${syncBusy ? "animate-spin" : ""}`} />
-              {cloudCatalogCount !== null
-                ? t("plugins.syncMarketCountBtn", { count: cloudCatalogCount })
-                : t("plugins.syncMarketBtn")}
-            </Button>
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="gap-1.5"
+                disabled={syncBusy}
+                onClick={() => {
+                  void handleSyncCloudMarket();
+                }}
+              >
+                <RefreshCw className={`size-3.5 ${syncBusy ? "animate-spin" : ""}`} />
+                {cloudCatalogCount !== null
+                  ? t("plugins.syncMarketCountBtn", { count: cloudCatalogCount })
+                  : t("plugins.syncMarketBtn")}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="gap-1.5"
+                onClick={() => {
+                  void handleOpenMyFeedback();
+                }}
+              >
+                <MessageSquare className="size-3.5" />
+                {t("plugins.feedbackMyBtn")}
+              </Button>
+            </>
           )}
           {enabledCount > 0 && onOpenSettingsSection && (
             <Button
@@ -785,20 +940,42 @@ export function PluginCenterView({
                       </Button>
                     )}
                     {!isStore && effectiveCloudBase && (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        className="h-7 gap-1 px-2 text-xs text-muted-foreground"
-                        onClick={() => {
-                          setReportPluginId(plugin.id);
-                          setReportReason("security");
-                          setReportDetail("");
-                        }}
-                      >
-                        <Flag className="size-3" />
-                        {t("plugins.reportBtn")}
-                      </Button>
+                      <>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                          onClick={() => {
+                            setFeedbackTarget({
+                              pluginId: plugin.id,
+                              name: t(plugin.titleKey),
+                              publisher: "kuku-official",
+                              version: plugin.version,
+                            });
+                            setFeedbackCategory("bug");
+                            setFeedbackTitle("");
+                            setFeedbackContent("");
+                          }}
+                        >
+                          <MessageSquare className="size-3" />
+                          {t("plugins.feedbackBtn")}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                          onClick={() => {
+                            setReportPluginId(plugin.id);
+                            setReportReason("security");
+                            setReportDetail("");
+                          }}
+                        >
+                          <Flag className="size-3" />
+                          {t("plugins.reportBtn")}
+                        </Button>
+                      </>
                     )}
                     {!isStore && isInstalled && !isEnabled && (
                       <Button
@@ -1074,11 +1251,31 @@ export function PluginCenterView({
           <h3 className="text-sm font-semibold">{t("plugins.cloudMarketTitle")}</h3>
           <div className="ku-plugins-grid">
             {cloudCatalogItems.map((item, idx) => {
-              const cid = String(item.plugin_id ?? item.id ?? `cloud-${idx}`);
-              const cname = String(item.display_name_zh ?? item.display_name_en ?? item.name ?? cid);
-              const cdesc = String(item.summary_zh ?? item.summary_en ?? item.description ?? "");
-              const cver = String(item.latest_version ?? item.version ?? "1.0.0");
+              const cid = String(item.pluginId ?? item.plugin_id ?? item.id ?? `cloud-${idx}`);
+              const i18nMeta = (item.manifestI18nJson ?? item.manifest_i18n_json ?? {}) as Record<
+                string,
+                Record<string, string> | undefined
+              >;
+              const activeLocale = currentLocale ?? sandboxHostContext?.locale;
+              const cname = resolvePluginLocalizedText(
+                i18nMeta.display_name,
+                activeLocale,
+                String(item.display_name_zh ?? item.display_name_en ?? item.name ?? cid),
+                48
+              );
+              const cdesc = resolvePluginLocalizedText(
+                i18nMeta.description,
+                activeLocale,
+                String(item.summary_zh ?? item.summary_en ?? item.description ?? ""),
+                240
+              );
+              const cver = String(item.latestVersion ?? item.latest_version ?? item.version ?? "1.0.0");
               const cpub = String(item.publisher ?? "kuku-official");
+              const crepo =
+                typeof (item.repoUrl ?? item.repo_url) === "string" &&
+                String(item.repoUrl ?? item.repo_url).startsWith("https://")
+                  ? String(item.repoUrl ?? item.repo_url)
+                  : undefined;
               const isOfficial = isOfficialPluginId(cid);
               const isInst = Boolean(snapshot.plugins[cid]?.installed);
               return (
@@ -1099,6 +1296,61 @@ export function PluginCenterView({
                         </Badge>
                       </div>
                       {cdesc && <p className="ku-plugins-card-desc">{cdesc}</p>}
+                    </div>
+                  </div>
+                  <div className="ku-plugins-card-foot">
+                    <div className="ku-plugins-card-status">
+                      {crepo && (
+                        <a
+                          href={crepo}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
+                        >
+                          <ExternalLink className="size-3" />
+                          <span>{t("plugins.feedbackRepoLink")}</span>
+                        </a>
+                      )}
+                    </div>
+                    <div className="ku-plugins-card-actions">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                        onClick={() => {
+                          setFeedbackTarget({
+                            pluginId: cid,
+                            name: cname,
+                            publisher: cpub,
+                            version: cver,
+                            repoUrl: crepo,
+                          });
+                          setFeedbackCategory("bug");
+                          setFeedbackTitle("");
+                          setFeedbackContent("");
+                        }}
+                      >
+                        <MessageSquare className="size-3" />
+                        {t("plugins.feedbackBtn")}
+                      </Button>
+                      {!isOfficial && !isWebRuntime && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-7 gap-1 px-2 text-xs"
+                          disabled={installingCloudId === cid}
+                          onClick={() => {
+                            void handleInstallCloudPlugin(cid);
+                          }}
+                        >
+                          <PackagePlus className="size-3" />
+                          {installingCloudId === cid
+                            ? t("plugins.cloudInstallingBtn")
+                            : t("plugins.cloudInstallBtn")}
+                        </Button>
+                      )}
                     </div>
                   </div>
                 </Card>
@@ -1176,8 +1428,42 @@ export function PluginCenterView({
                   <div className="ku-plugins-card-foot">
                     <div className="ku-plugins-card-status">
                       <span>{isEnabled ? t("plugins.statusEnabled") : t("plugins.statusDisabled")}</span>
+                      {cm?.repositoryUrl && (
+                        <a
+                          href={cm.repositoryUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="ml-2 inline-flex items-center gap-1 text-xs text-primary hover:underline"
+                        >
+                          <ExternalLink className="size-3" />
+                          <span>{t("plugins.feedbackRepoLink")}</span>
+                        </a>
+                      )}
                     </div>
                     <div className="ku-plugins-card-actions">
+                      {effectiveCloudBase && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                          onClick={() => {
+                            setFeedbackTarget({
+                              pluginId: id,
+                              name: displayTitle,
+                              publisher: cm?.publisher || "community",
+                              version: st.version,
+                              repoUrl: cm?.repositoryUrl,
+                            });
+                            setFeedbackCategory("bug");
+                            setFeedbackTitle("");
+                            setFeedbackContent("");
+                          }}
+                        >
+                          <MessageSquare className="size-3" />
+                          {t("plugins.feedbackBtn")}
+                        </Button>
+                      )}
                       {isEnabled && (
                         <>
                           <Button
@@ -1230,6 +1516,154 @@ export function PluginCenterView({
             })}
           </div>
         </section>
+      )}
+
+      {!isStore && (
+        <Dialog
+          open={Boolean(feedbackTarget)}
+          onOpenChange={(open) => {
+            if (!open) setFeedbackTarget(null);
+          }}
+        >
+          <DialogContent className="w-[min(calc(100dvw-24px),30rem)] max-h-[82dvh] max-w-lg overflow-y-auto">
+            <DialogHeader>
+              <DialogTitle>{t("plugins.feedbackTitle")}</DialogTitle>
+              <DialogDescription>
+                {feedbackTarget ? `${feedbackTarget.name} (${feedbackTarget.pluginId})` : ""}
+              </DialogDescription>
+            </DialogHeader>
+            {feedbackTarget && (
+              <div className="flex flex-col gap-3 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/70 bg-muted/40 px-3 py-2 text-[11px]">
+                  <span>
+                    {feedbackTarget.pluginId.startsWith("kuku.")
+                      ? t("plugins.feedbackRouteOfficial")
+                      : t("plugins.feedbackRouteCommunity", {
+                          author: feedbackTarget.publisher,
+                        })}
+                  </span>
+                  {feedbackTarget.repoUrl && (
+                    <a
+                      href={feedbackTarget.repoUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-primary hover:underline"
+                    >
+                      <ExternalLink className="size-3" />
+                      <span>{t("plugins.feedbackRepoLink")}</span>
+                    </a>
+                  )}
+                </div>
+                <div className="flex flex-col gap-1">
+                  <label className="font-medium">{t("plugins.feedbackCategoryLabel")}</label>
+                  <select
+                    value={feedbackCategory}
+                    onChange={(ev) => setFeedbackCategory(ev.target.value)}
+                    className="h-8 rounded-md border border-input bg-background px-2 text-xs"
+                  >
+                    <option value="bug">{t("plugins.feedbackCatBug")}</option>
+                    <option value="feature">{t("plugins.feedbackCatFeature")}</option>
+                    <option value="question">{t("plugins.feedbackCatQuestion")}</option>
+                    <option value="ux">{t("plugins.feedbackCatUx")}</option>
+                  </select>
+                </div>
+                <div className="flex flex-col gap-1">
+                  <label className="font-medium">{t("plugins.feedbackTitleLabel")}</label>
+                  <Input
+                    type="text"
+                    value={feedbackTitle}
+                    maxLength={120}
+                    onChange={(ev) => setFeedbackTitle(ev.target.value)}
+                    placeholder={t("plugins.feedbackTitlePlaceholder")}
+                    className="h-8 text-xs"
+                  />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <label className="font-medium">{t("plugins.feedbackContentLabel")}</label>
+                  <textarea
+                    value={feedbackContent}
+                    maxLength={2000}
+                    rows={4}
+                    onChange={(ev) => setFeedbackContent(ev.target.value)}
+                    placeholder={t("plugins.feedbackContentPlaceholder")}
+                    className="rounded-md border border-input bg-background px-2.5 py-1.5 text-xs"
+                  />
+                </div>
+              </div>
+            )}
+            <DialogFooter>
+              <Button type="button" variant="ghost" onClick={() => setFeedbackTarget(null)}>
+                {t("plugins.cancelBtn")}
+              </Button>
+              <Button
+                type="button"
+                disabled={feedbackBusy}
+                onClick={() => {
+                  void handleSubmitFeedback();
+                }}
+              >
+                {t("plugins.feedbackSubmitBtn")}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
+
+      {!isStore && (
+        <Dialog open={myFeedbackOpen} onOpenChange={setMyFeedbackOpen}>
+          <DialogContent className="w-[min(calc(100dvw-24px),36rem)] max-h-[82dvh] max-w-xl overflow-y-auto">
+            <DialogHeader>
+              <DialogTitle>{t("plugins.feedbackMyBtn")}</DialogTitle>
+            </DialogHeader>
+            {myFeedbackLoading ? (
+              <div className="py-6 text-center text-xs text-muted-foreground">
+                {t("plugins.loadingPanel")}
+              </div>
+            ) : myFeedbackItems.length === 0 ? (
+              <div className="py-6 text-center text-xs text-muted-foreground">
+                {t("plugins.feedbackEmptyMine")}
+              </div>
+            ) : (
+              <div className="flex flex-col gap-2.5 text-xs">
+                {myFeedbackItems.map((fb) => (
+                  <Card key={fb.id} className="flex flex-col gap-1.5 p-3 shadow-none">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5">
+                        <Badge variant="outline" className="font-mono text-[10px]">
+                          {fb.pluginId}
+                        </Badge>
+                        <Badge variant="secondary" className="text-[10px]">
+                          {fb.category}
+                        </Badge>
+                      </div>
+                      <Badge
+                        variant={fb.status === "resolved" ? "default" : "outline"}
+                        className="text-[10px]"
+                      >
+                        {fb.status}
+                      </Badge>
+                    </div>
+                    <div className="font-semibold">{fb.title}</div>
+                    <p className="text-[11px] text-muted-foreground">{fb.content}</p>
+                    {fb.authorReply && (
+                      <div className="mt-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px]">
+                        <span className="font-medium">
+                          {t("plugins.feedbackAuthorReplyPrefix")}{" "}
+                        </span>
+                        <span>{fb.authorReply}</span>
+                      </div>
+                    )}
+                  </Card>
+                ))}
+              </div>
+            )}
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setMyFeedbackOpen(false)}>
+                {t("plugins.closeBtn")}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
       )}
 
       {!isStore && (
