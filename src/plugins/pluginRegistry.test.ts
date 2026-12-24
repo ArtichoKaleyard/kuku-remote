@@ -492,4 +492,27 @@ void describe("PluginRegistry clean-core microkernel", () => {
     assert.equal(store.getPluginState("kuku.expert-tuning"), null);
     assert.equal(store.isPluginEnabled("kuku.expert-tuning"), false);
   });
+
+  void it("blocks uninstalling bundled plugins while allowing uninstall of minimal/custom plugins", () => {
+    const storeMem = makeMemoryStorage();
+    const storeProfile = createPluginRegistryStore(storeMem.storage, { profile: "store" });
+    assert.equal(storeProfile.isPluginBundled("kuku.screen-wall"), true);
+    assert.equal(storeProfile.enablePlugin("kuku.screen-wall"), true);
+    assert.equal(storeProfile.uninstallPlugin("kuku.screen-wall"), false);
+    assert.equal(storeProfile.getPluginState("kuku.screen-wall")?.installed, true);
+
+    const offMem = makeMemoryStorage();
+    const offProfile = createPluginRegistryStore(offMem.storage, { profile: "offline-full" });
+    assert.equal(offProfile.isPluginBundled("kuku.terminal"), true);
+    assert.equal(offProfile.uninstallPlugin("kuku.terminal"), false);
+
+    const minMem = makeMemoryStorage();
+    const minProfile = createPluginRegistryStore(minMem.storage, { profile: "minimal" });
+    assert.equal(minProfile.isPluginBundled("kuku.terminal"), false);
+    assert.equal(minProfile.installOfficialPlugin("kuku.terminal", { autoEnable: true }), true);
+    assert.equal(minProfile.isPluginEnabled("kuku.terminal"), true);
+    assert.equal(minProfile.uninstallPlugin("kuku.terminal", { purgeConfig: true }), true);
+    assert.equal(minProfile.getPluginState("kuku.terminal")?.installed, false);
+    assert.equal(minProfile.getPluginState("kuku.terminal")?.enabled, false);
+  });
 });

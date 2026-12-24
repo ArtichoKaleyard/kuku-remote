@@ -4216,7 +4216,7 @@
     "resetQuarantineBtn": "Reset & re-enable",
     "quarantineClearedToast": "Cleared fault state for {name}",
     "noSchemaSettings": "This module has no extra parameters yet.",
-    "resetConfigBtn": "Reset defaults",
+    "resetConfigBtn": "Сбросить",
     "secretEncryptedBadge": "Isolated secret",
     "secretPlaceholder": "Stored separately from plain config JSON",
     "scopeController": "Controller",
@@ -4303,7 +4303,15 @@
     "reviewsEmpty": "Отзывов пока нет.",
     "reviewsSubmittedToast": "Отзыв сохранен.",
     "reviewsFailedToast": "Не удалось отправить отзыв.",
-    "reviewsSelfForbidden": "Нельзя оценивать собственный плагин."
+    "reviewsSelfForbidden": "Нельзя оценивать собственный плагин.",
+    "bundledBadge": "Встроен",
+    "downloadInstallBtn": "Скачать и установить",
+    "downloadingBtn": "Загрузка...",
+    "updateToVersionBtn": "Обновить v{version}",
+    "configResetToast": "Настройки {name} сброшены по умолчанию.",
+    "installedBuiltInFallbackToast": "Облачный пакет не опубликован; активирован локальный модуль {name}.",
+    "uninstallBundledBlockedToast": "Встроенные плагины нельзя удалить. Их можно отключить или сбросить.",
+    "missingVerifyPubkeyErr": "Отсутствует ключ проверки. Сначала синхронизируйте каталог."
   },
   "pluginCatalog": {
     "terminal": {

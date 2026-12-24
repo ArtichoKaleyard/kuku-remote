@@ -5335,7 +5335,40 @@ export async function detectNativeLegacyDiskPluginMigrations(): Promise<string[]
   return invoke<string[]>("detect_legacy_disk_plugin_migrations");
 }
 
-export async function fetchCloudPluginCatalog(
+export interface CloudPluginCatalogResponse {
+  items: Array<Record<string, unknown>>;
+  marketplaceVerifiedPubkeyHex?: string;
+  killSwitchPubkeyHex?: string;
+}
+
+export async function fetchCloudPluginPubkeys(
+  cloudBaseUrl: string
+): Promise<{ marketplaceVerifiedPubkeyHex: string; killSwitchPubkeyHex: string } | null> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    return null;
+  }
+  const base = cloudBaseUrl.trim().replace(/\/+$/, "");
+  if (!base) return null;
+  try {
+    const resp = await fetch(`${base}/v1/plugins/pubkeys`);
+    if (!resp.ok) return null;
+    const json = (await resp.json()) as {
+      marketplaceVerifiedPubkeyHex?: string;
+      killSwitchPubkeyHex?: string;
+    };
+    const verified = (json.marketplaceVerifiedPubkeyHex ?? "").trim();
+    const kill = (json.killSwitchPubkeyHex ?? "").trim();
+    if (!verified && !kill) return null;
+    return {
+      marketplaceVerifiedPubkeyHex: verified,
+      killSwitchPubkeyHex: kill,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchCloudPluginCatalogBundle(
   cloudBaseUrl: string,
   params: {
     platform: string;
@@ -5343,12 +5376,12 @@ export async function fetchCloudPluginCatalog(
     channel: string;
     hostApi?: number;
   }
-): Promise<Array<Record<string, unknown>>> {
+): Promise<CloudPluginCatalogResponse> {
   if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
-    return [];
+    return { items: [] };
   }
   const base = cloudBaseUrl.trim().replace(/\/+$/, "");
-  if (!base) return [];
+  if (!base) return { items: [] };
   const qs = new URLSearchParams({
     product: "kuku_remote",
     platform: params.platform,
@@ -5360,8 +5393,35 @@ export async function fetchCloudPluginCatalog(
   if (!resp.ok) {
     throw new Error(`HTTP ${resp.status}`);
   }
-  const json = (await resp.json()) as { items?: Array<Record<string, unknown>> };
-  return Array.isArray(json.items) ? json.items : [];
+  const json = (await resp.json()) as {
+    items?: Array<Record<string, unknown>>;
+    marketplaceVerifiedPubkeyHex?: string;
+    killSwitchPubkeyHex?: string;
+  };
+  return {
+    items: Array.isArray(json.items) ? json.items : [],
+    marketplaceVerifiedPubkeyHex:
+      typeof json.marketplaceVerifiedPubkeyHex === "string"
+        ? json.marketplaceVerifiedPubkeyHex.trim()
+        : undefined,
+    killSwitchPubkeyHex:
+      typeof json.killSwitchPubkeyHex === "string"
+        ? json.killSwitchPubkeyHex.trim()
+        : undefined,
+  };
+}
+
+export async function fetchCloudPluginCatalog(
+  cloudBaseUrl: string,
+  params: {
+    platform: string;
+    flavor: string;
+    channel: string;
+    hostApi?: number;
+  }
+): Promise<Array<Record<string, unknown>>> {
+  const res = await fetchCloudPluginCatalogBundle(cloudBaseUrl, params);
+  return res.items;
 }
 
 export async function fetchCloudPluginRevocations(

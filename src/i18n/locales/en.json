@@ -4215,7 +4215,7 @@
     "resetQuarantineBtn": "Reset & re-enable",
     "quarantineClearedToast": "Cleared fault state for {name}",
     "noSchemaSettings": "This module has no extra parameters yet.",
-    "resetConfigBtn": "Reset defaults",
+    "resetConfigBtn": "Reset Defaults",
     "secretEncryptedBadge": "Isolated secret",
     "secretPlaceholder": "Stored separately from plain config JSON",
     "scopeController": "Controller",
@@ -4302,7 +4302,15 @@
     "reviewsEmpty": "No reviews yet. Be the first to review this plugin.",
     "reviewsSubmittedToast": "Review saved.",
     "reviewsFailedToast": "Failed to submit review.",
-    "reviewsSelfForbidden": "You cannot rate your own plugin."
+    "reviewsSelfForbidden": "You cannot rate your own plugin.",
+    "bundledBadge": "Bundled",
+    "downloadInstallBtn": "Download & Install",
+    "downloadingBtn": "Downloading...",
+    "updateToVersionBtn": "Update v{version}",
+    "configResetToast": "Reset {name} to default settings.",
+    "installedBuiltInFallbackToast": "No standalone cloud package published yet; activated local {name} module.",
+    "uninstallBundledBlockedToast": "Bundled plugins cannot be uninstalled. You can disable them or reset defaults.",
+    "missingVerifyPubkeyErr": "Marketplace verification key missing. Please sync the marketplace first."
   },
   "pluginCatalog": {
     "terminal": {

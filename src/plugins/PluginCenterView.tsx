@@ -62,6 +62,22 @@ import type {
 } from "./pluginTypes";
 import type { ConnectedHostView } from "../types/remote";
 
+function compareSemver3(a: string | undefined, b: string | undefined): number {
+  const parse = (raw?: string): [number, number, number] | null => {
+    if (!raw) return null;
+    const m = raw.trim().match(/^(\d+)\.(\d+)\.(\d+)/);
+    if (!m) return null;
+    return [Number(m[1]), Number(m[2]), Number(m[3])];
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
+  }
+  return 0;
+}
+
 const PLUGIN_DEV_MODE_STORAGE_KEY = "kuku_plugins_dev_mode_v1";
 const DEV_MODE_TAP_TARGET = 7;
 const DEV_MODE_TAP_WINDOW_MS = 2500;
@@ -168,8 +184,13 @@ export function PluginCenterView({
   const [configPluginId, setConfigPluginId] = useState<OfficialPluginId | null>(
     initialFocusPluginId ?? null
   );
-  const [uninstallPluginId, setUninstallPluginId] = useState<OfficialPluginId | null>(null);
+  const [uninstallTarget, setUninstallTarget] = useState<{
+    id: string;
+    name: string;
+  } | null>(null);
   const [purgeOnUninstall, setPurgeOnUninstall] = useState(false);
+  const [cloudVerifiedPubkeyHex, setCloudVerifiedPubkeyHex] = useState("");
+  const [cloudKillSwitchPubkeyHex, setCloudKillSwitchPubkeyHex] = useState("");
   const [installDialogOpen, setInstallDialogOpen] = useState(false);
   const [installFileName, setInstallFileName] = useState("");
   const [installBase64, setInstallBase64] = useState("");
@@ -305,8 +326,8 @@ export function PluginCenterView({
         setConfigPluginId(null);
         return true;
       }
-      if (uninstallPluginId) {
-        setUninstallPluginId(null);
+      if (uninstallTarget) {
+        setUninstallTarget(null);
         setPurgeOnUninstall(false);
         return true;
       }
@@ -331,7 +352,7 @@ export function PluginCenterView({
     backHandlerRef,
     sandboxPluginId,
     configPluginId,
-    uninstallPluginId,
+    uninstallTarget,
     installDialogOpen,
     reportPluginId,
     reviewsTarget,
@@ -359,9 +380,6 @@ export function PluginCenterView({
   const configPlugin: OfficialPluginDescriptor | undefined = configPluginId
     ? getOfficialPluginDescriptor(configPluginId)
     : undefined;
-  const uninstallPlugin: OfficialPluginDescriptor | undefined = uninstallPluginId
-    ? getOfficialPluginDescriptor(uninstallPluginId)
-    : undefined;
 
   const MAX_LOCAL_KPK_BYTES = 15 * 1024 * 1024;
   const effectiveCloudBase = (cloudApiBase ?? "").trim();
@@ -372,15 +390,23 @@ export function PluginCenterView({
     void (async () => {
       try {
         const remoteMod = await import("@/api/remote");
-        const items = await remoteMod.fetchCloudPluginCatalog(effectiveCloudBase, {
+        const bundle = await remoteMod.fetchCloudPluginCatalogBundle(effectiveCloudBase, {
           platform: isNativeMobilePlatform ? "android_full" : isWebRuntime ? "web" : "desktop",
           flavor: "full",
           channel: "website",
           hostApi: 1,
         });
-        if (!cancelled && items.length > 0) {
-          setCloudCatalogItems(items);
-          setCloudCatalogCount(items.length);
+        if (!cancelled) {
+          if (bundle.marketplaceVerifiedPubkeyHex) {
+            setCloudVerifiedPubkeyHex(bundle.marketplaceVerifiedPubkeyHex);
+          }
+          if (bundle.killSwitchPubkeyHex) {
+            setCloudKillSwitchPubkeyHex(bundle.killSwitchPubkeyHex);
+          }
+          if (bundle.items.length > 0) {
+            setCloudCatalogItems(bundle.items);
+            setCloudCatalogCount(bundle.items.length);
+          }
         }
       } catch {
         // Silent background metadata fetch; user can manually retry via Sync.
@@ -395,6 +421,7 @@ export function PluginCenterView({
     const map = new Map<
       string,
       {
+        latestVersion?: string;
         installCount?: number;
         uniqueDownloaderCount?: number;
         ratingAvgX100?: number;
@@ -405,6 +432,11 @@ export function PluginCenterView({
     for (const item of cloudCatalogItems) {
       const id = String(item.pluginId ?? item.plugin_id ?? "");
       if (!id) continue;
+      const latestVersion =
+        typeof (item.latestVersion ?? item.latest_version) === "string" &&
+        String(item.latestVersion ?? item.latest_version).trim()
+          ? String(item.latestVersion ?? item.latest_version).trim()
+          : undefined;
       const installCount =
         typeof (item.installCount ?? item.install_count) === "number"
           ? Number(item.installCount ?? item.install_count)
@@ -421,7 +453,7 @@ export function PluginCenterView({
         typeof (item.ratingCount ?? item.rating_count) === "number"
           ? Number(item.ratingCount ?? item.rating_count)
           : undefined;
-      map.set(id, { installCount, uniqueDownloaderCount, ratingAvgX100, ratingCount });
+      map.set(id, { latestVersion, installCount, uniqueDownloaderCount, ratingAvgX100, ratingCount });
     }
     return map;
   }, [isStore, cloudCatalogItems]);
@@ -459,19 +491,29 @@ export function PluginCenterView({
   };
 
   const handleConfirmUninstall = () => {
-    if (!uninstallPlugin) return;
-    pluginRegistry.uninstallPlugin(uninstallPlugin.id, {
+    if (!uninstallTarget) return;
+    if (pluginRegistry.isPluginBundled(uninstallTarget.id)) {
+      onShowToast?.(t("plugins.uninstallBundledBlockedToast"));
+      setUninstallTarget(null);
+      setPurgeOnUninstall(false);
+      return;
+    }
+    const ok = pluginRegistry.uninstallPlugin(uninstallTarget.id, {
       purgeConfig: purgeOnUninstall,
     });
-    onShowToast?.(
-      t(
-        purgeOnUninstall
-          ? "plugins.uninstalledPurgedToast"
-          : "plugins.uninstalledKeepCfgToast",
-        { name: t(uninstallPlugin.titleKey) }
-      )
-    );
-    setUninstallPluginId(null);
+    if (ok) {
+      onShowToast?.(
+        t(
+          purgeOnUninstall
+            ? "plugins.uninstalledPurgedToast"
+            : "plugins.uninstalledKeepCfgToast",
+          { name: uninstallTarget.name }
+        )
+      );
+    } else {
+      onShowToast?.(t("plugins.uninstallBundledBlockedToast"));
+    }
+    setUninstallTarget(null);
     setPurgeOnUninstall(false);
   };
 
@@ -553,21 +595,28 @@ export function PluginCenterView({
     setSyncBusy(true);
     try {
       const remoteMod = await import("@/api/remote");
-      const items = await remoteMod.fetchCloudPluginCatalog(effectiveCloudBase, {
+      const bundle = await remoteMod.fetchCloudPluginCatalogBundle(effectiveCloudBase, {
         platform: isNativeMobilePlatform ? "android_full" : isWebRuntime ? "web" : "desktop",
         flavor: "full",
         channel: "website",
         hostApi: 1,
       });
-      setCloudCatalogCount(items.length);
-      setCloudCatalogItems(items);
+      if (bundle.marketplaceVerifiedPubkeyHex) {
+        setCloudVerifiedPubkeyHex(bundle.marketplaceVerifiedPubkeyHex);
+      }
+      if (bundle.killSwitchPubkeyHex) {
+        setCloudKillSwitchPubkeyHex(bundle.killSwitchPubkeyHex);
+      }
+      setCloudCatalogCount(bundle.items.length);
+      setCloudCatalogItems(bundle.items);
       let disabledCount = 0;
+      const effectiveKillPk = (bundle.killSwitchPubkeyHex || cloudKillSwitchPubkeyHex || killSwitchPubkeyHex || "").trim();
       const crlJson = await remoteMod.fetchCloudPluginRevocations(effectiveCloudBase);
-      if (crlJson && killSwitchPubkeyHex && /^[0-9a-fA-F]{64}$/.test(killSwitchPubkeyHex.trim())) {
+      if (crlJson && /^[0-9a-fA-F]{64}$/.test(effectiveKillPk)) {
         try {
           const disabled = await remoteMod.syncNativePluginRevocationsJson(
             crlJson,
-            killSwitchPubkeyHex.trim()
+            effectiveKillPk
           );
           disabledCount = disabled.length;
         } catch {
@@ -576,7 +625,7 @@ export function PluginCenterView({
       }
       onShowToast?.(
         t("plugins.marketSyncedToast", {
-          count: items.length,
+          count: bundle.items.length,
           revoked: disabledCount,
         })
       );
@@ -634,6 +683,16 @@ export function PluginCenterView({
     setInstallingCloudId(pluginId);
     try {
       const remoteMod = await import("@/api/remote");
+      let pubkey = cloudVerifiedPubkeyHex.trim();
+      if (!/^[0-9a-fA-F]{64}$/.test(pubkey)) {
+        const fetched = await remoteMod.fetchCloudPluginPubkeys(effectiveCloudBase);
+        pubkey = (fetched?.marketplaceVerifiedPubkeyHex ?? "").trim();
+        if (pubkey) setCloudVerifiedPubkeyHex(pubkey);
+        if (fetched?.killSwitchPubkeyHex) setCloudKillSwitchPubkeyHex(fetched.killSwitchPubkeyHex);
+      }
+      if (!/^[0-9a-fA-F]{64}$/.test(pubkey)) {
+        throw new Error(t("plugins.missingVerifyPubkeyErr"));
+      }
       const plat = isNativeMobilePlatform ? "android" : "desktop";
       const rel = await remoteMod.fetchCloudPluginLatestRelease(
         effectiveCloudBase,
@@ -647,10 +706,6 @@ export function PluginCenterView({
         binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
       }
       const b64 = btoa(binary);
-      const pubkey =
-        killSwitchPubkeyHex && /^[0-9a-fA-F]{64}$/.test(killSwitchPubkeyHex.trim())
-          ? killSwitchPubkeyHex.trim()
-          : "";
       const manifest = await remoteMod.installNativePluginKpkBase64(b64, pubkey, true);
       const snap = await remoteMod.getNativePluginHostSnapshot();
       if (snap && typeof snap === "object") {
@@ -684,6 +739,101 @@ export function PluginCenterView({
       );
     } finally {
       setInstallingCloudId(null);
+    }
+  };
+
+  const handleInstallOfficialPlugin = async (plugin: OfficialPluginDescriptor) => {
+    if (isStore) return;
+    const isBundled = pluginRegistry.isPluginBundled(plugin.id);
+    if (isBundled) {
+      handleTogglePlugin(plugin, true);
+      return;
+    }
+    if (!isWebRuntime && effectiveCloudBase) {
+      setInstallingCloudId(plugin.id);
+      try {
+        const remoteMod = await import("@/api/remote");
+        let pubkey = cloudVerifiedPubkeyHex.trim();
+        if (!/^[0-9a-fA-F]{64}$/.test(pubkey)) {
+          const fetched = await remoteMod.fetchCloudPluginPubkeys(effectiveCloudBase);
+          pubkey = (fetched?.marketplaceVerifiedPubkeyHex ?? "").trim();
+          if (pubkey) setCloudVerifiedPubkeyHex(pubkey);
+          if (fetched?.killSwitchPubkeyHex) setCloudKillSwitchPubkeyHex(fetched.killSwitchPubkeyHex);
+        }
+        const plat = isNativeMobilePlatform ? "android" : "desktop";
+        const rel = await remoteMod.fetchCloudPluginLatestRelease(
+          effectiveCloudBase,
+          plugin.id,
+          plat,
+          1
+        );
+        if (/^[0-9a-fA-F]{64}$/.test(pubkey)) {
+          const bytes = await remoteMod.downloadCloudPluginKpkBytes(effectiveCloudBase, rel);
+          let binary = "";
+          for (let i = 0; i < bytes.length; i += 0x8000) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+          }
+          const manifest = await remoteMod.installNativePluginKpkBase64(btoa(binary), pubkey, true);
+          const snap = await remoteMod.getNativePluginHostSnapshot();
+          if (snap && typeof snap === "object") {
+            pluginRegistry.applyNativeSnapshot(
+              snap as Parameters<typeof pluginRegistry.applyNativeSnapshot>[0]
+            );
+          }
+          void remoteMod.recordCloudPluginDownload(
+            effectiveCloudBase,
+            manifest.id,
+            {
+              releaseId: rel.id,
+              pluginVersion: manifest.version,
+              clientPlatform: isNativeMobilePlatform ? "mobile" : "desktop",
+              appVersion: sandboxHostContext?.appVersion ?? "0.1.9",
+              source: "cloud_kpk",
+            },
+            authToken
+          );
+          onShowToast?.(
+            t("plugins.cloudInstalledToast", {
+              id: manifest.id,
+              version: manifest.version,
+            })
+          );
+          return;
+        }
+      } catch {
+        // No published cloud .kpk release yet or offline; gracefully activate built-in module.
+      } finally {
+        setInstallingCloudId(null);
+      }
+    }
+    const ok = pluginRegistry.installOfficialPlugin(plugin.id, {
+      version: plugin.version,
+      autoEnable: true,
+    });
+    if (ok) {
+      onShowToast?.(
+        t("plugins.installedBuiltInFallbackToast", { name: t(plugin.titleKey) })
+      );
+      if (effectiveCloudBase) {
+        void (async () => {
+          try {
+            const remoteMod = await import("@/api/remote");
+            await remoteMod.recordCloudPluginDownload(
+              effectiveCloudBase,
+              plugin.id,
+              {
+                pluginVersion: plugin.version,
+                clientPlatform: isNativeMobilePlatform ? "mobile" : isWebRuntime ? "web" : "desktop",
+                appVersion: sandboxHostContext?.appVersion ?? "0.1.9",
+                source: "builtin_enable",
+              },
+              authToken
+            );
+          } catch {
+            // Best-effort telemetry.
+          }
+        })();
+      }
     }
   };
 
@@ -1030,9 +1180,17 @@ export function PluginCenterView({
         <div className="ku-plugins-grid">
           {filteredPlugins.map((plugin) => {
             const st = snapshot.plugins[plugin.id];
-            const isInstalled = Boolean(st?.installed);
-            const isEnabled = Boolean(st && st.installed && st.enabled && !st.quarantined);
+            const isBundled = pluginRegistry.isPluginBundled(plugin.id);
+            const isInstalled = isBundled || Boolean(st?.installed);
+            const isEnabled = Boolean(st && isInstalled && st.enabled && !st.quarantined);
             const isQuarantined = Boolean(st?.quarantined);
+            const cloudMeta = !isStore ? cloudMetaById.get(plugin.id) : undefined;
+            const hasCloudUpdate =
+              !isStore &&
+              !isWebRuntime &&
+              isInstalled &&
+              Boolean(cloudMeta?.latestVersion) &&
+              compareSemver3(cloudMeta?.latestVersion, st?.version ?? plugin.version) > 0;
             const canOpenWorkspace =
               isEnabled &&
               (plugin.id === "kuku.screen-wall" ||
@@ -1059,6 +1217,11 @@ export function PluginCenterView({
                         <ShieldCheck />
                         {t("plugins.officialBadge")}
                       </Badge>
+                      {isBundled && (
+                        <Badge variant="outline" className="font-normal">
+                          {t("plugins.bundledBadge")}
+                        </Badge>
+                      )}
                       {plugin.topology === "dual_peer" && (
                         <Badge variant="outline" className="font-normal">
                           <Layers />
@@ -1095,11 +1258,28 @@ export function PluginCenterView({
                   </div>
 
                   {!isQuarantined && (
-                    <Switch
-                      checked={isEnabled}
-                      aria-label={t(plugin.titleKey)}
-                      onCheckedChange={(checked) => handleTogglePlugin(plugin, checked)}
-                    />
+                    !isBundled && !isInstalled ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        className="h-8 shrink-0 gap-1.5 text-xs"
+                        disabled={installingCloudId === plugin.id}
+                        onClick={() => {
+                          void handleInstallOfficialPlugin(plugin);
+                        }}
+                      >
+                        <Download className="size-3.5" />
+                        {installingCloudId === plugin.id
+                          ? t("plugins.downloadingBtn")
+                          : t("plugins.downloadInstallBtn")}
+                      </Button>
+                    ) : (
+                      <Switch
+                        checked={isEnabled}
+                        aria-label={t(plugin.titleKey)}
+                        onCheckedChange={(checked) => handleTogglePlugin(plugin, checked)}
+                      />
+                    )
                   )}
                 </div>
 
@@ -1231,7 +1411,22 @@ export function PluginCenterView({
                         </Button>
                       </>
                     )}
-                    {!isStore && isInstalled && !isEnabled && (
+                    {hasCloudUpdate && cloudMeta?.latestVersion && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-7 gap-1 px-2 text-xs"
+                        disabled={installingCloudId === plugin.id}
+                        onClick={() => {
+                          void handleInstallOfficialPlugin(plugin);
+                        }}
+                      >
+                        <Download className="size-3" />
+                        {t("plugins.updateToVersionBtn", { version: cloudMeta.latestVersion })}
+                      </Button>
+                    )}
+                    {!isStore && !isBundled && isInstalled && (
                       <Button
                         type="button"
                         variant="ghost"
@@ -1239,7 +1434,10 @@ export function PluginCenterView({
                         className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-destructive"
                         onClick={() => {
                           setPurgeOnUninstall(false);
-                          setUninstallPluginId(plugin.id);
+                          setUninstallTarget({
+                            id: plugin.id,
+                            name: t(plugin.titleKey),
+                          });
                         }}
                       >
                         <Trash2 className="size-3" />
@@ -1294,7 +1492,22 @@ export function PluginCenterView({
                 </div>
               </PluginSlotErrorBoundary>
 
-              <DialogFooter>
+              <DialogFooter className="flex flex-wrap items-center justify-between gap-2 sm:justify-between">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="text-xs text-muted-foreground"
+                  onClick={() => {
+                    pluginRegistry.resetPluginConfig(configPlugin.id);
+                    onShowToast?.(
+                      t("plugins.configResetToast", { name: t(configPlugin.titleKey) })
+                    );
+                  }}
+                >
+                  <RotateCcw className="mr-1 size-3" />
+                  {t("plugins.resetConfigBtn")}
+                </Button>
                 <Button
                   type="button"
                   variant="outline"
@@ -1309,20 +1522,20 @@ export function PluginCenterView({
       </Dialog>
 
       <Dialog
-        open={Boolean(uninstallPlugin)}
+        open={Boolean(uninstallTarget)}
         onOpenChange={(open) => {
           if (!open) {
-            setUninstallPluginId(null);
+            setUninstallTarget(null);
             setPurgeOnUninstall(false);
           }
         }}
       >
         <DialogContent className="w-[min(calc(100dvw-24px),28rem)] max-h-[82dvh] max-w-md overflow-y-auto">
-          {uninstallPlugin && (
+          {uninstallTarget && (
             <>
               <DialogHeader>
                 <DialogTitle>
-                  {t("plugins.uninstallTitle", { name: t(uninstallPlugin.titleKey) })}
+                  {t("plugins.uninstallTitle", { name: uninstallTarget.name })}
                 </DialogTitle>
                 <DialogDescription>{t("plugins.uninstallDesc")}</DialogDescription>
               </DialogHeader>
@@ -1342,7 +1555,7 @@ export function PluginCenterView({
                   type="button"
                   variant="ghost"
                   onClick={() => {
-                    setUninstallPluginId(null);
+                    setUninstallTarget(null);
                     setPurgeOnUninstall(false);
                   }}
                 >
@@ -1631,23 +1844,31 @@ export function PluginCenterView({
                         <MessageSquare className="size-3" />
                         {t("plugins.feedbackBtn")}
                       </Button>
-                      {!isOfficial && !isWebRuntime && (
-                        <Button
-                          type="button"
-                          variant="outline"
-                          size="sm"
-                          className="h-7 gap-1 px-2 text-xs"
-                          disabled={installingCloudId === cid}
-                          onClick={() => {
-                            void handleInstallCloudPlugin(cid);
-                          }}
-                        >
-                          <PackagePlus className="size-3" />
-                          {installingCloudId === cid
-                            ? t("plugins.cloudInstallingBtn")
-                            : t("plugins.cloudInstallBtn")}
-                        </Button>
-                      )}
+                      {!isWebRuntime && !pluginRegistry.isPluginBundled(cid) && (() => {
+                        const curSt = snapshot.plugins[cid];
+                        const needsUpdate =
+                          Boolean(curSt?.installed) && compareSemver3(cver, curSt?.version) > 0;
+                        if (curSt?.installed && !needsUpdate) return null;
+                        return (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-7 gap-1 px-2 text-xs"
+                            disabled={installingCloudId === cid}
+                            onClick={() => {
+                              void handleInstallCloudPlugin(cid);
+                            }}
+                          >
+                            <PackagePlus className="size-3" />
+                            {installingCloudId === cid
+                              ? t("plugins.cloudInstallingBtn")
+                              : needsUpdate
+                                ? t("plugins.updateToVersionBtn", { version: cver })
+                                : t("plugins.cloudInstallBtn")}
+                          </Button>
+                        );
+                      })()}
                     </div>
                   </div>
                 </Card>
@@ -1792,20 +2013,43 @@ export function PluginCenterView({
                           </Button>
                         </>
                       )}
-                      {!isEnabled && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-destructive"
-                          onClick={() =>
-                            pluginRegistry.uninstallPlugin(id, { purgeConfig: false })
-                          }
-                        >
-                          <Trash2 className="size-3" />
-                          {t("plugins.removeBtn")}
-                        </Button>
-                      )}
+                      {!isWebRuntime && (() => {
+                        const cloudMeta = cloudMetaById.get(id);
+                        if (
+                          !cloudMeta?.latestVersion ||
+                          compareSemver3(cloudMeta.latestVersion, st.version) <= 0
+                        ) {
+                          return null;
+                        }
+                        return (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-7 gap-1 px-2 text-xs"
+                            disabled={installingCloudId === id}
+                            onClick={() => {
+                              void handleInstallCloudPlugin(id);
+                            }}
+                          >
+                            <Download className="size-3" />
+                            {t("plugins.updateToVersionBtn", { version: cloudMeta.latestVersion })}
+                          </Button>
+                        );
+                      })()}
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-destructive"
+                        onClick={() => {
+                          setPurgeOnUninstall(false);
+                          setUninstallTarget({ id, name: displayTitle });
+                        }}
+                      >
+                        <Trash2 className="size-3" />
+                        {t("plugins.removeBtn")}
+                      </Button>
                     </div>
                   </div>
                 </Card>

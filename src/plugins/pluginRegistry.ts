@@ -56,6 +56,18 @@ function isBundledInProfile(
   plugin: OfficialPluginDescriptor,
   profile: BundleProfileMode
 ): boolean {
+  if (
+    typeof __KUKU_BUNDLED_PLUGIN_IDS__ !== "undefined" &&
+    Array.isArray(__KUKU_BUNDLED_PLUGIN_IDS__)
+  ) {
+    if (profile === "store") {
+      return plugin.storeBundled && __KUKU_BUNDLED_PLUGIN_IDS__.includes(plugin.id);
+    }
+    if (profile === "offline-full") {
+      return __KUKU_BUNDLED_PLUGIN_IDS__.includes(plugin.id);
+    }
+    return false;
+  }
   if (profile === "offline-full") return true;
   if (profile === "store") return plugin.storeBundled;
   return false;
@@ -460,9 +472,14 @@ export interface PluginRegistryStore {
   applyNativeSnapshot(snapshot: NativePluginHostSnapshotLike): void;
   getPluginState(id: string): PluginRuntimeState | null;
   getCustomManifest(id: string): InstalledCustomPluginManifest | null;
+  isPluginBundled(id: string): boolean;
   isPluginEnabled(id: string): boolean;
   getVisibleCatalog(ctx: PluginPlatformContext): OfficialPluginDescriptor[];
   getEnabledPlugins(ctx: PluginPlatformContext): OfficialPluginDescriptor[];
+  installOfficialPlugin(
+    id: OfficialPluginId,
+    opts?: { version?: string; autoEnable?: boolean }
+  ): boolean;
   enablePlugin(id: string): boolean;
   disablePlugin(id: string): boolean;
   uninstallPlugin(id: string, opts?: { purgeConfig?: boolean }): boolean;
@@ -673,6 +690,11 @@ export function createPluginRegistryStore(
     },
     getPluginState: (id) => snapshot.plugins[id] ?? null,
     getCustomManifest: (id) => snapshot.customManifests?.[id] ?? null,
+    isPluginBundled: (id) => {
+      const desc = getOfficialPluginDescriptor(id);
+      if (!desc) return false;
+      return isBundledInProfile(desc, profile);
+    },
     isPluginEnabled: (id) => {
       const st = snapshot.plugins[id];
       return Boolean(st && st.installed && st.enabled && !st.quarantined);
@@ -697,6 +719,43 @@ export function createPluginRegistryStore(
         const st = snapshot.plugins[desc.id];
         return Boolean(st && st.installed && st.enabled && !st.quarantined);
       }),
+    installOfficialPlugin: (id, opts) => {
+      const desc = getOfficialPluginDescriptor(id);
+      if (!desc) return false;
+      if (profile === "store" && !desc.storeBundled) return false;
+      const cur = snapshot.plugins[id] ?? createInitialPluginState(desc, profile);
+      const nextSource = isBundledInProfile(desc, profile) ? "bundled" : "market";
+      const nextVersion =
+        opts?.version && opts.version.trim() ? opts.version.trim() : cur.version;
+      const nextEnabled = cur.quarantined ? false : Boolean(opts?.autoEnable ?? true);
+      persistState({
+        ...snapshot,
+        plugins: {
+          ...snapshot.plugins,
+          [id]: {
+            ...cur,
+            installed: true,
+            enabled: nextEnabled,
+            version: nextVersion,
+            source: nextSource,
+            lastError: null,
+          },
+        },
+      });
+      if (nativeBridge?.setState) {
+        const b = nativeBridge.setState;
+        fireBridge(() =>
+          b({
+            pluginId: id,
+            installed: true,
+            enabled: nextEnabled,
+            version: nextVersion,
+            source: nextSource,
+          })
+        );
+      }
+      return true;
+    },
     enablePlugin: (id) => {
       const desc = getOfficialPluginDescriptor(id);
       if (!desc) {
@@ -829,6 +888,9 @@ export function createPluginRegistryStore(
       }
       const cur = snapshot.plugins[id] ?? createInitialPluginState(desc, profile);
       const bundled = isBundledInProfile(desc, profile);
+      if (bundled) {
+        return false;
+      }
       if (opts?.purgeConfig) {
         storage.removeItem(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`);
         storage.removeItem(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`);
@@ -839,7 +901,7 @@ export function createPluginRegistryStore(
           ...snapshot.plugins,
           [id]: {
             ...cur,
-            installed: bundled,
+            installed: false,
             enabled: false,
             faultCount: 0,
             firstFaultAtMs: 0,
@@ -853,7 +915,7 @@ export function createPluginRegistryStore(
         fireBridge(() =>
           b({
             pluginId: id,
-            installed: bundled,
+            installed: false,
             enabled: false,
             version: cur.version,
             source: cur.source,

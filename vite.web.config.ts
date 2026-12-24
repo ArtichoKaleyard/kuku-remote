@@ -23,6 +23,25 @@ const bundleProfile =
     : "minimal";
 const isStoreChannel = bundleProfile === "store";
 
+function readBundledPluginIds(profile: string): string[] | null {
+  try {
+    const metaPath = path.join(HERE_DIR, "src", "plugins", ".generated-bundled-plugins.json");
+    if (!fs.existsSync(metaPath)) return null;
+    const doc = JSON.parse(fs.readFileSync(metaPath, "utf8")) as {
+      profile?: string;
+      bundledIds?: unknown;
+    };
+    if (doc.profile === profile && Array.isArray(doc.bundledIds)) {
+      return doc.bundledIds.filter((id): id is string => typeof id === "string");
+    }
+  } catch {
+    // Fallback to static profile catalog when generated metadata is absent.
+  }
+  return null;
+}
+
+const bundledPluginIds = readBundledPluginIds(bundleProfile);
+
 function kukuWebRemotePlugin(): Plugin {
   return {
     name: "kuku-web-remote-meta",
@@ -66,6 +85,7 @@ export default defineConfig({
     __KUKU_WEB_BUILD_VERSION__: JSON.stringify(VERSION_RAW),
     __KUKU_BUNDLE_PROFILE__: JSON.stringify(bundleProfile),
     __KUKU_STORE_CHANNEL__: JSON.stringify(isStoreChannel),
+    __KUKU_BUNDLED_PLUGIN_IDS__: JSON.stringify(bundledPluginIds),
   },
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   plugins: [react(), tailwindcss(), kukuLegacyCssCompatPlugin(), kukuWebRemotePlugin()],

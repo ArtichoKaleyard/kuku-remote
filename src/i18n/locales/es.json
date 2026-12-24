@@ -4216,7 +4216,7 @@
     "resetQuarantineBtn": "Reset & re-enable",
     "quarantineClearedToast": "Cleared fault state for {name}",
     "noSchemaSettings": "This module has no extra parameters yet.",
-    "resetConfigBtn": "Reset defaults",
+    "resetConfigBtn": "Restablecer",
     "secretEncryptedBadge": "Isolated secret",
     "secretPlaceholder": "Stored separately from plain config JSON",
     "scopeController": "Controller",
@@ -4303,7 +4303,15 @@
     "reviewsEmpty": "Aún no hay reseñas.",
     "reviewsSubmittedToast": "Reseña guardada.",
     "reviewsFailedToast": "No se pudo enviar la reseña.",
-    "reviewsSelfForbidden": "No puedes valorar tu propio complemento."
+    "reviewsSelfForbidden": "No puedes valorar tu propio complemento.",
+    "bundledBadge": "Integrado",
+    "downloadInstallBtn": "Descargar",
+    "downloadingBtn": "Descargando...",
+    "updateToVersionBtn": "Actualizar v{version}",
+    "configResetToast": "Se restableció la configuración de {name}.",
+    "installedBuiltInFallbackToast": "No hay paquete en la nube; se activó el módulo local {name}.",
+    "uninstallBundledBlockedToast": "Los complementos integrados no se pueden desinstalar.",
+    "missingVerifyPubkeyErr": "Falta la clave de verificación. Sincroniza el catálogo primero."
   },
   "pluginCatalog": {
     "terminal": {

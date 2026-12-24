@@ -4216,7 +4216,7 @@
     "resetQuarantineBtn": "Reset & re-enable",
     "quarantineClearedToast": "Cleared fault state for {name}",
     "noSchemaSettings": "This module has no extra parameters yet.",
-    "resetConfigBtn": "Reset defaults",
+    "resetConfigBtn": "Réinitialiser",
     "secretEncryptedBadge": "Isolated secret",
     "secretPlaceholder": "Stored separately from plain config JSON",
     "scopeController": "Controller",
@@ -4303,7 +4303,15 @@
     "reviewsEmpty": "Aucun avis pour le moment.",
     "reviewsSubmittedToast": "Avis enregistré.",
     "reviewsFailedToast": "Échec de l'envoi de l'avis.",
-    "reviewsSelfForbidden": "Vous ne pouvez pas noter votre propre plugin."
+    "reviewsSelfForbidden": "Vous ne pouvez pas noter votre propre plugin.",
+    "bundledBadge": "Intégré",
+    "downloadInstallBtn": "Télécharger",
+    "downloadingBtn": "Téléchargement...",
+    "updateToVersionBtn": "MàJ v{version}",
+    "configResetToast": "Paramètres par défaut restaurés pour {name}.",
+    "installedBuiltInFallbackToast": "Aucun paquet cloud publié ; module local {name} activé.",
+    "uninstallBundledBlockedToast": "Les plugins intégrés ne peuvent pas être désinstallés.",
+    "missingVerifyPubkeyErr": "Clé de vérification manquante. Synchronisez d'abord le catalogue."
   },
   "pluginCatalog": {
     "terminal": {

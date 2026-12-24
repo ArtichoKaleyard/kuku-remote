@@ -393,6 +393,11 @@ pub fn set_plugin_state(
                     .join(format!("{id}.enc")),
             );
         }
+        if !id.starts_with("kuku.") {
+            state.plugins.remove(&id);
+            save_state_unlocked(data_dir, &state)?;
+            return Ok(state);
+        }
     }
     let prev = state.plugins.get(&id).cloned();
     let quarantined = prev.as_ref().is_some_and(|p| p.quarantined);
@@ -1138,6 +1143,49 @@ mod tests {
             resolve_kukuplugin_asset(&dir, "GET", "dev.alice.widget", "/../secret").status,
             403
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uninstall_custom_kpk_removes_disk_package_and_state_entry() {
+        let dir = std::env::temp_dir().join(format!("kuku-plg-rm-{}", uuid::Uuid::new_v4()));
+        let pkg_dir = plugins_root(&dir)
+            .join(PLUGINS_PACKAGES_SUBDIR)
+            .join("dev.bob.tool@1.0.0");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(pkg_dir.join("manifest.json"), b"{}").unwrap();
+
+        let mut plain = serde_json::Map::new();
+        plain.insert("k".to_owned(), serde_json::json!("v"));
+        let mut secrets = BTreeMap::new();
+        secrets.insert("tok".to_owned(), "secret-val".to_owned());
+        save_plugin_isolated_config(&dir, "dev.bob.tool", plain, secrets).unwrap();
+        set_plugin_state(&dir, "dev.bob.tool", true, true, "1.0.0", "market", false).unwrap();
+
+        let after = set_plugin_state(&dir, "dev.bob.tool", false, false, "1.0.0", "market", true)
+            .unwrap();
+        assert!(!after.plugins.contains_key("dev.bob.tool"));
+        assert!(!pkg_dir.exists());
+        assert!(
+            !plugins_root(&dir)
+                .join(PLUGINS_CONFIGS_SUBDIR)
+                .join("dev.bob.tool.json")
+                .exists()
+        );
+        assert!(
+            !plugins_root(&dir)
+                .join(PLUGINS_SECRETS_SUBDIR)
+                .join("dev.bob.tool.enc")
+                .exists()
+        );
+
+        // Official kuku.* uninstall preserves tombstone { installed: false } so minimal builds stay uninstalled.
+        set_plugin_state(&dir, "kuku.terminal", true, true, "1.0.0", "market", false).unwrap();
+        let after_off =
+            set_plugin_state(&dir, "kuku.terminal", false, false, "1.0.0", "market", false)
+                .unwrap();
+        assert_eq!(after_off.plugins.get("kuku.terminal").map(|e| e.installed), Some(false));
 
         let _ = fs::remove_dir_all(&dir);
     }

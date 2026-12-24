@@ -4216,7 +4216,7 @@
     "resetQuarantineBtn": "リセットして再有効化",
     "quarantineClearedToast": "{name} の異常状態を解除しました",
     "noSchemaSettings": "このモジュールには追加設定項目がありません。",
-    "resetConfigBtn": "初期値に戻す",
+    "resetConfigBtn": "初期設定に戻す",
     "secretEncryptedBadge": "分離シークレット",
     "secretPlaceholder": "通常設定 JSON と分離して保存",
     "scopeController": "操作側",
@@ -4303,7 +4303,15 @@
     "reviewsEmpty": "まだレビューはありません。",
     "reviewsSubmittedToast": "評価を保存しました。",
     "reviewsFailedToast": "評価の送信に失敗しました。",
-    "reviewsSelfForbidden": "自分のプラグインは評価できません。"
+    "reviewsSelfForbidden": "自分のプラグインは評価できません。",
+    "bundledBadge": "同梱",
+    "downloadInstallBtn": "ダウンロード",
+    "downloadingBtn": "取得中...",
+    "updateToVersionBtn": "更新 v{version}",
+    "configResetToast": "{name} の設定を初期化しました。",
+    "installedBuiltInFallbackToast": "クラウド配布パッケージ未公開のため、ローカルの {name} を有効化しました。",
+    "uninstallBundledBlockedToast": "同梱プラグインはアンインストールできません。無効化または設定初期化が可能です。",
+    "missingVerifyPubkeyErr": "検証用公開鍵がありません。先に同期を実行してください。"
   },
   "pluginCatalog": {
     "terminal": {

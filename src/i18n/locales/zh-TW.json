@@ -4216,7 +4216,7 @@
     "resetQuarantineBtn": "重設並恢復",
     "quarantineClearedToast": "已重設 {name} 的異常狀態",
     "noSchemaSettings": "該模組尚無額外設定參數。",
-    "resetConfigBtn": "恢復預設",
+    "resetConfigBtn": "恢復預設設定",
     "secretEncryptedBadge": "獨立金鑰儲存",
     "secretPlaceholder": "與一般設定 JSON 實體隔離儲存",
     "scopeController": "控制端",
@@ -4303,7 +4303,15 @@
     "reviewsEmpty": "暫無使用者評價，來寫下第一則吧。",
     "reviewsSubmittedToast": "評分評價已儲存。",
     "reviewsFailedToast": "評分提交失敗，請稍後重試。",
-    "reviewsSelfForbidden": "不能給自己發布的外掛評分。"
+    "reviewsSelfForbidden": "不能給自己發布的外掛評分。",
+    "bundledBadge": "內建",
+    "downloadInstallBtn": "下載並安裝",
+    "downloadingBtn": "下載中...",
+    "updateToVersionBtn": "更新 v{version}",
+    "configResetToast": "已恢復 {name} 的預設設定。",
+    "installedBuiltInFallbackToast": "雲端暫無獨立包，已啟用本機 {name} 模組。",
+    "uninstallBundledBlockedToast": "內建外掛無法解除安裝，可停用或恢復預設設定。",
+    "missingVerifyPubkeyErr": "未取得外掛市場驗簽公鑰，請先點擊同步市場。"
   },
   "pluginCatalog": {
     "terminal": {
