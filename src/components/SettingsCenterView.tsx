@@ -657,6 +657,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     flavorInfo,
     privateCloud,
     onCopyPeerId,
+    onClearPrivateCloud,
     onOpenAddPeerModal,
     agentHostStatus,
     desktopPermissions,
@@ -4798,6 +4799,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                               onClick={onOpenAddPeerModal}
                             >
                               {t("hosts.openAddPeerBtn")}
+                            </Button>
+                          )}
+                          {privateCloud?.enabled && onClearPrivateCloud && (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              className="text-destructive hover:text-destructive"
+                              style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11 }}
+                              onClick={onClearPrivateCloud}
+                            >
+                              {t("hosts.selfHostedDisconnectOfficialBtn")}
                             </Button>
                           )}
                         </div>

@@ -5888,6 +5888,12 @@ pub async fn set_window_fullscreen(
             if window.is_fullscreen().unwrap_or(false) {
                 window.set_fullscreen(false).map_err(|e| e.to_string())?;
             }
+            // GitHub #101: Exiting macOS fullscreen can leave cursor visibility out of sync with
+            // pointer lock state; restore cursor association/visibility when not locked.
+            if !crate::pointer_lock::is_pointer_locked() {
+                crate::pointer_lock::restore_pointer_lock_unconditional();
+                let _ = window.set_cursor_visible(true);
+            }
         }
         Ok(())
     }
@@ -13024,6 +13030,9 @@ pub fn sync_ui_preferences(
     clipboard_file_sync_enabled: Option<bool>,
     experimental_hybrid_gfx: Option<bool>,
     hybrid_gfx_max_patch_kbps: Option<u32>,
+    update_channel: Option<String>,
+    update_prompt_mode: Option<String>,
+    auto_update_enabled: Option<bool>,
     app: AppHandle,
     state: State<'_, RemoteAppState>,
 ) -> crate::UiPreferencesView {
@@ -13056,6 +13065,9 @@ pub fn sync_ui_preferences(
             clipboard_file_sync_enabled,
             experimental_hybrid_gfx,
             hybrid_gfx_max_patch_kbps,
+            update_channel: update_channel.as_deref(),
+            update_prompt_mode: update_prompt_mode.as_deref(),
+            auto_update_enabled,
             ..Default::default()
         },
         &state,

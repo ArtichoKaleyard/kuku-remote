@@ -755,7 +755,9 @@
     "deviceIdCopiedToast": "裝置 ID 已複製",
     "restoreHiddenBtn": "恢復已隱藏區域網路裝置 ({count})",
     "hiddenRestoredToast": "已恢復隱藏的區域網路裝置",
-    "copyBtn": "複製"
+    "copyBtn": "複製",
+    "selfHostedDisconnectOfficialBtn": "中斷並切回官方中繼",
+    "selfHostedSwitchedOfficialToast": "已中斷自建中繼並切回官方中繼。"
   },
   "stage": {
     "emptyTitle": "目前暫無活動遠控畫面",
@@ -2448,7 +2450,24 @@
     "fbExpandTopBar": "展開頂部列",
     "fbHideBall": "隱藏懸浮球",
     "fbHiddenToast": "已隱藏懸浮球，可在「控制中心 → 鍵鼠」重新開啟",
-    "fbLockedHint": "頂部列已鎖定隱藏，請先恢復頂部列後再關閉懸浮球"
+    "fbLockedHint": "頂部列已鎖定隱藏，請先恢復頂部列後再關閉懸浮球",
+    "updChannelLabel": "更新通道",
+    "updChannelStable": "穩定版",
+    "updChannelDev": "開發版",
+    "updChannelStableHint": "3 段版本號（如 0.1.9，與商店版同源），每 1–2 週推送穩定版本，預設 7 天內最多彈窗提醒一次。",
+    "updChannelDevHint": "開啟後接收 4 段開發版（如 0.1.9.039）用戶端高頻修復與熱更新；關閉則僅接收 3 段穩定版。",
+    "updChannelSwitchedToast": "已切換至{channel}通道，正在重新檢查更新。",
+    "updPromptModeLabel": "啟動提醒頻率",
+    "updPromptModeNormal": "智慧免打擾（7天）",
+    "updPromptModeQuiet": "僅紅點靜默",
+    "updPromptModeHint": "僅影響一般更新提示；重要安全強制更新仍會提醒。",
+    "updPromptModeSavedToast": "已更新啟動提醒策略。",
+    "updReceiveDevLabel": "接收開發版更新",
+    "updDevToStablePendingHint": "目前執行開發版建置，已切回穩定版通道：不會降級，將在 v{version} 正式穩定版發布時平滑轉正。",
+    "updPluginManualOnlyHint": "擴充外掛不隨用戶端自動更新，請在「外掛中心」依需求手動更新。",
+    "updAutoUpdateLabel": "自動更新",
+    "updAutoUpdateDesc": "閒置時自動下載並安裝新版本（遠端工作階段進行中將自動延後）。",
+    "updAutoStartedToast": "正在自動更新至 v{version}…"
   },
   "terminal": {
     "toolRemoteTerminal": "遠端終端機",
@@ -4352,7 +4371,21 @@
     "changelogTab": "更新記錄",
     "docsLocalesLabel": "支援語言：",
     "docsEmptyGuide": "此外掛暫未提供使用說明。",
-    "docsEmptyChangelog": "此外掛暫未提供更新記錄。"
+    "docsEmptyChangelog": "此外掛暫未提供更新記錄。",
+    "tabInstalled": "已安裝",
+    "tabMarket": "外掛市場",
+    "tabUpdates": "可更新",
+    "marketFilterAvailable": "未安裝與可更新",
+    "marketFilterAll": "全部外掛",
+    "marketManageBtn": "已安裝 · 管理",
+    "installedEmptyTitle": "目前尚未安裝任何外掛",
+    "installedEmptyDesc": "前往外掛市場按需下載安裝官方或社群擴充功能，保持用戶端輕量純淨。",
+    "goToMarketBtn": "瀏覽外掛市場",
+    "marketAllInstalledEmpty": "太棒了！市場中的外掛皆已安裝且為最新版本。",
+    "updatesEmptyDesc": "目前所有已安裝外掛皆為最新版本。",
+    "communityBadge": "社群 · {author}",
+    "noDescriptionFallback": "作者暫未填寫外掛簡介。",
+    "versionUpgradeLabel": "目前 v{from} → 最新 v{to}"
   },
   "pluginCatalog": {
     "terminal": {
@@ -4527,5 +4560,24 @@
   "settings": {
     "defaultFitWindowOnConnectTitle": "連線時預設自適應解析度",
     "defaultFitWindowOnConnectDesc": "連線桌面被控端且該裝置未設定獨立解析度策略時，自動開啟「適應視窗解析度」以符合目前控制視窗。"
+  },
+  "batchOta": {
+    "entryBtn": "批次升級",
+    "title": "批次裝置線上升級",
+    "desc": "偵測線上桌面裝置的可用更新，並對勾選的被控端發起靜默升級。",
+    "selectAll": "全選可升級裝置（{count}）",
+    "rescanBtn": "重新偵測",
+    "scanning": "正在偵測線上桌面裝置…",
+    "empty": "暫無可偵測的線上桌面裝置。",
+    "startBtn": "開始升級（{count}）",
+    "summaryToast": "已向 {started} 台裝置發起升級，失敗 {failed} 台。",
+    "statusPending": "等待偵測",
+    "statusChecking": "偵測中",
+    "statusUpgradable": "可升級",
+    "statusUpToDate": "已是最新",
+    "statusSkippedAuth": "需驗證",
+    "statusUpgrading": "觸發中",
+    "statusRestarting": "重啟更新中",
+    "statusError": "失敗"
   }
 }

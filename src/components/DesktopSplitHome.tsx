@@ -44,6 +44,7 @@ import {
   type PersistedWallItem,
 } from "../utils/screenWallEngine";
 import { DeviceGroupManagerModal } from "./DeviceGroupManagerModal";
+import { BatchHostOtaModal } from "./BatchHostOtaModal";
 import {
   partitionOnlineOffline,
   sortDevicesByPriority,
@@ -422,6 +423,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const [selectedItemKey, setSelectedItemKey] = useState<string | null>(null);
   const [collapsedSec, setCollapsedSec] = useState<Record<string, boolean>>({});
   const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [batchOtaOpen, setBatchOtaOpen] = useState(false);
   const {
     groups: customGroups,
     createGroup,
@@ -1926,6 +1928,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               }}
               onOpenAddModal={onOpenAddModal}
               onOpenGroupModal={() => setGroupModalOpen(true)}
+              onOpenBatchOta={() => setBatchOtaOpen(true)}
               onToggleFavorite={onToggleDeviceFavorite}
               onSetRemark={(deviceId, currentRemark, rawTitle) =>
                 setMgrRemarkModal({ deviceId, rawTitle, draft: currentRemark })
@@ -3370,6 +3373,16 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         onRenameGroup={renameGroup}
         onDeleteGroup={deleteGroup}
         onToggleDeviceInGroup={toggleDeviceInGroup}
+      />
+      <BatchHostOtaModal
+        open={batchOtaOpen}
+        onClose={() => setBatchOtaOpen(false)}
+        t={t}
+        connectedHosts={hosts}
+        cloudNodes={cloudNodes}
+        bookmarks={bookmarks}
+        localDeviceId={selfDeviceId}
+        onShowToast={onShowToast}
       />
     </div>
   );

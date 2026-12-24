@@ -755,7 +755,9 @@
     "deviceIdCopiedToast": "ID do dispositivo copiado",
     "restoreHiddenBtn": "Restaurar dispositivos LAN ocultos ({count})",
     "hiddenRestoredToast": "Dispositivos LAN ocultos restaurados",
-    "copyBtn": "Copiar"
+    "copyBtn": "Copiar",
+    "selfHostedDisconnectOfficialBtn": "Desconectar e usar relay oficial",
+    "selfHostedSwitchedOfficialToast": "Relay próprio desconectado. Voltamos para o relay oficial."
   },
   "stage": {
     "emptyTitle": "Nenhuma tela remota ativa",
@@ -2448,7 +2450,24 @@
     "fbExpandTopBar": "Barra sup.",
     "fbHideBall": "Ocultar bola",
     "fbHiddenToast": "Bola flutuante oculta. Reative em Painel → Entrada.",
-    "fbLockedHint": "A barra superior está travada e oculta. Restaure-a antes de ocultar a bola flutuante."
+    "fbLockedHint": "A barra superior está travada e oculta. Restaure-a antes de ocultar a bola flutuante.",
+    "updChannelLabel": "Canal de atualização",
+    "updChannelStable": "Estável",
+    "updChannelDev": "Dev",
+    "updChannelStableHint": "Versões de 3 segmentos (ex. 0.1.9, alinhadas à Store) a cada 1–2 semanas. Aviso no máximo a cada 7 dias.",
+    "updChannelDevHint": "Recebe correções e hot-updates Dev de 4 segmentos (ex. 0.1.9.039). Desativado: apenas versões Estáveis de 3 segmentos.",
+    "updChannelSwitchedToast": "Alterado para o canal {channel}. Verificando atualizações…",
+    "updPromptModeLabel": "Lembretes",
+    "updPromptModeNormal": "Discreto (7 dias)",
+    "updPromptModeQuiet": "Apenas selo",
+    "updPromptModeHint": "Aplica-se apenas a atualizações comuns; alertas críticos continuam visíveis.",
+    "updPromptModeSavedToast": "Preferência de lembrete salva.",
+    "updReceiveDevLabel": "Receber atualizações Dev",
+    "updDevToStablePendingHint": "Você está em uma build Dev no canal Estável: sem downgrade, a transição ocorrerá com a v{version}.",
+    "updPluginManualOnlyHint": "Plugins não são atualizados automaticamente. Atualize-os manualmente na Central de Plugins.",
+    "updAutoUpdateLabel": "Atualizações automáticas",
+    "updAutoUpdateDesc": "Baixar e instalar novas versões automaticamente quando ocioso (adiado durante sessões ativas).",
+    "updAutoStartedToast": "Iniciando atualização automática para v{version}…"
   },
   "terminal": {
     "toolRemoteTerminal": "Terminal remoto",
@@ -4352,7 +4371,21 @@
     "changelogTab": "Alterações",
     "docsLocalesLabel": "Idiomas:",
     "docsEmptyGuide": "Este plugin ainda não possui um guia de uso.",
-    "docsEmptyChangelog": "Este plugin ainda não possui registro de alterações."
+    "docsEmptyChangelog": "Este plugin ainda não possui registro de alterações.",
+    "tabInstalled": "Instalados",
+    "tabMarket": "Loja",
+    "tabUpdates": "Atualizações",
+    "marketFilterAvailable": "Disponíveis e Atualiz.",
+    "marketFilterAll": "Todos os plugins",
+    "marketManageBtn": "Instalado · Gerenciar",
+    "installedEmptyTitle": "Nenhum plugin instalado ainda",
+    "installedEmptyDesc": "Explore a loja para instalar extensões oficiais ou da comunidade sob demanda.",
+    "goToMarketBtn": "Explorar loja",
+    "marketAllInstalledEmpty": "Tudo em dia! Todos os plugins da loja já estão instalados e atualizados.",
+    "updatesEmptyDesc": "Todos os plugins instalados estão atualizados.",
+    "communityBadge": "Comunidade · {author}",
+    "noDescriptionFallback": "O autor ainda não informou uma descrição.",
+    "versionUpgradeLabel": "Atual v{from} → Mais recente v{to}"
   },
   "pluginCatalog": {
     "terminal": {
@@ -4527,5 +4560,24 @@
   "settings": {
     "defaultFitWindowOnConnectTitle": "Ajustar resolução automaticamente ao conectar",
     "defaultFitWindowOnConnectDesc": "Ativa automaticamente \"Ajustar resolução à janela\" ao conectar a um desktop se não houver política específica do dispositivo."
+  },
+  "batchOta": {
+    "entryBtn": "Atualizar em lote",
+    "title": "Atualização em lote de dispositivos",
+    "desc": "Verifique atualizações em desktops online e atualize os hosts selecionados.",
+    "selectAll": "Selecionar todos ({count})",
+    "rescanBtn": "Verificar novamente",
+    "scanning": "Verificando desktops online…",
+    "empty": "Nenhum desktop online disponível para verificação.",
+    "startBtn": "Atualizar selecionados ({count})",
+    "summaryToast": "Atualização iniciada em {started} dispositivo(s), {failed} falha(s).",
+    "statusPending": "Pendente",
+    "statusChecking": "Verificando",
+    "statusUpgradable": "Disponível",
+    "statusUpToDate": "Atualizado",
+    "statusSkippedAuth": "Requer auth",
+    "statusUpgrading": "Iniciando",
+    "statusRestarting": "Reiniciando",
+    "statusError": "Falha"
   }
 }

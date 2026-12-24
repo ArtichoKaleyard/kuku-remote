@@ -36,6 +36,7 @@ import type {
   TransportPathKind,
 } from "../types/remote";
 import { DeviceGroupManagerModal } from "./DeviceGroupManagerModal";
+import { BatchHostOtaModal } from "./BatchHostOtaModal";
 import {
   useCustomDeviceGroups,
   useDeviceLocalMeta,
@@ -426,6 +427,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   const [swipedRowKey, setSwipedRowKey] = useState<string | null>(null);
   const [deletingRowKey, setDeletingRowKey] = useState<string | null>(null);
   const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [batchOtaOpen, setBatchOtaOpen] = useState(false);
   const [wakingDeviceId, setWakingDeviceId] = useState<string | null>(null);
   const [wakeFeedbackByDeviceId, setWakeFeedbackByDeviceId] = useState<
     Record<string, WakeOnLanInlineFeedback>
@@ -1391,6 +1393,14 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             >
               <GroupFolderIcon size={14} />
               <span>{t("mobile.groupEditBtn")}</span>
+            </Button>
+            <Button variant="outline" size="sm"
+              type="button"
+              className="kr-btn"
+              onClick={() => setBatchOtaOpen(true)}
+              style={{ height: 36, padding: "0 10px", gap: 5, flexShrink: 0 }}
+            >
+              <span>{t("batchOta.entryBtn")}</span>
             </Button>
             <Button variant="outline" size="sm" type="button" className="kr-btn" onClick={onRefreshSync} style={{ height: 36, padding: "0 10px", flexShrink: 0 }}>
               {t("mobile.batchControlsBtn")}
@@ -3408,6 +3418,16 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             </AlertDialogFooter>
           </AlertDialogContent>
         </AlertDialog>
+        <BatchHostOtaModal
+          open={batchOtaOpen}
+          onClose={() => setBatchOtaOpen(false)}
+          t={t}
+          connectedHosts={hosts}
+          cloudNodes={cloudNodes}
+          bookmarks={bookmarks}
+          localDeviceId={agentHostStatus?.host_id || account?.device_id || privateCloud?.device_id || ""}
+          onShowToast={onShowToast}
+        />
       </section>
     </div>
   );

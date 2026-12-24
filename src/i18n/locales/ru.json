@@ -755,7 +755,9 @@
     "deviceIdCopiedToast": "ID скопирован",
     "restoreHiddenBtn": "Вернуть скрытые LAN ({count})",
     "hiddenRestoredToast": "Скрытые LAN-устройства возвращены",
-    "copyBtn": "Коп."
+    "copyBtn": "Коп.",
+    "selfHostedDisconnectOfficialBtn": "Отключить и перейти на официальный ретранслятор",
+    "selfHostedSwitchedOfficialToast": "Свой ретранслятор отключён. Выполнен переход на официальный ретранслятор."
   },
   "stage": {
     "emptyTitle": "Нет активного экрана",
@@ -2448,7 +2450,24 @@
     "fbExpandTopBar": "Вверх",
     "fbHideBall": "Скрыть",
     "fbHiddenToast": "Шар скрыт. Включите в центре управления → Ввод.",
-    "fbLockedHint": "Сначала верните верхнюю панель."
+    "fbLockedHint": "Сначала верните верхнюю панель.",
+    "updChannelLabel": "Канал обновлений",
+    "updChannelStable": "Стабильный",
+    "updChannelDev": "Dev",
+    "updChannelStableHint": "3-значные версии (напр. 0.1.9, как в Store) каждые 1–2 недели. Напоминание не чаще раза в 7 дней.",
+    "updChannelDevHint": "Получать 4-значные исправления и горячие обновления Dev (напр. 0.1.9.039). Выключено: только 3-значный стабильный канал.",
+    "updChannelSwitchedToast": "Канал изменён на «{channel}». Проверка обновлений…",
+    "updPromptModeLabel": "Напоминания",
+    "updPromptModeNormal": "Тихий режим (7 дн.)",
+    "updPromptModeQuiet": "Только значок",
+    "updPromptModeHint": "Только для обычных обновлений; критические обновления безопасности показываются всегда.",
+    "updPromptModeSavedToast": "Настройка напоминаний сохранена.",
+    "updReceiveDevLabel": "Получать обновления Dev",
+    "updDevToStablePendingHint": "Сейчас используется Dev-сборка на стабильном канале: без отката, переход произойдёт при выходе v{version}.",
+    "updPluginManualOnlyHint": "Плагины не обновляются автоматически. Обновляйте их вручную в Центре плагинов.",
+    "updAutoUpdateLabel": "Автообновление",
+    "updAutoUpdateDesc": "Автоматически скачивать и устанавливать новые версии при простое (откладывается во время активных сессий).",
+    "updAutoStartedToast": "Запущено автообновление до v{version}…"
   },
   "terminal": {
     "toolRemoteTerminal": "Терминал",
@@ -4352,7 +4371,21 @@
     "changelogTab": "История",
     "docsLocalesLabel": "Языки:",
     "docsEmptyGuide": "Для этого плагина пока нет инструкции.",
-    "docsEmptyChangelog": "Для этого плагина пока нет истории изменений."
+    "docsEmptyChangelog": "Для этого плагина пока нет истории изменений.",
+    "tabInstalled": "Установлено",
+    "tabMarket": "Магазин",
+    "tabUpdates": "Обновления",
+    "marketFilterAvailable": "Доступные и обновл.",
+    "marketFilterAll": "Все плагины",
+    "marketManageBtn": "Установлено · Управление",
+    "installedEmptyTitle": "Плагины ещё не установлены",
+    "installedEmptyDesc": "Откройте магазин, чтобы устанавливать официальные и пользовательские расширения по мере необходимости.",
+    "goToMarketBtn": "Открыть магазин",
+    "marketAllInstalledEmpty": "Всё актуально! Все плагины из магазина уже установлены и обновлены.",
+    "updatesEmptyDesc": "Все установленные плагины обновлены до последних версий.",
+    "communityBadge": "Сообщество · {author}",
+    "noDescriptionFallback": "Автор пока не добавил описание.",
+    "versionUpgradeLabel": "Текущая v{from} → Новая v{to}"
   },
   "pluginCatalog": {
     "terminal": {
@@ -4527,5 +4560,24 @@
   "settings": {
     "defaultFitWindowOnConnectTitle": "Автоподбор разрешения при подключении",
     "defaultFitWindowOnConnectDesc": "Автоматически включает «Подогнать разрешение под окно» при подключении к рабочему столу, если для устройства не задана своя политика."
+  },
+  "batchOta": {
+    "entryBtn": "Пакетное обновление",
+    "title": "Пакетное обновление устройств",
+    "desc": "Проверьте доступные обновления для настольных ПК в сети и обновите выбранные хосты.",
+    "selectAll": "Выбрать все ({count})",
+    "rescanBtn": "Повторить проверку",
+    "scanning": "Проверка настольных ПК в сети…",
+    "empty": "Нет доступных настольных ПК в сети.",
+    "startBtn": "Обновить выбранные ({count})",
+    "summaryToast": "Обновление запущено на {started} устройстве(ах), ошибок: {failed}.",
+    "statusPending": "Ожидание",
+    "statusChecking": "Проверка",
+    "statusUpgradable": "Доступно",
+    "statusUpToDate": "Актуально",
+    "statusSkippedAuth": "Нужна авторизация",
+    "statusUpgrading": "Запуск",
+    "statusRestarting": "Перезапуск",
+    "statusError": "Ошибка"
   }
 }

@@ -755,7 +755,9 @@
     "deviceIdCopiedToast": "Geräte-ID kopiert",
     "restoreHiddenBtn": "Verborgene LAN-Geräte zeigen ({count})",
     "hiddenRestoredToast": "Verborgene LAN-Geräte wiederhergestellt",
-    "copyBtn": "Kopieren"
+    "copyBtn": "Kopieren",
+    "selfHostedDisconnectOfficialBtn": "Trennen & zum offiziellen Relay wechseln",
+    "selfHostedSwitchedOfficialToast": "Eigenes Relay getrennt. Es wird wieder das offizielle Relay verwendet."
   },
   "stage": {
     "emptyTitle": "Keine aktive Fernanzeige",
@@ -2448,7 +2450,24 @@
     "fbExpandTopBar": "Leiste",
     "fbHideBall": "Ausblenden",
     "fbHiddenToast": "Floating Ball ausgeblendet (Konsole → Eingabe).",
-    "fbLockedHint": "Obere Leiste ist gesperrt; zuerst wiederherstellen."
+    "fbLockedHint": "Obere Leiste ist gesperrt; zuerst wiederherstellen.",
+    "updChannelLabel": "Release-Kanal",
+    "updChannelStable": "Stabil",
+    "updChannelDev": "Dev",
+    "updChannelStableHint": "3-teilige Versionen (z. B. 0.1.9, Store-konform) alle 1–2 Wochen. Start-Hinweise höchstens alle 7 Tage.",
+    "updChannelDevHint": "Aktiviert 4-teilige Dev-Fixes und Hot-Updates (z. B. 0.1.9.039). Deaktiviert: nur 3-teilige Stable-Releases.",
+    "updChannelSwitchedToast": "Zum Kanal „{channel}“ gewechselt. Suche nach Updates…",
+    "updPromptModeLabel": "Update-Hinweise",
+    "updPromptModeNormal": "Ruhig (7 Tage)",
+    "updPromptModeQuiet": "Nur Symbol",
+    "updPromptModeHint": "Gilt nur für normale Updates; kritische Sicherheitsupdates erscheinen weiterhin.",
+    "updPromptModeSavedToast": "Erinnerungseinstellung gespeichert.",
+    "updReceiveDevLabel": "Dev-Updates erhalten",
+    "updDevToStablePendingHint": "Du nutzt ein Dev-Build auf dem Stable-Kanal: Kein Downgrade, Wechsel erfolgt automatisch mit v{version}.",
+    "updPluginManualOnlyHint": "Plugins werden nicht automatisch aktualisiert. Bitte manuell im Plugin-Center aktualisieren.",
+    "updAutoUpdateLabel": "Automatische Updates",
+    "updAutoUpdateDesc": "Neue Versionen im Leerlauf automatisch herunterladen und installieren (während aktiver Sitzungen zurückgestellt).",
+    "updAutoStartedToast": "Automatisches Update auf v{version} gestartet…"
   },
   "terminal": {
     "toolRemoteTerminal": "Remote-Terminal",
@@ -4352,7 +4371,21 @@
     "changelogTab": "Änderungen",
     "docsLocalesLabel": "Sprachen:",
     "docsEmptyGuide": "Für dieses Plugin liegt noch keine Anleitung vor.",
-    "docsEmptyChangelog": "Für dieses Plugin liegen noch keine Änderungen vor."
+    "docsEmptyChangelog": "Für dieses Plugin liegen noch keine Änderungen vor.",
+    "tabInstalled": "Installiert",
+    "tabMarket": "Marktplatz",
+    "tabUpdates": "Updates",
+    "marketFilterAvailable": "Verfügbar & Updates",
+    "marketFilterAll": "Alle Plugins",
+    "marketManageBtn": "Installiert · Verwalten",
+    "installedEmptyTitle": "Noch keine Plugins installiert",
+    "installedEmptyDesc": "Durchsuche den Marktplatz, um offizielle oder Community-Erweiterungen nach Bedarf zu installieren.",
+    "goToMarketBtn": "Marktplatz öffnen",
+    "marketAllInstalledEmpty": "Alles aktuell! Alle Plugins im Marktplatz sind bereits installiert und auf dem neuesten Stand.",
+    "updatesEmptyDesc": "Alle installierten Plugins sind aktuell.",
+    "communityBadge": "Community · {author}",
+    "noDescriptionFallback": "Vom Autor wurde noch keine Beschreibung hinterlegt.",
+    "versionUpgradeLabel": "Aktuell v{from} → Neu v{to}"
   },
   "pluginCatalog": {
     "terminal": {
@@ -4527,5 +4560,24 @@
   "settings": {
     "defaultFitWindowOnConnectTitle": "Auflösung beim Verbinden automatisch anpassen",
     "defaultFitWindowOnConnectDesc": "Aktiviert bei Desktop-Verbindungen automatisch „Auflösung an Fenster anpassen“, sofern keine gerätespezifische Richtlinie festgelegt ist."
+  },
+  "batchOta": {
+    "entryBtn": "Massen-Update",
+    "title": "Geräte im Batch aktualisieren",
+    "desc": "Online-Desktop-Geräte auf Updates prüfen und ausgewählte Hosts aktualisieren.",
+    "selectAll": "Alle aktualisierbaren auswählen ({count})",
+    "rescanBtn": "Neu prüfen",
+    "scanning": "Online-Desktop-Geräte werden geprüft…",
+    "empty": "Keine online verfügbaren Desktop-Geräte zum Prüfen.",
+    "startBtn": "Ausgewählte aktualisieren ({count})",
+    "summaryToast": "Update auf {started} Gerät(en) gestartet, {failed} fehlgeschlagen.",
+    "statusPending": "Ausstehend",
+    "statusChecking": "Prüfung",
+    "statusUpgradable": "Update bereit",
+    "statusUpToDate": "Aktuell",
+    "statusSkippedAuth": "Auth nötig",
+    "statusUpgrading": "Startet",
+    "statusRestarting": "Neustart",
+    "statusError": "Fehler"
   }
 }

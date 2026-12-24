@@ -755,7 +755,9 @@
     "deviceIdCopiedToast": "端末IDをコピーしました",
     "restoreHiddenBtn": "非表示LANデバイスを復元 ({count})",
     "hiddenRestoredToast": "非表示LANデバイスを復元しました",
-    "copyBtn": "コピー"
+    "copyBtn": "コピー",
+    "selfHostedDisconnectOfficialBtn": "切断して公式リレーに切り替え",
+    "selfHostedSwitchedOfficialToast": "セルフホストリレーを切断し、公式リレーに戻しました。"
   },
   "stage": {
     "emptyTitle": "接続中の画面はありません",
@@ -2448,7 +2450,24 @@
     "fbExpandTopBar": "トップバー",
     "fbHideBall": "ボールを隠す",
     "fbHiddenToast": "フローティングボールを隠しました（コントロールセンター → 入力で再表示）",
-    "fbLockedHint": "トップバーがロック非表示です。先にバーを復元してください。"
+    "fbLockedHint": "トップバーがロック非表示です。先にバーを復元してください。",
+    "updChannelLabel": "更新チャネル",
+    "updChannelStable": "安定版",
+    "updChannelDev": "開発版",
+    "updChannelStableHint": "3桁バージョン（例: 0.1.9、ストア版準拠）を1〜2週間ごとに配信。起動通知は最大7日に1回です。",
+    "updChannelDevHint": "オンにすると4桁の開発版（例: 0.1.9.039）の修正・ホット更新を受信します。オフ時は3桁の安定版のみ受信します。",
+    "updChannelSwitchedToast": "{channel} チャネルに切り替えました。更新を確認しています…",
+    "updPromptModeLabel": "起動時の通知",
+    "updPromptModeNormal": "おやすみ通知（7日）",
+    "updPromptModeQuiet": "バッジのみ",
+    "updPromptModeHint": "通常更新にのみ適用されます。必須セキュリティ更新は引き続き通知されます。",
+    "updPromptModeSavedToast": "通知設定を保存しました。",
+    "updReceiveDevLabel": "開発版の更新を受け取る",
+    "updDevToStablePendingHint": "現在開発版ビルドを使用中で安定版へ戻しました。ダウングレードされず、v{version} 公開時に安定版へ移行します。",
+    "updPluginManualOnlyHint": "プラグインはクライアントと自動更新されません。プラグインセンターから手動で更新してください。",
+    "updAutoUpdateLabel": "自動アップデート",
+    "updAutoUpdateDesc": "待機中に新しいバージョンを自動でダウンロードしてインストールします（遠隔操作中は延期されます）。",
+    "updAutoStartedToast": "v{version} への自動アップデートを開始しました…"
   },
   "terminal": {
     "toolRemoteTerminal": "リモートターミナル",
@@ -4352,7 +4371,21 @@
     "changelogTab": "更新履歴",
     "docsLocalesLabel": "対応言語:",
     "docsEmptyGuide": "このプラグインの使用ガイドはまだありません。",
-    "docsEmptyChangelog": "このプラグインの更新履歴はまだありません。"
+    "docsEmptyChangelog": "このプラグインの更新履歴はまだありません。",
+    "tabInstalled": "インストール済み",
+    "tabMarket": "マーケット",
+    "tabUpdates": "アップデート",
+    "marketFilterAvailable": "未導入・更新あり",
+    "marketFilterAll": "すべて",
+    "marketManageBtn": "導入済み・管理",
+    "installedEmptyTitle": "プラグインがインストールされていません",
+    "installedEmptyDesc": "マーケットから公式またはコミュニティ拡張を必要なときに導入できます。",
+    "goToMarketBtn": "マーケットを見る",
+    "marketAllInstalledEmpty": "マーケット内のプラグインはすべて最新状態で導入済みです。",
+    "updatesEmptyDesc": "すべてのプラグインは最新バージョンです。",
+    "communityBadge": "コミュニティ · {author}",
+    "noDescriptionFallback": "説明文はまだ登録されていません。",
+    "versionUpgradeLabel": "現在 v{from} → 最新 v{to}"
   },
   "pluginCatalog": {
     "terminal": {
@@ -4527,5 +4560,24 @@
   "settings": {
     "defaultFitWindowOnConnectTitle": "接続時に解像度を自動調整",
     "defaultFitWindowOnConnectDesc": "端末ごとの解像度ポリシーがない場合、デスクトップ接続時に「ウィンドウに解像度を合わせる」を自動で有効にします。"
+  },
+  "batchOta": {
+    "entryBtn": "一括更新",
+    "title": "デバイス一括オンライン更新",
+    "desc": "オンラインのデスクトップ機器の更新を確認し、選択したホストを更新します。",
+    "selectAll": "更新可能をすべて選択（{count}）",
+    "rescanBtn": "再スキャン",
+    "scanning": "オンラインのデスクトップ機器を確認中…",
+    "empty": "確認可能なオンラインのデスクトップ機器がありません。",
+    "startBtn": "選択した機器を更新（{count}）",
+    "summaryToast": "{started} 台の更新を開始し、{failed} 台が失敗しました。",
+    "statusPending": "待機中",
+    "statusChecking": "確認中",
+    "statusUpgradable": "更新あり",
+    "statusUpToDate": "最新",
+    "statusSkippedAuth": "認証が必要",
+    "statusUpgrading": "開始中",
+    "statusRestarting": "再起動中",
+    "statusError": "失敗"
   }
 }

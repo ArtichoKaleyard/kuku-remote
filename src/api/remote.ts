@@ -114,6 +114,77 @@ export interface MobileCameraPermissionStatus {
 const liveFrameSockets = new Map<string, WebSocket>();
 // A zero mask may release the last held button. Only redundant hover is disposable.
 const framePointerButtons = new WeakMap<WebSocket, number>();
+interface PendingHoverPayload {
+  hostId: string;
+  xOrDx: number;
+  yOrDy: number;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+const HOVER_BACKPRESSURE_BYTES = 131_072;
+const HOVER_FLUSH_DELAY_MS = 24;
+const pendingHoverByWs = new WeakMap<WebSocket, PendingHoverPayload>();
+
+function clearPendingHover(ws: WebSocket): void {
+  const entry = pendingHoverByWs.get(ws);
+  if (!entry) return;
+  if (entry.timer !== null) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+  pendingHoverByWs.delete(ws);
+}
+
+function sendRawFramePointer(
+  ws: WebSocket,
+  relative: boolean,
+  buttons: number,
+  xOrDx: number,
+  yOrDy: number
+): void {
+  reusablePtrView11.setUint8(0, 0x06); // OP_INPUT_POINTER_MOUSE
+  reusablePtrView11.setUint8(1, relative ? 1 : 0);
+  reusablePtrView11.setUint8(2, buttons & 0xff);
+  reusablePtrView11.setInt32(3, xOrDx | 0, true);
+  reusablePtrView11.setInt32(7, yOrDy | 0, true);
+  ws.send(reusablePtrU8_11);
+  framePointerButtons.set(ws, buttons);
+}
+
+function schedulePendingHoverFlush(ws: WebSocket, hostId: string, xOrDx: number, yOrDy: number): void {
+  const existing = pendingHoverByWs.get(ws);
+  if (existing) {
+    existing.hostId = hostId;
+    existing.xOrDx = xOrDx;
+    existing.yOrDy = yOrDy;
+    if (existing.timer !== null) {
+      return;
+    }
+  }
+  const entry: PendingHoverPayload = existing ?? { hostId, xOrDx, yOrDy, timer: null };
+  entry.timer = setTimeout(() => {
+    entry.timer = null;
+    if (liveFrameSockets.get(entry.hostId) !== ws || ws.readyState !== 1) {
+      clearPendingHover(ws);
+      return;
+    }
+    if ((framePointerButtons.get(ws) ?? 0) !== 0) {
+      clearPendingHover(ws);
+      return;
+    }
+    if (ws.bufferedAmount > HOVER_BACKPRESSURE_BYTES) {
+      schedulePendingHoverFlush(ws, entry.hostId, entry.xOrDx, entry.yOrDy);
+      return;
+    }
+    const { xOrDx: fx, yOrDy: fy } = entry;
+    pendingHoverByWs.delete(ws);
+    try {
+      sendRawFramePointer(ws, false, 0, fx, fy);
+    } catch {
+      // socket closed mid-flush
+    }
+  }, HOVER_FLUSH_DELAY_MS);
+  pendingHoverByWs.set(ws, entry);
+}
 const sessionTrafficBytes = new Map<string, number>();
 const lastFallbackAckAt = new Map<string, number>();
 const reusableAckBuf12 = new ArrayBuffer(12);
@@ -486,10 +557,15 @@ export const remoteApi = {
   },
 
   registerLiveFrameSocket(hostId: string, ws: WebSocket): void {
+    const prev = liveFrameSockets.get(hostId);
+    if (prev && prev !== ws) {
+      clearPendingHover(prev);
+    }
     liveFrameSockets.set(hostId, ws);
   },
 
   unregisterLiveFrameSocket(hostId: string, ws: WebSocket): void {
+    clearPendingHover(ws);
     if (liveFrameSockets.get(hostId) === ws) {
       liveFrameSockets.delete(hostId);
     }
@@ -907,6 +983,9 @@ export const remoteApi = {
           clipboardFileSyncEnabled?: boolean | null;
           experimentalHybridGfx?: boolean | null;
           hybridGfxMaxPatchKbps?: number | null;
+          updateChannel?: "stable" | "dev" | string | null;
+          updatePromptMode?: "normal" | "quiet" | string | null;
+          autoUpdateEnabled?: boolean | null;
         },
     theme?: string | null,
     preferOfficialRelayOnly?: boolean | null,
@@ -946,6 +1025,9 @@ export const remoteApi = {
         clipboardFileSyncEnabled: languageOrPatch.clipboardFileSyncEnabled ?? null,
         experimentalHybridGfx: languageOrPatch.experimentalHybridGfx ?? null,
         hybridGfxMaxPatchKbps: languageOrPatch.hybridGfxMaxPatchKbps ?? null,
+        updateChannel: languageOrPatch.updateChannel ?? null,
+        updatePromptMode: languageOrPatch.updatePromptMode ?? null,
+        autoUpdateEnabled: languageOrPatch.autoUpdateEnabled ?? null,
       });
     }
     return invoke<UiPreferencesView>("sync_ui_preferences", {
@@ -972,6 +1054,9 @@ export const remoteApi = {
       clipboardFileSyncEnabled: null,
       experimentalHybridGfx: null,
       hybridGfxMaxPatchKbps: null,
+      updateChannel: null,
+      updatePromptMode: null,
+      autoUpdateEnabled: null,
     });
   },
 
@@ -2739,16 +2824,17 @@ export const remoteApi = {
   ): Promise<void> {
     const ws = getOpenFrameSocket(hostId);
     if (ws) {
-      if (!relative && buttons === 0 && framePointerButtons.get(ws) === 0 && ws.bufferedAmount > 131_072) {
+      if (
+        !relative &&
+        buttons === 0 &&
+        framePointerButtons.get(ws) === 0 &&
+        ws.bufferedAmount > HOVER_BACKPRESSURE_BYTES
+      ) {
+        schedulePendingHoverFlush(ws, hostId, xOrDx, yOrDy);
         return Promise.resolve();
       }
-      reusablePtrView11.setUint8(0, 0x06); // OP_INPUT_POINTER_MOUSE
-      reusablePtrView11.setUint8(1, relative ? 1 : 0);
-      reusablePtrView11.setUint8(2, buttons & 0xff);
-      reusablePtrView11.setInt32(3, xOrDx | 0, true);
-      reusablePtrView11.setInt32(7, yOrDy | 0, true);
-      ws.send(reusablePtrU8_11);
-      framePointerButtons.set(ws, buttons);
+      clearPendingHover(ws);
+      sendRawFramePointer(ws, relative, buttons, xOrDx, yOrDy);
       return Promise.resolve();
     }
     return invoke<void>("send_remote_pointer", {

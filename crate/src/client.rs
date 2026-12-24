@@ -2704,6 +2704,11 @@ pub struct KrpRemoteClient {
     last_keyframe_req_ms: AtomicU64,
     udp_video_demoted_until_ms: AtomicU64,
     udp_drought_grace_until_ms: AtomicU64,
+    udp_loss_events_count: AtomicU64,
+    udp_nack_sent_count: AtomicU64,
+    udp_loss_pli_count: AtomicU64,
+    last_reliable_hover_sync_ms: AtomicU64,
+    pending_trailing_hover: Mutex<Option<(u64, Vec<u8>)>>,
     tcp_video_frames_rx: AtomicU64,
     last_tcp_video_rx_ms: AtomicU64,
     last_tile_rx_ms: AtomicU64,
@@ -2989,6 +2994,15 @@ fn pre_first_frame_stall_tick_limit(
     }
 }
 
+#[inline]
+fn udp_loss_pli_interval_ms(streak: u8) -> u64 {
+    match streak {
+        0 => 180,
+        1 => 400,
+        _ => 800,
+    }
+}
+
 fn compute_client_udp_demote_until_ms(via_relay: bool, now_ms: u64, next_round: u8) -> u64 {
     if via_relay {
         if next_round >= 2 {
@@ -2997,12 +3011,14 @@ fn compute_client_udp_demote_until_ms(via_relay: bool, now_ms: u64, next_round: 
             now_ms.saturating_add(CLIENT_UDP_ROUND1_COOLDOWN_MS)
         }
     } else {
-        let backoff_ms = match next_round {
-            0 | 1 => CLIENT_UDP_ROUND1_COOLDOWN_MS,
-            2 => 60_000,
-            _ => 120_000,
-        };
-        now_ms.saturating_add(backoff_ms)
+        match next_round {
+            0 | 1 => now_ms.saturating_add(CLIENT_UDP_ROUND1_COOLDOWN_MS),
+            2 => now_ms.saturating_add(60_000),
+            3 => now_ms.saturating_add(120_000),
+            4 => now_ms.saturating_add(300_000),
+            5 => now_ms.saturating_add(600_000),
+            _ => u64::MAX,
+        }
     }
 }
 
@@ -4555,6 +4571,11 @@ impl KrpRemoteClient {
             last_keyframe_req_ms: AtomicU64::new(0),
             udp_video_demoted_until_ms: AtomicU64::new(0),
             udp_drought_grace_until_ms: AtomicU64::new(0),
+            udp_loss_events_count: AtomicU64::new(0),
+            udp_nack_sent_count: AtomicU64::new(0),
+            udp_loss_pli_count: AtomicU64::new(0),
+            last_reliable_hover_sync_ms: AtomicU64::new(0),
+            pending_trailing_hover: Mutex::new(None),
             tcp_video_frames_rx: AtomicU64::new(0),
             last_tcp_video_rx_ms: AtomicU64::new(0),
             last_tile_rx_ms: AtomicU64::new(0),
@@ -4600,6 +4621,30 @@ impl KrpRemoteClient {
                         _ = check_tick.tick() => {
                             if !cli_bh.is_connected() {
                                 break;
+                            }
+                            // Trailing-edge reliable TCP hover sync (`#101`): if a fast UDP hover
+                            // settled without a subsequent click/sync, flush it over TCP so cursor
+                            // position & host cursor shape always converge even after UDP loss.
+                            let settle_now_ms =
+                                session_started_at.elapsed().as_millis().max(1) as u64;
+                            let trailing_hover = cli_bh
+                                .pending_trailing_hover
+                                .lock()
+                                .ok()
+                                .and_then(|mut g| {
+                                    if let Some((ts_ms, _)) = g.as_ref()
+                                        && settle_now_ms.saturating_sub(*ts_ms) >= 80
+                                    {
+                                        g.take().map(|(_, pkt)| pkt)
+                                    } else {
+                                        None
+                                    }
+                                });
+                            if let Some(pkt) = trailing_hover {
+                                cli_bh
+                                    .last_reliable_hover_sync_ms
+                                    .store(settle_now_ms, Ordering::Relaxed);
+                                let _ = cli_bh.high_tx.send(OutboundItem::Binary(pkt));
                             }
                             let cur_sub = cli_bh
                                 .active_stream_sub
@@ -4712,11 +4757,17 @@ impl KrpRemoteClient {
                                     cli_bh.send_reliable_udp_demotion_signal();
                                     let host_ver =
                                         cli_bh.host_app_version.as_deref().unwrap_or("unknown");
+                                    let loss_cnt =
+                                        cli_bh.udp_loss_events_count.load(Ordering::Relaxed);
+                                    let nack_cnt =
+                                        cli_bh.udp_nack_sent_count.load(Ordering::Relaxed);
+                                    let pli_cnt =
+                                        cli_bh.udp_loss_pli_count.load(Ordering::Relaxed);
                                     kuku_proto::record_diag(
                                         kuku_proto::DiagLevel::Warn,
                                         "net.udp",
                                         &format!(
-                                            "{reason}; demoting UDP video to TCP (round={udp_demote_round} host_platform={} host_ver={host_ver} last_frag_ms={last_frag_ms} tcp_frames_rx={tcp_frames_rx} via_relay={})",
+                                            "{reason}; demoting UDP video to TCP (round={udp_demote_round} drought_streak={udp_demote_round} loss={loss_cnt} nack={nack_cnt} pli={pli_cnt} host_platform={} host_ver={host_ver} last_frag_ms={last_frag_ms} tcp_frames_rx={tcp_frames_rx} via_relay={})",
                                             cli_bh.host_platform,
                                             cli_bh.via_relay,
                                         ),
@@ -5059,6 +5110,7 @@ impl KrpRemoteClient {
                     None => return,
                 };
                 let last_probe_ack_confirm_ms = std::sync::atomic::AtomicU64::new(0);
+                let loss_pli_streak = AtomicU8::new(0);
                 let process_one_fast_pkt = |pkt: &mut [u8],
                                                 reasm: &mut crate::udp_fast::UdpVideoReassembler,
                                                 rtt_filter: &mut UdpRttMedianFilter,
@@ -5207,10 +5259,12 @@ impl KrpRemoteClient {
                                     &missing_idxs,
                                 )
                                     && ep_rx.try_send_dgram(cur_sock, &nack_pkt).is_ok()
-                                    && let Some(ref m) = ep_rx.relay_meter
                                 {
-                                    m.tx_bytes
-                                        .fetch_add(nack_pkt.len() as u64, Ordering::Relaxed);
+                                    cli_udp.udp_nack_sent_count.fetch_add(1, Ordering::Relaxed);
+                                    if let Some(ref m) = ep_rx.relay_meter {
+                                        m.tx_bytes
+                                            .fetch_add(nack_pkt.len() as u64, Ordering::Relaxed);
+                                    }
                                 }
                             }
                             if outcome.fec_recovered || outcome.rtx_recovered {
@@ -5220,17 +5274,27 @@ impl KrpRemoteClient {
                                     .fetch_or(VIDEO_ACK_FLAG_FEC_RECOVERED, Ordering::Relaxed);
                             }
                             if outcome.loss_detected {
+                                cli_udp.udp_loss_events_count.fetch_add(1, Ordering::Relaxed);
                                 cli_udp
                                     .pending_ack_flags
                                     .fetch_or(VIDEO_ACK_FLAG_UDP_LOSS_HINT, Ordering::Relaxed);
-                                if last_pli_at.elapsed() >= Duration::from_millis(180) {
+                                let streak = loss_pli_streak.load(Ordering::Relaxed);
+                                let min_pli_ms = udp_loss_pli_interval_ms(streak);
+                                if last_pli_at.elapsed() >= Duration::from_millis(min_pli_ms) {
                                     *last_pli_at = Instant::now();
+                                    loss_pli_streak.store(streak.saturating_add(1), Ordering::Relaxed);
+                                    cli_udp.udp_loss_pli_count.fetch_add(1, Ordering::Relaxed);
                                     let _ = cli_udp.request_keyframe_with_loss_hint();
                                 }
+                            } else if last_pli_at.elapsed() >= Duration::from_secs(3) {
+                                loss_pli_streak.store(0, Ordering::Relaxed);
                             }
                             if let Some(full_pkt) = outcome.completed_frame {
                                 let did_progress = ingest_inbound_video_packet(&cli_udp, &full_pkt);
                                 if did_progress {
+                                    if !outcome.loss_detected {
+                                        loss_pli_streak.store(0, Ordering::Relaxed);
+                                    }
                                     cli_udp
                                         .last_udp_video_rx_ms
                                         .store(cur_mono_ms, Ordering::Relaxed);
@@ -6923,7 +6987,24 @@ impl KrpRemoteClient {
             )
             && self.try_send_udp_ctrl_now(&encoded)
         {
+            // Keep UDP fast-path for low-latency hover, and sync reliably over TCP at least every
+            // ~150ms while moving (or on settle via `pending_trailing_hover`) so UDP loss never
+            // leaves cursor position or shape stale (`#101`).
+            let last_sync = self.last_reliable_hover_sync_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(last_sync) >= 150 {
+                self.last_reliable_hover_sync_ms
+                    .store(now_ms, Ordering::Relaxed);
+                if let Ok(mut g) = self.pending_trailing_hover.lock() {
+                    *g = None;
+                }
+                let _ = self.high_tx.send(OutboundItem::Binary(encoded));
+            } else if let Ok(mut g) = self.pending_trailing_hover.lock() {
+                *g = Some((now_ms, encoded));
+            }
             return Ok(());
+        }
+        if let Ok(mut g) = self.pending_trailing_hover.lock() {
+            *g = None;
         }
         self.high_tx
             .send(OutboundItem::Binary(encoded))
@@ -13310,7 +13391,7 @@ mod tests {
         assert!(client_r1 - 1_000 > host_round1_ms);
         assert!(client_r1 - 1_000 > host_secondary_ms);
 
-        // DirectP2p (!via_relay) uses capped exponential backoff 30s -> 60s -> 120s (never u64::MAX).
+        // DirectP2p (!via_relay) escalates 30s -> 60s -> 120s -> 300s -> 600s -> latched u64::MAX.
         let mut track = UdpDemoteRecoveryTrack::default();
         let (r1, u1) = track.on_demote(false, 1_000);
         assert_eq!((r1, u1), (1, 31_000));
@@ -13319,14 +13400,24 @@ mod tests {
         let (r3, u3) = track.on_demote(false, 100_000);
         assert_eq!((r3, u3), (3, 220_000));
         let (r4, u4) = track.on_demote(false, 250_000);
-        assert_eq!((r4, u4), (4, 370_000));
+        assert_eq!((r4, u4), (4, 550_000));
+        let (r5, u5) = track.on_demote(false, 600_000);
+        assert_eq!((r5, u5), (5, 1_200_000));
+        let (r6, u6) = track.on_demote(false, 1_300_000);
+        assert_eq!((r6, u6), (6, u64::MAX));
+
+        // Consecutive UDP-loss PLI cadence backs off 180ms -> 400ms -> 800ms (`fb_23221c62`).
+        assert_eq!(udp_loss_pli_interval_ms(0), 180);
+        assert_eq!(udp_loss_pli_interval_ms(1), 400);
+        assert_eq!(udp_loss_pli_interval_ms(2), 800);
+        assert_eq!(udp_loss_pli_interval_ms(10), 800);
 
         // Healthy continuous UDP frames < 60s keep demote_round; >= 60s reset demote_round to 0.
-        assert!(!track.on_healthy_udp_frame(371_000, 370_500));
-        assert_eq!(track.demote_round, 4);
-        assert!(!track.on_healthy_udp_frame(429_000, 428_800));
-        assert_eq!(track.demote_round, 4);
-        assert!(track.on_healthy_udp_frame(430_500, 430_400));
+        assert!(!track.on_healthy_udp_frame(1_301_000, 1_300_500));
+        assert_eq!(track.demote_round, 6);
+        assert!(!track.on_healthy_udp_frame(1_359_000, 1_358_800));
+        assert_eq!(track.demote_round, 6);
+        assert!(track.on_healthy_udp_frame(1_360_500, 1_360_400));
         assert_eq!(track.demote_round, 0);
 
         // Next demotion after healthy reset starts at round 1 (30s) again.

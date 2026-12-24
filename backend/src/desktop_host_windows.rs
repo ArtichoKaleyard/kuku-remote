@@ -5305,16 +5305,62 @@ fn apply_mode_to_windows_display_device(
                             candidate_hz.unwrap_or(0)
                         ),
                     );
-                } else if staged == -2 /* DISP_CHANGE_BADMODE */ {
+                } else {
                     kuku_proto::record_diag(
                         kuku_proto::DiagLevel::Warn,
                         "win.vdd",
                         &format!(
-                            "ChangeDisplaySettingsExW rejected mode={target_w}x{target_h}@{} orient={orient_opt:?} rc={staged}",
+                            "ChangeDisplaySettingsExW staged failed rc={staged} mode={target_w}x{target_h}@{} orient={orient_opt:?}",
                             candidate_hz.unwrap_or(0)
                         ),
                     );
                 }
+
+                // Retry stripping `DM_DISPLAYORIENTATION | DM_BITSPERPEL` and fall back to a
+                // direct `CDS_UPDATEREGISTRY` apply for virtual adapters that reject staged flags.
+                let mut minimal_fields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT;
+                if candidate_hz.is_some() {
+                    minimal_fields |= DM_DISPLAYFREQUENCY;
+                }
+                let mut minimal_dm = DEVMODEW {
+                    dmSize: size_of::<DEVMODEW>() as u16,
+                    dmPelsWidth: target_w,
+                    dmPelsHeight: target_h,
+                    dmFields: DEVMODE_FIELD_FLAGS(minimal_fields),
+                    ..Default::default()
+                };
+                if let Some(hz) = candidate_hz {
+                    minimal_dm.dmDisplayFrequency = hz;
+                }
+                minimal_dm.Anonymous1.Anonymous2.dmPosition.x = pos_x;
+                minimal_dm.Anonymous1.Anonymous2.dmPosition.y = 0;
+
+                let retry_rc = ChangeDisplaySettingsExW(
+                    dev_name_w,
+                    &minimal_dm,
+                    ptr::null_mut(),
+                    CDS_UPDATEREGISTRY,
+                    ptr::null_mut(),
+                );
+                if retry_rc == 0 {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "win.vdd",
+                        &format!(
+                            "ChangeDisplaySettingsExW minimal direct apply succeeded mode={target_w}x{target_h}@{}",
+                            candidate_hz.unwrap_or(0)
+                        ),
+                    );
+                    return true;
+                }
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "win.vdd",
+                    &format!(
+                        "ChangeDisplaySettingsExW minimal direct apply failed rc={retry_rc} mode={target_w}x{target_h}@{}",
+                        candidate_hz.unwrap_or(0)
+                    ),
+                );
             }
         }
         if orient_to_apply.is_none() {
@@ -5368,6 +5414,64 @@ fn enumerate_win_display_adapter_details() -> Vec<(String, String, bool, bool)> 
         }
     }
     out
+}
+
+fn dump_win_display_adapters_for_diag(reason: &str) {
+    use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
+    const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: u32 = 0x0000_0001;
+    const DISPLAY_DEVICE_PRIMARY_DEVICE: u32 = 0x0000_0004;
+    const DISPLAY_DEVICE_MIRRORING_DRIVER: u32 = 0x0000_0008;
+
+    let mut items = Vec::new();
+    unsafe {
+        for dev_idx in 0..32u32 {
+            let mut dd = DISPLAY_DEVICEW {
+                cb: size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            if !EnumDisplayDevicesW(windows::core::PCWSTR::null(), dev_idx, &mut dd, 0).as_bool() {
+                break;
+            }
+            if (dd.StateFlags.0 & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0 {
+                continue;
+            }
+            let end = dd
+                .DeviceName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(dd.DeviceName.len());
+            let dev_name = String::from_utf16_lossy(&dd.DeviceName[..end]);
+            if dev_name.is_empty() {
+                continue;
+            }
+            let s_end = dd
+                .DeviceString
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(dd.DeviceString.len());
+            let desc = String::from_utf16_lossy(&dd.DeviceString[..s_end]);
+            let desc_low = desc.to_ascii_lowercase();
+            let attached = (dd.StateFlags.0 & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
+            let primary = (dd.StateFlags.0 & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
+            let is_virtual = !desc_low.contains("basic display")
+                && !desc_low.contains("basic render")
+                && !is_win_rdp_display_adapter_name(&desc_low)
+                && is_indirect_or_virtual_adapter_name(&desc_low);
+            items.push(format!(
+                "{dev_name}('{desc}', att={attached}, pri={primary}, virt={is_virtual})"
+            ));
+        }
+    }
+    let joined = if items.is_empty() {
+        "<none>".to_owned()
+    } else {
+        items.join(", ")
+    };
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Warn,
+        "win.vdd",
+        &format!("VIRTUAL_DISPLAY_IDD_MISSING ({reason}) adapters=[{joined}]"),
+    );
 }
 
 /// Enumerates `(device_name, is_attached_to_desktop, looks_virtual)` across active GDI display slots.
@@ -5465,14 +5569,12 @@ fn try_adopt_attached_virtual_windows_output(
     let has_physical = adapters
         .iter()
         .any(|(_, att, virt)| *att && !*virt);
-    let has_virtual = adapters
-        .iter()
-        .any(|(_, att, virt)| *att && *virt);
+    let has_any_virtual = adapters.iter().any(|(_, _, virt)| *virt);
+    let has_unattached_virtual = adapters.iter().any(|(_, att, virt)| !*att && *virt);
 
-    // If Windows defaulted a newly hotplugged virtual monitor to Duplicate/Clone mode with the
-    // physical display, `EnumDisplayMonitors` sees fewer independent monitors than attached GDI
-    // adapters (or both sit at `(0, 0)`). Switch topology to Extend first!
-    if has_physical && has_virtual {
+    // If Windows defaulted a newly hotplugged virtual monitor to Duplicate/Clone mode OR left it
+    // unattached under "PC screen only" (`att == false`), switch topology to Extend first!
+    if has_physical && has_any_virtual {
         let live_mons = enumerate_sorted_monitors_win32();
         let overlapping_origins = live_mons.len() >= 2
             && live_mons
@@ -5480,7 +5582,7 @@ fn try_adopt_attached_virtual_windows_output(
                 .filter(|m| m.origin_x == 0 && m.origin_y == 0)
                 .count()
                 >= 2;
-        if live_mons.len() < attached_total || overlapping_origins {
+        if has_unattached_virtual || live_mons.len() < attached_total || overlapping_origins {
             unsafe {
                 let mut rc = SetDisplayConfig(
                     0,
@@ -5503,7 +5605,16 @@ fn try_adopt_attached_virtual_windows_output(
                         kuku_proto::DiagLevel::Warn,
                         "win.vdd",
                         &format!(
-                            "SetDisplayConfig(EXTEND) failed rc={rc} live_mons={} attached_total={attached_total}",
+                            "SetDisplayConfig(EXTEND) failed rc={rc} live_mons={} attached_total={attached_total} unattached_virtual={has_unattached_virtual}",
+                            live_mons.len()
+                        ),
+                    );
+                } else if has_unattached_virtual {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "win.vdd",
+                        &format!(
+                            "SetDisplayConfig(EXTEND) succeeded to attach hotplugged virtual output (live_mons={} attached_total={attached_total})",
                             live_mons.len()
                         ),
                     );
@@ -5565,13 +5676,22 @@ fn try_adopt_attached_virtual_windows_output(
         0
     };
     let dev_w = wide_z(&candidate);
-    let _ = apply_mode_to_windows_display_device(
+    let mode_ok = apply_mode_to_windows_display_device(
         dev_w.as_ptr(),
         target_w,
         target_h,
         target_hz,
         effective_x,
     );
+    if !mode_ok {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "win.vdd",
+            &format!(
+                "try_adopt_attached_virtual_windows_output mode_apply_failed dev={candidate} req={target_w}x{target_h}@{target_hz} x={effective_x}"
+            ),
+        );
+    }
     if !has_physical {
         let _ = set_windows_primary_display_device(&candidate);
     }
@@ -6305,6 +6425,7 @@ fn create_virtual_display_internal(
     let mut provisioned_mtt = false;
     if !has_windows_virtual_display_driver() {
         if !allow_auto_install {
+            dump_win_display_adapters_for_diag("driver_not_installed");
             return Err("VIRTUAL_DISPLAY_IDD_MISSING: no Windows Virtual Display Driver (MttVDD / IddSampleDriver / ParsecVDD / SudoVDA) installed on the host".into());
         }
         crate::win_vdd::ensure_windows_vdd_provisioned_and_active(
@@ -6453,6 +6574,7 @@ fn create_virtual_display_internal(
         }
     }
 
+    dump_win_display_adapters_for_diag("no_idle_output_after_init");
     Err("VIRTUAL_DISPLAY_IDD_MISSING: no idle Windows virtual display output found after driver initialization".into())
 }
 
@@ -10219,6 +10341,22 @@ static WIN_FG_UIPI_CACHE_MS: std::sync::atomic::AtomicU64 =
 static WIN_FG_UIPI_CACHE_VAL: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+static WIN_FOCUS_UIPI_CACHE_HWND: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static WIN_FOCUS_UIPI_CACHE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WIN_FOCUS_UIPI_CACHE_VAL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+static WIN_VM_GUEST_CACHE_FG: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static WIN_VM_GUEST_CACHE_FOCUS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static WIN_VM_GUEST_CACHE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WIN_VM_GUEST_CACHE_VAL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 static WIN_PT_UIPI_CACHE_HWND: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static WIN_PT_UIPI_CACHE_MS: std::sync::atomic::AtomicU64 =
@@ -10387,12 +10525,35 @@ fn foreground_window_exceeds_own_uipi_cached() -> bool {
         return false;
     }
     let fg = unsafe { GetForegroundWindow() };
-    hwnd_exceeds_own_uipi_cached(
+    if hwnd_exceeds_own_uipi_cached(
         fg,
         &WIN_FG_UIPI_CACHE_HWND,
         &WIN_FG_UIPI_CACHE_MS,
         &WIN_FG_UIPI_CACHE_VAL,
-    )
+    ) {
+        return true;
+    }
+    // Also inspect `GetGUIThreadInfo(0).hwndFocus` so embedded child windows owned by elevated /
+    // SYSTEM `vmware-vmx.exe` (`MKSEmbedded`) trigger UIPI escalation even when the top-level
+    // `vmware.exe` frame runs at medium integrity (`fb_6dc05c09`).
+    let focus = unsafe {
+        let mut gti: GUITHREADINFO = zeroed();
+        gti.cb_size = size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(0, &mut gti) != 0 {
+            gti.hwnd_focus
+        } else {
+            ptr::null_mut()
+        }
+    };
+    if !focus.is_null() && focus != fg {
+        return hwnd_exceeds_own_uipi_cached(
+            focus,
+            &WIN_FOCUS_UIPI_CACHE_HWND,
+            &WIN_FOCUS_UIPI_CACHE_MS,
+            &WIN_FOCUS_UIPI_CACHE_VAL,
+        );
+    }
+    false
 }
 
 fn packet_target_requires_uac_bridge(
@@ -10421,6 +10582,16 @@ fn packet_target_requires_uac_bridge(
         return true;
     }
     if foreground_window_exceeds_own_uipi_cached() {
+        return true;
+    }
+    // Route `HidKey` and `TextCommit` through the elevated UAC bridge when available for VMware /
+    // VM guest windows (`MKSEmbedded` etc.) so keyboard input reaches elevated/SYSTEM `vmware-vmx`.
+    if matches!(
+        packet,
+        KrpInputPacket::HidKey { .. } | KrpInputPacket::TextCommit(_)
+    ) && is_foreground_or_focus_vm_guest_window_cached()
+        && crate::win_service::is_uac_bridge_available_fast()
+    {
         return true;
     }
     let target_pt: Option<POINT> = match packet {
@@ -16575,19 +16746,77 @@ impl Drop for ScopedWinImeSuspend {
     }
 }
 
+fn is_foreground_or_focus_vm_guest_window_cached() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    unsafe {
+        const GA_ROOT: u32 = 2;
+        let fg = GetForegroundWindow();
+        let mut gti: GUITHREADINFO = zeroed();
+        gti.cb_size = size_of::<GUITHREADINFO>() as u32;
+        let focus = if GetGUIThreadInfo(0, &mut gti) != 0 && !gti.hwnd_focus.is_null() {
+            gti.hwnd_focus
+        } else {
+            fg
+        };
+        let fg_key = fg as usize;
+        let focus_key = focus as usize;
+        let now_ms = win_monotonic_ms();
+        let prev_ms = WIN_VM_GUEST_CACHE_MS.load(Ordering::Acquire);
+        if prev_ms > 0
+            && now_ms.saturating_sub(prev_ms) < 40
+            && WIN_VM_GUEST_CACHE_FG.load(Ordering::Acquire) == fg_key
+            && WIN_VM_GUEST_CACHE_FOCUS.load(Ordering::Acquire) == focus_key
+        {
+            return WIN_VM_GUEST_CACHE_VAL.load(Ordering::Acquire);
+        }
+        let root_fg = if !fg.is_null() {
+            let r = GetAncestor(fg, GA_ROOT);
+            if r.is_null() { fg } else { r }
+        } else {
+            ptr::null_mut()
+        };
+        let root_focus = if !focus.is_null() && focus != fg {
+            let r = GetAncestor(focus, GA_ROOT);
+            if r.is_null() { focus } else { r }
+        } else {
+            ptr::null_mut()
+        };
+        let is_vm_guest = hwnd_is_vm_guest_class(fg)
+            || (focus != fg && hwnd_is_vm_guest_class(focus))
+            || (root_fg != fg && hwnd_is_vm_guest_class(root_fg))
+            || (!root_focus.is_null()
+                && root_focus != focus
+                && root_focus != root_fg
+                && hwnd_is_vm_guest_class(root_focus));
+        WIN_VM_GUEST_CACHE_FG.store(fg_key, Ordering::Release);
+        WIN_VM_GUEST_CACHE_FOCUS.store(focus_key, Ordering::Release);
+        WIN_VM_GUEST_CACHE_VAL.store(is_vm_guest, Ordering::Release);
+        WIN_VM_GUEST_CACHE_MS.store(now_ms.max(1), Ordering::Release);
+        is_vm_guest
+    }
+}
+
 fn make_vk_input(vk: u16, hid_usage: u16, pressed: bool) -> INPUT {
     let scan = unsafe { MapVirtualKeyW(u32::from(vk), 0) } as u16;
     let mut flags = if pressed { 0 } else { KEYEVENTF_KEYUP };
     if super::is_windows_extended_vk(vk, hid_usage) {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
+    let (w_vk, dw_flags) = if scan != 0 && is_foreground_or_focus_vm_guest_window_cached() {
+        // VMware MKS (`MKSEmbedded`) requires hardware scancodes rather than bare VK codes.
+        (0, flags | KEYEVENTF_SCANCODE)
+    } else {
+        (vk, flags)
+    };
     INPUT {
         r#type: INPUT_KEYBOARD,
         u: INPUT_UNION {
             ki: KEYBDINPUT {
-                w_vk: vk,
+                w_vk,
                 w_scan: scan,
-                dw_flags: flags,
+                dw_flags,
                 time: 0,
                 dw_extra_info: crate::desktop_host::KUKU_SYNTHETIC_WIN_EXTRA_INFO,
             },

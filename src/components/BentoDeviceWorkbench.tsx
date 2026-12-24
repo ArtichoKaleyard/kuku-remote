@@ -1,6 +1,6 @@
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { ArrowUpRight, Folder, FolderCog, List, Plus, Search } from "lucide-react";
+import { ArrowUpCircle, ArrowUpRight, Folder, FolderCog, List, Plus, Search } from "lucide-react";
 import { Table, TableBody, TableCell, TableHeader, TableHead, TableRow } from "@/components/ui/table";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Empty, EmptyHeader, EmptyMedia, EmptyTitle, EmptyDescription } from "@/components/ui/empty";
@@ -2008,6 +2008,7 @@ export function WorkbenchDeviceManagerView({
   onOpenTransfer,
   onOpenAddModal,
   onOpenGroupModal,
+  onOpenBatchOta,
   onToggleFavorite,
   onSetRemark,
   onOpenPortMapping,
@@ -2032,6 +2033,7 @@ export function WorkbenchDeviceManagerView({
   onOpenTransfer: (item: WorkbenchDeviceItem) => void;
   onOpenAddModal: () => void;
   onOpenGroupModal: () => void;
+  onOpenBatchOta?: () => void;
   onToggleFavorite: (deviceId: string) => void;
   onSetRemark: (deviceId: string, currentRemark: string, rawTitle: string) => void;
   onOpenPortMapping?: (
@@ -2365,6 +2367,9 @@ export function WorkbenchDeviceManagerView({
             onChange={e=>setSearchQuery(e.target.value)} />
         </div>
         <Button variant="outline" onClick={onOpenGroupModal}><FolderCog />{t("desk.groups")}</Button>
+        {onOpenBatchOta && (
+          <Button variant="outline" onClick={onOpenBatchOta}><ArrowUpCircle />{t("batchOta.entryBtn")}</Button>
+        )}
         <Button onClick={onOpenAddModal}><Plus />{t("mobile.addDeviceBtn")}</Button>
         <Separator orientation="vertical" className="mx-1 data-vertical:h-6" />
         <ToggleGroup type="single" variant="outline" spacing={0} aria-label={t("desk.viewMode")} value={layout}

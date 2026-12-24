@@ -754,7 +754,9 @@
     "deviceIdCopiedToast": "设备 ID 已复制",
     "restoreHiddenBtn": "恢复已隐藏局域网设备 ({count})",
     "hiddenRestoredToast": "已恢复隐藏的局域网设备",
-    "copyBtn": "复制"
+    "copyBtn": "复制",
+    "selfHostedDisconnectOfficialBtn": "断开并切回官方中继",
+    "selfHostedSwitchedOfficialToast": "已断开自建中继并切回官方中继。"
   },
   "stage": {
     "emptyTitle": "当前暂无活动远控画面",
@@ -2447,7 +2449,24 @@
     "fbExpandTopBar": "展开顶栏",
     "fbHideBall": "隐藏悬浮球",
     "fbHiddenToast": "已隐藏悬浮球，可在「控制中心 → 键鼠」重新开启",
-    "fbLockedHint": "顶栏已锁定隐藏，请先恢复顶栏后再关闭悬浮球"
+    "fbLockedHint": "顶栏已锁定隐藏，请先恢复顶栏后再关闭悬浮球",
+    "updChannelLabel": "更新通道",
+    "updChannelStable": "稳定版",
+    "updChannelDev": "开发版",
+    "updChannelStableHint": "3 段版本号（如 0.1.9，与商店版同源），每 1–2 周推送稳定版本，默认 7 天内最多弹窗提醒一次。",
+    "updChannelDevHint": "开启后接收 4 段开发版（如 0.1.9.039）客户端高频修复与热更新；关闭则仅接收 3 段稳定版。",
+    "updChannelSwitchedToast": "已切换至{channel}通道，正在重新检查更新。",
+    "updPromptModeLabel": "启动提醒频率",
+    "updPromptModeNormal": "智能免打扰（7天）",
+    "updPromptModeQuiet": "仅红点静默",
+    "updPromptModeHint": "仅影响普通更新提示；重要安全强制更新仍会提醒。",
+    "updPromptModeSavedToast": "已更新启动提醒策略。",
+    "updReceiveDevLabel": "接收开发版更新",
+    "updDevToStablePendingHint": "当前运行开发版构建，已切回稳定版通道：不会降级，将在 v{version} 正式稳定版发布时平滑转正。",
+    "updPluginManualOnlyHint": "扩展插件不随客户端自动更新，请在「插件中心」按需手动更新。",
+    "updAutoUpdateLabel": "自动更新",
+    "updAutoUpdateDesc": "空闲时自动下载并安装新版本（远控会话进行中将自动延后）。",
+    "updAutoStartedToast": "正在自动更新至 v{version}…"
   },
   "terminal": {
     "toolRemoteTerminal": "远程终端",
@@ -4351,7 +4370,21 @@
     "changelogTab": "更新记录",
     "docsLocalesLabel": "支持语言：",
     "docsEmptyGuide": "该插件暂未提供使用说明。",
-    "docsEmptyChangelog": "该插件暂未提供更新记录。"
+    "docsEmptyChangelog": "该插件暂未提供更新记录。",
+    "tabInstalled": "已安装",
+    "tabMarket": "插件市场",
+    "tabUpdates": "可更新",
+    "marketFilterAvailable": "未安装与可更新",
+    "marketFilterAll": "全部插件",
+    "marketManageBtn": "已安装 · 管理",
+    "installedEmptyTitle": "当前尚未安装任何插件",
+    "installedEmptyDesc": "前往插件市场按需下载安装官方或社区扩展，保持客户端轻量纯净。",
+    "goToMarketBtn": "浏览插件市场",
+    "marketAllInstalledEmpty": "太棒了！市场中的插件均已安装且为最新版本。",
+    "updatesEmptyDesc": "当前所有已安装插件均为最新版本。",
+    "communityBadge": "社区 · {author}",
+    "noDescriptionFallback": "作者暂未填写插件简介。",
+    "versionUpgradeLabel": "当前 v{from} → 最新 v{to}"
   },
   "pluginCatalog": {
     "terminal": {
@@ -4526,5 +4559,24 @@
   "settings": {
     "defaultFitWindowOnConnectTitle": "连接时默认自适应分辨率",
     "defaultFitWindowOnConnectDesc": "连接桌面被控端且该设备未设置独立分辨率策略时，自动开启「适应窗口分辨率」以匹配当前控制窗口。"
+  },
+  "batchOta": {
+    "entryBtn": "批量升级",
+    "title": "批量设备在线升级",
+    "desc": "检测在线桌面设备的可用更新，并对勾选的被控端发起静默升级。",
+    "selectAll": "全选可升级设备（{count}）",
+    "rescanBtn": "重新检测",
+    "scanning": "正在检测在线桌面设备…",
+    "empty": "暂无可检测的在线桌面设备。",
+    "startBtn": "开始升级（{count}）",
+    "summaryToast": "已向 {started} 台设备发起升级，失败 {failed} 台。",
+    "statusPending": "等待检测",
+    "statusChecking": "检测中",
+    "statusUpgradable": "可升级",
+    "statusUpToDate": "已是最新",
+    "statusSkippedAuth": "需验证",
+    "statusUpgrading": "触发中",
+    "statusRestarting": "重启更新中",
+    "statusError": "失败"
   }
 }

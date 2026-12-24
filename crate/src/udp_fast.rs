@@ -1684,6 +1684,9 @@ struct HostUdpSessionSlot {
     peer_addr: std::sync::RwLock<Option<SocketAddr>>,
     last_rx_elapsed_ns: AtomicU64,
     max_rx_seq: AtomicU64,
+    /// Dedicated monotonic sequence watermark for pure hover (`OP_INPUT_POINTER_MOUSE` `0->0`)
+    /// so `OP_VIDEO_ACK` bursts sharing `wire_seq` never drop valid hover packets (`#101`).
+    last_hover_udp_seq: AtomicU64,
     rx_confirmed: std::sync::atomic::AtomicBool,
     inbound_tx: mpsc::UnboundedSender<Vec<u8>>,
     rtx_cache: Mutex<UdpRtxSentCache>,
@@ -2059,11 +2062,14 @@ impl HostUdpSessionHandle {
         let Some(initial_addr) = self.slot.active_peer_addr() else {
             return false;
         };
+        let srtt_ms = self.slot.srtt_ms.load(Ordering::Relaxed);
+        // Never treat high-RTT (`srtt_ms >= 15`) RFC1918 peers (e.g. VPN/hairpin/WAN-reclassified)
+        // as LAN so smooth WAN pacing and FEC engage cleanly (`fb_23221c62`).
         let is_lan_peer = self.mux.relay_info.is_none()
-            && crate::discovery::is_endpoint_on_local_lan(&initial_addr.to_string(), false);
+            && crate::discovery::is_endpoint_on_local_lan(&initial_addr.to_string(), false)
+            && srtt_ms < 15;
         let cur_bps_for_fec = self.slot.target_bps.load(Ordering::Relaxed);
         let narrowband_link = !is_lan_peer && cur_bps_for_fec > 0 && cur_bps_for_fec <= 6_000_000;
-        let srtt_ms = self.slot.srtt_ms.load(Ordering::Relaxed);
         let clean_low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && fec_group_size == 0;
         // Proactively attach Parity FEC on WAN (>= 6 Mbps) and lossy/higher-RTT LAN multi-chunk
         // frames, while disabling speculative +25% parity bloat on narrowband <= 6 Mbps links
@@ -2166,7 +2172,7 @@ impl HostUdpSessionHandle {
         } else if cur_bps_for_burst > 0 && cur_bps_for_burst <= 10_000_000 {
             4
         } else {
-            20
+            6
         };
         if total_dgrams <= fast_burst_cap && !exceeds_sndbuf_half {
             let mut cur_addr = self.slot.active_peer_addr().unwrap_or(initial_addr);
@@ -2293,11 +2299,7 @@ fn compute_udp_pacing_params_for_sndbuf_with_loss(
     let low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && !exceeds_sndbuf_half;
     let lan_sndbuf_fast = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && exceeds_sndbuf_half;
     let pace_bps = if lan_sndbuf_fast {
-        if srtt_ms < 10 {
-            400_000_000u64
-        } else {
-            240_000_000u64
-        }
+        400_000_000u64
     } else if low_rtt_lan {
         96_000_000u64
     } else if is_lan_peer && srtt_ms > 0 && srtt_ms < 30 {
@@ -2333,8 +2335,10 @@ fn compute_udp_pacing_params_for_sndbuf_with_loss(
     } else if lan_sndbuf_fast {
         Duration::from_millis(10)
     } else if !is_lan_peer {
-        let extra_ms = (total_dgrams.saturating_sub(80) / 6).min(40) as u64;
-        Duration::from_millis(25 + extra_ms)
+        // Scale WAN pacing budget proportionally with datagram count up to 300ms so large IDRs
+        // stay smoothly paced instead of dropping pacing after 65ms and bursting at line rate (`fb_23221c62`).
+        let estimated_ms = ((total_dgrams as u64).div_ceil(6)).saturating_mul(pace_us) / 1_000;
+        Duration::from_millis(estimated_ms.saturating_add(15).clamp(25, 300))
     } else {
         let extra_ms = (total_dgrams.saturating_sub(100) / 10).min(20) as u64;
         Duration::from_millis(25 + extra_ms)
@@ -3524,7 +3528,9 @@ impl HostUdpMux {
             }
             UDP_PKT_CTRL_INPUT => {
                 slot.rx_confirmed.store(true, Ordering::Relaxed);
-                if should_drop_out_of_order_udp_ctrl(is_newest_seq, plain) {
+                if is_pure_hover_udp_ctrl(plain)
+                    && !accept_hover_udp_seq(&slot.last_hover_udp_seq, wire_seq)
+                {
                     return;
                 }
                 let _ = slot.inbound_tx.send(plain.to_vec());
@@ -3583,6 +3589,7 @@ impl HostUdpMux {
             peer_addr: std::sync::RwLock::new(None),
             last_rx_elapsed_ns: AtomicU64::new(NEVER_SEEN_NS),
             max_rx_seq: AtomicU64::new(0),
+            last_hover_udp_seq: AtomicU64::new(u64::MAX),
             rx_confirmed: std::sync::atomic::AtomicBool::new(false),
             inbound_tx: tx,
             rtx_cache: Mutex::new(UdpRtxSentCache::new(now)),
@@ -3774,12 +3781,31 @@ pub(crate) fn select_probe_ack_payload(plain: &[u8]) -> &[u8] {
 }
 
 #[inline]
-pub(crate) fn should_drop_out_of_order_udp_ctrl(is_newest_seq: bool, plain: &[u8]) -> bool {
-    !is_newest_seq
-        && plain.len() == 11
+pub(crate) fn is_pure_hover_udp_ctrl(plain: &[u8]) -> bool {
+    plain.len() == 11
         && plain[0] == kuku_proto::OP_INPUT_POINTER_MOUSE
         && plain[1] == 0
         && plain[2] == 0
+}
+
+#[inline]
+pub(crate) fn accept_hover_udp_seq(last_hover_seq: &AtomicU64, seq: u64) -> bool {
+    let mut cur = last_hover_seq.load(Ordering::Relaxed);
+    loop {
+        if cur != u64::MAX && (seq.wrapping_sub(cur) as i64) <= 0 {
+            return false;
+        }
+        match last_hover_seq.compare_exchange_weak(cur, seq, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn should_drop_out_of_order_udp_ctrl(is_newest_seq: bool, plain: &[u8]) -> bool {
+    !is_newest_seq && is_pure_hover_udp_ctrl(plain)
 }
 
 /// Seals a compact selective fragment NACK (`[frame_seq(4B), count(1B), idx_0(2B), ...]`, max 8 indices).
@@ -4603,8 +4629,8 @@ mod tests {
         );
         assert!(
             budget_wan_12m >= Duration::from_millis(45)
-                && budget_wan_12m <= Duration::from_millis(65),
-            "expected WAN pacing budget scaled up to <=65ms, got {budget_wan_12m:?}"
+                && budget_wan_12m <= Duration::from_millis(300),
+            "expected WAN pacing budget scaled up to <=300ms, got {budget_wan_12m:?}"
         );
     }
 
@@ -4771,6 +4797,22 @@ mod tests {
         let mut rel_pkt = hover_pkt;
         rel_pkt[1] = 1;
         assert!(!should_drop_out_of_order_udp_ctrl(false, &rel_pkt));
+
+        // Dedicated hover sequence gate (`#101`): interleaved OP_VIDEO_ACK bursts never drop newer hover.
+        let hover_seq = AtomicU64::new(u64::MAX);
+        assert!(accept_hover_udp_seq(&hover_seq, 10));
+        assert!(!accept_hover_udp_seq(&hover_seq, 10));
+        assert!(!accept_hover_udp_seq(&hover_seq, 9));
+        // Even if global wire_seq jumped to 500 via OP_VIDEO_ACK, hover seq 11 is accepted.
+        assert!(accept_hover_udp_seq(&hover_seq, 11));
+
+        // WAN pacing budget scales proportionally up to 300ms for large IDR bursts (`fb_23221c62`).
+        let (_, wan_budget_large) = compute_udp_pacing_params(false, 45, 16_000_000, 240);
+        assert!(
+            wan_budget_large > Duration::from_millis(65)
+                && wan_budget_large <= Duration::from_millis(300),
+            "expected WAN IDR pacing budget in (65ms..=300ms), got {wan_budget_large:?}"
+        );
 
         // Controller microphone uplink travels via UDP_PKT_CTRL_INPUT, which MUST stay Full AEAD b"KU".
         assert!(!is_udp_bulk_media_kind(UDP_PKT_CTRL_INPUT));

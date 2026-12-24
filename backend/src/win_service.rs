@@ -546,6 +546,23 @@ pub fn ensure_windows_uac_service_installed_and_running(user_data_dir: Option<&P
         return;
     }
     if !crate::desktop_host::is_process_elevated() {
+        static LOGGED_BOOT_UAC_NON_ELEV: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED_BOOT_UAC_NON_ELEV.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let sid = current_process_session_id_win32();
+            let pipe_avail = sid.is_some_and(|s| {
+                is_uac_worker_pipe_available_fast(s) || is_uac_control_pipe_available_fast(s)
+            });
+            let tcp_avail = load_uac_bridge_endpoint().is_some();
+            let bridge_avail = is_uac_bridge_available_fast();
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "host.uac",
+                &format!(
+                    "UAC bridge status at boot: is_elevated=false sid={sid:?} bridge_avail={bridge_avail} uac_pipe_avail={pipe_avail} uac_tcp_endpoint={tcp_avail}"
+                ),
+            );
+        }
         if let Some(dir) = user_data_dir {
             let _ = request_sync_user_host_profile_via_service(dir);
         }
@@ -579,7 +596,24 @@ pub fn ensure_windows_uac_service_installed_and_running(user_data_dir: Option<&P
                 lock_down_system_host_dir_acl();
             }
         }
-        if st.service_running || start_and_wait_windows_service_running(3_500) {
+        let running = st.service_running || start_and_wait_windows_service_running(3_500);
+        if running {
+            static LOGGED_BOOT_UAC_OK: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED_BOOT_UAC_OK.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let sid = current_process_session_id_win32();
+                let pipe_avail = sid.is_some_and(|s| {
+                    is_uac_worker_pipe_available_fast(s) || is_uac_control_pipe_available_fast(s)
+                });
+                let tcp_avail = load_uac_bridge_endpoint().is_some();
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "host.uac",
+                    &format!(
+                        "UAC service ready at boot: is_elevated=true service_installed=true service_running=true sid={sid:?} uac_pipe_avail={pipe_avail} uac_tcp_endpoint={tcp_avail}"
+                    ),
+                );
+            }
             return;
         }
     }
@@ -950,6 +984,7 @@ pub fn run_headless_loginwindow_agent() {
     let _ = fs::write(&listening_flag, b"active");
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(8 * 1024 * 1024)
         .enable_all()
         .build()
     {
@@ -1775,14 +1810,35 @@ fn process_pending_system_ota_rollback_request(handoff: &Path) {
 #[cfg(target_os = "windows")]
 unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::core::PWSTR) {
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
-    use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
     use windows::Win32::System::Services::{
         RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_POWEREVENT, SERVICE_ACCEPT_SESSIONCHANGE,
         SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
-        SERVICE_STOPPED, SERVICE_STOP_PENDING,
+        SERVICE_STOPPED,
     };
-    use windows::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+
+    // Ultra-early breadcrumb before any SCM registration so `#99` startup faults still leave a trace.
+    {
+        let early_sys_dir = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
+        let diag_dir = early_sys_dir.join("diagnostics");
+        let _ = fs::create_dir_all(&diag_dir);
+        let log_path = diag_dir.join("service-supervisor.log");
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+        {
+            use std::io::Write as _;
+            let _ = writeln!(
+                f,
+                "[{ts_ms}] [pid={}] [win.service] kuku_service_main entry (pre-SCM)",
+                std::process::id()
+            );
+        }
+    }
 
     SERVICE_STOP_REQUESTED.store(false, std::sync::atomic::Ordering::SeqCst);
     let svc_name: Vec<u16> = WINDOWS_SERVICE_NAME
@@ -1813,6 +1869,41 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
 
     let sys_dir = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
     append_service_supervisor_log(&sys_dir, "kuku_service_main entered; SCM state=SERVICE_RUNNING");
+    // Run the supervisor loop on a dedicated 8 MiB stack thread so SCM-owned threads never hit
+    // `0xc00000fd STATUS_STACK_OVERFLOW` (`#99`), falling back inline only if thread spawn fails.
+    let sys_dir_thread = sys_dir.clone();
+    match std::thread::Builder::new()
+        .name("kuku-svc-supervisor".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || run_windows_service_supervisor_loop(&sys_dir_thread))
+    {
+        Ok(handle) => {
+            let _ = handle.join();
+        }
+        Err(err) => {
+            append_service_supervisor_log(
+                &sys_dir,
+                &format!("failed to spawn 8MiB supervisor thread ({err}); running inline"),
+            );
+            run_windows_service_supervisor_loop(&sys_dir);
+        }
+    }
+    if SERVICE_RESTART_FOR_OTA.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        append_service_supervisor_log(
+            &sys_dir,
+            "Exiting non-zero to trigger SCM restart onto newly applied signed Core OTA binary",
+        );
+        std::process::exit(1);
+    }
+    report_scm_state(SERVICE_STOPPED, 0);
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_service_supervisor_loop(sys_dir: &Path) {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
+    use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+    use windows::Win32::System::Services::SERVICE_STOP_PENDING;
+    use windows::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
     // Sweep any leftover files in ota_stage from an interrupted Core OTA update.
     if let Ok(entries) = fs::read_dir(sys_dir.join("ota_stage")) {
         for entry in entries.flatten() {
@@ -1870,7 +1961,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                     worker_proc = None;
                     let _ = fs::remove_file(&listening_flag);
                     append_service_supervisor_log(
-                        &sys_dir,
+                        sys_dir,
                         &format!(
                             "loginwindow-agent exited prematurely pid={pid} session={sid} exit_code={exit_code:#x} ({exit_code}) uptime_ms={uptime_ms} streak={worker_fast_exit_streak} backoff_ms={backoff_ms}"
                         ),
@@ -1932,7 +2023,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                 );
             }
             let _ = is_os_shutdown;
-            sync_cloud_session_back_to_user_dir(&sys_dir);
+            sync_cloud_session_back_to_user_dir(sys_dir);
                             unsafe {
                                 if WaitForSingleObject(h, 2500) == WAIT_TIMEOUT {
                                     let _ = TerminateProcess(h, 0);
@@ -1973,7 +2064,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                                     )
                                 {
                                     append_service_supervisor_log(
-                                        &sys_dir,
+                                        sys_dir,
                                         &format!(
                                             "spawned loginwindow-agent pid={child_pid} session={console_sid} desktop=winsta0\\{desktop_name}"
                                         ),
@@ -1995,7 +2086,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                                         + std::time::Duration::from_millis(backoff_ms),
                                 );
                                 append_service_supervisor_log(
-                                    &sys_dir,
+                                    sys_dir,
                                     &format!(
                                         "all loginwindow-agent spawn attempts failed for session={console_sid}; streak={worker_fast_exit_streak} backoff_ms={backoff_ms}"
                                     ),
@@ -2042,7 +2133,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                 );
             }
             let _ = is_os_shutdown;
-            sync_cloud_session_back_to_user_dir(&sys_dir);
+            sync_cloud_session_back_to_user_dir(sys_dir);
                             if let Some((h, _, _)) = worker_proc.take() {
                                 worker_spawned_at = None;
                                 unsafe {
@@ -2126,16 +2217,8 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
         let _ = fs::remove_file(&yield_flag);
     })) {
         let msg = format_win_panic_any(err.as_ref());
-        append_service_supervisor_log(&sys_dir, &format!("kuku_service_main panicked: {msg}"));
+        append_service_supervisor_log(sys_dir, &format!("kuku_service_main panicked: {msg}"));
     }
-    if SERVICE_RESTART_FOR_OTA.swap(false, std::sync::atomic::Ordering::SeqCst) {
-        append_service_supervisor_log(
-            &sys_dir,
-            "Exiting non-zero to trigger SCM restart onto newly applied signed Core OTA binary",
-        );
-        std::process::exit(1);
-    }
-    report_scm_state(SERVICE_STOPPED, 0);
 }
 
 // ============================================================================

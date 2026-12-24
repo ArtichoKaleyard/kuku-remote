@@ -192,9 +192,19 @@ export function PluginCenterView({
 
   const [selectedCategory, setSelectedCategory] = useState<"all" | PluginCategory>("all");
   const [searchQuery, setSearchQuery] = useState("");
-  const [configPluginId, setConfigPluginId] = useState<OfficialPluginId | null>(
-    initialFocusPluginId ?? null
-  );
+  const [activeTab, setActiveTab] = useState<"installed" | "market" | "updates">(() => {
+    if (isStore || !initialFocusPluginId) return "installed";
+    const st = snapshot.plugins[initialFocusPluginId];
+    const installed = pluginRegistry.isPluginBundled(initialFocusPluginId) || Boolean(st?.installed);
+    return installed ? "installed" : "market";
+  });
+  const [marketFilter, setMarketFilter] = useState<"available" | "all">("available");
+  const [configPluginId, setConfigPluginId] = useState<OfficialPluginId | null>(() => {
+    if (!initialFocusPluginId) return null;
+    const st = snapshot.plugins[initialFocusPluginId];
+    const installed = pluginRegistry.isPluginBundled(initialFocusPluginId) || Boolean(st?.installed);
+    return installed ? initialFocusPluginId : null;
+  });
   const [uninstallTarget, setUninstallTarget] = useState<{
     id: string;
     name: string;
@@ -402,20 +412,55 @@ export function PluginCenterView({
     () =>
       visibleCatalog.filter((p) => {
         const st = snapshot.plugins[p.id];
-        return Boolean(st && st.installed && st.enabled && !st.quarantined);
+        return Boolean(st && (pluginRegistry.isPluginBundled(p.id) || st.installed) && st.enabled && !st.quarantined);
       }).length,
     [visibleCatalog, snapshot]
   );
 
+  const installedOfficialPlugins = useMemo(
+    () =>
+      visibleCatalog.filter((p) => {
+        const st = snapshot.plugins[p.id];
+        return pluginRegistry.isPluginBundled(p.id) || Boolean(st?.installed);
+      }),
+    [visibleCatalog, snapshot]
+  );
+
+  const customInstalledPlugins = useMemo(() => {
+    if (isStore) return [];
+    return Object.entries(snapshot.plugins).filter(
+      ([id, st]) => !isOfficialPluginId(id) && Boolean(st?.installed)
+    );
+  }, [isStore, snapshot.plugins]);
+
+  const totalInstalledCount = installedOfficialPlugins.length + customInstalledPlugins.length;
+
   const filteredPlugins = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return visibleCatalog.filter((p) => {
+    return installedOfficialPlugins.filter((p) => {
       if (selectedCategory !== "all" && p.category !== selectedCategory) return false;
       if (!q) return true;
       const hay = `${p.id} ${t(p.titleKey)} ${t(p.descKey)} ${t(p.keywordsKey)} ${p.keywords}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [visibleCatalog, selectedCategory, searchQuery, t]);
+  }, [installedOfficialPlugins, selectedCategory, searchQuery, t]);
+
+  const filteredCustomInstalledPlugins = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const activeLocale = currentLocale ?? sandboxHostContext?.locale;
+    return customInstalledPlugins.filter(([id]) => {
+      const cm = snapshot.customManifests?.[id];
+      const cat: PluginCategory =
+        cm?.category === "ops" || cm?.category === "display" || cm?.category === "input" || cm?.category === "security"
+          ? cm.category
+          : "ops";
+      if (selectedCategory !== "all" && cat !== selectedCategory) return false;
+      if (!q) return true;
+      const title = resolvePluginLocalizedText(cm?.displayName, activeLocale, id, 48);
+      const desc = resolvePluginLocalizedText(cm?.description, activeLocale, "", 240);
+      return `${id} ${title} ${desc}`.toLowerCase().includes(q);
+    });
+  }, [customInstalledPlugins, snapshot.customManifests, selectedCategory, searchQuery, currentLocale, sandboxHostContext?.locale]);
 
   const configPlugin: OfficialPluginDescriptor | undefined = configPluginId
     ? getOfficialPluginDescriptor(configPluginId)
@@ -726,8 +771,27 @@ export function PluginCenterView({
   };
 
   const updatablePlugins = useMemo(() => {
-    if (isStore || isWebRuntime) return [] as Array<{ pluginId: string; name: string; version: string }>;
-    const list: Array<{ pluginId: string; name: string; version: string }> = [];
+    if (isStore || isWebRuntime) {
+      return [] as Array<{
+        pluginId: string;
+        name: string;
+        description: string;
+        category: PluginCategory;
+        fromVersion: string;
+        version: string;
+        isOfficial: boolean;
+      }>;
+    }
+    const list: Array<{
+      pluginId: string;
+      name: string;
+      description: string;
+      category: PluginCategory;
+      fromVersion: string;
+      version: string;
+      isOfficial: boolean;
+    }> = [];
+    const activeLocale = currentLocale ?? sandboxHostContext?.locale;
     for (const [id, st] of Object.entries(snapshot.plugins)) {
       if (!st?.installed || pluginRegistry.isPluginBundled(id)) continue;
       const meta = cloudMetaById.get(id);
@@ -736,17 +800,183 @@ export function PluginCenterView({
         const cm = snapshot.customManifests?.[id];
         const name = desc
           ? t(desc.titleKey)
-          : resolvePluginLocalizedText(
-              cm?.displayName,
-              currentLocale ?? sandboxHostContext?.locale,
-              id,
-              48
-            );
-        list.push({ pluginId: id, name, version: meta.latestVersion });
+          : resolvePluginLocalizedText(cm?.displayName, activeLocale, id, 48);
+        const rawCloudDesc = meta.manifestI18nJson?.description as Record<string, string> | undefined;
+        const description = resolvePluginLocalizedText(
+          rawCloudDesc,
+          activeLocale,
+          desc
+            ? t(desc.descKey)
+            : resolvePluginLocalizedText(
+                cm?.description,
+                activeLocale,
+                t("plugins.noDescriptionFallback"),
+                240
+              ),
+          240
+        );
+        const rawCat = cm?.category ?? desc?.category;
+        const category: PluginCategory =
+          rawCat === "ops" || rawCat === "display" || rawCat === "input" || rawCat === "security"
+            ? rawCat
+            : "ops";
+        list.push({
+          pluginId: id,
+          name,
+          description,
+          category,
+          fromVersion: st.version,
+          version: meta.latestVersion,
+          isOfficial: Boolean(desc),
+        });
       }
     }
     return list;
   }, [isStore, isWebRuntime, snapshot.plugins, snapshot.customManifests, cloudMetaById, t, currentLocale, sandboxHostContext?.locale]);
+
+  const marketCatalogItems = useMemo(() => {
+    if (isStore) return [];
+    const activeLocale = currentLocale ?? sandboxHostContext?.locale;
+    const seen = new Set<string>();
+    const normalizeCategory = (raw: unknown): PluginCategory =>
+      raw === "ops" || raw === "display" || raw === "input" || raw === "security" ? raw : "ops";
+
+    type MarketEntry = {
+      pluginId: string;
+      name: string;
+      description: string;
+      version: string;
+      category: PluginCategory;
+      publisher: string;
+      trustTier: "official" | "community";
+      repoUrl?: string;
+      installCount: number;
+      uniqueDownloaderCount: number;
+      ratingCount: number;
+      ratingAvgX100: number;
+      rawI18n: Record<string, unknown>;
+      officialDesc?: OfficialPluginDescriptor;
+      isBundled: boolean;
+      isInstalled: boolean;
+      installedVersion?: string;
+      hasUpdate: boolean;
+    };
+
+    const out: MarketEntry[] = [];
+
+    for (const item of cloudCatalogItems) {
+      const cid = String(item.pluginId ?? item.plugin_id ?? item.id ?? "").trim();
+      if (!cid || seen.has(cid)) continue;
+      seen.add(cid);
+      const offDesc = isOfficialPluginId(cid) ? getOfficialPluginDescriptor(cid) : undefined;
+      const rawI18n = (item.manifestI18nJson ?? item.manifest_i18n_json ?? {}) as Record<string, unknown>;
+      const i18nName = rawI18n.display_name as Record<string, string> | undefined;
+      const i18nDesc = rawI18n.description as Record<string, string> | undefined;
+      const fallbackName = offDesc
+        ? t(offDesc.titleKey)
+        : String(item.display_name_zh ?? item.display_name_en ?? item.name ?? cid);
+      const name = resolvePluginLocalizedText(i18nName, activeLocale, fallbackName, 48);
+      const fallbackDesc = offDesc
+        ? t(offDesc.descKey)
+        : String(item.summary_zh ?? item.summary_en ?? item.description ?? "").trim() ||
+          t("plugins.noDescriptionFallback");
+      const description = resolvePluginLocalizedText(i18nDesc, activeLocale, fallbackDesc, 240);
+      const version =
+        String(item.latestVersion ?? item.latest_version ?? item.version ?? offDesc?.version ?? "1.0.0").trim() ||
+        "1.0.0";
+      const publisher = String(item.publisher ?? "kuku-official").trim() || "kuku-official";
+      const trustTier: "official" | "community" =
+        offDesc || String(item.trustTier ?? item.trust_tier ?? "") === "official"
+          ? "official"
+          : "community";
+      const repoUrl =
+        typeof (item.repoUrl ?? item.repo_url) === "string" &&
+        String(item.repoUrl ?? item.repo_url).startsWith("https://")
+          ? String(item.repoUrl ?? item.repo_url)
+          : undefined;
+      const curSt = snapshot.plugins[cid];
+      const isBundled = pluginRegistry.isPluginBundled(cid);
+      const isInstalled = isBundled || Boolean(curSt?.installed);
+      const hasUpdate =
+        !isWebRuntime &&
+        isInstalled &&
+        !isBundled &&
+        compareSemver3(version, curSt?.version) > 0;
+      out.push({
+        pluginId: cid,
+        name,
+        description,
+        version,
+        category: normalizeCategory(item.category ?? offDesc?.category),
+        publisher,
+        trustTier,
+        repoUrl,
+        installCount: Number(item.installCount ?? item.install_count ?? 0),
+        uniqueDownloaderCount: Number(item.uniqueDownloaderCount ?? item.unique_downloader_count ?? 0),
+        ratingCount: Number(item.ratingCount ?? item.rating_count ?? 0),
+        ratingAvgX100: Number(item.ratingAvgX100 ?? item.rating_avg_x100 ?? 0),
+        rawI18n,
+        officialDesc: offDesc,
+        isBundled,
+        isInstalled,
+        installedVersion: curSt?.version,
+        hasUpdate,
+      });
+    }
+
+    for (const offDesc of visibleCatalog) {
+      if (seen.has(offDesc.id)) continue;
+      seen.add(offDesc.id);
+      const curSt = snapshot.plugins[offDesc.id];
+      const isBundled = pluginRegistry.isPluginBundled(offDesc.id);
+      const isInstalled = isBundled || Boolean(curSt?.installed);
+      out.push({
+        pluginId: offDesc.id,
+        name: t(offDesc.titleKey),
+        description: t(offDesc.descKey),
+        version: offDesc.version,
+        category: offDesc.category,
+        publisher: "kuku-official",
+        trustTier: "official",
+        installCount: 0,
+        uniqueDownloaderCount: 0,
+        ratingCount: 0,
+        ratingAvgX100: 0,
+        rawI18n: {},
+        officialDesc: offDesc,
+        isBundled,
+        isInstalled,
+        installedVersion: curSt?.version,
+        hasUpdate: false,
+      });
+    }
+
+    return out;
+  }, [isStore, isWebRuntime, cloudCatalogItems, visibleCatalog, snapshot.plugins, currentLocale, sandboxHostContext?.locale, t]);
+
+  const availableMarketCount = useMemo(
+    () => marketCatalogItems.filter((item) => !item.isInstalled || item.hasUpdate).length,
+    [marketCatalogItems]
+  );
+
+  const filteredMarketItems = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return marketCatalogItems.filter((item) => {
+      if (marketFilter === "available" && item.isInstalled && !item.hasUpdate) return false;
+      if (selectedCategory !== "all" && item.category !== selectedCategory) return false;
+      if (!q) return true;
+      return `${item.pluginId} ${item.name} ${item.description} ${item.publisher}`.toLowerCase().includes(q);
+    });
+  }, [marketCatalogItems, marketFilter, selectedCategory, searchQuery]);
+
+  const filteredUpdatablePlugins = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return updatablePlugins.filter((item) => {
+      if (selectedCategory !== "all" && item.category !== selectedCategory) return false;
+      if (!q) return true;
+      return `${item.pluginId} ${item.name} ${item.description}`.toLowerCase().includes(q);
+    });
+  }, [updatablePlugins, selectedCategory, searchQuery]);
 
   const executeVerifiedCloudReleaseInstall = async (
     rel: import("../api/remote").CloudPluginReleaseInfo,
@@ -1149,13 +1379,6 @@ export function PluginCenterView({
     }
   };
 
-  const customInstalledPlugins = useMemo(() => {
-    if (isStore) return [];
-    return Object.entries(snapshot.plugins).filter(
-      ([id, st]) => !isOfficialPluginId(id) && Boolean(st?.installed)
-    );
-  }, [isStore, snapshot.plugins]);
-
   const pageTitle = isStore ? t("plugins.navTitleStore") : t("plugins.navTitle");
   const pageSubtitle = isStore ? t("plugins.subtitleStore") : t("plugins.subtitleWebsite");
   const effectiveBack = onBackMobile ?? onBack;
@@ -1191,7 +1414,7 @@ export function PluginCenterView({
             <Badge variant="secondary" className="font-normal">
               {t("plugins.enabledCountBadge", {
                 enabled: enabledCount,
-                total: visibleCatalog.length,
+                total: totalInstalledCount,
               })}
             </Badge>
           </div>
@@ -1331,6 +1554,45 @@ export function PluginCenterView({
         </Card>
       )}
 
+      {!isStore && (
+        <nav className="ku-plugins-tabs" role="tablist" aria-label={pageTitle}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "installed"}
+            className={`ku-plugins-tab-btn${activeTab === "installed" ? " is-active" : ""}`}
+            onClick={() => setActiveTab("installed")}
+          >
+            <span>{t("plugins.tabInstalled")}</span>
+            <span className="ku-plugins-tab-count">{totalInstalledCount}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "market"}
+            className={`ku-plugins-tab-btn${activeTab === "market" ? " is-active" : ""}`}
+            onClick={() => setActiveTab("market")}
+          >
+            <span>{t("plugins.tabMarket")}</span>
+            <span className="ku-plugins-tab-count">{availableMarketCount}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "updates"}
+            className={`ku-plugins-tab-btn${activeTab === "updates" ? " is-active" : ""}`}
+            onClick={() => setActiveTab("updates")}
+          >
+            <span>{t("plugins.tabUpdates")}</span>
+            <span
+              className={`ku-plugins-tab-count${updatablePlugins.length > 0 ? " is-accent" : ""}`}
+            >
+              {updatablePlugins.length}
+            </span>
+          </button>
+        </nav>
+      )}
+
       <div className="ku-plugins-toolbar">
         <div className="ku-plugins-search">
           <Search
@@ -1361,239 +1623,435 @@ export function PluginCenterView({
         </div>
       </div>
 
-      {filteredPlugins.length === 0 ? (
-        <Card className="ku-plugins-empty">
-          {t("plugins.emptySearchResult")}
-        </Card>
-      ) : (
-        <div className="ku-plugins-grid">
-          {filteredPlugins.map((plugin) => {
-            const st = snapshot.plugins[plugin.id];
-            const isBundled = pluginRegistry.isPluginBundled(plugin.id);
-            const isInstalled = isBundled || Boolean(st?.installed);
-            const isEnabled = Boolean(st && isInstalled && st.enabled && !st.quarantined);
-            const isQuarantined = Boolean(st?.quarantined);
-            const cloudMeta = !isStore ? cloudMetaById.get(plugin.id) : undefined;
-            const hasCloudUpdate =
-              !isStore &&
-              !isWebRuntime &&
-              isInstalled &&
-              Boolean(cloudMeta?.latestVersion) &&
-              compareSemver3(cloudMeta?.latestVersion, st?.version ?? plugin.version) > 0;
-            const canOpenWorkspace =
-              isEnabled &&
-              (plugin.id === "kuku.screen-wall" ||
-                plugin.id === "kuku.file-tools" ||
-                plugin.id === "kuku.folder-mapping" ||
-                plugin.id === "kuku.app-launcher" ||
-                plugin.id === "kuku.terminal") &&
-              Boolean(onOpenPluginWorkspace);
-
-            return (
-              <Card
-                key={plugin.id}
-                data-plugin-card={plugin.id}
-                className="ku-plugins-card"
+      {(isStore || activeTab === "installed") && (
+        totalInstalledCount === 0 ? (
+          <Card className="ku-plugins-empty flex flex-col items-center gap-3">
+            <div className="text-sm font-medium text-foreground">
+              {t("plugins.installedEmptyTitle")}
+            </div>
+            <p className="max-w-md text-xs text-muted-foreground">
+              {t("plugins.installedEmptyDesc")}
+            </p>
+            {!isStore && (
+              <Button
+                type="button"
+                size="sm"
+                className="gap-1.5"
+                onClick={() => setActiveTab("market")}
               >
-                <div className="ku-plugins-card-head">
-                  <div className="ku-plugins-card-info">
-                    <div className="ku-plugins-card-meta">
-                      <h3 className="ku-plugins-card-title">{t(plugin.titleKey)}</h3>
-                      <Badge variant="outline" className="font-normal">
-                        v{plugin.version}
-                      </Badge>
-                      <Badge variant="secondary" className="font-normal">
-                        <ShieldCheck />
-                        {t("plugins.officialBadge")}
-                      </Badge>
-                      {isBundled && (
-                        <Badge variant="outline" className="font-normal">
-                          {t("plugins.bundledBadge")}
-                        </Badge>
-                      )}
-                      {plugin.topology === "dual_peer" && (
-                        <Badge variant="outline" className="font-normal">
-                          <Layers />
-                          {t("plugins.dualPeerBadge")}
-                        </Badge>
-                      )}
-                      {!isStore && (() => {
-                        const meta = cloudMetaById.get(plugin.id);
-                        if (!meta) return null;
-                        const dl = meta.installCount ?? 0;
-                        const rc = meta.ratingCount ?? 0;
-                        const avg = meta.ratingAvgX100 ?? 0;
-                        return (
-                          <>
-                            {dl > 0 && (
-                              <Badge variant="outline" className="gap-1 font-normal">
-                                <Download className="size-3" />
-                                {t("plugins.downloadsBadge", { count: dl })}
-                              </Badge>
-                            )}
-                            {rc > 0 && (
-                              <Badge variant="outline" className="gap-1 font-normal">
-                                <Star className="size-3 fill-amber-400 text-amber-500" />
-                                {(avg / 100).toFixed(1)} ({rc})
-                              </Badge>
-                            )}
-                          </>
-                        );
-                      })()}
-                    </div>
-                    <p className="ku-plugins-card-desc">
-                      {t(plugin.descKey)}
-                    </p>
-                  </div>
+                <Puzzle className="size-3.5" />
+                {t("plugins.goToMarketBtn")}
+              </Button>
+            )}
+          </Card>
+        ) : filteredPlugins.length === 0 && filteredCustomInstalledPlugins.length === 0 ? (
+          <Card className="ku-plugins-empty">
+            {t("plugins.emptySearchResult")}
+          </Card>
+        ) : (
+          <div className="ku-plugins-grid">
+            {filteredPlugins.map((plugin) => {
+              const st = snapshot.plugins[plugin.id];
+              const isBundled = pluginRegistry.isPluginBundled(plugin.id);
+              const isInstalled = isBundled || Boolean(st?.installed);
+              const isEnabled = Boolean(st && isInstalled && st.enabled && !st.quarantined);
+              const isQuarantined = Boolean(st?.quarantined);
+              const cloudMeta = !isStore ? cloudMetaById.get(plugin.id) : undefined;
+              const hasCloudUpdate =
+                !isStore &&
+                !isWebRuntime &&
+                isInstalled &&
+                Boolean(cloudMeta?.latestVersion) &&
+                compareSemver3(cloudMeta?.latestVersion, st?.version ?? plugin.version) > 0;
+              const canOpenWorkspace =
+                isEnabled &&
+                (plugin.id === "kuku.screen-wall" ||
+                  plugin.id === "kuku.file-tools" ||
+                  plugin.id === "kuku.folder-mapping" ||
+                  plugin.id === "kuku.app-launcher" ||
+                  plugin.id === "kuku.terminal") &&
+                Boolean(onOpenPluginWorkspace);
 
-                  {!isQuarantined && (
-                    !isBundled && !isInstalled ? (
-                      <Button
-                        type="button"
-                        size="sm"
-                        className="h-8 shrink-0 gap-1.5 text-xs"
-                        disabled={installingCloudId === plugin.id}
-                        onClick={() => {
-                          void handleInstallOfficialPlugin(plugin);
-                        }}
-                      >
-                        <Download className="size-3.5" />
-                        {installingCloudId === plugin.id
-                          ? t("plugins.downloadingBtn")
-                          : t("plugins.downloadInstallBtn")}
-                      </Button>
-                    ) : (
+              return (
+                <Card
+                  key={plugin.id}
+                  data-plugin-card={plugin.id}
+                  className="ku-plugins-card"
+                >
+                  <div className="ku-plugins-card-head">
+                    <div className="ku-plugins-card-info">
+                      <div className="ku-plugins-card-meta">
+                        <h3 className="ku-plugins-card-title">{t(plugin.titleKey)}</h3>
+                        <Badge variant="outline" className="font-normal">
+                          v{st?.version ?? plugin.version}
+                        </Badge>
+                        <Badge variant="secondary" className="font-normal">
+                          <ShieldCheck />
+                          {t("plugins.officialBadge")}
+                        </Badge>
+                        {isBundled && (
+                          <Badge variant="outline" className="font-normal">
+                            {t("plugins.bundledBadge")}
+                          </Badge>
+                        )}
+                        {plugin.topology === "dual_peer" && (
+                          <Badge variant="outline" className="font-normal">
+                            <Layers />
+                            {t("plugins.dualPeerBadge")}
+                          </Badge>
+                        )}
+                        {!isStore && (() => {
+                          const meta = cloudMetaById.get(plugin.id);
+                          if (!meta) return null;
+                          const dl = meta.installCount ?? 0;
+                          const rc = meta.ratingCount ?? 0;
+                          const avg = meta.ratingAvgX100 ?? 0;
+                          return (
+                            <>
+                              {dl > 0 && (
+                                <Badge variant="outline" className="gap-1 font-normal">
+                                  <Download className="size-3" />
+                                  {t("plugins.downloadsBadge", { count: dl })}
+                                </Badge>
+                              )}
+                              {rc > 0 && (
+                                <Badge variant="outline" className="gap-1 font-normal">
+                                  <Star className="size-3 fill-amber-400 text-amber-500" />
+                                  {(avg / 100).toFixed(1)} ({rc})
+                                </Badge>
+                              )}
+                            </>
+                          );
+                        })()}
+                      </div>
+                      <p className="ku-plugins-card-desc">
+                        {t(plugin.descKey)}
+                      </p>
+                    </div>
+
+                    {!isQuarantined && (
                       <Switch
                         checked={isEnabled}
                         aria-label={t(plugin.titleKey)}
                         onCheckedChange={(checked) => handleTogglePlugin(plugin, checked)}
                       />
-                    )
-                  )}
-                </div>
+                    )}
+                  </div>
 
-                {isQuarantined && (
-                  <div className="ku-plugins-quarantine">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 font-semibold text-destructive">
-                        <ShieldAlert className="size-3.5" />
-                        <span>{t("plugins.quarantinedTitle")}</span>
+                  {isQuarantined && (
+                    <div className="ku-plugins-quarantine">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 font-semibold text-destructive">
+                          <ShieldAlert className="size-3.5" />
+                          <span>{t("plugins.quarantinedTitle")}</span>
+                        </div>
+                        {st?.lastError && (
+                          <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                            {st.lastError}
+                          </p>
+                        )}
                       </div>
-                      {st?.lastError && (
-                        <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
-                          {st.lastError}
-                        </p>
-                      )}
-                    </div>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      className="h-7 shrink-0 gap-1 text-[11px]"
-                      onClick={() => {
-                        pluginRegistry.clearPluginQuarantine(plugin.id);
-                        onShowToast?.(
-                          t("plugins.quarantineClearedToast", { name: t(plugin.titleKey) })
-                        );
-                      }}
-                    >
-                      <RotateCcw className="size-3" />
-                      {t("plugins.resetQuarantineBtn")}
-                    </Button>
-                  </div>
-                )}
-
-                <div className="ku-plugins-card-foot">
-                  <div className="ku-plugins-card-status">
-                    <CheckCircle2
-                      className={`size-3.5 ${isEnabled ? "text-emerald-500" : "text-muted-foreground/50"}`}
-                    />
-                    <span>
-                      {isQuarantined
-                        ? t("plugins.statusQuarantined")
-                        : isEnabled
-                          ? t("plugins.statusEnabled")
-                          : isInstalled
-                            ? t("plugins.statusDisabled")
-                            : isStore
-                              ? t("plugins.statusDisabled")
-                              : t("plugins.statusNotEnabled")}
-                    </span>
-                  </div>
-
-                  <div className="ku-plugins-card-actions">
-                    {canOpenWorkspace && (
                       <Button
                         type="button"
-                        variant="ghost"
                         size="sm"
-                        className="h-7 gap-1 px-2 text-xs"
-                        onClick={() => onOpenPluginWorkspace?.(plugin.id)}
-                      >
-                        {t("plugins.openBtn")}
-                        <ChevronRight className="size-3.5" />
-                      </Button>
-                    )}
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      className="h-7 gap-1 px-2 text-xs text-muted-foreground"
-                      onClick={() => {
-                        const offDoc = OFFICIAL_PLUGIN_DOCS[plugin.id];
-                        const cloudI18n = cloudMetaById.get(plugin.id)?.manifestI18nJson ?? {};
-                        const guide = (offDoc?.guide ?? cloudI18n.guide) as PluginGuideData | undefined;
-                        const changelog = (offDoc?.changelog ??
-                          (Array.isArray(cloudI18n.changelog) ? cloudI18n.changelog : [])) as PluginChangelogEntryData[];
-                        const supportedLocales =
-                          offDoc?.i18n?.supported_locales ??
-                          (Array.isArray(cloudI18n.supported_locales)
-                            ? (cloudI18n.supported_locales as string[])
-                            : ["en"]);
-                        setDocsTab("guide");
-                        setDocsTarget({
-                          pluginId: plugin.id,
-                          name: t(plugin.titleKey),
-                          version: plugin.version,
-                          supportedLocales,
-                          guide,
-                          changelog,
-                        });
-                      }}
-                    >
-                      <BookOpen className="size-3" />
-                      {t("plugins.docsBtn")}
-                    </Button>
-                    {isEnabled && (
-                      <Button
-                        type="button"
                         variant="outline"
-                        size="sm"
-                        className="h-7 gap-1 px-2 text-xs"
-                        onClick={() => setConfigPluginId(plugin.id)}
+                        className="h-7 shrink-0 gap-1 text-[11px]"
+                        onClick={() => {
+                          pluginRegistry.clearPluginQuarantine(plugin.id);
+                          onShowToast?.(
+                            t("plugins.quarantineClearedToast", { name: t(plugin.titleKey) })
+                          );
+                        }}
                       >
-                        <Settings2 className="size-3" />
-                        {t("plugins.configureBtn")}
+                        <RotateCcw className="size-3" />
+                        {t("plugins.resetQuarantineBtn")}
                       </Button>
-                    )}
-                    {!isStore && effectiveCloudBase && (
-                      <>
+                    </div>
+                  )}
+
+                  <div className="ku-plugins-card-foot">
+                    <div className="ku-plugins-card-status">
+                      <CheckCircle2
+                        className={`size-3.5 ${isEnabled ? "text-emerald-500" : "text-muted-foreground/50"}`}
+                      />
+                      <span>
+                        {isQuarantined
+                          ? t("plugins.statusQuarantined")
+                          : isEnabled
+                            ? t("plugins.statusEnabled")
+                            : t("plugins.statusDisabled")}
+                      </span>
+                    </div>
+
+                    <div className="ku-plugins-card-actions">
+                      {canOpenWorkspace && (
                         <Button
                           type="button"
                           variant="ghost"
                           size="sm"
-                          className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                          className="h-7 gap-1 px-2 text-xs"
+                          onClick={() => onOpenPluginWorkspace?.(plugin.id)}
+                        >
+                          {t("plugins.openBtn")}
+                          <ChevronRight className="size-3.5" />
+                        </Button>
+                      )}
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                        onClick={() => {
+                          const offDoc = OFFICIAL_PLUGIN_DOCS[plugin.id];
+                          const cloudI18n = cloudMetaById.get(plugin.id)?.manifestI18nJson ?? {};
+                          const guide = (offDoc?.guide ?? cloudI18n.guide) as PluginGuideData | undefined;
+                          const changelog = (offDoc?.changelog ??
+                            (Array.isArray(cloudI18n.changelog) ? cloudI18n.changelog : [])) as PluginChangelogEntryData[];
+                          const supportedLocales =
+                            offDoc?.i18n?.supported_locales ??
+                            (Array.isArray(cloudI18n.supported_locales)
+                              ? (cloudI18n.supported_locales as string[])
+                              : ["en"]);
+                          setDocsTab("guide");
+                          setDocsTarget({
+                            pluginId: plugin.id,
+                            name: t(plugin.titleKey),
+                            version: st?.version ?? plugin.version,
+                            supportedLocales,
+                            guide,
+                            changelog,
+                          });
+                        }}
+                      >
+                        <BookOpen className="size-3" />
+                        {t("plugins.docsBtn")}
+                      </Button>
+                      {isEnabled && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-7 gap-1 px-2 text-xs"
+                          onClick={() => setConfigPluginId(plugin.id)}
+                        >
+                          <Settings2 className="size-3" />
+                          {t("plugins.configureBtn")}
+                        </Button>
+                      )}
+                      {!isStore && effectiveCloudBase && (
+                        <>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                            onClick={() => {
+                              void handleOpenReviews({
+                                pluginId: plugin.id,
+                                name: t(plugin.titleKey),
+                                version: st?.version ?? plugin.version,
+                              });
+                            }}
+                          >
+                            <Star className="size-3" />
+                            {t("plugins.reviewsBtn")}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                            onClick={() => {
+                              setFeedbackTarget({
+                                pluginId: plugin.id,
+                                name: t(plugin.titleKey),
+                                publisher: "kuku-official",
+                                version: st?.version ?? plugin.version,
+                              });
+                              setFeedbackCategory("bug");
+                              setFeedbackTitle("");
+                              setFeedbackContent("");
+                            }}
+                          >
+                            <MessageSquare className="size-3" />
+                            {t("plugins.feedbackBtn")}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                            onClick={() => {
+                              setReportPluginId(plugin.id);
+                              setReportReason("security");
+                              setReportDetail("");
+                            }}
+                          >
+                            <Flag className="size-3" />
+                            {t("plugins.reportBtn")}
+                          </Button>
+                        </>
+                      )}
+                      {hasCloudUpdate && cloudMeta?.latestVersion && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-7 gap-1 px-2 text-xs"
+                          disabled={installingCloudId === plugin.id}
                           onClick={() => {
-                            void handleOpenReviews({
-                              pluginId: plugin.id,
+                            void handleInstallOfficialPlugin(plugin);
+                          }}
+                        >
+                          <Download className="size-3" />
+                          {t("plugins.updateToVersionBtn", { version: cloudMeta.latestVersion })}
+                        </Button>
+                      )}
+                      {!isStore && !isBundled && isInstalled && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-destructive"
+                          onClick={() => {
+                            setPurgeOnUninstall(false);
+                            setUninstallTarget({
+                              id: plugin.id,
                               name: t(plugin.titleKey),
-                              version: plugin.version,
                             });
                           }}
                         >
-                          <Star className="size-3" />
-                          {t("plugins.reviewsBtn")}
+                          <Trash2 className="size-3" />
+                          {t("plugins.removeBtn")}
                         </Button>
+                      )}
+                    </div>
+                  </div>
+                </Card>
+              );
+            })}
+
+            {!isStore && filteredCustomInstalledPlugins.map(([id, st]) => {
+              const isEnabled = Boolean(st.enabled && !st.quarantined);
+              const cm = snapshot.customManifests?.[id];
+              const activeLocale = currentLocale ?? sandboxHostContext?.locale;
+              const displayTitle = resolvePluginLocalizedText(cm?.displayName, activeLocale, id, 48);
+              const displayDesc = resolvePluginLocalizedText(
+                cm?.description,
+                activeLocale,
+                t("plugins.noDescriptionFallback"),
+                240
+              );
+              const perms = cm?.permissions?.length
+                ? cm.permissions
+                : ["storage.local", "ui.settings"];
+              const entryPath =
+                cm?.slots?.find((s) => typeof s.entry === "string" && s.entry.trim())?.entry ||
+                "ui/index.html";
+              return (
+                <Card key={id} data-plugin-card={id} className="ku-plugins-card">
+                  <div className="ku-plugins-card-head">
+                    <div className="ku-plugins-card-info">
+                      <div className="ku-plugins-card-meta">
+                        <h3 className="ku-plugins-card-title">{displayTitle}</h3>
+                        <Badge variant="outline" className="font-normal">
+                          v{st.version}
+                        </Badge>
+                        <Badge variant="secondary" className="font-normal">
+                          {t("plugins.communityBadge", {
+                            author: cm?.publisher || "community",
+                          })}
+                        </Badge>
+                        <Badge variant="outline" className="font-normal">
+                          {t("plugins.permissionsCountBadge", { count: perms.length })}
+                        </Badge>
+                      </div>
+                      <p className="ku-plugins-card-desc">{displayDesc}</p>
+                    </div>
+                    {!st.quarantined && (
+                      <Switch
+                        checked={isEnabled}
+                        onCheckedChange={(checked) => {
+                          if (checked) pluginRegistry.enablePlugin(id);
+                          else pluginRegistry.disablePlugin(id);
+                        }}
+                      />
+                    )}
+                  </div>
+                  {st.quarantined && (
+                    <div className="ku-plugins-quarantine">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 font-semibold text-destructive">
+                          <ShieldAlert className="size-3.5" />
+                          <span>{t("plugins.quarantinedTitle")}</span>
+                        </div>
+                        {st.lastError && (
+                          <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                            {st.lastError}
+                          </p>
+                        )}
+                      </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 shrink-0 gap-1 text-[11px]"
+                        onClick={() => pluginRegistry.clearPluginQuarantine(id)}
+                      >
+                        <RotateCcw className="size-3" />
+                        {t("plugins.resetQuarantineBtn")}
+                      </Button>
+                    </div>
+                  )}
+                  <div className="ku-plugins-card-foot">
+                    <div className="ku-plugins-card-status">
+                      <CheckCircle2
+                        className={`size-3.5 ${isEnabled ? "text-emerald-500" : "text-muted-foreground/50"}`}
+                      />
+                      <span>{isEnabled ? t("plugins.statusEnabled") : t("plugins.statusDisabled")}</span>
+                      {cm?.repositoryUrl && (
+                        <a
+                          href={cm.repositoryUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="ml-2 inline-flex items-center gap-1 text-xs text-primary hover:underline"
+                        >
+                          <ExternalLink className="size-3" />
+                          <span>{t("plugins.feedbackRepoLink")}</span>
+                        </a>
+                      )}
+                    </div>
+                    <div className="ku-plugins-card-actions">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                        onClick={() => {
+                          const cloudI18n = cloudMetaById.get(id)?.manifestI18nJson ?? {};
+                          const guide = (cm?.guide ?? cloudI18n.guide) as PluginGuideData | undefined;
+                          const changelog = (cm?.changelog ??
+                            (Array.isArray(cloudI18n.changelog) ? cloudI18n.changelog : [])) as PluginChangelogEntryData[];
+                          const supportedLocales =
+                            cm?.i18n?.supported_locales ??
+                            (Array.isArray(cloudI18n.supported_locales)
+                              ? (cloudI18n.supported_locales as string[])
+                              : ["en"]);
+                          setDocsTab("guide");
+                          setDocsTarget({
+                            pluginId: id,
+                            name: displayTitle,
+                            version: st.version,
+                            supportedLocales,
+                            guide,
+                            changelog,
+                          });
+                        }}
+                      >
+                        <BookOpen className="size-3" />
+                        {t("plugins.docsBtn")}
+                      </Button>
+                      {effectiveCloudBase && (
                         <Button
                           type="button"
                           variant="ghost"
@@ -1601,10 +2059,11 @@ export function PluginCenterView({
                           className="h-7 gap-1 px-2 text-xs text-muted-foreground"
                           onClick={() => {
                             setFeedbackTarget({
-                              pluginId: plugin.id,
-                              name: t(plugin.titleKey),
-                              publisher: "kuku-official",
-                              version: plugin.version,
+                              pluginId: id,
+                              name: displayTitle,
+                              publisher: cm?.publisher || "community",
+                              version: st.version,
+                              repoUrl: cm?.repositoryUrl,
                             });
                             setFeedbackCategory("bug");
                             setFeedbackTitle("");
@@ -1614,38 +2073,62 @@ export function PluginCenterView({
                           <MessageSquare className="size-3" />
                           {t("plugins.feedbackBtn")}
                         </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 gap-1 px-2 text-xs text-muted-foreground"
-                          onClick={() => {
-                            setReportPluginId(plugin.id);
-                            setReportReason("security");
-                            setReportDetail("");
-                          }}
-                        >
-                          <Flag className="size-3" />
-                          {t("plugins.reportBtn")}
-                        </Button>
-                      </>
-                    )}
-                    {hasCloudUpdate && cloudMeta?.latestVersion && (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="h-7 gap-1 px-2 text-xs"
-                        disabled={installingCloudId === plugin.id}
-                        onClick={() => {
-                          void handleInstallOfficialPlugin(plugin);
-                        }}
-                      >
-                        <Download className="size-3" />
-                        {t("plugins.updateToVersionBtn", { version: cloudMeta.latestVersion })}
-                      </Button>
-                    )}
-                    {!isStore && !isBundled && isInstalled && (
+                      )}
+                      {isEnabled && (
+                        <>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-7 gap-1 px-2 text-xs"
+                            onClick={() => setSandboxPluginId(id)}
+                          >
+                            <Play className="size-3" />
+                            {t("plugins.openSandboxBtn")}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 gap-1 px-2 text-xs"
+                            onClick={() => {
+                              openPluginFloatingPanel({
+                                pluginId: id,
+                                title: displayTitle,
+                                entryPath,
+                                permissions: perms,
+                              });
+                              onShowToast?.(t("plugins.openFloatingBtn"));
+                            }}
+                          >
+                            {t("plugins.openFloatingBtn")}
+                          </Button>
+                        </>
+                      )}
+                      {!isWebRuntime && (() => {
+                        const cloudMeta = cloudMetaById.get(id);
+                        if (
+                          !cloudMeta?.latestVersion ||
+                          compareSemver3(cloudMeta.latestVersion, st.version) <= 0
+                        ) {
+                          return null;
+                        }
+                        return (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            className="h-7 gap-1 px-2 text-xs"
+                            disabled={installingCloudId === id}
+                            onClick={() => {
+                              void handleInstallCloudPlugin(id);
+                            }}
+                          >
+                            <Download className="size-3" />
+                            {t("plugins.updateToVersionBtn", { version: cloudMeta.latestVersion })}
+                          </Button>
+                        );
+                      })()}
                       <Button
                         type="button"
                         variant="ghost"
@@ -1653,22 +2136,396 @@ export function PluginCenterView({
                         className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-destructive"
                         onClick={() => {
                           setPurgeOnUninstall(false);
-                          setUninstallTarget({
-                            id: plugin.id,
-                            name: t(plugin.titleKey),
-                          });
+                          setUninstallTarget({ id, name: displayTitle });
                         }}
                       >
                         <Trash2 className="size-3" />
                         {t("plugins.removeBtn")}
                       </Button>
-                    )}
+                    </div>
                   </div>
-                </div>
-              </Card>
-            );
-          })}
-        </div>
+                </Card>
+              );
+            })}
+          </div>
+        )
+      )}
+
+      {!isStore && activeTab === "market" && (
+        <section className="flex flex-col gap-3">
+          <div className="ku-plugins-market-bar">
+            <div className="ku-plugins-market-filters">
+              <Button
+                type="button"
+                size="sm"
+                variant={marketFilter === "available" ? "secondary" : "ghost"}
+                className="h-7 text-xs"
+                onClick={() => setMarketFilter("available")}
+              >
+                {t("plugins.marketFilterAvailable")} ({availableMarketCount})
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={marketFilter === "all" ? "secondary" : "ghost"}
+                className="h-7 text-xs"
+                onClick={() => setMarketFilter("all")}
+              >
+                {t("plugins.marketFilterAll")} ({marketCatalogItems.length})
+              </Button>
+            </div>
+          </div>
+
+          {filteredMarketItems.length === 0 ? (
+            <Card className="ku-plugins-empty flex flex-col items-center gap-3">
+              <p className="max-w-md text-xs text-muted-foreground">
+                {marketFilter === "available" && !searchQuery.trim() && selectedCategory === "all"
+                  ? t("plugins.marketAllInstalledEmpty")
+                  : t("plugins.emptySearchResult")}
+              </p>
+              {marketFilter === "available" && !searchQuery.trim() && selectedCategory === "all" && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setMarketFilter("all")}
+                >
+                  {t("plugins.marketFilterAll")}
+                </Button>
+              )}
+            </Card>
+          ) : (
+            <div className="ku-plugins-grid">
+              {filteredMarketItems.map((item) => (
+                <Card key={item.pluginId} data-market-card={item.pluginId} className="ku-plugins-card">
+                  <div className="ku-plugins-card-head">
+                    <div className="ku-plugins-card-info">
+                      <div className="ku-plugins-card-meta">
+                        <h3 className="ku-plugins-card-title">{item.name}</h3>
+                        <Badge variant="outline" className="font-normal">
+                          v{item.version}
+                        </Badge>
+                        <Badge variant="secondary" className="font-normal">
+                          {item.trustTier === "official" ? (
+                            <>
+                              <ShieldCheck />
+                              {t("plugins.officialBadge")}
+                            </>
+                          ) : (
+                            t("plugins.communityBadge", { author: item.publisher })
+                          )}
+                        </Badge>
+                        <Badge variant="outline" className="font-normal">
+                          {t(getCategoryLabelKey(item.category))}
+                        </Badge>
+                        {item.installCount > 0 && (
+                          <Badge variant="outline" className="gap-1 font-normal">
+                            <Download className="size-3" />
+                            {t("plugins.downloadsBadge", { count: item.installCount })}
+                          </Badge>
+                        )}
+                        {item.uniqueDownloaderCount > 0 && (
+                          <Badge variant="outline" className="font-normal">
+                            {t("plugins.uniqueUsersBadge", { count: item.uniqueDownloaderCount })}
+                          </Badge>
+                        )}
+                        {item.ratingCount > 0 && (
+                          <Badge variant="outline" className="gap-1 font-normal">
+                            <Star className="size-3 fill-amber-400 text-amber-500" />
+                            {(item.ratingAvgX100 / 100).toFixed(1)} ({item.ratingCount})
+                          </Badge>
+                        )}
+                      </div>
+                      <p className="ku-plugins-card-desc">{item.description}</p>
+                    </div>
+
+                    <div className="shrink-0">
+                      {!item.isInstalled ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="h-8 gap-1.5 text-xs"
+                          disabled={installingCloudId === item.pluginId}
+                          onClick={() => {
+                            if (item.officialDesc) {
+                              void handleInstallOfficialPlugin(item.officialDesc);
+                            } else {
+                              void handleInstallCloudPlugin(item.pluginId);
+                            }
+                          }}
+                        >
+                          <Download className="size-3.5" />
+                          {installingCloudId === item.pluginId
+                            ? t("plugins.downloadingBtn")
+                            : t("plugins.downloadInstallBtn")}
+                        </Button>
+                      ) : item.hasUpdate ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          className="h-8 gap-1.5 text-xs"
+                          disabled={installingCloudId === item.pluginId}
+                          onClick={() => {
+                            if (item.officialDesc) {
+                              void handleInstallOfficialPlugin(item.officialDesc);
+                            } else {
+                              void handleInstallCloudPlugin(item.pluginId);
+                            }
+                          }}
+                        >
+                          <Download className="size-3.5" />
+                          {installingCloudId === item.pluginId
+                            ? t("plugins.cloudInstallingBtn")
+                            : t("plugins.updateToVersionBtn", { version: item.version })}
+                        </Button>
+                      ) : (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-8 gap-1.5 text-xs"
+                          onClick={() => {
+                            setActiveTab("installed");
+                            setSearchQuery(item.name);
+                          }}
+                        >
+                          <CheckCircle2 className="size-3.5 text-emerald-500" />
+                          {t("plugins.marketManageBtn")}
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="ku-plugins-card-foot">
+                    <div className="ku-plugins-card-status">
+                      {item.repoUrl && (
+                        <a
+                          href={item.repoUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
+                        >
+                          <ExternalLink className="size-3" />
+                          <span>{t("plugins.feedbackRepoLink")}</span>
+                        </a>
+                      )}
+                    </div>
+                    <div className="ku-plugins-card-actions">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                        onClick={() => {
+                          const offDoc = isOfficialPluginId(item.pluginId)
+                            ? OFFICIAL_PLUGIN_DOCS[item.pluginId]
+                            : undefined;
+                          const guide = (item.rawI18n.guide ?? offDoc?.guide) as PluginGuideData | undefined;
+                          const changelog = (Array.isArray(item.rawI18n.changelog)
+                            ? item.rawI18n.changelog
+                            : offDoc?.changelog ?? []) as PluginChangelogEntryData[];
+                          const supportedLocales = Array.isArray(item.rawI18n.supported_locales)
+                            ? (item.rawI18n.supported_locales as string[])
+                            : offDoc?.i18n?.supported_locales ?? ["en"];
+                          setDocsTab("guide");
+                          setDocsTarget({
+                            pluginId: item.pluginId,
+                            name: item.name,
+                            version: item.version,
+                            supportedLocales,
+                            guide,
+                            changelog,
+                          });
+                        }}
+                      >
+                        <BookOpen className="size-3" />
+                        {t("plugins.docsBtn")}
+                      </Button>
+                      {effectiveCloudBase && (
+                        <>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                            onClick={() => {
+                              void handleOpenReviews({
+                                pluginId: item.pluginId,
+                                name: item.name,
+                                version: item.version,
+                              });
+                            }}
+                          >
+                            <Star className="size-3" />
+                            {t("plugins.reviewsBtn")}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                            onClick={() => {
+                              setFeedbackTarget({
+                                pluginId: item.pluginId,
+                                name: item.name,
+                                publisher: item.publisher,
+                                version: item.version,
+                                repoUrl: item.repoUrl,
+                              });
+                              setFeedbackCategory("bug");
+                              setFeedbackTitle("");
+                              setFeedbackContent("");
+                            }}
+                          >
+                            <MessageSquare className="size-3" />
+                            {t("plugins.feedbackBtn")}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                            onClick={() => {
+                              setReportPluginId(item.pluginId);
+                              setReportReason("security");
+                              setReportDetail("");
+                            }}
+                          >
+                            <Flag className="size-3" />
+                            {t("plugins.reportBtn")}
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </Card>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {!isStore && activeTab === "updates" && (
+        <section className="flex flex-col gap-3">
+          {filteredUpdatablePlugins.length === 0 ? (
+            <Card className="ku-plugins-empty flex flex-col items-center gap-3">
+              <p className="max-w-md text-xs text-muted-foreground">
+                {searchQuery.trim() || selectedCategory !== "all"
+                  ? t("plugins.emptySearchResult")
+                  : t("plugins.updatesEmptyDesc")}
+              </p>
+              {effectiveCloudBase && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="gap-1.5"
+                  disabled={syncBusy}
+                  onClick={() => {
+                    void handleSyncCloudMarket();
+                  }}
+                >
+                  <RefreshCw className={`size-3.5 ${syncBusy ? "animate-spin" : ""}`} />
+                  {t("plugins.checkUpdatesBtn")}
+                </Button>
+              )}
+            </Card>
+          ) : (
+            <div className="ku-plugins-grid">
+              {filteredUpdatablePlugins.map((upd) => (
+                <Card key={upd.pluginId} data-update-card={upd.pluginId} className="ku-plugins-card">
+                  <div className="ku-plugins-card-head">
+                    <div className="ku-plugins-card-info">
+                      <div className="ku-plugins-card-meta">
+                        <h3 className="ku-plugins-card-title">{upd.name}</h3>
+                        <Badge variant="outline" className="font-normal">
+                          {t("plugins.versionUpgradeLabel", {
+                            from: upd.fromVersion,
+                            to: upd.version,
+                          })}
+                        </Badge>
+                        <Badge variant="secondary" className="font-normal">
+                          {upd.isOfficial ? (
+                            <>
+                              <ShieldCheck />
+                              {t("plugins.officialBadge")}
+                            </>
+                          ) : (
+                            t("plugins.communityBadge", {
+                              author: snapshot.customManifests?.[upd.pluginId]?.publisher || "community",
+                            })
+                          )}
+                        </Badge>
+                      </div>
+                      <p className="ku-plugins-card-desc">{upd.description}</p>
+                    </div>
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="h-8 shrink-0 gap-1.5 text-xs"
+                      disabled={installingCloudId === upd.pluginId}
+                      onClick={() => {
+                        const offDesc = getOfficialPluginDescriptor(upd.pluginId);
+                        if (offDesc) {
+                          void handleInstallOfficialPlugin(offDesc);
+                        } else {
+                          void handleInstallCloudPlugin(upd.pluginId);
+                        }
+                      }}
+                    >
+                      <Download className="size-3.5" />
+                      {installingCloudId === upd.pluginId
+                        ? t("plugins.cloudInstallingBtn")
+                        : t("plugins.updateToVersionBtn", { version: upd.version })}
+                    </Button>
+                  </div>
+                  <div className="ku-plugins-card-foot">
+                    <div className="ku-plugins-card-status">
+                      <span>{t(getCategoryLabelKey(upd.category))}</span>
+                    </div>
+                    <div className="ku-plugins-card-actions">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                        onClick={() => {
+                          const offDoc = isOfficialPluginId(upd.pluginId)
+                            ? OFFICIAL_PLUGIN_DOCS[upd.pluginId]
+                            : undefined;
+                          const cloudI18n = cloudMetaById.get(upd.pluginId)?.manifestI18nJson ?? {};
+                          const cm = snapshot.customManifests?.[upd.pluginId];
+                          const guide = (offDoc?.guide ?? cm?.guide ?? cloudI18n.guide) as PluginGuideData | undefined;
+                          const changelog = (offDoc?.changelog ??
+                            cm?.changelog ??
+                            (Array.isArray(cloudI18n.changelog) ? cloudI18n.changelog : [])) as PluginChangelogEntryData[];
+                          const supportedLocales =
+                            offDoc?.i18n?.supported_locales ??
+                            cm?.i18n?.supported_locales ??
+                            (Array.isArray(cloudI18n.supported_locales)
+                              ? (cloudI18n.supported_locales as string[])
+                              : ["en"]);
+                          setDocsTab("changelog");
+                          setDocsTarget({
+                            pluginId: upd.pluginId,
+                            name: upd.name,
+                            version: upd.version,
+                            supportedLocales,
+                            guide,
+                            changelog,
+                          });
+                        }}
+                      >
+                        <History className="size-3" />
+                        {t("plugins.changelogTab")}
+                      </Button>
+                    </div>
+                  </div>
+                </Card>
+              ))}
+            </div>
+          )}
+        </section>
       )}
 
       <Dialog
@@ -1931,409 +2788,6 @@ export function PluginCenterView({
             </DialogFooter>
           </DialogContent>
         </Dialog>
-      )}
-      {!isStore && cloudCatalogItems.length > 0 && (
-        <section className="flex flex-col gap-2.5 pt-2">
-          <h3 className="text-sm font-semibold">{t("plugins.cloudMarketTitle")}</h3>
-          <div className="ku-plugins-grid">
-            {cloudCatalogItems.map((item, idx) => {
-              const cid = String(item.pluginId ?? item.plugin_id ?? item.id ?? `cloud-${idx}`);
-              const i18nMeta = (item.manifestI18nJson ?? item.manifest_i18n_json ?? {}) as Record<
-                string,
-                Record<string, string> | undefined
-              >;
-              const activeLocale = currentLocale ?? sandboxHostContext?.locale;
-              const cname = resolvePluginLocalizedText(
-                i18nMeta.display_name,
-                activeLocale,
-                String(item.display_name_zh ?? item.display_name_en ?? item.name ?? cid),
-                48
-              );
-              const cdesc = resolvePluginLocalizedText(
-                i18nMeta.description,
-                activeLocale,
-                String(item.summary_zh ?? item.summary_en ?? item.description ?? ""),
-                240
-              );
-              const cver = String(item.latestVersion ?? item.latest_version ?? item.version ?? "1.0.0");
-              const cpub = String(item.publisher ?? "kuku-official");
-              const crepo =
-                typeof (item.repoUrl ?? item.repo_url) === "string" &&
-                String(item.repoUrl ?? item.repo_url).startsWith("https://")
-                  ? String(item.repoUrl ?? item.repo_url)
-                  : undefined;
-              const isOfficial = isOfficialPluginId(cid);
-              const isInst = Boolean(snapshot.plugins[cid]?.installed);
-              return (
-                <Card key={cid} className="ku-plugins-card">
-                  <div className="ku-plugins-card-head">
-                    <div className="ku-plugins-card-info">
-                      <div className="ku-plugins-card-meta">
-                        <h3 className="ku-plugins-card-title">{cname}</h3>
-                        <Badge variant="outline" className="font-normal">
-                          v{cver}
-                        </Badge>
-                        <Badge variant="secondary" className="font-normal">
-                          {isOfficial
-                            ? t("plugins.cloudBuiltInBadge")
-                            : isInst
-                              ? t("plugins.cloudInstalledBadge")
-                              : cpub}
-                        </Badge>
-                        {(() => {
-                          const dl = Number(item.installCount ?? item.install_count ?? 0);
-                          const uq = Number(item.uniqueDownloaderCount ?? item.unique_downloader_count ?? 0);
-                          const rc = Number(item.ratingCount ?? item.rating_count ?? 0);
-                          const avg = Number(item.ratingAvgX100 ?? item.rating_avg_x100 ?? 0);
-                          return (
-                            <>
-                              {dl > 0 && (
-                                <Badge variant="outline" className="gap-1 font-normal">
-                                  <Download className="size-3" />
-                                  {t("plugins.downloadsBadge", { count: dl })}
-                                </Badge>
-                              )}
-                              {uq > 0 && (
-                                <Badge variant="outline" className="font-normal">
-                                  {t("plugins.uniqueUsersBadge", { count: uq })}
-                                </Badge>
-                              )}
-                              {rc > 0 && (
-                                <Badge variant="outline" className="gap-1 font-normal">
-                                  <Star className="size-3 fill-amber-400 text-amber-500" />
-                                  {(avg / 100).toFixed(1)} ({rc})
-                                </Badge>
-                              )}
-                            </>
-                          );
-                        })()}
-                      </div>
-                      {cdesc && <p className="ku-plugins-card-desc">{cdesc}</p>}
-                    </div>
-                  </div>
-                  <div className="ku-plugins-card-foot">
-                    <div className="ku-plugins-card-status">
-                      {crepo && (
-                        <a
-                          href={crepo}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
-                        >
-                          <ExternalLink className="size-3" />
-                          <span>{t("plugins.feedbackRepoLink")}</span>
-                        </a>
-                      )}
-                    </div>
-                    <div className="ku-plugins-card-actions">
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        className="h-7 gap-1 px-2 text-xs text-muted-foreground"
-                        onClick={() => {
-                          const rawI18n = (item.manifestI18nJson ?? item.manifest_i18n_json ?? {}) as Record<string, unknown>;
-                          const offDoc = isOfficialPluginId(cid) ? OFFICIAL_PLUGIN_DOCS[cid] : undefined;
-                          const guide = (rawI18n.guide ?? offDoc?.guide) as PluginGuideData | undefined;
-                          const changelog = (Array.isArray(rawI18n.changelog)
-                            ? rawI18n.changelog
-                            : offDoc?.changelog ?? []) as PluginChangelogEntryData[];
-                          const supportedLocales = Array.isArray(rawI18n.supported_locales)
-                            ? (rawI18n.supported_locales as string[])
-                            : offDoc?.i18n?.supported_locales ?? ["en"];
-                          setDocsTab("guide");
-                          setDocsTarget({
-                            pluginId: cid,
-                            name: cname,
-                            version: cver,
-                            supportedLocales,
-                            guide,
-                            changelog,
-                          });
-                        }}
-                      >
-                        <BookOpen className="size-3" />
-                        {t("plugins.docsBtn")}
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        className="h-7 gap-1 px-2 text-xs text-muted-foreground"
-                        onClick={() => {
-                          void handleOpenReviews({
-                            pluginId: cid,
-                            name: cname,
-                            version: cver,
-                          });
-                        }}
-                      >
-                        <Star className="size-3" />
-                        {t("plugins.reviewsBtn")}
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        className="h-7 gap-1 px-2 text-xs text-muted-foreground"
-                        onClick={() => {
-                          setFeedbackTarget({
-                            pluginId: cid,
-                            name: cname,
-                            publisher: cpub,
-                            version: cver,
-                            repoUrl: crepo,
-                          });
-                          setFeedbackCategory("bug");
-                          setFeedbackTitle("");
-                          setFeedbackContent("");
-                        }}
-                      >
-                        <MessageSquare className="size-3" />
-                        {t("plugins.feedbackBtn")}
-                      </Button>
-                      {!isWebRuntime && !pluginRegistry.isPluginBundled(cid) && (() => {
-                        const curSt = snapshot.plugins[cid];
-                        const needsUpdate =
-                          Boolean(curSt?.installed) && compareSemver3(cver, curSt?.version) > 0;
-                        if (curSt?.installed && !needsUpdate) return null;
-                        return (
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            className="h-7 gap-1 px-2 text-xs"
-                            disabled={installingCloudId === cid}
-                            onClick={() => {
-                              void handleInstallCloudPlugin(cid);
-                            }}
-                          >
-                            <PackagePlus className="size-3" />
-                            {installingCloudId === cid
-                              ? t("plugins.cloudInstallingBtn")
-                              : needsUpdate
-                                ? t("plugins.updateToVersionBtn", { version: cver })
-                                : t("plugins.cloudInstallBtn")}
-                          </Button>
-                        );
-                      })()}
-                    </div>
-                  </div>
-                </Card>
-              );
-            })}
-          </div>
-        </section>
-      )}
-      {!isStore && customInstalledPlugins.length > 0 && (
-        <section className="flex flex-col gap-2.5 pt-2">
-          <h3 className="text-sm font-semibold">{t("plugins.customInstalledTitle")}</h3>
-          <div className="ku-plugins-grid">
-            {customInstalledPlugins.map(([id, st]) => {
-              const isEnabled = Boolean(st.enabled && !st.quarantined);
-              const cm = snapshot.customManifests?.[id];
-              const activeLocale = currentLocale ?? sandboxHostContext?.locale;
-              const displayTitle = resolvePluginLocalizedText(cm?.displayName, activeLocale, id, 48);
-              const displayDesc = resolvePluginLocalizedText(cm?.description, activeLocale, "", 240);
-              const perms = cm?.permissions?.length
-                ? cm.permissions
-                : ["storage.local", "ui.settings"];
-              const entryPath =
-                cm?.slots?.find((s) => typeof s.entry === "string" && s.entry.trim())?.entry ||
-                "ui/index.html";
-              return (
-                <Card key={id} className="ku-plugins-card">
-                  <div className="ku-plugins-card-head">
-                    <div className="ku-plugins-card-info">
-                      <div className="ku-plugins-card-meta">
-                        <h3 className="ku-plugins-card-title">{displayTitle}</h3>
-                        <Badge variant="outline" className="font-normal">
-                          v{st.version}
-                        </Badge>
-                        <Badge variant="secondary" className="font-normal">
-                          {t("plugins.permissionsCountBadge", { count: perms.length })}
-                        </Badge>
-                      </div>
-                      {displayDesc && <p className="ku-plugins-card-desc">{displayDesc}</p>}
-                    </div>
-                    {!st.quarantined && (
-                      <Switch
-                        checked={isEnabled}
-                        onCheckedChange={(checked) => {
-                          if (checked) pluginRegistry.enablePlugin(id);
-                          else pluginRegistry.disablePlugin(id);
-                        }}
-                      />
-                    )}
-                  </div>
-                  {st.quarantined && (
-                    <div className="ku-plugins-quarantine">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 font-semibold text-destructive">
-                          <ShieldAlert className="size-3.5" />
-                          <span>{t("plugins.quarantinedTitle")}</span>
-                        </div>
-                        {st.lastError && (
-                          <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
-                            {st.lastError}
-                          </p>
-                        )}
-                      </div>
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        className="h-7 shrink-0 gap-1 text-[11px]"
-                        onClick={() => pluginRegistry.clearPluginQuarantine(id)}
-                      >
-                        <RotateCcw className="size-3" />
-                        {t("plugins.resetQuarantineBtn")}
-                      </Button>
-                    </div>
-                  )}
-                  <div className="ku-plugins-card-foot">
-                    <div className="ku-plugins-card-status">
-                      <span>{isEnabled ? t("plugins.statusEnabled") : t("plugins.statusDisabled")}</span>
-                      {cm?.repositoryUrl && (
-                        <a
-                          href={cm.repositoryUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="ml-2 inline-flex items-center gap-1 text-xs text-primary hover:underline"
-                        >
-                          <ExternalLink className="size-3" />
-                          <span>{t("plugins.feedbackRepoLink")}</span>
-                        </a>
-                      )}
-                    </div>
-                    <div className="ku-plugins-card-actions">
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        className="h-7 gap-1 px-2 text-xs text-muted-foreground"
-                        onClick={() => {
-                          const cloudI18n = cloudMetaById.get(id)?.manifestI18nJson ?? {};
-                          const guide = (cm?.guide ?? cloudI18n.guide) as PluginGuideData | undefined;
-                          const changelog = (cm?.changelog ??
-                            (Array.isArray(cloudI18n.changelog) ? cloudI18n.changelog : [])) as PluginChangelogEntryData[];
-                          const supportedLocales =
-                            cm?.i18n?.supported_locales ??
-                            (Array.isArray(cloudI18n.supported_locales)
-                              ? (cloudI18n.supported_locales as string[])
-                              : ["en"]);
-                          setDocsTab("guide");
-                          setDocsTarget({
-                            pluginId: id,
-                            name: displayTitle,
-                            version: st.version,
-                            supportedLocales,
-                            guide,
-                            changelog,
-                          });
-                        }}
-                      >
-                        <BookOpen className="size-3" />
-                        {t("plugins.docsBtn")}
-                      </Button>
-                      {effectiveCloudBase && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 gap-1 px-2 text-xs text-muted-foreground"
-                          onClick={() => {
-                            setFeedbackTarget({
-                              pluginId: id,
-                              name: displayTitle,
-                              publisher: cm?.publisher || "community",
-                              version: st.version,
-                              repoUrl: cm?.repositoryUrl,
-                            });
-                            setFeedbackCategory("bug");
-                            setFeedbackTitle("");
-                            setFeedbackContent("");
-                          }}
-                        >
-                          <MessageSquare className="size-3" />
-                          {t("plugins.feedbackBtn")}
-                        </Button>
-                      )}
-                      {isEnabled && (
-                        <>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            className="h-7 gap-1 px-2 text-xs"
-                            onClick={() => setSandboxPluginId(id)}
-                          >
-                            <Play className="size-3" />
-                            {t("plugins.openSandboxBtn")}
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            className="h-7 gap-1 px-2 text-xs"
-                            onClick={() => {
-                              openPluginFloatingPanel({
-                                pluginId: id,
-                                title: displayTitle,
-                                entryPath,
-                                permissions: perms,
-                              });
-                              onShowToast?.(t("plugins.openFloatingBtn"));
-                            }}
-                          >
-                            {t("plugins.openFloatingBtn")}
-                          </Button>
-                        </>
-                      )}
-                      {!isWebRuntime && (() => {
-                        const cloudMeta = cloudMetaById.get(id);
-                        if (
-                          !cloudMeta?.latestVersion ||
-                          compareSemver3(cloudMeta.latestVersion, st.version) <= 0
-                        ) {
-                          return null;
-                        }
-                        return (
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            className="h-7 gap-1 px-2 text-xs"
-                            disabled={installingCloudId === id}
-                            onClick={() => {
-                              void handleInstallCloudPlugin(id);
-                            }}
-                          >
-                            <Download className="size-3" />
-                            {t("plugins.updateToVersionBtn", { version: cloudMeta.latestVersion })}
-                          </Button>
-                        );
-                      })()}
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-destructive"
-                        onClick={() => {
-                          setPurgeOnUninstall(false);
-                          setUninstallTarget({ id, name: displayTitle });
-                        }}
-                      >
-                        <Trash2 className="size-3" />
-                        {t("plugins.removeBtn")}
-                      </Button>
-                    </div>
-                  </div>
-                </Card>
-              );
-            })}
-          </div>
-        </section>
       )}
 
       {!isStore && (

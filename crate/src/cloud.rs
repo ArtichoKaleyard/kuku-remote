@@ -6657,6 +6657,29 @@ impl CloudClient {
         ipc_abi: u32,
         allow_split_ota: bool,
     ) -> Result<AppUpdateCheckView, String> {
+        self.check_smart_app_update_with_channel(
+            product,
+            platform_slot,
+            native_version,
+            effective_version,
+            ipc_abi,
+            allow_split_ota,
+            "stable",
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn check_smart_app_update_with_channel(
+        &self,
+        product: &str,
+        platform_slot: &str,
+        native_version: &str,
+        effective_version: &str,
+        ipc_abi: u32,
+        allow_split_ota: bool,
+        channel: &str,
+    ) -> Result<AppUpdateCheckView, String> {
         Box::pin(self.check_smart_app_update_unboxed(
             product,
             platform_slot,
@@ -6664,6 +6687,7 @@ impl CloudClient {
             effective_version,
             ipc_abi,
             allow_split_ota,
+            channel,
         ))
         .await
     }
@@ -6677,17 +6701,23 @@ impl CloudClient {
         effective_version: &str,
         ipc_abi: u32,
         allow_split_ota: bool,
+        channel: &str,
     ) -> Result<AppUpdateCheckView, String> {
         if !allow_split_ota {
             return self
                 .check_latest_release(product, platform_slot, effective_version)
                 .await;
         }
+        let clean_ch = match channel.trim().to_ascii_lowercase().as_str() {
+            "dev" | "develop" | "canary" => "dev",
+            _ => "stable",
+        };
         let url = format!(
-            "{}/v1/releases/ota-manifest?product={}&platform={}&native_version={}&effective_version={}&ipc_abi={}",
+            "{}/v1/releases/ota-manifest?product={}&platform={}&channel={}&native_version={}&effective_version={}&ipc_abi={}",
             self.base_url,
             percent_encode(product),
             percent_encode(platform_slot),
+            percent_encode(clean_ch),
             percent_encode(native_version),
             percent_encode(effective_version),
             ipc_abi,

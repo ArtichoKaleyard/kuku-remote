@@ -3,7 +3,7 @@ import {
   ArrowRight, ChevronDown, ChevronRight, ChevronsUpDown, CircleHelp,
   CircleUserRound, Files, Grid2x2, House, Info, LayoutGrid, Lock, LogOut, Monitor, MonitorCog,
   MonitorUp, Moon, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Puzzle, RefreshCw, Settings2, ShieldCheck, Sun,
-  Wrench, LoaderCircle,
+  Unplug, Wrench, LoaderCircle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -19,7 +19,7 @@ import { KukuLogo } from "./Icons";
 import type { DesktopSplitHomeProps } from "./DesktopSplitHome";
 import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
 import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
-import { isWebControllerRuntime } from "../api/remote";
+import { isWebControllerRuntime, remoteApi } from "../api/remote";
 import {
   isStorePluginChannel,
   usePluginEnabled,
@@ -178,6 +178,32 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, onJumpToReceive
             <DropdownMenuItem onSelect={model.onOpenAppLockSetup}><Lock />{t("kuku.appLockSetupBtn")}</DropdownMenuItem>
           ) : null}
           <DropdownMenuItem onSelect={onOpenFeedback}><CircleHelp />{t("proHome.footerHelp")}</DropdownMenuItem>
+          {privateCloud?.enabled && <>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem
+              variant="destructive"
+              onSelect={() => {
+                void remoteApi
+                  .clearPrivateCloudConfig()
+                  .then((next) => {
+                    window.dispatchEvent(
+                      new CustomEvent("kuku-private-cloud-updated", {
+                        detail: { status: next, switchedOfficial: true },
+                      })
+                    );
+                  })
+                  .catch((err) => {
+                    window.dispatchEvent(
+                      new CustomEvent("kuku-private-cloud-updated", {
+                        detail: { error: String(err) },
+                      })
+                    );
+                  });
+              }}
+            >
+              <Unplug />{t("hosts.selfHostedDisconnectOfficialBtn")}
+            </DropdownMenuItem>
+          </>}
           {cloudEnabled && account?.signed_in && onSignOut && <>
             <DropdownMenuSeparator />
             <DropdownMenuItem variant="destructive" onSelect={onSignOut}><LogOut />{t("app.signOutBtn")}</DropdownMenuItem>

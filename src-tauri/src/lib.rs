@@ -2590,10 +2590,12 @@ static PRELOGIN_TAKEOVER_ON_BOOT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[inline(never)]
 pub fn run() {
     kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
     kuku_proto::register_native_release_key(env!("KUKU_DERIVED_RELEASE_KEY"));
 
+    #[cfg(mobile)]
     if let Some(code) = kuku_remote_backend::run_early_headless_cli_if_needed() {
         if code != 0 {
             std::process::exit(code);
@@ -2602,30 +2604,46 @@ pub fn run() {
     }
 
     #[cfg(not(mobile))]
-    {
-        let first_cli_arg = std::env::args().nth(1);
-        if matches!(
-            first_cli_arg.as_deref(),
-            Some(
-                "remote"
-                    | "mcp"
-                    | "login"
-                    | "logout"
-                    | "bind"
-                    | "enroll"
-                    | "auth"
-                    | "--help"
-                    | "-h"
-                    | "--version"
-                    | "-V"
-            )
-        ) {
-            #[cfg(target_os = "windows")]
-            attach_parent_console_on_windows();
-            let exit_code = mcp::run_embedded_cli_from_env();
-            std::process::exit(exit_code);
-        }
+    if try_run_embedded_cli() {
+        return;
     }
+
+    run_gui_app();
+}
+
+#[cfg(not(mobile))]
+#[inline(never)]
+fn try_run_embedded_cli() -> bool {
+    let first_cli_arg = std::env::args().nth(1);
+    if matches!(
+        first_cli_arg.as_deref(),
+        Some(
+            "remote"
+                | "mcp"
+                | "login"
+                | "logout"
+                | "bind"
+                | "enroll"
+                | "auth"
+                | "--help"
+                | "-h"
+                | "--version"
+                | "-V"
+        )
+    ) {
+        #[cfg(target_os = "windows")]
+        attach_parent_console_on_windows();
+        let exit_code = mcp::run_embedded_cli_from_env();
+        std::process::exit(exit_code);
+    }
+    false
+}
+
+/// Kept out-of-line (`#[inline(never)]`) so headless Windows sub-invocations (`--windows-service`,
+/// `--loginwindow-agent`, `--uac-helper`, `--crash-watchdog`, etc.) never trigger MSVC `__chkstk`
+/// for the massive Tauri builder & command-registry stack frame (`#99`).
+#[inline(never)]
+fn run_gui_app() {
 
     let StartupCliArgs {
         pkgs: cli_pkgs,

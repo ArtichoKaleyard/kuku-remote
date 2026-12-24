@@ -755,7 +755,9 @@
     "deviceIdCopiedToast": "기기 ID가 복사되었습니다",
     "restoreHiddenBtn": "숨긴 LAN 기기 복원 ({count})",
     "hiddenRestoredToast": "숨긴 LAN 기기를 복원했습니다",
-    "copyBtn": "복사"
+    "copyBtn": "복사",
+    "selfHostedDisconnectOfficialBtn": "연결 해제 및 공식 릴레이로 전환",
+    "selfHostedSwitchedOfficialToast": "자체 호스팅 릴레이 연결을 해제하고 공식 릴레이로 전환했습니다."
   },
   "stage": {
     "emptyTitle": "활성 원격 디스플레이 없음",
@@ -2448,7 +2450,24 @@
     "fbExpandTopBar": "상단 바",
     "fbHideBall": "볼 숨기기",
     "fbHiddenToast": "플로팅 볼이 숨겨졌습니다. 제어 센터 → 입력에서 언제든 다시 켜세요.",
-    "fbLockedHint": "상단 바가 잠금 숨김 상태입니다. 플로팅 볼을 숨기기 전에 상단 바를 복원하세요."
+    "fbLockedHint": "상단 바가 잠금 숨김 상태입니다. 플로팅 볼을 숨기기 전에 상단 바를 복원하세요.",
+    "updChannelLabel": "업데이트 채널",
+    "updChannelStable": "안정 버전",
+    "updChannelDev": "개발 버전",
+    "updChannelStableHint": "3자리 버전(예: 0.1.9, 스토어 기준)을 1~2주마다 제공하며 시작 알림은 7일에 최대 1회만 표시됩니다.",
+    "updChannelDevHint": "켜면 4자리 개발 버전(예: 0.1.9.039)의 빠른 수정 및 핫 업데이트를 받습니다. 끄면 3자리 안정 버전만 받습니다.",
+    "updChannelSwitchedToast": "{channel} 채널로 전환했습니다. 업데이트를 확인 중입니다…",
+    "updPromptModeLabel": "시작 알림 방식",
+    "updPromptModeNormal": "스마트 방해금지(7일)",
+    "updPromptModeQuiet": "배지만 표시",
+    "updPromptModeHint": "일반 업데이트에만 적용되며 필수 보안 업데이트는 계속 안내됩니다.",
+    "updPromptModeSavedToast": "알림 설정이 저장되었습니다.",
+    "updReceiveDevLabel": "개발 버전 업데이트 받기",
+    "updDevToStablePendingHint": "현재 개발 빌드이며 안정 채널로 전환했습니다. 다운그레이드되지 않으며 v{version} 출시 시 안정 버전으로 전환됩니다.",
+    "updPluginManualOnlyHint": "플러그인은 클라이언트와 자동 업데이트되지 않습니다. 플러그인 센터에서 수동으로 업데이트하세요.",
+    "updAutoUpdateLabel": "자동 업데이트",
+    "updAutoUpdateDesc": "유휴 상태일 때 새 버전을 자동으로 다운로드하고 설치합니다(원격 세션 중에는 연기됨).",
+    "updAutoStartedToast": "v{version} 자동 업데이트를 시작했습니다…"
   },
   "terminal": {
     "toolRemoteTerminal": "원격 터미널",
@@ -4352,7 +4371,21 @@
     "changelogTab": "변경 기록",
     "docsLocalesLabel": "지원 언어:",
     "docsEmptyGuide": "이 플러그인의 사용 가이드가 아직 없습니다.",
-    "docsEmptyChangelog": "이 플러그인의 변경 기록이 아직 없습니다."
+    "docsEmptyChangelog": "이 플러그인의 변경 기록이 아직 없습니다.",
+    "tabInstalled": "설치됨",
+    "tabMarket": "마켓플레이스",
+    "tabUpdates": "업데이트",
+    "marketFilterAvailable": "미설치 및 업데이트",
+    "marketFilterAll": "전체 플러그인",
+    "marketManageBtn": "설치됨 · 관리",
+    "installedEmptyTitle": "설치된 플러그인이 없습니다",
+    "installedEmptyDesc": "마켓플레이스에서 공식 또는 커뮤니티 확장을 필요할 때만 설치해 가볍게 사용하세요.",
+    "goToMarketBtn": "마켓플레이스 둘러보기",
+    "marketAllInstalledEmpty": "마켓의 모든 플러그인이 이미 최신 버전으로 설치되어 있습니다.",
+    "updatesEmptyDesc": "설치된 모든 플러그인이 최신 버전입니다.",
+    "communityBadge": "커뮤니티 · {author}",
+    "noDescriptionFallback": "작성자가 아직 설명을 등록하지 않았습니다.",
+    "versionUpgradeLabel": "현재 v{from} → 최신 v{to}"
   },
   "pluginCatalog": {
     "terminal": {
@@ -4527,5 +4560,24 @@
   "settings": {
     "defaultFitWindowOnConnectTitle": "연결 시 해상도 자동 맞춤",
     "defaultFitWindowOnConnectDesc": "기기별 해상도 정책이 없을 때 데스크톱 연결 시 '창 크기에 해상도 맞춤'을 자동으로 켭니다."
+  },
+  "batchOta": {
+    "entryBtn": "일괄 업그레이드",
+    "title": "기기 일괄 온라인 업그레이드",
+    "desc": "온라인 데스크톱 기기의 업데이트를 확인하고 선택한 호스트를 업그레이드합니다.",
+    "selectAll": "업그레이드 가능 전체 선택({count})",
+    "rescanBtn": "다시 스캔",
+    "scanning": "온라인 데스크톱 기기 확인 중…",
+    "empty": "확인할 수 있는 온라인 데스크톱 기기가 없습니다.",
+    "startBtn": "선택 항목 업그레이드({count})",
+    "summaryToast": "{started}대에서 업그레이드를 시작했고 {failed}대 실패했습니다.",
+    "statusPending": "대기 중",
+    "statusChecking": "확인 중",
+    "statusUpgradable": "업데이트 가능",
+    "statusUpToDate": "최신 버전",
+    "statusSkippedAuth": "인증 필요",
+    "statusUpgrading": "시작 중",
+    "statusRestarting": "재시작 중",
+    "statusError": "실패"
   }
 }

@@ -250,17 +250,28 @@ pub fn apply_signed_revocation_list(
 
     let mut state = load_state_unlocked(data_dir);
     let mut disabled = Vec::new();
+    let mut mutated = false;
     for (id, entry) in &mut state.plugins {
-        if let Some(hit) = is_plugin_version_revoked(&crl.items, id, &entry.version)
-            && (entry.enabled || !entry.quarantined)
+        if let Some(hit) = is_plugin_version_revoked(&crl.items, id, &entry.version) {
+            if entry.enabled || !entry.quarantined {
+                entry.enabled = false;
+                entry.quarantined = true;
+                entry.last_error = Some(format!("revoked: {}", hit.reason_code));
+                disabled.push(id.clone());
+                mutated = true;
+            }
+        } else if entry.quarantined
+            && entry
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("revoked:"))
         {
-            entry.enabled = false;
-            entry.quarantined = true;
-            entry.last_error = Some(format!("revoked: {}", hit.reason_code));
-            disabled.push(id.clone());
+            entry.quarantined = false;
+            entry.last_error = None;
+            mutated = true;
         }
     }
-    if !disabled.is_empty() {
+    if mutated {
         save_state_unlocked(data_dir, &state)?;
     }
     Ok(disabled)
@@ -1056,6 +1067,32 @@ mod tests {
         let snap = get_plugin_host_snapshot(&dir);
         assert!(!snap.state.plugins["dev.alice.demo"].enabled);
         assert!(snap.state.plugins["dev.alice.demo"].quarantined);
+
+        // Lifting the revocation via a newer signed empty CRL clears the "revoked:" quarantine
+        // while keeping `enabled = false` so the user opts in explicitly.
+        let empty_items: Vec<PluginRevocationItem> = Vec::new();
+        let lift_sig = kuku_proto::hex_encode(
+            &sk.sign(&canonical_revocation_payload(2, 60_000, &empty_items))
+                .to_bytes(),
+        );
+        let lifted_crl = SignedPluginRevocationList {
+            version: 2,
+            issued_at_ms: 60_000,
+            items: empty_items,
+            signature_hex: lift_sig,
+        };
+        apply_signed_revocation_list(&dir, &lifted_crl, &pk_hex).unwrap();
+        let after_lift = get_plugin_host_snapshot(&dir);
+        assert!(!after_lift.state.plugins["dev.alice.demo"].quarantined);
+        assert!(!after_lift.state.plugins["dev.alice.demo"].enabled);
+        assert!(after_lift.state.plugins["dev.alice.demo"].last_error.is_none());
+
+        // Non-revocation (crash) quarantine MUST NOT be cleared by an empty CRL.
+        let _ = record_plugin_fault_at(&dir, "dev.alice.demo", "crash-1", 70_000).unwrap();
+        let _ = record_plugin_fault_at(&dir, "dev.alice.demo", "crash-2", 75_000).unwrap();
+        apply_signed_revocation_list(&dir, &lifted_crl, &pk_hex).unwrap();
+        let after_crash = get_plugin_host_snapshot(&dir);
+        assert!(after_crash.state.plugins["dev.alice.demo"].quarantined);
         let _ = fs::remove_dir_all(&dir);
     }
 

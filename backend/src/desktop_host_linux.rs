@@ -5164,6 +5164,30 @@ pub fn current_cursor_shape() -> CursorShapeSync {
                 hot_y: 0,
             };
         }
+        // On Wayland sessions (e.g. Ubuntu 24 GNOME/Mutter or KDE), XWayland `XFixesGetCursorImage`
+        // does not observe native Wayland windows and freezes on stale border cursors (`#100`).
+        // Prefer live PipeWire `SPA_META_Cursor` metadata and never fall through to XWayland XFixes.
+        if is_wayland_session() {
+            if crate::linux::pipewire_capture::portal_cursor_mode_is_embedded() {
+                return CursorShapeSync {
+                    shape: CursorShapeKind::EmbeddedInVideo,
+                    visible: true,
+                    hot_x: 0,
+                    hot_y: 0,
+                };
+            }
+            return crate::linux::pipewire_capture::latest_portal_cursor_shape().unwrap_or(
+                CursorShapeSync {
+                    shape: CursorShapeKind::Default,
+                    visible: true,
+                    hot_x: 0,
+                    hot_y: 0,
+                },
+            );
+        }
+        if let Some(pw_cursor) = crate::linux::pipewire_capture::latest_portal_cursor_shape() {
+            return pw_cursor;
+        }
         if !has_x11_env() {
             return CursorShapeSync {
                 shape: CursorShapeKind::Default,

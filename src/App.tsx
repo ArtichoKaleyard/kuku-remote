@@ -1309,6 +1309,7 @@ export default function App() {
   const officialCloudNodesRef = useRef<MeshNodeSummary[]>([]);
   const cloudSyncSeqRef = useRef(0);
   const cloudSyncInFlightRef = useRef(false);
+  const lastCloudNodesSyncedAtRef = useRef<number>(0);
   const lastCloudAccountIdentityRef = useRef<string>("");
   const hiddenSinceRef = useRef<number | null>(
     typeof document !== "undefined" && document.hidden ? Date.now() : null
@@ -1561,6 +1562,7 @@ export default function App() {
   const intentionalUnlockRef = useRef<boolean>(false);
   const nativePointerLockActiveRef = useRef<boolean>(false);
   const nativeRelativeDeltaActiveRef = useRef<boolean>(false);
+  const pointerLockGenRef = useRef<number>(0);
   const relRemainderRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const edgeCompRemainderRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const lockedRemoteCursorNormRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
@@ -4087,6 +4089,7 @@ export default function App() {
         if (!Array.isArray(ev.payload)) return;
         if (!accountLatestRef.current?.signed_in) return;
         const nextNodes = ev.payload;
+        lastCloudNodesSyncedAtRef.current = Date.now();
         applyCloudNodeSources({ official: nextNodes });
         const nameMap = new Map<string, string>();
         for (const n of nextNodes) {
@@ -5781,17 +5784,22 @@ export default function App() {
     if (!useOfficialCloud && !useSelfHostedStandby) {
       cloudSyncSeqRef.current += 1;
       cloudSyncInFlightRef.current = false;
+      lastCloudNodesSyncedAtRef.current = 0;
       applyCloudNodeSources({ official: [] }, { markLoaded: false });
       return;
     }
-    let lastUnfocusedCloudSyncAt = 0;
+    const jitterMs = Math.floor(Math.random() * 5000);
+    let lastFocusCloudSyncAt = 0;
     const syncCloud = (isPeriodic = false) => {
-      if (typeof document !== "undefined") {
-        if (document.hidden) return;
-        if (isPeriodic && hostsLatestRef.current.length > 0 && !document.hasFocus()) {
-          const now = Date.now();
-          if (now - lastUnfocusedCloudSyncAt < 15000) return;
-          lastUnfocusedCloudSyncAt = now;
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (isPeriodic && lastCloudNodesSyncedAtRef.current > 0) {
+        const isUnfocused =
+          typeof document !== "undefined" &&
+          hostsLatestRef.current.length > 0 &&
+          !document.hasFocus();
+        const targetIntervalMs = (isUnfocused ? 60_000 : 30_000) + jitterMs;
+        if (Date.now() - lastCloudNodesSyncedAtRef.current < targetIntervalMs) {
+          return;
         }
       }
       if (cloudSyncInFlightRef.current) return;
@@ -5811,6 +5819,7 @@ export default function App() {
       }
       if (!useOfficialCloud) {
         applyCloudNodeSources({ official: [] }, { markLoaded: false });
+        lastCloudNodesSyncedAtRef.current = 0;
         cloudSyncInFlightRef.current = false;
         return;
       }
@@ -5818,6 +5827,7 @@ export default function App() {
         .listCloudMeshNodes()
         .then((nodes) => {
           if (reqSeq !== cloudSyncSeqRef.current) return;
+          lastCloudNodesSyncedAtRef.current = Date.now();
           applyCloudNodeSources({ official: nodes }, { markLoaded: true });
         })
         .catch(() => {})
@@ -5827,10 +5837,16 @@ export default function App() {
     };
     const warmup = window.setTimeout(() => syncCloud(false), 120);
     const timer = window.setInterval(() => syncCloud(true), 5000);
-    const onCloudFocus = () => syncCloud(false);
+    const triggerDebouncedFocusSync = () => {
+      const now = Date.now();
+      if (now - lastFocusCloudSyncAt < 3_000) return;
+      lastFocusCloudSyncAt = now;
+      syncCloud(false);
+    };
+    const onCloudFocus = () => triggerDebouncedFocusSync();
     const onCloudVisibility = () => {
       if (document.visibilityState === "visible") {
-        syncCloud(false);
+        triggerDebouncedFocusSync();
       }
     };
     window.addEventListener("focus", onCloudFocus);
@@ -6282,6 +6298,43 @@ export default function App() {
     activeHost,
     expandAllDisplaysInTabs,
   ]);
+
+  const handleClearPrivateCloud = useCallback(() => {
+    void remoteApi
+      .clearPrivateCloudConfig()
+      .then((next) => {
+        setPrivateCloud(next);
+        showToast(t("hosts.selfHostedSwitchedOfficialToast"));
+      })
+      .catch((e) => showToast(localizeRemoteError(e, t)));
+  }, [showToast, t]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onPrivateCloudUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{
+        status?: PrivateCloudStatusView | null;
+        switchedOfficial?: boolean;
+        error?: string;
+      }>).detail;
+      if (detail?.error) {
+        showToast(localizeRemoteError(detail.error, t));
+        return;
+      }
+      if (detail?.status) {
+        setPrivateCloud(detail.status);
+      } else {
+        void remoteApi.getPrivateCloudConfig().then(setPrivateCloud).catch(() => {});
+      }
+      if (detail?.switchedOfficial) {
+        showToast(t("hosts.selfHostedSwitchedOfficialToast"));
+      }
+    };
+    window.addEventListener("kuku-private-cloud-updated", onPrivateCloudUpdated);
+    return () => {
+      window.removeEventListener("kuku-private-cloud-updated", onPrivateCloudUpdated);
+    };
+  }, [showToast, t]);
 
   // Refs for network-switch & 5-attempt auto-reconnect handlers so running retry loops read fresh state
   const accountLatestRef = useRef(account);
@@ -9278,6 +9331,9 @@ export default function App() {
 
   const exitRelativeMouseLock = useCallback(
     (hostIdOverride?: string | null, targetIdOverride?: string | null) => {
+      // GitHub #101: bump monotonic generation so any in-flight enterRelativeMouseLock cannot
+      // re-enable lock state after awaiting native pointer lock / relative delta checks.
+      pointerLockGenRef.current += 1;
       const wasLocked =
         relativeMouseLockedRef.current ||
         nativePointerLockActiveRef.current ||
@@ -9333,16 +9389,27 @@ export default function App() {
       x: Math.min(1, Math.max(0, lastDesktopPosRef.current.x / 65535)),
       y: Math.min(1, Math.max(0, lastDesktopPosRef.current.y / 65535)),
     };
+    const gen = ++pointerLockGenRef.current;
     void remoteApi.setRemoteCursorCapture(activeHost.host_id, activeTarget.id, true).catch(() => {});
     const nativeOk = await remoteApi
       .setNativePointerLock(true, 0.5, 0.5, activeHost.host_id, desktopRelativeSpeedRef.current)
       .catch(() => false);
+    if (gen !== pointerLockGenRef.current) {
+      if (nativeOk) {
+        void remoteApi.setNativePointerLock(false).catch(() => {});
+      }
+      return;
+    }
     if (nativeOk) {
       nativePointerLockActiveRef.current = true;
       relativeMouseLockedRef.current = true;
       setRelativeMouseLocked(true);
       wakeEdgePanRef.current?.();
       const nativeRelOk = await remoteApi.isNativeRelativeDeltaActive().catch(() => false);
+      if (gen !== pointerLockGenRef.current) {
+        nativeRelativeDeltaActiveRef.current = false;
+        return;
+      }
       if (nativePointerLockActiveRef.current && relativeMouseLockedRef.current) {
         nativeRelativeDeltaActiveRef.current = nativeRelOk;
       } else {
@@ -9360,6 +9427,7 @@ export default function App() {
       nativePointerLockActiveRef.current = false;
       nativeRelativeDeltaActiveRef.current = false;
     }
+    if (gen !== pointerLockGenRef.current) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     try {
@@ -9369,6 +9437,7 @@ export default function App() {
       const maybePromise = req?.call(canvas, { unadjustedMovement: true });
       if (maybePromise && typeof (maybePromise as Promise<void>).catch === "function") {
         await (maybePromise as Promise<void>).catch(() => {
+          if (gen !== pointerLockGenRef.current) return;
           try {
             canvas.requestPointerLock?.();
           } catch {
@@ -9376,6 +9445,14 @@ export default function App() {
           }
         });
       }
+      if (gen !== pointerLockGenRef.current && typeof document !== "undefined" && document.pointerLockElement) {
+        try {
+          document.exitPointerLock?.();
+        } catch {
+          // ignore
+        }
+      }
+      if (gen !== pointerLockGenRef.current) return;
     } catch {
       try {
         canvas.requestPointerLock?.();
@@ -22443,6 +22520,7 @@ export default function App() {
       policy={policy}
       flavorInfo={flavorInfo}
       privateCloud={privateCloud}
+      onClearPrivateCloud={handleClearPrivateCloud}
       onCopyPeerId={(code) => {
         void copyTextSafe(code).then((ok) => {
           if (ok) showToast(t("hosts.peerIdCopiedToast", { code }));
@@ -23654,7 +23732,7 @@ export default function App() {
           accountEmail={account?.email}
           isSignedIn={Boolean(account?.signed_in)}
           onShowToast={showToast}
-          hasActiveRemoteSession={hosts.some((h) => h.connected)}
+          hasActiveRemoteSession={hosts.some((h) => h.connected) || (agentHostStatus?.active_controllers?.length ?? 0) > 0}
           connectedHosts={hosts.filter((h) => h.connected)}
           activeHostId={selectedHostId}
         />
@@ -23752,7 +23830,7 @@ export default function App() {
             language={language}
             t={t}
             onShowToast={showToast}
-            hasActiveRemoteSession={hosts.some((h) => h.connected)}
+            hasActiveRemoteSession={hosts.some((h) => h.connected) || (agentHostStatus?.active_controllers?.length ?? 0) > 0}
             cloudError={account?.cloud_error ?? null}
           />
         </>

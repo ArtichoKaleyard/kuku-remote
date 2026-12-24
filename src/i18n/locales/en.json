@@ -754,7 +754,9 @@
     "deviceIdCopiedToast": "Device ID copied",
     "restoreHiddenBtn": "Restore hidden LAN devices ({count})",
     "hiddenRestoredToast": "Restored hidden LAN devices",
-    "copyBtn": "Copy"
+    "copyBtn": "Copy",
+    "selfHostedDisconnectOfficialBtn": "Disconnect & Switch to Official Relay",
+    "selfHostedSwitchedOfficialToast": "Disconnected self-hosted relay and switched back to official relay."
   },
   "stage": {
     "emptyTitle": "No Active Remote Display",
@@ -2447,7 +2449,24 @@
     "fbExpandTopBar": "Top Bar",
     "fbHideBall": "Hide Ball",
     "fbHiddenToast": "Floating ball hidden. Re-enable anytime in Control Center → Input.",
-    "fbLockedHint": "Top bar is locked hidden. Restore the top bar before hiding the floating ball."
+    "fbLockedHint": "Top bar is locked hidden. Restore the top bar before hiding the floating ball.",
+    "updChannelLabel": "Release Channel",
+    "updChannelStable": "Stable",
+    "updChannelDev": "Dev",
+    "updChannelStableHint": "3-segment versions (e.g. 0.1.9, Store-aligned), shipped every 1–2 weeks. Startup prompts capped at once per 7 days.",
+    "updChannelDevHint": "When enabled, receive frequent 4-segment Dev client fixes and hot updates (e.g. 0.1.9.039). Turn off for 3-segment Stable releases only.",
+    "updChannelSwitchedToast": "Switched to the {channel} channel. Checking for updates...",
+    "updPromptModeLabel": "Update Reminders",
+    "updPromptModeNormal": "Smart Quiet (7d)",
+    "updPromptModeQuiet": "Badge Only",
+    "updPromptModeHint": "Applies to regular updates only; critical security updates still prompt.",
+    "updPromptModeSavedToast": "Update reminder preference saved.",
+    "updReceiveDevLabel": "Receive Dev Updates",
+    "updDevToStablePendingHint": "You are on a Dev build and switched back to Stable: no downgrade will occur, and you will move cleanly to v{version} when released.",
+    "updPluginManualOnlyHint": "Plugins do not auto-update with the client. Update them manually anytime in Plugin Center.",
+    "updAutoUpdateLabel": "Automatic Updates",
+    "updAutoUpdateDesc": "Automatically download and install new releases when idle (deferred during active remote sessions).",
+    "updAutoStartedToast": "Automatically updating to v{version}…"
   },
   "terminal": {
     "toolRemoteTerminal": "Remote Terminal",
@@ -4351,7 +4370,21 @@
     "changelogTab": "Changelog",
     "docsLocalesLabel": "Languages:",
     "docsEmptyGuide": "No usage guide provided for this plugin yet.",
-    "docsEmptyChangelog": "No changelog entries provided for this plugin yet."
+    "docsEmptyChangelog": "No changelog entries provided for this plugin yet.",
+    "tabInstalled": "Installed",
+    "tabMarket": "Marketplace",
+    "tabUpdates": "Updates",
+    "marketFilterAvailable": "Available & Updates",
+    "marketFilterAll": "All Plugins",
+    "marketManageBtn": "Installed · Manage",
+    "installedEmptyTitle": "No plugins installed yet",
+    "installedEmptyDesc": "Browse the Marketplace to install official or community extensions on demand and keep your app lightweight.",
+    "goToMarketBtn": "Browse Marketplace",
+    "marketAllInstalledEmpty": "All caught up! Every plugin in the Marketplace is already installed and up to date.",
+    "updatesEmptyDesc": "All installed plugins are currently up to date.",
+    "communityBadge": "Community · {author}",
+    "noDescriptionFallback": "No description provided by the author yet.",
+    "versionUpgradeLabel": "Current v{from} → Latest v{to}"
   },
   "pluginCatalog": {
     "terminal": {
@@ -4526,5 +4559,24 @@
   "settings": {
     "defaultFitWindowOnConnectTitle": "Auto-fit remote resolution on connect",
     "defaultFitWindowOnConnectDesc": "Automatically enable \"Fit Window Resolution\" when connecting to a desktop host if no per-device resolution policy overrides it."
+  },
+  "batchOta": {
+    "entryBtn": "Batch Upgrade",
+    "title": "Batch Device Upgrade",
+    "desc": "Scan online desktop devices for available updates and upgrade selected hosts in place.",
+    "selectAll": "Select all upgradable ({count})",
+    "rescanBtn": "Rescan",
+    "scanning": "Scanning online desktop devices…",
+    "empty": "No online desktop devices available to check.",
+    "startBtn": "Upgrade Selected ({count})",
+    "summaryToast": "Triggered upgrade on {started} device(s), {failed} failed.",
+    "statusPending": "Pending",
+    "statusChecking": "Checking",
+    "statusUpgradable": "Update Ready",
+    "statusUpToDate": "Up to date",
+    "statusSkippedAuth": "Auth Required",
+    "statusUpgrading": "Triggering",
+    "statusRestarting": "Restarting",
+    "statusError": "Failed"
   }
 }

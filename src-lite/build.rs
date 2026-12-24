@@ -174,7 +174,11 @@ fn configure_windows_win7_target() {
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-    if target_os != "windows" || target_env != "msvc" {
+    if target_os != "windows" {
+        return;
+    }
+    if target_env != "msvc" {
+        println!("cargo:rustc-link-arg-bin=kuku-remote-lite=-Wl,--stack,8388608");
         return;
     }
 
@@ -187,6 +191,7 @@ fn configure_windows_win7_target() {
 
     let bin = "kuku-remote-lite";
     println!("cargo:rustc-link-arg-bin={bin}=/SUBSYSTEM:WINDOWS,6.1");
+    println!("cargo:rustc-link-arg-bin={bin}=/STACK:8388608");
 
     // Embed Windows 7..11 compatibility + PerMonitorV2 DPI + asInvoker manifest.
     if let Ok(out_dir) = env::var("OUT_DIR") {

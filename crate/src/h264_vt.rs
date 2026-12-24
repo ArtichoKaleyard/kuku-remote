@@ -3105,6 +3105,7 @@ mod macos_vt {
         fps: u32,
         bitrate_bps: u32,
         qp_bounds: Option<(u8, u8)>,
+        quality_applied: bool,
         frame_index: i64,
         next_pts_us: i64,
         last_encode_at: Option<std::time::Instant>,
@@ -3317,6 +3318,7 @@ mod macos_vt {
                 fps: fps_clamped,
                 bitrate_bps: bps_clamped,
                 qp_bounds: None,
+                quality_applied: false,
                 frame_index: 0,
                 next_pts_us: 0,
                 last_encode_at: None,
@@ -3443,15 +3445,15 @@ mod macos_vt {
         }
 
         unsafe fn set_data_rate_limits(&self, bitrate_bps: u32) {
-            // Tighten peak burst allowance to 1.4x (`175 / 1000` bytes/sec) on WAN / capped streams
-            // (`<= 25 Mbps`) so keyframes/motion don't stall 20 Mbps pipes; keep 3.6x (`45 / 100`)
-            // headroom on high-bitrate LAN streams so trailing P-frames never starve into blur.
-            let bytes_per_sec = if bitrate_bps <= 25_000_000 {
-                ((u64::from(bitrate_bps) * 175) / 1000).max(192 * 1024) as i32
-            } else {
-                ((u64::from(bitrate_bps) * 45) / 100).max(192 * 1024) as i32
-            };
-            let period_secs: f64 = 1.0;
+            // Tighten peak burst allowance to `1.08x / 0.5s` under strict user cap / `<= 25 Mbps`
+            // (`fb_c7e4e6ef`) and `1.15x / 0.5s` default so keyframes/motion never blow past caps.
+            let strict_cap = bitrate_bps <= 25_000_000
+                || self.qp_bounds.is_some_and(|(_, qmax)| qmax >= 40);
+            let period_secs: f64 = 0.5;
+            let burst_mult: f64 = if strict_cap { 1.08 } else { 1.15 };
+            let bytes_per_sec = (((f64::from(bitrate_bps) / 8.0) * burst_mult * period_secs)
+                .round() as i32)
+                .max(96 * 1024);
             let n_bytes = unsafe {
                 CFNumberCreate(
                     ptr::null(),
@@ -3532,8 +3534,25 @@ mod macos_vt {
 
         pub fn set_bitrate(&mut self, bitrate_bps: u32) {
             let clamped = bitrate_bps.clamp(100_000, 100_000_000);
-            if clamped.abs_diff(self.bitrate_bps) < 35_000 {
+            let crossing_strict = self.quality_applied && clamped <= 25_000_000;
+            if clamped.abs_diff(self.bitrate_bps) < 35_000 && !crossing_strict {
                 return;
+            }
+            if crossing_strict {
+                let next_qp = self
+                    .qp_bounds
+                    .map(|(qmin, qmax)| (qmin, qmax.max(44)));
+                if let Ok(fresh) = Self::new_with_codec_and_qp(
+                    self.width,
+                    self.height,
+                    self.fps,
+                    clamped,
+                    self.is_hevc,
+                    next_qp,
+                ) {
+                    *self = fresh;
+                    return;
+                }
             }
             self.bitrate_bps = clamped;
             unsafe {
@@ -3554,22 +3573,50 @@ mod macos_vt {
         }
 
         pub fn set_quality_bounds(&mut self, qp_min: u8, qp_max: u8) {
+            let prev_strict = self.bitrate_bps <= 25_000_000
+                || self.qp_bounds.is_some_and(|(_, qmax)| qmax >= 40);
+            let strict_cap = self.bitrate_bps <= 25_000_000 || qp_max >= 40;
             let qmin = qp_min.clamp(10, 40);
-            let qmax = qp_max.clamp(qmin.saturating_add(4), 48);
-            if self.qp_bounds == Some((qmin, qmax)) {
+            let eff_qp_max = if strict_cap { qp_max.max(44) } else { qp_max };
+            let qmax = eff_qp_max.clamp(qmin.saturating_add(4), 48);
+            if self.qp_bounds == Some((qmin, qmax)) && !(self.quality_applied && strict_cap) {
                 return;
             }
+            if self.quality_applied && strict_cap {
+                // Apple Silicon VT keeps `kVTCompressionPropertyKey_Quality` sticky once written;
+                // recreate the session without `Quality` when crossing into strict bitrate cap (`fb_c7e4e6ef`).
+                if let Ok(fresh) = Self::new_with_codec_and_qp(
+                    self.width,
+                    self.height,
+                    self.fps,
+                    self.bitrate_bps,
+                    self.is_hevc,
+                    Some((qmin, qmax)),
+                ) {
+                    *self = fresh;
+                }
+                return;
+            }
+            let first_qp = self.qp_bounds.is_none();
             self.qp_bounds = Some((qmin, qmax));
             let t = ((44.0 - f32::from(qmax)) / 22.0).clamp(0.0, 1.0);
             let quality = (0.65 + 0.31 * t).clamp(0.65, 0.96);
             let (k_qual, k_min_qp, k_max_qp) = vt_quality_prop_keys();
             unsafe {
-                self.set_cf_float32(k_qual, quality);
+                // Omit `kVTCompressionPropertyKey_Quality` under strict cap / `<= 25 Mbps` so
+                // Apple Silicon VT rate control honors `AverageBitRate` & `DataRateLimits` (`fb_c7e4e6ef`).
+                if !strict_cap {
+                    self.quality_applied = true;
+                    self.set_cf_float32(k_qual, quality);
+                }
                 if !k_min_qp.is_null() {
                     self.set_cf_int32(k_min_qp, i32::from(qmin));
                 }
                 if !k_max_qp.is_null() {
                     self.set_cf_int32(k_max_qp, i32::from(qmax));
+                }
+                if !first_qp || prev_strict != strict_cap {
+                    self.set_data_rate_limits(self.bitrate_bps);
                 }
             }
         }
@@ -4511,13 +4558,20 @@ mod win_mf {
             super::clamp_win_cpu_mft_dims(w, h, true)
         }
 
-        unsafe fn tag_bt709_studio_color(mt: &IMFMediaType) {
+        unsafe fn tag_bt709_studio_color(mt: &IMFMediaType, codec: kuku_proto::VideoFrameCodec) {
             unsafe {
                 let _ = mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
                 let _ = mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
-                // Advertise IEC 61966-2-1 sRGB transfer for desktop captures so dark grays match
-                // lossless sRGB `kuku-tile` patches; `strip_optional_layout_attrs` falls back to 709.
-                let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_sRGB.0 as u32);
+                // VP9 MFT produces cyan/magenta taskbar chroma blocks with `MFVideoTransFunc_sRGB`
+                // (`fb_2aa47f3a`); always tag `MFVideoTransFunc_709` for VP9.
+                let transfer_fn = if codec == kuku_proto::VideoFrameCodec::Vp9 {
+                    MFVideoTransFunc_709.0 as u32
+                } else {
+                    // Advertise IEC 61966-2-1 sRGB transfer for desktop captures so dark grays match
+                    // lossless sRGB `kuku-tile` patches; `strip_optional_layout_attrs` falls back to 709.
+                    MFVideoTransFunc_sRGB.0 as u32
+                };
+                let _ = mt.SetUINT32(&MF_MT_TRANSFER_FUNCTION, transfer_fn);
                 let _ = mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
                 let _ = mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1u64);
             }
@@ -4558,6 +4612,7 @@ mod win_mf {
             dims: (u32, u32),
             bps_clamped: u32,
             is_hw_mft: bool,
+            target_codec: kuku_proto::VideoFrameCodec,
             explicit_qp: Option<(u32, u32)>,
             is_static_refinement: bool,
             prev_qp: &mut (u32, u32),
@@ -4665,7 +4720,11 @@ mod win_mf {
                     let _ = api.SetValue(&CODECAPI_AVEncCommonQuality, &v_qual);
                     *prev_quality_pct = step_rate.quality_pct;
                 }
-                if *prev_qp != (qp_min, qp_max) {
+                if !matches!(
+                    target_codec,
+                    kuku_proto::VideoFrameCodec::Vp9 | kuku_proto::VideoFrameCodec::Av1
+                ) && *prev_qp != (qp_min, qp_max)
+                {
                     let v_qmin = make_variant_u32(qp_min);
                     let v_qmax = make_variant_u32(qp_max);
                     let _ = api.SetValue(&CODECAPI_AVEncVideoMinQP, &v_qmin);
@@ -4741,12 +4800,22 @@ mod win_mf {
                 // Bounded self-healing GOP on GPU hardware MFTs (~30-60s clean-point cadence so
                 // any transient driver/DPB glitch self-heals instead of persisting for 9.7 hours),
                 // while keeping long GOP on CPU fallback to avoid software IDR spikes.
-                let gop_candidates: &[u32] = if is_hw_mft {
+                // Cap VP9 MFT GOPSize to 300 (~5s at 60fps) so transient chroma/ref glitches
+                // self-heal rapidly (`fb_2aa47f3a`).
+                let gop_candidates: &[u32] = if target_codec == kuku_proto::VideoFrameCodec::Vp9 {
+                    &[300]
+                } else if is_hw_mft {
                     &[7_200, 14_400]
                 } else {
                     &[7_200, 65_535, 1_048_575]
                 };
-                let max_kdist = if is_hw_mft { 7_200u32 } else { 65_535u32 };
+                let max_kdist = if target_codec == kuku_proto::VideoFrameCodec::Vp9 {
+                    300u32
+                } else if is_hw_mft {
+                    7_200u32
+                } else {
+                    65_535u32
+                };
                 for &gop in gop_candidates {
                     let v_gop = make_variant_u32(gop);
                     if api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop).is_ok() {
@@ -4783,6 +4852,7 @@ mod win_mf {
                     (w_px, h_px),
                     bps_clamped,
                     is_hw_mft,
+                    target_codec,
                     explicit_qp,
                     false,
                     qp_state,
@@ -5009,7 +5079,7 @@ mod win_mf {
                         &windows::Win32::Media::MediaFoundation::MF_LOW_LATENCY,
                         1,
                     );
-                    Self::tag_bt709_studio_color(&out_type);
+                    Self::tag_bt709_studio_color(&out_type, target_codec);
                     Self::tag_visible_display_aperture(&out_type, w_px, h_px);
                     // Cascade `MF_MT_FRAME_RATE` across deduplicated candidates: negotiate `60fps`
                     // when `nominal_mft_fps <= 60` so GPU MFT rate controllers allocate full `1/60th`
@@ -5156,7 +5226,7 @@ mod win_mf {
                         &windows::Win32::Media::MediaFoundation::MF_LOW_LATENCY,
                         1,
                     );
-                    Self::tag_bt709_studio_color(&in_type);
+                    Self::tag_bt709_studio_color(&in_type, target_codec);
                     Self::tag_visible_display_aperture(&in_type, w_px, h_px);
                     let _ = in_type.SetUINT32(&MF_MT_DEFAULT_STRIDE, w_px);
                     let mut last_in_err = None;
@@ -6597,6 +6667,7 @@ mod win_mf {
                         (self.width, self.height),
                         clamped,
                         !self.is_sw_cpu_mft,
+                        self.active_codec,
                         self.explicit_qp_bounds,
                         allow_rc_pulse,
                         &mut self.applied_qp_bounds,
@@ -6706,6 +6777,7 @@ mod win_mf {
                         (self.width, self.height),
                         self.bitrate_bps,
                         is_hw_mft,
+                        self.active_codec,
                         self.explicit_qp_bounds,
                         allow_rc_pulse,
                         &mut self.applied_qp_bounds,
@@ -7444,6 +7516,7 @@ mod win_mf {
                             (self.width, self.height),
                             self.bitrate_bps,
                             !self.is_sw_cpu_mft,
+                            self.active_codec,
                             self.explicit_qp_bounds,
                             allow_rc_pulse,
                             &mut self.applied_qp_bounds,
