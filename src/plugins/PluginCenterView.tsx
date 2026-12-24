@@ -2,6 +2,7 @@ import {
   ArrowLeft,
   CheckCircle2,
   ChevronRight,
+  Download,
   ExternalLink,
   Flag,
   Layers,
@@ -16,6 +17,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Star,
   Trash2,
 } from "lucide-react";
 import {
@@ -82,6 +84,7 @@ export interface PluginCenterViewProps {
   migrationSignals?: LegacyMigrationSignals;
   initialFocusPluginId?: OfficialPluginId | null;
   cloudApiBase?: string;
+  isSignedIn?: boolean;
   killSwitchPubkeyHex?: string;
   authToken?: string;
   onShowToast?: (msg: string) => void;
@@ -127,6 +130,7 @@ export function PluginCenterView({
   migrationSignals,
   initialFocusPluginId,
   cloudApiBase,
+  isSignedIn = false,
   killSwitchPubkeyHex,
   authToken,
   onShowToast,
@@ -210,6 +214,41 @@ export function PluginCenterView({
       createdAtMs: number;
     }>
   >([]);
+  const [reviewsTarget, setReviewsTarget] = useState<{
+    pluginId: string;
+    name: string;
+    version: string;
+  } | null>(null);
+  const [reviewsLoading, setReviewsLoading] = useState(false);
+  const [reviewsPage, setReviewsPage] = useState<{
+    pluginId: string;
+    totalDownloads: number;
+    uniqueDownloaders: number;
+    ratingAvgX100: number;
+    ratingCount: number;
+    verifiedRatingCount: number;
+    ratingDistribution: number[];
+    myReview?: {
+      id: string;
+      rating: number;
+      comment: string;
+      verifiedDownload: boolean;
+    } | null;
+    reviews: Array<{
+      id: string;
+      pluginVersion?: string;
+      userLabel: string;
+      rating: number;
+      comment: string;
+      verifiedDownload: boolean;
+      authorReply?: string | null;
+      authorRepliedBy?: string | null;
+      updatedAtMs: number;
+    }>;
+  } | null>(null);
+  const [reviewRating, setReviewRating] = useState(5);
+  const [reviewComment, setReviewComment] = useState("");
+  const [reviewBusy, setReviewBusy] = useState(false);
   const [sandboxPluginId, setSandboxPluginId] = useState<string | null>(null);
   const [developerMode, setDeveloperMode] = useState<boolean>(() => {
     if (isStore || isWebRuntime) return false;
@@ -279,6 +318,10 @@ export function PluginCenterView({
         setReportPluginId(null);
         return true;
       }
+      if (reviewsTarget) {
+        setReviewsTarget(null);
+        return true;
+      }
       return false;
     };
     return () => {
@@ -291,6 +334,7 @@ export function PluginCenterView({
     uninstallPluginId,
     installDialogOpen,
     reportPluginId,
+    reviewsTarget,
   ]);
 
   const enabledCount = useMemo(
@@ -319,11 +363,94 @@ export function PluginCenterView({
     ? getOfficialPluginDescriptor(uninstallPluginId)
     : undefined;
 
+  const MAX_LOCAL_KPK_BYTES = 15 * 1024 * 1024;
+  const effectiveCloudBase = (cloudApiBase ?? "").trim();
+
+  useEffect(() => {
+    if (isStore || !effectiveCloudBase) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const remoteMod = await import("@/api/remote");
+        const items = await remoteMod.fetchCloudPluginCatalog(effectiveCloudBase, {
+          platform: isNativeMobilePlatform ? "android_full" : isWebRuntime ? "web" : "desktop",
+          flavor: "full",
+          channel: "website",
+          hostApi: 1,
+        });
+        if (!cancelled && items.length > 0) {
+          setCloudCatalogItems(items);
+          setCloudCatalogCount(items.length);
+        }
+      } catch {
+        // Silent background metadata fetch; user can manually retry via Sync.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isStore, effectiveCloudBase, isNativeMobilePlatform, isWebRuntime]);
+
+  const cloudMetaById = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        installCount?: number;
+        uniqueDownloaderCount?: number;
+        ratingAvgX100?: number;
+        ratingCount?: number;
+      }
+    >();
+    if (isStore) return map;
+    for (const item of cloudCatalogItems) {
+      const id = String(item.pluginId ?? item.plugin_id ?? "");
+      if (!id) continue;
+      const installCount =
+        typeof (item.installCount ?? item.install_count) === "number"
+          ? Number(item.installCount ?? item.install_count)
+          : undefined;
+      const uniqueDownloaderCount =
+        typeof (item.uniqueDownloaderCount ?? item.unique_downloader_count) === "number"
+          ? Number(item.uniqueDownloaderCount ?? item.unique_downloader_count)
+          : undefined;
+      const ratingAvgX100 =
+        typeof (item.ratingAvgX100 ?? item.rating_avg_x100) === "number"
+          ? Number(item.ratingAvgX100 ?? item.rating_avg_x100)
+          : undefined;
+      const ratingCount =
+        typeof (item.ratingCount ?? item.rating_count) === "number"
+          ? Number(item.ratingCount ?? item.rating_count)
+          : undefined;
+      map.set(id, { installCount, uniqueDownloaderCount, ratingAvgX100, ratingCount });
+    }
+    return map;
+  }, [isStore, cloudCatalogItems]);
+
   const handleTogglePlugin = (plugin: OfficialPluginDescriptor, checked: boolean) => {
     if (checked) {
       const ok = pluginRegistry.enablePlugin(plugin.id);
       if (ok) {
         onShowToast?.(t("plugins.enabledToast", { name: t(plugin.titleKey) }));
+        if (!isStore && effectiveCloudBase) {
+          void (async () => {
+            try {
+              const remoteMod = await import("@/api/remote");
+              await remoteMod.recordCloudPluginDownload(
+                effectiveCloudBase,
+                plugin.id,
+                {
+                  pluginVersion: plugin.version,
+                  clientPlatform: isNativeMobilePlatform ? "mobile" : isWebRuntime ? "web" : "desktop",
+                  appVersion: sandboxHostContext?.appVersion ?? "0.1.9",
+                  source: "builtin_enable",
+                },
+                authToken
+              );
+            } catch {
+              // Best-effort telemetry; never block enabling.
+            }
+          })();
+        }
       }
     } else {
       pluginRegistry.disablePlugin(plugin.id);
@@ -347,9 +474,6 @@ export function PluginCenterView({
     setUninstallPluginId(null);
     setPurgeOnUninstall(false);
   };
-
-  const MAX_LOCAL_KPK_BYTES = 15 * 1024 * 1024;
-  const effectiveCloudBase = (cloudApiBase ?? "").trim();
 
   const handleSelectKpkFile = (ev: React.ChangeEvent<HTMLInputElement>) => {
     const file = ev.target.files?.[0];
@@ -534,6 +658,18 @@ export function PluginCenterView({
           snap as Parameters<typeof pluginRegistry.applyNativeSnapshot>[0]
         );
       }
+      void remoteMod.recordCloudPluginDownload(
+        effectiveCloudBase,
+        manifest.id,
+        {
+          releaseId: rel.id,
+          pluginVersion: manifest.version,
+          clientPlatform: isNativeMobilePlatform ? "mobile" : "desktop",
+          appVersion: sandboxHostContext?.appVersion ?? "0.1.9",
+          source: "cloud_kpk",
+        },
+        authToken
+      );
       onShowToast?.(
         t("plugins.cloudInstalledToast", {
           id: manifest.id,
@@ -595,7 +731,7 @@ export function PluginCenterView({
   const handleOpenMyFeedback = async () => {
     if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) return;
     setMyFeedbackOpen(true);
-    if (!effectiveCloudBase || !authToken) {
+    if (!effectiveCloudBase || (!authToken && !isSignedIn)) {
       setMyFeedbackItems([]);
       return;
     }
@@ -608,6 +744,85 @@ export function PluginCenterView({
       setMyFeedbackItems([]);
     } finally {
       setMyFeedbackLoading(false);
+    }
+  };
+
+  const handleOpenReviews = async (target: { pluginId: string; name: string; version: string }) => {
+    if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) return;
+    setReviewsTarget(target);
+    setReviewsPage(null);
+    setReviewRating(5);
+    setReviewComment("");
+    if (!effectiveCloudBase) return;
+    setReviewsLoading(true);
+    try {
+      const remoteMod = await import("@/api/remote");
+      const page = await remoteMod.fetchCloudPluginReviews(
+        effectiveCloudBase,
+        target.pluginId,
+        authToken
+      );
+      setReviewsPage(page);
+      if (page.myReview) {
+        setReviewRating(page.myReview.rating);
+        setReviewComment(page.myReview.comment);
+      }
+    } catch {
+      setReviewsPage(null);
+    } finally {
+      setReviewsLoading(false);
+    }
+  };
+
+  const handleSubmitReview = async () => {
+    if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) return;
+    if (!reviewsTarget || !effectiveCloudBase) return;
+    if (!isSignedIn && !authToken) {
+      onShowToast?.(t("plugins.reviewsSignInRequired"));
+      return;
+    }
+    setReviewBusy(true);
+    try {
+      const remoteMod = await import("@/api/remote");
+      await remoteMod.submitCloudPluginReview(
+        effectiveCloudBase,
+        reviewsTarget.pluginId,
+        {
+          rating: reviewRating,
+          comment: reviewComment.trim(),
+          pluginVersion: reviewsTarget.version,
+        },
+        authToken
+      );
+      onShowToast?.(t("plugins.reviewsSubmittedToast"));
+      const page = await remoteMod.fetchCloudPluginReviews(
+        effectiveCloudBase,
+        reviewsTarget.pluginId,
+        authToken
+      );
+      setReviewsPage(page);
+      setCloudCatalogItems((prev) =>
+        prev.map((it) => {
+          const cid = String(it.pluginId ?? it.plugin_id ?? "");
+          if (cid !== reviewsTarget.pluginId) return it;
+          return {
+            ...it,
+            ratingAvgX100: page.ratingAvgX100,
+            ratingCount: page.ratingCount,
+            installCount: page.totalDownloads,
+            uniqueDownloaderCount: page.uniqueDownloaders,
+          };
+        })
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.toLowerCase().includes("own plugin")) {
+        onShowToast?.(t("plugins.reviewsSelfForbidden"));
+      } else {
+        onShowToast?.(t("plugins.reviewsFailedToast"));
+      }
+    } finally {
+      setReviewBusy(false);
     }
   };
 
@@ -850,6 +1065,29 @@ export function PluginCenterView({
                           {t("plugins.dualPeerBadge")}
                         </Badge>
                       )}
+                      {!isStore && (() => {
+                        const meta = cloudMetaById.get(plugin.id);
+                        if (!meta) return null;
+                        const dl = meta.installCount ?? 0;
+                        const rc = meta.ratingCount ?? 0;
+                        const avg = meta.ratingAvgX100 ?? 0;
+                        return (
+                          <>
+                            {dl > 0 && (
+                              <Badge variant="outline" className="gap-1 font-normal">
+                                <Download className="size-3" />
+                                {t("plugins.downloadsBadge", { count: dl })}
+                              </Badge>
+                            )}
+                            {rc > 0 && (
+                              <Badge variant="outline" className="gap-1 font-normal">
+                                <Star className="size-3 fill-amber-400 text-amber-500" />
+                                {(avg / 100).toFixed(1)} ({rc})
+                              </Badge>
+                            )}
+                          </>
+                        );
+                      })()}
                     </div>
                     <p className="ku-plugins-card-desc">
                       {t(plugin.descKey)}
@@ -941,6 +1179,22 @@ export function PluginCenterView({
                     )}
                     {!isStore && effectiveCloudBase && (
                       <>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                          onClick={() => {
+                            void handleOpenReviews({
+                              pluginId: plugin.id,
+                              name: t(plugin.titleKey),
+                              version: plugin.version,
+                            });
+                          }}
+                        >
+                          <Star className="size-3" />
+                          {t("plugins.reviewsBtn")}
+                        </Button>
                         <Button
                           type="button"
                           variant="ghost"
@@ -1294,6 +1548,33 @@ export function PluginCenterView({
                               ? t("plugins.cloudInstalledBadge")
                               : cpub}
                         </Badge>
+                        {(() => {
+                          const dl = Number(item.installCount ?? item.install_count ?? 0);
+                          const uq = Number(item.uniqueDownloaderCount ?? item.unique_downloader_count ?? 0);
+                          const rc = Number(item.ratingCount ?? item.rating_count ?? 0);
+                          const avg = Number(item.ratingAvgX100 ?? item.rating_avg_x100 ?? 0);
+                          return (
+                            <>
+                              {dl > 0 && (
+                                <Badge variant="outline" className="gap-1 font-normal">
+                                  <Download className="size-3" />
+                                  {t("plugins.downloadsBadge", { count: dl })}
+                                </Badge>
+                              )}
+                              {uq > 0 && (
+                                <Badge variant="outline" className="font-normal">
+                                  {t("plugins.uniqueUsersBadge", { count: uq })}
+                                </Badge>
+                              )}
+                              {rc > 0 && (
+                                <Badge variant="outline" className="gap-1 font-normal">
+                                  <Star className="size-3 fill-amber-400 text-amber-500" />
+                                  {(avg / 100).toFixed(1)} ({rc})
+                                </Badge>
+                              )}
+                            </>
+                          );
+                        })()}
                       </div>
                       {cdesc && <p className="ku-plugins-card-desc">{cdesc}</p>}
                     </div>
@@ -1313,6 +1594,22 @@ export function PluginCenterView({
                       )}
                     </div>
                     <div className="ku-plugins-card-actions">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                        onClick={() => {
+                          void handleOpenReviews({
+                            pluginId: cid,
+                            name: cname,
+                            version: cver,
+                          });
+                        }}
+                      >
+                        <Star className="size-3" />
+                        {t("plugins.reviewsBtn")}
+                      </Button>
                       <Button
                         type="button"
                         variant="ghost"
@@ -1603,6 +1900,188 @@ export function PluginCenterView({
                 }}
               >
                 {t("plugins.feedbackSubmitBtn")}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
+
+      {!isStore && (
+        <Dialog
+          open={Boolean(reviewsTarget)}
+          onOpenChange={(open) => {
+            if (!open) setReviewsTarget(null);
+          }}
+        >
+          <DialogContent className="w-[min(calc(100dvw-24px),36rem)] max-h-[84dvh] max-w-xl overflow-y-auto">
+            <DialogHeader>
+              <DialogTitle>{t("plugins.reviewsTitle")}</DialogTitle>
+              <DialogDescription>
+                {reviewsTarget ? `${reviewsTarget.name} (${reviewsTarget.pluginId})` : ""}
+              </DialogDescription>
+            </DialogHeader>
+            {reviewsLoading ? (
+              <div className="py-6 text-center text-xs text-muted-foreground">
+                {t("plugins.loadingPanel")}
+              </div>
+            ) : (
+              <div className="flex flex-col gap-4 text-xs">
+                {reviewsPage && (
+                  <div className="flex flex-wrap items-center gap-4 rounded-lg border border-border/70 bg-muted/30 p-3">
+                    <div className="flex flex-col items-center">
+                      <span className="text-2xl font-bold leading-none">
+                        {reviewsPage.ratingCount > 0
+                          ? (reviewsPage.ratingAvgX100 / 100).toFixed(1)
+                          : "-"}
+                      </span>
+                      <div className="mt-1 flex items-center gap-0.5">
+                        {[1, 2, 3, 4, 5].map((n) => (
+                          <Star
+                            key={n}
+                            className={`size-3 ${
+                              n <= Math.round(reviewsPage.ratingAvgX100 / 100)
+                                ? "fill-amber-400 text-amber-500"
+                                : "text-muted-foreground/40"
+                            }`}
+                          />
+                        ))}
+                      </div>
+                      <span className="mt-0.5 text-[11px] text-muted-foreground">
+                        {t("plugins.reviewsSummaryCounts", {
+                          ratings: reviewsPage.ratingCount,
+                          downloads: reviewsPage.totalDownloads,
+                          users: reviewsPage.uniqueDownloaders,
+                        })}
+                      </span>
+                    </div>
+                    <div className="flex min-w-[160px] flex-1 flex-col gap-1">
+                      {[5, 4, 3, 2, 1].map((star) => {
+                        const cnt = reviewsPage.ratingDistribution?.[star - 1] ?? 0;
+                        const pct =
+                          reviewsPage.ratingCount > 0
+                            ? Math.round((cnt / reviewsPage.ratingCount) * 100)
+                            : 0;
+                        return (
+                          <div key={star} className="flex items-center gap-2 text-[11px]">
+                            <span className="w-5 text-right">{star}</span>
+                            <div className="h-2 flex-1 overflow-hidden rounded-full bg-muted">
+                              <div
+                                className="h-full rounded-full bg-amber-400"
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                            <span className="w-6 text-right text-muted-foreground">{cnt}</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex flex-col gap-2 rounded-lg border border-border/70 p-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium">{t("plugins.reviewsYourRatingLabel")}</span>
+                    <div className="flex items-center gap-1">
+                      {[1, 2, 3, 4, 5].map((n) => (
+                        <button
+                          key={n}
+                          type="button"
+                          aria-label={`${n}`}
+                          className="p-0.5"
+                          onClick={() => setReviewRating(n)}
+                        >
+                          <Star
+                            className={`size-5 ${
+                              n <= reviewRating
+                                ? "fill-amber-400 text-amber-500"
+                                : "text-muted-foreground/40"
+                            }`}
+                          />
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <textarea
+                    value={reviewComment}
+                    maxLength={1000}
+                    rows={3}
+                    onChange={(ev) => setReviewComment(ev.target.value)}
+                    placeholder={t("plugins.reviewsCommentPlaceholder")}
+                    className="rounded-md border border-input bg-background px-2.5 py-1.5 text-xs"
+                  />
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-muted-foreground">
+                      {!isSignedIn && !authToken
+                        ? t("plugins.reviewsSignInRequired")
+                        : reviewsPage?.myReview?.verifiedDownload
+                          ? t("plugins.reviewsVerifiedBadge")
+                          : ""}
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={reviewBusy || (!isSignedIn && !authToken)}
+                      onClick={() => {
+                        void handleSubmitReview();
+                      }}
+                    >
+                      {reviewsPage?.myReview
+                        ? t("plugins.reviewsUpdateBtn")
+                        : t("plugins.reviewsSubmitBtn")}
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-2">
+                  {!reviewsPage || reviewsPage.reviews.length === 0 ? (
+                    <div className="py-4 text-center text-xs text-muted-foreground">
+                      {t("plugins.reviewsEmpty")}
+                    </div>
+                  ) : (
+                    reviewsPage.reviews.map((rev) => (
+                      <Card key={rev.id} className="flex flex-col gap-1.5 p-3 shadow-none">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-semibold">{rev.userLabel}</span>
+                            {rev.verifiedDownload && (
+                              <Badge variant="secondary" className="text-[10px]">
+                                {t("plugins.reviewsVerifiedBadge")}
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-0.5">
+                            {[1, 2, 3, 4, 5].map((n) => (
+                              <Star
+                                key={n}
+                                className={`size-3 ${
+                                  n <= rev.rating
+                                    ? "fill-amber-400 text-amber-500"
+                                    : "text-muted-foreground/30"
+                                }`}
+                              />
+                            ))}
+                          </div>
+                        </div>
+                        {rev.comment && (
+                          <p className="text-[11px] text-muted-foreground">{rev.comment}</p>
+                        )}
+                        {rev.authorReply && (
+                          <div className="mt-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-[11px]">
+                            <span className="font-medium">
+                              {t("plugins.feedbackAuthorReplyPrefix")}{" "}
+                            </span>
+                            <span>{rev.authorReply}</span>
+                          </div>
+                        )}
+                      </Card>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={() => setReviewsTarget(null)}>
+                {t("plugins.closeBtn")}
               </Button>
             </DialogFooter>
           </DialogContent>

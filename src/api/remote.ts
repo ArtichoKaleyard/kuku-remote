@@ -5379,6 +5379,49 @@ export async function fetchCloudPluginRevocations(
   return await resp.text();
 }
 
+async function callCloudPluginMarketJson<T>(
+  cloudBaseUrl: string,
+  method: "GET" | "POST",
+  path: string,
+  body?: unknown,
+  authToken?: string
+): Promise<T> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    throw new Error("cloud plugin marketplace disabled on store builds");
+  }
+  if (hasNativeRuntime()) {
+    return invoke<T>("cloud_plugin_market_api", {
+      method,
+      path,
+      bodyJson: body !== undefined ? JSON.stringify(body) : null,
+    });
+  }
+  const base = cloudBaseUrl.trim().replace(/\/+$/, "");
+  if (!base) {
+    throw new Error("cloud base URL missing");
+  }
+  const headers: Record<string, string> = {};
+  if (body !== undefined) {
+    headers["content-type"] = "application/json";
+  }
+  if (authToken && authToken.trim()) {
+    headers.authorization = `Bearer ${authToken.trim()}`;
+  }
+  const resp = await fetch(`${base}${path}`, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}${text ? `: ${text.slice(0, 120)}` : ""}`);
+  }
+  if (!text.trim()) {
+    return {} as T;
+  }
+  return JSON.parse(text) as T;
+}
+
 export async function submitCloudPluginAbuseReport(
   cloudBaseUrl: string,
   pluginId: string,
@@ -5389,21 +5432,18 @@ export async function submitCloudPluginAbuseReport(
   if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
     return false;
   }
-  const base = cloudBaseUrl.trim().replace(/\/+$/, "");
-  if (!base) return false;
-  const headers: Record<string, string> = { "content-type": "application/json" };
-  if (authToken && authToken.trim()) {
-    headers.authorization = `Bearer ${authToken.trim()}`;
+  try {
+    await callCloudPluginMarketJson(
+      cloudBaseUrl,
+      "POST",
+      `/v1/plugins/${encodeURIComponent(pluginId)}/report`,
+      { reason, detail },
+      authToken
+    );
+    return true;
+  } catch {
+    return false;
   }
-  const resp = await fetch(
-    `${base}/v1/plugins/${encodeURIComponent(pluginId)}/report`,
-    {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ reason, detail }),
-    }
-  );
-  return resp.ok;
 }
 
 export interface CloudPluginReleaseInfo {
@@ -5429,6 +5469,34 @@ export interface CloudPluginFeedbackItem {
   authorRepliedBy?: string | null;
   authorRepliedAtMs?: number | null;
   createdAtMs: number;
+}
+
+export interface CloudPluginReviewItem {
+  id: string;
+  pluginId: string;
+  pluginVersion?: string;
+  userLabel: string;
+  rating: number;
+  comment: string;
+  verifiedDownload: boolean;
+  status: string;
+  authorReply?: string | null;
+  authorRepliedBy?: string | null;
+  authorRepliedAtMs?: number | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface CloudPluginReviewsPage {
+  pluginId: string;
+  totalDownloads: number;
+  uniqueDownloaders: number;
+  ratingAvgX100: number;
+  ratingCount: number;
+  verifiedRatingCount: number;
+  ratingDistribution: number[];
+  myReview?: CloudPluginReviewItem | null;
+  reviews: CloudPluginReviewItem[];
 }
 
 export async function fetchCloudPluginLatestRelease(
@@ -5462,7 +5530,7 @@ export async function downloadCloudPluginKpkBytes(
   const base = cloudBaseUrl.trim().replace(/\/+$/, "");
   const fallbackUrl = `${base}/v1/plugins/${encodeURIComponent(
     release.pluginId
-  )}/releases/${encodeURIComponent(release.id)}/download`;
+  )}/releases/${encodeURIComponent(release.id)}/download?record=0`;
   const targetUrl =
     release.downloadUrl && release.downloadUrl.startsWith("https://")
       ? release.downloadUrl
@@ -5473,6 +5541,69 @@ export async function downloadCloudPluginKpkBytes(
   }
   const buf = await resp.arrayBuffer();
   return new Uint8Array(buf);
+}
+
+export async function recordCloudPluginDownload(
+  cloudBaseUrl: string,
+  pluginId: string,
+  payload: {
+    releaseId?: string;
+    pluginVersion?: string;
+    clientPlatform?: string;
+    appVersion?: string;
+    deviceId?: string;
+    source: "cloud_kpk" | "builtin_enable" | "cdn_download";
+  },
+  authToken?: string
+): Promise<boolean> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    return false;
+  }
+  try {
+    await callCloudPluginMarketJson(
+      cloudBaseUrl,
+      "POST",
+      `/v1/plugins/${encodeURIComponent(pluginId)}/downloads`,
+      payload,
+      authToken
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchCloudPluginReviews(
+  cloudBaseUrl: string,
+  pluginId: string,
+  authToken?: string
+): Promise<CloudPluginReviewsPage> {
+  return callCloudPluginMarketJson<CloudPluginReviewsPage>(
+    cloudBaseUrl,
+    "GET",
+    `/v1/plugins/${encodeURIComponent(pluginId)}/reviews`,
+    undefined,
+    authToken
+  );
+}
+
+export async function submitCloudPluginReview(
+  cloudBaseUrl: string,
+  pluginId: string,
+  payload: {
+    rating: number;
+    comment: string;
+    pluginVersion?: string;
+  },
+  authToken?: string
+): Promise<CloudPluginReviewItem> {
+  return callCloudPluginMarketJson<CloudPluginReviewItem>(
+    cloudBaseUrl,
+    "POST",
+    `/v1/plugins/${encodeURIComponent(pluginId)}/reviews`,
+    payload,
+    authToken
+  );
 }
 
 export async function submitCloudPluginFeedback(
@@ -5492,21 +5623,18 @@ export async function submitCloudPluginFeedback(
   if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
     return false;
   }
-  const base = cloudBaseUrl.trim().replace(/\/+$/, "");
-  if (!base) return false;
-  const headers: Record<string, string> = { "content-type": "application/json" };
-  if (authToken && authToken.trim()) {
-    headers.authorization = `Bearer ${authToken.trim()}`;
+  try {
+    await callCloudPluginMarketJson(
+      cloudBaseUrl,
+      "POST",
+      `/v1/plugins/${encodeURIComponent(pluginId)}/feedback`,
+      payload,
+      authToken
+    );
+    return true;
+  } catch {
+    return false;
   }
-  const resp = await fetch(
-    `${base}/v1/plugins/${encodeURIComponent(pluginId)}/feedback`,
-    {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-    }
-  );
-  return resp.ok;
 }
 
 export async function fetchMyCloudPluginFeedback(
@@ -5517,13 +5645,13 @@ export async function fetchMyCloudPluginFeedback(
     return [];
   }
   const base = cloudBaseUrl.trim().replace(/\/+$/, "");
-  if (!base || !authToken?.trim()) return [];
-  const resp = await fetch(`${base}/v1/plugins/my-feedback`, {
-    headers: { authorization: `Bearer ${authToken.trim()}` },
-  });
-  if (!resp.ok) {
-    throw new Error(`HTTP ${resp.status}`);
-  }
-  const json = (await resp.json()) as { items?: CloudPluginFeedbackItem[] };
+  if (!hasNativeRuntime() && (!base || !authToken?.trim())) return [];
+  const json = await callCloudPluginMarketJson<{ items?: CloudPluginFeedbackItem[] }>(
+    cloudBaseUrl,
+    "GET",
+    "/v1/plugins/my-feedback",
+    undefined,
+    authToken
+  );
   return Array.isArray(json.items) ? json.items : [];
 }

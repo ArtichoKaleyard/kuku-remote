@@ -4288,7 +4288,22 @@
     "cloudInstallBtn": "Instalar",
     "cloudInstallingBtn": "Instalando...",
     "cloudInstalledToast": "Verificado e instalado {id} v{version}.",
-    "cloudInstallFailedToast": "Error al instalar: {error}"
+    "cloudInstallFailedToast": "Error al instalar: {error}",
+    "downloadsBadge": "{count} descargas",
+    "uniqueUsersBadge": "{count} usuarios",
+    "reviewsBtn": "Reseñas",
+    "reviewsTitle": "Valoraciones y reseñas",
+    "reviewsSummaryCounts": "{ratings} valoraciones · {downloads} descargas · {users} usuarios",
+    "reviewsYourRatingLabel": "Tu valoración",
+    "reviewsCommentPlaceholder": "Comparte tu experiencia o sugerencias (opcional)...",
+    "reviewsSubmitBtn": "Enviar reseña",
+    "reviewsUpdateBtn": "Actualizar",
+    "reviewsSignInRequired": "Inicia sesión en tu cuenta KuKu para valorar este complemento.",
+    "reviewsVerifiedBadge": "Descarga verificada",
+    "reviewsEmpty": "Aún no hay reseñas.",
+    "reviewsSubmittedToast": "Reseña guardada.",
+    "reviewsFailedToast": "No se pudo enviar la reseña.",
+    "reviewsSelfForbidden": "No puedes valorar tu propio complemento."
   },
   "pluginCatalog": {
     "terminal": {

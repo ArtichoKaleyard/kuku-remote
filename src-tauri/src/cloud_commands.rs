@@ -1240,6 +1240,95 @@ pub async fn submit_app_feedback(
 
 #[cfg(feature = "cloud")]
 #[tauri::command]
+pub async fn cloud_plugin_market_api(
+    method: String,
+    path: String,
+    body_json: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    if !kuku_remote_backend::plugin_host::is_dynamic_plugins_allowed() {
+        return Err("dynamic plugin marketplace is disabled in this channel".to_owned());
+    }
+    let clean_method = method.trim().to_ascii_uppercase();
+    if clean_method != "GET" && clean_method != "POST" {
+        return Err("unsupported HTTP method".to_owned());
+    }
+    let clean_path = path.trim();
+    if !clean_path.starts_with("/v1/plugins/")
+        || clean_path.len() > 256
+        || clean_path.contains("..")
+        || clean_path.contains("://")
+        || clean_path.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("invalid plugin marketplace path".to_owned());
+    }
+    let (base_url, tok_opt) = state
+        .account
+        .read()
+        .ok()
+        .map(|a| {
+            let u = a
+                .cloud_url
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+            (u.trim_end_matches('/').to_owned(), a.access_token.clone())
+        })
+        .unwrap_or_else(|| (kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.trim_end_matches('/').to_owned(), None));
+    let url = format!("{base_url}{clean_path}");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("http client init failed: {e}"))?;
+    let mut req = if clean_method == "POST" {
+        client
+            .post(&url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body_json.unwrap_or_else(|| "{}".to_owned()))
+    } else {
+        client.get(&url)
+    };
+    if let Some(tok) = tok_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.bearer_auth(tok);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("network error: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let detail = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .or_else(|| v.get("message"))
+                    .and_then(|x| x.as_str())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| text.chars().take(160).collect());
+        return Err(format!("HTTP {}: {}", status.as_u16(), detail));
+    }
+    if text.trim().is_empty() {
+        return Ok(serde_json::json!({ "ok": true }));
+    }
+    serde_json::from_str::<serde_json::Value>(&text)
+        .map_err(|e| format!("invalid json response: {e}"))
+}
+
+#[cfg(not(feature = "cloud"))]
+#[tauri::command]
+pub async fn cloud_plugin_market_api(
+    _method: String,
+    _path: String,
+    _body_json: Option<String>,
+    _state: State<'_, RemoteAppState>,
+) -> Result<serde_json::Value, String> {
+    Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
+#[cfg(feature = "cloud")]
+#[tauri::command]
 pub async fn lookup_app_feedback_tickets(
     tickets: Vec<kuku_proto::CloudFeedbackLookupTicket>,
     state: State<'_, RemoteAppState>,

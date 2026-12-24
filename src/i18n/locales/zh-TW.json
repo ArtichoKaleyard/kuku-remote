@@ -4288,7 +4288,22 @@
     "cloudInstallBtn": "安裝",
     "cloudInstallingBtn": "安裝中...",
     "cloudInstalledToast": "已驗簽並安裝 {id} v{version}。",
-    "cloudInstallFailedToast": "安裝失敗：{error}"
+    "cloudInstallFailedToast": "安裝失敗：{error}",
+    "downloadsBadge": "{count} 次下載",
+    "uniqueUsersBadge": "{count} 位使用者",
+    "reviewsBtn": "評分",
+    "reviewsTitle": "外掛評分與評價",
+    "reviewsSummaryCounts": "{ratings} 則評分 · {downloads} 次下載 · {users} 位使用者",
+    "reviewsYourRatingLabel": "我的評分",
+    "reviewsCommentPlaceholder": "分享使用體驗、穩定性或改進建議（可選）...",
+    "reviewsSubmitBtn": "提交評分",
+    "reviewsUpdateBtn": "更新評分",
+    "reviewsSignInRequired": "請先登入 KuKu 帳號後再提交評分評價。",
+    "reviewsVerifiedBadge": "已驗證下載",
+    "reviewsEmpty": "暫無使用者評價，來寫下第一則吧。",
+    "reviewsSubmittedToast": "評分評價已儲存。",
+    "reviewsFailedToast": "評分提交失敗，請稍後重試。",
+    "reviewsSelfForbidden": "不能給自己發布的外掛評分。"
   },
   "pluginCatalog": {
     "terminal": {

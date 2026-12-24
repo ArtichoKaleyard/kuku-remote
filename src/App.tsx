@@ -24296,6 +24296,7 @@ export default function App() {
           backHandlerRef={pluginsBackHandlerRef}
           migrationSignals={pluginMigrationSignals}
           cloudApiBase={account?.cloud_url ?? ""}
+          isSignedIn={Boolean(account?.signed_in)}
           onShowToast={showToast}
           onOpenSettingsSection={(sec) => openSettings(sec)}
           onOpenPluginWorkspace={handleOpenPluginWorkspace}

@@ -4288,7 +4288,22 @@
     "cloudInstallBtn": "Установить",
     "cloudInstallingBtn": "Установка...",
     "cloudInstalledToast": "{id} v{version} проверен и установлен.",
-    "cloudInstallFailedToast": "Ошибка установки: {error}"
+    "cloudInstallFailedToast": "Ошибка установки: {error}",
+    "downloadsBadge": "{count} скачиваний",
+    "uniqueUsersBadge": "{count} польз.",
+    "reviewsBtn": "Отзывы",
+    "reviewsTitle": "Оценки и отзывы о плагине",
+    "reviewsSummaryCounts": "{ratings} оценок · {downloads} скачиваний · {users} польз.",
+    "reviewsYourRatingLabel": "Ваша оценка",
+    "reviewsCommentPlaceholder": "Поделитесь впечатлениями или предложениями (необязательно)...",
+    "reviewsSubmitBtn": "Отправить",
+    "reviewsUpdateBtn": "Обновить",
+    "reviewsSignInRequired": "Войдите в аккаунт KuKu, чтобы оставить оценку.",
+    "reviewsVerifiedBadge": "Скачивание подтверждено",
+    "reviewsEmpty": "Отзывов пока нет.",
+    "reviewsSubmittedToast": "Отзыв сохранен.",
+    "reviewsFailedToast": "Не удалось отправить отзыв.",
+    "reviewsSelfForbidden": "Нельзя оценивать собственный плагин."
   },
   "pluginCatalog": {
     "terminal": {

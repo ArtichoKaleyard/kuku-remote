@@ -4288,7 +4288,22 @@
     "cloudInstallBtn": "インストール",
     "cloudInstallingBtn": "導入中...",
     "cloudInstalledToast": "{id} v{version} を検証・導入しました。",
-    "cloudInstallFailedToast": "導入に失敗: {error}"
+    "cloudInstallFailedToast": "導入に失敗: {error}",
+    "downloadsBadge": "{count} 回DL",
+    "uniqueUsersBadge": "{count} 人",
+    "reviewsBtn": "評価",
+    "reviewsTitle": "プラグイン評価・レビュー",
+    "reviewsSummaryCounts": "{ratings} 件の評価 · {downloads} 回DL · {users} ユーザー",
+    "reviewsYourRatingLabel": "あなたの評価",
+    "reviewsCommentPlaceholder": "使い勝手や安定性などの感想を入力（任意）...",
+    "reviewsSubmitBtn": "評価を送信",
+    "reviewsUpdateBtn": "評価を更新",
+    "reviewsSignInRequired": "評価を投稿するには KuKu アカウントにログインしてください。",
+    "reviewsVerifiedBadge": "DL確認済み",
+    "reviewsEmpty": "まだレビューはありません。",
+    "reviewsSubmittedToast": "評価を保存しました。",
+    "reviewsFailedToast": "評価の送信に失敗しました。",
+    "reviewsSelfForbidden": "自分のプラグインは評価できません。"
   },
   "pluginCatalog": {
     "terminal": {

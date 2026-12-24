@@ -4288,7 +4288,22 @@
     "cloudInstallBtn": "설치",
     "cloudInstallingBtn": "설치 중...",
     "cloudInstalledToast": "{id} v{version} 검증 및 설치 완료.",
-    "cloudInstallFailedToast": "설치 실패: {error}"
+    "cloudInstallFailedToast": "설치 실패: {error}",
+    "downloadsBadge": "{count} 다운로드",
+    "uniqueUsersBadge": "{count}명",
+    "reviewsBtn": "평점",
+    "reviewsTitle": "플러그인 평점 및 리뷰",
+    "reviewsSummaryCounts": "평점 {ratings}개 · 다운로드 {downloads}회 · 사용자 {users}명",
+    "reviewsYourRatingLabel": "내 평점",
+    "reviewsCommentPlaceholder": "사용 경험이나 개선 의견을 남겨 주세요(선택)...",
+    "reviewsSubmitBtn": "리뷰 등록",
+    "reviewsUpdateBtn": "리뷰 수정",
+    "reviewsSignInRequired": "평점을 남기려면 KuKu 계정에 로그인하세요.",
+    "reviewsVerifiedBadge": "다운로드 인증됨",
+    "reviewsEmpty": "아직 리뷰가 없습니다.",
+    "reviewsSubmittedToast": "평가가 저장되었습니다.",
+    "reviewsFailedToast": "평점 등록에 실패했습니다.",
+    "reviewsSelfForbidden": "본인 플러그인에는 평점을 남길 수 없습니다."
   },
   "pluginCatalog": {
     "terminal": {

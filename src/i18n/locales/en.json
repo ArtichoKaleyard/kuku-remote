@@ -4287,7 +4287,22 @@
     "cloudInstallBtn": "Install",
     "cloudInstallingBtn": "Installing...",
     "cloudInstalledToast": "Installed and verified {id} v{version}.",
-    "cloudInstallFailedToast": "Install failed: {error}"
+    "cloudInstallFailedToast": "Install failed: {error}",
+    "downloadsBadge": "{count} downloads",
+    "uniqueUsersBadge": "{count} users",
+    "reviewsBtn": "Reviews",
+    "reviewsTitle": "Plugin Ratings & Reviews",
+    "reviewsSummaryCounts": "{ratings} ratings · {downloads} downloads · {users} users",
+    "reviewsYourRatingLabel": "Your rating",
+    "reviewsCommentPlaceholder": "Share your experience, stability notes, or suggestions (optional)...",
+    "reviewsSubmitBtn": "Submit Review",
+    "reviewsUpdateBtn": "Update Review",
+    "reviewsSignInRequired": "Sign in to your KuKu account to submit a rating.",
+    "reviewsVerifiedBadge": "Verified download",
+    "reviewsEmpty": "No reviews yet. Be the first to review this plugin.",
+    "reviewsSubmittedToast": "Review saved.",
+    "reviewsFailedToast": "Failed to submit review.",
+    "reviewsSelfForbidden": "You cannot rate your own plugin."
   },
   "pluginCatalog": {
     "terminal": {

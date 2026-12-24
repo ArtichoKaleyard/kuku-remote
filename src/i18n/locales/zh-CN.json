@@ -4287,7 +4287,22 @@
     "cloudInstallBtn": "安装",
     "cloudInstallingBtn": "安装中...",
     "cloudInstalledToast": "已验签并安装 {id} v{version}。",
-    "cloudInstallFailedToast": "安装失败：{error}"
+    "cloudInstallFailedToast": "安装失败：{error}",
+    "downloadsBadge": "{count} 次下载",
+    "uniqueUsersBadge": "{count} 位用户",
+    "reviewsBtn": "评分",
+    "reviewsTitle": "插件评分与评价",
+    "reviewsSummaryCounts": "{ratings} 条评分 · {downloads} 次下载 · {users} 位用户",
+    "reviewsYourRatingLabel": "我的评分",
+    "reviewsCommentPlaceholder": "分享使用体验、稳定性或改进建议（可选）...",
+    "reviewsSubmitBtn": "提交评分",
+    "reviewsUpdateBtn": "更新评分",
+    "reviewsSignInRequired": "请先登录 KuKu 账号后再提交评分评价。",
+    "reviewsVerifiedBadge": "已验证下载",
+    "reviewsEmpty": "暂无用户评价，来写下第一条吧。",
+    "reviewsSubmittedToast": "评分评价已保存。",
+    "reviewsFailedToast": "评分提交失败，请稍后重试。",
+    "reviewsSelfForbidden": "不能给自己发布的插件评分。"
   },
   "pluginCatalog": {
     "terminal": {
