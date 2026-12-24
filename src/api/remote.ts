@@ -3215,6 +3215,19 @@ export const remoteApi = {
     return invoke<void>("set_host_guard_collapsed", { collapsed });
   },
 
+  setHostGuardThemeLayout(
+    layout: {
+      expandedWidth?: number;
+      expandedHeight?: number;
+      collapsedWidth?: number;
+      collapsedHeight?: number;
+      consentWidth?: number;
+      consentHeight?: number;
+    } | null
+  ): Promise<void> {
+    return invoke<void>("set_host_guard_theme_layout", { layout });
+  },
+
   setMicUplink(opts: {
     hostId: string;
     targetId: string;

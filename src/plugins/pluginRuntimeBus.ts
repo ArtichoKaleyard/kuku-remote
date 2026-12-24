@@ -23,12 +23,59 @@ export const ALLOWED_THEME_TOKENS: ReadonlySet<string> = new Set([
   "--radius",
 ]);
 
+export const PLUGIN_ACTIVE_THEME_STORAGE_KEY = "kuku_plugin_active_theme_v1";
+export const PLUGIN_HOST_GUARD_STYLE_STORAGE_KEY = "kuku_plugin_host_guard_style_v1";
+export const PLUGIN_HOST_GUARD_STYLE_LOCAL_EVENT = "kuku:plugin-host-guard-style-updated";
+
+export type HostGuardLayoutPreset = "default" | "compact" | "pill" | "card";
+
+export interface RuntimeHostGuardSizeSpec {
+  expanded?: { width?: number; height?: number };
+  collapsed?: { width?: number; height?: number };
+  consent?: { width?: number; height?: number };
+}
+
+export interface RuntimeHostGuardStyle {
+  pluginId: string;
+  layoutPreset?: HostGuardLayoutPreset;
+  background?: string;
+  foreground?: string;
+  mutedForeground?: string;
+  borderColor?: string;
+  borderWidthPx?: number;
+  borderRadiusPx?: number;
+  accentColor?: string;
+  dangerColor?: string;
+  fontSizePx?: number;
+  paddingX?: number;
+  paddingY?: number;
+  opacity?: number;
+  size?: RuntimeHostGuardSizeSpec;
+}
+
+export interface HostGuardLayoutBridgePayload {
+  expandedWidth?: number;
+  expandedHeight?: number;
+  collapsedWidth?: number;
+  collapsedHeight?: number;
+  consentWidth?: number;
+  consentHeight?: number;
+}
+
+export interface PersistedPluginThemeSnapshot {
+  pluginId: string;
+  id: string;
+  mode?: "light" | "dark" | "auto";
+  tokens: Record<string, string>;
+}
+
 export interface RuntimeThemePack {
   pluginId: string;
   id: string;
   name: string;
   mode?: "light" | "dark" | "auto";
   tokens: Record<string, string>;
+  hostGuard?: Omit<RuntimeHostGuardStyle, "pluginId">;
 }
 
 export interface RuntimeCursorSpec {
@@ -138,7 +185,7 @@ function clamp(val: number, min: number, max: number): number {
 }
 
 export function isSafeCssValue(raw: string): boolean {
-  if (!raw || raw.length > 96) return false;
+  if (!raw || raw.length > 160) return false;
   if (/[;{}<>\\\0]/.test(raw)) return false;
   const lower = raw.toLowerCase();
   if (
@@ -150,6 +197,100 @@ export function isSafeCssValue(raw: string): boolean {
     return false;
   }
   return true;
+}
+
+export function sanitizeHostGuardStyle(
+  pluginId: string,
+  raw: Record<string, unknown>
+): RuntimeHostGuardStyle {
+  const out: RuntimeHostGuardStyle = { pluginId };
+  const preset = raw.layoutPreset;
+  if (preset === "default" || preset === "compact" || preset === "pill" || preset === "card") {
+    out.layoutPreset = preset;
+  }
+  const safeStr = (val: unknown): string | undefined => {
+    if (typeof val !== "string") return undefined;
+    const trimmed = val.trim();
+    return isSafeCssValue(trimmed) ? trimmed : undefined;
+  };
+  const bg = safeStr(raw.background);
+  if (bg) out.background = bg;
+  const fg = safeStr(raw.foreground);
+  if (fg) out.foreground = fg;
+  const mfg = safeStr(raw.mutedForeground);
+  if (mfg) out.mutedForeground = mfg;
+  const bc = safeStr(raw.borderColor);
+  if (bc) out.borderColor = bc;
+  const ac = safeStr(raw.accentColor);
+  if (ac) out.accentColor = ac;
+  const dc = safeStr(raw.dangerColor);
+  if (dc) out.dangerColor = dc;
+
+  if (typeof raw.borderWidthPx === "number" && Number.isFinite(raw.borderWidthPx)) {
+    out.borderWidthPx = clamp(raw.borderWidthPx, 0, 4);
+  }
+  if (typeof raw.borderRadiusPx === "number" && Number.isFinite(raw.borderRadiusPx)) {
+    out.borderRadiusPx = clamp(raw.borderRadiusPx, 0, 24);
+  }
+  if (typeof raw.fontSizePx === "number" && Number.isFinite(raw.fontSizePx)) {
+    out.fontSizePx = clamp(raw.fontSizePx, 11, 16);
+  }
+  if (typeof raw.paddingX === "number" && Number.isFinite(raw.paddingX)) {
+    out.paddingX = clamp(raw.paddingX, 6, 24);
+  }
+  if (typeof raw.paddingY === "number" && Number.isFinite(raw.paddingY)) {
+    out.paddingY = clamp(raw.paddingY, 2, 16);
+  }
+  if (typeof raw.opacity === "number" && Number.isFinite(raw.opacity)) {
+    out.opacity = clamp(raw.opacity, 0.78, 1);
+  }
+
+  if (raw.size && typeof raw.size === "object" && !Array.isArray(raw.size)) {
+    const s = raw.size as Record<string, unknown>;
+    const sizeOut: RuntimeHostGuardSizeSpec = {};
+    const clampBox = (
+      box: unknown,
+      minW: number,
+      maxW: number,
+      minH: number,
+      maxH: number
+    ): { width?: number; height?: number } | undefined => {
+      if (!box || typeof box !== "object" || Array.isArray(box)) return undefined;
+      const b = box as Record<string, unknown>;
+      const res: { width?: number; height?: number } = {};
+      if (typeof b.width === "number" && Number.isFinite(b.width)) {
+        res.width = Math.round(clamp(b.width, minW, maxW));
+      }
+      if (typeof b.height === "number" && Number.isFinite(b.height)) {
+        res.height = Math.round(clamp(b.height, minH, maxH));
+      }
+      return res.width !== undefined || res.height !== undefined ? res : undefined;
+    };
+    const expanded = clampBox(s.expanded, 360, 840, 44, 120);
+    if (expanded) sizeOut.expanded = expanded;
+    const collapsed = clampBox(s.collapsed, 136, 280, 30, 64);
+    if (collapsed) sizeOut.collapsed = collapsed;
+    const consent = clampBox(s.consent, 420, 760, 84, 160);
+    if (consent) sizeOut.consent = consent;
+    if (sizeOut.expanded || sizeOut.collapsed || sizeOut.consent) {
+      out.size = sizeOut;
+    }
+  }
+  return out;
+}
+
+function toHostGuardLayoutPayload(
+  style: RuntimeHostGuardStyle | null
+): HostGuardLayoutBridgePayload | null {
+  if (!style?.size) return null;
+  const payload: HostGuardLayoutBridgePayload = {};
+  if (style.size.expanded?.width !== undefined) payload.expandedWidth = style.size.expanded.width;
+  if (style.size.expanded?.height !== undefined) payload.expandedHeight = style.size.expanded.height;
+  if (style.size.collapsed?.width !== undefined) payload.collapsedWidth = style.size.collapsed.width;
+  if (style.size.collapsed?.height !== undefined) payload.collapsedHeight = style.size.collapsed.height;
+  if (style.size.consent?.width !== undefined) payload.consentWidth = style.size.consent.width;
+  if (style.size.consent?.height !== undefined) payload.consentHeight = style.size.consent.height;
+  return Object.keys(payload).length > 0 ? payload : null;
 }
 
 export function sanitizeThemeTokens(
@@ -279,6 +420,95 @@ export function validatePluginFetchUrl(
 const themes = new Map<string, RuntimeThemePack>();
 let activeThemeKey: string | null = null;
 let appliedThemeTokens: string[] = [];
+let activeHostGuardStyle: RuntimeHostGuardStyle | null = null;
+let nativeHostGuardLayoutBridge:
+  | ((layout: HostGuardLayoutBridgePayload | null) => void | Promise<unknown>)
+  | null = null;
+
+function dispatchHostGuardStyleChanged(): void {
+  try {
+    if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+      window.dispatchEvent(new CustomEvent(PLUGIN_HOST_GUARD_STYLE_LOCAL_EVENT));
+    }
+  } catch {
+    // Ignore non-browser environments.
+  }
+}
+
+function removeLocalStorageKey(key: string): void {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore restricted storage errors.
+  }
+}
+
+function notifyNativeHostGuardLayout(style: RuntimeHostGuardStyle | null): void {
+  const fn = nativeHostGuardLayoutBridge;
+  if (!fn) return;
+  try {
+    const maybe = fn(toHostGuardLayoutPayload(style));
+    if (maybe && typeof (maybe as Promise<unknown>).catch === "function") {
+      (maybe as Promise<unknown>).catch(() => {
+        // Best-effort native window resize sync.
+      });
+    }
+  } catch {
+    // Ignore bridge failures.
+  }
+}
+
+export function attachNativeHostGuardLayoutBridge(
+  fn: ((layout: HostGuardLayoutBridgePayload | null) => void | Promise<unknown>) | null
+): void {
+  nativeHostGuardLayoutBridge = fn;
+  if (fn) {
+    const persisted = readPersistedHostGuardStyle();
+    if (persisted?.size) {
+      notifyNativeHostGuardLayout(persisted);
+    }
+  }
+}
+
+export function readPersistedPluginThemeSnapshot(): PersistedPluginThemeSnapshot | null {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(PLUGIN_ACTIVE_THEME_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedPluginThemeSnapshot>;
+    if (!parsed || typeof parsed.pluginId !== "string" || typeof parsed.id !== "string") {
+      return null;
+    }
+    const tokens =
+      parsed.tokens && typeof parsed.tokens === "object" && !Array.isArray(parsed.tokens)
+        ? sanitizeThemeTokens(parsed.tokens as Record<string, string>)
+        : {};
+    const mode =
+      parsed.mode === "light" || parsed.mode === "dark" || parsed.mode === "auto"
+        ? parsed.mode
+        : undefined;
+    return { pluginId: parsed.pluginId, id: parsed.id, mode, tokens };
+  } catch {
+    return null;
+  }
+}
+
+export function readPersistedHostGuardStyle(): RuntimeHostGuardStyle | null {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return null;
+    const raw = window.localStorage.getItem(PLUGIN_HOST_GUARD_STYLE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed.pluginId !== "string" || !parsed.pluginId.trim()) {
+      return null;
+    }
+    return sanitizeHostGuardStyle(parsed.pluginId.trim(), parsed);
+  } catch {
+    return null;
+  }
+}
 
 let activeCursor: RuntimeCursorSpec | null = null;
 const gestures = new Map<string, RuntimeGestureBinding>();
@@ -419,15 +649,30 @@ export function listPluginThemes(): RuntimeThemePack[] {
 
 export function registerPluginTheme(
   pluginId: string,
-  def: { id: string; name: string; mode?: "light" | "dark" | "auto"; tokens: Record<string, string> }
+  def: {
+    id: string;
+    name: string;
+    mode?: "light" | "dark" | "auto";
+    tokens: Record<string, string>;
+    hostGuard?: Record<string, unknown>;
+  }
 ): RuntimeThemePack {
   const safeTokens = sanitizeThemeTokens(def.tokens ?? {});
+  let safeGuard: Omit<RuntimeHostGuardStyle, "pluginId"> | undefined;
+  if (def.hostGuard && typeof def.hostGuard === "object" && !Array.isArray(def.hostGuard)) {
+    const cleaned = sanitizeHostGuardStyle(pluginId, def.hostGuard);
+    const { pluginId: _drop, ...rest } = cleaned;
+    if (Object.keys(rest).length > 0) {
+      safeGuard = rest;
+    }
+  }
   const pack: RuntimeThemePack = {
     pluginId,
     id: def.id.trim(),
     name: def.name.trim() || def.id.trim(),
     mode: def.mode ?? "auto",
     tokens: safeTokens,
+    ...(safeGuard ? { hostGuard: safeGuard } : {}),
   };
   themes.set(`${pluginId}:${pack.id}`, pack);
   return pack;
@@ -454,6 +699,25 @@ export function applyPluginTheme(pluginId: string, themeId: string): boolean {
     }
   }
   activeThemeKey = key;
+  saveJsonStorage(PLUGIN_ACTIVE_THEME_STORAGE_KEY, {
+    pluginId: pack.pluginId,
+    id: pack.id,
+    mode: pack.mode,
+    tokens: pack.tokens,
+  });
+  if (pack.hostGuard) {
+    activeHostGuardStyle = sanitizeHostGuardStyle(
+      pluginId,
+      pack.hostGuard as Record<string, unknown>
+    );
+    saveJsonStorage(PLUGIN_HOST_GUARD_STYLE_STORAGE_KEY, activeHostGuardStyle);
+    notifyNativeHostGuardLayout(activeHostGuardStyle);
+  } else {
+    activeHostGuardStyle = null;
+    removeLocalStorageKey(PLUGIN_HOST_GUARD_STYLE_STORAGE_KEY);
+    notifyNativeHostGuardLayout(null);
+  }
+  dispatchHostGuardStyleChanged();
   rebuildCachesAndNotify();
   return true;
 }
@@ -464,6 +728,41 @@ export function resetPluginTheme(pluginId?: string): void {
   }
   clearAppliedThemeDom();
   activeThemeKey = null;
+  removeLocalStorageKey(PLUGIN_ACTIVE_THEME_STORAGE_KEY);
+  if (!pluginId || activeHostGuardStyle?.pluginId === pluginId) {
+    activeHostGuardStyle = null;
+    removeLocalStorageKey(PLUGIN_HOST_GUARD_STYLE_STORAGE_KEY);
+    notifyNativeHostGuardLayout(null);
+  }
+  dispatchHostGuardStyleChanged();
+  rebuildCachesAndNotify();
+}
+
+export function getPluginHostGuardStyle(): RuntimeHostGuardStyle | null {
+  return activeHostGuardStyle ?? readPersistedHostGuardStyle();
+}
+
+export function setPluginHostGuardStyle(
+  pluginId: string,
+  raw: Record<string, unknown>
+): RuntimeHostGuardStyle {
+  const safe = sanitizeHostGuardStyle(pluginId, raw);
+  activeHostGuardStyle = safe;
+  saveJsonStorage(PLUGIN_HOST_GUARD_STYLE_STORAGE_KEY, safe);
+  notifyNativeHostGuardLayout(safe);
+  dispatchHostGuardStyleChanged();
+  rebuildCachesAndNotify();
+  return safe;
+}
+
+export function resetPluginHostGuardStyle(pluginId?: string): void {
+  if (pluginId && activeHostGuardStyle && activeHostGuardStyle.pluginId !== pluginId) {
+    return;
+  }
+  activeHostGuardStyle = null;
+  removeLocalStorageKey(PLUGIN_HOST_GUARD_STYLE_STORAGE_KEY);
+  notifyNativeHostGuardLayout(null);
+  dispatchHostGuardStyleChanged();
   rebuildCachesAndNotify();
 }
 
@@ -1070,6 +1369,15 @@ export function revokePluginRuntimeResources(pluginId: string): void {
   if (activeThemeKey && activeThemeKey.startsWith(`${pluginId}:`)) {
     clearAppliedThemeDom();
     activeThemeKey = null;
+    removeLocalStorageKey(PLUGIN_ACTIVE_THEME_STORAGE_KEY);
+    dispatchHostGuardStyleChanged();
+    changed = true;
+  }
+  if (activeHostGuardStyle && activeHostGuardStyle.pluginId === pluginId) {
+    activeHostGuardStyle = null;
+    removeLocalStorageKey(PLUGIN_HOST_GUARD_STYLE_STORAGE_KEY);
+    notifyNativeHostGuardLayout(null);
+    dispatchHostGuardStyleChanged();
     changed = true;
   }
   if (activeCursor && activeCursor.pluginId === pluginId) {

@@ -4033,6 +4033,7 @@ pub fn run() {
             commands::toggle_main_app_window,
             commands::is_main_window_visible,
             commands::set_host_guard_collapsed,
+            commands::set_host_guard_theme_layout,
             commands::move_host_guard_window,
             commands::set_agent_security_pin,
             commands::set_agent_security_options,

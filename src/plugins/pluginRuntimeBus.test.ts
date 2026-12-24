@@ -22,6 +22,7 @@ import {
   detectMultiTouchSwipe,
   dispatchPluginSlotAction,
   getActivePluginThemeKey,
+  getPluginHostGuardStyle,
   getPluginMediaQosPolicy,
   getPluginNetworkPolicy,
   getPluginSlotState,
@@ -34,9 +35,12 @@ import {
   publishStagePointerPosition,
   registerPluginGesture,
   registerPluginTheme,
+  resetPluginHostGuardStyle,
   revokePluginRuntimeResources,
+  sanitizeHostGuardStyle,
   sanitizeSvgDataUri,
   sanitizeThemeTokens,
+  setPluginHostGuardStyle,
   setPluginMediaQosPolicy,
   setPluginNetworkPolicy,
   setPluginSlotState,
@@ -68,6 +72,57 @@ describe("pluginRuntimeBus (ABI v1.2)", () => {
     assert.equal(getActivePluginThemeKey(), "dev.acme.theme:ocean");
     revokePluginRuntimeResources("dev.acme.theme");
     assert.equal(getActivePluginThemeKey(), null);
+  });
+
+  it("sanitizes host-guard banner theme style, clamps safe bounds, and resets on revoke", () => {
+    const pid = "dev.acme.guardtheme";
+    const safe = sanitizeHostGuardStyle(pid, {
+      layoutPreset: "pill",
+      background: "linear-gradient(135deg, #0f172a, #1e293b)",
+      foreground: "url(javascript:alert(1))",
+      borderWidthPx: 99,
+      borderRadiusPx: 99,
+      fontSizePx: 6,
+      paddingX: 100,
+      paddingY: 0,
+      opacity: 0.1,
+      size: {
+        expanded: { width: 9999, height: 10 },
+        collapsed: { width: 999, height: 999 },
+        consent: { width: 50, height: 500 },
+      },
+    });
+    assert.equal(safe.layoutPreset, "pill");
+    assert.equal(safe.background, "linear-gradient(135deg, #0f172a, #1e293b)");
+    assert.equal(safe.foreground, undefined);
+    assert.equal(safe.borderWidthPx, 4);
+    assert.equal(safe.borderRadiusPx, 24);
+    assert.equal(safe.fontSizePx, 11);
+    assert.equal(safe.paddingX, 24);
+    assert.equal(safe.paddingY, 2);
+    assert.equal(safe.opacity, 0.78);
+    assert.deepEqual(safe.size?.expanded, { width: 840, height: 44 });
+    assert.deepEqual(safe.size?.collapsed, { width: 280, height: 64 });
+    assert.deepEqual(safe.size?.consent, { width: 420, height: 160 });
+
+    registerPluginTheme(pid, {
+      id: "neon",
+      name: "Neon",
+      mode: "dark",
+      tokens: { "--card": "#0f172a" },
+      hostGuard: { layoutPreset: "card", background: "#0f172a", size: { expanded: { width: 620, height: 68 } } },
+    });
+    assert.equal(applyPluginTheme(pid, "neon"), true);
+    assert.equal(getPluginHostGuardStyle()?.layoutPreset, "card");
+    assert.equal(getPluginHostGuardStyle()?.size?.expanded?.width, 620);
+
+    setPluginHostGuardStyle(pid, { layoutPreset: "compact", opacity: 0.9 });
+    assert.equal(getPluginHostGuardStyle()?.layoutPreset, "compact");
+    assert.equal(getPluginHostGuardStyle()?.opacity, 0.9);
+
+    revokePluginRuntimeResources(pid);
+    assert.equal(getPluginHostGuardStyle(), null);
+    resetPluginHostGuardStyle();
   });
 
   it("sanitizes SVG cursor data URIs and blocks script injection", () => {

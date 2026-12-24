@@ -11,6 +11,7 @@ import {
   collectHostDesignTokens,
   getPluginMediaQosPolicy,
   getPluginNetworkPolicy,
+  getPluginHostGuardStyle,
   listPluginGestures,
   listPluginThemes,
   markPluginInputInjected,
@@ -18,8 +19,10 @@ import {
   openPluginFloatingPanel,
   registerPluginGesture,
   registerPluginTheme,
+  resetPluginHostGuardStyle,
   resetPluginStageCursor,
   resetPluginTheme,
+  setPluginHostGuardStyle,
   setPluginMediaQosPolicy,
   setPluginNetworkPolicy,
   setPluginSlotState,
@@ -177,6 +180,9 @@ const ABI_CAPABILITIES: readonly string[] = [
   "theme.register",
   "theme.apply",
   "theme.reset",
+  "theme.getHostGuardStyle",
+  "theme.setHostGuardStyle",
+  "theme.resetHostGuardStyle",
   "devices.list",
   "devices.getActive",
   "session.getState",
@@ -529,6 +535,10 @@ function PluginIframeSandboxInner({
             params.tokens && typeof params.tokens === "object" && !Array.isArray(params.tokens)
               ? (params.tokens as Record<string, string>)
               : {};
+          const hostGuard =
+            params.hostGuard && typeof params.hostGuard === "object" && !Array.isArray(params.hostGuard)
+              ? (params.hostGuard as Record<string, unknown>)
+              : undefined;
           const pack = registerPluginTheme(pluginId, {
             id: tid,
             name: typeof params.name === "string" ? params.name : tid,
@@ -537,8 +547,38 @@ function PluginIframeSandboxInner({
                 ? params.mode
                 : "auto",
             tokens,
+            hostGuard,
           });
           reply(msg.id, { result: { ok: true, id: pack.id } });
+          return;
+        }
+
+        if (method === "theme.getHostGuardStyle") {
+          reply(msg.id, { result: getPluginHostGuardStyle() });
+          return;
+        }
+
+        if (method === "theme.setHostGuardStyle") {
+          if (!permSet.has("theme.write")) {
+            reply(msg.id, { error: { code: -32001, message: "missing theme.write permission" } });
+            return;
+          }
+          const styleObj =
+            params.style && typeof params.style === "object" && !Array.isArray(params.style)
+              ? (params.style as Record<string, unknown>)
+              : params;
+          const saved = setPluginHostGuardStyle(pluginId, styleObj);
+          reply(msg.id, { result: { ok: true, style: saved } });
+          return;
+        }
+
+        if (method === "theme.resetHostGuardStyle") {
+          if (!permSet.has("theme.write")) {
+            reply(msg.id, { error: { code: -32001, message: "missing theme.write permission" } });
+            return;
+          }
+          resetPluginHostGuardStyle(pluginId);
+          reply(msg.id, { result: { ok: true } });
           return;
         }
 

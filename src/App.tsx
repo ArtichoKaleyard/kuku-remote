@@ -217,6 +217,7 @@ import {
   usePluginEnabled,
   type NativePluginHostSnapshotLike,
 } from "./plugins/pluginRegistry";
+import { attachNativeHostGuardLayoutBridge } from "./plugins/pluginRuntimeBus";
 import {
   isKnownEmulatorHost,
   useEmulatorSupportEnabled,
@@ -24074,6 +24075,9 @@ export default function App() {
       recordFault: recordNativePluginFault,
       clearQuarantine: clearNativePluginQuarantine,
     });
+    attachNativeHostGuardLayoutBridge((layout) =>
+      remoteApi.setHostGuardThemeLayout(layout)
+    );
     let cancelled = false;
     void hydratePluginRegistryFromNativeHost({
       getSnapshot: () => getNativePluginHostSnapshot() as Promise<NativePluginHostSnapshotLike>,
@@ -24086,6 +24090,7 @@ export default function App() {
     return () => {
       cancelled = true;
       pluginRegistry.attachNativeSyncBridge(null);
+      attachNativeHostGuardLayoutBridge(null);
     };
   }, []);
 

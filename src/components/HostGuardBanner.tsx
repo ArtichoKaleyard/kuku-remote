@@ -17,6 +17,14 @@ import {
   readHideGuardPauseHostBtn,
   type HostGuardPreferencesPayload,
 } from "../utils/hostGuardPreferences";
+import {
+  PLUGIN_ACTIVE_THEME_STORAGE_KEY,
+  PLUGIN_HOST_GUARD_STYLE_LOCAL_EVENT,
+  PLUGIN_HOST_GUARD_STYLE_STORAGE_KEY,
+  readPersistedHostGuardStyle,
+  readPersistedPluginThemeSnapshot,
+  type RuntimeHostGuardStyle,
+} from "../plugins/pluginRuntimeBus";
 import { resolveIncomingControllerTransport } from "../utils/lanTransport";
 import type {
   ActiveControllerSessionView,
@@ -49,6 +57,33 @@ function resolveCurrentTheme(): "light" | "dark" {
     if (saved === "light" || saved === "dark") return saved;
   }
   return "light";
+}
+
+function buildGuardInlineCssVars(style: RuntimeHostGuardStyle | null): React.CSSProperties {
+  if (!style) return {};
+  const vars: Record<string, string> = {};
+  if (style.background) vars["--ku-guard-bg"] = style.background;
+  if (style.foreground) vars["--ku-guard-fg"] = style.foreground;
+  if (style.mutedForeground) vars["--ku-guard-muted-fg"] = style.mutedForeground;
+  if (style.borderColor) vars["--ku-guard-border-color"] = style.borderColor;
+  if (style.borderWidthPx !== undefined) {
+    vars["--ku-guard-border-width"] = `${style.borderWidthPx}px`;
+  }
+  if (style.borderRadiusPx !== undefined) {
+    vars["--ku-guard-radius"] = `${style.borderRadiusPx}px`;
+  }
+  if (style.accentColor) vars["--ku-guard-accent"] = style.accentColor;
+  if (style.dangerColor) vars["--ku-guard-danger"] = style.dangerColor;
+  if (style.fontSizePx !== undefined) {
+    vars["--ku-guard-font-size"] = `${style.fontSizePx}px`;
+  }
+  if (style.paddingX !== undefined) vars["--ku-guard-pad-x"] = `${style.paddingX}px`;
+  if (style.paddingY !== undefined) vars["--ku-guard-pad-y"] = `${style.paddingY}px`;
+  if (style.opacity !== undefined) vars["--ku-guard-opacity"] = String(style.opacity);
+  if (style.size?.expanded?.width !== undefined) {
+    vars["--ku-guard-floating-w"] = `${style.size.expanded.width}px`;
+  }
+  return vars as React.CSSProperties;
 }
 
 function collectActivePendingApprovals(
@@ -85,6 +120,10 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [uiTheme, setUiTheme] = useState<"light" | "dark">(() => resolveCurrentTheme());
+  const [guardStyle, setGuardStyle] = useState<RuntimeHostGuardStyle | null>(() =>
+    readPersistedHostGuardStyle()
+  );
+  const appliedPluginTokensRef = useRef<string[]>([]);
   const [isMacPlatform, setIsMacPlatform] = useState<boolean>(
     () => typeof navigator !== "undefined" && /mac/i.test(navigator.platform)
   );
@@ -154,9 +193,34 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
 
   useEffect(() => {
     const syncTheme = () => {
-      const next = resolveCurrentTheme();
+      const pluginTheme = readPersistedPluginThemeSnapshot();
+      const nextGuardStyle = readPersistedHostGuardStyle();
+      setGuardStyle(nextGuardStyle);
+
+      const baseMode = resolveCurrentTheme();
+      const next =
+        pluginTheme?.mode === "light" || pluginTheme?.mode === "dark"
+          ? pluginTheme.mode
+          : baseMode;
       setUiTheme(next);
-      const bg = next === "dark" ? "#0a0a0a" : "#ffffff";
+
+      for (const prevTok of appliedPluginTokensRef.current) {
+        document.documentElement.style.removeProperty(prevTok);
+      }
+      const nextToks: string[] = [];
+      if (pluginTheme?.tokens) {
+        for (const [k, v] of Object.entries(pluginTheme.tokens)) {
+          document.documentElement.style.setProperty(k, v);
+          nextToks.push(k);
+        }
+      }
+      appliedPluginTokensRef.current = nextToks;
+
+      const bg =
+        nextGuardStyle?.background ||
+        pluginTheme?.tokens?.["--card"] ||
+        pluginTheme?.tokens?.["--background"] ||
+        (next === "dark" ? "#0a0a0a" : "#ffffff");
       document.documentElement.setAttribute("data-theme", next);
       document.documentElement.style.background = bg;
       document.body.style.background = bg;
@@ -166,12 +230,20 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
     syncTheme();
 
     const onStorage = (ev: StorageEvent) => {
-      if (!ev.key || ev.key === "kuku-remote-theme") {
+      if (
+        !ev.key ||
+        ev.key === "kuku-remote-theme" ||
+        ev.key === PLUGIN_ACTIVE_THEME_STORAGE_KEY ||
+        ev.key === PLUGIN_HOST_GUARD_STYLE_STORAGE_KEY
+      ) {
         syncTheme();
       }
       if (!ev.key || ev.key === HOST_GUARD_HIDE_PAUSE_BTN_STORAGE_KEY) {
         setHidePauseHostBtn(readHideGuardPauseHostBtn());
       }
+    };
+    const onPluginGuardStyle = () => {
+      syncTheme();
     };
     const onLocalPrefs = (ev: Event) => {
       const detail = (ev as CustomEvent<HostGuardPreferencesPayload>).detail;
@@ -186,6 +258,7 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
     };
     window.addEventListener("contextmenu", onCtxMenu);
     window.addEventListener("storage", onStorage);
+    window.addEventListener(PLUGIN_HOST_GUARD_STYLE_LOCAL_EVENT, onPluginGuardStyle);
     window.addEventListener(HOST_GUARD_PREFS_LOCAL_EVENT, onLocalPrefs);
     window.addEventListener("resize", syncCollapseWithViewport);
 
@@ -226,6 +299,7 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
     let unlistenApproval: (() => void) | undefined;
     let unlistenCollapsed: (() => void) | undefined;
     let unlistenPrefs: (() => void) | undefined;
+    let unlistenPluginStyle: (() => void) | undefined;
     void listen("agent-host-guard-updated", () => {
       setNowMs(Date.now());
       syncTheme();
@@ -262,10 +336,16 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
     }).then((fn) => {
       unlistenPrefs = fn;
     });
+    void listen("plugin-host-guard-style-updated", () => {
+      syncTheme();
+    }).then((fn) => {
+      unlistenPluginStyle = fn;
+    });
 
     return () => {
       window.removeEventListener("contextmenu", onCtxMenu);
       window.removeEventListener("storage", onStorage);
+      window.removeEventListener(PLUGIN_HOST_GUARD_STYLE_LOCAL_EVENT, onPluginGuardStyle);
       window.removeEventListener(HOST_GUARD_PREFS_LOCAL_EVENT, onLocalPrefs);
       window.removeEventListener("resize", syncCollapseWithViewport);
       document.removeEventListener("visibilitychange", onVis);
@@ -275,6 +355,7 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
       unlistenApproval?.();
       unlistenCollapsed?.();
       unlistenPrefs?.();
+      unlistenPluginStyle?.();
       for (const tid of permFollowUpTimersRef.current) {
         window.clearTimeout(tid);
       }
@@ -372,6 +453,8 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
     <div
       className="ku-guard-window"
       data-theme={uiTheme}
+      data-guard-preset={guardStyle?.layoutPreset ?? "default"}
+      style={buildGuardInlineCssVars(guardStyle)}
       onContextMenu={(e) => e.preventDefault()}
       onPointerDown={handleDragPointerDown}
       onPointerMove={handleDragPointerMove}
@@ -475,12 +558,25 @@ export function InAppHostGuardStrip({
   const [hidePauseHostBtn, setHidePauseHostBtn] = useState<boolean>(() =>
     readHideGuardPauseHostBtn()
   );
+  const [guardStyle, setGuardStyle] = useState<RuntimeHostGuardStyle | null>(() =>
+    readPersistedHostGuardStyle()
+  );
 
   useEffect(() => {
     const onStorage = (ev: StorageEvent) => {
       if (!ev.key || ev.key === HOST_GUARD_HIDE_PAUSE_BTN_STORAGE_KEY) {
         setHidePauseHostBtn(readHideGuardPauseHostBtn());
       }
+      if (
+        !ev.key ||
+        ev.key === PLUGIN_HOST_GUARD_STYLE_STORAGE_KEY ||
+        ev.key === PLUGIN_ACTIVE_THEME_STORAGE_KEY
+      ) {
+        setGuardStyle(readPersistedHostGuardStyle());
+      }
+    };
+    const onPluginGuardStyle = () => {
+      setGuardStyle(readPersistedHostGuardStyle());
     };
     const onLocalPrefs = (ev: Event) => {
       const detail = (ev as CustomEvent<HostGuardPreferencesPayload>).detail;
@@ -491,8 +587,10 @@ export function InAppHostGuardStrip({
       }
     };
     window.addEventListener("storage", onStorage);
+    window.addEventListener(PLUGIN_HOST_GUARD_STYLE_LOCAL_EVENT, onPluginGuardStyle);
     window.addEventListener(HOST_GUARD_PREFS_LOCAL_EVENT, onLocalPrefs);
     let unlistenPrefs: (() => void) | undefined;
+    let unlistenPluginStyle: (() => void) | undefined;
     void listen<HostGuardPreferencesPayload>(HOST_GUARD_PREFS_EVENT, (ev) => {
       if (typeof ev.payload?.hidePauseHostBtn === "boolean") {
         setHidePauseHostBtn(ev.payload.hidePauseHostBtn);
@@ -502,10 +600,17 @@ export function InAppHostGuardStrip({
     }).then((fn) => {
       unlistenPrefs = fn;
     });
+    void listen("plugin-host-guard-style-updated", () => {
+      setGuardStyle(readPersistedHostGuardStyle());
+    }).then((fn) => {
+      unlistenPluginStyle = fn;
+    });
     return () => {
       window.removeEventListener("storage", onStorage);
+      window.removeEventListener(PLUGIN_HOST_GUARD_STYLE_LOCAL_EVENT, onPluginGuardStyle);
       window.removeEventListener(HOST_GUARD_PREFS_LOCAL_EVENT, onLocalPrefs);
       unlistenPrefs?.();
+      unlistenPluginStyle?.();
     };
   }, []);
 
@@ -539,7 +644,11 @@ export function InAppHostGuardStrip({
   if (!primary && !activePending) return null;
 
   return (
-    <div className={floatingTopRight ? "ku-guard-floating" : "ku-guard-inline"}>
+    <div
+      className={floatingTopRight ? "ku-guard-floating" : "ku-guard-inline"}
+      data-guard-preset={guardStyle?.layoutPreset ?? "default"}
+      style={buildGuardInlineCssVars(guardStyle)}
+    >
       <GuardContent
         t={t}
         pending={activePending}

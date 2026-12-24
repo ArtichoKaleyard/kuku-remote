@@ -3026,6 +3026,7 @@ export async function webInvoke<T>(
     case "set_mobile_keep_screen_awake":
     case "trigger_mobile_haptic":
     case "set_host_guard_collapsed":
+    case "set_host_guard_theme_layout":
     case "move_host_guard_window":
       return undefined as unknown as T;
 

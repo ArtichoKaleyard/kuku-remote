@@ -10193,6 +10193,15 @@ pub async fn set_host_guard_collapsed(collapsed: bool, app: AppHandle) -> Result
 }
 
 #[tauri::command]
+pub async fn set_host_guard_theme_layout(
+    layout: Option<crate::desktop_tray::HostGuardLayoutOverride>,
+    app: AppHandle,
+) -> Result<(), String> {
+    crate::desktop_tray::set_guard_window_layout_override(&app, layout);
+    Ok(())
+}
+
+#[tauri::command]
 pub fn move_host_guard_window(dx: f64, dy: f64, app: AppHandle) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {

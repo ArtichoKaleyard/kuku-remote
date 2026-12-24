@@ -274,18 +274,123 @@ pub fn set_hide_dock_when_in_tray_checked(checked: bool) {
 }
 #[cfg(not(mobile))]
 pub(crate) const HOST_GUARD_COLLAPSED_EVENT: &str = "host-guard-collapsed-changed";
+#[cfg(not(mobile))]
+pub(crate) const HOST_GUARD_STYLE_EVENT: &str = "plugin-host-guard-style-updated";
+
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HostGuardLayoutOverride {
+    #[serde(default)]
+    pub expanded_width: Option<f64>,
+    #[serde(default)]
+    pub expanded_height: Option<f64>,
+    #[serde(default)]
+    pub collapsed_width: Option<f64>,
+    #[serde(default)]
+    pub collapsed_height: Option<f64>,
+    #[serde(default)]
+    pub consent_width: Option<f64>,
+    #[serde(default)]
+    pub consent_height: Option<f64>,
+}
+
+static HOST_GUARD_LAYOUT_OVERRIDE: std::sync::Mutex<Option<HostGuardLayoutOverride>> =
+    std::sync::Mutex::new(None);
+
+fn clamp_opt_f64(raw: Option<f64>, min: f64, max: f64) -> Option<f64> {
+    raw.filter(|v| v.is_finite()).map(|v| v.clamp(min, max))
+}
+
+fn sanitize_host_guard_layout_override(raw: HostGuardLayoutOverride) -> HostGuardLayoutOverride {
+    HostGuardLayoutOverride {
+        expanded_width: clamp_opt_f64(raw.expanded_width, 360.0, 840.0),
+        expanded_height: clamp_opt_f64(raw.expanded_height, 44.0, 120.0),
+        collapsed_width: clamp_opt_f64(raw.collapsed_width, 136.0, 280.0),
+        collapsed_height: clamp_opt_f64(raw.collapsed_height, 30.0, 64.0),
+        consent_width: clamp_opt_f64(raw.consent_width, 420.0, 760.0),
+        consent_height: clamp_opt_f64(raw.consent_height, 84.0, 160.0),
+    }
+}
+
+#[cfg(any(not(mobile), test))]
+pub(crate) fn resolve_host_guard_layout_with_override(
+    has_pending_approval: bool,
+    requested_collapsed: bool,
+    ov: Option<HostGuardLayoutOverride>,
+) -> (bool, f64, f64) {
+    let safe = ov.map(sanitize_host_guard_layout_override).unwrap_or_default();
+    if has_pending_approval {
+        (
+            false,
+            safe.consent_width.unwrap_or(476.0),
+            safe.consent_height.unwrap_or(96.0),
+        )
+    } else if requested_collapsed {
+        (
+            true,
+            safe.collapsed_width.unwrap_or(172.0),
+            safe.collapsed_height.unwrap_or(36.0),
+        )
+    } else {
+        (
+            false,
+            safe.expanded_width.unwrap_or(540.0),
+            safe.expanded_height.unwrap_or(58.0),
+        )
+    }
+}
 
 #[cfg(any(not(mobile), test))]
 pub(crate) fn resolve_host_guard_layout(
     has_pending_approval: bool,
     requested_collapsed: bool,
 ) -> (bool, f64, f64) {
-    if has_pending_approval {
-        (false, 476.0, 96.0)
-    } else if requested_collapsed {
-        (true, 172.0, 36.0)
-    } else {
-        (false, 540.0, 58.0)
+    let ov = HOST_GUARD_LAYOUT_OVERRIDE.lock().ok().and_then(|g| *g);
+    resolve_host_guard_layout_with_override(has_pending_approval, requested_collapsed, ov)
+}
+
+pub fn set_guard_window_layout_override(app: &AppHandle, layout: Option<HostGuardLayoutOverride>) {
+    let sanitized = layout.map(sanitize_host_guard_layout_override);
+    if let Ok(mut guard) = HOST_GUARD_LAYOUT_OVERRIDE.lock() {
+        *guard = sanitized;
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+    }
+    #[cfg(not(mobile))]
+    {
+        let _ = app.emit(HOST_GUARD_STYLE_EVENT, ());
+        let app_clone = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if !WAS_GUARD_VISIBLE.load(Ordering::SeqCst) {
+                return;
+            }
+            let has_pending = app_clone
+                .try_state::<crate::RemoteAppState>()
+                .map(|st| {
+                    #[cfg(feature = "role-agent")]
+                    {
+                        st.agent_backend.has_pending_approval()
+                    }
+                    #[cfg(not(feature = "role-agent"))]
+                    {
+                        let _ = st;
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            let (_eff, next_w, next_h) = resolve_host_guard_layout(
+                has_pending,
+                GUARD_COLLAPSED.load(Ordering::SeqCst),
+            );
+            if let Some(win) = app_clone.get_webview_window(HOST_GUARD_WINDOW_LABEL) {
+                let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+                    next_w, next_h,
+                )));
+                position_guard_window(&app_clone, &win, next_w, next_h);
+            }
+        });
     }
 }
 
@@ -1597,5 +1702,38 @@ mod tests {
             visible > 500 && visible < 3000,
             "unexpected visible template pixel count: {visible}"
         );
+    }
+
+    #[test]
+    fn host_guard_layout_override_clamps_to_safe_bounds_and_resets() {
+        let tiny = super::HostGuardLayoutOverride {
+            expanded_width: Some(10.0),
+            expanded_height: Some(5.0),
+            collapsed_width: Some(10.0),
+            collapsed_height: Some(4.0),
+            consent_width: Some(20.0),
+            consent_height: Some(10.0),
+        };
+        assert_eq!(super::resolve_host_guard_layout_with_override(false, false, Some(tiny)), (false, 360.0, 44.0));
+        assert_eq!(super::resolve_host_guard_layout_with_override(false, true, Some(tiny)), (true, 136.0, 30.0));
+        assert_eq!(super::resolve_host_guard_layout_with_override(true, true, Some(tiny)), (false, 420.0, 84.0));
+
+        let huge = super::HostGuardLayoutOverride {
+            expanded_width: Some(5000.0),
+            expanded_height: Some(900.0),
+            collapsed_width: Some(900.0),
+            collapsed_height: Some(400.0),
+            consent_width: Some(2000.0),
+            consent_height: Some(800.0),
+        };
+        assert_eq!(super::resolve_host_guard_layout_with_override(false, false, Some(huge)), (false, 840.0, 120.0));
+        // Collapsed width stays strictly < 300px threshold.
+        assert_eq!(super::resolve_host_guard_layout_with_override(false, true, Some(huge)), (true, 280.0, 64.0));
+        assert_eq!(super::resolve_host_guard_layout_with_override(true, false, Some(huge)), (false, 760.0, 160.0));
+
+        // Reset restores defaults.
+        assert_eq!(super::resolve_host_guard_layout_with_override(false, false, None), (false, 540.0, 58.0));
+        assert_eq!(super::resolve_host_guard_layout_with_override(false, true, None), (true, 172.0, 36.0));
+        assert_eq!(super::resolve_host_guard_layout_with_override(true, false, None), (false, 476.0, 96.0));
     }
 }
