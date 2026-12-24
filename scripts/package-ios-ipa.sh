@@ -98,6 +98,15 @@ PAT_RAW="$(echo "$APP_VER" | awk -F. '{print $3}')"
 BUILD_NUM_RAW="$(echo "$APP_VER" | awk -F. '{print $4}')"
 if [[ "$MAJ_RAW" =~ ^[0-9]+$ && "$MIN_RAW" =~ ^[0-9]+$ && "$PAT_RAW" =~ ^[0-9]+$ && "$BUILD_NUM_RAW" =~ ^[0-9]+$ ]]; then
   BUILD_CODE="$((((10#$MAJ_RAW * 100 + 10#$MIN_RAW) * 100 + 10#$PAT_RAW) * 10000 + 10#$BUILD_NUM_RAW))"
+elif [[ "$MAJ_RAW" =~ ^[0-9]+$ && "$MIN_RAW" =~ ^[0-9]+$ && "$PAT_RAW" =~ ^[0-9]+$ && -z "$BUILD_NUM_RAW" ]]; then
+  STORE_SEQ_RAW="${KUKU_STORE_SEQ:-0}"
+  if [[ "$STORE_SEQ_RAW" =~ ^[0-9]+$ ]]; then
+    STORE_SEQ_NUM=$((10#$STORE_SEQ_RAW))
+    (( STORE_SEQ_NUM > 999 )) && STORE_SEQ_NUM=999
+  else
+    STORE_SEQ_NUM=0
+  fi
+  BUILD_CODE="$((((10#$MAJ_RAW * 100 + 10#$MIN_RAW) * 100 + 10#$PAT_RAW) * 10000 + 9000 + STORE_SEQ_NUM))"
 else
   BUILD_CODE="1001"
 fi

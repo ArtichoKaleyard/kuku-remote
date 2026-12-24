@@ -3035,6 +3035,29 @@ export class HardwareH264StreamDecoder {
             if (description) {
               cfg.description = description;
             }
+            if (codecKind === "vp9" || codecKind === "av1") {
+              // Supply explicit BT.709 colorimetry defaults for VP9/AV1 so WebCodecs does not
+              // guess BT.601 when bitstream color metadata is omitted; decoders still honor
+              // explicit bitstream color_config / color_space headers when present.
+              if (this.lastHybridColorFlags !== undefined) {
+                const matrixCode = (this.lastHybridColorFlags >> 1) & 3;
+                const fullRange = (this.lastHybridColorFlags & 1) !== 0;
+                const isBt601 = matrixCode === 1;
+                cfg.colorSpace = {
+                  primaries: isBt601 ? "smpte170m" : "bt709",
+                  transfer: "bt709",
+                  matrix: isBt601 ? "smpte170m" : "bt709",
+                  fullRange,
+                };
+              } else {
+                cfg.colorSpace = {
+                  primaries: "bt709",
+                  transfer: "bt709",
+                  matrix: "bt709",
+                  fullRange: false,
+                };
+              }
+            }
             dec.configure(cfg);
             chosenCodec = candidateCodec;
             chosenAccel = accel;

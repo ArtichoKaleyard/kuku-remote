@@ -6179,14 +6179,25 @@ async fn check_app_update_inner(
         });
     }
     let base = official_update_cloud_base_url(state);
+    let allow_split = crate::ota_updater::split_ota_enabled();
+    let update_channel = if allow_split {
+        state
+            .ui_preferences
+            .read()
+            .map(|p| crate::sanitize_update_channel(&p.update_channel))
+            .unwrap_or_else(|_| "stable".to_owned())
+    } else {
+        "stable".to_owned()
+    };
     let mut view = CloudClient::new(&base)
-        .check_smart_app_update(
+        .check_smart_app_update_with_channel(
             "kuku-remote",
             slot,
             &native_ver,
             &effective_ver,
             kuku_proto::KUKU_REMOTE_IPC_ABI,
-            crate::ota_updater::split_ota_enabled(),
+            allow_split,
+            &update_channel,
         )
         .await?;
     downgrade_ui_hot_view_fallback(&state.data_dir, &base, slot, &native_ver, &mut view, false)
@@ -8167,6 +8178,13 @@ fn sync_ui_patch_to_prefs_v2_ram(
             state,
             "hybrid_gfx_max_patch_kbps",
             serde_json::json!(saved.hybrid_gfx_max_patch_kbps),
+        );
+    }
+    if patch.auto_update_enabled.is_some() {
+        crate::piv_auth::set_sync_pref_field_in_ram(
+            state,
+            "auto_update_enabled",
+            serde_json::json!(saved.auto_update_enabled),
         );
     }
 }

@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig, type Plugin } from "vite";
@@ -7,6 +9,33 @@ import { kukuLegacyCssCompatPlugin } from "./scripts/legacyCssCompat";
 const host = process.env.TAURI_DEV_HOST;
 const rawCloudFlag = process.env.KUKU_ENABLE_CLOUD ?? process.env.VITE_KUKU_CLOUD ?? "1";
 const cloudEnabled = rawCloudFlag !== "0" && rawCloudFlag.toLowerCase() !== "false";
+const rawBundleProfile = (process.env.KUKU_BUNDLE_PROFILE ?? "minimal").trim().toLowerCase();
+const bundleProfile =
+  rawBundleProfile === "store" || rawBundleProfile === "offline-full"
+    ? rawBundleProfile
+    : "minimal";
+const isStoreChannel = bundleProfile === "store";
+
+function readBundledPluginIds(profile: string): string[] | null {
+  try {
+    const metaPath = fileURLToPath(
+      new URL("./src/plugins/.generated-bundled-plugins.json", import.meta.url)
+    );
+    if (!fs.existsSync(metaPath)) return null;
+    const doc = JSON.parse(fs.readFileSync(metaPath, "utf8")) as {
+      profile?: string;
+      bundledIds?: unknown;
+    };
+    if (doc.profile === profile && Array.isArray(doc.bundledIds)) {
+      return doc.bundledIds.filter((id): id is string => typeof id === "string");
+    }
+  } catch {
+    // Fallback to static profile catalog when generated metadata is absent.
+  }
+  return null;
+}
+
+const bundledPluginIds = readBundledPluginIds(bundleProfile);
 
 function kukuUiEntryManifestPlugin(): Plugin {
   return {
@@ -58,6 +87,9 @@ export default defineConfig(async () => ({
   base: "./",
   define: {
     __KUKU_CLOUD_ENABLED__: JSON.stringify(cloudEnabled),
+    __KUKU_BUNDLE_PROFILE__: JSON.stringify(bundleProfile),
+    __KUKU_STORE_CHANNEL__: JSON.stringify(isStoreChannel),
+    __KUKU_BUNDLED_PLUGIN_IDS__: JSON.stringify(bundledPluginIds),
   },
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   plugins: [react(), tailwindcss(), kukuLegacyCssCompatPlugin(), kukuUiEntryManifestPlugin()],
@@ -101,6 +133,12 @@ export default defineConfig(async () => ({
           }
           if (normalizedId.includes("/src/i18n/")) {
             return "i18n-catalog";
+          }
+          if (
+            id.includes("/src/plugins/OfficialPluginSettingsPanels") ||
+            id.includes("/src/plugins/PluginCenterView")
+          ) {
+            return "remote-plugins-ui";
           }
           if (
             id.includes("/src/components/SettingsCenterView") ||

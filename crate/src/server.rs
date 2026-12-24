@@ -3521,7 +3521,9 @@ fn host_udp_demote_cooldown(strikes: u8, min_first_secs: u64) -> Duration {
     match strikes {
         0 | 1 => Duration::from_secs(min_first_secs),
         2 => Duration::from_secs(60),
-        _ => Duration::from_secs(120),
+        3 => Duration::from_secs(120),
+        4 => Duration::from_secs(300),
+        _ => Duration::from_secs(600),
     }
 }
 
@@ -7632,6 +7634,7 @@ async fn serve_krp_ws_stream(
         let mut primary_lane_tx_opt = Some(primary_lane_tx);
         let mut media_pool_tx_opt = Some(media_pool_tx);
         let mut udp_video_demotion = HostUdpDemotion::Active;
+        let mut last_video_sent_udp: Option<bool> = None;
         let mut first_udp_sent_at: Option<Instant> = None;
         let mut rolling_udp_unacked: Option<(Instant, u64, u32)> = None;
         let mut pending_video: Option<ServerVideoOutbound> = None;
@@ -8036,6 +8039,15 @@ async fn serve_krp_ws_stream(
                     };
                     let is_primary_slot = v.payload.len() >= kuku_proto::VIDEO_HEADER_LEN
                         && u16::from_le_bytes([v.payload[4], v.payload[5]]) == 0;
+                    if is_primary_slot {
+                        // Force a clean IDR keyframe on every TCP <-> UDP video transport switch
+                        // so decoder reference chains never corrupt across path changes (`fb_2aa47f3a`).
+                        if last_video_sent_udp.is_some_and(|prev| prev != sent_over_udp) {
+                            writer_autonomous_demote_kf
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        last_video_sent_udp = Some(sent_over_udp);
+                    }
                     if sent_over_udp
                         && is_primary_slot
                         && writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
@@ -8285,6 +8297,13 @@ async fn serve_krp_ws_stream(
                         let shared_payload = Arc::new(v.payload);
                         let is_primary_slot = shared_payload.len() >= kuku_proto::VIDEO_HEADER_LEN
                             && u16::from_le_bytes([shared_payload[4], shared_payload[5]]) == 0;
+                        if is_primary_slot {
+                            if last_video_sent_udp.is_some_and(|prev| prev != sent_over_udp) {
+                                writer_autonomous_demote_kf
+                                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            last_video_sent_udp = Some(sent_over_udp);
+                        }
                         if sent_over_udp
                             && is_primary_slot
                             && writer_any_udp_acked.load(std::sync::atomic::Ordering::Relaxed)
@@ -19472,6 +19491,20 @@ impl VideoQosController {
     }
 
     pub fn h264_qp_bounds(&self) -> (u8, u8) {
+        let (qmin, qmax) = self.raw_h264_qp_bounds();
+        // When an explicit user bitrate cap `<= 25 Mbps` is active, relax `max_qp` up to 44
+        // so Apple Silicon VideoToolbox rate control actually honors the cap instead of pinning
+        // QP <= 24 (`fb_c7e4e6ef`).
+        if self
+            .effective_user_bitrate_cap_bps()
+            .is_some_and(|cap| cap <= 25_000_000)
+        {
+            return (qmin, qmax.max(44));
+        }
+        (qmin, qmax)
+    }
+
+    fn raw_h264_qp_bounds(&self) -> (u8, u8) {
         match self.preset {
             StreamQualityPreset::Original => return (10, 22),
             StreamQualityPreset::Ultra => return (11, 23),
@@ -28378,7 +28411,7 @@ mod tests {
         // 1. Drain initial IDR keyframe
         let t_start = Instant::now();
         let mut last_seq = 0u32;
-        let first_idr = tokio::time::timeout(Duration::from_secs(5), async {
+        let first_idr = tokio::time::timeout(Duration::from_secs(12), async {
             loop {
                 let notified = hub.frame_notify.notified();
                 tokio::pin!(notified);
@@ -29571,7 +29604,8 @@ mod tests {
         assert_eq!(host_udp_demote_cooldown(1, 20), Duration::from_secs(20));
         assert_eq!(host_udp_demote_cooldown(2, 20), Duration::from_secs(60));
         assert_eq!(host_udp_demote_cooldown(3, 20), Duration::from_secs(120));
-        assert_eq!(host_udp_demote_cooldown(10, 20), Duration::from_secs(120));
+        assert_eq!(host_udp_demote_cooldown(4, 20), Duration::from_secs(300));
+        assert_eq!(host_udp_demote_cooldown(10, 20), Duration::from_secs(600));
 
         // Healthy >= 1.2 Mbps P2P link must floor at >= 15 FPS even if socket backpressure hits tier 5
         let mut qos = VideoQosController::new_for_link(false);

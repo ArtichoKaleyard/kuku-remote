@@ -361,6 +361,33 @@ fn handle_kukuota_uri_request(
         .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
 }
 
+#[cfg(not(any(
+    feature = "store-channel",
+    target_os = "ios",
+    all(target_os = "android", not(feature = "role-agent"))
+)))]
+fn handle_kukuplugin_uri_request(
+    data_dir: &Path,
+    request: tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    let host = request.uri().host().unwrap_or("");
+    let resp = kuku_remote_backend::plugin_host::resolve_kukuplugin_asset(
+        data_dir,
+        request.method().as_str(),
+        host,
+        request.uri().path(),
+    );
+    let mut b = tauri::http::Response::builder()
+        .status(resp.status)
+        .header("Content-Type", resp.content_type)
+        .header("X-Content-Type-Options", "nosniff");
+    if let Some(csp) = resp.csp {
+        b = b.header("Content-Security-Policy", csp);
+    }
+    b.body(resp.body)
+        .unwrap_or_else(|_| tauri::http::Response::new(Vec::new()))
+}
+
 #[cfg(not(mobile))]
 static NEXT_DESKTOP_WIN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -2563,10 +2590,12 @@ static PRELOGIN_TAKEOVER_ON_BOOT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[inline(never)]
 pub fn run() {
     kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
     kuku_proto::register_native_release_key(env!("KUKU_DERIVED_RELEASE_KEY"));
 
+    #[cfg(mobile)]
     if let Some(code) = kuku_remote_backend::run_early_headless_cli_if_needed() {
         if code != 0 {
             std::process::exit(code);
@@ -2575,30 +2604,46 @@ pub fn run() {
     }
 
     #[cfg(not(mobile))]
-    {
-        let first_cli_arg = std::env::args().nth(1);
-        if matches!(
-            first_cli_arg.as_deref(),
-            Some(
-                "remote"
-                    | "mcp"
-                    | "login"
-                    | "logout"
-                    | "bind"
-                    | "enroll"
-                    | "auth"
-                    | "--help"
-                    | "-h"
-                    | "--version"
-                    | "-V"
-            )
-        ) {
-            #[cfg(target_os = "windows")]
-            attach_parent_console_on_windows();
-            let exit_code = mcp::run_embedded_cli_from_env();
-            std::process::exit(exit_code);
-        }
+    if try_run_embedded_cli() {
+        return;
     }
+
+    run_gui_app();
+}
+
+#[cfg(not(mobile))]
+#[inline(never)]
+fn try_run_embedded_cli() -> bool {
+    let first_cli_arg = std::env::args().nth(1);
+    if matches!(
+        first_cli_arg.as_deref(),
+        Some(
+            "remote"
+                | "mcp"
+                | "login"
+                | "logout"
+                | "bind"
+                | "enroll"
+                | "auth"
+                | "--help"
+                | "-h"
+                | "--version"
+                | "-V"
+        )
+    ) {
+        #[cfg(target_os = "windows")]
+        attach_parent_console_on_windows();
+        let exit_code = mcp::run_embedded_cli_from_env();
+        std::process::exit(exit_code);
+    }
+    false
+}
+
+/// Kept out-of-line (`#[inline(never)]`) so headless Windows sub-invocations (`--windows-service`,
+/// `--loginwindow-agent`, `--uac-helper`, `--crash-watchdog`, etc.) never trigger MSVC `__chkstk`
+/// for the massive Tauri builder & command-registry stack frame (`#99`).
+#[inline(never)]
+fn run_gui_app() {
 
     let StartupCliArgs {
         pkgs: cli_pkgs,
@@ -3025,6 +3070,20 @@ pub fn run() {
             .map(|st| st.data_dir.clone())
             .unwrap_or_else(resolve_remote_data_dir);
         handle_kukuota_uri_request(&dir, request)
+    });
+    #[cfg(not(any(
+        feature = "store-channel",
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    )))]
+    let builder = builder.register_uri_scheme_protocol("kukuplugin", |ctx, request| {
+        use tauri::Manager;
+        let dir = ctx
+            .app_handle()
+            .try_state::<RemoteAppState>()
+            .map(|st| st.data_dir.clone())
+            .unwrap_or_else(resolve_remote_data_dir);
+        handle_kukuplugin_uri_request(&dir, request)
     });
     #[cfg(all(target_os = "android", feature = "role-agent"))]
     let builder = builder.plugin(init_android_agent_plugin());
@@ -4008,6 +4067,7 @@ pub fn run() {
             commands::toggle_main_app_window,
             commands::is_main_window_visible,
             commands::set_host_guard_collapsed,
+            commands::set_host_guard_theme_layout,
             commands::hide_host_guard_for_session,
             commands::move_host_guard_window,
             commands::set_agent_security_pin,
@@ -4100,6 +4160,16 @@ pub fn run() {
             commands::resize_ssh_fallback_terminal,
             commands::signal_ssh_fallback_terminal,
             commands::poll_ssh_fallback_terminal_output,
+            commands::get_plugin_host_snapshot,
+            commands::set_plugin_host_state,
+            commands::get_plugin_isolated_config,
+            commands::save_plugin_isolated_config,
+            commands::record_plugin_runtime_fault,
+            commands::clear_plugin_runtime_quarantine,
+            commands::install_plugin_kpk_base64,
+            commands::sync_plugin_revocations_json,
+            commands::detect_legacy_disk_plugin_migrations,
+            cloud_commands::cloud_plugin_market_api,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build KuKu Remote Tauri application");

@@ -5888,6 +5888,12 @@ pub async fn set_window_fullscreen(
             if window.is_fullscreen().unwrap_or(false) {
                 window.set_fullscreen(false).map_err(|e| e.to_string())?;
             }
+            // GitHub #101: Exiting macOS fullscreen can leave cursor visibility out of sync with
+            // pointer lock state; restore cursor association/visibility when not locked.
+            if !crate::pointer_lock::is_pointer_locked() {
+                crate::pointer_lock::restore_pointer_lock_unconditional();
+                let _ = window.set_cursor_visible(true);
+            }
         }
         Ok(())
     }
@@ -10282,6 +10288,15 @@ pub async fn set_host_guard_collapsed(collapsed: bool, app: AppHandle) -> Result
 }
 
 #[tauri::command]
+pub async fn set_host_guard_theme_layout(
+    layout: Option<crate::desktop_tray::HostGuardLayoutOverride>,
+    app: AppHandle,
+) -> Result<(), String> {
+    crate::desktop_tray::set_guard_window_layout_override(&app, layout);
+    Ok(())
+}
+
+#[tauri::command]
 pub fn hide_host_guard_for_session(app: AppHandle) -> Result<bool, String> {
     #[cfg(target_os = "windows")]
     {
@@ -13015,6 +13030,9 @@ pub fn sync_ui_preferences(
     clipboard_file_sync_enabled: Option<bool>,
     experimental_hybrid_gfx: Option<bool>,
     hybrid_gfx_max_patch_kbps: Option<u32>,
+    update_channel: Option<String>,
+    update_prompt_mode: Option<String>,
+    auto_update_enabled: Option<bool>,
     app: AppHandle,
     state: State<'_, RemoteAppState>,
 ) -> crate::UiPreferencesView {
@@ -13047,6 +13065,9 @@ pub fn sync_ui_preferences(
             clipboard_file_sync_enabled,
             experimental_hybrid_gfx,
             hybrid_gfx_max_patch_kbps,
+            update_channel: update_channel.as_deref(),
+            update_prompt_mode: update_prompt_mode.as_deref(),
+            auto_update_enabled,
             ..Default::default()
         },
         &state,
@@ -15414,4 +15435,113 @@ mod tests {
             Some("host-a"),
         ));
     }
+}
+
+#[tauri::command]
+pub fn get_plugin_host_snapshot(
+    state: State<'_, RemoteAppState>,
+) -> kuku_remote_backend::plugin_host::PluginHostSnapshotView {
+    kuku_remote_backend::plugin_host::get_plugin_host_snapshot(&state.data_dir)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn set_plugin_host_state(
+    state: State<'_, RemoteAppState>,
+    plugin_id: String,
+    installed: bool,
+    enabled: bool,
+    version: String,
+    source: Option<String>,
+    purge_config: Option<bool>,
+) -> Result<kuku_remote_backend::plugin_host::PluginHostStateDoc, String> {
+    kuku_remote_backend::plugin_host::set_plugin_state(
+        &state.data_dir,
+        &plugin_id,
+        installed,
+        enabled,
+        &version,
+        source.as_deref().unwrap_or("bundled"),
+        purge_config.unwrap_or(false),
+    )
+}
+
+#[tauri::command]
+pub fn get_plugin_isolated_config(
+    state: State<'_, RemoteAppState>,
+    plugin_id: String,
+) -> Result<kuku_remote_backend::plugin_host::PluginIsolatedConfigBundle, String> {
+    kuku_remote_backend::plugin_host::get_plugin_isolated_config(&state.data_dir, &plugin_id)
+}
+
+#[tauri::command]
+pub fn save_plugin_isolated_config(
+    state: State<'_, RemoteAppState>,
+    plugin_id: String,
+    plain: serde_json::Map<String, serde_json::Value>,
+    secrets: std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    kuku_remote_backend::plugin_host::save_plugin_isolated_config(
+        &state.data_dir,
+        &plugin_id,
+        plain,
+        secrets,
+    )
+}
+
+#[tauri::command]
+pub fn record_plugin_runtime_fault(
+    state: State<'_, RemoteAppState>,
+    plugin_id: String,
+    message: String,
+) -> Result<kuku_remote_backend::plugin_host::PluginRuntimeEntry, String> {
+    kuku_remote_backend::plugin_host::record_plugin_fault(&state.data_dir, &plugin_id, &message)
+}
+
+#[tauri::command]
+pub fn clear_plugin_runtime_quarantine(
+    state: State<'_, RemoteAppState>,
+    plugin_id: String,
+) -> Result<kuku_remote_backend::plugin_host::PluginHostStateDoc, String> {
+    kuku_remote_backend::plugin_host::clear_plugin_quarantine(&state.data_dir, &plugin_id)
+}
+
+#[tauri::command]
+pub fn install_plugin_kpk_base64(
+    state: State<'_, RemoteAppState>,
+    kpk_base64: String,
+    authority_pubkey_hex: String,
+    auto_enable: Option<bool>,
+) -> Result<kuku_remote::plugin_pkg::KpkManifest, String> {
+    if !kuku_remote_backend::plugin_host::is_dynamic_plugins_allowed() {
+        return Err("dynamic plugin installation is disabled in this channel".to_owned());
+    }
+    let bytes = kuku_remote::base64_decode(kpk_base64.trim())
+        .ok_or_else(|| "invalid base64 kpk payload".to_owned())?;
+    kuku_remote_backend::plugin_host::install_verified_kpk_bytes(
+        &state.data_dir,
+        &bytes,
+        authority_pubkey_hex.trim(),
+        auto_enable.unwrap_or(false),
+    )
+}
+
+#[tauri::command]
+pub fn sync_plugin_revocations_json(
+    state: State<'_, RemoteAppState>,
+    crl_json: String,
+    kill_switch_pubkey_hex: String,
+) -> Result<Vec<String>, String> {
+    let crl: kuku_remote::plugin_pkg::SignedPluginRevocationList =
+        serde_json::from_str(&crl_json).map_err(|e| format!("invalid CRL payload: {e}"))?;
+    kuku_remote_backend::plugin_host::apply_signed_revocation_list(
+        &state.data_dir,
+        &crl,
+        kill_switch_pubkey_hex.trim(),
+    )
+}
+
+#[tauri::command]
+pub fn detect_legacy_disk_plugin_migrations(state: State<'_, RemoteAppState>) -> Vec<String> {
+    kuku_remote_backend::plugin_host::detect_legacy_disk_migrations(&state.data_dir)
 }

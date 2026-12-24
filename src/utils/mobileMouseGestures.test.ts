@@ -75,7 +75,31 @@ function makeHarness(
   const offsetCalls: Array<{ dx: number; dy: number; dt?: number; velocityPxPerMs?: number }> = [];
   const wheels: Array<{ dx: number; dy: number; phase?: string }> = [];
   const feedbacks: Array<string | null> = [];
-  const surface = {
+  const surface: {
+    mode: "touch" | "trackpad";
+    longPressAction?: "right_click" | "drag";
+    enableLeftClick?: boolean;
+    enableRightClick?: boolean;
+    enableWheel?: boolean;
+    rightLongPressMs?: number;
+    disableBuiltinLongPress?: boolean;
+    readOnly: boolean;
+    mainButton: number;
+    shortSide: number;
+    held: () => number;
+    cursor: () => { x: number; y: number };
+    project: (p: { x: number; y: number }) => { x: number; y: number };
+    offset: (dx: number, dy: number, dt?: number, velocityPxPerMs?: number) => { x: number; y: number };
+    pointer: (p: { x: number; y: number }, buttons: number, dragging: boolean) => void;
+    wheel: (dx: number, dy: number, phase?: string) => void;
+    canPan: boolean;
+    pan: () => void;
+    pinch: () => void;
+    reveal: () => void;
+    commit: () => void;
+    feedback: (s: "drag" | "scroll" | "right" | null) => void;
+    beforeRightClick: () => void;
+  } = {
     mode,
     longPressAction,
     readOnly: false,
@@ -434,6 +458,48 @@ describe("mobileMouseGestures long-press configurability & handoff", () => {
       });
       assert.deepEqual(linear, computeTrackpadDelta(6, 0, 1000, 500, 1, 1));
     }
+  });
+
+  it("honors ABI v1.4 input.policy (enableLeftClick, enableRightClick, enableWheel, rightLongPressMs, disableBuiltinLongPress)", () => {
+    // 1. Disabling left/right clicks suppresses tap clicks while keeping wheel enabled
+    const g1 = new MobileMouseGestures();
+    const h1 = makeHarness("trackpad", "right_click");
+    h1.surface.enableLeftClick = false;
+    h1.surface.enableRightClick = false;
+    h1.surface.enableWheel = true;
+    g1.handle("down", { id: 1, x: 100, y: 100, time: 0 }, h1.surface);
+    g1.handle("up", { id: 1, x: 100, y: 100, time: 80 }, h1.surface);
+    assert.equal(h1.events.filter((p) => p.buttons !== 0).length, 0);
+
+    // 2. Two-finger scroll still emits wheel events
+    g1.handle("down", { id: 1, x: 100, y: 100, time: 200 }, h1.surface);
+    g1.handle("down", { id: 2, x: 140, y: 100, time: 210 }, h1.surface);
+    g1.handle("move", { id: 1, x: 100, y: 140, time: 250 }, h1.surface);
+    g1.handle("move", { id: 2, x: 140, y: 140, time: 250 }, h1.surface);
+    assert.ok(h1.wheels.length > 0);
+    g1.cancel();
+
+    // 3. disableBuiltinLongPress prevents automatic right-click after 500ms
+    const baseTime = nowMock;
+    const g2 = new MobileMouseGestures();
+    const h2 = makeHarness("trackpad", "right_click");
+    h2.surface.disableBuiltinLongPress = true;
+    g2.handle("down", { id: 1, x: 100, y: 100, time: baseTime }, h2.surface);
+    advanceTimersTo(baseTime + 500);
+    assert.equal(h2.events.filter((p) => p.buttons === 2).length, 0);
+    g2.cancel();
+
+    // 4. Custom rightLongPressMs=220 triggers at 220ms (before default 380ms)
+    const t3 = nowMock;
+    const g3 = new MobileMouseGestures();
+    const h3 = makeHarness("trackpad", "right_click");
+    h3.surface.rightLongPressMs = 220;
+    g3.handle("down", { id: 1, x: 100, y: 100, time: t3 }, h3.surface);
+    advanceTimersTo(t3 + 180);
+    assert.equal(h3.events.filter((p) => p.buttons === 2).length, 0);
+    advanceTimersTo(t3 + 230);
+    assert.ok(h3.events.some((p) => p.buttons === 2));
+    g3.cancel();
   });
 
   it("flushes in-flight tap pulse before double-tap drag starts within 40ms (#95)", () => {

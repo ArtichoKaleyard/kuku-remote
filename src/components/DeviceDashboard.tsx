@@ -36,6 +36,7 @@ import type {
   TransportPathKind,
 } from "../types/remote";
 import { DeviceGroupManagerModal } from "./DeviceGroupManagerModal";
+import { BatchHostOtaModal } from "./BatchHostOtaModal";
 import {
   useCustomDeviceGroups,
   useDeviceLocalMeta,
@@ -71,6 +72,12 @@ import {
   type WakeOnLanInlineFeedback,
 } from "./BentoDeviceWorkbench";
 import { PowerWebhookModal } from "./PowerWebhookModal";
+import { usePluginEnabled, usePluginsSnapshot } from "../plugins/pluginRegistry";
+import {
+  isEmulatorHostEnabled,
+  isKnownEmulatorHost,
+  useEmulatorSupportEnabled,
+} from "../plugins/emulatorProviders";
 import {
   DEVICE_POWER_WEBHOOK_EVENT,
   hasActiveDevicePowerWebhook,
@@ -401,6 +408,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onOpenSecuritySettings,
   } = props;
   const effectiveCloudEnabled = CLOUD_COMPILED_IN && (cloudEnabled ?? true);
+  const powerControlEnabled = usePluginEnabled("kuku.power-control");
+  const terminalEnabled = usePluginEnabled("kuku.terminal");
+  const pluginSnap = usePluginsSnapshot();
+  const emulatorSupportEnabled = useEmulatorSupportEnabled();
 
   type MobileDeviceSheetTarget =
     | { kind: "connected"; host: ConnectedHostView; target: RemoteTargetSummary; isDesktop: boolean }
@@ -416,6 +427,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   const [swipedRowKey, setSwipedRowKey] = useState<string | null>(null);
   const [deletingRowKey, setDeletingRowKey] = useState<string | null>(null);
   const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [batchOtaOpen, setBatchOtaOpen] = useState(false);
   const [wakingDeviceId, setWakingDeviceId] = useState<string | null>(null);
   const [wakeFeedbackByDeviceId, setWakeFeedbackByDeviceId] = useState<
     Record<string, WakeOnLanInlineFeedback>
@@ -630,6 +642,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     | { kind: "cloud"; node: MeshNodeSummary; bucket: HostBucket };
 
   const canWakeCloudNode = (node: MeshNodeSummary): boolean => {
+    if (!powerControlEnabled) return false;
     const marker = markerForDevice({ kind: "cloud", node });
     return canShowWakeButtonForCloudNode(node, marker, {
       hasActiveWebhook: hasActiveDevicePowerWebhook(node.device_id),
@@ -763,7 +776,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     return "phone";
   };
 
-  const allHostEntries: UnifiedHostGroup[] = [
+  const allHostEntries: UnifiedHostGroup[] = ([
     ...liveHosts.map((host) => ({
       kind: "connected" as const,
       host,
@@ -789,7 +802,26 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
         node,
         bucket: classifyBucket(node.targets, node.os_platform, node.node_kind, isNodeWolConfigured(node)),
       })),
-  ];
+  ] as UnifiedHostGroup[]).filter((entry) => {
+    const matchInput =
+      entry.kind === "connected"
+        ? {
+            targets: entry.host.targets,
+            osPlatform: entry.host.host_platform,
+            nodeKind: entry.host.targets[0]?.capabilities.node_kind,
+            hostName: entry.host.host_name,
+          }
+        : {
+            targets: entry.node.targets,
+            osPlatform: entry.node.os_platform,
+            nodeKind: entry.node.node_kind,
+            hostName: entry.node.display_name,
+          };
+    if (isKnownEmulatorHost(matchInput)) {
+      return isEmulatorHostEnabled(matchInput, pluginSnap);
+    }
+    return true;
+  });
 
   const vmHostEntries = allHostEntries.filter((e) => e.bucket === "vm");
   const desktopHostEntries = allHostEntries.filter((e) => e.bucket === "desktop");
@@ -903,7 +935,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   }, [allHostEntries, unconnectedDiscovered, unconnectedBookmarks]);
 
   const showVmSection =
-    effectiveFilter === "all" || effectiveFilter === "vm" || isCustomGroupFilter;
+    emulatorSupportEnabled &&
+    (effectiveFilter === "all" || effectiveFilter === "vm" || isCustomGroupFilter);
   const showDesktopSection =
     effectiveFilter === "all" || effectiveFilter === "desktop" || isCustomGroupFilter;
   const showPhoneSection =
@@ -972,7 +1005,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
       id: group.id, name: group.name,
       count: assignableDevices.filter(device => isDeviceInGroup(device.id, group.id)).length,
     })),
-    { id: "vm", name: t("mobile.filterVm"), count: vmHostEntries.length },
+    ...(emulatorSupportEnabled
+      ? [{ id: "vm", name: t("mobile.filterVm"), count: vmHostEntries.length }]
+      : []),
     { id: "desktop", name: t("mobile.filterDesktop"), count: totalDesktops },
     { id: "phone", name: t("mobile.filterPhone"), count: totalPhones },
     { id: "history", name: t("mobile.filterHistory"), count: unconnectedDiscovered.length + unconnectedBookmarks.length },
@@ -1117,6 +1152,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             );
           })}
 
+          {emulatorSupportEnabled && (
           <Button variant="ghost" size="sm"
             className={`kr-filter-btn ${effectiveFilter === "vm" ? "active" : ""}`}
             onClick={() => setDeviceFilter("vm")}
@@ -1126,6 +1162,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
               {t("mobile.filterVmSub", { hosts: vmHostEntries.length, vms: totalVms })}
             </span>
           </Button>
+          )}
 
           <Button variant="ghost" size="sm"
             className={`kr-filter-btn ${effectiveFilter === "desktop" ? "active" : ""}`}
@@ -1356,6 +1393,14 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             >
               <GroupFolderIcon size={14} />
               <span>{t("mobile.groupEditBtn")}</span>
+            </Button>
+            <Button variant="outline" size="sm"
+              type="button"
+              className="kr-btn"
+              onClick={() => setBatchOtaOpen(true)}
+              style={{ height: 36, padding: "0 10px", gap: 5, flexShrink: 0 }}
+            >
+              <span>{t("batchOta.entryBtn")}</span>
             </Button>
             <Button variant="outline" size="sm" type="button" className="kr-btn" onClick={onRefreshSync} style={{ height: 36, padding: "0 10px", flexShrink: 0 }}>
               {t("mobile.batchControlsBtn")}
@@ -2852,6 +2897,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             });
                           };
                           return (
+                            powerControlEnabled ? (
                             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                               <Button
                                 variant="outline"
@@ -2874,9 +2920,10 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                 <span>{t("bento.toolShutdown")}</span>
                               </Button>
                             </div>
+                            ) : null
                           );
                         })()}
-                      {!isVmDevice && Boolean(devId) && (
+                      {powerControlEnabled && !isVmDevice && Boolean(devId) && (
                         <Button
                           variant="outline"
                           size="default"
@@ -2986,7 +3033,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               {t("terminal.toolRemoteTerminal")}
                             </Button>
                           )}
-                          {isDesktop && Boolean(devId) && sshFallbackByDevice?.[devId]?.enabled && onOpenSshFallbackTerminal && (
+                          {terminalEnabled && isDesktop && Boolean(devId) && sshFallbackByDevice?.[devId]?.enabled && onOpenSshFallbackTerminal && (
                             <Button variant="outline" size="default"
                               type="button"
                               onClick={() => {
@@ -3007,7 +3054,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               {t("sshFallback.openTerminalBtn")}
                             </Button>
                           )}
-                          {isDesktop && Boolean(devId) && onOpenSshFallbackConfig && (
+                          {terminalEnabled && isDesktop && Boolean(devId) && onOpenSshFallbackConfig && (
                             <Button variant="outline" size="default"
                               type="button"
                               onClick={() => {
@@ -3317,6 +3364,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           onDeleteGroup={deleteGroup}
           onToggleDeviceInGroup={toggleDeviceInGroup}
         />
+        {powerControlEnabled && (
         <PowerWebhookModal
           open={Boolean(webhookModalTarget)}
           onOpenChange={(open) => {
@@ -3328,6 +3376,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           onSaved={() => setWebhookRefreshTick((n) => n + 1)}
           t={t}
         />
+        )}
         <AlertDialog
           open={Boolean(powerConfirmAction)}
           onOpenChange={(open) => {
@@ -3369,6 +3418,16 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             </AlertDialogFooter>
           </AlertDialogContent>
         </AlertDialog>
+        <BatchHostOtaModal
+          open={batchOtaOpen}
+          onClose={() => setBatchOtaOpen(false)}
+          t={t}
+          connectedHosts={hosts}
+          cloudNodes={cloudNodes}
+          bookmarks={bookmarks}
+          localDeviceId={agentHostStatus?.host_id || account?.device_id || privateCloud?.device_id || ""}
+          onShowToast={onShowToast}
+        />
       </section>
     </div>
   );

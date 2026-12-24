@@ -17,7 +17,7 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { getCurrentWindow, ProgressBarStatus } from "@tauri-apps/api/window";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   MobileMouseGestures,
   encodeWheelGesturePhaseFlags,
@@ -31,17 +31,23 @@ import {
 } from "./utils/mobileMouseGestures";
 import {
   capturePointerSafe,
+  clearNativePluginQuarantine,
   copyTextSafe,
+  detectNativeLegacyDiskPluginMigrations,
   emitHostEvent,
   flushPendingRollbackFeedback,
   getCurrentWindowLabel,
+  getNativePluginHostSnapshot,
   getOtaRollbackStatus,
   isIosClient,
   isWebControllerRuntime,
   listenHostEvent as listen,
   pasteTextSafe,
   persistRollbackFeedbackTicketReceipt,
+  recordNativePluginFault,
   remoteApi,
+  saveNativePluginIsolatedConfig,
+  setNativePluginHostState,
   tryWebKeyboardLockForFullscreen,
   triggerHapticSafe,
 } from "./api/remote";
@@ -155,13 +161,11 @@ import {
 } from "./components/Icons";
 import {
   buildEligibleSecondDisplayHosts,
-  WirelessSecondDisplayModal,
   type WirelessDesktopHostOption,
   type WirelessSecondDisplayLaunchParams,
 } from "./components/WirelessSecondDisplayModal";
 import { DeviceDashboard, type DeviceFilterKind } from "./components/DeviceDashboard";
 import { DesktopSplitHome } from "./components/DesktopSplitHome";
-import { ScreenWallGridView } from "./components/ScreenWallGridView";
 import { shouldExitWallFullscreenOnEscape } from "./utils/workspaceSidebarState";
 import { getSavedDisplaySystemScale } from "./utils/displaySystemScalePolicy";
 import {
@@ -178,7 +182,6 @@ import { CrashReportDialog } from "./components/CrashReportDialog";
 import { PanelErrorBoundary } from "./components/ErrorBoundary";
 import { AutoRollbackRecoveryDialog } from "./components/OtaRollbackFeedbackDialog";
 import { RemoteStageView } from "./components/RemoteStageView";
-import { RemoteTerminalView } from "./components/RemoteTerminalView";
 import { SshFallbackConfigModal } from "./components/SshFallbackConfigModal";
 import { extractSshHostHintFromEndpoints } from "./utils/sshFallbackError";
 import type { DeviceSshFallbackSummary } from "./types/remote";
@@ -200,17 +203,69 @@ import {
   matchCustomStageShortcutAction,
   type CustomStageShortcutAction,
 } from "./utils/customShortcuts";
-import { TransferToolsView } from "./components/TransferToolsView";
 import {
   isBossKeyRecordingActive,
   SettingsCenterView,
   type SettingsMenuSection,
 } from "./components/SettingsCenterView";
-import {
-  PortMappingPanel,
-  type PortMappingDeviceOption,
-  type PortMappingPrefillRequest,
+import type {
+  PortMappingDeviceOption,
+  PortMappingPrefillRequest,
 } from "./components/PortMappingPanel";
+import { PluginSlotErrorBoundary } from "./plugins/PluginSlotHost";
+import {
+  hydratePluginRegistryFromNativeHost,
+  pluginRegistry,
+  usePluginEnabled,
+  type NativePluginHostSnapshotLike,
+} from "./plugins/pluginRegistry";
+import {
+  attachNativeHostGuardLayoutBridge,
+  emitImeVisibilityChanged,
+  emitPluginBusEvent,
+  emitSpeechResult,
+  emitStageCursorShapeChanged,
+  emitStageViewportChanged,
+  getPluginHudPolicy,
+  getPluginInputPolicy,
+} from "./plugins/pluginRuntimeBus";
+import {
+  isKnownEmulatorHost,
+  useEmulatorSupportEnabled,
+} from "./plugins/emulatorProviders";
+import {
+  loadFolderMappingRules,
+  saveFolderMappingRules,
+  type FolderMappingRule,
+} from "./plugins/folderMappingEngine";
+import { PluginFloatingDock } from "./plugins/PluginFloatingDock";
+import { PluginSurfaceHost } from "./plugins/PluginSurfaceHost";
+import type { PluginIframeSandboxHostContext } from "./plugins/PluginIframeSandbox";
+import type { LegacyMigrationSignals, OfficialPluginId } from "./plugins/pluginTypes";
+
+const LazyScreenWallGridView = lazy(() =>
+  import("./components/ScreenWallGridView").then((m) => ({ default: m.ScreenWallGridView }))
+);
+const LazyTransferToolsView = lazy(() =>
+  import("./components/TransferToolsView").then((m) => ({ default: m.TransferToolsView }))
+);
+const LazyRemoteTerminalView = lazy(() =>
+  import("./components/RemoteTerminalView").then((m) => ({ default: m.RemoteTerminalView }))
+);
+const LazyPortMappingPanel = lazy(() =>
+  import("./components/PortMappingPanel").then((m) => ({ default: m.PortMappingPanel }))
+);
+const LazyFolderMappingPanel = lazy(() =>
+  import("./components/FolderMappingPanel").then((m) => ({ default: m.FolderMappingPanel }))
+);
+const LazyWirelessSecondDisplayModal = lazy(() =>
+  import("./components/WirelessSecondDisplayModal").then((m) => ({
+    default: m.WirelessSecondDisplayModal,
+  }))
+);
+const LazyPluginCenterView = lazy(() =>
+  import("./plugins/PluginCenterView").then((m) => ({ default: m.PluginCenterView }))
+);
 import {
   AvatarPickerModal,
   loadLocalAvatar,
@@ -941,6 +996,11 @@ export default function App() {
   const [portMappingDeviceId, setPortMappingDeviceId] = useState<string>("");
   const [portMappingPrefill, setPortMappingPrefill] =
     useState<PortMappingPrefillRequest | null>(null);
+  const [folderMappingModalOpen, setFolderMappingModalOpen] = useState<boolean>(false);
+  const [folderMappingDeviceId, setFolderMappingDeviceId] = useState<string>("");
+  const [folderMappingRules, setFolderMappingRules] = useState<FolderMappingRule[]>(() =>
+    loadFolderMappingRules()
+  );
   const [sshFallbackByDevice, setSshFallbackByDevice] = useState<
     Record<string, DeviceSshFallbackSummary>
   >({});
@@ -1200,24 +1260,47 @@ export default function App() {
   const genericFileInputRef = useRef<HTMLInputElement | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [activeSection, setActiveSection] = useState<
-    "devices" | "wall" | "stage" | "apps" | "transfer" | "settings" | "terminal" | "assist"
+    "devices" | "wall" | "stage" | "apps" | "transfer" | "settings" | "plugins" | "terminal" | "assist"
   >("devices");
+  const virtualDisplayPluginEnabled = usePluginEnabled("kuku.virtual-display");
+  const portMappingPluginEnabled = usePluginEnabled("kuku.port-mapping");
+  const terminalPluginEnabled = usePluginEnabled("kuku.terminal");
+  const fileToolsPluginEnabled = usePluginEnabled("kuku.file-tools");
+  const folderMappingPluginEnabled = usePluginEnabled("kuku.folder-mapping");
+  const appLauncherPluginEnabled = usePluginEnabled("kuku.app-launcher");
+  const emulatorSupportEnabled = useEmulatorSupportEnabled();
   const [settingsMenuRequest, setSettingsMenuRequest] = useState<{
     // No explicit target means General on desktop, the Profile hub on mobile.
     section?: SettingsMenuSection;
     seq: number;
   }>({ seq: 0 });
   const prevNonSettingsSectionRef = useRef<
-    "devices" | "wall" | "stage" | "apps" | "transfer" | "terminal" | "assist"
+    "devices" | "wall" | "stage" | "apps" | "transfer" | "plugins" | "terminal" | "assist"
+  >("devices");
+  const prevNonPluginSectionRef = useRef<
+    "devices" | "wall" | "stage" | "apps" | "transfer" | "settings" | "terminal" | "assist"
   >("devices");
   useEffect(() => {
     if (activeSection !== "settings") {
       prevNonSettingsSectionRef.current = activeSection;
     }
+    if (activeSection !== "plugins") {
+      prevNonPluginSectionRef.current = activeSection;
+    }
   }, [activeSection]);
   const [assistTargetInput, setAssistTargetInput] = useState("");
   const [assistCodeInput, setAssistCodeInput] = useState("");
   const [deviceFilter, setDeviceFilter] = useState<DeviceFilterKind>("all");
+  useEffect(() => {
+    if (activeSection === "apps" && !appLauncherPluginEnabled) {
+      setActiveSection("devices");
+    }
+  }, [activeSection, appLauncherPluginEnabled]);
+  useEffect(() => {
+    if (deviceFilter === "vm" && !emulatorSupportEnabled) {
+      setDeviceFilter("all");
+    }
+  }, [deviceFilter, emulatorSupportEnabled]);
   const [searchQuery, setSearchQuery] = useState("");
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [addDeviceModalOpen, setAddDeviceModalOpen] = useState(false);
@@ -1226,6 +1309,7 @@ export default function App() {
   const officialCloudNodesRef = useRef<MeshNodeSummary[]>([]);
   const cloudSyncSeqRef = useRef(0);
   const cloudSyncInFlightRef = useRef(false);
+  const lastCloudNodesSyncedAtRef = useRef<number>(0);
   const lastCloudAccountIdentityRef = useRef<string>("");
   const hiddenSinceRef = useRef<number | null>(
     typeof document !== "undefined" && document.hidden ? Date.now() : null
@@ -1478,6 +1562,7 @@ export default function App() {
   const intentionalUnlockRef = useRef<boolean>(false);
   const nativePointerLockActiveRef = useRef<boolean>(false);
   const nativeRelativeDeltaActiveRef = useRef<boolean>(false);
+  const pointerLockGenRef = useRef<number>(0);
   const relRemainderRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const edgeCompRemainderRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const lockedRemoteCursorNormRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
@@ -1932,6 +2017,7 @@ export default function App() {
   const inFlightConnectKeyRef = useRef<string | null>(null);
   const stageRevealTimerRef = useRef<number | null>(null);
   const settingsBackHandlerRef = useRef<(() => boolean) | null>(null);
+  const pluginsBackHandlerRef = useRef<(() => boolean) | null>(null);
   const settingsResetRootRef = useRef<(() => void) | null>(null);
   const [scanning, setScanning] = useState(false);
   const [connecting, setConnecting] = useState(false);
@@ -3488,6 +3574,10 @@ export default function App() {
       setPortMappingPrefill(null);
       return "handled";
     }
+    if (folderMappingModalOpen) {
+      setFolderMappingModalOpen(false);
+      return "handled";
+    }
     if (wirelessSecondDisplayOpen) {
       if (!wirelessSecondDisplayBusy) {
         setWirelessSecondDisplayOpen(false);
@@ -3534,6 +3624,13 @@ export default function App() {
       return "handled";
     }
     if (activeSection === "settings" && settingsBackHandlerRef.current?.()) {
+      return "handled";
+    }
+    if (activeSection === "plugins") {
+      if (pluginsBackHandlerRef.current?.()) {
+        return "handled";
+      }
+      openSettings();
       return "handled";
     }
     if (activeSection === "devices" && dashboardBackHandlerRef.current?.()) {
@@ -3992,6 +4089,7 @@ export default function App() {
         if (!Array.isArray(ev.payload)) return;
         if (!accountLatestRef.current?.signed_in) return;
         const nextNodes = ev.payload;
+        lastCloudNodesSyncedAtRef.current = Date.now();
         applyCloudNodeSources({ official: nextNodes });
         const nameMap = new Map<string, string>();
         for (const n of nextNodes) {
@@ -5686,17 +5784,22 @@ export default function App() {
     if (!useOfficialCloud && !useSelfHostedStandby) {
       cloudSyncSeqRef.current += 1;
       cloudSyncInFlightRef.current = false;
+      lastCloudNodesSyncedAtRef.current = 0;
       applyCloudNodeSources({ official: [] }, { markLoaded: false });
       return;
     }
-    let lastUnfocusedCloudSyncAt = 0;
+    const jitterMs = Math.floor(Math.random() * 5000);
+    let lastFocusCloudSyncAt = 0;
     const syncCloud = (isPeriodic = false) => {
-      if (typeof document !== "undefined") {
-        if (document.hidden) return;
-        if (isPeriodic && hostsLatestRef.current.length > 0 && !document.hasFocus()) {
-          const now = Date.now();
-          if (now - lastUnfocusedCloudSyncAt < 15000) return;
-          lastUnfocusedCloudSyncAt = now;
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (isPeriodic && lastCloudNodesSyncedAtRef.current > 0) {
+        const isUnfocused =
+          typeof document !== "undefined" &&
+          hostsLatestRef.current.length > 0 &&
+          !document.hasFocus();
+        const targetIntervalMs = (isUnfocused ? 60_000 : 30_000) + jitterMs;
+        if (Date.now() - lastCloudNodesSyncedAtRef.current < targetIntervalMs) {
+          return;
         }
       }
       if (cloudSyncInFlightRef.current) return;
@@ -5716,6 +5819,7 @@ export default function App() {
       }
       if (!useOfficialCloud) {
         applyCloudNodeSources({ official: [] }, { markLoaded: false });
+        lastCloudNodesSyncedAtRef.current = 0;
         cloudSyncInFlightRef.current = false;
         return;
       }
@@ -5723,6 +5827,7 @@ export default function App() {
         .listCloudMeshNodes()
         .then((nodes) => {
           if (reqSeq !== cloudSyncSeqRef.current) return;
+          lastCloudNodesSyncedAtRef.current = Date.now();
           applyCloudNodeSources({ official: nodes }, { markLoaded: true });
         })
         .catch(() => {})
@@ -5732,10 +5837,16 @@ export default function App() {
     };
     const warmup = window.setTimeout(() => syncCloud(false), 120);
     const timer = window.setInterval(() => syncCloud(true), 5000);
-    const onCloudFocus = () => syncCloud(false);
+    const triggerDebouncedFocusSync = () => {
+      const now = Date.now();
+      if (now - lastFocusCloudSyncAt < 3_000) return;
+      lastFocusCloudSyncAt = now;
+      syncCloud(false);
+    };
+    const onCloudFocus = () => triggerDebouncedFocusSync();
     const onCloudVisibility = () => {
       if (document.visibilityState === "visible") {
-        syncCloud(false);
+        triggerDebouncedFocusSync();
       }
     };
     window.addEventListener("focus", onCloudFocus);
@@ -6187,6 +6298,43 @@ export default function App() {
     activeHost,
     expandAllDisplaysInTabs,
   ]);
+
+  const handleClearPrivateCloud = useCallback(() => {
+    void remoteApi
+      .clearPrivateCloudConfig()
+      .then((next) => {
+        setPrivateCloud(next);
+        showToast(t("hosts.selfHostedSwitchedOfficialToast"));
+      })
+      .catch((e) => showToast(localizeRemoteError(e, t)));
+  }, [showToast, t]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onPrivateCloudUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{
+        status?: PrivateCloudStatusView | null;
+        switchedOfficial?: boolean;
+        error?: string;
+      }>).detail;
+      if (detail?.error) {
+        showToast(localizeRemoteError(detail.error, t));
+        return;
+      }
+      if (detail?.status) {
+        setPrivateCloud(detail.status);
+      } else {
+        void remoteApi.getPrivateCloudConfig().then(setPrivateCloud).catch(() => {});
+      }
+      if (detail?.switchedOfficial) {
+        showToast(t("hosts.selfHostedSwitchedOfficialToast"));
+      }
+    };
+    window.addEventListener("kuku-private-cloud-updated", onPrivateCloudUpdated);
+    return () => {
+      window.removeEventListener("kuku-private-cloud-updated", onPrivateCloudUpdated);
+    };
+  }, [showToast, t]);
 
   // Refs for network-switch & 5-attempt auto-reconnect handlers so running retry loops read fresh state
   const accountLatestRef = useRef(account);
@@ -9183,6 +9331,9 @@ export default function App() {
 
   const exitRelativeMouseLock = useCallback(
     (hostIdOverride?: string | null, targetIdOverride?: string | null) => {
+      // GitHub #101: bump monotonic generation so any in-flight enterRelativeMouseLock cannot
+      // re-enable lock state after awaiting native pointer lock / relative delta checks.
+      pointerLockGenRef.current += 1;
       const wasLocked =
         relativeMouseLockedRef.current ||
         nativePointerLockActiveRef.current ||
@@ -9238,16 +9389,27 @@ export default function App() {
       x: Math.min(1, Math.max(0, lastDesktopPosRef.current.x / 65535)),
       y: Math.min(1, Math.max(0, lastDesktopPosRef.current.y / 65535)),
     };
+    const gen = ++pointerLockGenRef.current;
     void remoteApi.setRemoteCursorCapture(activeHost.host_id, activeTarget.id, true).catch(() => {});
     const nativeOk = await remoteApi
       .setNativePointerLock(true, 0.5, 0.5, activeHost.host_id, desktopRelativeSpeedRef.current)
       .catch(() => false);
+    if (gen !== pointerLockGenRef.current) {
+      if (nativeOk) {
+        void remoteApi.setNativePointerLock(false).catch(() => {});
+      }
+      return;
+    }
     if (nativeOk) {
       nativePointerLockActiveRef.current = true;
       relativeMouseLockedRef.current = true;
       setRelativeMouseLocked(true);
       wakeEdgePanRef.current?.();
       const nativeRelOk = await remoteApi.isNativeRelativeDeltaActive().catch(() => false);
+      if (gen !== pointerLockGenRef.current) {
+        nativeRelativeDeltaActiveRef.current = false;
+        return;
+      }
       if (nativePointerLockActiveRef.current && relativeMouseLockedRef.current) {
         nativeRelativeDeltaActiveRef.current = nativeRelOk;
       } else {
@@ -9265,6 +9427,7 @@ export default function App() {
       nativePointerLockActiveRef.current = false;
       nativeRelativeDeltaActiveRef.current = false;
     }
+    if (gen !== pointerLockGenRef.current) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     try {
@@ -9274,6 +9437,7 @@ export default function App() {
       const maybePromise = req?.call(canvas, { unadjustedMovement: true });
       if (maybePromise && typeof (maybePromise as Promise<void>).catch === "function") {
         await (maybePromise as Promise<void>).catch(() => {
+          if (gen !== pointerLockGenRef.current) return;
           try {
             canvas.requestPointerLock?.();
           } catch {
@@ -9281,6 +9445,14 @@ export default function App() {
           }
         });
       }
+      if (gen !== pointerLockGenRef.current && typeof document !== "undefined" && document.pointerLockElement) {
+        try {
+          document.exitPointerLock?.();
+        } catch {
+          // ignore
+        }
+      }
+      if (gen !== pointerLockGenRef.current) return;
     } catch {
       try {
         canvas.requestPointerLock?.();
@@ -14250,9 +14422,15 @@ export default function App() {
           if (refreshRectsNow) {
             mouseInsetsRef.current = readMouseInsets(wrapEl);
           }
+          const inputPolicy = getPluginInputPolicy(activeHost.host_id);
           const surface: MouseSurface = {
             mode: gestureTouchMode,
             longPressAction: stageShortcutPrefs.mobileLongPressAction,
+            enableLeftClick: inputPolicy.enableLeftClick,
+            enableRightClick: inputPolicy.enableRightClick,
+            enableWheel: inputPolicy.enableWheel,
+            rightLongPressMs: inputPolicy.rightLongPressMs,
+            disableBuiltinLongPress: inputPolicy.disableBuiltinLongPress,
             mainButton: rightClickModeHeldRef.current ? 2 : 1,
             shortSide: Math.min(effWrapW, effWrapH),
             readOnly: viewOnlyModeRef.current,
@@ -19225,6 +19403,28 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [portMappingModalOpen, refreshPortMappingState]);
 
+  const folderMappingRuleCountByDevice = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const r of folderMappingRules) {
+      if (r.enabled) {
+        counts[r.deviceId] = (counts[r.deviceId] ?? 0) + 1;
+      }
+    }
+    return counts;
+  }, [folderMappingRules]);
+
+  const handleOpenFolderMapping = useCallback((deviceId?: string) => {
+    if (deviceId) {
+      setFolderMappingDeviceId(deviceId);
+    }
+    setFolderMappingModalOpen(true);
+  }, []);
+
+  const handleFolderMappingRulesChanged = useCallback((next: FolderMappingRule[]) => {
+    setFolderMappingRules(next);
+    saveFolderMappingRules(next);
+  }, []);
+
   const { portMappingActiveCountByDevice, portMappingTotalActiveCount } = useMemo(() => {
     const counts: Record<string, number> = {};
     let total = 0;
@@ -21469,20 +21669,30 @@ export default function App() {
         setMiniPipOpen(true);
         setActiveSection("devices");
       }}
-      onOpenFileTransfer={() => {
-        setCssRotated90(0);
-        if (singleWindow) {
-          void remoteApi.showMainAppWindow("transfer").catch(() => {});
-          return;
-        }
-        if (isMobileUi && activeHost && activeTarget) {
-          setMiniPipOpen(true);
-        }
-        setActiveSection("transfer");
-      }}
-      onOpenPortMapping={() => handleOpenPortMapping(activeHost?.host_id)}
+      onOpenFileTransfer={
+        fileToolsPluginEnabled
+          ? () => {
+              setCssRotated90(0);
+              if (singleWindow) {
+                void remoteApi.showMainAppWindow("transfer").catch(() => {});
+                return;
+              }
+              if (isMobileUi && activeHost && activeTarget) {
+                setMiniPipOpen(true);
+              }
+              setActiveSection("transfer");
+            }
+          : undefined
+      }
+      onOpenPortMapping={
+        portMappingPluginEnabled
+          ? () => handleOpenPortMapping(activeHost?.host_id)
+          : undefined
+      }
       portMappingActiveCount={
-        activeHost ? portMappingActiveCountByDevice[activeHost.host_id] ?? 0 : 0
+        portMappingPluginEnabled && activeHost
+          ? portMappingActiveCountByDevice[activeHost.host_id] ?? 0
+          : 0
       }
       onDisconnectSession={() => {
         const targetHid =
@@ -22304,10 +22514,13 @@ export default function App() {
           ? () => setActiveSection(prevNonSettingsSectionRef.current || "devices")
           : undefined
       }
+      onOpenPlugins={() => setActiveSection("plugins")}
+      sandboxHostContext={pluginSandboxHostContext}
       account={account}
       policy={policy}
       flavorInfo={flavorInfo}
       privateCloud={privateCloud}
+      onClearPrivateCloud={handleClearPrivateCloud}
       onCopyPeerId={(code) => {
         void copyTextSafe(code).then((ok) => {
           if (ok) showToast(t("hosts.peerIdCopiedToast", { code }));
@@ -23341,43 +23554,66 @@ export default function App() {
         }}
       />
 
-      <PortMappingPanel
-        open={portMappingModalOpen}
-        devices={portMappingDevices}
-        selectedDeviceId={portMappingDeviceId}
-        onSelectDevice={(devId) => setPortMappingDeviceId(devId)}
-        rules={portMappingRules}
-        ephemeralTunnels={ephemeralTunnels}
-        isWebRuntime={isWebControllerRuntime()}
-        isMobilePlatform={isMobileClient()}
-        connectingDevice={connecting}
-        onConnectTunnelOnly={(devId) => handleConnectTunnelOnly(devId)}
-        onRefresh={() => {
-          void refreshPortMappingState();
-        }}
-        onRulesChanged={() => {
-          void refreshPortMappingState();
-          scheduleCloudPrefsUpload();
-        }}
-        onTriggerRemoteUpgrade={(hostId) => {
-          void remoteApi
-            .triggerRemoteHostUpdate(hostId)
-            .then(() => showToast(t("portMapping.upgradeHostBtn")))
-            .catch((e) => {
-              if (isExpectedHandoffDisconnectError(e)) {
-                showToast(t("stage.hostOtaStageHandoff"));
-              } else {
-                showToast(localizeRemoteError(e, t));
-              }
-            });
-        }}
-        onClose={() => {
-          setPortMappingModalOpen(false);
-          setPortMappingPrefill(null);
-        }}
-        onShowToast={showToast}
-        prefillRequest={portMappingPrefill}
-      />
+      {folderMappingPluginEnabled && folderMappingModalOpen && (
+        <PluginSlotErrorBoundary pluginId="kuku.folder-mapping">
+          <Suspense fallback={null}>
+            <LazyFolderMappingPanel
+              open={folderMappingModalOpen}
+              t={t}
+              hosts={hosts}
+              selectedDeviceId={folderMappingDeviceId}
+              rules={folderMappingRules}
+              onRulesChanged={handleFolderMappingRulesChanged}
+              onClose={() => setFolderMappingModalOpen(false)}
+              onShowToast={showToast}
+            />
+          </Suspense>
+        </PluginSlotErrorBoundary>
+      )}
+
+      {portMappingModalOpen && (
+        <PluginSlotErrorBoundary pluginId="kuku.port-mapping">
+          <Suspense fallback={null}>
+            <LazyPortMappingPanel
+              open={portMappingModalOpen}
+              devices={portMappingDevices}
+              selectedDeviceId={portMappingDeviceId}
+              onSelectDevice={(devId) => setPortMappingDeviceId(devId)}
+              rules={portMappingRules}
+              ephemeralTunnels={ephemeralTunnels}
+              isWebRuntime={isWebControllerRuntime()}
+              isMobilePlatform={isMobileClient()}
+              connectingDevice={connecting}
+              onConnectTunnelOnly={(devId) => handleConnectTunnelOnly(devId)}
+              onRefresh={() => {
+                void refreshPortMappingState();
+              }}
+              onRulesChanged={() => {
+                void refreshPortMappingState();
+                scheduleCloudPrefsUpload();
+              }}
+              onTriggerRemoteUpgrade={(hostId) => {
+                void remoteApi
+                  .triggerRemoteHostUpdate(hostId)
+                  .then(() => showToast(t("portMapping.upgradeHostBtn")))
+                  .catch((e) => {
+                    if (isExpectedHandoffDisconnectError(e)) {
+                      showToast(t("stage.hostOtaStageHandoff"));
+                    } else {
+                      showToast(localizeRemoteError(e, t));
+                    }
+                  });
+              }}
+              onClose={() => {
+                setPortMappingModalOpen(false);
+                setPortMappingPrefill(null);
+              }}
+              onShowToast={showToast}
+              prefillRequest={portMappingPrefill}
+            />
+          </Suspense>
+        </PluginSlotErrorBoundary>
+      )}
 
       {disconnectConfirmHostId && (
         <DecisionDialog icon={ShieldAlert} warning
@@ -23496,7 +23732,7 @@ export default function App() {
           accountEmail={account?.email}
           isSignedIn={Boolean(account?.signed_in)}
           onShowToast={showToast}
-          hasActiveRemoteSession={hosts.some((h) => h.connected)}
+          hasActiveRemoteSession={hosts.some((h) => h.connected) || (agentHostStatus?.active_controllers?.length ?? 0) > 0}
           connectedHosts={hosts.filter((h) => h.connected)}
           activeHostId={selectedHostId}
         />
@@ -23594,7 +23830,7 @@ export default function App() {
             language={language}
             t={t}
             onShowToast={showToast}
-            hasActiveRemoteSession={hosts.some((h) => h.connected)}
+            hasActiveRemoteSession={hosts.some((h) => h.connected) || (agentHostStatus?.active_controllers?.length ?? 0) > 0}
             cloudError={account?.cloud_error ?? null}
           />
         </>
@@ -23891,6 +24127,7 @@ export default function App() {
         t={t}
       />
 
+      {emulatorSupportEnabled && (
       <VmSwitchGuardModal
         prompt={vmSwitchPrompt}
         onStopOthersAndStart={() => {
@@ -23916,6 +24153,7 @@ export default function App() {
         onCancel={() => setVmSwitchPrompt(null)}
         t={t}
       />
+      )}
 
       {!isMobileUi && mcpControlStates.length > 0 && (() => {
         const hasGlobalPaused = mcpControlStates.some(
@@ -24013,22 +24251,28 @@ export default function App() {
         );
       })()}
 
-      <WirelessSecondDisplayModal
-        open={wirelessSecondDisplayOpen}
-        onClose={() => {
-          setWirelessSecondDisplayOpen(false);
-          setWirelessSecondDisplayError(null);
-        }}
-        t={t}
-        options={eligibleSecondDisplayHosts}
-        initialHostId={wirelessSecondDisplayHostId}
-        isMobile={isMobileUi}
-        busy={wirelessSecondDisplayBusy}
-        error={wirelessSecondDisplayError}
-        onDismissError={() => setWirelessSecondDisplayError(null)}
-        onOpenRemoteDesktop={handleOpenRemoteDesktopFromSecondDisplay}
-        onEnableAndConnect={handleEnableAndConnectSecondDisplay}
-      />
+      {wirelessSecondDisplayOpen && (
+        <PluginSlotErrorBoundary pluginId="kuku.virtual-display">
+          <Suspense fallback={null}>
+            <LazyWirelessSecondDisplayModal
+              open={wirelessSecondDisplayOpen}
+              onClose={() => {
+                setWirelessSecondDisplayOpen(false);
+                setWirelessSecondDisplayError(null);
+              }}
+              t={t}
+              options={eligibleSecondDisplayHosts}
+              initialHostId={wirelessSecondDisplayHostId}
+              isMobile={isMobileUi}
+              busy={wirelessSecondDisplayBusy}
+              error={wirelessSecondDisplayError}
+              onDismissError={() => setWirelessSecondDisplayError(null)}
+              onOpenRemoteDesktop={handleOpenRemoteDesktopFromSecondDisplay}
+              onEnableAndConnect={handleEnableAndConnectSecondDisplay}
+            />
+          </Suspense>
+        </PluginSlotErrorBoundary>
+      )}
 
       {secondDisplayStageProvisioning &&
         (activeSection === "stage" || windowView.kind === "vm") && (
@@ -24334,13 +24578,517 @@ export default function App() {
   const isMobileTerminalActive = Boolean(isMobileUi && activeSection === "terminal");
   const isMobileTerminalFullscreen = Boolean(isMobileTerminalActive && terminalFullscreen);
 
+  const [diskMigrationIds, setDiskMigrationIds] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (isWebControllerRuntime()) {
+      return;
+    }
+    pluginRegistry.attachNativeSyncBridge({
+      setState: setNativePluginHostState,
+      saveConfig: saveNativePluginIsolatedConfig,
+      recordFault: recordNativePluginFault,
+      clearQuarantine: clearNativePluginQuarantine,
+    });
+    attachNativeHostGuardLayoutBridge((layout) =>
+      remoteApi.setHostGuardThemeLayout(layout)
+    );
+    let cancelled = false;
+    void hydratePluginRegistryFromNativeHost({
+      getSnapshot: () => getNativePluginHostSnapshot() as Promise<NativePluginHostSnapshotLike>,
+      detectDiskMigrations: detectNativeLegacyDiskPluginMigrations,
+    }).then((ids) => {
+      if (!cancelled && ids.length > 0) {
+        setDiskMigrationIds(ids);
+      }
+    });
+    return () => {
+      cancelled = true;
+      pluginRegistry.attachNativeSyncBridge(null);
+      attachNativeHostGuardLayoutBridge(null);
+    };
+  }, []);
+
+  const pluginMigrationSignals = useMemo<LegacyMigrationSignals>(() => {
+    let hasCustomTouchKeymapPlans = false;
+    try {
+      hasCustomTouchKeymapPlans = loadTouchKeymapStore().plans.some((p) => !p.builtin);
+    } catch {
+      hasCustomTouchKeymapPlans = false;
+    }
+    return {
+      hasPortMappingRules:
+        portMappingRules.length > 0 || diskMigrationIds.includes("kuku.port-mapping"),
+      hasScreenWallPins: screenWallConfig.items.length > 0,
+      hasCustomTouchKeymapPlans,
+      hasHostTotp:
+        Boolean(agentHostStatus?.host_totp_enabled) ||
+        diskMigrationIds.includes("kuku.host-totp"),
+      hasPowerWolOrWebhook:
+        Boolean(agentHostStatus?.wol_enabled) ||
+        diskMigrationIds.includes("kuku.power-control"),
+      hasMcpGatewayEnabled: diskMigrationIds.includes("kuku.mcp-gateway"),
+      hasClipboardFileSyncOrFsScope: Boolean(
+        clipboardFileSyncEnabled ||
+          (agentHostStatus?.filesystem_scope &&
+            agentHostStatus.filesystem_scope !== "full_filesystem")
+      ),
+      hasVirtualDisplayActive: Boolean(agentHostStatus?.headless_virtual_display),
+      hasHybridGfxActive: Boolean(hybridGfxEnabled),
+      hasKuKuVmHosts:
+        hosts.some((h) =>
+          isKnownEmulatorHost({
+            targets: h.targets,
+            osPlatform: h.host_platform,
+            nodeKind: h.targets[0]?.capabilities.node_kind,
+            hostName: h.host_name,
+          })
+        ) ||
+        cloudNodes.some((n) =>
+          isKnownEmulatorHost({
+            targets: n.targets,
+            osPlatform: n.os_platform,
+            nodeKind: n.node_kind,
+            hostName: n.display_name,
+          })
+        ),
+    };
+  }, [
+    portMappingRules.length,
+    screenWallConfig.items.length,
+    agentHostStatus?.host_totp_enabled,
+    agentHostStatus?.wol_enabled,
+    agentHostStatus?.filesystem_scope,
+    agentHostStatus?.headless_virtual_display,
+    clipboardFileSyncEnabled,
+    hybridGfxEnabled,
+    diskMigrationIds,
+    hosts,
+    cloudNodes,
+  ]);
+
+  const handleOpenPluginWorkspace = useCallback(
+    (pluginId: OfficialPluginId) => {
+      switch (pluginId) {
+        case "kuku.screen-wall":
+          setActiveSection("wall");
+          break;
+        case "kuku.file-tools":
+          setActiveSection("transfer");
+          break;
+        case "kuku.app-launcher":
+          setActiveSection("apps");
+          break;
+        case "kuku.terminal":
+          setActiveSection("terminal");
+          break;
+        case "kuku.port-mapping":
+          setPortMappingModalOpen(true);
+          break;
+        case "kuku.folder-mapping":
+          setFolderMappingModalOpen(true);
+          break;
+        case "kuku.virtual-display":
+          handleOpenWirelessSecondDisplay();
+          break;
+        default:
+          openSettings("extensions");
+          break;
+      }
+    },
+    [handleOpenWirelessSecondDisplay, openSettings]
+  );
+
+  const pluginSandboxHostContext = useMemo<PluginIframeSandboxHostContext>(
+    () => ({
+      appVersion: "0.1.9",
+      platform: isNativeMobilePlatform() ? "mobile" : isWebControllerRuntime() ? "web" : "desktop",
+      locale: language,
+      theme,
+      hosts,
+      activeHostId: activeHost?.host_id ?? null,
+      activeTargetId: activeTarget?.id ?? null,
+      activeHost,
+      activeTarget,
+      stageStats: {
+        rttMs: activeHost?.rtt_ms ?? 0,
+        transportKind: activeHost?.transport_kind ?? "unknown",
+        viewportWidth: activeTarget?.resolution?.[0] ?? 0,
+        viewportHeight: activeTarget?.resolution?.[1] ?? 0,
+      },
+      onToast: showToast,
+      onOpenSlot: (target) => {
+        if (target === "settings") openSettings();
+        else setActiveSection(target);
+      },
+      getStageViewport: () => {
+        const vp = viewportRef.current;
+        const sm = stageViewportStateRef.current.scaleMode;
+        const fitMode =
+          sm === "actual_1_1"
+            ? "actual"
+            : sm === "stretch"
+              ? "stretch"
+              : sm === "custom"
+                ? "custom"
+                : "fit";
+        return { scale: vp.zoom, panX: vp.panX, panY: vp.panY, fitMode };
+      },
+      setStageViewport: async (patch) => {
+        const cur = viewportRef.current;
+        let nextZoom = cur.zoom;
+        let nextPanX = cur.panX;
+        let nextPanY = cur.panY;
+        let nextFit = patch.fitMode;
+        if (patch.reset) {
+          nextZoom = 1;
+          nextPanX = 0;
+          nextPanY = 0;
+          nextFit = patch.fitMode ?? "fit";
+        } else {
+          if (patch.scale !== undefined) nextZoom = Math.max(0.25, Math.min(8, patch.scale));
+          if (patch.panX !== undefined) nextPanX = Math.max(-4, Math.min(4, patch.panX));
+          if (patch.panY !== undefined) nextPanY = Math.max(-4, Math.min(4, patch.panY));
+        }
+        const nextVp = { zoom: nextZoom, panX: nextPanX, panY: nextPanY };
+        viewportRef.current = nextVp;
+        setViewport(nextVp);
+        if (nextFit) {
+          const scaleMode =
+            nextFit === "actual"
+              ? "actual_1_1"
+              : nextFit === "stretch"
+                ? "stretch"
+                : nextFit === "custom"
+                  ? "custom"
+                  : "adaptive";
+          const nextStageVp: StageViewportState = {
+            ...stageViewportStateRef.current,
+            scaleMode,
+            ...(patch.reset ? { panOffset: { x: 0, y: 0 } } : {}),
+          };
+          stageViewportStateRef.current = nextStageVp;
+          setStageViewportState(nextStageVp);
+        }
+        const resolvedFit =
+          nextFit ??
+          (stageViewportStateRef.current.scaleMode === "actual_1_1"
+            ? "actual"
+            : stageViewportStateRef.current.scaleMode === "stretch"
+              ? "stretch"
+              : stageViewportStateRef.current.scaleMode === "custom"
+                ? "custom"
+                : "fit");
+        const out = { scale: nextZoom, panX: nextPanX, panY: nextPanY, fitMode: resolvedFit } as const;
+        emitStageViewportChanged(out);
+        return out;
+      },
+      getImeState: () => ({
+        visible: softKeyboardVisible,
+        heightPx: keyboardInsetPx,
+        decoupled: getPluginHudPolicy().decoupleSystemIme,
+      }),
+      setImeVisible: async (visible) => {
+        const bridge = typeof window !== "undefined" ? window.__KUKU_ANDROID_UI__ : undefined;
+        if (bridge) {
+          const ok = visible
+            ? Boolean(bridge.showSoftKeyboard?.())
+            : Boolean(bridge.hideSoftKeyboard?.());
+          emitImeVisibilityChanged({
+            visible,
+            heightPx: visible ? keyboardInsetPx : 0,
+            decoupled: getPluginHudPolicy().decoupleSystemIme,
+          });
+          return { ok, visible };
+        }
+        return { ok: false, visible: softKeyboardVisible };
+      },
+      startSpeechRecognition: async (reqPluginId, opts) => {
+        const bridge = typeof window !== "undefined" ? window.__KUKU_ANDROID_UI__ : undefined;
+        if (bridge?.startSpeechRecognition) {
+          const started = Boolean(
+            bridge.startSpeechRecognition(opts.locale ?? "", Boolean(opts.partialResults))
+          );
+          return {
+            started,
+            supported: Boolean(bridge.isSpeechRecognitionAvailable?.()),
+            ...(started ? {} : { reason: "unavailable_or_permission_denied" }),
+          };
+        }
+        const winAny = typeof window !== "undefined"
+          ? (window as unknown as {
+              SpeechRecognition?: new () => {
+                lang: string;
+                interimResults: boolean;
+                onresult: ((ev: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+                onerror: ((ev: { error?: string }) => void) | null;
+                start: () => void;
+                stop: () => void;
+              };
+              webkitSpeechRecognition?: new () => {
+                lang: string;
+                interimResults: boolean;
+                onresult: ((ev: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+                onerror: ((ev: { error?: string }) => void) | null;
+                start: () => void;
+                stop: () => void;
+              };
+            })
+          : undefined;
+        const Ctor = winAny?.SpeechRecognition ?? winAny?.webkitSpeechRecognition;
+        if (!Ctor) {
+          return { started: false, supported: false, reason: "unsupported" };
+        }
+        try {
+          const rec = new Ctor();
+          rec.lang = opts.locale ?? language;
+          rec.interimResults = Boolean(opts.partialResults);
+          rec.onresult = (ev) => {
+            const last = ev.results[ev.results.length - 1];
+            const txt = last?.[0]?.transcript ?? "";
+            if (txt) {
+              emitSpeechResult({
+                text: txt,
+                isFinal: Boolean(last.isFinal),
+                locale: rec.lang,
+                targetPluginId: reqPluginId,
+              });
+            }
+          };
+          rec.onerror = (ev) => {
+            emitSpeechResult({
+              text: "",
+              isFinal: true,
+              error: ev.error ?? "error",
+              targetPluginId: reqPluginId,
+            });
+          };
+          (window as unknown as { __kukuActiveSpeechRec?: { stop: () => void } }).__kukuActiveSpeechRec?.stop?.();
+          (window as unknown as { __kukuActiveSpeechRec?: { stop: () => void } }).__kukuActiveSpeechRec = rec;
+          rec.start();
+          return { started: true, supported: true };
+        } catch (err) {
+          return { started: false, supported: true, reason: String(err) };
+        }
+      },
+      stopSpeechRecognition: async () => {
+        const bridge = typeof window !== "undefined" ? window.__KUKU_ANDROID_UI__ : undefined;
+        bridge?.stopSpeechRecognition?.();
+        const wAny = typeof window !== "undefined"
+          ? (window as unknown as { __kukuActiveSpeechRec?: { stop: () => void } })
+          : undefined;
+        try {
+          wAny?.__kukuActiveSpeechRec?.stop?.();
+        } catch {
+          // ignore
+        }
+        return { stopped: true };
+      },
+      captureStageSnapshot: async (opts) => {
+        const src = canvasRef.current;
+        if (!src || src.width === 0 || src.height === 0) {
+          throw new Error("active stage canvas is empty");
+        }
+        const maxW = Math.max(120, Math.min(1920, opts.maxWidth ?? 720));
+        const scale = src.width > maxW ? maxW / src.width : 1;
+        const w = Math.max(1, Math.round(src.width * scale));
+        const h = Math.max(1, Math.round(src.height * scale));
+        const off = document.createElement("canvas");
+        off.width = w;
+        off.height = h;
+        const ctx2d = off.getContext("2d");
+        if (!ctx2d) throw new Error("2d context unavailable");
+        ctx2d.drawImage(src, 0, 0, w, h);
+        const fmt = opts.format === "image/png" ? "image/png" : "image/jpeg";
+        return {
+          dataUrl: off.toDataURL(fmt, opts.quality ?? 0.72),
+          width: w,
+          height: h,
+          format: fmt,
+          capturedAtMs: Date.now(),
+        };
+      },
+      injectStageInput: async (action) => {
+        if (!activeHost || !activeTarget) {
+          throw new Error("no active remote session");
+        }
+        const kind = String(action.kind ?? "");
+        const x = Number(action.x ?? 0);
+        const y = Number(action.y ?? 0);
+        const btn =
+          action.button === "right" ? 2 : action.button === "middle" ? 4 : 1;
+        if (kind === "mouse_move") {
+          await remoteApi.sendRemotePointer(activeHost.host_id, Boolean(action.relative), 0, Math.round(x), Math.round(y));
+        } else if (kind === "mouse_down") {
+          await remoteApi.sendRemotePointer(activeHost.host_id, false, btn, Math.round(x), Math.round(y));
+        } else if (kind === "mouse_up") {
+          await remoteApi.sendRemotePointer(activeHost.host_id, false, 0, Math.round(x), Math.round(y));
+        } else if (kind === "mouse_click") {
+          await remoteApi.sendRemotePointer(activeHost.host_id, false, btn, Math.round(x), Math.round(y));
+          await remoteApi.sendRemotePointer(activeHost.host_id, false, 0, Math.round(x), Math.round(y));
+        } else if (kind === "mouse_long_press") {
+          const holdMs = Math.max(200, Math.min(3000, Number(action.holdMs ?? 550)));
+          await remoteApi.sendRemotePointer(activeHost.host_id, false, btn, Math.round(x), Math.round(y));
+          await new Promise((r) => window.setTimeout(r, holdMs));
+          await remoteApi.sendRemotePointer(activeHost.host_id, false, 0, Math.round(x), Math.round(y));
+        } else if (kind === "mouse_wheel") {
+          await remoteApi.sendRemoteWheel(activeHost.host_id, Boolean(action.lineUnits), Number(action.dx ?? 0), Number(action.dy ?? 0));
+        } else if (kind === "trackpad_gesture") {
+          await remoteApi.sendRemoteTrackpadGesture(
+            activeHost.host_id,
+            Number(action.gestureKind ?? 0),
+            Number(action.phase ?? 0),
+            Number(action.value ?? 0),
+            Number(action.auxValue ?? 0)
+          );
+        } else if (kind === "key_combo" && typeof action.combo === "string") {
+          await remoteApi.sendRemoteKeyCombo(activeHost.host_id, activeTarget.id, action.combo);
+        } else if (kind === "text_type" && typeof action.text === "string") {
+          await remoteApi.sendRemoteText(activeHost.host_id, action.text);
+        }
+      },
+    }),
+    [theme, hosts, activeHost, activeTarget, showToast, openSettings]
+  );
+
+  useEffect(() => {
+    emitPluginBusEvent({
+      name: activeHost?.connected && activeTarget ? "session.connected" : "session.disconnected",
+      params: {
+        hostId: activeHost?.host_id ?? null,
+        targetId: activeTarget?.id ?? null,
+      },
+    });
+  }, [activeHost?.host_id, activeHost?.connected, activeTarget?.id]);
+
+  useEffect(() => {
+    emitStageCursorShapeChanged(remoteCursorCss);
+  }, [remoteCursorCss]);
+
+  useEffect(() => {
+    emitImeVisibilityChanged({
+      visible: softKeyboardVisible,
+      heightPx: keyboardInsetPx,
+      decoupled: getPluginHudPolicy().decoupleSystemIme,
+    });
+  }, [softKeyboardVisible, keyboardInsetPx]);
+
+  useEffect(() => {
+    const sm = stageViewportState.scaleMode;
+    emitStageViewportChanged({
+      scale: viewport.zoom,
+      panX: viewport.panX,
+      panY: viewport.panY,
+      fitMode:
+        sm === "actual_1_1"
+          ? "actual"
+          : sm === "stretch"
+            ? "stretch"
+            : sm === "custom"
+              ? "custom"
+              : "fit",
+    });
+  }, [viewport.zoom, viewport.panX, viewport.panY, stageViewportState.scaleMode]);
+
+  useEffect(() => {
+    const onNativeSpeech = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ text?: string; isFinal?: boolean; error?: string | null }>).detail;
+      if (!detail) return;
+      emitSpeechResult({
+        text: typeof detail.text === "string" ? detail.text : "",
+        isFinal: Boolean(detail.isFinal),
+        ...(detail.error ? { error: String(detail.error) } : {}),
+      });
+    };
+    window.addEventListener("kuku-speech-result", onNativeSpeech);
+    return () => window.removeEventListener("kuku-speech-result", onNativeSpeech);
+  }, []);
+
+  const renderPluginCenterView = () => (
+    <PluginSlotErrorBoundary pluginId="core.plugins">
+      <Suspense
+        fallback={
+          <div className="p-6 text-xs text-muted-foreground">{t("plugins.loadingPanel")}</div>
+        }
+      >
+        <LazyPluginCenterView
+          t={t}
+          isWebRuntime={isWebControllerRuntime()}
+          isNativeMobilePlatform={isNativeMobilePlatform()}
+          isMobile={isMobileUi}
+          currentLocale={language}
+          onBack={() => setActiveSection(prevNonPluginSectionRef.current || "devices")}
+          onBackMobile={() => openSettings()}
+          backHandlerRef={pluginsBackHandlerRef}
+          migrationSignals={pluginMigrationSignals}
+          cloudApiBase={account?.cloud_url ?? ""}
+          isSignedIn={Boolean(account?.signed_in)}
+          onShowToast={showToast}
+          onOpenSettingsSection={(sec) => openSettings(sec)}
+          onOpenPluginWorkspace={handleOpenPluginWorkspace}
+          sandboxHostContext={pluginSandboxHostContext}
+          richPanelContext={{
+            agentHostStatus,
+            cloudNodes,
+            hosts,
+            selfDeviceId: account?.device_id ?? null,
+            hasStaticPin: Boolean(
+              agentHostStatus?.has_static_pin || agentHostStatus?.has_custom_password
+            ),
+            onRefreshAgentStatus: () => {
+              void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+              void remoteApi.getDesktopPermissions().then(setDesktopPermissions).catch(() => {});
+            },
+            onShowToast: showToast,
+            onOpenFolderMapping: () => handleOpenFolderMapping(),
+            folderMappingRuleCount: folderMappingRules.length,
+            onUpdateTerminalAndMcpOptions: (opts: {
+              allowRemoteTerminal?: boolean;
+              allowGuestPowerControl?: boolean;
+              mcpAllowed?: boolean;
+              filesystemScope?: string;
+            }) => {
+              void remoteApi
+                .setAgentTerminalAndMcpOptions(opts)
+                .then(setAgentHostStatus)
+                .catch((e) => showToast(localizeRemoteError(e, t)));
+            },
+            onUpdatePortMappingOptions: (opts: {
+              allowPortMapping?: boolean;
+              portMappingScope?: string;
+            }) => {
+              void remoteApi
+                .setAgentPortMappingOptions(opts)
+                .then(setAgentHostStatus)
+                .catch((e) => showToast(localizeRemoteError(e, t)));
+            },
+            onOpenPortMapping: () => setPortMappingModalOpen(true),
+            onOpenPluginWorkspace: handleOpenPluginWorkspace,
+            onOpenLegacyFullSettings: () => openSettings("extensions"),
+            onOpenShortcutsSettings: () => openSettings("shortcuts"),
+            onOpenDisplaySettings: () => openSettings("display"),
+            onOpenGeneralSettings: () => openSettings("general"),
+          }}
+        />
+      </Suspense>
+    </PluginSlotErrorBoundary>
+  );
+
   const renderTransferTools = () => (
-    <TransferToolsView
+    <PluginSlotErrorBoundary
+      pluginId={activeSection === "apps" ? "kuku.app-launcher" : "kuku.file-tools"}
+    >
+      <Suspense
+        fallback={
+          <div className="p-6 text-xs text-muted-foreground">{t("plugins.loadingPanel")}</div>
+        }
+      >
+        <LazyTransferToolsView
       t={t}
       mode={
         activeSection === "apps"
           ? "apps-only"
-          : isMobileClient()
+          : !appLauncherPluginEnabled || isMobileClient()
           ? "files-only"
           : "all"
       }
@@ -24487,6 +25235,8 @@ export default function App() {
         void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
       }}
     />
+      </Suspense>
+    </PluginSlotErrorBoundary>
   );
 
   const renderTerminalView = () => {
@@ -24596,7 +25346,13 @@ export default function App() {
       ...(matchedNodeForTerm?.wan_addrs ?? []),
     ]);
     return (
-      <RemoteTerminalView
+      <PluginSlotErrorBoundary pluginId="kuku.terminal">
+        <Suspense
+          fallback={
+            <div className="p-6 text-xs text-muted-foreground">{t("plugins.loadingPanel")}</div>
+          }
+        >
+          <LazyRemoteTerminalView
         clientPlatform={flavorInfo?.os_platform}
         t={t}
         isMobile={isMobileUi}
@@ -24616,19 +25372,30 @@ export default function App() {
         onAllTerminalsClosed={(hid) =>
           setHostSessionScopes((prev) => clearHostSessionChannel(prev, hid, "terminal"))
         }
-        onOpenFileTransfer={() => {
-          setSelectedHostId(termHost.host_id);
-          setSelectedTargetId(termTarget.id);
-          setActiveSection("transfer");
-        }}
-        onOpenPortMapping={(prefill) =>
-          handleOpenPortMapping(termHost.host_id, {
-            deviceId: termHost.host_id,
-            targetPort: prefill?.targetPort,
-            name: prefill?.name,
-          })
+        onOpenFileTransfer={
+          fileToolsPluginEnabled
+            ? () => {
+                setSelectedHostId(termHost.host_id);
+                setSelectedTargetId(termTarget.id);
+                setActiveSection("transfer");
+              }
+            : undefined
         }
-        portMappingActiveCount={portMappingActiveCountByDevice[termHost.host_id] ?? 0}
+        onOpenPortMapping={
+          portMappingPluginEnabled
+            ? (prefill) =>
+                handleOpenPortMapping(termHost.host_id, {
+                  deviceId: termHost.host_id,
+                  targetPort: prefill?.targetPort,
+                  name: prefill?.name,
+                })
+            : undefined
+        }
+        portMappingActiveCount={
+          portMappingPluginEnabled
+            ? portMappingActiveCountByDevice[termHost.host_id] ?? 0
+            : 0
+        }
         initialTransportMode={
           sshTerminalContext?.mode === "ssh_fallback" ? "ssh_fallback" : "krp"
         }
@@ -24657,6 +25424,8 @@ export default function App() {
         }
         onShowToast={showToast}
       />
+        </Suspense>
+      </PluginSlotErrorBoundary>
     );
   };
 
@@ -24859,7 +25628,13 @@ export default function App() {
   };
 
   const renderScreenWallView = () => (
-    <ScreenWallGridView
+    <PluginSlotErrorBoundary pluginId="kuku.screen-wall">
+      <Suspense
+        fallback={
+          <div className="p-6 text-xs text-muted-foreground">{t("plugins.loadingPanel")}</div>
+        }
+      >
+        <LazyScreenWallGridView
       t={t}
       config={screenWallConfig}
       onChangeConfig={setScreenWallConfig}
@@ -24909,6 +25684,8 @@ export default function App() {
       isFullscreen={screenWallFullscreen}
       onToggleFullscreen={handleToggleScreenWallFullscreen}
     />
+      </Suspense>
+    </PluginSlotErrorBoundary>
   );
 
   if (!isMobileUi) {
@@ -24920,6 +25697,12 @@ export default function App() {
         >
           {renderStageView(false)}
           {sharedModals}
+          <PluginFloatingDock hostContext={pluginSandboxHostContext} />
+          <PluginSurfaceHost
+            hostContext={pluginSandboxHostContext}
+            isMobile={isMobileUi}
+            closeLabel={t("plugins.surfaceCloseBtn")}
+          />
         </div>
       );
     }
@@ -24960,8 +25743,11 @@ export default function App() {
           transferSubView={
             activeSection === "wall"
               ? renderScreenWallView()
-              : activeSection === "transfer" || activeSection === "apps"
+              : (activeSection === "transfer" && fileToolsPluginEnabled) ||
+                (activeSection === "apps" && appLauncherPluginEnabled)
               ? renderTransferTools()
+              : activeSection === "plugins"
+              ? renderPluginCenterView()
               : activeSection === "settings"
               ? renderSettingsView()
               : activeSection === "terminal"
@@ -25170,32 +25956,59 @@ export default function App() {
           }
           localAvatar={localAvatar}
           onOpenAvatarPicker={() => setAvatarPickerOpen(true)}
-          hasWirelessSecondDisplayTarget={eligibleSecondDisplayHosts.length > 0}
-          onOpenWirelessSecondDisplay={(preferredHostId) =>
-            handleOpenWirelessSecondDisplay(preferredHostId)
+          hasWirelessSecondDisplayTarget={
+            virtualDisplayPluginEnabled && eligibleSecondDisplayHosts.length > 0
           }
-          onOpenPortMapping={(devId, opts) => handleOpenPortMapping(devId, undefined, opts)}
-          portMappingActiveCountByDevice={portMappingActiveCountByDevice}
-          portMappingTotalActiveCount={portMappingTotalActiveCount}
+          onOpenWirelessSecondDisplay={
+            virtualDisplayPluginEnabled
+              ? (preferredHostId) => handleOpenWirelessSecondDisplay(preferredHostId)
+              : undefined
+          }
+          onOpenPortMapping={
+            portMappingPluginEnabled
+              ? (devId, opts) => handleOpenPortMapping(devId, undefined, opts)
+              : undefined
+          }
+          onOpenFolderMapping={
+            folderMappingPluginEnabled
+              ? (devId) => handleOpenFolderMapping(devId)
+              : undefined
+          }
+          folderMappingRuleCountByDevice={
+            folderMappingPluginEnabled ? folderMappingRuleCountByDevice : undefined
+          }
+          portMappingActiveCountByDevice={
+            portMappingPluginEnabled ? portMappingActiveCountByDevice : undefined
+          }
+          portMappingTotalActiveCount={
+            portMappingPluginEnabled ? portMappingTotalActiveCount : 0
+          }
           sshFallbackByDevice={sshFallbackByDevice}
-          onOpenSshFallbackConfig={(dev) =>
-            setSshFallbackModalTarget({
-              deviceId: dev.deviceId,
-              displayName: dev.displayName,
-              defaultHostHint: extractSshHostHintFromEndpoints([dev.defaultHostHint]),
-            })
+          onOpenSshFallbackConfig={
+            terminalPluginEnabled
+              ? (dev) =>
+                  setSshFallbackModalTarget({
+                    deviceId: dev.deviceId,
+                    displayName: dev.displayName,
+                    defaultHostHint: extractSshHostHintFromEndpoints([dev.defaultHostHint]),
+                  })
+              : undefined
           }
-          onOpenSshFallbackTerminal={(dev) => {
-            const matchedNode = cloudNodes.find((n) => n.device_id === dev.deviceId);
-            setSshTerminalContext({
-              deviceId: dev.deviceId,
-              displayName: dev.displayName,
-              osPlatform: dev.osPlatform,
-              mode: "ssh_fallback",
-              meshNode: matchedNode,
-            });
-            setActiveSection("terminal");
-          }}
+          onOpenSshFallbackTerminal={
+            terminalPluginEnabled
+              ? (dev) => {
+                  const matchedNode = cloudNodes.find((n) => n.device_id === dev.deviceId);
+                  setSshTerminalContext({
+                    deviceId: dev.deviceId,
+                    displayName: dev.displayName,
+                    osPlatform: dev.osPlatform,
+                    mode: "ssh_fallback",
+                    meshNode: matchedNode,
+                  });
+                  setActiveSection("terminal");
+                }
+              : undefined
+          }
           onWakeSuccess={handleWolWakeSuccess}
           onReconnectWithRouteMode={(devId, nextMode) =>
             handleReconnectWithRouteMode(devId, nextMode)
@@ -25212,6 +26025,12 @@ export default function App() {
           onOpenAppLockSetup={() => setAppLockSetupOpen(true)}
         />
         {sharedModals}
+        <PluginFloatingDock hostContext={pluginSandboxHostContext} />
+        <PluginSurfaceHost
+          hostContext={pluginSandboxHostContext}
+          isMobile={isMobileUi}
+          closeLabel={t("plugins.surfaceCloseBtn")}
+        />
       </div>
     );
   }
@@ -25228,7 +26047,7 @@ export default function App() {
       {/* Main Content Column */}
       <div className="kr-main-col">
         {/* Clean Safe-Area Mobile Header (hidden on native two-level Me tab so Me hub & subbar own top safe-area) */}
-        {activeSection !== "settings" && (
+        {activeSection !== "settings" && activeSection !== "plugins" && (
         <header className="kr-mobile-header ku-mobile-header" data-tauri-drag-region={macOverlay || undefined}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: "1 1 auto", overflow: "hidden" }}>
             <span aria-label={t("app.brand")} role="img" style={{ flexShrink: 0, display: "inline-flex" }}><KuKuBotLogo size={24} /></span>
@@ -25256,7 +26075,7 @@ export default function App() {
               {theme === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
             </Button>
             {announcementsButton}
-            {eligibleSecondDisplayHosts.length > 0 && (
+            {virtualDisplayPluginEnabled && eligibleSecondDisplayHosts.length > 0 && (
               <Button variant="ghost" size="icon"
                 type="button"
                 className="ku-mobile-action"
@@ -25490,32 +26309,51 @@ export default function App() {
               handleReconnectWithEndpoint(devId, payload)
             }
             onShowToast={showToast}
-            hasWirelessSecondDisplayTarget={eligibleSecondDisplayHosts.length > 0}
-            onOpenWirelessSecondDisplay={(preferredHostId) =>
-              handleOpenWirelessSecondDisplay(preferredHostId)
+            hasWirelessSecondDisplayTarget={
+              virtualDisplayPluginEnabled && eligibleSecondDisplayHosts.length > 0
             }
-            onOpenPortMapping={(devId, opts) => handleOpenPortMapping(devId, undefined, opts)}
-            portMappingActiveCountByDevice={portMappingActiveCountByDevice}
-            portMappingTotalActiveCount={portMappingTotalActiveCount}
+            onOpenWirelessSecondDisplay={
+              virtualDisplayPluginEnabled
+                ? (preferredHostId) => handleOpenWirelessSecondDisplay(preferredHostId)
+                : undefined
+            }
+            onOpenPortMapping={
+              portMappingPluginEnabled
+                ? (devId, opts) => handleOpenPortMapping(devId, undefined, opts)
+                : undefined
+            }
+            portMappingActiveCountByDevice={
+              portMappingPluginEnabled ? portMappingActiveCountByDevice : undefined
+            }
+            portMappingTotalActiveCount={
+              portMappingPluginEnabled ? portMappingTotalActiveCount : 0
+            }
             sshFallbackByDevice={sshFallbackByDevice}
-            onOpenSshFallbackConfig={(dev) =>
-              setSshFallbackModalTarget({
-                deviceId: dev.deviceId,
-                displayName: dev.displayName,
-                defaultHostHint: extractSshHostHintFromEndpoints([dev.defaultHostHint]),
-              })
+            onOpenSshFallbackConfig={
+              terminalPluginEnabled
+                ? (dev) =>
+                    setSshFallbackModalTarget({
+                      deviceId: dev.deviceId,
+                      displayName: dev.displayName,
+                      defaultHostHint: extractSshHostHintFromEndpoints([dev.defaultHostHint]),
+                    })
+                : undefined
             }
-            onOpenSshFallbackTerminal={(dev) => {
-              const matchedNode = cloudNodes.find((n) => n.device_id === dev.deviceId);
-              setSshTerminalContext({
-                deviceId: dev.deviceId,
-                displayName: dev.displayName,
-                osPlatform: dev.osPlatform,
-                mode: "ssh_fallback",
-                meshNode: matchedNode,
-              });
-              setActiveSection("terminal");
-            }}
+            onOpenSshFallbackTerminal={
+              terminalPluginEnabled
+                ? (dev) => {
+                    const matchedNode = cloudNodes.find((n) => n.device_id === dev.deviceId);
+                    setSshTerminalContext({
+                      deviceId: dev.deviceId,
+                      displayName: dev.displayName,
+                      osPlatform: dev.osPlatform,
+                      mode: "ssh_fallback",
+                      meshNode: matchedNode,
+                    });
+                    setActiveSection("terminal");
+                  }
+                : undefined
+            }
             onWakeSuccess={handleWolWakeSuccess}
             backHandlerRef={dashboardBackHandlerRef}
             agentOnlyModeEnabled={Boolean(agentHostStatus?.agent_only_mode_enabled)}
@@ -25529,7 +26367,11 @@ export default function App() {
 
         {activeSection === "assist" && renderMobileAssistView()}
 
-        {(activeSection === "transfer" || activeSection === "apps") && renderTransferTools()}
+        {((activeSection === "transfer" && fileToolsPluginEnabled) ||
+          (activeSection === "apps" && appLauncherPluginEnabled)) &&
+          renderTransferTools()}
+
+        {activeSection === "plugins" && renderPluginCenterView()}
 
         {activeSection === "settings" && renderSettingsView()}
 
@@ -25626,6 +26468,7 @@ export default function App() {
             <MonitorIcon size={19} />
             <span>{t("mobile.tabDevices")}</span>
           </Button>
+          {appLauncherPluginEnabled && (
           <Button variant="ghost" size="sm"
             type="button"
             data-page="apps"
@@ -25649,6 +26492,7 @@ export default function App() {
               />
             )}
           </Button>
+          )}
           <Button variant="ghost" size="sm"
             type="button"
             data-page="assist"
@@ -25661,6 +26505,7 @@ export default function App() {
             </span>
             <span>{t("mobile.tabAssist")}</span>
           </Button>
+          {fileToolsPluginEnabled && (
           <Button variant="ghost" size="sm"
             type="button"
             data-page="transfer"
@@ -25671,11 +26516,12 @@ export default function App() {
             <FolderTransferIcon size={19} />
             <span>{t("mobile.tabTools")}</span>
           </Button>
+          )}
           <Button variant="ghost" size="sm"
             type="button"
             data-page="settings"
-            aria-current={activeSection === "settings" ? "page" : undefined}
-            className={`kr-mobile-tab-btn ${activeSection === "settings" ? "active" : ""}`}
+            aria-current={activeSection === "settings" || activeSection === "plugins" ? "page" : undefined}
+            className={`kr-mobile-tab-btn ${activeSection === "settings" || activeSection === "plugins" ? "active" : ""}`}
             onClick={() => {
               if (activeSection === "settings") {
                 settingsResetRootRef.current?.();
@@ -25691,6 +26537,12 @@ export default function App() {
       </div>
 
       {sharedModals}
+      <PluginFloatingDock hostContext={pluginSandboxHostContext} />
+      <PluginSurfaceHost
+        hostContext={pluginSandboxHostContext}
+        isMobile={isMobileUi}
+        closeLabel={t("plugins.surfaceCloseBtn")}
+      />
       {CLOUD_COMPILED_IN && cloudEnabled && autoRollbackNotice && (
         <AutoRollbackRecoveryDialog
           notice={autoRollbackNotice}

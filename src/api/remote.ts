@@ -114,6 +114,77 @@ export interface MobileCameraPermissionStatus {
 const liveFrameSockets = new Map<string, WebSocket>();
 // A zero mask may release the last held button. Only redundant hover is disposable.
 const framePointerButtons = new WeakMap<WebSocket, number>();
+interface PendingHoverPayload {
+  hostId: string;
+  xOrDx: number;
+  yOrDy: number;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+const HOVER_BACKPRESSURE_BYTES = 131_072;
+const HOVER_FLUSH_DELAY_MS = 24;
+const pendingHoverByWs = new WeakMap<WebSocket, PendingHoverPayload>();
+
+function clearPendingHover(ws: WebSocket): void {
+  const entry = pendingHoverByWs.get(ws);
+  if (!entry) return;
+  if (entry.timer !== null) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+  pendingHoverByWs.delete(ws);
+}
+
+function sendRawFramePointer(
+  ws: WebSocket,
+  relative: boolean,
+  buttons: number,
+  xOrDx: number,
+  yOrDy: number
+): void {
+  reusablePtrView11.setUint8(0, 0x06); // OP_INPUT_POINTER_MOUSE
+  reusablePtrView11.setUint8(1, relative ? 1 : 0);
+  reusablePtrView11.setUint8(2, buttons & 0xff);
+  reusablePtrView11.setInt32(3, xOrDx | 0, true);
+  reusablePtrView11.setInt32(7, yOrDy | 0, true);
+  ws.send(reusablePtrU8_11);
+  framePointerButtons.set(ws, buttons);
+}
+
+function schedulePendingHoverFlush(ws: WebSocket, hostId: string, xOrDx: number, yOrDy: number): void {
+  const existing = pendingHoverByWs.get(ws);
+  if (existing) {
+    existing.hostId = hostId;
+    existing.xOrDx = xOrDx;
+    existing.yOrDy = yOrDy;
+    if (existing.timer !== null) {
+      return;
+    }
+  }
+  const entry: PendingHoverPayload = existing ?? { hostId, xOrDx, yOrDy, timer: null };
+  entry.timer = setTimeout(() => {
+    entry.timer = null;
+    if (liveFrameSockets.get(entry.hostId) !== ws || ws.readyState !== 1) {
+      clearPendingHover(ws);
+      return;
+    }
+    if ((framePointerButtons.get(ws) ?? 0) !== 0) {
+      clearPendingHover(ws);
+      return;
+    }
+    if (ws.bufferedAmount > HOVER_BACKPRESSURE_BYTES) {
+      schedulePendingHoverFlush(ws, entry.hostId, entry.xOrDx, entry.yOrDy);
+      return;
+    }
+    const { xOrDx: fx, yOrDy: fy } = entry;
+    pendingHoverByWs.delete(ws);
+    try {
+      sendRawFramePointer(ws, false, 0, fx, fy);
+    } catch {
+      // socket closed mid-flush
+    }
+  }, HOVER_FLUSH_DELAY_MS);
+  pendingHoverByWs.set(ws, entry);
+}
 const sessionTrafficBytes = new Map<string, number>();
 const lastFallbackAckAt = new Map<string, number>();
 const reusableAckBuf12 = new ArrayBuffer(12);
@@ -159,6 +230,11 @@ export interface AndroidUiJsBridge {
   performHaptic?(kind?: string): void;
   setGestureExclusionRect?(leftDp: number, topDp: number, widthDp: number, heightDp: number): void;
   clearGestureExclusionRect?(): void;
+  showSoftKeyboard?(): boolean;
+  hideSoftKeyboard?(): boolean;
+  isSpeechRecognitionAvailable?(): boolean;
+  startSpeechRecognition?(locale: string, partialResults: boolean): boolean;
+  stopSpeechRecognition?(): void;
 }
 
 declare global {
@@ -481,10 +557,15 @@ export const remoteApi = {
   },
 
   registerLiveFrameSocket(hostId: string, ws: WebSocket): void {
+    const prev = liveFrameSockets.get(hostId);
+    if (prev && prev !== ws) {
+      clearPendingHover(prev);
+    }
     liveFrameSockets.set(hostId, ws);
   },
 
   unregisterLiveFrameSocket(hostId: string, ws: WebSocket): void {
+    clearPendingHover(ws);
     if (liveFrameSockets.get(hostId) === ws) {
       liveFrameSockets.delete(hostId);
     }
@@ -902,6 +983,9 @@ export const remoteApi = {
           clipboardFileSyncEnabled?: boolean | null;
           experimentalHybridGfx?: boolean | null;
           hybridGfxMaxPatchKbps?: number | null;
+          updateChannel?: "stable" | "dev" | string | null;
+          updatePromptMode?: "normal" | "quiet" | string | null;
+          autoUpdateEnabled?: boolean | null;
         },
     theme?: string | null,
     preferOfficialRelayOnly?: boolean | null,
@@ -941,6 +1025,9 @@ export const remoteApi = {
         clipboardFileSyncEnabled: languageOrPatch.clipboardFileSyncEnabled ?? null,
         experimentalHybridGfx: languageOrPatch.experimentalHybridGfx ?? null,
         hybridGfxMaxPatchKbps: languageOrPatch.hybridGfxMaxPatchKbps ?? null,
+        updateChannel: languageOrPatch.updateChannel ?? null,
+        updatePromptMode: languageOrPatch.updatePromptMode ?? null,
+        autoUpdateEnabled: languageOrPatch.autoUpdateEnabled ?? null,
       });
     }
     return invoke<UiPreferencesView>("sync_ui_preferences", {
@@ -967,6 +1054,9 @@ export const remoteApi = {
       clipboardFileSyncEnabled: null,
       experimentalHybridGfx: null,
       hybridGfxMaxPatchKbps: null,
+      updateChannel: null,
+      updatePromptMode: null,
+      autoUpdateEnabled: null,
     });
   },
 
@@ -2734,16 +2824,17 @@ export const remoteApi = {
   ): Promise<void> {
     const ws = getOpenFrameSocket(hostId);
     if (ws) {
-      if (!relative && buttons === 0 && framePointerButtons.get(ws) === 0 && ws.bufferedAmount > 131_072) {
+      if (
+        !relative &&
+        buttons === 0 &&
+        framePointerButtons.get(ws) === 0 &&
+        ws.bufferedAmount > HOVER_BACKPRESSURE_BYTES
+      ) {
+        schedulePendingHoverFlush(ws, hostId, xOrDx, yOrDy);
         return Promise.resolve();
       }
-      reusablePtrView11.setUint8(0, 0x06); // OP_INPUT_POINTER_MOUSE
-      reusablePtrView11.setUint8(1, relative ? 1 : 0);
-      reusablePtrView11.setUint8(2, buttons & 0xff);
-      reusablePtrView11.setInt32(3, xOrDx | 0, true);
-      reusablePtrView11.setInt32(7, yOrDy | 0, true);
-      ws.send(reusablePtrU8_11);
-      framePointerButtons.set(ws, buttons);
+      clearPendingHover(ws);
+      sendRawFramePointer(ws, relative, buttons, xOrDx, yOrDy);
       return Promise.resolve();
     }
     return invoke<void>("send_remote_pointer", {
@@ -3213,6 +3304,19 @@ export const remoteApi = {
 
   setHostGuardCollapsed(collapsed: boolean): Promise<void> {
     return invoke<void>("set_host_guard_collapsed", { collapsed });
+  },
+
+  setHostGuardThemeLayout(
+    layout: {
+      expandedWidth?: number;
+      expandedHeight?: number;
+      collapsedWidth?: number;
+      collapsedHeight?: number;
+      consentWidth?: number;
+      consentHeight?: number;
+    } | null
+  ): Promise<void> {
+    return invoke<void>("set_host_guard_theme_layout", { layout });
   },
 
   hideHostGuardForSession(): Promise<boolean> {
@@ -5104,6 +5208,9 @@ export async function pasteTextSafe(): Promise<string> {
 }
 
 export function getHotUiBootDescriptor(): Promise<import("../types/remote").HotUiBootDescriptor> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    return Promise.resolve({ active: false } as unknown as import("../types/remote").HotUiBootDescriptor);
+  }
   return invoke<import("../types/remote").HotUiBootDescriptor>("get_hot_ui_boot_descriptor");
 }
 
@@ -5112,6 +5219,9 @@ export function confirmHotUiHealthy(version: string): Promise<void> {
 }
 
 export function reportHotUiBootFailure(version: string, reason: string): Promise<void> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    return Promise.resolve();
+  }
   return invoke<void>("report_hot_ui_boot_failure", { version, reason });
 }
 
@@ -5268,4 +5378,458 @@ export function capturePointerSafe(el: Element | null | undefined, pointerId: nu
     // WebKit (notably iOS 14 WKWebView) throws NotFoundError/InvalidStateError on synthetic
     // or non-active pointers; ignore so gesture handling continues normally.
   }
+}
+
+export async function getNativePluginHostSnapshot(): Promise<unknown> {
+  return invoke("get_plugin_host_snapshot");
+}
+
+export async function setNativePluginHostState(params: {
+  pluginId: string;
+  installed: boolean;
+  enabled: boolean;
+  version: string;
+  source?: string;
+  purgeConfig?: boolean;
+}): Promise<unknown> {
+  return invoke("set_plugin_host_state", params);
+}
+
+export async function getNativePluginIsolatedConfig(pluginId: string): Promise<{
+  pluginId: string;
+  plain: Record<string, unknown>;
+  secrets: Record<string, string>;
+}> {
+  return invoke("get_plugin_isolated_config", { pluginId });
+}
+
+export async function saveNativePluginIsolatedConfig(params: {
+  pluginId: string;
+  plain: Record<string, unknown>;
+  secrets: Record<string, string>;
+}): Promise<void> {
+  return invoke("save_plugin_isolated_config", params);
+}
+
+export async function recordNativePluginFault(
+  pluginId: string,
+  message: string
+): Promise<unknown> {
+  return invoke("record_plugin_runtime_fault", { pluginId, message });
+}
+
+export async function clearNativePluginQuarantine(pluginId: string): Promise<unknown> {
+  return invoke("clear_plugin_runtime_quarantine", { pluginId });
+}
+
+export async function installNativePluginKpkBase64(
+  kpkBase64: string,
+  authorityPubkeyHex: string,
+  autoEnable = false
+): Promise<{ id: string; version: string; [key: string]: unknown }> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    throw new Error("Dynamic plugin installation is disabled in store builds");
+  }
+  return invoke("install_plugin_kpk_base64", {
+    kpkBase64,
+    authorityPubkeyHex,
+    autoEnable,
+  });
+}
+
+export async function syncNativePluginRevocationsJson(
+  crlJson: string,
+  killSwitchPubkeyHex: string
+): Promise<string[]> {
+  return invoke<string[]>("sync_plugin_revocations_json", {
+    crlJson,
+    killSwitchPubkeyHex,
+  });
+}
+
+export async function detectNativeLegacyDiskPluginMigrations(): Promise<string[]> {
+  return invoke<string[]>("detect_legacy_disk_plugin_migrations");
+}
+
+export interface CloudPluginCatalogResponse {
+  items: Array<Record<string, unknown>>;
+  marketplaceVerifiedPubkeyHex?: string;
+  killSwitchPubkeyHex?: string;
+}
+
+export async function fetchCloudPluginPubkeys(
+  cloudBaseUrl: string
+): Promise<{ marketplaceVerifiedPubkeyHex: string; killSwitchPubkeyHex: string } | null> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    return null;
+  }
+  const base = cloudBaseUrl.trim().replace(/\/+$/, "");
+  if (!base) return null;
+  try {
+    const resp = await fetch(`${base}/v1/plugins/pubkeys`);
+    if (!resp.ok) return null;
+    const json = (await resp.json()) as {
+      marketplaceVerifiedPubkeyHex?: string;
+      killSwitchPubkeyHex?: string;
+    };
+    const verified = (json.marketplaceVerifiedPubkeyHex ?? "").trim();
+    const kill = (json.killSwitchPubkeyHex ?? "").trim();
+    if (!verified && !kill) return null;
+    return {
+      marketplaceVerifiedPubkeyHex: verified,
+      killSwitchPubkeyHex: kill,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchCloudPluginCatalogBundle(
+  cloudBaseUrl: string,
+  params: {
+    platform: string;
+    flavor: string;
+    channel: string;
+    hostApi?: number;
+  }
+): Promise<CloudPluginCatalogResponse> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    return { items: [] };
+  }
+  const base = cloudBaseUrl.trim().replace(/\/+$/, "");
+  if (!base) return { items: [] };
+  const qs = new URLSearchParams({
+    product: "kuku_remote",
+    platform: params.platform,
+    flavor: params.flavor,
+    channel: params.channel,
+    host_api: String(params.hostApi ?? 1),
+  });
+  const resp = await fetch(`${base}/v1/plugins/catalog?${qs.toString()}`);
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  const json = (await resp.json()) as {
+    items?: Array<Record<string, unknown>>;
+    marketplaceVerifiedPubkeyHex?: string;
+    killSwitchPubkeyHex?: string;
+  };
+  return {
+    items: Array.isArray(json.items) ? json.items : [],
+    marketplaceVerifiedPubkeyHex:
+      typeof json.marketplaceVerifiedPubkeyHex === "string"
+        ? json.marketplaceVerifiedPubkeyHex.trim()
+        : undefined,
+    killSwitchPubkeyHex:
+      typeof json.killSwitchPubkeyHex === "string"
+        ? json.killSwitchPubkeyHex.trim()
+        : undefined,
+  };
+}
+
+export async function fetchCloudPluginCatalog(
+  cloudBaseUrl: string,
+  params: {
+    platform: string;
+    flavor: string;
+    channel: string;
+    hostApi?: number;
+  }
+): Promise<Array<Record<string, unknown>>> {
+  const res = await fetchCloudPluginCatalogBundle(cloudBaseUrl, params);
+  return res.items;
+}
+
+export async function fetchCloudPluginRevocations(
+  cloudBaseUrl: string
+): Promise<string | null> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    return null;
+  }
+  const base = cloudBaseUrl.trim().replace(/\/+$/, "");
+  if (!base) return null;
+  const resp = await fetch(`${base}/v1/plugins/revocations`);
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  return await resp.text();
+}
+
+async function callCloudPluginMarketJson<T>(
+  cloudBaseUrl: string,
+  method: "GET" | "POST",
+  path: string,
+  body?: unknown,
+  authToken?: string
+): Promise<T> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    throw new Error("cloud plugin marketplace disabled on store builds");
+  }
+  if (hasNativeRuntime()) {
+    return invoke<T>("cloud_plugin_market_api", {
+      method,
+      path,
+      bodyJson: body !== undefined ? JSON.stringify(body) : null,
+    });
+  }
+  const base = cloudBaseUrl.trim().replace(/\/+$/, "");
+  if (!base) {
+    throw new Error("cloud base URL missing");
+  }
+  const headers: Record<string, string> = {};
+  if (body !== undefined) {
+    headers["content-type"] = "application/json";
+  }
+  if (authToken && authToken.trim()) {
+    headers.authorization = `Bearer ${authToken.trim()}`;
+  }
+  const resp = await fetch(`${base}${path}`, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}${text ? `: ${text.slice(0, 120)}` : ""}`);
+  }
+  if (!text.trim()) {
+    return {} as T;
+  }
+  return JSON.parse(text) as T;
+}
+
+export async function submitCloudPluginAbuseReport(
+  cloudBaseUrl: string,
+  pluginId: string,
+  reason: string,
+  detail: string,
+  authToken?: string
+): Promise<boolean> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    return false;
+  }
+  try {
+    await callCloudPluginMarketJson(
+      cloudBaseUrl,
+      "POST",
+      `/v1/plugins/${encodeURIComponent(pluginId)}/report`,
+      { reason, detail },
+      authToken
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface CloudPluginReleaseInfo {
+  id: string;
+  pluginId: string;
+  version: string;
+  platformTarget: string;
+  sha256Hex: string;
+  signatureHex: string;
+  downloadUrl: string;
+  fileSizeBytes: number;
+  permissions?: string[];
+  declaredDomains?: string[];
+}
+
+export interface CloudPluginFeedbackItem {
+  id: string;
+  pluginId: string;
+  pluginVersion?: string;
+  category: string;
+  title: string;
+  content: string;
+  status: string;
+  authorReply?: string | null;
+  authorRepliedBy?: string | null;
+  authorRepliedAtMs?: number | null;
+  createdAtMs: number;
+}
+
+export interface CloudPluginReviewItem {
+  id: string;
+  pluginId: string;
+  pluginVersion?: string;
+  userLabel: string;
+  rating: number;
+  comment: string;
+  verifiedDownload: boolean;
+  status: string;
+  authorReply?: string | null;
+  authorRepliedBy?: string | null;
+  authorRepliedAtMs?: number | null;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface CloudPluginReviewsPage {
+  pluginId: string;
+  totalDownloads: number;
+  uniqueDownloaders: number;
+  ratingAvgX100: number;
+  ratingCount: number;
+  verifiedRatingCount: number;
+  ratingDistribution: number[];
+  myReview?: CloudPluginReviewItem | null;
+  reviews: CloudPluginReviewItem[];
+}
+
+export async function fetchCloudPluginLatestRelease(
+  cloudBaseUrl: string,
+  pluginId: string,
+  platform: string,
+  hostApi = 1
+): Promise<CloudPluginReleaseInfo> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    throw new Error("cloud plugin downloads disabled on store builds");
+  }
+  const base = cloudBaseUrl.trim().replace(/\/+$/, "");
+  if (!base) throw new Error("cloud base URL missing");
+  const qs = new URLSearchParams({ platform, host_api: String(hostApi) });
+  const resp = await fetch(
+    `${base}/v1/plugins/${encodeURIComponent(pluginId)}/releases/latest?${qs.toString()}`
+  );
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  return (await resp.json()) as CloudPluginReleaseInfo;
+}
+
+export async function downloadCloudPluginKpkBytes(
+  cloudBaseUrl: string,
+  release: CloudPluginReleaseInfo
+): Promise<Uint8Array> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    throw new Error("cloud plugin downloads disabled on store builds");
+  }
+  const base = cloudBaseUrl.trim().replace(/\/+$/, "");
+  const fallbackUrl = `${base}/v1/plugins/${encodeURIComponent(
+    release.pluginId
+  )}/releases/${encodeURIComponent(release.id)}/download?record=0`;
+  const targetUrl =
+    release.downloadUrl && release.downloadUrl.startsWith("https://")
+      ? release.downloadUrl
+      : fallbackUrl;
+  const resp = await fetch(targetUrl);
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  const buf = await resp.arrayBuffer();
+  return new Uint8Array(buf);
+}
+
+export async function recordCloudPluginDownload(
+  cloudBaseUrl: string,
+  pluginId: string,
+  payload: {
+    releaseId?: string;
+    pluginVersion?: string;
+    clientPlatform?: string;
+    appVersion?: string;
+    deviceId?: string;
+    source: "cloud_kpk" | "builtin_enable" | "cdn_download";
+  },
+  authToken?: string
+): Promise<boolean> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    return false;
+  }
+  try {
+    await callCloudPluginMarketJson(
+      cloudBaseUrl,
+      "POST",
+      `/v1/plugins/${encodeURIComponent(pluginId)}/downloads`,
+      payload,
+      authToken
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchCloudPluginReviews(
+  cloudBaseUrl: string,
+  pluginId: string,
+  authToken?: string
+): Promise<CloudPluginReviewsPage> {
+  return callCloudPluginMarketJson<CloudPluginReviewsPage>(
+    cloudBaseUrl,
+    "GET",
+    `/v1/plugins/${encodeURIComponent(pluginId)}/reviews`,
+    undefined,
+    authToken
+  );
+}
+
+export async function submitCloudPluginReview(
+  cloudBaseUrl: string,
+  pluginId: string,
+  payload: {
+    rating: number;
+    comment: string;
+    pluginVersion?: string;
+  },
+  authToken?: string
+): Promise<CloudPluginReviewItem> {
+  return callCloudPluginMarketJson<CloudPluginReviewItem>(
+    cloudBaseUrl,
+    "POST",
+    `/v1/plugins/${encodeURIComponent(pluginId)}/reviews`,
+    payload,
+    authToken
+  );
+}
+
+export async function submitCloudPluginFeedback(
+  cloudBaseUrl: string,
+  pluginId: string,
+  payload: {
+    category: string;
+    title: string;
+    content: string;
+    pluginVersion?: string;
+    clientPlatform?: string;
+    appVersion?: string;
+    reporterLabel?: string;
+  },
+  authToken?: string
+): Promise<boolean> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    return false;
+  }
+  try {
+    await callCloudPluginMarketJson(
+      cloudBaseUrl,
+      "POST",
+      `/v1/plugins/${encodeURIComponent(pluginId)}/feedback`,
+      payload,
+      authToken
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchMyCloudPluginFeedback(
+  cloudBaseUrl: string,
+  authToken?: string
+): Promise<CloudPluginFeedbackItem[]> {
+  if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) {
+    return [];
+  }
+  const base = cloudBaseUrl.trim().replace(/\/+$/, "");
+  if (!hasNativeRuntime() && (!base || !authToken?.trim())) return [];
+  const json = await callCloudPluginMarketJson<{ items?: CloudPluginFeedbackItem[] }>(
+    cloudBaseUrl,
+    "GET",
+    "/v1/plugins/my-feedback",
+    undefined,
+    authToken
+  );
+  return Array.isArray(json.items) ? json.items : [];
 }

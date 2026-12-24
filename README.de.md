@@ -300,7 +300,7 @@ Offizielle Desktop-Builds aktualisieren sich auf drei Spuren: **UI-Pakete** in u
 | [`kukuvm/kuku-core`](https://github.com/kukuvm/kuku-core) | Multi-Touch-, Keymap-, Makro- und Eingabe-Domänenmodelle |
 | [`kukuvm/kuku-apk`](https://github.com/kukuvm/kuku-apk) | Reiner Rust-Inspektor für APK / APKS / AXML / ARSC |
 
-> **Abgrenzung**: Alle KuKu-Remote-Clients (Vollversion, Lite, Web, Mobilgeräte), `kuku-remote-agent`, die CLI, die Protokoll-/APK-Bibliotheken sowie `kuku-relay` sind Open Source. Die verwaltete KuKu-Cloud-Steuerungsebene und die macOS-Engine [KuKuVM](https://kukuvm.com) sind Closed Source.
+> **Abgrenzung**: Alle KuKu-Remote-Clients (Vollversion, Lite, Web, Mobilgeräte), `kuku-remote-agent`, die CLI, die Protokoll-/APK-Bibliotheken sowie `kuku-relay` sind Open Source. Die verwaltete Cloud-Steuerungsebene von KuKu und die macOS-Engine [KuKuVM](https://kukuvm.com) sind Closed Source.
 
 ---
 

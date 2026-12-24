@@ -100,6 +100,7 @@ pub fn portal_streams_to_monitors(streams: &[PortalStreamInfo]) -> Vec<DesktopMo
 #[cfg(target_os = "linux")]
 #[derive(Clone, Default)]
 struct CachedCursorBitmap {
+    cursor_id: u32,
     x: i32,
     y: i32,
     hot_x: i32,
@@ -107,7 +108,22 @@ struct CachedCursorBitmap {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
+    bitmap_hash: u64,
+    cached_key: Option<(u32, i32, i32, u32, u32, u64)>,
+    cached_shape: Option<kuku_proto::CursorShapeSync>,
     visible: bool,
+    has_meta: bool,
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn fnv1a_64_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -699,12 +715,23 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
             {
                 let cur = unsafe { *(m.data.cast::<SpaMetaCursor>()) };
                 if let Ok(mut cg) = ctx.cursor_cache.lock() {
+                    cg.has_meta = true;
                     if cur.id == 0 {
+                        cg.cursor_id = 0;
                         cg.visible = false;
                         cg.width = 0;
                         cg.height = 0;
                         cg.rgba.clear();
+                        cg.bitmap_hash = 0;
+                        cg.cached_key = None;
+                        cg.cached_shape = Some(kuku_proto::CursorShapeSync {
+                            shape: kuku_proto::CursorShapeKind::Hidden,
+                            visible: false,
+                            hot_x: 0,
+                            hot_y: 0,
+                        });
                     } else {
+                        cg.cursor_id = cur.id;
                         cg.visible = true;
                         cg.x = cur.position.x;
                         cg.y = cur.position.y;
@@ -725,6 +752,9 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
                                 cg.width = 0;
                                 cg.height = 0;
                                 cg.rgba.clear();
+                                cg.bitmap_hash = 0;
+                                cg.cached_key = None;
+                                cg.cached_shape = None;
                             } else if bw <= 512 && bh <= 512 && bmp.stride > 0 {
                                 let px_off =
                                     (cur.bitmap_offset as usize).saturating_add(bmp.offset as usize);
@@ -747,6 +777,7 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
                                         true,
                                         &mut bmp_rgba,
                                     ) {
+                                        cg.bitmap_hash = fnv1a_64_bytes(&bmp_rgba);
                                         cg.width = bw;
                                         cg.height = bh;
                                         cg.rgba = bmp_rgba;
@@ -755,6 +786,26 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
                             }
                         }
                         if cg.visible && cg.width > 0 && cg.height > 0 {
+                            let cache_key = (
+                                cg.cursor_id,
+                                cg.hot_x,
+                                cg.hot_y,
+                                cg.width,
+                                cg.height,
+                                cg.bitmap_hash,
+                            );
+                            if cg.cached_key != Some(cache_key) {
+                                let sync = classify_portal_cursor_rgba(
+                                    true,
+                                    cg.width,
+                                    cg.height,
+                                    cg.hot_x,
+                                    cg.hot_y,
+                                    &cg.rgba,
+                                );
+                                cg.cached_key = Some(cache_key);
+                                cg.cached_shape = Some(sync);
+                            }
                             cursor_snapshot = Some(cg.clone());
                         }
                     }
@@ -1067,6 +1118,9 @@ impl Drop for ActivePortalContext {
             if !self.pw_loop.is_null() {
                 (self.lib.pw_thread_loop_lock)(self.pw_loop);
                 for (_, slot) in self.streams.drain() {
+                    if let Ok(mut cg) = slot.ctx.cursor_cache.lock() {
+                        *cg = CachedCursorBitmap::default();
+                    }
                     slot.ctx.stream_broken.store(true, Ordering::Release);
                     slot.ctx.frame_cond.notify_all();
                     let _ = (self.lib.pw_stream_disconnect)(slot.stream);
@@ -1401,6 +1455,120 @@ static PORTAL_SESSION_HEALTHY: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "linux")]
 fn portal_mgr() -> &'static Mutex<Option<ActivePortalContext>> {
     PORTAL_MANAGER.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn classify_portal_cursor_rgba(
+    visible: bool,
+    width: u32,
+    height: u32,
+    hot_x: i32,
+    hot_y: i32,
+    rgba: &[u8],
+) -> kuku_proto::CursorShapeSync {
+    use kuku_proto::{CursorShapeKind, CursorShapeSync};
+    if !visible {
+        return CursorShapeSync {
+            shape: CursorShapeKind::Hidden,
+            visible: false,
+            hot_x: 0,
+            hot_y: 0,
+        };
+    }
+    let pixel_count = (width as usize).saturating_mul(height as usize);
+    if width == 0
+        || height == 0
+        || width > 256
+        || height > 256
+        || pixel_count == 0
+        || rgba.len() < pixel_count.saturating_mul(4)
+    {
+        return CursorShapeSync {
+            shape: CursorShapeKind::Default,
+            visible: true,
+            hot_x: 0,
+            hot_y: 0,
+        };
+    }
+    let vis: Vec<bool> = rgba
+        .chunks_exact(4)
+        .take(pixel_count)
+        .map(|px| px[3] >= 64)
+        .collect();
+    let shape = crate::desktop_host::classify_custom_cursor_mask(
+        width as i32,
+        height as i32,
+        hot_x,
+        hot_y,
+        &vis,
+    );
+    CursorShapeSync {
+        shape,
+        visible: shape != CursorShapeKind::Hidden,
+        hot_x: hot_x.clamp(0, u16::MAX as i32) as u16,
+        hot_y: hot_y.clamp(0, u16::MAX as i32) as u16,
+    }
+}
+
+/// Returns the live cursor shape extracted from the active Wayland `xdg-desktop-portal`
+/// PipeWire `SPA_META_Cursor` metadata (`#100`), preventing Wayland hosts from falling through
+/// to stale XWayland `XFixesGetCursorImage` cursors (such as a stuck `ew-resize` border cursor).
+#[cfg(target_os = "linux")]
+pub fn latest_portal_cursor_shape() -> Option<kuku_proto::CursorShapeSync> {
+    use kuku_proto::{CursorShapeKind, CursorShapeSync};
+    let guard = portal_mgr().try_lock().ok()?;
+    let ctx = guard.as_ref()?;
+    if !ctx.is_healthy() {
+        return None;
+    }
+    if ctx.portal.cursor_mode_used == PORTAL_CURSOR_EMBEDDED {
+        return Some(CursorShapeSync {
+            shape: CursorShapeKind::EmbeddedInVideo,
+            visible: true,
+            hot_x: 0,
+            hot_y: 0,
+        });
+    }
+    let mut fallback_hidden: Option<CursorShapeSync> = None;
+    for stream in ctx.streams.values() {
+        if let Ok(cg) = stream.ctx.cursor_cache.try_lock()
+            && cg.has_meta
+        {
+            let sync = cg.cached_shape.unwrap_or_else(|| {
+                classify_portal_cursor_rgba(
+                    cg.visible,
+                    cg.width,
+                    cg.height,
+                    cg.hot_x,
+                    cg.hot_y,
+                    &cg.rgba,
+                )
+            });
+            if cg.visible && cg.width > 0 && cg.height > 0 {
+                return Some(sync);
+            }
+            if fallback_hidden.is_none() {
+                fallback_hidden = Some(sync);
+            }
+        }
+    }
+    Some(fallback_hidden.unwrap_or(CursorShapeSync {
+        shape: CursorShapeKind::Default,
+        visible: true,
+        hot_x: 0,
+        hot_y: 0,
+    }))
+}
+
+/// Returns `true` when the active Wayland portal stream negotiated embedded-in-video cursor mode.
+#[cfg(target_os = "linux")]
+pub fn portal_cursor_mode_is_embedded() -> bool {
+    let Ok(guard) = portal_mgr().try_lock() else {
+        return false;
+    };
+    guard
+        .as_ref()
+        .is_some_and(|ctx| ctx.is_healthy() && ctx.portal.cursor_mode_used == PORTAL_CURSOR_EMBEDDED)
 }
 
 #[cfg(target_os = "linux")]
@@ -2544,5 +2712,56 @@ mod tests {
             Duration::from_millis(PW_STREAM_STALL_RECREATE_MS),
             Duration::from_millis(PW_RESUME_FRAME_TIMEOUT_MS),
         ));
+    }
+
+    #[test]
+    fn classify_portal_cursor_rgba_handles_hidden_default_and_resize() {
+        use kuku_proto::CursorShapeKind;
+
+        // 1. Invisible cursor -> Hidden
+        let hidden = classify_portal_cursor_rgba(false, 16, 16, 0, 0, &vec![255u8; 16 * 16 * 4]);
+        assert_eq!(hidden.shape, CursorShapeKind::Hidden);
+        assert!(!hidden.visible);
+
+        // 2. Empty or oversized buffer -> Default
+        assert_eq!(
+            classify_portal_cursor_rgba(true, 0, 0, 0, 0, &[]).shape,
+            CursorShapeKind::Default
+        );
+        assert_eq!(
+            classify_portal_cursor_rgba(true, 16, 16, 0, 0, &[0u8; 12]).shape,
+            CursorShapeKind::Default
+        );
+        assert_eq!(
+            classify_portal_cursor_rgba(true, 300, 300, 0, 0, &[]).shape,
+            CursorShapeKind::Default
+        );
+
+        // 3. Top-left arrow hotspot -> Default
+        let mut arrow = vec![0u8; 24 * 24 * 4];
+        for y in 0..16usize {
+            for x in 0..=y.min(10) {
+                arrow[(y * 24 + x) * 4 + 3] = 255;
+            }
+        }
+        let arrow_sync = classify_portal_cursor_rgba(true, 24, 24, 1, 1, &arrow);
+        assert_eq!(arrow_sync.shape, CursorShapeKind::Default);
+        assert!(arrow_sync.visible);
+
+        // 4. Centered horizontal double-arrow -> EwResize
+        let mut ew = vec![0u8; 24 * 24 * 4];
+        for x in 2..22usize {
+            ew[(11 * 24 + x) * 4 + 3] = 255;
+            ew[(12 * 24 + x) * 4 + 3] = 255;
+        }
+        for d in 1..=3usize {
+            ew[((11 - d) * 24 + (2 + d)) * 4 + 3] = 255;
+            ew[((12 + d) * 24 + (2 + d)) * 4 + 3] = 255;
+            ew[((11 - d) * 24 + (21 - d)) * 4 + 3] = 255;
+            ew[((12 + d) * 24 + (21 - d)) * 4 + 3] = 255;
+        }
+        let ew_sync = classify_portal_cursor_rgba(true, 24, 24, 12, 12, &ew);
+        assert_eq!(ew_sync.shape, CursorShapeKind::EwResize);
+        assert!(ew_sync.visible);
     }
 }

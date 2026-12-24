@@ -31,6 +31,7 @@ pub mod ota_rollback;
 pub mod ota_updater;
 pub mod pin_vault;
 pub mod piv_auth;
+pub mod plugin_host;
 pub mod port_mapping;
 #[cfg(feature = "cloud")]
 pub mod qr_login;
@@ -85,6 +86,7 @@ pub fn runtime_handle() -> tokio::runtime::Handle {
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
+                .thread_stack_size(8 * 1024 * 1024)
                 .thread_name("kuku-backend-rt")
                 .enable_all()
                 .build()
@@ -2604,6 +2606,34 @@ pub struct UiPreferencesView {
     pub experimental_hybrid_gfx: bool,
     #[serde(default = "ui_pref_default_hybrid_max_patch_kbps")]
     pub hybrid_gfx_max_patch_kbps: u32,
+    #[serde(default = "ui_pref_default_update_channel")]
+    pub update_channel: String,
+    #[serde(default = "ui_pref_default_update_prompt_mode")]
+    pub update_prompt_mode: String,
+    #[serde(default)]
+    pub auto_update_enabled: bool,
+}
+
+fn ui_pref_default_update_channel() -> String {
+    "stable".to_owned()
+}
+
+fn ui_pref_default_update_prompt_mode() -> String {
+    "normal".to_owned()
+}
+
+pub fn sanitize_update_channel(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "dev" | "develop" | "canary" => "dev".to_owned(),
+        _ => "stable".to_owned(),
+    }
+}
+
+pub fn sanitize_update_prompt_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "quiet" | "silent" | "badge_only" => "quiet".to_owned(),
+        _ => "normal".to_owned(),
+    }
 }
 
 impl Default for UiPreferencesView {
@@ -2633,6 +2663,9 @@ impl Default for UiPreferencesView {
             clipboard_file_sync_enabled: false,
             experimental_hybrid_gfx: false,
             hybrid_gfx_max_patch_kbps: DEFAULT_HYBRID_GFX_MAX_PATCH_KBPS,
+            update_channel: ui_pref_default_update_channel(),
+            update_prompt_mode: ui_pref_default_update_prompt_mode(),
+            auto_update_enabled: false,
         }
     }
 }
@@ -2663,6 +2696,9 @@ pub struct UiPreferencesPatch<'a> {
     pub clipboard_file_sync_enabled: Option<bool>,
     pub experimental_hybrid_gfx: Option<bool>,
     pub hybrid_gfx_max_patch_kbps: Option<u32>,
+    pub update_channel: Option<&'a str>,
+    pub update_prompt_mode: Option<&'a str>,
+    pub auto_update_enabled: Option<bool>,
 }
 
 pub fn sanitize_pref_token(raw: &str) -> Option<String> {
@@ -2883,6 +2919,12 @@ pub fn apply_prefs_v2_to_ui_prefs(
     {
         prefs.hybrid_gfx_max_patch_kbps = sanitize_hybrid_max_patch_kbps(v.min(u32::MAX as u64) as u32);
     }
+    if let Some(v) = f
+        .get("auto_update_enabled")
+        .and_then(|x| x.value.as_bool())
+    {
+        prefs.auto_update_enabled = v;
+    }
     apply_ui_preferences_runtime(prefs);
 }
 
@@ -2981,6 +3023,15 @@ pub fn apply_ui_preferences_patch(
     }
     if let Some(max_kbps) = patch.hybrid_gfx_max_patch_kbps {
         prefs.hybrid_gfx_max_patch_kbps = sanitize_hybrid_max_patch_kbps(max_kbps);
+    }
+    if let Some(ch) = patch.update_channel {
+        prefs.update_channel = sanitize_update_channel(ch);
+    }
+    if let Some(pm) = patch.update_prompt_mode {
+        prefs.update_prompt_mode = sanitize_update_prompt_mode(pm);
+    }
+    if let Some(auto_upd) = patch.auto_update_enabled {
+        prefs.auto_update_enabled = auto_upd;
     }
     apply_ui_preferences_runtime(prefs);
 }

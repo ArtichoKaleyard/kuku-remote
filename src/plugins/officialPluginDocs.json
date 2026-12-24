@@ -1,0 +1,1256 @@
+{
+  "kuku.app-launcher": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Browse, pin, and launch applications directly on connected remote hosts with cached icons and quick shortcuts.",
+        "zh-CN": "浏览、固定并一键启动远端主机应用，支持图标缓存与快捷启动入口。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable App Launcher in Plugin Center.\n2. Open the Apps workspace tab or use the device action button.\n3. Click any app tile to launch it on the selected host.",
+            "zh-CN": "1. 在插件中心启用应用启动器。\n2. 打开应用工作台标签或点击设备操作按钮。\n3. 点击任意应用图标即可在目标主机启动。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Icon caches are refreshed automatically on demand and stored locally per device. Disable auto-refresh in plugin settings on slow narrowband links.",
+            "zh-CN": "图标缓存按需在本地按设备存储。窄带网络下可在插件设置中调整缓存与刷新选项。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, ui.workspace, device.list:read, krp.ext:send.\nThis plugin runs inside the KuKu least-privilege sandbox and can be disabled at any time in Plugin Center.",
+            "zh-CN": "声明权限：storage.local, ui.settings, ui.workspace, device.list:read, krp.ext:send。\n本插件运行在 KuKu 最小权限沙箱中，随时可在插件中心关闭。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with standalone ABI v1.3 UI, app launcher workspace, and icon sync.",
+              "zh-CN": "官方插件首个正式版本，提供独立 ABI v1.3 界面、应用工作台与图标同步。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.codec-qos": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Tune video codec preferences, bitrate caps, target FPS, data saver mode, and P2P vs. relay fallback strategy.",
+        "zh-CN": "调整视频编码偏好、码率上限、目标帧率、省流模式及 P2P/中继回退策略。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable Codec & Bitrate Tuning in Plugin Center.\n2. Open Settings to select preferred codec (Auto/H.264/HEVC/AV1/VP9) and bitrate profile.\n3. Changes take effect on active or next remote sessions.",
+            "zh-CN": "1. 在插件中心启用编解码与码率调优插件。\n2. 在设置中选择首选编码（自动/H.264/HEVC/AV1/VP9）与码率档位。\n3. 策略会在当前或下次会话生效。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Use Data Saver mode on 3M/5M relay or mobile hotspot links to minimize bandwidth and keep input latency responsive.",
+            "zh-CN": "在 3M/5M 中继或移动热点下建议开启省流模式以降低带宽并保持操作跟手。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, network.policy:read, network.policy:write, media.qos:write.\nThis plugin runs inside the KuKu least-privilege sandbox and can be disabled at any time in Plugin Center.",
+            "zh-CN": "声明权限：storage.local, ui.settings, network.policy:read, network.policy:write, media.qos:write。\n本插件运行在 KuKu 最小权限沙箱中，随时可在插件中心关闭。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with Dynamic Balance QoS and P2P/relay policy controls.",
+              "zh-CN": "官方插件首个正式版本，提供动态平衡 QoS 与 P2P/中继策略调节。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.file-tools": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Transfer files between local and remote devices, sync clipboard items, and install APK packages on Android targets.",
+        "zh-CN": "支持本地与远端设备之间的文件互传、剪贴板文件同步及 Android 设备 APK 安装。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable File Manager & APK Tools in Plugin Center.\n2. Open the Files workspace tab to browse both endpoints.\n3. Drag, push, pull, or select an APK file to install on supported Android hosts.",
+            "zh-CN": "1. 在插件中心启用文件管理与 APK 工具。\n2. 打开文件工作台浏览两端目录。\n3. 支持推送、拉取或选择 APK 安装到受控 Android 设备。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Transfer concurrency and clipboard file sync limits can be tuned inside plugin settings. Only user-selected directories are accessed.",
+            "zh-CN": "传输并发数与剪贴板文件同步开关可在插件设置中配置，仅访问用户显式选择的目录。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, ui.workspace, clipboard:readwrite, krp.ext:send.\nThis plugin runs inside the KuKu least-privilege sandbox and can be disabled at any time in Plugin Center.",
+            "zh-CN": "声明权限：storage.local, ui.settings, ui.workspace, clipboard:readwrite, krp.ext:send。\n本插件运行在 KuKu 最小权限沙箱中，随时可在插件中心关闭。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with standalone file manager and APK helper UI.",
+              "zh-CN": "官方插件首个正式版本，提供独立文件管理与 APK 工具界面。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.folder-mapping": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Map local directories to remote device paths and perform on-demand diff sync in bidirectional, push, pull, or read-only mirror mode.",
+        "zh-CN": "将本地目录映射至远端路径，支持双向、推送、拉取与只读镜像四种按需差异同步模式。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable Folder Mapping & Sync in Plugin Center.\n2. Click Folder Sync on a device card or open its workspace tab.\n3. Pick local/remote paths, direction, and exclude patterns, then preview the diff plan before syncing.",
+            "zh-CN": "1. 在插件中心启用文件夹映射与同步。\n2. 在设备卡片或工作台打开映射面板。\n3. 选择本地/远端路径、同步方向与忽略规则，预览差异后再执行同步。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Keep Protect Read-only Mirror Targets enabled to prevent accidental overwrites. Default excludes skip .git, node_modules, .DS_Store, and *.tmp.",
+            "zh-CN": "建议保持“保护只读镜像目标”开启以防误覆盖。默认忽略 .git、node_modules、.DS_Store 与 *.tmp。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, ui.workspace, device.list:read, fs.scoped:readwrite, krp.ext:send.\nThis plugin runs inside the KuKu least-privilege sandbox and can be disabled at any time in Plugin Center.",
+            "zh-CN": "声明权限：storage.local, ui.settings, ui.workspace, device.list:read, fs.scoped:readwrite, krp.ext:send。\n本插件运行在 KuKu 最小权限沙箱中，随时可在插件中心关闭。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with diff planner, exclude rules, and standalone ABI v1.3 UI.",
+              "zh-CN": "官方插件首个正式版本，提供差异规划器、忽略规则与独立 ABI v1.3 界面。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.gamepad-vigem": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Forward physical gamepads connected to the controller to Windows (ViGEmBus Xbox 360/DS4) or Linux uinput hosts with rumble feedback.",
+        "zh-CN": "将主控端物理手柄透传至 Windows（ViGEmBus Xbox 360/DS4）或 Linux uinput 被控端，支持震动回传。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable Gamepad Passthrough & ViGEm in Plugin Center.\n2. Connect a Bluetooth or USB controller to your device.\n3. Toggle gamepad forwarding from the remote stage toolbar during a session.",
+            "zh-CN": "1. 在插件中心启用手柄透传与 ViGEm 插件。\n2. 连接蓝牙或 USB 物理手柄。\n3. 在远程画面工具栏中一键开启手柄透传。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Windows hosts require the ViGEmBus driver to expose virtual Xbox 360 or DualShock 4 controllers.",
+            "zh-CN": "Windows 被控端需安装 ViGEmBus 驱动以创建虚拟 Xbox 360 或 DualShock 4 手柄。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, ui.toolbar, session.input:inject, krp.ext:send.\nThis plugin runs inside the KuKu least-privilege sandbox and can be disabled at any time in Plugin Center.",
+            "zh-CN": "声明权限：storage.local, ui.settings, ui.toolbar, session.input:inject, krp.ext:send。\n本插件运行在 KuKu 最小权限沙箱中，随时可在插件中心关闭。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with toolbar toggle and host controller mapping settings.",
+              "zh-CN": "官方插件首个正式版本，提供工具栏开关与虚拟手柄类型设置。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.host-totp": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Protect unattended host connections with offline RFC 6238 Authenticator TOTP verification stored locally with AEAD encryption.",
+        "zh-CN": "使用本地 AEAD 加密存储的离线 RFC 6238 动态口令为被控端提供二次连接校验。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable Host TOTP Authenticator on the host device.\n2. Open Settings to bind your authenticator app via QR code or secret.\n3. Choose off, totp_only, or password_and_totp verification policy.",
+            "zh-CN": "1. 在被控端启用主机 TOTP 动态口令插件。\n2. 在设置中绑定验证器 App。\n3. 选择关闭、仅 TOTP 或密码加 TOTP 模式。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Trusted controllers can be exempted by default or enforced strictly. Backup recovery codes should be stored offline.",
+            "zh-CN": "默认可免验已信任主控端，也可开启严格模式要求每次校验。请妥善离线保存恢复码。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings.\nThis plugin runs inside the KuKu least-privilege sandbox and can be disabled at any time in Plugin Center.",
+            "zh-CN": "声明权限：storage.local, ui.settings。\n本插件运行在 KuKu 最小权限沙箱中，随时可在插件中心关闭。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with offline local AEAD secret storage and mode controls.",
+              "zh-CN": "官方插件首个正式版本，提供离线本地 AEAD 密钥存储与校验策略配置。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.hotkeys": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Customize global shortcuts, boss key hide/show behavior, and remote hotkey pass-through rules.",
+        "zh-CN": "自定义全局快捷键、老板键快速隐藏与远端系统热键透传规则。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable Hotkeys & Boss Key in Plugin Center.\n2. Open Settings to assign custom key combos for hiding windows or toggling remote input.\n3. Save to apply immediately across active sessions.",
+            "zh-CN": "1. 在插件中心启用快捷键与老板键插件。\n2. 在设置中自定义老板键及输入切换组合键。\n3. 保存后立即在当前会话生效。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Some OS-reserved shortcuts may require accessibility or input monitoring permission on desktop hosts.",
+            "zh-CN": "部分系统级热键在桌面端可能需要辅助功能或输入监控权限才能拦截。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings.\nThis plugin runs inside the KuKu least-privilege sandbox and can be disabled at any time in Plugin Center.",
+            "zh-CN": "声明权限：storage.local, ui.settings。\n本插件运行在 KuKu 最小权限沙箱中，随时可在插件中心关闭。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with standalone hotkeys configuration UI.",
+              "zh-CN": "官方插件首个正式版本，提供独立快捷键与老板键配置界面。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.labs-gfx": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Toggle experimental KuKu-GFX hybrid lossless screen tile encoding alongside H.264/HEVC/AV1 streams for sharp desktop text.",
+        "zh-CN": "在视频流基础上启用实验性 KuKu-GFX 无损分块混合编码，提升桌面文字与代码清晰度。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable KuKu-GFX Hybrid Lab in Plugin Center.\n2. Configure tile compression level and fallback threshold in Settings.\n3. Connect to a compatible host to activate hybrid tile patching.",
+            "zh-CN": "1. 在插件中心启用 KuKu-GFX 混合编码实验室。\n2. 在设置中配置分块压缩级别与熔断阈值。\n3. 连接支持该能力的主机后自动生效。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Built-in circuit breakers automatically fall back to pure video frames if decoding lags or drops occur.",
+            "zh-CN": "内置零黑屏熔断保护，若解码超时或异常将自动回退至纯视频流。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, krp.ext:send.\nThis plugin runs inside the KuKu least-privilege sandbox and can be disabled at any time in Plugin Center.",
+            "zh-CN": "声明权限：storage.local, ui.settings, krp.ext:send。\n本插件运行在 KuKu 最小权限沙箱中，随时可在插件中心关闭。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with experimental hybrid tile controls.",
+              "zh-CN": "官方插件首个正式版本，提供实验性混合分块编码控制界面。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.mcp-gateway": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Expose a guarded local MCP gateway so approved AI agents can inspect devices and invoke safe automation tools without SSH.",
+        "zh-CN": "提供受控的本地 MCP 网关，允许授权 AI Agent 在免 SSH 情况下安全查询设备与调用自动化工具。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable AI MCP Gateway on a desktop host.\n2. Configure the listen port (default 17580) and allowed tool scopes in Settings.\n3. Connect your MCP client to the local endpoint with your issued token.",
+            "zh-CN": "1. 在桌面端启用 AI MCP 网关。\n2. 在设置中配置监听端口（默认 17580）与工具权限范围。\n3. 使用签发的令牌连接本地 MCP 客户端。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "This plugin only runs on desktop hosts and is disabled by default on mobile and web clients.",
+            "zh-CN": "此插件仅支持桌面端主机运行，移动端与网页端默认不可用。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, device.list:read.\nThis plugin runs inside the KuKu least-privilege sandbox and can be disabled at any time in Plugin Center.",
+            "zh-CN": "声明权限：storage.local, ui.settings, device.list:read。\n本插件运行在 KuKu 最小权限沙箱中，随时可在插件中心关闭。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with standalone MCP gateway configuration panel.",
+              "zh-CN": "官方插件首个正式版本，提供独立 MCP 网关配置面板。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.mic-uplink": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Stream controller microphone audio to a host virtual microphone with explicit consent indicators and loopback echo suppression.",
+        "zh-CN": "经显式授权与状态提示后，将主控端麦克风音频上行注入被控端虚拟麦克风，并支持回声抑制。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable Microphone Uplink in Plugin Center.\n2. Start a remote session and click the Mic button on the stage toolbar.\n3. Confirm host consent and speak normally; toggle off anytime to stop capture.",
+            "zh-CN": "1. 在插件中心启用麦克风上行插件。\n2. 建立会话后点击工具栏麦克风按钮。\n3. 被控端确认提示后即可通话，随时可一键关闭。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Microphone audio is transmitted only while explicitly toggled on and never recorded by the plugin.",
+            "zh-CN": "仅在用户显式开启时采集并发送音频，插件不会本地留存录音。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, ui.toolbar, krp.ext:send.\nThis plugin runs inside the KuKu least-privilege sandbox and can be disabled at any time in Plugin Center.",
+            "zh-CN": "声明权限：storage.local, ui.settings, ui.toolbar, krp.ext:send。\n本插件运行在 KuKu 最小权限沙箱中，随时可在插件中心关闭。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with stage toolbar toggle and echo suppression settings.",
+              "zh-CN": "官方插件首个正式版本，提供工具栏开关与回声抑制设置。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.piv-security": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Authenticate and unlock E2EE portable vaults using hardware PIV smart cards or security keys (slots 9A/9D/9C).",
+        "zh-CN": "支持通过硬件 PIV 智能卡或安全密钥（槽位 9A/9D/9C）进行身份验证与便携版端到端密钥解锁。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable Hardware PIV Security Key in Plugin Center.\n2. Insert your PIV-compatible token and open Settings.\n3. Verify slot detection and choose piv_or_passphrase or hardware_only protection mode.",
+            "zh-CN": "1. 在插件中心启用硬件 PIV 安全密钥插件。\n2. 插入兼容 PIV 的安全密钥并打开设置。\n3. 检测槽位后可选择双模或纯硬件解锁策略。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Keep a backup key or passphrase when using piv_or_passphrase mode to avoid permanent lockout.",
+            "zh-CN": "建议保留备用密钥或口令，避免硬件丢失导致无法解密配置。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings.\nThis plugin runs inside the KuKu least-privilege sandbox and can be disabled at any time in Plugin Center.",
+            "zh-CN": "声明权限：storage.local, ui.settings。\n本插件运行在 KuKu 最小权限沙箱中，随时可在插件中心关闭。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with hardware PIV status and slot policy UI.",
+              "zh-CN": "官方插件首个正式版本，提供硬件 PIV 状态检测与槽位策略界面。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.port-mapping": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Forward TCP ports and spin up local SOCKS5 tunnels over the encrypted KuKu session without opening firewall ports.",
+        "zh-CN": "基于加密 KuKu 会话建立 TCP 端口映射与本地 SOCKS5 代理隧道，无需暴露公网端口。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable Port Mapping & SOCKS5 in Plugin Center.\n2. Click Port Mapping on a device card to add local/remote port rules.\n3. Toggle rules on or enable auto-reconnect to restore tunnels automatically.",
+            "zh-CN": "1. 在插件中心启用端口映射与 SOCKS5 插件。\n2. 在设备卡片点击端口映射添加转发规则。\n3. 启用规则或开启自动重连即可自动恢复隧道。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Desktop and mobile clients support port mapping rules; web runtime is excluded due to browser socket limits.",
+            "zh-CN": "桌面端与移动端支持端口映射，网页端受浏览器限制不支持本地端口监听。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, device.list:read, krp.ext:send.\nThis plugin runs inside the KuKu least-privilege sandbox and can be disabled at any time in Plugin Center.",
+            "zh-CN": "声明权限：storage.local, ui.settings, device.list:read, krp.ext:send。\n本插件运行在 KuKu 最小权限沙箱中，随时可在插件中心关闭。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with TCP/SOCKS5 rule UI and auto-reconnect option.",
+              "zh-CN": "官方插件首个正式版本，提供 TCP/SOCKS5 规则界面与自动重连选项。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.power-control": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Send Wake-on-LAN magic packets, trigger remote reboot/shutdown commands, and configure power webhook alerts.",
+        "zh-CN": "支持远程网络唤醒（WoL）、远程关机/重启及电源事件 Webhook 通知。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable Remote Power & WoL in Plugin Center.\n2. Open Power Control from a device card action menu.\n3. Enter the target MAC address and subnet broadcast address for Wake-on-LAN.",
+            "zh-CN": "1. 在插件中心启用远程开机与电源控制插件。\n2. 从设备卡片操作菜单打开电源控制。\n3. 配置目标 MAC 地址与广播地址即可发送唤醒包。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Remote shutdown and reboot actions execute only after explicit confirmation inside the device dialog.",
+            "zh-CN": "关机与重启操作需在弹窗中二次确认后才会下发执行。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, device.list:read, krp.ext:send.\nThis plugin runs inside the KuKu least-privilege sandbox and can be disabled at any time in Plugin Center.",
+            "zh-CN": "声明权限：storage.local, ui.settings, device.list:read, krp.ext:send。\n本插件运行在 KuKu 最小权限沙箱中，随时可在插件中心关闭。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with Wake-on-LAN and safe power actions UI.",
+              "zh-CN": "官方插件首个正式版本，提供网络唤醒与安全电源操作界面。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.screen-wall": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Monitor multiple remote hosts and screens simultaneously in a configurable bento grid wall with auto-cycling previews.",
+        "zh-CN": "在可定制的网格电视墙中同时监控多台远程主机画面，支持置顶与轮播预览。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable Multi-Screen Wall in Plugin Center.\n2. Open the Screen Wall workspace tab.\n3. Pin favorite devices, adjust grid columns, and click any tile to jump into full control.",
+            "zh-CN": "1. 在插件中心启用多屏电视墙插件。\n2. 打开电视墙工作台标签。\n3. 置顶常用设备并调整列数，点击任意画面即可进入全屏控制。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Lowering preview FPS or tile count reduces bandwidth usage when monitoring many hosts simultaneously.",
+            "zh-CN": "同时监控多台主机时，可适当调低预览帧率或列数以节省带宽。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, ui.workspace, device.list:read, krp.ext:send.\nThis plugin runs inside the KuKu least-privilege sandbox and can be disabled at any time in Plugin Center.",
+            "zh-CN": "声明权限：storage.local, ui.settings, ui.workspace, device.list:read, krp.ext:send。\n本插件运行在 KuKu 最小权限沙箱中，随时可在插件中心关闭。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with multi-host grid layout and quick jump.",
+              "zh-CN": "官方插件首个正式版本，提供多主机网格布局与快速切换控制。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.terminal": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Open zero-SSH remote PTY shells across Windows, macOS, and Linux hosts with optional SSH fallback and customizable fonts.",
+        "zh-CN": "免 SSH 打开跨平台远程终端（Windows/macOS/Linux），支持 SSH 回退与字体设置。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable Remote Terminal & SSH in Plugin Center.\n2. Open the Terminal workspace tab or click Terminal on any device card.\n3. Configure font size and preferred default shell inside plugin settings.",
+            "zh-CN": "1. 在插件中心启用远程终端与 SSH 插件。\n2. 打开终端工作台或在设备卡片点击终端入口。\n3. 可在插件设置中调整字号与默认 Shell。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Runs as a core-compatible Store-bundled plugin using declared session and extension scopes only.",
+            "zh-CN": "已适配商店合规要求，仅使用声明的会话与扩展消息权限。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, ui.toolbar, ui.workspace, device.list:read, krp.ext:send.\nThis plugin runs inside the KuKu least-privilege sandbox and can be disabled at any time in Plugin Center.",
+            "zh-CN": "声明权限：storage.local, ui.settings, ui.toolbar, ui.workspace, device.list:read, krp.ext:send。\n本插件运行在 KuKu 最小权限沙箱中，随时可在插件中心关闭。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with PTY terminal launcher and shell preferences.",
+              "zh-CN": "官方插件首个正式版本，提供 PTY 终端启动器与 Shell 偏好设置。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.touch-keymap": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Overlay customizable virtual touch buttons, joysticks, and swipe pads on mobile screens for game and desktop shortcuts.",
+        "zh-CN": "在移动端画面叠加可自定义虚拟按键、摇杆与划动盘，用于游戏与桌面快捷操作。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable Touch Keymap Overlay in Plugin Center.\n2. Start a remote session and toggle the keymap button on the stage toolbar.\n3. Load a built-in preset or edit control positions and import/export share codes.",
+            "zh-CN": "1. 在插件中心启用触控虚拟键位插件。\n2. 进入会话后点击工具栏键位按钮。\n3. 可加载内置预设、拖拽编辑键位或导入导出分享码。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Supports offline kuku-keymap://v1 share codes with ref-counted modifier key arbitration.",
+            "zh-CN": "支持离线 kuku-keymap://v1 分享码与修饰键引用计数仲裁。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, ui.toolbar, session.input:inject, krp.ext:send.\nThis plugin runs inside the KuKu least-privilege sandbox and can be disabled at any time in Plugin Center.",
+            "zh-CN": "声明权限：storage.local, ui.settings, ui.toolbar, session.input:inject, krp.ext:send。\n本插件运行在 KuKu 最小权限沙箱中，随时可在插件中心关闭。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with stage overlay, toolbar toggle, and preset editor.",
+              "zh-CN": "官方插件首个正式版本，提供画面浮层、工具栏开关与预设编辑器。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.unattended-host": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Keep desktop hosts awake during remote access, manage unattended service startup, and configure idle auto-lock behavior.",
+        "zh-CN": "管理被控端防休眠保活、无人值守开机自启与空闲自动锁屏策略。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable Unattended & Keep-Awake on your desktop host.\n2. Open Settings to configure sleep prevention and idle lock thresholds.\n3. Save to apply immediately to the host agent.",
+            "zh-CN": "1. 在桌面端启用无人值守与保活插件。\n2. 在设置中调整防休眠与空闲锁屏阈值。\n3. 保存后立即下发至本机被控服务。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Pre-login privileged system daemons keep plugins hard-disabled for security isolation.",
+            "zh-CN": "登录前系统级特权服务中插件会被强制硬禁用，确保系统安全隔离。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings.\nThis plugin runs inside the KuKu least-privilege sandbox and can be disabled at any time in Plugin Center.",
+            "zh-CN": "声明权限：storage.local, ui.settings。\n本插件运行在 KuKu 最小权限沙箱中，随时可在插件中心关闭。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with unattended keep-awake settings UI.",
+              "zh-CN": "官方插件首个正式版本，提供无人值守保活与锁屏设置界面。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.virtual-display": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Create virtual monitors or attach wireless extended displays so headless hosts can render crisp desktop resolutions.",
+        "zh-CN": "为无头主机或扩展场景创建虚拟显示器或连接无线副屏，输出清晰桌面分辨率。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable Virtual Display & Wireless Screen in Plugin Center.\n2. Click Virtual Display on a connected host card.\n3. Select desired resolution and refresh rate to add or remove a virtual screen.",
+            "zh-CN": "1. 在插件中心启用虚拟显示器与无线副屏插件。\n2. 在已连接主机卡片点击虚拟显示器。\n3. 选择分辨率与刷新率即可增删虚拟屏幕。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Virtual monitor creation depends on host OS driver availability (e.g., Windows IDD or macOS virtual display).",
+            "zh-CN": "虚拟显示器能力依赖被控端系统驱动（如 Windows IDD 或 macOS 虚拟显示接口）。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, device.list:read, krp.ext:send.\nThis plugin runs inside the KuKu least-privilege sandbox and can be disabled at any time in Plugin Center.",
+            "zh-CN": "声明权限：storage.local, ui.settings, device.list:read, krp.ext:send。\n本插件运行在 KuKu 最小权限沙箱中，随时可在插件中心关闭。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with resolution presets and wireless screen toggle.",
+              "zh-CN": "官方插件首个正式版本，提供分辨率预设与无线副屏控制界面。"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "kuku.vm-kukuvm": {
+    "i18n": {
+      "default_locale": "en",
+      "locales_dir": "locales",
+      "supported_locales": [
+        "en",
+        "zh-CN"
+      ]
+    },
+    "guide": {
+      "summary": {
+        "en": "Discover, inspect, and launch KuKuVM Android virtual machines and compatible emulators directly inside the device list.",
+        "zh-CN": "在设备列表中发现、查看并快速管理 KuKuVM Android 虚拟机及其他兼容模拟器实例。"
+      },
+      "sections": [
+        {
+          "id": "quick-start",
+          "title": {
+            "en": "Quick Start",
+            "zh-CN": "快速开始"
+          },
+          "body": {
+            "en": "1. Enable KuKuVM & Emulator Support in Plugin Center.\n2. Local and remote emulator groups will appear automatically in your device list.\n3. Use the device action menu to start, stop, or connect to individual VM instances.",
+            "zh-CN": "1. 在插件中心启用 KuKuVM 与模拟器支持插件。\n2. 设备列表中将自动展示虚拟机分组。\n3. 可通过设备操作菜单启停或直连单个实例。"
+          }
+        },
+        {
+          "id": "usage-tips",
+          "title": {
+            "en": "Usage & Configuration",
+            "zh-CN": "使用与配置"
+          },
+          "body": {
+            "en": "Uses the extensible emulator provider registry so additional emulator integrations can be added cleanly.",
+            "zh-CN": "基于可扩展模拟器 Provider 注册表构建，便于后续接入更多模拟器。"
+          }
+        },
+        {
+          "id": "permissions",
+          "title": {
+            "en": "Permissions & Security",
+            "zh-CN": "权限与安全"
+          },
+          "body": {
+            "en": "Declared permissions: storage.local, ui.settings, device.list:read, krp.ext:send.\nThis plugin runs inside the KuKu least-privilege sandbox and can be disabled at any time in Plugin Center.",
+            "zh-CN": "声明权限：storage.local, ui.settings, device.list:read, krp.ext:send。\n本插件运行在 KuKu 最小权限沙箱中，随时可在插件中心关闭。"
+          }
+        }
+      ]
+    },
+    "changelog": [
+      {
+        "version": "1.0.0",
+        "date": "2026-12-24",
+        "changes": [
+          {
+            "type": "feat",
+            "text": {
+              "en": "Initial official plugin release with emulator provider integration UI.",
+              "zh-CN": "官方插件首个正式版本，提供模拟器 Provider 集成管理界面。"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -44,6 +44,7 @@ import {
   type PersistedWallItem,
 } from "../utils/screenWallEngine";
 import { DeviceGroupManagerModal } from "./DeviceGroupManagerModal";
+import { BatchHostOtaModal } from "./BatchHostOtaModal";
 import {
   partitionOnlineOffline,
   sortDevicesByPriority,
@@ -73,6 +74,12 @@ import {
   type WorkbenchPlatformKind,
 } from "./BentoDeviceWorkbench";
 import { hasActiveDevicePowerWebhook } from "../utils/devicePowerWebhook";
+import { usePluginEnabled, usePluginsSnapshot } from "../plugins/pluginRegistry";
+import {
+  isEmulatorHostEnabled,
+  isKnownEmulatorHost,
+  useEmulatorSupportEnabled,
+} from "../plugins/emulatorProviders";
 import { isNodeWolConfigured } from "../utils/wolVisibility";
 import { localizeRemoteError } from "../utils/errorLocalizer";
 import type { DeviceRouteModeOverride } from "../utils/deviceRouteOverride";
@@ -114,9 +121,12 @@ export interface DesktopSplitHomeProps {
     | "apps"
     | "transfer"
     | "settings"
+    | "plugins"
     | "terminal"
     | "assist";
-  onChangeSection: (sec: "devices" | "wall" | "stage" | "transfer" | "terminal") => void;
+  onChangeSection: (
+    sec: "devices" | "wall" | "stage" | "apps" | "transfer" | "terminal" | "plugins"
+  ) => void;
   transferSubView?: ReactNode;
   cloudEnabled?: boolean;
   account: AccountSessionView | null;
@@ -225,6 +235,8 @@ export interface DesktopSplitHomeProps {
   ) => void;
   portMappingActiveCountByDevice?: Record<string, number>;
   portMappingTotalActiveCount?: number;
+  onOpenFolderMapping?: (deviceId?: string) => void;
+  folderMappingRuleCountByDevice?: Record<string, number>;
   sshFallbackByDevice?: Record<string, DeviceSshFallbackSummary>;
   onOpenSshFallbackConfig?: (device: {
     deviceId: string;
@@ -369,6 +381,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     onOpenPortMapping,
     portMappingActiveCountByDevice,
     portMappingTotalActiveCount = 0,
+    onOpenFolderMapping,
+    folderMappingRuleCountByDevice,
     sshFallbackByDevice,
     onOpenSshFallbackConfig,
     onOpenSshFallbackTerminal,
@@ -384,6 +398,10 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     onResetMacosTcc,
     onRelaunchApp,
   } = props;
+  const powerControlEnabled = usePluginEnabled("kuku.power-control");
+  const terminalEnabled = usePluginEnabled("kuku.terminal");
+  const pluginSnap = usePluginsSnapshot();
+  const emulatorSupportEnabled = useEmulatorSupportEnabled();
 
   const [paneMode, setPaneMode] = useState<"device" | "manager" | "assist" | "toolbox">("device");
   const [mgrRemarkModal, setMgrRemarkModal] = useState<{
@@ -405,6 +423,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const [selectedItemKey, setSelectedItemKey] = useState<string | null>(null);
   const [collapsedSec, setCollapsedSec] = useState<Record<string, boolean>>({});
   const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const [batchOtaOpen, setBatchOtaOpen] = useState(false);
   const {
     groups: customGroups,
     createGroup,
@@ -547,6 +566,25 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
 
     for (const h of liveHosts) {
       const vmHost = isVmEntry(h.targets);
+      if (
+        isKnownEmulatorHost({
+          targets: h.targets,
+          osPlatform: h.host_platform,
+          nodeKind: h.targets[0]?.capabilities.node_kind,
+          hostName: h.host_name,
+        }) &&
+        !isEmulatorHostEnabled(
+          {
+            targets: h.targets,
+            osPlatform: h.host_platform,
+            nodeKind: h.targets[0]?.capabilities.node_kind,
+            hostName: h.host_name,
+          },
+          pluginSnap
+        )
+      ) {
+        continue;
+      }
       if (vmHost) {
         for (const tg of h.targets) {
           const devId = `${h.host_id}:${tg.id}`;
@@ -650,6 +688,25 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             }
           : n;
       const vmHost = isVmEntry(effectiveNode.targets, effectiveNode.node_kind);
+      if (
+        isKnownEmulatorHost({
+          targets: effectiveNode.targets,
+          osPlatform: effectiveNode.os_platform,
+          nodeKind: effectiveNode.node_kind,
+          hostName: effectiveNode.display_name,
+        }) &&
+        !isEmulatorHostEnabled(
+          {
+            targets: effectiveNode.targets,
+            osPlatform: effectiveNode.os_platform,
+            nodeKind: effectiveNode.node_kind,
+            hostName: effectiveNode.display_name,
+          },
+          pluginSnap
+        )
+      ) {
+        continue;
+      }
       if (vmHost && effectiveNode.targets.length > 0) {
         for (const tg of effectiveNode.targets) {
           const devId = `${effectiveNode.device_id}:${tg.id}`;
@@ -707,7 +764,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       lastSeenMs: item.kind === "cloud" ? item.lastSeenMs : undefined,
       title: item.displayTitle,
     }));
-  }, [hosts, cloudNodes, discoveredById, selfDeviceId, account?.device_id, deviceMetaMap]);
+  }, [hosts, cloudNodes, discoveredById, selfDeviceId, account?.device_id, deviceMetaMap, pluginSnap]);
 
   const filteredItems = useMemo(
     () =>
@@ -1435,7 +1492,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             </div>
 
             {/* Group 2: Virtual Devices (KuKuVM) */}
-            {vmDevices.length > 0 && (
+            {emulatorSupportEnabled && vmDevices.length > 0 && (
               <div className="kr-pro-sec">
                 <div className="kr-pro-sec-header">
                   <Button variant="ghost"
@@ -1551,7 +1608,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
           showAdd={!agentOnlyModeEnabled && activeSection === "devices" && paneMode === "device"}
           showRefresh={!agentOnlyModeEnabled && activeSection === "devices" && (paneMode === "device" || paneMode === "manager")} />
         <div className="kr-pro-split-body">
-          {(activeSection === "settings" || (!agentOnlyModeEnabled && activeSection === "wall")) && transferSubView ? transferSubView :
+          {(activeSection === "settings" || activeSection === "plugins" || (!agentOnlyModeEnabled && activeSection === "wall")) && transferSubView ? transferSubView :
         <main className="kr-pro-content kr-scroll">
           {(() => {
             const macScreenGranted = Boolean(
@@ -1871,6 +1928,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               }}
               onOpenAddModal={onOpenAddModal}
               onOpenGroupModal={() => setGroupModalOpen(true)}
+              onOpenBatchOta={() => setBatchOtaOpen(true)}
               onToggleFavorite={onToggleDeviceFavorite}
               onSetRemark={(deviceId, currentRemark, rawTitle) =>
                 setMgrRemarkModal({ deviceId, rawTitle, draft: currentRemark })
@@ -1883,7 +1941,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 if (target) setDeleteConfirmTarget(target);
               }}
               wakingDeviceId={wakingDeviceId}
-              onWakeDevice={(item) => {
+              onWakeDevice={powerControlEnabled ? (item) => {
                 if (item.kind !== "cloud" || wakingDeviceId) return;
                 const wolReady = isNodeWolConfigured(item.node);
                 const macs = wolReady ? item.node.wol_macs ?? [] : [];
@@ -1902,7 +1960,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 })
                   .catch((e) => onShowToast(localizeRemoteError(e, t)))
                   .finally(() => setWakingDeviceId(null));
-              }}
+              } : undefined}
             />
           ) : paneMode === "toolbox" ? (
             <WorkbenchToolboxView
@@ -1923,6 +1981,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               }}
               onOpenTransfer={() => onChangeSection("transfer")}
               onOpenWall={() => onChangeSection("wall")}
+              onOpenPlugins={() => onChangeSection("plugins")}
               onOpenSecondDisplay={() => onOpenWirelessSecondDisplay?.(selectedItem?.deviceId)}
               onInstallApk={() => void handleInstallApkQuick()}
               onOpenSettings={() => onOpenSettings("security")}
@@ -2135,6 +2194,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       onOpenWirelessSecondDisplay={onOpenWirelessSecondDisplay}
                       onOpenPortMapping={onOpenPortMapping}
                       portMappingActiveCountByDevice={portMappingActiveCountByDevice}
+                      onOpenFolderMapping={onOpenFolderMapping}
+                      folderMappingRuleCountByDevice={folderMappingRuleCountByDevice}
                       onSetDeviceRemark={onSetDeviceRemark}
                       onToggleDeviceFavorite={onToggleDeviceFavorite}
                       onOpenChangelogModal={() => {
@@ -2290,7 +2351,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
 
                     {/* Horizontal Tool Bar (`NowDeviceToolBarView`) */}
                     <div className="kr-pro-device-toolbar">
-                      {(isDesktop ||
+                      {terminalEnabled && (isDesktop ||
                         (selectedItem.kind === "connected" &&
                           Boolean(selectedItem.target.capabilities.terminal))) && (() => {
                         const sshCfg = sshFallbackByDevice?.[selectedItem.deviceId];
@@ -3312,6 +3373,16 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         onRenameGroup={renameGroup}
         onDeleteGroup={deleteGroup}
         onToggleDeviceInGroup={toggleDeviceInGroup}
+      />
+      <BatchHostOtaModal
+        open={batchOtaOpen}
+        onClose={() => setBatchOtaOpen(false)}
+        t={t}
+        connectedHosts={hosts}
+        cloudNodes={cloudNodes}
+        bookmarks={bookmarks}
+        localDeviceId={selfDeviceId}
+        onShowToast={onShowToast}
       />
     </div>
   );

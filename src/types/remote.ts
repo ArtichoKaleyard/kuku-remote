@@ -324,6 +324,9 @@ export interface UiPreferencesView {
   clipboard_file_sync_enabled?: boolean;
   experimental_hybrid_gfx?: boolean;
   hybrid_gfx_max_patch_kbps?: number;
+  update_channel?: "stable" | "dev" | string;
+  update_prompt_mode?: "normal" | "quiet" | string;
+  auto_update_enabled?: boolean;
 }
 
 export type NetworkProxyMode = "system" | "custom" | "direct";

@@ -110,6 +110,7 @@ int kuku_macos_wake_display(void);
     float _desiredSpatialQuality;
     uint8_t _vtQpMin;
     uint8_t _vtQpMax;
+    BOOL _vtQualityApplied;
     uint8_t _desiredQpMin;
     uint8_t _desiredQpMax;
     int64_t _vtFrameIndex;
@@ -315,13 +316,14 @@ static void kuku_vt_apply_bitrate(VTCompressionSessionRef session, uint32_t bps)
         CFRelease(avgNum);
     }
     // Apple `kVTCompressionPropertyKey_DataRateLimits` takes `[bytes_per_window, window_seconds]`
-    // in BYTES (never bits!): tighten burst allowance on narrowband <= 3 Mbps (`1.25x`) and
-    // capped/WAN <= 25 Mbps (`1.4x`) streams so relays and user caps never choke on sudden-motion
-    // or IDR spikes, while keeping `2.8x` headroom on high-bitrate LAN links (> 25 Mbps).
-    double periodSecs = 1.0;
-    double burstMult = (clampedBps <= 3000000u) ? 1.25 : ((clampedBps <= 25000000u) ? 1.4 : 2.8);
-    int64_t rawWindowBytes = (int64_t)llround(((double)clampedBps / 8.0) * burstMult);
-    int64_t minWindowBytes = (clampedBps <= 3000000u) ? (56 * 1024) : ((clampedBps <= 25000000u) ? (128 * 1024) : (384 * 1024));
+    // in BYTES (never bits!): tighten to `1.08x / 0.5s` under strict user cap / `<= 25 Mbps`
+    // (`fb_c7e4e6ef`), and `1.15x / 0.5s` default so sudden motion or IDR spikes never blow past
+    // the requested bitrate cap.
+    BOOL strictCap = (clampedBps <= 25000000u);
+    double periodSecs = 0.5;
+    double burstMult = strictCap ? 1.08 : 1.15;
+    int64_t rawWindowBytes = (int64_t)llround(((double)clampedBps / 8.0) * burstMult * periodSecs);
+    int64_t minWindowBytes = (clampedBps <= 3000000u) ? (32 * 1024) : (96 * 1024);
     if (rawWindowBytes < minWindowBytes) rawWindowBytes = minWindowBytes;
     if (rawWindowBytes > 48000000) rawWindowBytes = 48000000;
     int32_t burstBytes = (int32_t)rawWindowBytes;
@@ -366,14 +368,20 @@ static void kuku_vt_apply_quality_and_qp_bounds(
     VTCompressionSessionRef session,
     float spatialQuality,
     uint8_t qpMin,
-    uint8_t qpMax
+    uint8_t qpMax,
+    uint32_t targetBitrateBps
 ) {
     if (!session) return;
-    float clampedQual = spatialQuality < 0.10f ? 0.10f : (spatialQuality > 1.0f ? 1.0f : spatialQuality);
-    CFNumberRef qualNum = CFNumberCreate(NULL, kCFNumberFloat32Type, &clampedQual);
-    if (qualNum) {
-        VTSessionSetProperty(session, kVTCompressionPropertyKey_Quality, qualNum);
-        CFRelease(qualNum);
+    // Under strict user cap / `<= 25 Mbps`, omit `kVTCompressionPropertyKey_Quality` because
+    // Apple Silicon VT lets `Quality = 0.96` override `AverageBitRate` / `DataRateLimits` (`fb_c7e4e6ef`).
+    BOOL strictCap = (targetBitrateBps > 0u && targetBitrateBps <= 25000000u) || qpMax >= 40u;
+    if (!strictCap) {
+        float clampedQual = spatialQuality < 0.10f ? 0.10f : (spatialQuality > 1.0f ? 1.0f : spatialQuality);
+        CFNumberRef qualNum = CFNumberCreate(NULL, kCFNumberFloat32Type, &clampedQual);
+        if (qualNum) {
+            VTSessionSetProperty(session, kVTCompressionPropertyKey_Quality, qualNum);
+            CFRelease(qualNum);
+        }
     }
     static CFStringRef sMinQpKey = NULL;
     static CFStringRef sMaxQpKey = NULL;
@@ -396,6 +404,9 @@ static void kuku_vt_apply_quality_and_qp_bounds(
     });
     uint8_t effMin = qpMin < 1u ? 1u : (qpMin > 51u ? 51u : qpMin);
     uint8_t effMax = qpMax < effMin ? effMin : (qpMax > 51u ? 51u : qpMax);
+    if (strictCap && effMax < 44u) {
+        effMax = 44u;
+    }
     if (sMinQpKey) {
         int32_t minVal = (int32_t)effMin;
         CFNumberRef minNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &minVal);
@@ -905,6 +916,7 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
         _desiredSpatialQuality = 0.91f;
         _vtQpMin = 14;
         _vtQpMax = 28;
+        _vtQualityApplied = NO;
         _desiredQpMin = 14;
         _desiredQpMax = 28;
         _vtFrameIndex = 0;
@@ -1113,7 +1125,14 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
     uint8_t wantQpMin = _desiredQpMin;
     uint8_t wantQpMax = _desiredQpMax;
 
-    if (_vtSession && _vtWidth == evenW && _vtHeight == evenH && _vtIsHevc == preferHevc) {
+    BOOL wantStrictCap = (bps > 0u && bps <= 25000000u) || wantQpMax >= 40u;
+    uint8_t effWantMin = wantQpMin < 1u ? 1u : (wantQpMin > 51u ? 51u : wantQpMin);
+    uint8_t effWantMax = wantQpMax < effWantMin ? effWantMin : (wantQpMax > 51u ? 51u : wantQpMax);
+    if (wantStrictCap && effWantMax < 44u) {
+        effWantMax = 44u;
+    }
+    if (_vtSession && _vtWidth == evenW && _vtHeight == evenH && _vtIsHevc == preferHevc
+        && !(_vtQualityApplied && wantStrictCap)) {
         int64_t diff = (int64_t)bps - (int64_t)_vtBitrateBps;
         if (diff < 0) diff = -diff;
         if (diff >= 24000) {
@@ -1121,12 +1140,15 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
             kuku_vt_apply_bitrate(_vtSession, bps);
         }
         if (fabsf(wantQual - _vtSpatialQuality) >= 0.03f
-            || abs((int)wantQpMax - (int)_vtQpMax) >= 2
-            || abs((int)wantQpMin - (int)_vtQpMin) >= 2) {
+            || abs((int)effWantMax - (int)_vtQpMax) >= 2
+            || abs((int)effWantMin - (int)_vtQpMin) >= 2) {
             _vtSpatialQuality = wantQual;
-            _vtQpMin = wantQpMin;
-            _vtQpMax = wantQpMax;
-            kuku_vt_apply_quality_and_qp_bounds(_vtSession, wantQual, wantQpMin, wantQpMax);
+            _vtQpMin = effWantMin;
+            _vtQpMax = effWantMax;
+            if (!wantStrictCap) {
+                _vtQualityApplied = YES;
+            }
+            kuku_vt_apply_quality_and_qp_bounds(_vtSession, wantQual, effWantMin, effWantMax, bps);
         }
         if (fps != _vtFps) {
             _vtFps = fps;
@@ -1276,7 +1298,7 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
         VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, gopNum);
         CFRelease(gopNum);
     }
-    kuku_vt_apply_quality_and_qp_bounds(session, wantQual, wantQpMin, wantQpMax);
+    kuku_vt_apply_quality_and_qp_bounds(session, wantQual, wantQpMin, wantQpMax, bps);
     kuku_vt_apply_bitrate(session, bps);
 
     if (VTCompressionSessionPrepareToEncodeFrames(session) != noErr) {
@@ -1319,9 +1341,10 @@ static void kuku_maybe_refresh_excluded_windows_for_cap(KukuMacCaptureOutput *ca
     _vtHeight = evenH;
     _vtFps = fps;
     _vtBitrateBps = bps;
-    _vtSpatialQuality = _desiredSpatialQuality;
-    _vtQpMin = _desiredQpMin;
-    _vtQpMax = _desiredQpMax;
+    _vtSpatialQuality = wantQual;
+    _vtQpMin = effWantMin;
+    _vtQpMax = effWantMax;
+    _vtQualityApplied = !wantStrictCap;
     _vtIsHevc = actualHevc;
     _vtFrameIndex = 0;
     return YES;
@@ -4791,6 +4814,46 @@ void kuku_macos_capture_set_h264_bitrate(uint32_t bitrate_bps) {
             os_unfair_lock_lock(&cap->_lock);
             cap->_desiredBitrateBps = bitrate_bps;
             os_unfair_lock_unlock(&cap->_lock);
+
+            VTCompressionSessionRef liveSession = NULL;
+            float wantQual = 0.91f;
+            uint8_t wantQpMin = 14u;
+            uint8_t wantQpMax = 28u;
+            BOOL applyQp = NO;
+            os_unfair_lock_lock(&cap->_vtLock);
+            if (!cap->_invalidated && cap->_vtSession != NULL) {
+                BOOL crossedDown = (cap->_vtBitrateBps > 25000000u && bitrate_bps <= 25000000u);
+                BOOL crossedUp = (cap->_vtBitrateBps <= 25000000u && bitrate_bps > 25000000u);
+                cap->_vtBitrateBps = bitrate_bps;
+                wantQual = cap->_desiredSpatialQuality;
+                wantQpMin = cap->_desiredQpMin;
+                wantQpMax = cap->_desiredQpMax;
+                BOOL strictCap = (bitrate_bps > 0u && bitrate_bps <= 25000000u) || wantQpMax >= 40u;
+                applyQp = crossedDown || crossedUp || strictCap;
+                if (applyQp) {
+                    uint8_t effMin = wantQpMin < 1u ? 1u : (wantQpMin > 51u ? 51u : wantQpMin);
+                    uint8_t effMax = wantQpMax < effMin ? effMin : (wantQpMax > 51u ? 51u : wantQpMax);
+                    if (strictCap && effMax < 44u) {
+                        effMax = 44u;
+                    }
+                    cap->_vtQpMin = effMin;
+                    cap->_vtQpMax = effMax;
+                    if (!strictCap) {
+                        cap->_vtQualityApplied = YES;
+                    }
+                }
+                liveSession = (VTCompressionSessionRef)CFRetain(cap->_vtSession);
+            }
+            os_unfair_lock_unlock(&cap->_vtLock);
+            if (liveSession) {
+                if (applyQp) {
+                    kuku_vt_apply_quality_and_qp_bounds(
+                        liveSession, wantQual, wantQpMin, wantQpMax, bitrate_bps
+                    );
+                }
+                kuku_vt_apply_bitrate(liveSession, bitrate_bps);
+                CFRelease(liveSession);
+            }
         }
     }
 }
@@ -4809,23 +4872,32 @@ void kuku_macos_capture_set_quality_bounds(float ratio, uint8_t qp_min, uint8_t 
 
         for (KukuMacCaptureOutput *cap in allCaps) {
             VTCompressionSessionRef liveSession = NULL;
+            uint32_t liveBps = 0u;
             os_unfair_lock_lock(&cap->_vtLock);
             cap->_desiredSpatialQuality = spatialQuality;
             cap->_desiredQpMin = effMin;
             cap->_desiredQpMax = effMax;
             if (!cap->_invalidated && cap->_vtSession != NULL) {
+                liveBps = cap->_vtBitrateBps > 0u ? cap->_vtBitrateBps : cap->_desiredBitrateBps;
+                BOOL strictCap = (liveBps > 0u && liveBps <= 25000000u) || effMax >= 40u;
+                uint8_t appliedMax = (strictCap && effMax < 44u) ? 44u : effMax;
                 if (fabsf(spatialQuality - cap->_vtSpatialQuality) >= 0.03f
-                    || abs((int)effMax - (int)cap->_vtQpMax) >= 2
+                    || abs((int)appliedMax - (int)cap->_vtQpMax) >= 2
                     || abs((int)effMin - (int)cap->_vtQpMin) >= 2) {
                     cap->_vtSpatialQuality = spatialQuality;
                     cap->_vtQpMin = effMin;
-                    cap->_vtQpMax = effMax;
+                    cap->_vtQpMax = appliedMax;
+                    if (!strictCap) {
+                        cap->_vtQualityApplied = YES;
+                    }
                     liveSession = (VTCompressionSessionRef)CFRetain(cap->_vtSession);
                 }
             }
             os_unfair_lock_unlock(&cap->_vtLock);
             if (liveSession) {
-                kuku_vt_apply_quality_and_qp_bounds(liveSession, spatialQuality, effMin, effMax);
+                kuku_vt_apply_quality_and_qp_bounds(
+                    liveSession, spatialQuality, effMin, effMax, liveBps
+                );
                 CFRelease(liveSession);
             }
         }
@@ -10774,6 +10846,11 @@ static void kuku_mac_ensure_borderless_fs_observers_on_main(void) {
 
     void (^resync)(NSNotification *) = ^(__unused NSNotification *note) {
         kuku_mac_sync_borderless_fs_presentation_on_main();
+        NSWindow *kw = [NSApp keyWindow];
+        if (kw && gMacBorderlessFsStates &&
+            gMacBorderlessFsStates[@((unsigned long long)(uintptr_t)(__bridge void *)kw)] != nil) {
+            [kw setAcceptsMouseMovedEvents:YES];
+        }
     };
     [nc addObserverForName:NSWindowDidBecomeKeyNotification object:nil queue:mq usingBlock:resync];
     [nc addObserverForName:NSWindowDidResignKeyNotification object:nil queue:mq usingBlock:resync];
@@ -10816,6 +10893,43 @@ static void kuku_mac_ensure_borderless_fs_observers_on_main(void) {
     }];
 }
 
+static void kuku_mac_refresh_tracking_areas_recursive(NSView *view) {
+    if (!view) return;
+    [view updateTrackingAreas];
+    for (NSView *sub in [view subviews]) {
+        kuku_mac_refresh_tracking_areas_recursive(sub);
+    }
+}
+
+static void kuku_mac_restore_window_mouse_tracking_on_main(
+    NSWindow *win,
+    NSResponder *savedFirstResponder
+) {
+    if (!win) return;
+    [win setIgnoresMouseEvents:NO];
+    [win setAcceptsMouseMovedEvents:YES];
+    [win makeKeyAndOrderFront:nil];
+    if (savedFirstResponder &&
+        [savedFirstResponder isKindOfClass:[NSView class]] &&
+        [(NSView *)savedFirstResponder window] == win) {
+        [win makeFirstResponder:savedFirstResponder];
+    } else {
+        NSResponder *cur = [win firstResponder];
+        NSView *cv = [win contentView];
+        if ((cur == nil || cur == win) && cv != nil) {
+            [win makeFirstResponder:cv];
+        }
+    }
+    NSView *cv = [win contentView];
+    if (cv) {
+        [cv setNeedsLayout:YES];
+        [cv layoutSubtreeIfNeeded];
+        kuku_mac_refresh_tracking_areas_recursive(cv);
+        [win invalidateCursorRectsForView:cv];
+    }
+    [win resetCursorRects];
+}
+
 int kuku_macos_set_borderless_fullscreen(uintptr_t ns_window_ptr, int enabled) {
     if (ns_window_ptr == 0) return 0;
     __block int result = 0;
@@ -10836,6 +10950,7 @@ int kuku_macos_set_borderless_fullscreen(uintptr_t ns_window_ptr, int enabled) {
                         return;
                     }
                     if (([win styleMask] & NSWindowStyleMaskFullScreen) != 0) {
+                        [win setAcceptsMouseMovedEvents:YES];
                         result = 1;
                         return;
                     }
@@ -10844,6 +10959,7 @@ int kuku_macos_set_borderless_fullscreen(uintptr_t ns_window_ptr, int enabled) {
                         if (scr) {
                             [win setFrame:[scr frame] display:YES];
                         }
+                        [win setAcceptsMouseMovedEvents:YES];
                         kuku_mac_sync_borderless_fs_presentation_on_main();
                         result = 1;
                         return;
@@ -10865,15 +10981,30 @@ int kuku_macos_set_borderless_fullscreen(uintptr_t ns_window_ptr, int enabled) {
 
                     NSResponder *fr = [win firstResponder];
                     [win setStyleMask:NSWindowStyleMaskBorderless];
+                    [win setAcceptsMouseMovedEvents:YES];
                     [win setHasShadow:NO];
                     [win setMovable:NO];
                     if (scr) {
                         [win setFrame:[scr frame] display:YES];
                     }
-                    [win makeKeyAndOrderFront:nil];
-                    if (fr && [fr isKindOfClass:[NSView class]] && [(NSView *)fr window] == win) {
-                        [win makeFirstResponder:fr];
-                    }
+                    kuku_mac_restore_window_mouse_tracking_on_main(win, fr);
+                    dispatch_after(
+                        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_MSEC)),
+                        dispatch_get_main_queue(),
+                        ^{
+                            @autoreleasepool {
+                                NSWindow *live = kuku_mac_find_live_window_on_main(ns_window_ptr);
+                                if (!live) return;
+                                [live setAcceptsMouseMovedEvents:YES];
+                                NSView *lcv = [live contentView];
+                                if (lcv) {
+                                    kuku_mac_refresh_tracking_areas_recursive(lcv);
+                                    [live invalidateCursorRectsForView:lcv];
+                                }
+                                [live resetCursorRects];
+                            }
+                        }
+                    );
                     atomic_store_explicit(&gMacAppIsActive, [NSApp isActive] ? 1 : 0, memory_order_release);
                     atomic_store_explicit(&gMacKeyWindowPtr, ns_window_ptr, memory_order_release);
                     kuku_mac_sync_borderless_fs_presentation_on_main();
@@ -10887,6 +11018,7 @@ int kuku_macos_set_borderless_fullscreen(uintptr_t ns_window_ptr, int enabled) {
                     if (st && win && (([win styleMask] & NSWindowStyleMaskFullScreen) == 0)) {
                         NSResponder *fr = [win firstResponder];
                         [win setStyleMask:st.styleMask];
+                        [win setAcceptsMouseMovedEvents:YES];
                         [win setTitlebarAppearsTransparent:st.titlebarAppearsTransparent];
                         [win setTitleVisibility:st.titleVisibility];
                         [win setHasShadow:st.hasShadow];
@@ -10894,11 +11026,27 @@ int kuku_macos_set_borderless_fullscreen(uintptr_t ns_window_ptr, int enabled) {
                         [win setLevel:st.level];
                         [win setCollectionBehavior:st.collectionBehavior];
                         [win setFrame:st.frame display:YES];
-                        [win makeKeyAndOrderFront:nil];
-                        if (fr && [fr isKindOfClass:[NSView class]] && [(NSView *)fr window] == win) {
-                            [win makeFirstResponder:fr];
-                        }
+                        kuku_mac_restore_window_mouse_tracking_on_main(win, fr);
+                        dispatch_after(
+                            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_MSEC)),
+                            dispatch_get_main_queue(),
+                            ^{
+                                @autoreleasepool {
+                                    NSWindow *live = kuku_mac_find_live_window_on_main(ns_window_ptr);
+                                    if (!live) return;
+                                    [live setAcceptsMouseMovedEvents:YES];
+                                    NSView *lcv = [live contentView];
+                                    if (lcv) {
+                                        kuku_mac_refresh_tracking_areas_recursive(lcv);
+                                        [live invalidateCursorRectsForView:lcv];
+                                    }
+                                    [live resetCursorRects];
+                                }
+                            }
+                        );
                         atomic_store_explicit(&gMacKeyWindowPtr, ns_window_ptr, memory_order_release);
+                    } else if (win) {
+                        [win setAcceptsMouseMovedEvents:YES];
                     }
                     result = 0;
                 }
