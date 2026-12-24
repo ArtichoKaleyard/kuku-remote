@@ -140,7 +140,11 @@ pub const UDP_PROBE_WIRE_LEN: usize = 1008;
 const WIRE_HDR_LEN: usize = 20; // [b'K', b'U', kind, dir, session_id(8B LE), pkt_seq(8B LE)]
 const TAG_LEN: usize = 16;
 const UDP_PROBE_PLAIN_LEN: usize = UDP_PROBE_WIRE_LEN - WIRE_HDR_LEN - TAG_LEN;
-const MAX_VIDEO_FRAGS_PER_FRAME: u16 = 1200; // caps reassembly at ~1.15 MiB so large 2K/4K IDRs never fall back to TCP control
+/// Legacy per-frame fragment ceiling understood by `<= v0.1.9.038` receivers (`~1.15 MiB` at `960B`).
+pub const LEGACY_MAX_VIDEO_FRAGS_PER_FRAME: u16 = 1200;
+/// Raised receiver/opted-in sender ceiling (`~2.68 MiB` at `960B`) so 4K@120fps IDRs (`1.75+ MiB`)
+/// stay on `KRP-UDP` instead of falling back to TCP control (`#96`).
+pub const MAX_VIDEO_FRAGS_PER_FRAME: u16 = 2800;
 
 const DIR_CLIENT_TO_HOST: u8 = 0;
 const DIR_HOST_TO_CLIENT: u8 = 1;
@@ -798,11 +802,28 @@ pub fn fragment_and_seal_video_frame_with_fec(
     encoded_frame: &[u8],
     fec_group_size: u8,
 ) -> Option<Vec<Vec<u8>>> {
+    fragment_and_seal_video_frame_with_fec_capped(
+        cipher,
+        frame_seq,
+        encoded_frame,
+        fec_group_size,
+        MAX_VIDEO_FRAGS_PER_FRAME,
+    )
+}
+
+pub fn fragment_and_seal_video_frame_with_fec_capped(
+    cipher: &KrpUdpCipher,
+    frame_seq: u32,
+    encoded_frame: &[u8],
+    fec_group_size: u8,
+    max_frags: u16,
+) -> Option<Vec<Vec<u8>>> {
     if encoded_frame.is_empty() {
         return None;
     }
+    let effective_cap = max_frags.clamp(1, MAX_VIDEO_FRAGS_PER_FRAME) as usize;
     let total_chunks = encoded_frame.len().div_ceil(MAX_UDP_VIDEO_CHUNK);
-    if total_chunks == 0 || total_chunks > MAX_VIDEO_FRAGS_PER_FRAME as usize {
+    if total_chunks == 0 || total_chunks > effective_cap {
         return None;
     }
     let frag_total = total_chunks as u16;
@@ -1452,7 +1473,7 @@ impl UdpVideoReassembler {
         };
         let mut nack_requests = Vec::new();
         if !entry.try_apply_parity(&rec) {
-            if entry.parities.len() < 128 {
+            if entry.parities.len() < 384 {
                 entry.parities.push(rec);
             }
             // Parity arrived at end of block `[group_start .. group_end]` and >= 2 chunks are still
@@ -1506,12 +1527,24 @@ impl UdpRtxSentCache {
         self.cap_bytes_per_sec = cap;
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn record_sent_frame(&mut self, frame_seq: u32, encoded_frame: Arc<[u8]>, now: Instant) {
+        self.record_sent_frame_capped(frame_seq, encoded_frame, MAX_VIDEO_FRAGS_PER_FRAME, now);
+    }
+
+    fn record_sent_frame_capped(
+        &mut self,
+        frame_seq: u32,
+        encoded_frame: Arc<[u8]>,
+        max_frags: u16,
+        now: Instant,
+    ) {
         if encoded_frame.is_empty() {
             return;
         }
+        let effective_cap = max_frags.clamp(1, MAX_VIDEO_FRAGS_PER_FRAME) as usize;
         let total_chunks = encoded_frame.len().div_ceil(MAX_UDP_VIDEO_CHUNK);
-        if total_chunks == 0 || total_chunks > MAX_VIDEO_FRAGS_PER_FRAME as usize {
+        if total_chunks == 0 || total_chunks > effective_cap {
             return;
         }
         if self.ring.len() >= RTX_FRAME_RING_CAP {
@@ -1656,6 +1689,7 @@ struct HostUdpSessionSlot {
     rtx_cache: Mutex<UdpRtxSentCache>,
     target_bps: std::sync::atomic::AtomicU32,
     srtt_ms: std::sync::atomic::AtomicU32,
+    peer_max_video_frags: std::sync::atomic::AtomicU16,
     warned_frag_cap: std::sync::atomic::AtomicBool,
 }
 
@@ -1971,6 +2005,20 @@ impl HostUdpSessionHandle {
         self.slot.srtt_ms.store(srtt_ms, Ordering::Relaxed);
     }
 
+    /// Configures the peer's maximum accepted UDP video fragment count, clamped strictly to
+    /// `LEGACY_MAX_VIDEO_FRAGS_PER_FRAME..=MAX_VIDEO_FRAGS_PER_FRAME` so older `<= v0.1.9.038`
+    /// receivers never receive unreassemblable `> 1200`-frag 4K IDRs (`#96`).
+    pub fn set_peer_max_video_frags(&self, cap: u16) {
+        let clamped = cap.clamp(LEGACY_MAX_VIDEO_FRAGS_PER_FRAME, MAX_VIDEO_FRAGS_PER_FRAME);
+        self.slot
+            .peer_max_video_frags
+            .store(clamped, Ordering::Relaxed);
+    }
+
+    pub fn peer_max_video_frags(&self) -> u16 {
+        self.slot.peer_max_video_frags.load(Ordering::Relaxed)
+    }
+
     pub async fn try_send_video_frame(&self, frame_seq: u32, encoded: &[u8]) -> bool {
         self.try_send_video_frame_with_fec(frame_seq, encoded, 0).await
     }
@@ -2016,7 +2064,7 @@ impl HostUdpSessionHandle {
         let cur_bps_for_fec = self.slot.target_bps.load(Ordering::Relaxed);
         let narrowband_link = !is_lan_peer && cur_bps_for_fec > 0 && cur_bps_for_fec <= 6_000_000;
         let srtt_ms = self.slot.srtt_ms.load(Ordering::Relaxed);
-        let clean_low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 25 && fec_group_size == 0;
+        let clean_low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && fec_group_size == 0;
         // Proactively attach Parity FEC on WAN (>= 6 Mbps) and lossy/higher-RTT LAN multi-chunk
         // frames, while disabling speculative +25% parity bloat on narrowband <= 6 Mbps links
         // so 3M–5M relays/policers are never flooded (`docs/33` §4).
@@ -2048,9 +2096,15 @@ impl HostUdpSessionHandle {
             fec_group_size
         };
 
+        let peer_max_frags = self.slot.peer_max_video_frags.load(Ordering::Relaxed);
         let shared_encoded: Arc<[u8]> = Arc::from(encoded);
         if let Ok(mut rtx) = self.slot.rtx_cache.lock() {
-            rtx.record_sent_frame(frame_seq, Arc::clone(&shared_encoded), Instant::now());
+            rtx.record_sent_frame_capped(
+                frame_seq,
+                Arc::clone(&shared_encoded),
+                peer_max_frags,
+                Instant::now(),
+            );
         }
         // Offload multi-block parity XOR + AEAD sealing onto the dedicated blocking worker pool
         // so large keyframes never stall the async network I/O thread.
@@ -2058,34 +2112,36 @@ impl HostUdpSessionHandle {
             let cipher_clone = Arc::clone(&self.slot.cipher);
             let payload_owned = Arc::clone(&shared_encoded);
             tokio::task::spawn_blocking(move || {
-                fragment_and_seal_video_frame_with_fec(
+                fragment_and_seal_video_frame_with_fec_capped(
                     &cipher_clone,
                     frame_seq,
                     &payload_owned,
                     effective_fec,
+                    peer_max_frags,
                 )
             })
             .await
             .ok()
             .flatten()
         } else {
-            fragment_and_seal_video_frame_with_fec(
+            fragment_and_seal_video_frame_with_fec_capped(
                 &self.slot.cipher,
                 frame_seq,
                 &shared_encoded,
                 effective_fec,
+                peer_max_frags,
             )
         };
         let Some(dgrams) = dgrams_opt else {
             let total_chunks = encoded.len().div_ceil(MAX_UDP_VIDEO_CHUNK);
-            if total_chunks > MAX_VIDEO_FRAGS_PER_FRAME as usize
+            if total_chunks > peer_max_frags as usize
                 && !self.slot.warned_frag_cap.swap(true, Ordering::Relaxed)
             {
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Warn,
                     "net.udp",
                     &format!(
-                        "UDP frame ({} B, {total_chunks} frags) exceeds MAX_VIDEO_FRAGS_PER_FRAME={MAX_VIDEO_FRAGS_PER_FRAME}; falling back to TCP",
+                        "UDP frame ({} B, {total_chunks} frags) exceeds peer MAX_VIDEO_FRAGS_PER_FRAME={peer_max_frags}; falling back to TCP",
                         encoded.len()
                     ),
                 );
@@ -2096,12 +2152,12 @@ impl HostUdpSessionHandle {
         let burst_wire_bytes: usize = dgrams.iter().map(Vec::len).sum();
         let actual_sndbuf = self.mux.actual_udp_sndbuf;
         let exceeds_sndbuf_half = burst_wire_bytes > (actual_sndbuf / 2).max(64 * 1024);
-        let low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 30 && !exceeds_sndbuf_half;
+        let low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && !exceeds_sndbuf_half;
         let cur_bps_for_burst = self.slot.target_bps.load(Ordering::Relaxed);
         let lan_loss_active = is_lan_peer && fec_group_size > 0;
         let fast_burst_cap = if lan_loss_active {
             8
-        } else if is_lan_peer && srtt_ms > 0 && srtt_ms < 15 && !exceeds_sndbuf_half {
+        } else if is_lan_peer && srtt_ms > 0 && srtt_ms < 6 && !exceeds_sndbuf_half {
             32
         } else if low_rtt_lan {
             16
@@ -2142,7 +2198,7 @@ impl HostUdpSessionHandle {
             );
             let pace_stride = if lan_loss_active {
                 8
-            } else if is_lan_peer && srtt_ms > 0 && srtt_ms < 15 && exceeds_sndbuf_half {
+            } else if is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && exceeds_sndbuf_half {
                 32
             } else if !is_lan_peer {
                 6
@@ -2234,8 +2290,8 @@ fn compute_udp_pacing_params_for_sndbuf_with_loss(
     }
     let sndbuf_half = (actual_udp_sndbuf / 2).max(64 * 1024);
     let exceeds_sndbuf_half = burst_wire_bytes > sndbuf_half;
-    let low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 30 && !exceeds_sndbuf_half;
-    let lan_sndbuf_fast = is_lan_peer && srtt_ms > 0 && srtt_ms < 15 && exceeds_sndbuf_half;
+    let low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && !exceeds_sndbuf_half;
+    let lan_sndbuf_fast = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && exceeds_sndbuf_half;
     let pace_bps = if lan_sndbuf_fast {
         if srtt_ms < 10 {
             400_000_000u64
@@ -2258,8 +2314,20 @@ fn compute_udp_pacing_params_for_sndbuf_with_loss(
         16u64
     };
     let burst_bits: u64 = stride * (UDP_PROBE_WIRE_LEN as u64) * 8;
-    let max_pace_us = if !is_lan_peer { 8_000 } else { 900 };
-    let pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(200, max_pace_us);
+    let max_pace_us = if !is_lan_peer {
+        8_000
+    } else if lan_sndbuf_fast {
+        1_200
+    } else {
+        900
+    };
+    let raw_pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(200, max_pace_us);
+    // Avoid skipping the first `>= 1ms` sleep when a burst already exceeds half of `SO_SNDBUF`.
+    let pace_us = if lan_sndbuf_fast {
+        raw_pace_us.max(1_000)
+    } else {
+        raw_pace_us
+    };
     let max_pace_budget = if low_rtt_lan {
         Duration::from_millis(5)
     } else if lan_sndbuf_fast {
@@ -3520,6 +3588,7 @@ impl HostUdpMux {
             rtx_cache: Mutex::new(UdpRtxSentCache::new(now)),
             target_bps: std::sync::atomic::AtomicU32::new(12_000_000),
             srtt_ms: std::sync::atomic::AtomicU32::new(0),
+            peer_max_video_frags: std::sync::atomic::AtomicU16::new(LEGACY_MAX_VIDEO_FRAGS_PER_FRAME),
             warned_frag_cap: std::sync::atomic::AtomicBool::new(false),
         });
         if let Ok(mut map) = self.sessions.lock() {
@@ -4673,9 +4742,15 @@ mod tests {
 
     #[test]
     fn lan_pacing_fast_path_tolerates_decode_rtt_and_keeps_confirmed_probe_compact() {
-        // LAN with 22ms OP_VIDEO_ACK RTT (including WebCodecs decode delay) must stay in 5ms fast path
+        // Routed-campus LAN with 22ms RTT must engage smooth pacing (>=25ms budget) instead of 5ms bursts.
         let (_, budget_22ms) = compute_udp_pacing_params(true, 22, 24_000_000, 150);
-        assert_eq!(budget_22ms, Duration::from_millis(5));
+        assert!(
+            budget_22ms >= Duration::from_millis(25),
+            "22ms routed LAN must not use 5ms burst budget, got {budget_22ms:?}"
+        );
+        // True <10ms local LAN stays in the 5ms fast path.
+        let (_, budget_8ms) = compute_udp_pacing_params(true, 8, 24_000_000, 150);
+        assert_eq!(budget_8ms, Duration::from_millis(5));
 
         // Initial unconfirmed PMTU probe keeps full UDP_PROBE_PLAIN_LEN echo; confirmed keepalive is 16B
         let mut probe_unconfirmed = vec![0u8; UDP_PROBE_PLAIN_LEN];
@@ -4777,5 +4852,48 @@ mod tests {
             212_992,
         );
         assert_eq!((pace_legacy, budget_legacy), (pace_clean, budget_clean));
+    }
+
+    #[test]
+    fn large_4k_idr_udp_frag_cap_respects_peer_compat() {
+        let (key, _, _) = generate_udp_session_key();
+        let cipher = KrpUdpCipher::new(&key).unwrap();
+        // ~1.75 MiB 4K@120fps IDR -> 1,910 fragments at 960B/chunk
+        let big_idr = vec![0xABu8; 1_833_600];
+        let total_frags = big_idr.len().div_ceil(MAX_UDP_VIDEO_CHUNK);
+        assert_eq!(total_frags, 1910);
+        // Legacy peer cap (1200) refuses oversized frame so older clients fall back cleanly to TCP.
+        assert!(fragment_and_seal_video_frame_with_fec_capped(
+            &cipher,
+            7,
+            &big_idr,
+            0,
+            LEGACY_MAX_VIDEO_FRAGS_PER_FRAME,
+        )
+        .is_none());
+        // Opted-in receiver (2800) fragments and reassembles cleanly with zero data loss.
+        let dgrams = fragment_and_seal_video_frame_with_fec_capped(
+            &cipher,
+            7,
+            &big_idr,
+            0,
+            MAX_VIDEO_FRAGS_PER_FRAME,
+        )
+        .expect("4K IDR must fit within MAX_VIDEO_FRAGS_PER_FRAME=2800");
+        assert_eq!(dgrams.len(), total_frags);
+
+        let rx_cipher = KrpUdpCipher::new(&key).unwrap();
+        let mut rx = UdpVideoReassembler::default();
+        let now = Instant::now();
+        let mut completed = None;
+        for d in &dgrams {
+            let (kind, plain) = rx_cipher.open_datagram(DIR_HOST_TO_CLIENT, d).unwrap();
+            assert_eq!(kind, UDP_PKT_VIDEO_FRAG);
+            let out = rx.push_data_fragment(&plain, false, now);
+            if out.completed_frame.is_some() {
+                completed = out.completed_frame;
+            }
+        }
+        assert_eq!(completed.as_deref(), Some(big_idr.as_slice()));
     }
 }

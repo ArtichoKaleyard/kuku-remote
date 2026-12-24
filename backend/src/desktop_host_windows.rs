@@ -503,6 +503,10 @@ unsafe extern "system" {
     fn MonitorFromWindow(hwnd: *mut c_void, dw_flags: u32) -> *mut c_void;
     fn MonitorFromPoint(pt: POINT, dw_flags: u32) -> *mut c_void;
     fn GetClipCursor(lp_rect: *mut RECT) -> i32;
+    fn ClipCursor(lp_rect: *const RECT) -> i32;
+    fn SetCursorPos(x: i32, y: i32) -> i32;
+    fn GetKeyboardLayout(id_thread: u32) -> *mut c_void;
+    fn VkKeyScanExW(ch: u16, dwhkl: *mut c_void) -> i16;
     fn GetAncestor(hwnd: *mut c_void, ga_flags: u32) -> *mut c_void;
     fn GetCursorPos(lp_point: *mut POINT) -> i32;
     fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
@@ -2011,6 +2015,7 @@ fn draw_cursor_onto_rgba(
 // ========================================================================
 enum DxgiCaptureOutcome {
     Frame(u32, u32, Vec<u8>),
+    GpuFrame(u32, u32, kuku_remote::win_enc::SharedD3d11BgraTexture),
     Unchanged,
     FallbackGdi,
 }
@@ -2063,6 +2068,7 @@ struct WinDxgiDuplicator {
     device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
     output: windows::Win32::Graphics::Dxgi::IDXGIOutput,
     factory: windows::Win32::Graphics::Dxgi::IDXGIFactory1,
+    uses_shared_device: bool,
     staging_w: u32,
     staging_h: u32,
     staging_fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
@@ -2320,7 +2326,9 @@ impl Drop for WinDxgiDuplicator {
         self.staging = None;
         self.staging_mirror_rgba.clear();
         unsafe {
-            self.context.ClearState();
+            if !self.uses_shared_device {
+                self.context.ClearState();
+            }
             self.context.Flush();
         }
     }
@@ -2446,21 +2454,39 @@ impl WinDxgiDuplicator {
 
             let try_dup_with = |opt_adapter: Option<&IDXGIAdapter>,
                                 driver_type: D3D_DRIVER_TYPE|
-             -> Option<(ID3D11Device, ID3D11DeviceContext, IDXGIOutputDuplication)> {
+             -> Option<(ID3D11Device, ID3D11DeviceContext, IDXGIOutputDuplication, bool)> {
                 let mut device_opt: Option<ID3D11Device> = None;
                 let mut context_opt: Option<ID3D11DeviceContext> = None;
-                D3D11CreateDevice(
-                    opt_adapter,
-                    driver_type,
-                    HMODULE::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    None,
-                    D3D11_SDK_VERSION,
-                    Some(&mut device_opt),
-                    None,
-                    Some(&mut context_opt),
-                )
-                .ok()?;
+                let mut uses_shared_device = false;
+                if driver_type == D3D_DRIVER_TYPE_UNKNOWN
+                    && let Some(ad) = opt_adapter
+                    && let Ok(ad_desc) = ad.GetDesc()
+                {
+                    let luid = ((ad_desc.AdapterLuid.HighPart as u32 as u64) << 32)
+                        | u64::from(ad_desc.AdapterLuid.LowPart);
+                    if let Ok((sdev, sctx)) =
+                        kuku_remote::win_enc::acquire_shared_d3d11_device_for_luid(luid)
+                    {
+                        device_opt = Some(sdev);
+                        context_opt = Some(sctx);
+                        uses_shared_device = true;
+                    }
+                }
+                if device_opt.is_none() || context_opt.is_none() {
+                    uses_shared_device = false;
+                    D3D11CreateDevice(
+                        opt_adapter,
+                        driver_type,
+                        HMODULE::default(),
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        None,
+                        D3D11_SDK_VERSION,
+                        Some(&mut device_opt),
+                        None,
+                        Some(&mut context_opt),
+                    )
+                    .ok()?;
+                }
                 let device = device_opt?;
                 let context = context_opt?;
                 let dup_formats = if hdr_params.is_hdr {
@@ -2483,7 +2509,7 @@ impl WinDxgiDuplicator {
                     .ok()
                     .and_then(|out5| out5.DuplicateOutput1(&device, 0, &dup_formats).ok())
                     .or_else(|| output1.DuplicateOutput(&device).ok())?;
-                Some((device, context, duplication))
+                Some((device, context, duplication, uses_shared_device))
             };
 
             let mut active_adapter_name = ad_desc_opt
@@ -2552,7 +2578,7 @@ impl WinDxgiDuplicator {
                     dup_triple = try_dup_with(Some(&adapter_base), D3D_DRIVER_TYPE_UNKNOWN);
                 }
             }
-            let (device, context, duplication) = dup_triple?;
+            let (device, context, duplication, uses_shared_device) = dup_triple?;
             let dupl_desc = duplication.GetDesc();
             let rotation = if dupl_desc.Rotation.0 != 0 {
                 dupl_desc.Rotation.0
@@ -2572,6 +2598,7 @@ impl WinDxgiDuplicator {
                 output_rotation,
                 adapter_name: active_adapter_name,
                 factory,
+                uses_shared_device,
                 output,
                 device,
                 context,
@@ -2713,12 +2740,15 @@ impl WinDxgiDuplicator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn capture_rgba(
         &mut self,
         monitor: &DesktopMonitorInfo,
         want_cursor: bool,
         wait_ms: u32,
         force_seed: bool,
+        gpu_direct_dev_ptr: usize,
+        need_cpu_rgba: bool,
         last_logged_tier: &mut u8,
     ) -> (DxgiCaptureOutcome, DxgiLossReason, u16) {
         use windows::core::Interface;
@@ -2959,6 +2989,74 @@ impl WinDxgiDuplicator {
                     return (DxgiCaptureOutcome::FallbackGdi, DxgiLossReason::None, 0);
                 }
                 return (DxgiCaptureOutcome::Unchanged, DxgiLossReason::None, 0);
+            }
+
+            let needs_sw_cursor_draw = want_cursor && cursor_showing && !cursor_baked_in_tex;
+            let allow_gpu_only = !need_cpu_rgba
+                && gpu_direct_dev_ptr != 0
+                && self.device.as_raw() as usize == gpu_direct_dev_ptr
+                && !self.hdr_params.is_hdr
+                && self.rotation <= 1
+                && !needs_sw_cursor_draw;
+            if allow_gpu_only
+                && let Some(res) = res_opt.as_ref()
+                && let Ok(src_tex) = res.cast::<ID3D11Texture2D>()
+            {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                src_tex.GetDesc(&mut desc);
+                if desc.Width >= 16
+                    && desc.Height >= 16
+                    && desc.Format
+                        == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM
+                    && let Ok(shared_tex) =
+                        kuku_remote::win_enc::SharedD3d11BgraTexture::acquire_or_create(
+                            &self.device,
+                            desc.Width,
+                            desc.Height,
+                        )
+                {
+                    let gpu_move_delta = if frame_info.TotalMetadataBufferSize > 0
+                        && frame_info.TotalMetadataBufferSize <= 32_768
+                        && (!cursor_baked_in_tex || frame_info.LastMouseUpdateTime == 0)
+                        && !cursor_mode_toggled
+                    {
+                        try_compute_dxgi_dirty_box(
+                            &self.duplication,
+                            &mut self.meta_scratch,
+                            frame_info.TotalMetadataBufferSize,
+                            desc.Width,
+                            desc.Height,
+                        )
+                        .1
+                    } else {
+                        None
+                    };
+                    self.last_gpu_move_delta = gpu_move_delta;
+                    self.context.CopyResource(shared_tex.texture(), &src_tex);
+                    self.context.Flush();
+                    self.staging_w = desc.Width;
+                    self.staging_h = desc.Height;
+                    self.last_fmt_raw = desc.Format.0;
+                    self.emitted_initial = true;
+                    drop(src_tex);
+                    drop(res_opt);
+                    drop(release_frame_guard);
+                    log_win_capture_tier_once(
+                        last_logged_tier,
+                        1,
+                        &format!(
+                            "windows vblank capture active tier=DXGI-GPU-ZeroCopy monitor={} adapter=\"{}\" src={}x{} fmt={}",
+                            monitor.id, self.adapter_name, desc.Width, desc.Height, desc.Format.0
+                        ),
+                    );
+                    let tenths =
+                        (t_readback.elapsed().as_micros() / 100).min(u16::MAX as u128) as u16;
+                    return (
+                        DxgiCaptureOutcome::GpuFrame(desc.Width, desc.Height, shared_tex),
+                        DxgiLossReason::None,
+                        tenths,
+                    );
+                }
             }
 
             let staged_info = (|| -> Option<(
@@ -3221,6 +3319,7 @@ struct WinWgcCapturer {
     d3d_winrt_dev: windows::Graphics::DirectX::Direct3D11::IDirect3DDevice,
     context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
     device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
+    uses_shared_device: bool,
     frame_arrived_token: i64,
     pool_w: i32,
     pool_h: i32,
@@ -3254,7 +3353,9 @@ impl Drop for WinWgcCapturer {
         let _ = self.d3d_winrt_dev.Close();
         self.staging = None;
         unsafe {
-            self.context.ClearState();
+            if !self.uses_shared_device {
+                self.context.ClearState();
+            }
             self.context.Flush();
         }
     }
@@ -3292,18 +3393,30 @@ impl WinWgcCapturer {
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
             let mut device_opt: Option<ID3D11Device> = None;
             let mut context_opt: Option<ID3D11DeviceContext> = None;
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device_opt),
-                None,
-                Some(&mut context_opt),
-            )
-            .ok()?;
+            let mut uses_shared_device = false;
+            if let Some(nv_luid) = kuku_remote::win_enc::preferred_nvenc_adapter_luid()
+                && let Ok((sdev, sctx)) =
+                    kuku_remote::win_enc::acquire_shared_d3d11_device_for_luid(nv_luid)
+            {
+                device_opt = Some(sdev);
+                context_opt = Some(sctx);
+                uses_shared_device = true;
+            }
+            if device_opt.is_none() || context_opt.is_none() {
+                uses_shared_device = false;
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device_opt),
+                    None,
+                    Some(&mut context_opt),
+                )
+                .ok()?;
+            }
             let device = device_opt?;
             let context = context_opt?;
             let dxgi_dev: IDXGIDevice = device.cast().ok()?;
@@ -3392,6 +3505,7 @@ impl WinWgcCapturer {
                 origin_y: monitor.origin_y,
                 device,
                 context,
+                uses_shared_device,
                 d3d_winrt_dev,
                 frame_pool,
                 session,
@@ -3427,7 +3541,13 @@ impl WinWgcCapturer {
             && self.origin_y == monitor.origin_y
     }
 
-    fn capture_rgba(&mut self, want_cursor: bool, last_logged_tier: &mut u8) -> WgcCaptureResult {
+    fn capture_rgba(
+        &mut self,
+        want_cursor: bool,
+        gpu_direct_dev_ptr: usize,
+        need_cpu_rgba: bool,
+        last_logged_tier: &mut u8,
+    ) -> WgcCaptureResult {
         use windows::core::Interface;
         use windows::Graphics::DirectX::DirectXPixelFormat;
         use windows::Win32::Graphics::Direct3D11::{
@@ -3563,8 +3683,12 @@ impl WinWgcCapturer {
                 return WgcCaptureResult::SuspectedStall;
             }
             if self.has_hash {
-                LAST_CAPTURE_EMBEDDED_CURSOR
-                    .store(!want_cursor && !self.cursor_capture_supported, Ordering::Release);
+                LAST_CAPTURE_EMBEDDED_CURSOR.store(
+                    want_cursor
+                        || !self.cursor_capture_supported
+                        || self.pending_cursor_hide_since_ms != 0,
+                    Ordering::Release,
+                );
                 return WgcCaptureResult::Outcome(DxgiCaptureOutcome::Unchanged);
             }
             return WgcCaptureResult::Outcome(DxgiCaptureOutcome::FallbackGdi);
@@ -3599,6 +3723,63 @@ impl WinWgcCapturer {
             }
             self.pool_w = csz.Width;
             self.pool_h = csz.Height;
+        }
+        let allow_gpu_only = !need_cpu_rgba
+            && gpu_direct_dev_ptr != 0
+            && self.device.as_raw() as usize == gpu_direct_dev_ptr
+            && !self.hdr_params.is_hdr
+            && !self.pool_is_fp16;
+        if allow_gpu_only {
+            let gpu_out = unsafe {
+                if let Ok(surface) = frame.Surface() {
+                    let res = (|| -> Option<(u32, u32, kuku_remote::win_enc::SharedD3d11BgraTexture)> {
+                        let access: IDirect3DDxgiInterfaceAccess = surface.cast().ok()?;
+                        let src_tex: ID3D11Texture2D = access.GetInterface().ok()?;
+                        let mut desc = D3D11_TEXTURE2D_DESC::default();
+                        src_tex.GetDesc(&mut desc);
+                        if desc.Width < 16
+                            || desc.Height < 16
+                            || desc.Format
+                                != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM
+                        {
+                            return None;
+                        }
+                        let shared_tex =
+                            kuku_remote::win_enc::SharedD3d11BgraTexture::acquire_or_create(
+                                &self.device,
+                                desc.Width,
+                                desc.Height,
+                            )
+                            .ok()?;
+                        self.context.CopyResource(shared_tex.texture(), &src_tex);
+                        self.context.Flush();
+                        Some((desc.Width, desc.Height, shared_tex))
+                    })();
+                    let _ = surface.Close();
+                    res
+                } else {
+                    None
+                }
+            };
+            if let Some((gw, gh, shared_tex)) = gpu_out {
+                let _ = frame.Close();
+                LAST_CAPTURE_EMBEDDED_CURSOR.store(
+                    want_cursor || !self.cursor_capture_supported || self.emitted_frames <= 2,
+                    Ordering::Release,
+                );
+                self.has_hash = true;
+                log_win_capture_tier_once(
+                    last_logged_tier,
+                    2,
+                    &format!(
+                        "windows capture active tier=WGC-GPU-ZeroCopy monitor={} src_pool={}x{} out={gw}x{gh} cursor_api={}",
+                        self.monitor_id, self.pool_w, self.pool_h, self.cursor_capture_supported
+                    ),
+                );
+                return WgcCaptureResult::Outcome(DxgiCaptureOutcome::GpuFrame(
+                    gw, gh, shared_tex,
+                ));
+            }
         }
         let outcome = unsafe {
             if let Ok(surface) = frame.Surface() {
@@ -3670,8 +3851,10 @@ impl WinWgcCapturer {
         let _ = frame.Close();
         match outcome {
             Some((out_w, out_h, rgba)) => {
-                LAST_CAPTURE_EMBEDDED_CURSOR
-                    .store(!want_cursor && !self.cursor_capture_supported, Ordering::Release);
+                LAST_CAPTURE_EMBEDDED_CURSOR.store(
+                    want_cursor || !self.cursor_capture_supported || self.emitted_frames <= 2,
+                    Ordering::Release,
+                );
                 let hash = super::fast_hash_frame_u64(&rgba);
                 if self.has_hash && self.last_hash == hash {
                     return_pooled_rgba_vec(rgba);
@@ -5114,6 +5297,23 @@ fn apply_mode_to_windows_display_device(
                     if applied == 0 {
                         return true;
                     }
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "win.vdd",
+                        &format!(
+                            "ChangeDisplaySettingsExW commit failed rc={applied} mode={target_w}x{target_h}@{} orient={orient_opt:?}",
+                            candidate_hz.unwrap_or(0)
+                        ),
+                    );
+                } else if staged == -2 /* DISP_CHANGE_BADMODE */ {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "win.vdd",
+                        &format!(
+                            "ChangeDisplaySettingsExW rejected mode={target_w}x{target_h}@{} orient={orient_opt:?} rc={staged}",
+                            candidate_hz.unwrap_or(0)
+                        ),
+                    );
                 }
             }
         }
@@ -5258,6 +5458,7 @@ fn try_adopt_attached_virtual_windows_output(
 ) -> Option<String> {
     const SDC_TOPOLOGY_EXTEND: u32 = 0x0000_0004;
     const SDC_APPLY: u32 = 0x0000_0080;
+    const SDC_ALLOW_CHANGES: u32 = 0x0000_0400;
 
     let mut adapters = enumerate_win_display_adapters_state();
     let attached_total = adapters.iter().filter(|(_, att, _)| *att).count();
@@ -5281,13 +5482,32 @@ fn try_adopt_attached_virtual_windows_output(
                 >= 2;
         if live_mons.len() < attached_total || overlapping_origins {
             unsafe {
-                let _ = SetDisplayConfig(
+                let mut rc = SetDisplayConfig(
                     0,
                     ptr::null(),
                     0,
                     ptr::null(),
-                    SDC_APPLY | SDC_TOPOLOGY_EXTEND,
+                    SDC_APPLY | SDC_TOPOLOGY_EXTEND | SDC_ALLOW_CHANGES,
                 );
+                if rc != 0 {
+                    rc = SetDisplayConfig(
+                        0,
+                        ptr::null(),
+                        0,
+                        ptr::null(),
+                        SDC_APPLY | SDC_TOPOLOGY_EXTEND,
+                    );
+                }
+                if rc != 0 {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "win.vdd",
+                        &format!(
+                            "SetDisplayConfig(EXTEND) failed rc={rc} live_mons={} attached_total={attached_total}",
+                            live_mons.len()
+                        ),
+                    );
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(120));
             adapters = enumerate_win_display_adapters_state();
@@ -6097,16 +6317,25 @@ fn create_virtual_display_internal(
         provisioned_mtt = true;
     } else {
         if crate::win_vdd::is_mtt_vdd_wudf_registered() {
-            let _ = crate::win_vdd::ensure_windows_vdd_provisioned_and_active(
+            if let Err(err) = crate::win_vdd::ensure_windows_vdd_provisioned_and_active(
                 target_w,
                 target_h,
                 target_hz,
                 desired_mtt_count,
-            );
+            ) {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "win.vdd",
+                    &format!("ensure_windows_vdd_provisioned_and_active failed: {err}"),
+                );
+            } else {
+                provisioned_mtt = true;
+            }
             invalidate_windows_vdd_cache();
-            provisioned_mtt = true;
         }
-        let _ = run_windows_idd_toggle(true);
+        if !provisioned_mtt {
+            let _ = run_windows_idd_toggle(true);
+        }
     }
 
     for pass in 0..2u8 {
@@ -6139,17 +6368,42 @@ fn create_virtual_display_internal(
                 0
             };
 
-            let acquired = try_attach_idle_windows_output(target_w, target_h, target_hz, pos_x, true)
-                .or_else(|| {
-                    try_adopt_attached_virtual_windows_output(
-                        target_w,
-                        target_h,
-                        target_hz,
-                        pos_x,
-                        &before_attached_virtual,
-                        &already_tracked,
-                    )
-                });
+            let mut applied_w = target_w;
+            let mut applied_h = target_h;
+            let mut acquired =
+                try_attach_idle_windows_output(target_w, target_h, target_hz, pos_x, true).or_else(
+                    || {
+                        try_adopt_attached_virtual_windows_output(
+                            target_w,
+                            target_h,
+                            target_hz,
+                            pos_x,
+                            &before_attached_virtual,
+                            &already_tracked,
+                        )
+                    },
+                );
+            if acquired.is_none()
+                && attempt >= 4
+                && (target_w != 1920 || target_h != 1080)
+            {
+                acquired = try_attach_idle_windows_output(1920, 1080, 60, pos_x, true).or_else(
+                    || {
+                        try_adopt_attached_virtual_windows_output(
+                            1920,
+                            1080,
+                            60,
+                            pos_x,
+                            &before_attached_virtual,
+                            &already_tracked,
+                        )
+                    },
+                );
+                if acquired.is_some() {
+                    applied_w = 1920;
+                    applied_h = 1080;
+                }
+            }
 
             if let Some(dev_name) = acquired {
                 let set = WIN_ATTACHED_VIRTUAL_OUTPUTS
@@ -6169,7 +6423,7 @@ fn create_virtual_display_internal(
                 } else if hi_dpi {
                     for retry in 0..4u8 {
                         if apply_windows_monitor_hidpi_scale(
-                            &dev_name, target_w, target_h, true, false,
+                            &dev_name, applied_w, applied_h, true, false,
                         )
                         .is_ok()
                         {
@@ -10546,7 +10800,7 @@ impl UacBoundCaptureState {
                     6
                 };
                 let (outcome, loss, _) =
-                    dup.capture_rgba(&mon, want_cursor, wait_ms, false, &mut self.last_logged_tier);
+                    dup.capture_rgba(&mon, want_cursor, wait_ms, false, 0, true, &mut self.last_logged_tier);
                 if loss != DxgiLossReason::None {
                     self.dxgi = None;
                     self.dxgi_emitted_any = false;
@@ -10569,7 +10823,7 @@ impl UacBoundCaptureState {
                                 return UacHelperCaptureOutcome::Unchanged;
                             }
                         }
-                        DxgiCaptureOutcome::FallbackGdi => {}
+                        DxgiCaptureOutcome::GpuFrame(..) | DxgiCaptureOutcome::FallbackGdi => {}
                     }
                 }
             }
@@ -11386,7 +11640,75 @@ struct WinCapturedFrame {
     width: u32,
     height: u32,
     seq: u32,
-    rgba: std::sync::Arc<Vec<u8>>,
+    rgba: Option<std::sync::Arc<Vec<u8>>>,
+    gpu_tex: Option<kuku_remote::win_enc::SharedD3d11BgraTexture>,
+}
+
+fn recycle_captured_frame(frame: WinCapturedFrame) {
+    if let Some(arc) = frame.rgba {
+        recycle_rgba_arc(arc);
+    }
+    // Dropping `frame.gpu_tex` automatically returns the `ID3D11Texture2D` to the 3-slot pool.
+}
+
+fn materialize_gpu_frame_rgba(
+    gpu_tex: &kuku_remote::win_enc::SharedD3d11BgraTexture,
+) -> Option<std::sync::Arc<Vec<u8>>> {
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC,
+        D3D11_USAGE_STAGING, ID3D11Texture2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    let tex = gpu_tex.texture();
+    let w = gpu_tex.width();
+    let h = gpu_tex.height();
+    if w < 16 || h < 16 {
+        return None;
+    }
+    unsafe {
+        let dev = tex.GetDevice().ok()?;
+        let ctx = dev.GetImmediateContext().ok()?;
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging_opt: Option<ID3D11Texture2D> = None;
+        dev.CreateTexture2D(&staging_desc, None, Some(&mut staging_opt))
+            .ok()?;
+        let staging = staging_opt?;
+        ctx.CopyResource(&staging, tex);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .ok()?;
+        let _map_guard = D3d11StagingMapGuard {
+            context: &ctx,
+            texture: &staging,
+            subresource: 0,
+        };
+        let raw_max_h = WIN_TARGET_MAX_HEIGHT.load(Ordering::Relaxed);
+        let max_h = compute_win_capture_max_h(w, h, raw_max_h);
+        let (_, _, rgba) = read_d3d11_mapped_to_rgba(
+            mapped.pData as *const u8,
+            mapped.RowPitch as usize,
+            w,
+            h,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            max_h,
+            WinHdrTonemapParams::sdr_default(),
+        )?;
+        Some(std::sync::Arc::new(rgba))
+    }
 }
 
 struct WinMonitorVblankSlot {
@@ -11397,6 +11719,8 @@ struct WinMonitorVblankSlot {
     last_gpu_move_hint: std::sync::atomic::AtomicU64,
     last_capture_tenths_ms: std::sync::atomic::AtomicU16,
     last_poll_ms: std::sync::atomic::AtomicU64,
+    last_cpu_rgba_poll_ms: std::sync::atomic::AtomicU64,
+    gpu_direct_dev_ptr: std::sync::atomic::AtomicUsize,
     wake_pair: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     worker_started: std::sync::atomic::AtomicBool,
 }
@@ -11451,6 +11775,12 @@ enum WinStepResult {
         width: u32,
         height: u32,
         rgba: Vec<u8>,
+        capture_tenths_ms: u16,
+    },
+    GpuFrame {
+        width: u32,
+        height: u32,
+        gpu_tex: kuku_remote::win_enc::SharedD3d11BgraTexture,
         capture_tenths_ms: u16,
     },
     TopologyChanged,
@@ -11510,6 +11840,7 @@ impl WinThreadLocalCaptureEngine {
             })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_dxgi(
         &mut self,
         monitor: &DesktopMonitorInfo,
@@ -11517,6 +11848,8 @@ impl WinThreadLocalCaptureEngine {
         want_cursor: bool,
         wait_ms: u32,
         force_seed: bool,
+        gpu_direct_dev_ptr: usize,
+        need_cpu_rgba: bool,
     ) -> (DxgiCaptureOutcome, DxgiLossReason, u16, bool) {
         if !allow_cross_adapter_idd
             && (monitor.is_virtual
@@ -11580,11 +11913,21 @@ impl WinThreadLocalCaptureEngine {
             want_cursor,
             wait_ms,
             force_seed,
+            gpu_direct_dev_ptr,
+            need_cpu_rgba,
             &mut self.last_logged_tier,
         );
         match loss {
             DxgiLossReason::None => {
-                if let DxgiCaptureOutcome::Frame(fw, fh, _) = outcome {
+                if matches!(
+                    outcome,
+                    DxgiCaptureOutcome::Frame(..) | DxgiCaptureOutcome::GpuFrame(..)
+                ) {
+                    let (fw, fh) = match &outcome {
+                        DxgiCaptureOutcome::Frame(w, h, _)
+                        | DxgiCaptureOutcome::GpuFrame(w, h, _) => (*w, *h),
+                        _ => (0, 0),
+                    };
                     self.dxgi.last_frame_ms = win_monotonic_ms();
                     self.dxgi.silent_stall_streak = 0;
                     if self.dxgi.loss_streak > 0
@@ -11690,6 +12033,8 @@ impl WinThreadLocalCaptureEngine {
         monitor: &DesktopMonitorInfo,
         want_cursor: bool,
         wake_pair: &std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        gpu_direct_dev_ptr: usize,
+        need_cpu_rgba: bool,
     ) -> DxgiCaptureOutcome {
         if self.is_wgc_stalled_for(&monitor.id) {
             return DxgiCaptureOutcome::FallbackGdi;
@@ -11719,7 +12064,12 @@ impl WinThreadLocalCaptureEngine {
                 return DxgiCaptureOutcome::FallbackGdi;
             };
             sync_host_guard_for_hw_capture();
-            cap.capture_rgba(want_cursor, &mut self.last_logged_tier)
+            cap.capture_rgba(
+                want_cursor,
+                gpu_direct_dev_ptr,
+                need_cpu_rgba,
+                &mut self.last_logged_tier,
+            )
         };
         match wgc_res {
             WgcCaptureResult::Outcome(out) => out,
@@ -11959,6 +12309,8 @@ impl WinThreadLocalCaptureEngine {
         vblank_wait_ms: u32,
         wake_pair: &std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
         has_live_frame: bool,
+        gpu_direct_dev_ptr: usize,
+        need_cpu_rgba: bool,
     ) -> WinStepResult {
         let want_cursor = super::is_cursor_capture_enabled();
         self.last_gpu_move_delta = None;
@@ -12054,8 +12406,15 @@ impl WinThreadLocalCaptureEngine {
 
         // Tier 1: DXGI Desktop Duplication (`AcquireNextFrame(8..12ms)` kernel VBlank wait)
         let allow_cross_first = is_system_worker || self.is_wgc_stalled_for(&monitor.id);
-        let (dxgi_out, dxgi_loss, dxgi_tenths, blocked_in_dxgi) =
-            self.try_dxgi(monitor, allow_cross_first, want_cursor, vblank_wait_ms, force_seed);
+        let (dxgi_out, dxgi_loss, dxgi_tenths, blocked_in_dxgi) = self.try_dxgi(
+            monitor,
+            allow_cross_first,
+            want_cursor,
+            vblank_wait_ms,
+            force_seed,
+            gpu_direct_dev_ptr,
+            need_cpu_rgba,
+        );
         if dxgi_loss == DxgiLossReason::ModeOrTopologyChanged {
             return WinStepResult::TopologyChanged;
         }
@@ -12080,6 +12439,19 @@ impl WinThreadLocalCaptureEngine {
             return res;
         }
         match dxgi_out {
+            DxgiCaptureOutcome::GpuFrame(w, h, gpu_tex) => {
+                self.last_gpu_move_delta = self
+                    .dxgi
+                    .duplicator
+                    .as_ref()
+                    .and_then(|d| d.last_gpu_move_delta);
+                return WinStepResult::GpuFrame {
+                    width: w,
+                    height: h,
+                    gpu_tex,
+                    capture_tenths_ms: dxgi_tenths,
+                };
+            }
             DxgiCaptureOutcome::Frame(w, h, rgba) => {
                 self.last_gpu_move_delta = self
                     .dxgi
@@ -12142,6 +12514,8 @@ impl WinThreadLocalCaptureEngine {
                                     want_cursor,
                                     0,
                                     false,
+                                    0,
+                                    true,
                                     &mut self.last_logged_tier,
                                 )
                             {
@@ -12231,7 +12605,24 @@ impl WinThreadLocalCaptureEngine {
                     let mut wgc_active = false;
                     if !is_system_worker && monitor.native_id != 0 {
                         let t_wgc = std::time::Instant::now();
-                        match self.try_wgc(monitor, want_cursor, wake_pair) {
+                        match self.try_wgc(
+                            monitor,
+                            want_cursor,
+                            wake_pair,
+                            gpu_direct_dev_ptr,
+                            need_cpu_rgba,
+                        ) {
+                            DxgiCaptureOutcome::GpuFrame(w, h, gpu_tex) => {
+                                let tenths = (t_wgc.elapsed().as_micros() / 100)
+                                    .min(u16::MAX as u128)
+                                    as u16;
+                                return WinStepResult::GpuFrame {
+                                    width: w,
+                                    height: h,
+                                    gpu_tex,
+                                    capture_tenths_ms: tenths,
+                                };
+                            }
                             DxgiCaptureOutcome::Frame(w, h, rgba) => {
                                 let tenths = (t_wgc.elapsed().as_micros() / 100)
                                     .min(u16::MAX as u128)
@@ -12260,8 +12651,15 @@ impl WinThreadLocalCaptureEngine {
                         && (self.wgc.last_init_fail.is_some()
                             || self.wgc.stalled_monitor.is_some())
                     {
-                        let (c_out, c_loss, c_tenths, c_blocked) =
-                            self.try_dxgi(monitor, true, want_cursor, vblank_wait_ms, force_seed);
+                        let (c_out, c_loss, c_tenths, c_blocked) = self.try_dxgi(
+                            monitor,
+                            true,
+                            want_cursor,
+                            vblank_wait_ms,
+                            force_seed,
+                            gpu_direct_dev_ptr,
+                            need_cpu_rgba,
+                        );
                         if c_loss == DxgiLossReason::ModeOrTopologyChanged {
                             return WinStepResult::TopologyChanged;
                         }
@@ -12278,6 +12676,14 @@ impl WinThreadLocalCaptureEngine {
                             return res;
                         }
                         match c_out {
+                            DxgiCaptureOutcome::GpuFrame(w, h, gpu_tex) => {
+                                return WinStepResult::GpuFrame {
+                                    width: w,
+                                    height: h,
+                                    gpu_tex,
+                                    capture_tenths_ms: c_tenths,
+                                };
+                            }
                             DxgiCaptureOutcome::Frame(w, h, rgba) => {
                                 return WinStepResult::Frame {
                                     width: w,
@@ -12411,7 +12817,7 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
                 }
             };
             if let Some(old) = evicted {
-                recycle_rgba_arc(old.rgba);
+                recycle_captured_frame(old);
             }
             if !any_win_vblank_slot_active(win_monotonic_ms()) {
                 trim_rgba_pool_to(1);
@@ -12465,7 +12871,7 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
                 g.take()
             };
             if let Some(old) = evicted {
-                recycle_rgba_arc(old.rgba);
+                recycle_captured_frame(old);
             }
             last_emit_us = 0;
         }
@@ -12557,7 +12963,60 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
         };
 
         let t_step = std::time::Instant::now();
-        match eng.capture_step(&mon, vblank_wait_ms, &slot.wake_pair, effective_has_live) {
+        let gpu_direct_dev_ptr = slot.gpu_direct_dev_ptr.load(Ordering::Acquire);
+        let last_cpu_poll = slot.last_cpu_rgba_poll_ms.load(Ordering::Relaxed);
+        let need_cpu_rgba = gpu_direct_dev_ptr == 0
+            || (last_cpu_poll > 0 && now_ms.saturating_sub(last_cpu_poll) < 2_000);
+        match eng.capture_step(
+            &mon,
+            vblank_wait_ms,
+            &slot.wake_pair,
+            effective_has_live,
+            gpu_direct_dev_ptr,
+            need_cpu_rgba,
+        ) {
+            WinStepResult::GpuFrame {
+                width,
+                height,
+                gpu_tex,
+                capture_tenths_ms,
+            } => {
+                last_emit_us = win_monotonic_us();
+                let seq = WIN_CAPTURE_SEQ
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_add(1)
+                    .max(1);
+                let new_frame = WinCapturedFrame {
+                    width,
+                    height,
+                    seq,
+                    rgba: None,
+                    gpu_tex: Some(gpu_tex),
+                };
+                let packed_move_hint = eng
+                    .last_gpu_move_delta
+                    .map(|(dx, dy)| {
+                        ((seq as u64) << 32)
+                            | (((dx as u16) as u64) << 16)
+                            | ((dy as u16) as u64)
+                    })
+                    .unwrap_or(0);
+                let evicted = {
+                    let mut g = slot.latest.lock().unwrap_or_else(|e| e.into_inner());
+                    let old = g.replace(new_frame);
+                    slot.last_gpu_move_hint
+                        .store(packed_move_hint, Ordering::Relaxed);
+                    slot.last_capture_tenths_ms
+                        .store(capture_tenths_ms, Ordering::Relaxed);
+                    slot.latest_seq.store(seq, Ordering::Release);
+                    slot.ready_cv.notify_all();
+                    old
+                };
+                notify_win_frame_waiters();
+                if let Some(old) = evicted {
+                    recycle_captured_frame(old);
+                }
+            }
             WinStepResult::Frame {
                 width,
                 height,
@@ -12573,7 +13032,8 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
                     width,
                     height,
                     seq,
-                    rgba: std::sync::Arc::new(rgba),
+                    rgba: Some(std::sync::Arc::new(rgba)),
+                    gpu_tex: None,
                 };
                 let packed_move_hint = eng
                     .last_gpu_move_delta
@@ -12597,7 +13057,7 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
                 };
                 notify_win_frame_waiters();
                 if let Some(old) = evicted {
-                    recycle_rgba_arc(old.rgba);
+                    recycle_captured_frame(old);
                 }
             }
             WinStepResult::TopologyChanged => {
@@ -12683,7 +13143,7 @@ fn run_win_all_monitors_compositor_loop(slot: std::sync::Arc<WinMonitorVblankSlo
                 }
             };
             if let Some(old) = evicted {
-                recycle_rgba_arc(old.rgba);
+                recycle_captured_frame(old);
             }
             if !any_win_vblank_slot_active(win_monotonic_ms()) {
                 trim_rgba_pool_to(1);
@@ -12724,7 +13184,7 @@ fn run_win_all_monitors_compositor_loop(slot: std::sync::Arc<WinMonitorVblankSlo
                 g.take()
             };
             if let Some(old) = evicted {
-                recycle_rgba_arc(old.rgba);
+                recycle_captured_frame(old);
             }
             last_emit_us = 0;
         }
@@ -12812,7 +13272,8 @@ fn run_win_all_monitors_compositor_loop(slot: std::sync::Arc<WinMonitorVblankSlo
                             width,
                             height,
                             seq,
-                            rgba: std::sync::Arc::new(rgba),
+                            rgba: Some(std::sync::Arc::new(rgba)),
+                            gpu_tex: None,
                         };
                         let evicted = {
                             let mut g = slot.latest.lock().unwrap_or_else(|e| e.into_inner());
@@ -12825,7 +13286,7 @@ fn run_win_all_monitors_compositor_loop(slot: std::sync::Arc<WinMonitorVblankSlo
                         };
                         notify_win_frame_waiters();
                         if let Some(old) = evicted {
-                            recycle_rgba_arc(old.rgba);
+                            recycle_captured_frame(old);
                         }
                         continue;
                     }
@@ -12867,7 +13328,8 @@ fn run_win_all_monitors_compositor_loop(slot: std::sync::Arc<WinMonitorVblankSlo
                         width: sw,
                         height: sh,
                         seq,
-                        rgba: arc_rgba,
+                        rgba: Some(arc_rgba),
+                        gpu_tex: None,
                     };
                     let evicted = {
                         let mut g = slot.latest.lock().unwrap_or_else(|e| e.into_inner());
@@ -12879,7 +13341,7 @@ fn run_win_all_monitors_compositor_loop(slot: std::sync::Arc<WinMonitorVblankSlo
                     };
                     notify_win_frame_waiters();
                     if let Some(old) = evicted {
-                        recycle_rgba_arc(old.rgba);
+                        recycle_captured_frame(old);
                     }
                     continue;
                 }
@@ -12949,13 +13411,20 @@ fn run_win_all_monitors_compositor_loop(slot: std::sync::Arc<WinMonitorVblankSlo
                     }
                 }
             }
-            if let Some(cf) = cg.as_ref() {
+            if let Some(cf) = cg.as_mut() {
                 let prev_seq = last_child_seqs.get(&m.id).copied().unwrap_or(0);
                 if cf.seq != prev_seq {
                     last_child_seqs.insert(m.id.clone(), cf.seq);
                     any_dirty = true;
                 }
-                child_frames.push((idx, cf.width, cf.height, std::sync::Arc::clone(&cf.rgba)));
+                if cf.rgba.is_none()
+                    && let Some(ref gtex) = cf.gpu_tex
+                {
+                    cf.rgba = materialize_gpu_frame_rgba(gtex);
+                }
+                if let Some(ref rgba_arc) = cf.rgba {
+                    child_frames.push((idx, cf.width, cf.height, std::sync::Arc::clone(rgba_arc)));
+                }
             }
         }
 
@@ -12988,7 +13457,8 @@ fn run_win_all_monitors_compositor_loop(slot: std::sync::Arc<WinMonitorVblankSlo
                     width: canvas_w,
                     height: canvas_h,
                     seq,
-                    rgba: std::sync::Arc::new(out_rgba),
+                    rgba: Some(std::sync::Arc::new(out_rgba)),
+                    gpu_tex: None,
                 };
                 let evicted = {
                     let mut g = slot.latest.lock().unwrap_or_else(|e| e.into_inner());
@@ -13000,7 +13470,7 @@ fn run_win_all_monitors_compositor_loop(slot: std::sync::Arc<WinMonitorVblankSlo
                 };
                 notify_win_frame_waiters();
                 if let Some(old) = evicted {
-                    recycle_rgba_arc(old.rgba);
+                    recycle_captured_frame(old);
                 }
                 continue;
             }
@@ -13040,6 +13510,8 @@ fn get_or_spawn_win_vblank_slot(
                     last_gpu_move_hint: std::sync::atomic::AtomicU64::new(0),
                     last_capture_tenths_ms: std::sync::atomic::AtomicU16::new(0),
                     last_poll_ms: std::sync::atomic::AtomicU64::new(0),
+                    last_cpu_rgba_poll_ms: std::sync::atomic::AtomicU64::new(0),
+                    gpu_direct_dev_ptr: std::sync::atomic::AtomicUsize::new(0),
                     wake_pair: std::sync::Arc::new((
                         std::sync::Mutex::new(false),
                         std::sync::Condvar::new(),
@@ -13123,7 +13595,7 @@ pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
             g.take()
         };
         if let Some(old) = evicted {
-            recycle_rgba_arc(old.rgba);
+            recycle_captured_frame(old);
         }
     }
     let has_live_frame = slot.latest_seq.load(Ordering::Acquire) > 0
@@ -13158,8 +13630,10 @@ pub fn stop_capture() {
             slot.last_poll_ms.store(0, Ordering::Release);
             if let Ok(mut g) = slot.latest.lock() {
                 slot.latest_seq.store(0, Ordering::Release);
-                if let Some(old) = g.take() {
-                    to_recycle.push(old.rgba);
+                if let Some(old) = g.take()
+                    && let Some(arc) = old.rgba
+                {
+                    to_recycle.push(arc);
                 }
             }
             if let Ok(mut ready) = slot.wake_pair.0.lock() {
@@ -13233,8 +13707,10 @@ pub fn set_max_height(max_h: u32) {
                         .is_some_and(|f| f.width < exp_w || f.height < exp_h)
                 {
                     slot.latest_seq.store(0, Ordering::Release);
-                    if let Some(old) = g.take() {
-                        to_recycle.push(old.rgba);
+                    if let Some(old) = g.take()
+                        && let Some(arc) = old.rgba
+                    {
+                        to_recycle.push(arc);
                     }
                 }
             }
@@ -13346,6 +13822,28 @@ pub fn latest_gpu_move_hint_for(monitor_id: &str, seq: u32) -> Option<(i32, i32)
     }
 }
 
+pub fn set_gpu_direct_encode_hint(monitor_id: &str, d3d11_dev_ptr: usize, enabled: bool) {
+    if let Some(slot) = lookup_win_vblank_slot(monitor_id) {
+        let next = if enabled { d3d11_dev_ptr } else { 0 };
+        slot.gpu_direct_dev_ptr.store(next, Ordering::Release);
+    }
+}
+
+#[allow(clippy::type_complexity)]
+pub fn latest_captured_d3d11_bgra(
+    monitor: &DesktopMonitorInfo,
+    fps: u32,
+) -> Option<(u32, u32, u32, u16, kuku_remote::win_enc::SharedD3d11BgraTexture)> {
+    ensure_capture_started(monitor, fps);
+    let slot = get_or_spawn_win_vblank_slot(monitor);
+    slot.last_poll_ms
+        .store(win_monotonic_ms().max(1), Ordering::Release);
+    let guard = slot.latest.lock().ok()?;
+    let f = guard.as_ref()?;
+    let gtex = f.gpu_tex.as_ref()?;
+    Some((f.width, f.height, f.seq, 0, gtex.clone()))
+}
+
 #[allow(clippy::type_complexity)]
 pub fn latest_captured_rgba_arc(
     monitor: &DesktopMonitorInfo,
@@ -13353,8 +13851,9 @@ pub fn latest_captured_rgba_arc(
 ) -> Option<(u32, u32, u32, u16, std::sync::Arc<Vec<u8>>)> {
     ensure_capture_started(monitor, fps);
     let slot = get_or_spawn_win_vblank_slot(monitor);
-    slot.last_poll_ms
-        .store(win_monotonic_ms().max(1), Ordering::Release);
+    let now_ms = win_monotonic_ms().max(1);
+    slot.last_poll_ms.store(now_ms, Ordering::Release);
+    slot.last_cpu_rgba_poll_ms.store(now_ms, Ordering::Release);
     let mut guard = slot.latest.lock().ok()?;
     if guard.is_none() && !cfg!(test) {
         if let Ok(mut ready) = slot.wake_pair.0.lock() {
@@ -13385,8 +13884,14 @@ pub fn latest_captured_rgba_arc(
             }
         }
     }
-    let f = guard.as_ref()?;
-    Some((f.width, f.height, f.seq, 0, std::sync::Arc::clone(&f.rgba)))
+    let f = guard.as_mut()?;
+    if f.rgba.is_none()
+        && let Some(ref gtex) = f.gpu_tex
+    {
+        f.rgba = materialize_gpu_frame_rgba(gtex);
+    }
+    let arc = f.rgba.as_ref()?;
+    Some((f.width, f.height, f.seq, 0, std::sync::Arc::clone(arc)))
 }
 
 pub fn last_capture_tenths_ms_for(monitor_id: &str) -> Option<u16> {
@@ -14076,22 +14581,26 @@ fn maybe_dodge_host_guard_from_remote_pointer(sx: i32, sy: i32) {
             SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
         );
         // Touch-mode taps and long-press right-clicks arrive with zero prior hover packets, so wait
-        // briefly (<=15ms bounded) for the GUI thread to apply `SWP_ASYNCWINDOWPOS` before `SendInput`
-        // so `win32k` never hit-tests the stale `host-guard-banner` rect.
-        for _ in 0..60 {
-            let mut live_rc: RECT = zeroed();
-            if GetWindowRect(ghwnd, &mut live_rc) == 0 {
-                break;
+        // briefly (<=4ms bounded) for the GUI thread to apply `SWP_ASYNCWINDOWPOS` before `SendInput`
+        // so `win32k` never hit-tests the stale `host-guard-banner` rect. Skip the synchronous wait
+        // while a left-button drag is already active so window dragging never stalls on the input
+        // thread.
+        if !WIN_DRAG_LEFT_HELD.load(Ordering::Relaxed) {
+            for _ in 0..16 {
+                let mut live_rc: RECT = zeroed();
+                if GetWindowRect(ghwnd, &mut live_rc) == 0 {
+                    break;
+                }
+                if sx < live_rc.left.saturating_sub(4)
+                    || sx > live_rc.right.saturating_add(4)
+                    || sy < live_rc.top.saturating_sub(4)
+                    || sy > live_rc.bottom.saturating_add(4)
+                    || (live_rc.left == new_x && live_rc.top == new_y)
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(250));
             }
-            if sx < live_rc.left.saturating_sub(4)
-                || sx > live_rc.right.saturating_add(4)
-                || sy < live_rc.top.saturating_sub(4)
-                || sy > live_rc.bottom.saturating_add(4)
-                || (live_rc.left == new_x && live_rc.top == new_y)
-            {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_micros(250));
         }
         if !HOST_GUARD_DODGE_RESTORE_RUNNING.swap(true, Ordering::AcqRel) {
             std::thread::spawn(|| {
@@ -14352,6 +14861,7 @@ fn dispatch_input_inner(
                 let _ = release_all_modifiers_with_state(None);
             }
             state.last_buttons = 0;
+            WIN_DRAG_LEFT_HELD.store(false, Ordering::Release);
             state.held_modifier_mask = 0;
             handle_win_wts_disconnected_state("dispatch_input");
             return Ok(());
@@ -14361,6 +14871,7 @@ fn dispatch_input_inner(
                 let _ = release_all_modifiers_with_state(None);
             }
             state.last_buttons = 0;
+            WIN_DRAG_LEFT_HELD.store(false, Ordering::Release);
             state.held_modifier_mask = 0;
             if !crate::win_service::uac_bridge_dispatch_input(monitor, packet) {
                 static LAST_WIN_SECURE_DESK_DIAG_MS: std::sync::atomic::AtomicU64 =
@@ -14388,6 +14899,7 @@ fn dispatch_input_inner(
             reset_win_capture_caches();
             let _ = release_all_modifiers_with_state(None);
             state.last_buttons = 0;
+            WIN_DRAG_LEFT_HELD.store(false, Ordering::Release);
             state.held_modifier_mask = 0;
         }
     }
@@ -14408,44 +14920,17 @@ fn dispatch_input_inner(
                     modifiers,
                     ..
                 } => {
-                    let mod_bit: u8 = match *usb_hid_usage {
-                        0xE0 => 0x01,
-                        0xE1 => 0x02,
-                        0xE2 => 0x04,
-                        0xE3 => 0x08,
-                        0xE4 => 0x10,
-                        0xE5 => 0x20,
-                        0xE6 => 0x40,
-                        0xE7 => 0x80,
-                        _ => 0,
-                    };
-                    let mut next = if state.routed_via_uac_bridge {
+                    let prev_bridge_mods = if state.routed_via_uac_bridge {
                         state.uac_bridge_mods
                     } else {
                         state.held_modifier_mask
                     };
-                    if mod_bit != 0 {
-                        if *pressed {
-                            next |= mod_bit;
-                        } else {
-                            next &= !mod_bit;
-                        }
-                    }
-                    // Combine caller-reported modifier bits without clearing held Right-side bits
-                    // unless both sides are released.
-                    if (*modifiers & 0x01) == 0 && (*modifiers & 0x10) == 0 && mod_bit != 0x01 && mod_bit != 0x10 && !*pressed {
-                        next &= !(0x01 | 0x10);
-                    }
-                    if (*modifiers & 0x04) == 0 && (*modifiers & 0x40) == 0 && mod_bit != 0x04 && mod_bit != 0x40 && !*pressed {
-                        next &= !(0x04 | 0x40);
-                    }
-                    if (*modifiers & 0x08) == 0 && (*modifiers & 0x80) == 0 && mod_bit != 0x08 && mod_bit != 0x80 && !*pressed {
-                        next &= !(0x08 | 0x80);
-                    }
-                    if *pressed {
-                        next |= *modifiers;
-                    }
-                    next
+                    super::compute_uac_bridge_next_mods(
+                        prev_bridge_mods,
+                        *usb_hid_usage,
+                        *pressed,
+                        *modifiers,
+                    )
                 }
                 _ => state.uac_bridge_mods,
             };
@@ -14499,6 +14984,7 @@ fn dispatch_input_inner(
                         {
                             let _ = release_all_modifiers_with_state(Some(state));
                             state.last_buttons = 0;
+                            WIN_DRAG_LEFT_HELD.store(false, Ordering::Release);
                             state.multitouch_down = false;
                         }
                         if matches!(packet, KrpInputPacket::HidKey { .. }) && carried_mods != 0 {
@@ -14565,6 +15051,8 @@ fn dispatch_input_inner(
                 crate::win_service::nudge_ensure_uac_service_async();
             } else if state.routed_via_uac_bridge {
                 state.routed_via_uac_bridge = false;
+                state.uac_bridge_buttons = 0;
+                state.uac_bridge_mods = 0;
                 let _ = crate::win_service::uac_bridge_dispatch_input(
                     monitor,
                     &KrpInputPacket::ReleaseAll,
@@ -14594,7 +15082,7 @@ fn dispatch_input_inner(
                 state.seeded_abs = true;
             }
             let mut flags = 0u32;
-            let ((dx, dy), (inject_sx, inject_sy)) = if *relative {
+            let ((dx, dy), (inject_sx, inject_sy), virt_rect_opt) = if *relative {
                 flags |= MOUSEEVENTF_MOVE;
                 let mut cur_pt = POINT { x: 0, y: 0 };
                 if !cfg!(test) {
@@ -14608,6 +15096,7 @@ fn dispatch_input_inner(
                         cur_pt.x.saturating_add(*x_or_dx),
                         cur_pt.y.saturating_add(*y_or_dy),
                     ),
+                    None,
                 )
             } else {
                 let rc = resolve_target_monitor_rect(monitor);
@@ -14628,7 +15117,16 @@ fn dispatch_input_inner(
                 let ax = (((rel_x * 65_536) + 32_768 + (vw - 1)) / vw).clamp(0, 65_535) as i32;
                 let ay = (((rel_y * 65_536) + 32_768 + (vh - 1)) / vh).clamp(0, 65_535) as i32;
                 flags |= MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-                ((ax, ay), (target_x as i32, target_y as i32))
+                (
+                    (ax, ay),
+                    (target_x as i32, target_y as i32),
+                    Some((
+                        vx as i32,
+                        vy as i32,
+                        (vx + vw) as i32,
+                        (vy + vh) as i32,
+                    )),
+                )
             };
             let moved_px = if *relative {
                 let rdx = i64::from(*x_or_dx);
@@ -14702,6 +15200,36 @@ fn dispatch_input_inner(
                 };
             }
             state.last_buttons = cur;
+            let has_btn_down = (btn_flags
+                & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_MIDDLEDOWN))
+                != 0;
+            if !cfg!(test)
+                && !*relative
+                && has_btn_down
+                && let Some(virt_rc) = virt_rect_opt
+            {
+                let mut clip_rc: RECT = unsafe { zeroed() };
+                if unsafe { GetClipCursor(&mut clip_rc) } != 0
+                    && super::should_clear_host_clip_cursor(
+                        false,
+                        true,
+                        inject_sx,
+                        inject_sy,
+                        (clip_rc.left, clip_rc.top, clip_rc.right, clip_rc.bottom),
+                        virt_rc,
+                    )
+                {
+                    unsafe {
+                        let _ = ClipCursor(ptr::null());
+                        let _ = SetCursorPos(inject_sx, inject_sy);
+                    }
+                    if let Some(det) = WIN_SMART_RELATIVE_DETECTOR.get()
+                        && let Ok(mut guard) = det.lock()
+                    {
+                        *guard = super::WinSmartRelativeCursorDetector::default();
+                    }
+                }
+            }
             let mut batch = Vec::with_capacity(5);
             if !*relative && btn_flags != 0 {
                 // Separate absolute pointer positioning from button down/up so XAML / WinUI
@@ -15332,11 +15860,16 @@ fn dispatch_input_inner(
             if text.is_empty() {
                 return Ok(());
             }
-            let (total_u16, has_ctrl_vk, chunks) = build_win_text_commit_chunks(text);
-            if chunks.is_empty() {
+            if cfg!(test) {
                 return Ok(());
             }
-            if cfg!(test) {
+            let (focus_hwnd, is_paced_wnd, is_vm_guest_wnd) = inspect_foreground_for_text_commit();
+            let (total_u16, has_ctrl_vk, chunks) = if is_vm_guest_wnd {
+                build_win_vm_text_commit_chunks(text, focus_hwnd)
+            } else {
+                build_win_text_commit_chunks(text)
+            };
+            if chunks.is_empty() {
                 return Ok(());
             }
 
@@ -15377,9 +15910,7 @@ fn dispatch_input_inner(
                 !mod_release.is_empty() && !send_inputs(&mod_release);
 
             if !local_uipi_blocked {
-                // 2. Cancel active IME composition window when emitting VK_RETURN / VK_TAB / VK_BACK
-                //    and check if the target window (`mstsc.exe`, `conhost`, `WindowsTerminal`) requires pacing.
-                let (focus_hwnd, is_paced_wnd) = inspect_foreground_for_text_commit();
+                // 2. Cancel active IME composition window when emitting VK_RETURN / VK_TAB / VK_BACK.
                 let _ime_guard = if has_ctrl_vk {
                     ScopedWinImeSuspend::try_suspend(focus_hwnd)
                 } else {
@@ -15476,6 +16007,7 @@ fn release_all_modifiers_with_state_ex(
     if cfg!(test) {
         if let Some(st) = state {
             st.last_buttons = 0;
+            WIN_DRAG_LEFT_HELD.store(false, Ordering::Release);
             st.multitouch_down = false;
             st.held_modifier_mask = 0;
             st.fn_globe_held = false;
@@ -15555,6 +16087,7 @@ fn release_all_modifiers_with_state_ex(
     let held_btns = if let Some(st) = state {
         let b = st.last_buttons;
         st.last_buttons = 0;
+        WIN_DRAG_LEFT_HELD.store(false, Ordering::Release);
         st.multitouch_down = false;
         st.held_modifier_mask = 0;
         st.fn_globe_held = false;
@@ -15808,8 +16341,132 @@ fn hwnd_class_requires_text_pacing(hwnd: *mut c_void) -> bool {
         || cls.eq_ignore_ascii_case("CASCADIA_HOSTING_WINDOW_CLASS")
 }
 
-fn inspect_foreground_for_text_commit() -> (*mut c_void, bool) {
+/// Builds `SendInput` chunks for hypervisor guest windows (e.g. VMware Workstation `MKSEmbedded` /
+/// `VMUIFrame`), translating printable ASCII via foreground-thread `GetKeyboardLayout` +
+/// `VkKeyScanExW` into real VK/scancode key events (accounting for `CapsLock` and Ctrl/AltGr
+/// chords) because VMware MKS ignores `KEYEVENTF_UNICODE` (`VK_PACKET`) events.
+fn build_win_vm_text_commit_chunks(text: &str, focus_hwnd: *mut c_void) -> (usize, bool, Vec<Vec<INPUT>>) {
+    const MAX_CHUNK_INPUTS: usize = 32;
+    let mut chunks: Vec<Vec<INPUT>> = Vec::new();
+    let mut cur_chunk: Vec<INPUT> = Vec::with_capacity(MAX_CHUNK_INPUTS);
+    let mut total_units = 0usize;
+    let mut has_ctrl_vk = false;
+    let hkl = unsafe {
+        let fg_tid = if !focus_hwnd.is_null() {
+            GetWindowThreadProcessId(focus_hwnd, ptr::null_mut())
+        } else {
+            0
+        };
+        GetKeyboardLayout(fg_tid)
+    };
+    let caps_lock_on = unsafe { (GetKeyState(0x14) & 1) != 0 };
+
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' && chars.peek() == Some(&'\n') {
+            let _ = chars.next();
+        }
+        let ctrl_vk = match ch {
+            '\r' | '\n' => Some((0x0Du16, 0x28u16)), // VK_RETURN
+            '\t' => Some((0x09, 0x2B)),              // VK_TAB
+            '\x08' | '\x7f' => Some((0x08, 0x2A)),   // VK_BACK
+            _ => None,
+        };
+        if let Some((vk, hid)) = ctrl_vk {
+            has_ctrl_vk = true;
+            if !cur_chunk.is_empty() {
+                chunks.push(std::mem::take(&mut cur_chunk));
+            }
+            total_units += 1;
+            chunks.push(vec![
+                make_vk_input(vk, hid, true),
+                make_vk_input(vk, hid, false),
+            ]);
+            continue;
+        }
+
+        if ch.is_ascii() && (0x20..=0x7E).contains(&(ch as u32)) {
+            let vk_scan = unsafe { VkKeyScanExW(ch as u16, hkl) };
+            let vk = (vk_scan & 0xFF) as u16;
+            let shift_state = (vk_scan >> 8) & 0xFF;
+            if vk_scan != -1 && vk != 0 && (shift_state & !0x07) == 0 {
+                let mut need_shift = (shift_state & 0x01) != 0;
+                if caps_lock_on && ch.is_ascii_alphabetic() {
+                    need_shift = !need_shift;
+                }
+                let need_ctrl = (shift_state & 0x02) != 0;
+                let need_alt = (shift_state & 0x04) != 0;
+                let needed_inputs =
+                    2 + usize::from(need_shift) * 2 + usize::from(need_ctrl) * 2 + usize::from(need_alt) * 2;
+                if cur_chunk.len() + needed_inputs > MAX_CHUNK_INPUTS && !cur_chunk.is_empty() {
+                    chunks.push(std::mem::take(&mut cur_chunk));
+                }
+                if need_ctrl {
+                    cur_chunk.push(make_vk_input(0xA2, 0xE0, true)); // LCtrl down
+                }
+                if need_alt {
+                    cur_chunk.push(make_vk_input(0xA4, 0xE2, true)); // LAlt down
+                }
+                if need_shift {
+                    cur_chunk.push(make_vk_input(0xA0, 0xE1, true)); // LShift down
+                }
+                cur_chunk.push(make_vk_input(vk, 0, true));
+                cur_chunk.push(make_vk_input(vk, 0, false));
+                if need_shift {
+                    cur_chunk.push(make_vk_input(0xA0, 0xE1, false)); // LShift up
+                }
+                if need_alt {
+                    cur_chunk.push(make_vk_input(0xA4, 0xE2, false)); // LAlt up
+                }
+                if need_ctrl {
+                    cur_chunk.push(make_vk_input(0xA2, 0xE0, false)); // LCtrl up
+                }
+                total_units += 1;
+                continue;
+            }
+        }
+
+        let mut u16_buf = [0u16; 2];
+        let encoded = ch.encode_utf16(&mut u16_buf);
+        let needed_inputs = encoded.len() * 2;
+        if cur_chunk.len() + needed_inputs > MAX_CHUNK_INPUTS && !cur_chunk.is_empty() {
+            chunks.push(std::mem::take(&mut cur_chunk));
+        }
+        if encoded.len() == 2 {
+            let (hi, lo) = (encoded[0], encoded[1]);
+            cur_chunk.push(make_unicode_input(hi, false));
+            cur_chunk.push(make_unicode_input(lo, false));
+            cur_chunk.push(make_unicode_input(lo, true));
+            cur_chunk.push(make_unicode_input(hi, true));
+        } else {
+            let u = encoded[0];
+            cur_chunk.push(make_unicode_input(u, false));
+            cur_chunk.push(make_unicode_input(u, true));
+        }
+        total_units += encoded.len();
+    }
+    if !cur_chunk.is_empty() {
+        chunks.push(cur_chunk);
+    }
+    (total_units, has_ctrl_vk, chunks)
+}
+
+fn hwnd_is_vm_guest_class(hwnd: *mut c_void) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 96];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return false;
+    }
+    let cls = String::from_utf16_lossy(&buf[..len as usize]);
+    super::is_windows_vm_guest_window_class(&cls)
+}
+
+fn inspect_foreground_for_text_commit() -> (*mut c_void, bool, bool) {
     unsafe {
+        const GA_ROOT: u32 = 2;
         let fg = GetForegroundWindow();
         let mut gti: GUITHREADINFO = zeroed();
         gti.cb_size = size_of::<GUITHREADINFO>() as u32;
@@ -15820,7 +16477,16 @@ fn inspect_foreground_for_text_commit() -> (*mut c_void, bool) {
         };
         let paced = hwnd_class_requires_text_pacing(fg)
             || (focus != fg && hwnd_class_requires_text_pacing(focus));
-        (focus, paced)
+        let root = if !fg.is_null() {
+            let r = GetAncestor(fg, GA_ROOT);
+            if r.is_null() { fg } else { r }
+        } else {
+            ptr::null_mut()
+        };
+        let is_vm_guest = hwnd_is_vm_guest_class(fg)
+            || (focus != fg && hwnd_is_vm_guest_class(focus))
+            || (root != fg && hwnd_is_vm_guest_class(root));
+        (focus, paced, is_vm_guest)
     }
 }
 
@@ -16979,20 +17645,30 @@ fn detect_win_smart_relative_cursor(ci: &CURSORINFO, target_monitor_rect: Option
         let has_hcursor = !ci.h_cursor.is_null();
 
         let fg = GetForegroundWindow();
-        let is_shell_foreground = if !fg.is_null() {
+        let (is_shell_foreground, is_vm_guest_foreground) = if !fg.is_null() {
             let mut cls_buf = [0u16; 64];
             let cls_len = GetClassNameW(fg, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
-            if cls_len > 0 {
+            let cls_shell_vm = if cls_len > 0 {
                 let cls = String::from_utf16_lossy(&cls_buf[..cls_len as usize]);
-                matches!(
+                let shell = matches!(
                     cls.as_str(),
                     "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-                )
+                );
+                let vm = super::is_windows_vm_guest_window_class(&cls);
+                (shell, vm)
+            } else {
+                (false, false)
+            };
+            let root_vm = if !cls_shell_vm.1 {
+                const GA_ROOT: u32 = 2;
+                let root = GetAncestor(fg, GA_ROOT);
+                !root.is_null() && root != fg && hwnd_is_vm_guest_class(root)
             } else {
                 false
-            }
+            };
+            (cls_shell_vm.0, cls_shell_vm.1 || root_vm)
         } else {
-            false
+            (false, false)
         };
 
         let mut clip_rc: RECT = zeroed();
@@ -17046,7 +17722,7 @@ fn detect_win_smart_relative_cursor(ci: &CURSORINFO, target_monitor_rect: Option
             cursor_showing,
             has_hcursor,
             is_tight_clip,
-            is_sub_monitor_clip,
+            is_sub_monitor_clip: is_sub_monitor_clip && !is_vm_guest_foreground,
             cursor_in_clip_rect,
             is_shell_foreground,
             cursor_pos: (ci.pt_screen_pos.x, ci.pt_screen_pos.y),
@@ -19262,18 +19938,13 @@ fn is_process_uiaccess_win32() -> bool {
 const WIN_BLACKOUT_WM_DWMCOMPOSITIONCHANGED: u32 = 0x031E;
 const WM_DWMCOMPOSITIONCHANGED: u32 = WIN_BLACKOUT_WM_DWMCOMPOSITIONCHANGED;
 
-fn apply_privacy_curtain_dwm_peek_protection(hwnd: *mut c_void) -> (i32, i32, i32) {
-    if hwnd.is_null() {
-        return (-1, -1, -1);
-    }
-    const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
-    const DWMWA_DISALLOW_PEEK: u32 = 11;
-    const DWMWA_EXCLUDED_FROM_PEEK: u32 = 12;
-    type DwmSetWindowAttributeFn =
-        unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32;
+type DwmSetWindowAttributeFn =
+    unsafe extern "system" fn(*mut c_void, u32, *const c_void, u32) -> i32;
+
+fn load_dwm_set_window_attribute() -> Option<DwmSetWindowAttributeFn> {
     static DWM_SET_WINDOW_ATTRIBUTE_FN: std::sync::OnceLock<Option<DwmSetWindowAttributeFn>> =
         std::sync::OnceLock::new();
-    let func = *DWM_SET_WINDOW_ATTRIBUTE_FN.get_or_init(|| unsafe {
+    *DWM_SET_WINDOW_ATTRIBUTE_FN.get_or_init(|| unsafe {
         let dwmapi = wide_z("dwmapi.dll");
         // Hold our own module reference so the cached function pointer stays valid for process lifetime.
         let hmod = LoadLibraryW(dwmapi.as_ptr());
@@ -19288,8 +19959,47 @@ fn apply_privacy_curtain_dwm_peek_protection(hwnd: *mut c_void) -> (i32, i32, i3
                 proc,
             ))
         }
-    });
-    let Some(set_attr) = func else {
+    })
+}
+
+/// Applies native Windows 11 rounded corners (`DWMWA_WINDOW_CORNER_PREFERENCE = 33`,
+/// `DWMWCP_ROUND = 2`) to a frameless top-level window such as `host-guard-banner`.
+/// Safe no-op returning `false` on Windows 10 (`build < 22000`) or invalid HWNDs.
+pub fn set_win_window_rounded_corners(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 || windows_build_number() < 22000 {
+        return false;
+    }
+    let hwnd = hwnd_raw as *mut c_void;
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return false;
+        }
+    }
+    let Some(set_attr) = load_dwm_set_window_attribute() else {
+        return false;
+    };
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
+    let pref: u32 = DWMWCP_ROUND;
+    let hr = unsafe {
+        set_attr(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&pref as *const u32) as *const c_void,
+            size_of::<u32>() as u32,
+        )
+    };
+    hr == 0
+}
+
+fn apply_privacy_curtain_dwm_peek_protection(hwnd: *mut c_void) -> (i32, i32, i32) {
+    if hwnd.is_null() {
+        return (-1, -1, -1);
+    }
+    const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+    const DWMWA_DISALLOW_PEEK: u32 = 11;
+    const DWMWA_EXCLUDED_FROM_PEEK: u32 = 12;
+    let Some(set_attr) = load_dwm_set_window_attribute() else {
         return (-1, -1, -1);
     };
     let enabled: i32 = 1;

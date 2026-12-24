@@ -1078,6 +1078,13 @@ impl super::linux::helper_ipc::HelperServiceHandler for LinuxServiceIpcState {
         st.guard.release_now();
         st.privacy_owner_conn_id = None;
     }
+
+    fn on_read_prelogin_diag_tail(&self) -> Option<String> {
+        crate::ops::read_diag_disk_tail_scrubbed(
+            &self.sys_dir,
+            super::linux::helper_ipc::PRELOGIN_DIAG_TAIL_MAX_BYTES,
+        )
+    }
 }
 
 /// Entry point for `--linux-prelogin-service` (runs headless under `kuku-remote.service` with zero

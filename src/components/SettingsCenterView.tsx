@@ -157,6 +157,8 @@ import {
   savePreferredCodec,
   saveStageDisplayPreferences,
   saveStageShortcutPreferences,
+  loadVideoDecoderMode,
+  saveVideoDecoderMode,
   STAGE_DISPLAY_PREFS_STORAGE_KEY,
   STAGE_DISPLAY_PREFS_SYNC_EVENT,
   STAGE_PREFS_STORAGE_KEY,
@@ -172,6 +174,7 @@ import {
   type SmartClipboardWindowMinutes,
   type StageShortcutPreferences,
   type StageTopBarMode,
+  type VideoDecoderMode,
   type WinToMacModifierMap,
 } from "../utils/stageViewportPreferences";
 import {
@@ -389,6 +392,15 @@ interface SettingsCenterViewProps {
   }) => Promise<boolean>;
   onUnlockSessionPrefsSync?: (passphrase: string) => Promise<boolean>;
   onDisableSessionPrefsSync?: (opts?: { wipeCloudCopy?: boolean }) => Promise<void>;
+  powerWebhookSyncEnabled?: boolean;
+  powerWebhookSyncNeedsUnlock?: boolean;
+  hasCloudPowerWebhookEnvelope?: boolean;
+  onUpdatePowerWebhookCloudSync?: (opts: {
+    enabled: boolean;
+    passphrase?: string | null;
+    wipeCloudCopy?: boolean;
+  }) => Promise<boolean>;
+  onUnlockPowerWebhookCloudSync?: (passphrase: string) => Promise<boolean>;
   onShowToast?: (msg: string) => void;
   onOpenAddModal: () => void;
   onOpenAboutFeedback?: (tab: "about" | "feedback" | "history") => void;
@@ -718,6 +730,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onUpdateSessionPrefsSyncWithPassphrase,
     onUnlockSessionPrefsSync,
     onDisableSessionPrefsSync,
+    powerWebhookSyncEnabled = false,
+    powerWebhookSyncNeedsUnlock = false,
+    hasCloudPowerWebhookEnvelope = false,
+    onUpdatePowerWebhookCloudSync,
+    onUnlockPowerWebhookCloudSync,
     onShowToast,
     onOpenAddModal,
     onOpenAboutFeedback,
@@ -2095,6 +2112,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [globalPreferredCodec, setGlobalPreferredCodec] = useState<PreferredVideoCodec>(
     () => loadPreferredCodec(null)
   );
+  const [globalDecoderMode, setGlobalDecoderMode] = useState<VideoDecoderMode>(
+    () => loadVideoDecoderMode(null)
+  );
   const isZhLocale = language.toLowerCase().startsWith("zh");
 
   useEffect(() => {
@@ -2102,6 +2122,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     const syncDisplayPrefs = () => {
       setGlobalDataSaver(loadStageDisplayPreferencesStore().globalDefault.dataSaver);
       setGlobalPreferredCodec(loadPreferredCodec(null));
+      setGlobalDecoderMode(loadVideoDecoderMode(null));
     };
     const onStorage = (ev: StorageEvent) => {
       if (!ev.key || ev.key === STAGE_PREFS_STORAGE_KEY) {
@@ -8811,6 +8832,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     selfDeviceId={selfDeviceId}
                     onShowToast={onShowToast}
                     hasHostWolAbove={!isNativeMobilePlatform && Boolean(agentHostStatus?.supported)}
+                    accountSignedIn={Boolean(account?.signed_in)}
+                    isTemporaryAccount={account?.trust_mode === "temporary"}
+                    powerWebhookSyncEnabled={powerWebhookSyncEnabled}
+                    powerWebhookSyncNeedsUnlock={powerWebhookSyncNeedsUnlock}
+                    hasCloudPowerWebhookEnvelope={hasCloudPowerWebhookEnvelope}
+                    hasSyncPassphrase={hasSessionPrefsSyncPassphrase}
+                    onUpdatePowerWebhookCloudSync={onUpdatePowerWebhookCloudSync}
+                    onUnlockPowerWebhookCloudSync={onUnlockPowerWebhookCloudSync}
                   />
                 </Card>
               )}
@@ -11404,6 +11433,23 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       stagePrefs.fitWindowDisplayTarget ?? "physical";
                     return (
                       <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                        <label style={desktopToggleTileStyle}>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                              {t("settings.defaultFitWindowOnConnectTitle")}
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                              {t("settings.defaultFitWindowOnConnectDesc")}
+                            </div>
+                          </div>
+                          <Switch
+                            checked={Boolean(stagePrefs.defaultFitWindowResolutionOnConnect)}
+                            onCheckedChange={(checked) => {
+                              triggerHapticSafe("light");
+                              updateStagePrefs({ defaultFitWindowResolutionOnConnect: checked });
+                            }}
+                          />
+                        </label>
                         <div>
                           <div style={{ fontSize: 12.5, fontWeight: 600 }}>
                             {t("stage.fitWindowDisplayTargetTitle")}
@@ -11991,6 +12037,60 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           onClick={() => {
                             const saved = savePreferredCodec(opt.value, null);
                             setGlobalPreferredCodec(saved);
+                          }}
+                        >
+                          {opt.label}
+                        </Button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 12,
+                    borderTop: "1px solid var(--border)",
+                    marginTop: 14,
+                    paddingTop: 14,
+                  }}
+                >
+                  <div style={{ flex: "1 1 200px", minWidth: 0 }}>
+                    <div style={{ fontSize: 14, fontWeight: 700, color: "var(--text-strong)" }}>
+                      {t("stage.videoDecoderLabel")}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: "var(--text-muted)",
+                        marginTop: 3,
+                        lineHeight: 1.45,
+                      }}
+                    >
+                      {t("stage.videoDecoderHint")}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {(
+                      [
+                        { value: "auto", label: t("stage.videoDecoderAuto") },
+                        { value: "hardware", label: t("stage.videoDecoderHardware") },
+                        { value: "software", label: t("stage.videoDecoderSoftware") },
+                      ] as Array<{ value: VideoDecoderMode; label: string }>
+                    ).map((opt) => {
+                      const active = globalDecoderMode === opt.value;
+                      return (
+                        <Button
+                          key={opt.value}
+                          type="button"
+                          size="xs"
+                          variant={active ? "default" : "outline"}
+                          aria-pressed={active}
+                          onClick={() => {
+                            const saved = saveVideoDecoderMode(opt.value, null);
+                            setGlobalDecoderMode(saved);
                           }}
                         >
                           {opt.label}

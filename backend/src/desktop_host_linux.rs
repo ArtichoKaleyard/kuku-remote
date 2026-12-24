@@ -2804,13 +2804,17 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
     if prelogin {
         let drm = crate::linux::drm_capture::probe_drm_kms_status();
         let sysfs_connected = !probe_drm_sysfs_monitors_live().is_empty();
-        let screen_ok = is_drm_capture_capable_even_if_dpms_off(
-            drm.active_crtcs,
-            0,
-            drm.cards_found,
-            drm.cap_sys_admin_ok,
-            sysfs_connected,
-        );
+        // When Root pre-login has CAP_SYS_ADMIN and at least one DRM card, keep `screen_ok = true`
+        // even if `active_crtcs == 0` / sysfs `modes` is transiently empty right after boot so the
+        // DRM capture worker + periodic DPMS wake loop always start instead of deadlocking.
+        let screen_ok = (drm.cards_found > 0 && drm.cap_sys_admin_ok)
+            || is_drm_capture_capable_even_if_dpms_off(
+                drm.active_crtcs,
+                0,
+                drm.cards_found,
+                drm.cap_sys_admin_ok,
+                sysfs_connected,
+            );
         let input_ok = uinput_ok;
         return DesktopPermissionStatus {
             supported: false,
@@ -2823,7 +2827,21 @@ fn compute_linux_permission_status(include_hint: bool) -> DesktopPermissionStatu
             virtual_display_ready: is_virtual_display_ready(),
             session_type: Some("drm_prelogin".to_owned()),
             permission_hint: if include_hint {
-                build_linux_permission_hint(screen_ok, input_ok)
+                if screen_ok && input_ok {
+                    None
+                } else {
+                    let mut missing = Vec::new();
+                    if !screen_ok {
+                        missing.push("pre-login Root DRM unavailable (check /dev/dri/card* and CAP_SYS_ADMIN)");
+                    }
+                    if !input_ok {
+                        missing.push("pre-login /dev/uinput unavailable");
+                    }
+                    Some(format!(
+                        "Linux pre-login service: {} (Remote Terminal & File Transfer remain available)",
+                        missing.join("; ")
+                    ))
+                }
             } else {
                 None
             },
@@ -4130,8 +4148,14 @@ fn linux_capture_worker_loop() {
                     last_err = %last_err,
                     "[video.prelogin_drm] capture_drm_monitor_into returned None"
                 );
-                if drm_status.active_crtcs == 0 && drm_status.cards_found > 0 {
-                    maybe_wake_linux_dpms_display("prelogin_drm_zero_crtc");
+                if drm_status.cards_found > 0
+                    && (drm_status.active_crtcs == 0 || last_err.contains("no_primary_plane_fb"))
+                {
+                    maybe_wake_linux_dpms_display(if last_err.contains("no_primary_plane_fb") {
+                        "prelogin_drm_no_primary_fb"
+                    } else {
+                        "prelogin_drm_zero_crtc"
+                    });
                 }
             }
         } else if (prefer_drm || session_locked)
@@ -4171,7 +4195,10 @@ fn linux_capture_worker_loop() {
                     "[video.linux] {msg}"
                 );
                 kuku_proto::record_diag(kuku_proto::DiagLevel::Warn, "video.capture", &msg);
-                if last_err.is_empty() || last_err.contains("no_active_crtcs") {
+                if last_err.is_empty()
+                    || last_err.contains("no_active_crtcs")
+                    || last_err.contains("no_primary_plane_fb")
+                {
                     maybe_wake_linux_dpms_display("helper_drm_none");
                 }
             }
@@ -5652,9 +5679,10 @@ impl LinuxUinputInjector {
             }
             return None;
         }
-        // One-time 25ms settle window on initial device creation so `systemd-udevd` and the
-        // Wayland compositor (`libinput`) finish attaching the new `/dev/input/event*` node.
-        std::thread::sleep(Duration::from_millis(25));
+        // One-time 250ms settle window on initial device creation so `systemd-udevd`, `logind`,
+        // and GDM/Mutter (`libinput`) finish attaching the new `/dev/input/event*` node before the
+        // first wake input is injected.
+        std::thread::sleep(Duration::from_millis(250));
         Some(Self {
             fd,
             abs_fd: abs_companion.unwrap_or(-1),
@@ -7581,20 +7609,49 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                                 &KrpInputPacket::PointerMouse {
                                     relative: true,
                                     buttons: 0,
-                                    x_or_dx: 1,
+                                    x_or_dx: 2,
                                     y_or_dy: 0,
                                 },
                             );
+                            std::thread::sleep(Duration::from_millis(40));
                             let _ = dispatch_input(
                                 &mon,
                                 &mut tmp_state,
                                 &KrpInputPacket::PointerMouse {
                                     relative: true,
                                     buttons: 0,
-                                    x_or_dx: -1,
+                                    x_or_dx: -2,
                                     y_or_dy: 0,
                                 },
                             );
+                            // Also tap harmless Left Shift on pre-login/lockscreen so GDM/Mutter
+                            // wakes reliably even if it coalesces zero-net relative pointer motion,
+                            // without toggling fcitx5/ibus IME inside an unlocked user session.
+                            if crate::linux_service::is_linux_prelogin_service_mode()
+                                || is_session_locked_fast()
+                            {
+                                let _ = dispatch_input(
+                                    &mon,
+                                    &mut tmp_state,
+                                    &KrpInputPacket::HidKey {
+                                        usb_hid_usage: 0x00E1,
+                                        pressed: true,
+                                        modifiers: kuku_proto::HID_MOD_LSHIFT,
+                                        lock_flags: 0,
+                                    },
+                                );
+                                std::thread::sleep(Duration::from_millis(15));
+                                let _ = dispatch_input(
+                                    &mon,
+                                    &mut tmp_state,
+                                    &KrpInputPacket::HidKey {
+                                        usb_hid_usage: 0x00E1,
+                                        pressed: false,
+                                        modifiers: 0,
+                                        lock_flags: 0,
+                                    },
+                                );
+                            }
                         }
                     }
                     Ok("woke Linux display".into())

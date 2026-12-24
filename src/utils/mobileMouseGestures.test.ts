@@ -181,6 +181,39 @@ describe("mobileMouseGestures long-press configurability & handoff", () => {
     assert.equal(events[events.length - 1]?.buttons, 0);
   });
 
+  it("keeps double-tap-and-drag anchored on narrow resize borders without pre-drag drift", () => {
+    nowMock = 0;
+    timers.clear();
+    const gestures = new MobileMouseGestures();
+    const { surface, events } = makeHarness("trackpad", "right_click");
+
+    gestures.handle("down", { id: 1, x: 300, y: 300, time: 0 }, surface);
+    gestures.handle("up", { id: 1, x: 300, y: 300, time: 40 }, surface);
+    advanceTimersTo(130);
+    const afterTapCount = events.length;
+    const tapPoint = events[0] ? { x: events[0].x, y: events[0].y } : undefined;
+    assert.ok(tapPoint);
+
+    // Small initial movement on Tap #2 (inside slop): must NOT emit buttons=0 hover drift
+    gestures.handle("down", { id: 2, x: 300, y: 300, time: 140 }, surface);
+    gestures.handle("move", { id: 2, x: 306, y: 300, time: 155 }, surface);
+    const midEvents = events.slice(afterTapCount);
+    assert.equal(
+      midEvents.some((e) => e.buttons === 0),
+      false,
+      "double-tap-and-drag must not drift cursor with buttons=0 before drag starts"
+    );
+
+    // Crossing halfSlop starts drag anchored at the exact Tap #1 point
+    gestures.handle("move", { id: 2, x: 312, y: 300, time: 170 }, surface);
+    const dragStart = events.slice(afterTapCount).find((e) => e.buttons === 1 && e.dragging);
+    assert.ok(dragStart, "drag must begin after moving past halfSlop");
+    assert.deepEqual({ x: dragStart.x, y: dragStart.y }, tapPoint);
+
+    gestures.handle("up", { id: 2, x: 340, y: 300, time: 220 }, surface);
+    assert.equal(events[events.length - 1]?.buttons, 0);
+  });
+
   it("triggers hold-to-drag on long press when longPressAction is set to drag", () => {
     nowMock = 0;
     timers.clear();
@@ -467,5 +500,46 @@ describe("mobileMouseGestures long-press configurability & handoff", () => {
     advanceTimersTo(t3 + 230);
     assert.ok(h3.events.some((p) => p.buttons === 2));
     g3.cancel();
+  });
+
+  it("flushes in-flight tap pulse before double-tap drag starts within 40ms (#95)", () => {
+    nowMock = 0;
+    timers.clear();
+    const gestures = new MobileMouseGestures();
+    const { surface, events } = makeHarness("touch", "right_click");
+    // Tap 1: press & lift at t=100..120 (arms 40ms click pulseTimer).
+    nowMock = 100;
+    gestures.handle("down", { id: 1, x: 200, y: 200, time: 100 }, surface);
+    nowMock = 120;
+    gestures.handle("up", { id: 1, x: 200, y: 200, time: 120 }, surface);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].buttons, 1);
+    assert.equal(events[0].dragging, false);
+
+    // Tap 2 starts 15ms later (< CLICK_HOLD_MS=40ms) and drags past halfSlop, then continues moving.
+    nowMock = 135;
+    gestures.handle("down", { id: 2, x: 201, y: 200, time: 135 }, surface);
+    nowMock = 145;
+    gestures.handle("move", { id: 2, x: 225, y: 200, time: 145 }, surface);
+    nowMock = 152;
+    gestures.handle("move", { id: 2, x: 245, y: 200, time: 152 }, surface);
+    // Expected order: [0] Tap 1 click pulse, [1] flushed Tap 1 release (buttons=0),
+    //                 [2] drag press (buttons=1, dragging=true), [3] drag move (buttons=1, dragging=true).
+    assert.ok(events.length >= 4, `expected >= 4 pointer events, got ${events.length}`);
+    assert.equal(events[1].buttons, 0);
+    assert.equal(events[1].dragging, false);
+    assert.equal(events[2].buttons, 1);
+    assert.equal(events[2].dragging, true);
+    assert.equal(events[3].buttons, 1);
+    assert.equal(events[3].dragging, true);
+
+    // Firing timers past CLICK_HOLD_MS MUST NOT release the active drag.
+    advanceTimersTo(200);
+    assert.equal(gestures.buttons, 1);
+    assert.equal(events[events.length - 1].buttons, 1);
+    assert.equal(events[events.length - 1].dragging, true);
+
+    gestures.handle("up", { id: 2, x: 225, y: 200, time: 210 }, surface);
+    assert.equal(gestures.buttons, 0);
   });
 });

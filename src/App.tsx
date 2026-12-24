@@ -72,6 +72,7 @@ import {
 } from "./utils/smartAutoLockGuard";
 import {
   buildCompletedRemoteHostOtaStatus,
+  isExpectedHandoffDisconnectError,
   isRemoteHostOtaActive,
   isRemoteHostOtaDone,
   isRemoteHostOtaError,
@@ -88,6 +89,7 @@ import {
   type H264CodecSupport,
   LIVE_H264_PACKET_MAGIC,
   probeWebCodecsH264,
+  resolveDecoderHardwareAcceleration,
 } from "./utils/h264Decoder";
 import {
   EXT_ID_GFX_CURSOR_BITMAP_V1,
@@ -311,6 +313,15 @@ import {
   parseFallbackConsentError,
 } from "./utils/relayNodeCode";
 import {
+  buildSyncedPowerWebhooksEnvelope,
+  decryptSyncedPowerWebhooksEnvelope,
+  DEVICE_POWER_WEBHOOK_EVENT,
+  DEVICE_POWER_WEBHOOK_SYNC_ENABLED_KEY,
+  DEVICE_POWER_WEBHOOK_SYNC_OPTOUT_KEY,
+  mergeDevicePowerWebhooksFromCloud,
+  type SyncedPowerWebhooksEnvelope,
+} from "./utils/devicePowerWebhook";
+import {
   AddDeviceModal,
   type AddDeviceTab,
   HostKeyChangedModal,
@@ -358,10 +369,13 @@ import {
   cycleNextWinToMacModifierMap,
   loadHostPrivacyPreferencesMap,
   loadPreferredCodec,
+  loadVideoDecoderMode,
   loadStageDisplayPreferencesStore,
   loadStageShortcutPreferences,
   resolveDesiredMobileStageOrientation,
   resolveHostPrivacyPreferences,
+  saveVideoDecoderMode,
+  type VideoDecoderMode,
   resolveInitialStageDisplayPrefs,
   resolveIsStageMobile,
   saveHostPrivacyPreference,
@@ -386,6 +400,7 @@ import {
   clampPhysicalScale,
   compensateNativeRecenterWarpDelta,
   isVisualMutatingDesktopPointerInput,
+  shouldAllowUnlockedEdgeAutoPan,
   projectClientToStageNorm,
   rotateDeltaForStage,
   stepCustomPhysicalScale,
@@ -491,6 +506,8 @@ import {
   isAgeWithinFreshnessWindow,
   MAX_CLIPBOARD_IMAGE_PNG_BYTES,
   resolveClipboardAgeMs,
+  shouldShowAutoClipSyncedToast,
+  shouldSkipDuplicateRemoteClipboardText,
 } from "./utils/smartClipboard";
 
 type ResolveStreamQualityOptionsWithYuv444 = ResolveStreamQualityOptions;
@@ -931,6 +948,23 @@ export default function App() {
     typeof window !== "undefined" &&
       window.localStorage.getItem("kuku-remote-session-prefs-sync-optout") === "1"
   );
+  const [powerWebhookSyncEnabled, setPowerWebhookSyncEnabled] = useState<boolean>(
+    () =>
+      typeof window !== "undefined" &&
+      window.localStorage.getItem(DEVICE_POWER_WEBHOOK_SYNC_ENABLED_KEY) === "1"
+  );
+  const [powerWebhookSyncNeedsUnlock, setPowerWebhookSyncNeedsUnlock] = useState<boolean>(false);
+  const [hasCloudPowerWebhookEnvelope, setHasCloudPowerWebhookEnvelope] = useState<boolean>(false);
+  const powerWebhookSyncEnabledRef = useRef<boolean>(false);
+  powerWebhookSyncEnabledRef.current = powerWebhookSyncEnabled;
+  const powerWebhookSyncNeedsUnlockRef = useRef<boolean>(false);
+  powerWebhookSyncNeedsUnlockRef.current = powerWebhookSyncNeedsUnlock;
+  const applyingRemotePowerWebhookRef = useRef<boolean>(false);
+  const lastMergedPowerWebhookTsRef = useRef<number>(0);
+  const localPowerWebhookOptOutRef = useRef<boolean>(
+    typeof window !== "undefined" &&
+      window.localStorage.getItem(DEVICE_POWER_WEBHOOK_SYNC_OPTOUT_KEY) === "1"
+  );
   const [fallbackConsentPrompt, setFallbackConsentPrompt] =
     useState<SelfHostedFallbackPromptState | null>(null);
   const [fallbackConsentBusy, setFallbackConsentBusy] = useState<boolean>(false);
@@ -1018,6 +1052,7 @@ export default function App() {
       includeKeys?: boolean;
       passphrase?: string | null;
       sessionPrefsEnvelopeOverride?: SyncedSessionPrefsEnvelope | null;
+      powerWebhooksEnvelopeOverride?: SyncedPowerWebhooksEnvelope | null;
     }) => {
       if (!account?.signed_in || account.trust_mode === "temporary") return;
       const wantSync = overrides?.syncEnabled ?? relaySyncEnabledRef.current;
@@ -1073,17 +1108,46 @@ export default function App() {
           sessionPrefsEnvelope = existingSessionEnv;
         }
       }
+      let powerWebhooksEnvelope: SyncedPowerWebhooksEnvelope | undefined;
+      if (overrides && "powerWebhooksEnvelopeOverride" in overrides) {
+        powerWebhooksEnvelope = overrides.powerWebhooksEnvelopeOverride ?? undefined;
+      } else {
+        const existingWebhookEnv = parseCloudClientPreferences(
+          accountLatestRef.current?.client_prefs_json
+        )?.powerWebhooks;
+        if (
+          powerWebhookSyncEnabledRef.current &&
+          !powerWebhookSyncNeedsUnlockRef.current &&
+          sessionPrefsSyncPassphraseRef.current
+        ) {
+          try {
+            powerWebhooksEnvelope = await buildSyncedPowerWebhooksEnvelope({
+              enabled: true,
+              passphrase: sessionPrefsSyncPassphraseRef.current,
+            });
+          } catch {
+            // Keep existing cloud envelope if local webhook payload exceeds the sync budget
+            // so theme/device/session preference uploads are never blocked.
+            powerWebhooksEnvelope = existingWebhookEnv;
+          }
+        } else {
+          // Never wipe another device's E2EE webhooks when this device is opted out or locked.
+          powerWebhooksEnvelope = existingWebhookEnv;
+        }
+      }
       const json = serializeCloudClientPreferences(
         overrides?.theme ?? themePrefsLatestRef.current,
         overrides?.devices ?? deviceMetaLatestRef.current,
         relayEnvelope,
         portMappingEnvelope,
-        sessionPrefsEnvelope
+        sessionPrefsEnvelope,
+        powerWebhooksEnvelope
       );
       lastAppliedCloudPrefsRef.current = json;
       const nextAcc = await remoteApi.updateAccountProfile({ clientPrefsJson: json });
       setAccount(nextAcc);
       setHasCloudRelaySyncEnvelope(Boolean(relayEnvelope?.enabled));
+      setHasCloudPowerWebhookEnvelope(Boolean(powerWebhooksEnvelope?.enabled));
     },
     [account?.signed_in, account?.trust_mode]
   );
@@ -1530,6 +1594,11 @@ export default function App() {
   );
   const preferredCodecRef = useRef<PreferredVideoCodec>(preferredCodec);
   preferredCodecRef.current = preferredCodec;
+  const [videoDecoderMode, setVideoDecoderMode] = useState<VideoDecoderMode>(
+    () => initialStageDisplayPrefs.decoderMode
+  );
+  const videoDecoderModeRef = useRef<VideoDecoderMode>(videoDecoderMode);
+  videoDecoderModeRef.current = videoDecoderMode;
   const [localCodecSupport, setLocalCodecSupport] = useState<H264CodecSupport | null>(null);
   const [liveYuv444, setLiveYuv444] = useState<boolean>(false);
   const [hybridGfxEnabled, setHybridGfxEnabled] = useState<boolean>(() => {
@@ -1567,6 +1636,13 @@ export default function App() {
     untilMs: 0,
     remainingDrops: 0,
   });
+  const armTileHistoryEpochGrace = useCallback((nowPerf?: number) => {
+    const base = typeof nowPerf === "number" ? nowPerf : performance.now();
+    epochResetGraceRef.current = {
+      untilMs: base + 1800,
+      remainingDrops: 8,
+    };
+  }, []);
   useEffect(() => {
     if (!hybridGfxEnabled) return;
     let active = true;
@@ -2448,6 +2524,10 @@ export default function App() {
   const lastAppliedRemoteTextByHostRef = useRef<Map<string, { seq: number; hash: string }>>(
     new Map()
   );
+  const lastAutoClipToastRef = useRef<{ sig: string; atMs: number }>({
+    sig: "",
+    atMs: 0,
+  });
   const localClipboardWritePromiseRef = useRef<Promise<unknown>>(Promise.resolve());
   const lastDeactivatedHostRef = useRef<{
     hostId: string;
@@ -2892,6 +2972,58 @@ export default function App() {
       sessionPrefsSyncEnabledRef.current = false;
     }
 
+    const remotePowerWebhookEnv = remotePrefs.powerWebhooks;
+    setHasCloudPowerWebhookEnvelope(Boolean(remotePowerWebhookEnv?.enabled));
+    if (
+      remotePowerWebhookEnv?.enabled &&
+      remotePowerWebhookEnv.mode === "e2ee" &&
+      remotePowerWebhookEnv.encryptedBundle
+    ) {
+      if (localPowerWebhookOptOutRef.current) {
+        setPowerWebhookSyncNeedsUnlock(false);
+      } else {
+        const isNewerWebhook =
+          remotePowerWebhookEnv.updatedAtMs > lastMergedPowerWebhookTsRef.current;
+        void (async () => {
+          const pass =
+            sessionPrefsSyncPassphraseRef.current ??
+            (await remoteApi.getSessionPrefsSyncPassphrase().catch(() => null));
+          if (!pass || !pass.trim()) {
+            setPowerWebhookSyncNeedsUnlock(true);
+            return;
+          }
+          if (!sessionPrefsSyncPassphraseRef.current) {
+            setSessionPrefsSyncPassphraseState(pass);
+            sessionPrefsSyncPassphraseRef.current = pass;
+          }
+          try {
+            const decoded = await decryptSyncedPowerWebhooksEnvelope(remotePowerWebhookEnv, pass);
+            setPowerWebhookSyncNeedsUnlock(false);
+            setPowerWebhookSyncEnabled(true);
+            powerWebhookSyncEnabledRef.current = true;
+            try {
+              window.localStorage.setItem(DEVICE_POWER_WEBHOOK_SYNC_ENABLED_KEY, "1");
+            } catch {
+              // ignore
+            }
+            if (isNewerWebhook) {
+              lastMergedPowerWebhookTsRef.current = remotePowerWebhookEnv.updatedAtMs;
+              applyingRemotePowerWebhookRef.current = true;
+              try {
+                mergeDevicePowerWebhooksFromCloud(decoded);
+              } finally {
+                applyingRemotePowerWebhookRef.current = false;
+              }
+            }
+          } catch {
+            setPowerWebhookSyncNeedsUnlock(true);
+          }
+        })();
+      }
+    } else if (!remotePowerWebhookEnv?.enabled) {
+      setPowerWebhookSyncNeedsUnlock(false);
+    }
+
     const remoteRelayEnv = remotePrefs.selfHostedRelays;
     setHasCloudRelaySyncEnvelope(Boolean(remoteRelayEnv?.enabled));
     if (!remoteRelayEnv || !remoteRelayEnv.enabled) {
@@ -3039,6 +3171,8 @@ export default function App() {
         const nextDisplayPrefs = resolveInitialStageDisplayPrefs(activeHostIdRef.current);
         setDataSaver(nextDisplayPrefs.dataSaver);
         setPreferredCodec(nextDisplayPrefs.preferredCodec);
+        videoDecoderModeRef.current = nextDisplayPrefs.decoderMode;
+        setVideoDecoderMode(nextDisplayPrefs.decoderMode);
       } else if (ev.key === STAGE_PRIVACY_PREFS_STORAGE_KEY) {
         setHostPrivacyPrefsMap(loadHostPrivacyPreferencesMap());
       }
@@ -3047,6 +3181,8 @@ export default function App() {
         const nextDisplayPrefs = resolveInitialStageDisplayPrefs(activeHostIdRef.current);
         setDataSaver(nextDisplayPrefs.dataSaver);
         setPreferredCodec(nextDisplayPrefs.preferredCodec);
+        videoDecoderModeRef.current = nextDisplayPrefs.decoderMode;
+        setVideoDecoderMode(nextDisplayPrefs.decoderMode);
       }
     };
     const onThemeV2Sync = () => {
@@ -3067,16 +3203,24 @@ export default function App() {
         const nextDisplayPrefs = resolveInitialStageDisplayPrefs(curHostId);
         setDataSaver(nextDisplayPrefs.dataSaver);
         setPreferredCodec(nextDisplayPrefs.preferredCodec);
+        videoDecoderModeRef.current = nextDisplayPrefs.decoderMode;
+        setVideoDecoderMode(nextDisplayPrefs.decoderMode);
         return;
       }
       if (detail.hostId && detail.hostId === curHostId) {
+        const nextMode = detail.prefs.decoderMode ?? loadVideoDecoderMode(curHostId);
         setDataSaver(detail.prefs.dataSaver);
         setPreferredCodec(detail.prefs.preferredCodec ?? loadPreferredCodec(curHostId));
+        videoDecoderModeRef.current = nextMode;
+        setVideoDecoderMode(nextMode);
       } else if (!detail.hostId) {
         const store = loadStageDisplayPreferencesStore();
         if (!curHostId || !store.byHost[curHostId]) {
+          const nextMode = detail.prefs.decoderMode ?? loadVideoDecoderMode(curHostId);
           setDataSaver(detail.prefs.dataSaver);
           setPreferredCodec(detail.prefs.preferredCodec ?? loadPreferredCodec(curHostId));
+          videoDecoderModeRef.current = nextMode;
+          setVideoDecoderMode(nextMode);
         }
       }
     };
@@ -3093,6 +3237,17 @@ export default function App() {
         scheduleCloudPrefsUpload();
       }
     };
+    const onPowerWebhookDirty = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ source?: string }>).detail;
+      if (detail?.source === "remote" || applyingRemotePowerWebhookRef.current) return;
+      if (
+        powerWebhookSyncEnabledRef.current &&
+        !powerWebhookSyncNeedsUnlockRef.current
+      ) {
+        scheduleCloudPrefsUpload();
+      }
+    };
+    window.addEventListener(DEVICE_POWER_WEBHOOK_EVENT, onPowerWebhookDirty);
     window.addEventListener(THEME_V2_SYNC_EVENT, onThemeV2Sync);
     window.addEventListener(STAGE_PREFS_SYNC_EVENT, onStagePrefsSync);
     window.addEventListener(STAGE_DISPLAY_PREFS_SYNC_EVENT, onStageDisplayPrefsSync);
@@ -3102,6 +3257,7 @@ export default function App() {
     window.addEventListener(STAGE_PRIVACY_PREFS_SYNC_EVENT, onHostPrivacyPrefsSync);
     return () => {
       window.removeEventListener("storage", onStorage);
+      window.removeEventListener(DEVICE_POWER_WEBHOOK_EVENT, onPowerWebhookDirty);
       window.removeEventListener(THEME_V2_SYNC_EVENT, onThemeV2Sync);
       window.removeEventListener(STAGE_PREFS_SYNC_EVENT, onStagePrefsSync);
       window.removeEventListener(STAGE_DISPLAY_PREFS_SYNC_EVENT, onStageDisplayPrefsSync);
@@ -6289,7 +6445,8 @@ export default function App() {
       pendingReconnectRef.current.delete(hostId);
       setHasPendingReconnect(pendingReconnectRef.current.size > 0);
       const savedPin =
-        savedAddrPinsRef.current.get(targetHost.addr) ??
+        lookupSavedPinForPeerOrAddr(hostId) ??
+        lookupSavedPinForPeerOrAddr(targetHost.addr) ??
         (pinInputLatestRef.current.trim() ? pinInputLatestRef.current.trim() : null);
 
       const transientRejectStart = { streak: 0, firstAtMs: 0 };
@@ -7682,8 +7839,7 @@ export default function App() {
 
   const computeFastTextHash = useCallback((text: string): string => {
     let h = 2166136261 >>> 0;
-    const step = Math.max(1, Math.floor(text.length / 512));
-    for (let i = 0; i < text.length; i += step) {
+    for (let i = 0; i < text.length; i += 1) {
       h ^= text.charCodeAt(i);
       h = Math.imul(h, 16777619) >>> 0;
     }
@@ -7912,21 +8068,43 @@ export default function App() {
         }
 
         if (decision.action === "pull_remote_text") {
+          const prevSmartSig = lastSmartReconciledSigRef.current;
+          const prevLocalText = lastLocalClipboardTextRef.current;
+          const prevAppliedEntry = lastAppliedRemoteTextByHostRef.current.get(host.host_id);
+          const appliedToken = {
+            seq: remote.seq > 0 ? remote.seq : (prevAppliedEntry?.seq ?? 0),
+            hash: computeFastTextHash(decision.text),
+          };
           lastSmartReconciledSigRef.current = decision.signature;
           lastLocalClipboardTextRef.current = decision.text;
           if (remote.seq > 0) {
             lastSyncedRemoteClipSeqRef.current = remote.seq;
             lastSyncedRemoteClipSeqByHostRef.current.set(host.host_id, remote.seq);
           }
-          lastAppliedRemoteTextByHostRef.current.set(host.host_id, {
-            seq: remote.seq > 0 ? remote.seq : 0,
-            hash: computeFastTextHash(decision.text),
-          });
+          lastAppliedRemoteTextByHostRef.current.set(host.host_id, appliedToken);
           remoteClipboardOwnedRef.current = true;
           setPendingRemoteClipboardBanner(null);
-          const writeTask = copyTextSafe(decision.text, host.host_id);
+          const writeTask = localClipboardWritePromiseRef.current
+            .catch(() => {})
+            .then(() => copyTextSafe(decision.text, host.host_id));
           localClipboardWritePromiseRef.current = writeTask;
           const ok = await writeTask;
+          if (!ok) {
+            if (lastAppliedRemoteTextByHostRef.current.get(host.host_id) === appliedToken) {
+              if (prevAppliedEntry) {
+                lastAppliedRemoteTextByHostRef.current.set(host.host_id, prevAppliedEntry);
+              } else {
+                lastAppliedRemoteTextByHostRef.current.delete(host.host_id);
+              }
+            }
+            if (lastSmartReconciledSigRef.current === decision.signature) {
+              lastSmartReconciledSigRef.current = prevSmartSig;
+            }
+            if (lastLocalClipboardTextRef.current === decision.text) {
+              lastLocalClipboardTextRef.current = prevLocalText;
+            }
+            return;
+          }
           if (ok) {
             void remoteApi
               .readLocalClipboardBundle(false, null, false)
@@ -8160,10 +8338,31 @@ export default function App() {
       const textHash = computeFastTextHash(text);
       const prevApplied = lastAppliedRemoteTextByHostRef.current.get(hostKey);
       if (
-        prevApplied &&
-        prevApplied.hash === textHash &&
-        (remoteSeq <= 0 || remoteSeq === prevApplied.seq)
+        shouldSkipDuplicateRemoteClipboardText(
+          prevApplied,
+          remoteSeq,
+          textHash,
+          lastLocalClipboardTextRef.current === text
+        )
       ) {
+        if (remoteSeq > 0) {
+          const prevRemoteSeq = lastSyncedRemoteClipSeqByHostRef.current.get(hostKey) ?? 0;
+          if (remoteSeq > prevRemoteSeq) {
+            lastSyncedRemoteClipSeqByHostRef.current.set(hostKey, remoteSeq);
+          }
+          if (sourceHostId && activeHostIdRef.current === sourceHostId) {
+            lastSyncedRemoteClipSeqRef.current = Math.max(
+              lastSyncedRemoteClipSeqRef.current,
+              remoteSeq
+            );
+          }
+          if (prevApplied && remoteSeq > prevApplied.seq) {
+            lastAppliedRemoteTextByHostRef.current.set(hostKey, {
+              seq: remoteSeq,
+              hash: textHash,
+            });
+          }
+        }
         return false;
       }
       if (remoteSeq > 0) {
@@ -8178,10 +8377,11 @@ export default function App() {
           );
         }
       }
-      lastAppliedRemoteTextByHostRef.current.set(hostKey, {
+      const appliedToken = {
         seq: remoteSeq > 0 ? remoteSeq : (prevApplied?.seq ?? 0),
         hash: textHash,
-      });
+      };
+      lastAppliedRemoteTextByHostRef.current.set(hostKey, appliedToken);
 
       const writeTask = localClipboardWritePromiseRef.current
         .catch(() => {})
@@ -8214,7 +8414,13 @@ export default function App() {
       localClipboardWritePromiseRef.current = writeTask;
       const wrote = await writeTask;
       if (!wrote) {
-        lastAppliedRemoteTextByHostRef.current.delete(hostKey);
+        if (lastAppliedRemoteTextByHostRef.current.get(hostKey) === appliedToken) {
+          if (prevApplied) {
+            lastAppliedRemoteTextByHostRef.current.set(hostKey, prevApplied);
+          } else {
+            lastAppliedRemoteTextByHostRef.current.delete(hostKey);
+          }
+        }
         return false;
       }
 
@@ -8227,7 +8433,12 @@ export default function App() {
       ) {
         void reconcileSmartClipboardRef.current?.();
       } else if (opts?.showSyncedToast && (!sourceHostId || nowActive === sourceHostId)) {
-        showToast(tFuncRef.current("stage.autoClipSyncedToast"));
+        const toastSig = `text:${textHash}`;
+        const nowToastMs = Date.now();
+        if (shouldShowAutoClipSyncedToast(lastAutoClipToastRef.current, toastSig, nowToastMs)) {
+          lastAutoClipToastRef.current = { sig: toastSig, atMs: nowToastMs };
+          showToast(tFuncRef.current("stage.autoClipSyncedToast"));
+        }
       }
       return true;
     },
@@ -8735,7 +8946,8 @@ export default function App() {
 
         const snap = retainedStageLatestRef.current;
         const savedPin =
-          (snap?.host.addr ? savedAddrPinsRef.current.get(snap.host.addr) : null) ??
+          lookupSavedPinForPeerOrAddr(handoff.hostId) ??
+          (snap?.host.addr ? lookupSavedPinForPeerOrAddr(snap.host.addr) : null) ??
           (pinInputLatestRef.current.trim() ? pinInputLatestRef.current.trim() : null);
 
         try {
@@ -11523,6 +11735,8 @@ export default function App() {
         setDataSaver(savedDisplayPrefs.dataSaver);
         preferredCodecRef.current = savedDisplayPrefs.preferredCodec;
         setPreferredCodec(savedDisplayPrefs.preferredCodec);
+        videoDecoderModeRef.current = savedDisplayPrefs.decoderMode;
+        setVideoDecoderMode(savedDisplayPrefs.decoderMode);
         setLiveYuv444(false);
       }
       setStageStreamHint({
@@ -12267,12 +12481,16 @@ export default function App() {
                 .catch(() => {});
             }
           },
-          support.hardwareAcceleration,
+          resolveDecoderHardwareAcceleration(
+            videoDecoderModeRef.current,
+            support.hardwareAcceleration
+          ),
           !hevcRuntimeFailedRef.current ? support.hevcCodec ?? null : null,
           () => resubscribeAfterCodecFallback("hevc"),
           {
             av1Codec: !av1RuntimeFailedRef.current ? support.av1Codec ?? null : null,
             vp9Codec: !vp9RuntimeFailedRef.current ? support.vp9Codec ?? null : null,
+            decoderMode: videoDecoderModeRef.current,
             onActiveCodecChange: (codec) => {
               if (cancelled) return;
               activeDecoderCodec = codec;
@@ -14385,12 +14603,15 @@ export default function App() {
             rawMoveY = warpComp.moveY;
             const winW = Math.max(200, window.innerWidth || wrapRect.width || 800);
             const winH = Math.max(200, window.innerHeight || wrapRect.height || 600);
+            const warpEdgeFrac = heldMouseButtonsRef.current !== 0 ? 0.1 : 0.22;
+            const hasMotion = rawMoveX !== 0 || rawMoveY !== 0;
             if (
               !pendingNativeWarpRef.current &&
-              (e.clientX < winW * 0.22 ||
-                e.clientX > winW * 0.78 ||
-                e.clientY < winH * 0.22 ||
-                e.clientY > winH * 0.78)
+              hasMotion &&
+              (e.clientX < winW * warpEdgeFrac ||
+                e.clientX > winW * (1 - warpEdgeFrac) ||
+                e.clientY < winH * warpEdgeFrac ||
+                e.clientY > winH * (1 - warpEdgeFrac))
             ) {
               pendingNativeWarpRef.current = {
                 at: nowMs,
@@ -14582,9 +14803,9 @@ export default function App() {
               probe.active &&
               !curDrag &&
               !probe.probeInFlight &&
-              probe.probedCount < 2 &&
+              probe.probedCount < 1 &&
               Math.hypot(e.clientX - probe.startX, e.clientY - probe.startY) >= 18 &&
-              nowMs - probe.downAt >= (probe.probedCount === 0 ? 150 : 480)
+              nowMs - probe.downAt >= 220
             ) {
               probe.probeInFlight = true;
               probe.probedCount += 1;
@@ -14907,12 +15128,14 @@ export default function App() {
       const metrics = stageMetricsRef.current;
       const isLocked = relativeMouseLocked || relativeMouseLockedRef.current;
       const unlockedHover = unlockedOverflowHoverRef.current;
-      const canUnlockedPan =
-        !isLocked &&
-        unlockedHover.active &&
-        !handToolActiveRef.current &&
-        !spacePanHeldRef.current &&
-        !isMobileClient();
+      const canUnlockedPan = shouldAllowUnlockedEdgeAutoPan({
+        isLocked,
+        active: unlockedHover.active,
+        buttons: unlockedHover.buttons | heldMouseButtonsRef.current,
+        handToolActive: handToolActiveRef.current,
+        spacePanHeld: spacePanHeldRef.current,
+        isMobile: isMobileClient(),
+      });
 
       if (!metrics || !metrics.isOverflowing || (!isLocked && !canUnlockedPan)) {
         setEdgePushGlow((prev) =>
@@ -15059,12 +15282,14 @@ export default function App() {
       if (cancelled || rafId !== 0) return;
       const metrics = stageMetricsRef.current;
       const isLocked = relativeMouseLocked || relativeMouseLockedRef.current;
-      const canUnlockedPan =
-        !isLocked &&
-        unlockedOverflowHoverRef.current.active &&
-        !handToolActiveRef.current &&
-        !spacePanHeldRef.current &&
-        !isMobileClient();
+      const canUnlockedPan = shouldAllowUnlockedEdgeAutoPan({
+        isLocked,
+        active: unlockedOverflowHoverRef.current.active,
+        buttons: unlockedOverflowHoverRef.current.buttons | heldMouseButtonsRef.current,
+        handToolActive: handToolActiveRef.current,
+        spacePanHeld: spacePanHeldRef.current,
+        isMobile: isMobileClient(),
+      });
       if (!metrics || !metrics.isOverflowing || (!isLocked && !canUnlockedPan)) {
         return;
       }
@@ -16706,6 +16931,7 @@ export default function App() {
         setHybridTileDecodeMs(0);
         cursorBitmapLruRef.current?.clear();
         tileHistoryCacheRef.current?.clear();
+        armTileHistoryEpochGrace();
       }
       const hostId = activeHost?.host_id ?? activeHostIdRef.current;
       const tid = activeTarget?.id ?? activeTargetIdRef.current;
@@ -16963,6 +17189,7 @@ export default function App() {
       });
       activeH264DecoderRef.current?.resetForResubscribe();
       tileHistoryCacheRef.current?.clear();
+      armTileHistoryEpochGrace();
       void remoteApi
         .subscribeRemoteStream(
           activeHost.host_id,
@@ -17101,6 +17328,25 @@ export default function App() {
       t,
       userStreamFps,
     ]
+  );
+
+  const handleChangeVideoDecoderMode = useCallback(
+    (next: VideoDecoderMode) => {
+      const targetHostId = activeHost?.host_id ?? activeHostIdRef.current;
+      const saved = saveVideoDecoderMode(next, targetHostId);
+      setVideoDecoderMode(saved);
+      videoDecoderModeRef.current = saved;
+      if (activeH264DecoderRef.current) {
+        activeH264DecoderRef.current.setDecoderMode(
+          saved,
+          h264CodecRef.current?.hardwareAcceleration ?? "prefer-hardware"
+        );
+      }
+      if (activeHost?.host_id && activeHost.connected) {
+        void remoteApi.requestRemoteKeyframe(activeHost.host_id).catch(() => {});
+      }
+    },
+    [activeHost]
   );
 
   const handleChangeDesktopCursorMode = useCallback(
@@ -17497,6 +17743,7 @@ export default function App() {
       if (!isActive) {
         cursorBitmapLruRef.current?.clear();
         tileHistoryCacheRef.current?.clear();
+        armTileHistoryEpochGrace();
         if (activeHost?.host_id) {
           void remoteApi.requestRemoteKeyframe(activeHost.host_id).catch(() => {});
         }
@@ -18102,9 +18349,11 @@ export default function App() {
             // proceed with current local preferences if old passphrase no longer matches
           }
         }
-        await remoteApi.setSessionPrefsSyncPassphrase(null).catch(() => {});
-        setSessionPrefsSyncPassphraseState(null);
-        sessionPrefsSyncPassphraseRef.current = null;
+        if (!powerWebhookSyncEnabledRef.current) {
+          await remoteApi.setSessionPrefsSyncPassphrase(null).catch(() => {});
+          setSessionPrefsSyncPassphraseState(null);
+          sessionPrefsSyncPassphraseRef.current = null;
+        }
         localSessionPrefsOptOutRef.current = false;
         try {
           window.localStorage.removeItem("kuku-remote-session-prefs-sync-optout");
@@ -18149,9 +18398,11 @@ export default function App() {
             // ignore
           }
           if (opts.wipeCloudCopy) {
-            await remoteApi.setSessionPrefsSyncPassphrase(null).catch(() => {});
-            setSessionPrefsSyncPassphraseState(null);
-            sessionPrefsSyncPassphraseRef.current = null;
+            if (!powerWebhookSyncEnabledRef.current) {
+              await remoteApi.setSessionPrefsSyncPassphrase(null).catch(() => {});
+              setSessionPrefsSyncPassphraseState(null);
+              sessionPrefsSyncPassphraseRef.current = null;
+            }
             const wiped = await buildSyncedSessionPrefsEnvelope({
               enabled: false,
               authMode: sessionPrefsSyncAuthModeRef.current,
@@ -18231,6 +18482,140 @@ export default function App() {
       }
     },
     [pushCloudPrefsNow, showToast, t]
+  );
+
+  const handleUpdatePowerWebhookCloudSync = useCallback(
+    async (opts: {
+      enabled: boolean;
+      passphrase?: string | null;
+      wipeCloudCopy?: boolean;
+    }): Promise<boolean> => {
+      try {
+        if (!opts.enabled) {
+          setPowerWebhookSyncEnabled(false);
+          powerWebhookSyncEnabledRef.current = false;
+          localPowerWebhookOptOutRef.current = true;
+          try {
+            window.localStorage.removeItem(DEVICE_POWER_WEBHOOK_SYNC_ENABLED_KEY);
+            window.localStorage.setItem(DEVICE_POWER_WEBHOOK_SYNC_OPTOUT_KEY, "1");
+          } catch {
+            // ignore
+          }
+          if (opts.wipeCloudCopy) {
+            await pushCloudPrefsNow({ powerWebhooksEnvelopeOverride: null });
+            setHasCloudPowerWebhookEnvelope(false);
+            setPowerWebhookSyncNeedsUnlock(false);
+            lastMergedPowerWebhookTsRef.current = 0;
+            showToast(t("powerWebhook.syncWipedToast"));
+          } else {
+            showToast(t("powerWebhook.syncDisabledToast"));
+          }
+          return true;
+        }
+        const cleanPass = (
+          (opts.passphrase !== undefined
+            ? opts.passphrase
+            : sessionPrefsSyncPassphraseRef.current) ?? ""
+        ).trim();
+        if ([...cleanPass].length < 6) {
+          showToast(t("powerWebhook.syncPassphraseTooShort"));
+          return false;
+        }
+        const existingEnv = parseCloudClientPreferences(
+          accountLatestRef.current?.client_prefs_json
+        )?.powerWebhooks;
+        if (existingEnv?.enabled && existingEnv.mode === "e2ee" && existingEnv.encryptedBundle) {
+          try {
+            const decoded = await decryptSyncedPowerWebhooksEnvelope(existingEnv, cleanPass);
+            applyingRemotePowerWebhookRef.current = true;
+            try {
+              mergeDevicePowerWebhooksFromCloud(decoded);
+            } finally {
+              applyingRemotePowerWebhookRef.current = false;
+            }
+          } catch {
+            // Refuse silently clobbering another device's encrypted cloud webhooks on passphrase mismatch.
+            setPowerWebhookSyncNeedsUnlock(true);
+            showToast(t("powerWebhook.syncWrongPassphrase"));
+            return false;
+          }
+        }
+        await remoteApi.setSessionPrefsSyncPassphrase(cleanPass);
+        setSessionPrefsSyncPassphraseState(cleanPass);
+        sessionPrefsSyncPassphraseRef.current = cleanPass;
+        localPowerWebhookOptOutRef.current = false;
+        setPowerWebhookSyncEnabled(true);
+        powerWebhookSyncEnabledRef.current = true;
+        setPowerWebhookSyncNeedsUnlock(false);
+        powerWebhookSyncNeedsUnlockRef.current = false;
+        try {
+          window.localStorage.setItem(DEVICE_POWER_WEBHOOK_SYNC_ENABLED_KEY, "1");
+          window.localStorage.removeItem(DEVICE_POWER_WEBHOOK_SYNC_OPTOUT_KEY);
+        } catch {
+          // ignore
+        }
+        const env = await buildSyncedPowerWebhooksEnvelope({
+          enabled: true,
+          passphrase: cleanPass,
+        });
+        await pushCloudPrefsNow({ powerWebhooksEnvelopeOverride: env });
+        setHasCloudPowerWebhookEnvelope(Boolean(env?.enabled));
+        if (env) lastMergedPowerWebhookTsRef.current = env.updatedAtMs;
+        showToast(t("powerWebhook.syncEnabledToast"));
+        return true;
+      } catch (err) {
+        showToast(localizeRemoteError(err, t));
+        return false;
+      }
+    },
+    [pushCloudPrefsNow, showToast, t]
+  );
+
+  const handleUnlockPowerWebhookCloudSync = useCallback(
+    async (passphrase: string): Promise<boolean> => {
+      const cleanPass = passphrase.trim();
+      if (!cleanPass) return false;
+      const existingEnv = parseCloudClientPreferences(
+        accountLatestRef.current?.client_prefs_json
+      )?.powerWebhooks;
+      if (!existingEnv?.enabled || !existingEnv.encryptedBundle) {
+        await remoteApi.setSessionPrefsSyncPassphrase(cleanPass);
+        setSessionPrefsSyncPassphraseState(cleanPass);
+        sessionPrefsSyncPassphraseRef.current = cleanPass;
+        setPowerWebhookSyncNeedsUnlock(false);
+        return true;
+      }
+      try {
+        const decoded = await decryptSyncedPowerWebhooksEnvelope(existingEnv, cleanPass);
+        await remoteApi.setSessionPrefsSyncPassphrase(cleanPass);
+        setSessionPrefsSyncPassphraseState(cleanPass);
+        sessionPrefsSyncPassphraseRef.current = cleanPass;
+        localPowerWebhookOptOutRef.current = false;
+        setPowerWebhookSyncEnabled(true);
+        powerWebhookSyncEnabledRef.current = true;
+        setPowerWebhookSyncNeedsUnlock(false);
+        powerWebhookSyncNeedsUnlockRef.current = false;
+        try {
+          window.localStorage.setItem(DEVICE_POWER_WEBHOOK_SYNC_ENABLED_KEY, "1");
+          window.localStorage.removeItem(DEVICE_POWER_WEBHOOK_SYNC_OPTOUT_KEY);
+        } catch {
+          // ignore
+        }
+        lastMergedPowerWebhookTsRef.current = existingEnv.updatedAtMs;
+        applyingRemotePowerWebhookRef.current = true;
+        try {
+          mergeDevicePowerWebhooksFromCloud(decoded);
+        } finally {
+          applyingRemotePowerWebhookRef.current = false;
+        }
+        showToast(t("powerWebhook.syncUnlockedToast"));
+        return true;
+      } catch {
+        showToast(t("powerWebhook.syncWrongPassphrase"));
+        return false;
+      }
+    },
+    [showToast, t]
   );
 
   const handleUnlockSessionPrefsSync = useCallback(
@@ -18658,6 +19043,8 @@ export default function App() {
           setDataSaver(hostDisplayPrefs.dataSaver);
           preferredCodecRef.current = hostDisplayPrefs.preferredCodec;
           setPreferredCodec(hostDisplayPrefs.preferredCodec);
+          videoDecoderModeRef.current = hostDisplayPrefs.decoderMode;
+          setVideoDecoderMode(hostDisplayPrefs.decoderMode);
           setLiveYuv444(false);
           void refreshHostsRef.current?.();
         } else {
@@ -20388,7 +20775,18 @@ export default function App() {
                   }
                 }
                 if (res.written > 0) {
-                  showToast(tFuncRef.current("stage.autoClipSyncedToast"));
+                  const toastSig = `image:${res.imageSha256 ?? imgSig}`;
+                  const nowToastMs = Date.now();
+                  if (
+                    shouldShowAutoClipSyncedToast(
+                      lastAutoClipToastRef.current,
+                      toastSig,
+                      nowToastMs
+                    )
+                  ) {
+                    lastAutoClipToastRef.current = { sig: toastSig, atMs: nowToastMs };
+                    showToast(tFuncRef.current("stage.autoClipSyncedToast"));
+                  }
                 }
               } else if (activeHostIdRef.current) {
                 void reconcileSmartClipboardRef.current?.();
@@ -20902,6 +21300,8 @@ export default function App() {
         };
       })()}
       onChangePreferredCodec={handleChangePreferredCodec}
+      videoDecoderMode={videoDecoderMode}
+      onChangeVideoDecoderMode={handleChangeVideoDecoderMode}
       sessionTrafficBytes={sessionTrafficBytes}
       liveRttMs={liveRttMs || activeHost?.rtt_ms || 0}
       udpFastActive={udpFastActive}
@@ -22381,6 +22781,11 @@ export default function App() {
       onUpdateSessionPrefsSyncWithPassphrase={handleUpdateSessionPrefsSyncWithPassphrase}
       onUnlockSessionPrefsSync={handleUnlockSessionPrefsSync}
       onDisableSessionPrefsSync={handleDisableSessionPrefsSync}
+      powerWebhookSyncEnabled={powerWebhookSyncEnabled}
+      powerWebhookSyncNeedsUnlock={powerWebhookSyncNeedsUnlock}
+      hasCloudPowerWebhookEnvelope={hasCloudPowerWebhookEnvelope}
+      onUpdatePowerWebhookCloudSync={handleUpdatePowerWebhookCloudSync}
+      onUnlockPowerWebhookCloudSync={handleUnlockPowerWebhookCloudSync}
       onShowToast={showToast}
       onOpenAddModal={() => {
         setAddDeviceInitialTab("lan");
@@ -22417,6 +22822,18 @@ export default function App() {
         setActiveSection((sec) => nextSectionAfterHostCleared(sec));
         setSessionPrefsSyncPassphraseState(null);
         sessionPrefsSyncPassphraseRef.current = null;
+        setPowerWebhookSyncEnabled(false);
+        powerWebhookSyncEnabledRef.current = false;
+        localPowerWebhookOptOutRef.current = false;
+        setPowerWebhookSyncNeedsUnlock(false);
+        setHasCloudPowerWebhookEnvelope(false);
+        lastMergedPowerWebhookTsRef.current = 0;
+        try {
+          window.localStorage.removeItem(DEVICE_POWER_WEBHOOK_SYNC_ENABLED_KEY);
+          window.localStorage.removeItem(DEVICE_POWER_WEBHOOK_SYNC_OPTOUT_KEY);
+        } catch {
+          // ignore
+        }
         void remoteApi.setSessionPrefsSyncPassphrase(null).catch(() => {});
         void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
       })
@@ -23101,7 +23518,13 @@ export default function App() {
                 void remoteApi
                   .triggerRemoteHostUpdate(hostId)
                   .then(() => showToast(t("portMapping.upgradeHostBtn")))
-                  .catch((e) => showToast(localizeRemoteError(e, t)));
+                  .catch((e) => {
+                    if (isExpectedHandoffDisconnectError(e)) {
+                      showToast(t("stage.hostOtaStageHandoff"));
+                    } else {
+                      showToast(localizeRemoteError(e, t));
+                    }
+                  });
               }}
               onClose={() => {
                 setPortMappingModalOpen(false);

@@ -76,6 +76,7 @@ import {
   type PreferredVideoCodec,
   type StageShortcutPreferences,
   type StageTopBarMode,
+  type VideoDecoderMode,
   type WinToMacModifierMap,
 } from "../utils/stageViewportPreferences";
 import { isLocalMacClient } from "../utils/hidKeyMap";
@@ -200,6 +201,8 @@ export interface DesktopStageBarProps {
   preferredCodec?: PreferredVideoCodec;
   supportedCodecs?: { h264: boolean; hevc: boolean; av1: boolean; vp9: boolean };
   onChangePreferredCodec?: (codec: PreferredVideoCodec) => void;
+  videoDecoderMode?: VideoDecoderMode;
+  onChangeVideoDecoderMode?: (mode: VideoDecoderMode) => void;
   onChangeQualityPreset?: (preset: StreamQualityPreset) => void;
   onChangeTargetFps?: (fps: number | null) => void;
   onApplyStreamQuality?: (preset: StreamQualityPreset, customMbps: number | null) => void;
@@ -506,6 +509,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     preferredCodec = "auto",
     supportedCodecs,
     onChangePreferredCodec,
+    videoDecoderMode = "auto",
+    onChangeVideoDecoderMode,
     onChangeQualityPreset,
     onChangeTargetFps,
     onApplyStreamQuality,
@@ -4081,7 +4086,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
               {onToggleOneToOneFullscreen && (
                 <Button variant="ghost" size="xs"
                   type="button"
-                  className={`kr-pro-badge-pill kr-pro-compact-hide${isOneToOneFullscreen ? " accent" : ""}`}
+                  className={`kr-pro-badge-pill${isOneToOneFullscreen ? " accent" : ""}`}
                   title={
                     isOneToOneFullscreen
                       ? t("stage.exitOneToOneFullscreenTitle")
@@ -4549,6 +4554,43 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </div>
                       );
                     })()}
+
+                    {onChangeVideoDecoderMode && (
+                      <div className="kr-pro-inline-col" style={{ gap: 4 }}>
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            color: "var(--text-muted)",
+                            lineHeight: 1.35,
+                          }}
+                        >
+                          {t("stage.videoDecoderLabel")}
+                        </span>
+                        <div className="kr-pro-seg-row" style={{ flexWrap: "wrap" }}>
+                          {(
+                            [
+                              { value: "auto", label: t("stage.videoDecoderAutoShort") },
+                              { value: "hardware", label: t("stage.videoDecoderHardwareShort") },
+                              { value: "software", label: t("stage.videoDecoderSoftwareShort") },
+                            ] as Array<{ value: VideoDecoderMode; label: string }>
+                          ).map((opt) => (
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              key={opt.value}
+                              type="button"
+                              disabled={!isTargetRunning}
+                              aria-pressed={videoDecoderMode === opt.value}
+                              title={t("stage.videoDecoderHint")}
+                              className={`kr-pro-seg-btn${videoDecoderMode === opt.value ? " active" : ""}`}
+                              onClick={() => onChangeVideoDecoderMode(opt.value)}
+                            >
+                              {opt.label}
+                            </Button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
 
                     {isDesktopTarget &&
                       activeTarget &&
@@ -6300,10 +6342,14 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                       onUpdateRemoteHostUpdateStatus?.(st);
                                     })
                                     .catch((err) => {
+                                      const effMode =
+                                        remoteHostUpdateStatusRef.current?.update_mode ??
+                                        hostSt?.update_mode;
                                       const isCoreRestart =
                                         Boolean(handoffHoldRef.current) ||
                                         remoteHostUpdateStatusRef.current?.stage === "handoff_ready" ||
-                                        (hostSt?.update_mode === "core_silent" &&
+                                        ((effMode === "core_silent" ||
+                                          effMode === "full_installer") &&
                                           isExpectedHandoffDisconnectError(err));
                                       if (isCoreRestart) {
                                         observedHostOtaRef.current = true;
@@ -6314,7 +6360,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                                             handoffHoldRef.current?.newVersion ||
                                             hostSt?.latest_version ||
                                             null,
-                                          update_mode: hostSt?.update_mode ?? "core_silent",
+                                          update_mode: effMode ?? "core_silent",
                                           stage: "handoff_ready",
                                           percent: 100,
                                           file_size_bytes: hostSt?.file_size_bytes ?? 0,

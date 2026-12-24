@@ -1316,6 +1316,14 @@
     "videoCodecAv1": "AV1",
     "videoCodecVp9": "VP9",
     "videoCodecUnsupportedHint": "当前主被控端暂不支持该硬件编码或解码",
+    "videoDecoderLabel": "视频解码方式",
+    "videoDecoderAuto": "自动（优先硬解）",
+    "videoDecoderHardware": "硬件解码",
+    "videoDecoderSoftware": "软件解码",
+    "videoDecoderAutoShort": "自动",
+    "videoDecoderHardwareShort": "硬解",
+    "videoDecoderSoftwareShort": "软解",
+    "videoDecoderHint": "遇到 Linux/旧显卡硬解黑屏或花屏时，可切换为「软件解码」立即生效",
     "scaleCover": "铺满裁切",
     "scaleCoverShort": "裁切",
     "scaleCoverHint": "保持原比例铺满屏幕，超出边缘可拖动查看",
@@ -2643,6 +2651,7 @@
     "auditEmpty": "暂无安全审计事件记录。"
   },
   "errors": {
+    "insufficientStorageOta": "设备可用存储空间不足，无法保存更新包。请先清理手机或电脑存储空间（建议保留至少 200 MB）后重试。",
     "pinnedDirectFailedTimeout": "指定连接地址 {addr} 响应超时",
     "pinnedDirectFailedUnreachable": "指定连接地址 {addr} 连接失败（{reason}）",
     "authCooldown": "验证尝试过于频繁，已进入防爆破冷却保护，请等待 {sec} 秒后重试",
@@ -3061,7 +3070,7 @@
     "configuredActionBtn": "已配置（点击编辑）",
     "modalTitle": "自定义远程开机 Webhook",
     "modalDesc": "可选功能：为「{name}」配置客户端本地 HTTP(S) 开机触发器（如智能插座 + BIOS 通电自启在无局域网节点时外网开机）。普通电脑 Wake-on-LAN 无需配置此项，直接点击「远程开机 (WoL)」即可唤醒。",
-    "localPrivacyHint": "隐私与安全说明：Webhook 地址、请求头与密钥仅保存在您本机客户端，绝不会上传至云端服务器或写入诊断日志。",
+    "localPrivacyHint": "隐私与安全说明：默认仅保存在您本机客户端，绝不写入诊断日志。如需在同账号多台设备间共享，可在「远程开机 Webhook」设置中按需开启端到端加密同步（仅上传 kuku-webhook://enc1/ 密文，云端无法查看明文地址或密钥）。",
     "enabledLabel": "启用自定义开机 Webhook",
     "enabledDesc": "点击「远程开机 (WoL)」按钮时自动触发此请求",
     "triggerModeLabel": "触发策略",
@@ -3093,14 +3102,30 @@
     "presetCustomTip": "适用于米家自动化（如 Home Assistant 米家插件、Node-RED 中转或自定义 HTTP 网关）：填写接口后先点「测试触发」，再配合远程开机使用。",
     "biosAcRecoveryTip": "主板 BIOS 关键设置：使用智能插座通电开机时，请在目标电脑 BIOS 中开启「断电来电自启」（Restore on AC Power Loss → Power On），否则插座通电后电脑不会自动开机。",
     "settingsSectionTitle": "自定义开机 Webhook（智能插座 / 可选）",
-    "settingsSectionDesc": "高阶可选功能：为指定远端电脑配置本机 HTTP(S) 开机触发器（如智能插座 + BIOS 通电自启）。配置仅保存在当前客户端，启用后在首页点击该离线设备的「远程开机」时自动触发。",
+    "settingsSectionDesc": "高阶可选功能：为指定远端电脑配置 HTTP(S) 开机触发器（如智能插座 + BIOS 通电自启）。默认仅保存在本机，也可按需开启端到端加密同步到同账号其他设备。",
     "settingsStatusCountBadge": "已启用 {count} 台",
     "settingsStatusOptionalBadge": "未配置 · 可选",
     "settingsQuickConfigured": "已为 {count} 台设备启用自定义开机 Webhook · 点击展开管理",
     "settingsQuickUnconfigured": "高阶可选：配合智能插座在无局域网节点时外网开机 · 点击展开配置",
     "settingsNoDevicesHint": "暂无可配置的远端桌面设备，请先登录账号并绑定目标电脑后在此配置。",
     "modeBadgeBoth": "WoL + Webhook",
-    "modeBadgeOnly": "仅 Webhook"
+    "modeBadgeOnly": "仅 Webhook",
+    "syncCardTitle": "账号级端到端加密同步",
+    "syncCardDesc": "使用独立同步口令在本地通过 PBKDF2-SHA256 + AES-256-GCM 加密后同步到同账号设备（仅上传密文，绝不明文落库）。与「会话偏好同步」复用本机加密保险库，退出登录自动清除。",
+    "syncStatusLocalOnly": "仅本机保存",
+    "syncStatusEnabled": "已加密同步",
+    "syncStatusLocked": "待输入口令解锁",
+    "syncPassphrasePlaceholder": "设置同步口令（至少 6 位）",
+    "syncUnlockPlaceholder": "输入同步口令解锁云端 Webhook",
+    "syncEnableBtn": "开启加密同步",
+    "syncUnlockBtn": "解锁同步",
+    "syncWipeBtn": "清除云端密文副本",
+    "syncPassphraseTooShort": "同步口令至少需要 6 位字符",
+    "syncEnabledToast": "已开启开机 Webhook 端到端加密同步",
+    "syncDisabledToast": "已暂停本机开机 Webhook 同步（保留云端密文）",
+    "syncUnlockedToast": "已解锁并合并账号下的开机 Webhook",
+    "syncWipedToast": "已清除云端开机 Webhook 密文副本",
+    "syncWrongPassphrase": "同步口令不正确，无法解密云端 Webhook"
   },
   "hostWol": {
     "sectionTitle": "远程开机 (Wake-on-LAN) 被控端配置",
@@ -4494,5 +4519,12 @@
     "deleteBtn": "删除",
     "previewSummary": "待上传 {upload} · 待下载 {download} · 跳过 {skipped} · 忽略 {excluded}",
     "syncResultSummary": "同步完成：上传 {uploaded}，下载 {downloaded}，跳过 {skipped}，错误 {errors}"
+  },
+  "hostGuard": {
+    "hideToTrayTooltip": "本次会话隐藏到系统托盘"
+  },
+  "settings": {
+    "defaultFitWindowOnConnectTitle": "连接时默认自适应分辨率",
+    "defaultFitWindowOnConnectDesc": "连接桌面被控端且该设备未设置独立分辨率策略时，自动开启「适应窗口分辨率」以匹配当前控制窗口。"
   }
 }

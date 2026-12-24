@@ -1013,7 +1013,22 @@ pub fn capture_drm_monitor_into(
     if res.is_some() {
         clear_last_drm_capture_error();
     } else {
-        invalidate_drm_caches(Some(&matched.card_path));
+        let is_fatal_fd_err = last_drm_capture_error().is_some_and(|err| {
+            err.contains("errno=19)") || err.contains("errno=9)") || err.contains("errno=5)")
+        });
+        let is_transient = !is_fatal_fd_err
+            && last_drm_capture_error().is_some_and(|err| {
+                err.contains("no_primary_plane_fb")
+                    || err.contains("no_active_crtcs")
+                    || err.contains("detile_dmabuf_failed")
+                    || err.contains("prime_handle_to_fd_failed")
+                    || err.contains("getfb_failed")
+            });
+        if is_transient {
+            invalidate_drm_caches(None);
+        } else {
+            invalidate_drm_caches(Some(&matched.card_path));
+        }
     }
     res
 }

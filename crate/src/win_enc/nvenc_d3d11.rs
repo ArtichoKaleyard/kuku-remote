@@ -101,17 +101,34 @@ impl Drop for ThreadErrorModeGuard {
     }
 }
 
-struct WinNvencLibrary {
+struct WinNvencModule {
     _module: HMODULE,
+    create_instance: FnNvEncodeApiCreateInstance,
+    max_ver_raw: u32,
+    preferred_profile: NvencApiProfile,
+}
+
+// SAFETY: `_module` is kept loaded for process lifetime (`OnceLock`) and `create_instance` is an
+// immutable exported DLL entry point serialized by `nvenc_loader_lock()`.
+unsafe impl Send for WinNvencModule {}
+// SAFETY: Same as `Send`.
+unsafe impl Sync for WinNvencModule {}
+
+#[derive(Clone, Copy)]
+struct WinNvencLibrary {
     profile: NvencApiProfile,
     fn_list: NvEncodeApiFunctionList,
 }
 
-// SAFETY: `_module` is kept loaded for process lifetime (`OnceLock`) and `fn_list` holds
-// immutable driver function pointers.
+// SAFETY: `fn_list` holds immutable driver function pointers from the process-lifetime DLL.
 unsafe impl Send for WinNvencLibrary {}
 // SAFETY: Same as `Send`.
 unsafe impl Sync for WinNvencLibrary {}
+
+fn nvenc_loader_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 
 fn load_system_nvenc_module() -> Result<HMODULE, String> {
     let _err_guard = ThreadErrorModeGuard::suppress_dll_dialogs();
@@ -148,9 +165,9 @@ fn load_system_nvenc_module() -> Result<HMODULE, String> {
         .map_err(|e| format!("{dll_name_str} unavailable: {e}"))
 }
 
-fn load_nvenc_library() -> Result<&'static WinNvencLibrary, String> {
-    static LIB: OnceLock<Result<WinNvencLibrary, String>> = OnceLock::new();
-    LIB.get_or_init(|| {
+fn load_nvenc_module() -> Result<&'static WinNvencModule, String> {
+    static MOD: OnceLock<Result<WinNvencModule, String>> = OnceLock::new();
+    MOD.get_or_init(|| {
         let hmod = load_system_nvenc_module()?;
         let (get_max_ver, create_instance): (
             FnNvEncodeApiGetMaxSupportedVersion,
@@ -186,64 +203,65 @@ fn load_nvenc_library() -> Result<&'static WinNvencLibrary, String> {
                 nvenc_status_name(st_ver)
             ));
         }
-        let mut profile = NvencApiProfile::negotiate(max_ver_raw).ok_or_else(|| {
+        let preferred_profile = NvencApiProfile::negotiate(max_ver_raw).ok_or_else(|| {
             format!(
-                "installed NVENC driver API {}.{} is older than required 11.1",
+                "installed NVENC driver API {}.{} (0x{max_ver_raw:x}) is older than required 11.1",
                 max_ver_raw >> 4,
                 max_ver_raw & 0x0f
             )
         })?;
 
-        let mut fn_list = NvEncodeApiFunctionList {
-            version: profile.function_list_ver(),
-            ..Default::default()
-        };
-        let mut inst_st = unsafe { create_instance(&mut fn_list) };
-        if inst_st == crate::nvenc_abi::NV_ENC_ERR_INVALID_VERSION
-            && profile == NvencApiProfile::V12_0
-        {
-            profile = NvencApiProfile::V11_1;
-            fn_list = NvEncodeApiFunctionList {
-                version: profile.function_list_ver(),
-                ..Default::default()
-            };
-            inst_st = unsafe { create_instance(&mut fn_list) };
-        }
-        if inst_st != NV_ENC_SUCCESS {
-            return Err(format!(
-                "NvEncodeAPICreateInstance(v{}) failed: {} ({inst_st})",
-                profile.label(),
-                nvenc_status_name(inst_st)
-            ));
-        }
-
-        // Ensure every core entry point used by the D3D11 session is present.
-        if fn_list.nv_enc_open_encode_session_ex.is_none()
-            || fn_list.nv_enc_get_encode_guid_count.is_none()
-            || fn_list.nv_enc_get_encode_guids.is_none()
-            || fn_list.nv_enc_initialize_encoder.is_none()
-            || fn_list.nv_enc_create_bitstream_buffer.is_none()
-            || fn_list.nv_enc_destroy_bitstream_buffer.is_none()
-            || fn_list.nv_enc_register_resource.is_none()
-            || fn_list.nv_enc_unregister_resource.is_none()
-            || fn_list.nv_enc_map_input_resource.is_none()
-            || fn_list.nv_enc_unmap_input_resource.is_none()
-            || fn_list.nv_enc_encode_picture.is_none()
-            || fn_list.nv_enc_lock_bitstream.is_none()
-            || fn_list.nv_enc_unlock_bitstream.is_none()
-            || fn_list.nv_enc_destroy_encoder.is_none()
-        {
-            return Err("nvEncodeAPI function list is missing required D3D11 entry points".into());
-        }
-
-        Ok(WinNvencLibrary {
+        Ok(WinNvencModule {
             _module: hmod,
-            profile,
-            fn_list,
+            create_instance,
+            max_ver_raw,
+            preferred_profile,
         })
     })
     .as_ref()
     .map_err(|e| e.clone())
+}
+
+fn create_nvenc_fn_list(
+    module: &WinNvencModule,
+    profile: NvencApiProfile,
+) -> Result<WinNvencLibrary, String> {
+    let mut fn_list = NvEncodeApiFunctionList {
+        version: profile.function_list_ver(),
+        ..Default::default()
+    };
+    let inst_st = unsafe { (module.create_instance)(&mut fn_list) };
+    if inst_st != NV_ENC_SUCCESS {
+        return Err(format!(
+            "NvEncodeAPICreateInstance(v{}, max_ver=v{}.{} [0x{:x}]) failed: {} ({inst_st})",
+            profile.label(),
+            module.max_ver_raw >> 4,
+            module.max_ver_raw & 0x0f,
+            module.max_ver_raw,
+            nvenc_status_name(inst_st)
+        ));
+    }
+
+    // Ensure every core entry point used by the D3D11 session is present.
+    if fn_list.nv_enc_open_encode_session_ex.is_none()
+        || fn_list.nv_enc_get_encode_guid_count.is_none()
+        || fn_list.nv_enc_get_encode_guids.is_none()
+        || fn_list.nv_enc_initialize_encoder.is_none()
+        || fn_list.nv_enc_create_bitstream_buffer.is_none()
+        || fn_list.nv_enc_destroy_bitstream_buffer.is_none()
+        || fn_list.nv_enc_register_resource.is_none()
+        || fn_list.nv_enc_unregister_resource.is_none()
+        || fn_list.nv_enc_map_input_resource.is_none()
+        || fn_list.nv_enc_unmap_input_resource.is_none()
+        || fn_list.nv_enc_encode_picture.is_none()
+        || fn_list.nv_enc_lock_bitstream.is_none()
+        || fn_list.nv_enc_unlock_bitstream.is_none()
+        || fn_list.nv_enc_destroy_encoder.is_none()
+    {
+        return Err("nvEncodeAPI function list is missing required D3D11 entry points".into());
+    }
+
+    Ok(WinNvencLibrary { profile, fn_list })
 }
 
 fn create_d3d11_device_for_luid(luid: u64) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
@@ -283,9 +301,9 @@ fn shared_d3d11_device_pool() -> &'static Mutex<HashMap<u64, (ID3D11Device, ID3D
 }
 
 /// Acquires a shared thread-safe `ID3D11Device` + `ID3D11DeviceContext` for `luid` so
-/// `DualYuv444H264Encoder` (`main_enc` + `aux_enc`) and concurrent streams share one GPU device.
+/// `DualYuv444H264Encoder`, concurrent streams, and DXGI/WGC capture share one GPU device (`docs/37` W3.3).
 /// Automatically evicts and recreates the device if a TDR / `DXGI_ERROR_DEVICE_REMOVED` occurred.
-pub(crate) fn acquire_shared_d3d11_device_for_luid(
+pub fn acquire_shared_d3d11_device_for_luid(
     luid: u64,
 ) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
     if let Ok(mut pool) = shared_d3d11_device_pool().lock()
@@ -304,41 +322,261 @@ pub(crate) fn acquire_shared_d3d11_device_for_luid(
 }
 
 /// Evicts the cached shared `ID3D11Device` for `luid` after a device-removed/TDR failure.
-pub(crate) fn evict_shared_d3d11_device_for_luid(luid: u64) {
+pub fn evict_shared_d3d11_device_for_luid(luid: u64) {
     if let Ok(mut pool) = shared_d3d11_device_pool().lock() {
         pool.remove(&luid);
     }
 }
 
-fn open_nvenc_dx11_session(
-    lib: &WinNvencLibrary,
+/// Returns the top-ranked NVIDIA hardware adapter `LUID` according to the active Windows
+/// encoder preference (`docs/37`), enabling WGC capture to initialize on the exact same shared
+/// `ID3D11Device` as NVENC for 0-CPU-readback encoding.
+pub fn preferred_nvenc_adapter_luid() -> Option<u64> {
+    let pref = active_win_encoder_preference();
+    if matches!(
+        pref.backend,
+        HostVideoEncoderBackendPref::Mft | HostVideoEncoderBackendPref::Software
+    ) {
+        return None;
+    }
+    let adapters = enumerate_hardware_adapters();
+    let order = super::select_win_nvenc_adapter_order(&adapters, &pref);
+    order.first().and_then(|&idx| adapters.get(idx)).map(|a| a.luid)
+}
+
+struct RecycledGpuTexEntry {
+    texture: ID3D11Texture2D,
+    device_ptr: usize,
+    width: u32,
+    height: u32,
+}
+
+fn gpu_bgra_tex_pool() -> &'static Mutex<Vec<RecycledGpuTexEntry>> {
+    static POOL: OnceLock<Mutex<Vec<RecycledGpuTexEntry>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+struct SharedD3d11BgraInner {
+    texture: Option<ID3D11Texture2D>,
+    device_ptr: usize,
+    width: u32,
+    height: u32,
+}
+
+// SAFETY: D3D11 devices in `shared_d3d11_device_pool` enable `ID3D11Multithread::SetMultithreadProtected(true)`
+// and `ID3D11Texture2D` is a COM object with atomic refcounting.
+unsafe impl Send for SharedD3d11BgraInner {}
+// SAFETY: Same as `Send`.
+unsafe impl Sync for SharedD3d11BgraInner {}
+
+impl Drop for SharedD3d11BgraInner {
+    fn drop(&mut self) {
+        if let Some(tex) = self.texture.take()
+            && let Ok(mut pool) = gpu_bgra_tex_pool().lock()
+            && pool.len() < 3
+        {
+            pool.retain(|e| e.device_ptr == self.device_ptr && e.width == self.width && e.height == self.height);
+            pool.push(RecycledGpuTexEntry {
+                texture: tex,
+                device_ptr: self.device_ptr,
+                width: self.width,
+                height: self.height,
+            });
+        }
+    }
+}
+
+/// Ref-counted pooled GPU-resident `DXGI_FORMAT_B8G8R8A8_UNORM` texture (`D3D11_USAGE_DEFAULT`)
+/// passed from Windows DXGI/WGC capture directly into `WinD3d11NvencEncoder::encode_d3d11_bgra_texture`
+/// with zero CPU staging readback (`docs/37` W3.3 / `#96`).
+#[derive(Clone)]
+pub struct SharedD3d11BgraTexture {
+    inner: std::sync::Arc<SharedD3d11BgraInner>,
+}
+
+impl SharedD3d11BgraTexture {
+    /// Acquires a pooled default-usage BGRA `ID3D11Texture2D` on `device`, creating a new one
+    /// only if the bounded 3-slot pool is empty or dimensions changed.
+    pub fn acquire_or_create(
+        device: &ID3D11Device,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, String> {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+        let device_ptr = device.as_raw() as usize;
+        if let Ok(mut pool) = gpu_bgra_tex_pool().lock()
+            && let Some(pos) = pool.iter().position(|e| {
+                e.device_ptr == device_ptr && e.width == width && e.height == height
+            })
+        {
+            let entry = pool.swap_remove(pos);
+            return Ok(Self {
+                inner: std::sync::Arc::new(SharedD3d11BgraInner {
+                    texture: Some(entry.texture),
+                    device_ptr,
+                    width,
+                    height,
+                }),
+            });
+        }
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex_opt: Option<ID3D11Texture2D> = None;
+        unsafe {
+            device
+                .CreateTexture2D(&desc, None, Some(&mut tex_opt))
+                .map_err(|e| format!("CreateTexture2D(shared BGRA {width}x{height}) failed: {e}"))?;
+        }
+        let texture = tex_opt.ok_or_else(|| "CreateTexture2D(shared BGRA) returned null".to_owned())?;
+        Ok(Self {
+            inner: std::sync::Arc::new(SharedD3d11BgraInner {
+                texture: Some(texture),
+                device_ptr,
+                width,
+                height,
+            }),
+        })
+    }
+
+    #[inline]
+    pub fn texture(&self) -> &ID3D11Texture2D {
+        self.inner
+            .texture
+            .as_ref()
+            .expect("SharedD3d11BgraTexture live until Drop")
+    }
+
+    #[inline]
+    pub fn device_ptr(&self) -> usize {
+        self.inner.device_ptr
+    }
+
+    #[inline]
+    pub fn width(&self) -> u32 {
+        self.inner.width
+    }
+
+    #[inline]
+    pub fn height(&self) -> u32 {
+        self.inner.height
+    }
+}
+
+/// Clears any pooled GPU BGRA textures (called when idle or on device reset).
+pub fn clear_gpu_bgra_tex_pool() {
+    if let Ok(mut pool) = gpu_bgra_tex_pool().lock() {
+        pool.clear();
+    }
+}
+
+/// Opens a D3D11 NVENC session while holding `nvenc_loader_lock()`, automatically retrying with
+/// a fresh `NvEncodeAPICreateInstance` and downgrading `V12_0 -> V11_1` if the adapter's UMD
+/// rejects v12.0 with `NV_ENC_ERR_INVALID_VERSION (15)` (e.g. older Pascal TITAN X drivers or
+/// in-process DLL version clobber).
+fn open_nvenc_dx11_session_with_fallback(
+    module: &WinNvencModule,
     device: &ID3D11Device,
-) -> Result<*mut c_void, NvencInitError> {
-    let open_ex = lib.fn_list.nv_enc_open_encode_session_ex.ok_or_else(|| {
-        NvencInitError::Permanent("missing nvEncOpenEncodeSessionEx".to_owned())
-    })?;
-    let mut params = NvEncOpenEncodeSessionExParams {
-        version: lib.profile.open_session_ex_ver(),
-        device_type: NV_ENC_DEVICE_TYPE_DIRECTX,
-        device: device.as_raw(),
-        api_version: lib.profile.api_version(),
-        ..Default::default()
-    };
-    let mut encoder: *mut c_void = ptr::null_mut();
-    let st = unsafe { open_ex(&mut params, &mut encoder) };
-    if st != NV_ENC_SUCCESS || encoder.is_null() {
+    required_codec: Option<VideoFrameCodec>,
+) -> Result<(WinNvencLibrary, *mut c_void), NvencInitError> {
+    let _guard = nvenc_loader_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut candidates = Vec::with_capacity(3);
+    candidates.push(module.preferred_profile);
+    if module.preferred_profile == NvencApiProfile::V12_0 {
+        candidates.push(NvencApiProfile::V12_0);
+        candidates.push(NvencApiProfile::V11_1);
+    }
+
+    let mut last_err = NvencInitError::Permanent("no NVENC API profile candidates".to_owned());
+    let mut saw_invalid_version = false;
+    for (attempt_idx, profile) in candidates.into_iter().enumerate() {
+        if let Some(codec) = required_codec
+            && codec_to_nvenc_guid(codec, profile).is_none()
+        {
+            if !saw_invalid_version {
+                last_err = NvencInitError::Permanent(format!(
+                    "Windows D3D11 NVENC v{} does not support codec {codec:?} (max_ver=v{}.{} [0x{:x}])",
+                    profile.label(),
+                    module.max_ver_raw >> 4,
+                    module.max_ver_raw & 0x0f,
+                    module.max_ver_raw
+                ));
+            }
+            continue;
+        }
+        let lib = match create_nvenc_fn_list(module, profile) {
+            Ok(l) => l,
+            Err(e) => {
+                last_err = NvencInitError::Permanent(e);
+                continue;
+            }
+        };
+        let open_ex = match lib.fn_list.nv_enc_open_encode_session_ex {
+            Some(f) => f,
+            None => {
+                last_err = NvencInitError::Permanent("missing nvEncOpenEncodeSessionEx".to_owned());
+                continue;
+            }
+        };
+        let mut params = NvEncOpenEncodeSessionExParams {
+            version: lib.profile.open_session_ex_ver(),
+            device_type: NV_ENC_DEVICE_TYPE_DIRECTX,
+            device: device.as_raw(),
+            api_version: lib.profile.api_version(),
+            ..Default::default()
+        };
+        let mut encoder: *mut c_void = ptr::null_mut();
+        let st = unsafe { open_ex(&mut params, &mut encoder) };
+        if st == NV_ENC_SUCCESS && !encoder.is_null() {
+            if attempt_idx > 0 {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "video.encoder",
+                    &format!(
+                        "windows NVENC session opened via fallback profile=v{} (max_ver=v{}.{} [0x{:x}])",
+                        profile.label(),
+                        module.max_ver_raw >> 4,
+                        module.max_ver_raw & 0x0f,
+                        module.max_ver_raw
+                    ),
+                );
+            }
+            return Ok((lib, encoder));
+        }
         let msg = format!(
-            "nvEncOpenEncodeSessionEx(DIRECTX, v{}) failed: {} ({st})",
+            "nvEncOpenEncodeSessionEx(DIRECTX, v{}, max_ver=v{}.{} [0x{:x}]) failed: {} ({st})",
             lib.profile.label(),
+            module.max_ver_raw >> 4,
+            module.max_ver_raw & 0x0f,
+            module.max_ver_raw,
             nvenc_status_name(st)
         );
+        if st == crate::nvenc_abi::NV_ENC_ERR_INVALID_VERSION {
+            saw_invalid_version = true;
+            last_err = NvencInitError::Permanent(msg);
+            continue;
+        }
         return Err(if is_session_limit_error(st) {
             NvencInitError::SessionLimit(msg)
         } else {
             NvencInitError::Permanent(msg)
         });
     }
-    Ok(encoder)
+    Err(last_err)
 }
 
 fn nvenc_last_error(lib: &WinNvencLibrary, encoder: *mut c_void) -> String {
@@ -454,17 +692,17 @@ pub(crate) fn probe_nvenc_codecs_for_adapter(luid: u64) -> Vec<VideoFrameCodec> 
     let codecs = std::thread::Builder::new()
         .name("kuku-nvenc-probe".into())
         .spawn(move || {
-            let Ok(lib) = load_nvenc_library() else {
+            let Ok(module) = load_nvenc_module() else {
                 return Vec::new();
             };
             let Ok((dev, _ctx)) = create_d3d11_device_for_luid(luid) else {
                 return Vec::new();
             };
-            let Ok(enc) = open_nvenc_dx11_session(lib, &dev) else {
+            let Ok((lib, enc)) = open_nvenc_dx11_session_with_fallback(module, &dev, None) else {
                 return Vec::new();
             };
-            let guids = query_supported_encode_guids(lib, enc);
-            destroy_nvenc_session(lib, enc);
+            let guids = query_supported_encode_guids(&lib, enc);
+            destroy_nvenc_session(&lib, enc);
             // `_ctx` and `dev` drop only after `destroy_nvenc_session`.
             let mut out = Vec::with_capacity(3);
             if lib.profile == NvencApiProfile::V12_0 && guids.contains(&NV_ENC_CODEC_AV1_GUID) {
@@ -531,16 +769,19 @@ pub(crate) fn probe_nvenc_supported_wire_codecs() -> Vec<VideoFrameCodec> {
     out
 }
 
-struct InitSessionGuard<'a> {
-    lib: &'a WinNvencLibrary,
+struct InitSessionGuard {
+    lib: Option<WinNvencLibrary>,
     encoder: *mut c_void,
     armed: bool,
 }
 
-impl Drop for InitSessionGuard<'_> {
+impl Drop for InitSessionGuard {
     fn drop(&mut self) {
-        if self.armed && !self.encoder.is_null() {
-            destroy_nvenc_session(self.lib, self.encoder);
+        if self.armed
+            && !self.encoder.is_null()
+            && let Some(ref lib) = self.lib
+        {
+            destroy_nvenc_session(lib, self.encoder);
         }
     }
 }
@@ -625,7 +866,7 @@ struct ReconfigKey {
 
 /// Windows Direct3D 11 in-process `dlopen` NVIDIA NVENC H.264/HEVC/AV1 encoder.
 pub(crate) struct WinD3d11NvencEncoder {
-    lib: &'static WinNvencLibrary,
+    lib: WinNvencLibrary,
     // Declared before `d3d11_*` AND explicitly torn down in `Drop` so NVENC releases all
     // D3D11 resources before `ID3D11Device` / `ID3D11DeviceContext` drop.
     encoder: *mut c_void,
@@ -679,7 +920,7 @@ impl Drop for WinD3d11NvencEncoder {
             }
             self.bitstream_buffer = ptr::null_mut();
         }
-        destroy_nvenc_session(self.lib, self.encoder);
+        destroy_nvenc_session(&self.lib, self.encoder);
         self.encoder = ptr::null_mut();
         self.slots.clear();
     }
@@ -700,21 +941,23 @@ impl WinD3d11NvencEncoder {
         let eff_fps = fps.clamp(1, 240);
         let eff_bps = bitrate_bps.clamp(150_000, 100_000_000);
 
-        let lib = load_nvenc_library().map_err(NvencInitError::Permanent)?;
-        let codec_guid = codec_to_nvenc_guid(target_codec, lib.profile).ok_or_else(|| {
-            NvencInitError::Permanent(format!(
-                "Windows D3D11 NVENC v{} does not support codec {target_codec:?}",
-                lib.profile.label()
-            ))
-        })?;
+        let module = load_nvenc_module().map_err(NvencInitError::Permanent)?;
         let (d3d11_device, d3d11_context) =
             acquire_shared_d3d11_device_for_luid(adapter.luid).map_err(NvencInitError::Permanent)?;
-        let encoder = open_nvenc_dx11_session(lib, &d3d11_device)?;
+        let (lib_owned, encoder) =
+            open_nvenc_dx11_session_with_fallback(module, &d3d11_device, Some(target_codec))?;
+        let codec_guid = codec_to_nvenc_guid(target_codec, lib_owned.profile).ok_or_else(|| {
+            NvencInitError::Permanent(format!(
+                "Windows D3D11 NVENC v{} does not support codec {target_codec:?}",
+                lib_owned.profile.label()
+            ))
+        })?;
         let mut init_guard = InitSessionGuard {
-            lib,
+            lib: Some(lib_owned),
             encoder,
             armed: true,
         };
+        let lib = init_guard.lib.as_ref().expect("init_guard lib");
 
         let guids = query_supported_encode_guids(lib, encoder);
         if !guids.contains(&codec_guid) {
@@ -884,6 +1127,7 @@ impl WinD3d11NvencEncoder {
         let adapter_name = adapter.fingerprint.adapter_name.clone();
 
         init_guard.armed = false;
+        let lib = init_guard.lib.take().expect("init_guard lib");
         let mut inst = Self {
             lib,
             encoder,
@@ -1057,7 +1301,7 @@ impl WinD3d11NvencEncoder {
             };
             let st = unsafe { reg_fn(self.encoder, &mut reg_params) };
             if st != NV_ENC_SUCCESS || reg_params.registered_resource.is_null() {
-                let err_tail = nvenc_last_error(self.lib, self.encoder);
+                let err_tail = nvenc_last_error(&self.lib, self.encoder);
                 return Err(format!(
                     "nvEncRegisterResource(DIRECTX slot={idx} {even_w}x{even_h}) failed: {} ({st}) {err_tail}",
                     nvenc_status_name(st)
@@ -1237,7 +1481,7 @@ impl WinD3d11NvencEncoder {
             if !force_reset_with_idr {
                 self.last_rejected_reconfig = Some(key);
             }
-            let err_tail = nvenc_last_error(self.lib, self.encoder);
+            let err_tail = nvenc_last_error(&self.lib, self.encoder);
             return Err(format!(
                 "nvEncReconfigureEncoder(DIRECTX {}x{} bps={} fps={}) failed: {} ({st}) {err_tail}",
                 self.width,
@@ -1320,14 +1564,14 @@ impl WinD3d11NvencEncoder {
         };
         let map_st = unsafe { map_fn(self.encoder, &mut map_params) };
         if map_st != NV_ENC_SUCCESS || map_params.mapped_resource.is_null() {
-            let err_tail = nvenc_last_error(self.lib, self.encoder);
+            let err_tail = nvenc_last_error(&self.lib, self.encoder);
             return Err(format!(
                 "nvEncMapInputResource(DIRECTX) failed: {} ({map_st}) {err_tail}",
                 nvenc_status_name(map_st)
             ));
         }
         let _map_guard = MappedInputGuard {
-            lib: self.lib,
+            lib: &self.lib,
             encoder: self.encoder,
             mapped: map_params.mapped_resource,
         };
@@ -1364,7 +1608,7 @@ impl WinD3d11NvencEncoder {
             return Ok((Vec::new(), false, self.width, self.height));
         }
         if enc_st != NV_ENC_SUCCESS {
-            let err_tail = nvenc_last_error(self.lib, self.encoder);
+            let err_tail = nvenc_last_error(&self.lib, self.encoder);
             return Err(format!(
                 "nvEncEncodePicture(DIRECTX {codec:?}) failed: {} ({enc_st}) {err_tail}",
                 nvenc_status_name(enc_st),
@@ -1379,14 +1623,14 @@ impl WinD3d11NvencEncoder {
         };
         let lock_st = unsafe { lock_fn(self.encoder, &mut lock) };
         if lock_st != NV_ENC_SUCCESS {
-            let err_tail = nvenc_last_error(self.lib, self.encoder);
+            let err_tail = nvenc_last_error(&self.lib, self.encoder);
             return Err(format!(
                 "nvEncLockBitstream(DIRECTX) failed: {} ({lock_st}) {err_tail}",
                 nvenc_status_name(lock_st)
             ));
         }
         let _lock_guard = LockedBitstreamGuard {
-            lib: self.lib,
+            lib: &self.lib,
             encoder: self.encoder,
             bitstream_buf: self.bitstream_buffer,
             locked: true,

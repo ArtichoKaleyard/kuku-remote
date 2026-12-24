@@ -12,7 +12,13 @@
 #[cfg(target_os = "windows")]
 pub(crate) mod dxgi_adapters;
 #[cfg(target_os = "windows")]
-pub(crate) mod nvenc_d3d11;
+pub mod nvenc_d3d11;
+
+#[cfg(target_os = "windows")]
+pub use nvenc_d3d11::{
+    SharedD3d11BgraTexture, acquire_shared_d3d11_device_for_luid,
+    evict_shared_d3d11_device_for_luid, preferred_nvenc_adapter_luid,
+};
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -371,11 +377,27 @@ pub fn demote_win_nvenc(codec: kuku_proto::VideoFrameCodec, adapter_luid: u64, r
     if let Ok(mut g) = demotion_store().lock() {
         g.record(codec as u8, adapter_luid, Instant::now());
     }
+    #[cfg(target_os = "windows")]
+    let adapter_desc = dxgi_adapters::enumerate_hardware_adapters()
+        .into_iter()
+        .find(|a| a.luid == adapter_luid)
+        .map(|a| {
+            format!(
+                " adapter=\"{}\" key={} vram_mb={} display_out={}",
+                a.fingerprint.adapter_name,
+                a.fingerprint.adapter_key(),
+                a.dedicated_vram_mb,
+                a.has_display_output
+            )
+        })
+        .unwrap_or_default();
+    #[cfg(not(target_os = "windows"))]
+    let adapter_desc = "";
     kuku_proto::record_diag(
         kuku_proto::DiagLevel::Warn,
         "video.encoder",
         &format!(
-            "windows NVENC demoted (codec={codec:?} luid=0x{adapter_luid:x} cooldown={}s): {reason}",
+            "windows NVENC demoted (codec={codec:?} luid=0x{adapter_luid:x}{adapter_desc} cooldown={}s): {reason}",
             WIN_NVENC_DEMOTION_COOLDOWN.as_secs()
         ),
     );

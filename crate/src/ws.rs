@@ -384,6 +384,26 @@ pub async fn accept_ws_upgrade_with_leftover_and_proxy_check(
     accept_ws_upgrade_stream_with_leftover_and_proxy_check(stream).await
 }
 
+/// Same as [`accept_ws_upgrade_with_leftover_and_proxy_check`], additionally replying with a
+/// keyed `X-KuKu-Host-Proof` SHA-256 digest when the client sends `X-KuKu-Probe: 1` so LAN/mesh
+/// liveness probes can confirm both protocol liveness and host identity without leaking plaintext
+/// `host_id` to unauthenticated scanners.
+pub async fn accept_ws_upgrade_with_leftover_proxy_and_host_proof(
+    stream: TcpStream,
+    host_id: &str,
+) -> io::Result<(String, TcpStream, Vec<u8>, bool)> {
+    configure_low_latency_tcp(&stream);
+    accept_ws_upgrade_stream_with_leftover_proxy_and_host_proof(stream, Some(host_id)).await
+}
+
+/// Computes the deterministic lowercase-hex SHA-256 proof binding `host_id` to the WebSocket
+/// upgrade challenge `ws_key` for `X-KuKu-Probe: 1` liveness checks (`#97`).
+pub fn compute_krp_probe_host_proof(host_id: &str, ws_key: &str) -> String {
+    use ring::digest::{SHA256, digest};
+    let payload = format!("kuku-probe-v1:{}:{}", host_id.trim(), ws_key.trim());
+    kuku_proto::hex_encode(digest(&SHA256, payload.as_bytes()).as_ref())
+}
+
 /// Generic HTTP/1.1 WebSocket server upgrade over any async byte stream (`TcpStream` or `UdpReliableStream`).
 pub async fn accept_ws_upgrade_stream<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
@@ -407,6 +427,15 @@ pub async fn accept_ws_upgrade_stream_with_leftover_and_proxy_check<
 >(
     stream: S,
 ) -> io::Result<(String, S, Vec<u8>, bool)> {
+    accept_ws_upgrade_stream_with_leftover_proxy_and_host_proof(stream, None).await
+}
+
+pub async fn accept_ws_upgrade_stream_with_leftover_proxy_and_host_proof<
+    S: AsyncRead + AsyncWrite + Unpin,
+>(
+    stream: S,
+    host_id_for_probe: Option<&str>,
+) -> io::Result<(String, S, Vec<u8>, bool)> {
     let mut reader = BufReader::new(stream);
     let mut req_line = String::new();
     let first_n = tokio::time::timeout(
@@ -426,6 +455,7 @@ pub async fn accept_ws_upgrade_stream_with_leftover_and_proxy_check<
 
     let mut ws_key: Option<String> = None;
     let mut has_proxy_headers = false;
+    let mut is_krp_probe = false;
     let mut saw_header_end = false;
     for _ in 0..MAX_HTTP_HEADER_LINES {
         let mut line = String::new();
@@ -443,6 +473,8 @@ pub async fn accept_ws_upgrade_stream_with_leftover_and_proxy_check<
             let key_trimmed = k.trim();
             if key_trimmed.eq_ignore_ascii_case("sec-websocket-key") {
                 ws_key = Some(v.trim().to_owned());
+            } else if key_trimmed.eq_ignore_ascii_case("x-kuku-probe") && v.trim() == "1" {
+                is_krp_probe = true;
             } else if key_trimmed.eq_ignore_ascii_case("x-forwarded-for")
                 || key_trimmed.eq_ignore_ascii_case("x-real-ip")
                 || key_trimmed.eq_ignore_ascii_case("forwarded")
@@ -470,15 +502,191 @@ pub async fn accept_ws_upgrade_stream_with_leftover_and_proxy_check<
     };
 
     let accept = compute_ws_accept_key(&key);
+    let proof_hdr = if is_krp_probe
+        && let Some(hid) = host_id_for_probe.map(str::trim).filter(|s| !s.is_empty())
+    {
+        format!(
+            "X-KuKu-Host-Proof: {}\r\n",
+            compute_krp_probe_host_proof(hid, &key)
+        )
+    } else {
+        String::new()
+    };
     let resp = format!(
         "HTTP/1.1 101 Switching Protocols\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
-         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+         Sec-WebSocket-Accept: {accept}\r\n\
+         {proof_hdr}\r\n"
     );
     raw.write_all(resp.as_bytes()).await?;
     raw.flush().await?;
     Ok((path, raw, leftover, has_proxy_headers))
+}
+
+fn constant_time_eq_ascii(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Probes whether `addr` hosts a live KuKu KRP server rather than a transparent TCP proxy / TUN
+/// fake-accept listener (`#97`).
+///
+/// Performs:
+/// 1. HTTP/1.1 WebSocket Upgrade (`101 Switching Protocols` + valid `Sec-WebSocket-Accept`),
+///    sending `X-KuKu-Probe: 1`.
+/// 2. When `expected_host_id` is `Some` and the peer returns `X-KuKu-Host-Proof`, strictly verifies
+///    the keyed SHA-256 digest (rejecting wrong/reassigned hosts without leaking plaintext IDs).
+///    If the header is absent (older `<= v0.1.9.038` KRP hosts), continues to step 3 for full
+///    backward compatibility.
+/// 3. A 1-RTT KRP X25519 E2EE handshake (`[0x7E, 0x01, client_pub]` -> `[0x7E, 0x02, host_pub]`)
+///    without ever sending `Hello` (zero brute-force strikes, zero approval popups).
+pub async fn probe_krp_endpoint_alive(
+    addr: &str,
+    expected_host_id: Option<&str>,
+    timeout: Duration,
+) -> bool {
+    let addr = addr.trim().to_owned();
+    let expected_host_id = expected_host_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    tokio::time::timeout(timeout, async move {
+        use tokio::io::AsyncReadExt;
+        let Some((host, port)) = split_host_and_port(&addr) else {
+            return false;
+        };
+        let connect_addr = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let Ok(stream) = TcpStream::connect(&connect_addr).await else {
+            return false;
+        };
+        configure_low_latency_tcp(&stream);
+
+        let key_bytes: [u8; 16] = rand::random();
+        let ws_key = base64_encode(&key_bytes);
+        let expected_accept = compute_ws_accept_key(&ws_key);
+        let host_hdr = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let req = format!(
+            "GET / HTTP/1.1\r\n\
+             Host: {host_hdr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: {ws_key}\r\n\
+             X-KuKu-Probe: 1\r\n\r\n"
+        );
+        let mut reader = BufReader::new(stream);
+        if reader.get_mut().write_all(req.as_bytes()).await.is_err() {
+            return false;
+        }
+        if reader.get_mut().flush().await.is_err() {
+            return false;
+        }
+
+        let mut status_line = String::new();
+        let Ok(n0) = read_bounded_line(&mut reader, &mut status_line).await else {
+            return false;
+        };
+        if n0 == 0 {
+            return false;
+        }
+        let status_code = status_line.split_whitespace().nth(1).unwrap_or("");
+        if status_code != "101" {
+            return false;
+        }
+
+        let mut ws_accept: Option<String> = None;
+        let mut host_proof: Option<String> = None;
+        let mut saw_end = false;
+        for _ in 0..MAX_HTTP_HEADER_LINES {
+            let mut line = String::new();
+            let Ok(n) = read_bounded_line(&mut reader, &mut line).await else {
+                return false;
+            };
+            if n == 0 || line == "\r\n" || line == "\n" {
+                saw_end = true;
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let kt = k.trim();
+                if kt.eq_ignore_ascii_case("sec-websocket-accept") {
+                    ws_accept = Some(v.trim().to_owned());
+                } else if kt.eq_ignore_ascii_case("x-kuku-host-proof") {
+                    host_proof = Some(v.trim().to_ascii_lowercase());
+                }
+            }
+        }
+        if !saw_end {
+            return false;
+        }
+        if ws_accept.as_deref() != Some(expected_accept.as_str()) {
+            return false;
+        }
+        if let (Some(proof), Some(exp_id)) = (host_proof.as_deref(), expected_host_id.as_deref()) {
+            let expected_proof = compute_krp_probe_host_proof(exp_id, &ws_key);
+            if !constant_time_eq_ascii(proof, &expected_proof) {
+                return false;
+            }
+        }
+
+        let mut rx_buf = reader.buffer().to_vec();
+        let mut raw = reader.into_inner();
+        let Ok((hs, init_frame)) = crate::e2ee::E2eeClientHandshake::start() else {
+            return false;
+        };
+        if write_ws_frame(&mut raw, 0x2, &init_frame, true)
+            .await
+            .is_err()
+        {
+            return false;
+        }
+
+        let mut chunk = [0u8; 1024];
+        loop {
+            match try_pop_ws_frame(&mut rx_buf) {
+                Ok(Some(WsFrame::Binary(bin))) => {
+                    let ok = hs.finish(&bin).is_ok();
+                    if ok {
+                        let _ = write_ws_frame(&mut raw, 0x8, &[0x03, 0xE8], true).await;
+                    }
+                    return ok;
+                }
+                Ok(Some(WsFrame::Ping(_) | WsFrame::Pong(_))) => continue,
+                Ok(Some(WsFrame::Close(_) | WsFrame::Text(_))) => return false,
+                Ok(None) => {
+                    if rx_buf.len() > 4096 {
+                        return false;
+                    }
+                    let Ok(n) = raw.read(&mut chunk).await else {
+                        return false;
+                    };
+                    if n == 0 {
+                        return false;
+                    }
+                    rx_buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(_) => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false)
 }
 
 fn strip_port_for_sni(authority: &str) -> &str {
@@ -3468,5 +3676,92 @@ mod tests {
         flush_dns_cache();
         let g = lock.lock().unwrap();
         assert!(g.is_none());
+    }
+
+    #[tokio::test]
+    async fn probe_krp_endpoint_rejects_transparent_proxy_and_wrong_host() {
+        use tokio::io::AsyncReadExt;
+        // 1. Transparent TCP proxy listener (accepts TCP, never responds).
+        let proxy_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_ln.local_addr().unwrap().to_string();
+        let proxy_task = tokio::spawn(async move {
+            if let Ok((sock, _)) = proxy_ln.accept().await {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                drop(sock);
+            }
+        });
+        assert!(!probe_krp_endpoint_alive(&proxy_addr, Some("host_a"), Duration::from_millis(250)).await);
+        let _ = proxy_task.await;
+
+        // 2a. Non-KRP HTTP 200 server.
+        let http_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_ln.local_addr().unwrap().to_string();
+        let http_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = http_ln.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+            }
+        });
+        assert!(!probe_krp_endpoint_alive(&http_addr, Some("host_a"), Duration::from_millis(400)).await);
+        let _ = http_task.await;
+
+        // 2b. Generic WS 101 server replying with non-KRP binary payload.
+        let ws_ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_ln.local_addr().unwrap().to_string();
+        let ws_task = tokio::spawn(async move {
+            if let Ok((sock, _)) = ws_ln.accept().await
+                && let Ok((_, mut raw, mut buf, _)) =
+                    accept_ws_upgrade_with_leftover_and_proxy_check(sock).await
+            {
+                let mut tmp = [0u8; 256];
+                let _ = raw.read(&mut tmp).await;
+                buf.clear();
+                let _ = write_ws_frame(&mut raw, 0x2, b"not-krp", false).await;
+            }
+        });
+        assert!(!probe_krp_endpoint_alive(&ws_addr, Some("host_a"), Duration::from_millis(400)).await);
+        let _ = ws_task.await;
+
+        // 3 & 4. Real KRP WS server with X-KuKu-Host-Proof: wrong host_id rejected, matching accepted.
+        let run_krp_server = |host_id: Option<&'static str>| async move {
+            let ln = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = ln.local_addr().unwrap().to_string();
+            let task = tokio::spawn(async move {
+                if let Ok((sock, _)) = ln.accept().await
+                    && let Ok((_, mut raw, mut buf, _)) = match host_id {
+                        Some(hid) => accept_ws_upgrade_with_leftover_proxy_and_host_proof(sock, hid).await,
+                        None => accept_ws_upgrade_with_leftover_and_proxy_check(sock).await,
+                    }
+                {
+                    let mut tmp = [0u8; 512];
+                    loop {
+                        if let Ok(Some(WsFrame::Binary(bin))) = try_pop_ws_frame(&mut buf) {
+                            let (reply, _, _, _) =
+                                crate::e2ee::accept_client_e2ee_init(&bin).unwrap();
+                            let _ = write_ws_frame(&mut raw, 0x2, &reply, false).await;
+                            break;
+                        }
+                        let Ok(n) = raw.read(&mut tmp).await else { break };
+                        if n == 0 { break; }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                }
+            });
+            (addr, task)
+        };
+
+        let (wrong_addr, wrong_task) = run_krp_server(Some("host_other")).await;
+        assert!(!probe_krp_endpoint_alive(&wrong_addr, Some("host_a"), Duration::from_millis(500)).await);
+        let _ = wrong_task.await;
+
+        let (ok_addr, ok_task) = run_krp_server(Some("host_a")).await;
+        assert!(probe_krp_endpoint_alive(&ok_addr, Some("host_a"), Duration::from_millis(500)).await);
+        let _ = ok_task.await;
+
+        // 5. Legacy KRP WS server (no X-KuKu-Host-Proof header) stays backward-compatible.
+        let (legacy_addr, legacy_task) = run_krp_server(None).await;
+        assert!(probe_krp_endpoint_alive(&legacy_addr, Some("host_a"), Duration::from_millis(500)).await);
+        let _ = legacy_task.await;
     }
 }

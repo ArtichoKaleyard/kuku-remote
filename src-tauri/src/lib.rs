@@ -2874,6 +2874,22 @@ pub fn run() {
                     std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
                 }
             }
+            let allow_vaapidecodebin = std::env::var("KUKU_ALLOW_GST_VAAPIDECODEBIN")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            let existing_gst_rank = std::env::var("GST_PLUGIN_FEATURE_RANK").ok();
+            if let Some(next_gst_rank) = compute_linux_gst_plugin_feature_rank(
+                existing_gst_rank.as_deref(),
+                allow_vaapidecodebin,
+            ) {
+                // Legacy GStreamer `vaapidecodebin` (`gstreamer-vaapi`) renders black frames at
+                // 1080p under WebKitGTK when DMA-BUF is disabled, while modern `vah264dec`/`vah265dec`
+                // and software decoders work cleanly. Demote only `vaapidecodebin` to rank 0.
+                // SAFETY: Single-threaded before GTK / WebKitGTK / Tokio initialization.
+                unsafe {
+                    std::env::set_var("GST_PLUGIN_FEATURE_RANK", next_gst_rank);
+                }
+            }
             let allow_compositing = std::env::var("KUKU_ALLOW_WEBKIT_COMPOSITING")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
@@ -4034,6 +4050,7 @@ pub fn run() {
             commands::is_main_window_visible,
             commands::set_host_guard_collapsed,
             commands::set_host_guard_theme_layout,
+            commands::hide_host_guard_for_session,
             commands::move_host_guard_window,
             commands::set_agent_security_pin,
             commands::set_agent_security_options,
@@ -4310,6 +4327,30 @@ fn attach_parent_console_on_windows() {
 #[inline]
 fn should_disable_linux_webkit_dmabuf(allow_dmabuf: bool, has_user_override: bool) -> bool {
     !allow_dmabuf && !has_user_override
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn compute_linux_gst_plugin_feature_rank(
+    existing: Option<&str>,
+    allow_vaapidecodebin: bool,
+) -> Option<String> {
+    if allow_vaapidecodebin {
+        return None;
+    }
+    if let Some(raw) = existing {
+        for entry in raw.split(',') {
+            let feature = entry.split(':').next().unwrap_or("").trim();
+            if feature.eq_ignore_ascii_case("vaapidecodebin") {
+                return None;
+            }
+        }
+        let trimmed = raw.trim().trim_end_matches(|c: char| c == ',' || c.is_ascii_whitespace());
+        if trimmed.is_empty() {
+            return Some("vaapidecodebin:0".to_owned());
+        }
+        return Some(format!("{trimmed},vaapidecodebin:0"));
+    }
+    Some("vaapidecodebin:0".to_owned())
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -5229,6 +5270,39 @@ mod tests {
         assert!(!should_disable_linux_webkit_dmabuf(true, false));
         assert!(!should_disable_linux_webkit_dmabuf(false, true));
         assert!(!should_disable_linux_webkit_dmabuf(true, true));
+
+        assert_eq!(
+            compute_linux_gst_plugin_feature_rank(None, false),
+            Some("vaapidecodebin:0".to_owned())
+        );
+        assert_eq!(
+            compute_linux_gst_plugin_feature_rank(Some("   "), false),
+            Some("vaapidecodebin:0".to_owned())
+        );
+        assert_eq!(
+            compute_linux_gst_plugin_feature_rank(Some("vah264dec:256"), false),
+            Some("vah264dec:256,vaapidecodebin:0".to_owned())
+        );
+        assert_eq!(
+            compute_linux_gst_plugin_feature_rank(Some("vah264dec:256, "), false),
+            Some("vah264dec:256,vaapidecodebin:0".to_owned())
+        );
+        assert_eq!(
+            compute_linux_gst_plugin_feature_rank(Some("vaapidecodebin:256"), false),
+            None
+        );
+        assert_eq!(
+            compute_linux_gst_plugin_feature_rank(Some("foo:1,VAAPIDECODEBIN:0"), false),
+            None
+        );
+        assert_eq!(
+            compute_linux_gst_plugin_feature_rank(None, true),
+            None
+        );
+        assert_eq!(
+            compute_linux_gst_plugin_feature_rank(Some("vah264dec:256"), true),
+            None
+        );
 
         assert_eq!(
             resolve_linux_sudo_x11_env(

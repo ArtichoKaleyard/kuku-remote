@@ -43,15 +43,18 @@ import {
   loadMobileFloatingMouseVisible,
   loadMobileShowMicInQuickBar,
   loadPreferYuv444,
+  loadVideoDecoderMode,
   loadStageDisplayPreferencesStore,
   loadStageShortcutPreferences,
   MAX_STAGE_DISPLAY_HOST_ENTRIES,
+  mergeStageDisplayPreferencesFromCloud,
   normalizeDesktopStageWindowMode,
   normalizeFitWindowDisplayTarget,
   normalizeMobileImeShortcutBarStyle,
   normalizeMobilePcKeyboardLayout,
   normalizeStageScaleMode,
   normalizeStreamQualityPreset,
+  normalizeVideoDecoderMode,
   resolveHostPrivacyPreferences,
   resolveInitialStageDisplayPrefs,
   resolveIsStageMobile,
@@ -64,6 +67,7 @@ import {
   savePreferYuv444,
   saveStageDisplayPreferences,
   saveStageShortcutPreferences,
+  saveVideoDecoderMode,
   STAGE_PREFS_STORAGE_KEY,
   STAGE_PRIVACY_PREFS_STORAGE_KEY,
   WIN_TO_MAC_MODIFIER_PRESETS,
@@ -1073,5 +1077,51 @@ void describe("stageViewportPreferences per-host & global stage display persiste
       JSON.stringify({ desktopMultiDisplayOpenMode: "invalid_mode_xyz" })
     );
     assert.equal(loadStageShortcutPreferences().desktopMultiDisplayOpenMode, "single");
+  });
+
+  void it("defaults defaultFitWindowResolutionOnConnect to false and persists boolean updates", () => {
+    const store = installMockWindow();
+    assert.equal(loadStageShortcutPreferences().defaultFitWindowResolutionOnConnect, false);
+
+    const enabled = saveStageShortcutPreferences({ defaultFitWindowResolutionOnConnect: true });
+    assert.equal(enabled.defaultFitWindowResolutionOnConnect, true);
+    assert.equal(loadStageShortcutPreferences().defaultFitWindowResolutionOnConnect, true);
+
+    saveStageShortcutPreferences({ desktopSeparateStageWindow: false });
+    assert.equal(loadStageShortcutPreferences().defaultFitWindowResolutionOnConnect, true);
+
+    store.set(
+      STAGE_PREFS_STORAGE_KEY,
+      JSON.stringify({ defaultFitWindowResolutionOnConnect: "yes" })
+    );
+    assert.equal(loadStageShortcutPreferences().defaultFitWindowResolutionOnConnect, false);
+  });
+
+  void it("persists local video decoder mode per host and preserves it across cloud merge", () => {
+    installMockWindow();
+    assert.equal(DEFAULT_STAGE_DISPLAY_PREFS.decoderMode, "auto");
+    assert.equal(normalizeVideoDecoderMode("software"), "software");
+    assert.equal(normalizeVideoDecoderMode("hardware"), "hardware");
+    assert.equal(normalizeVideoDecoderMode("bogus"), "auto");
+    assert.equal(loadVideoDecoderMode(null), "auto");
+
+    saveVideoDecoderMode("software", "linux-host");
+    assert.equal(loadVideoDecoderMode("linux-host"), "software");
+    assert.equal(loadVideoDecoderMode(null), "software");
+
+    saveVideoDecoderMode("hardware", "mac-host");
+    assert.equal(loadVideoDecoderMode("mac-host"), "hardware");
+    assert.equal(loadVideoDecoderMode("linux-host"), "software");
+
+    // Newer cloud update omits decoderMode; local per-host decoderMode must be preserved
+    const changed = mergeStageDisplayPreferencesFromCloud({
+      "linux-host": {
+        qualityPreset: "p1080",
+        updatedAtMs: Date.now() + 10_000,
+      },
+    });
+    assert.equal(changed, true);
+    assert.equal(resolveInitialStageDisplayPrefs("linux-host").qualityPreset, "p1080");
+    assert.equal(loadVideoDecoderMode("linux-host"), "software");
   });
 });

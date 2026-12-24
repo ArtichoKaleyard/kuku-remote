@@ -2121,18 +2121,31 @@ mod imp {
                     sync_mtt_vdd_settings_on_disk(
                         desired_count,
                         Some((width, height, refresh_rate)),
-                        false,
+                        true,
                     )
                 } else {
                     false
                 };
                 let reload_ok = if xml_changed {
-                    send_mtt_vdd_pipe_command("RELOAD_DRIVER")
+                    let ok = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
+                    if ok {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        for _ in 0..6u8 {
+                            if is_mtt_vdd_pipe_reachable() {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                    }
+                    ok
                 } else {
                     true
                 };
                 let count_ok =
                     send_mtt_vdd_pipe_command(&format!("SETDISPLAYCOUNT {desired_count}"));
+                if count_ok {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
                 kuku_proto::record_diag(
                     if reload_ok && count_ok {
                         kuku_proto::DiagLevel::Info
@@ -2155,30 +2168,35 @@ mod imp {
             // Second fast path: `MttVDD` UMDF driver is registered in WUDF, just disabled in PnP!
             if is_mtt_vdd_wudf_registered() {
                 if elevated {
-                    let _ = sync_mtt_vdd_settings_on_disk(
+                    let xml_changed = sync_mtt_vdd_settings_on_disk(
                         desired_count,
                         Some((width, height, refresh_rate)),
-                        false,
+                        true,
                     );
                     if let Ok(true) = enable_existing_mttvdd_device_node() {
                         for _ in 0..15u8 {
                             if is_mtt_vdd_pipe_reachable() {
-                                let reload_ok = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
+                                // Enabling the WUDF device node loads the updated `vdd_settings.xml`
+                                // fresh from disk, so skip redundant `RELOAD_DRIVER` (which causes
+                                // a second DXGI transient loss and topology churn).
                                 let count_ok = send_mtt_vdd_pipe_command(&format!(
                                     "SETDISPLAYCOUNT {desired_count}"
                                 ));
+                                if count_ok {
+                                    std::thread::sleep(std::time::Duration::from_millis(200));
+                                }
                                 kuku_proto::record_diag(
-                                    if reload_ok && count_ok {
+                                    if count_ok {
                                         kuku_proto::DiagLevel::Info
                                     } else {
                                         kuku_proto::DiagLevel::Warn
                                     },
                                     "win.vdd",
                                     &format!(
-                                        "ensure_vdd fast_path_wudf_enabled elapsed_ms={} desired_count={} reload_ok={} count_ok={}",
+                                        "ensure_vdd fast_path_wudf_enabled elapsed_ms={} desired_count={} xml_changed={} reload_skipped=true count_ok={}",
                                         started_at.elapsed().as_millis(),
                                         desired_count,
-                                        reload_ok,
+                                        xml_changed,
                                         count_ok
                                     ),
                                 );

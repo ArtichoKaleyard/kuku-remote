@@ -27,6 +27,8 @@ import {
   encodeTouchKeymapShareCode,
   findLocalPlanByOfficialId,
   isCloudShortShareCode,
+  localizeOfficialPresetSummary,
+  resolveOfficialPresetI18nMeta,
   sanitizeTouchKeymapPlan,
   type TouchKeymapPlan,
   type TouchKeymapStoreState,
@@ -141,11 +143,7 @@ export function TouchKeymapPlanDrawer({
     setLoadingOfficial(true);
     setOfficialOfflineFallback(false);
     try {
-      const items = await remoteApi.listCloudOfficialKeymapPlans(
-        null,
-        null,
-        debouncedSearch || null
-      );
+      const items = await remoteApi.listCloudOfficialKeymapPlans(null, null, null);
       setCloudOfficial(Array.isArray(items) ? items : []);
     } catch {
       setCloudOfficial([]);
@@ -153,7 +151,7 @@ export function TouchKeymapPlanDrawer({
     } finally {
       setLoadingOfficial(false);
     }
-  }, [cloudEnabled, debouncedSearch]);
+  }, [cloudEnabled]);
 
   const handleSyncMyCloudPlans = useCallback(async () => {
     if (!cloudEnabled || !isSignedIn || !onMergeCloudPlansRef.current) return;
@@ -278,7 +276,16 @@ export function TouchKeymapPlanDrawer({
 
   if (!open) return null;
 
-  const getPlanTitle = (p: TouchKeymapPlan) => (p.nameKey ? t(p.nameKey) : p.name);
+  const getPlanTitle = (p: TouchKeymapPlan) => {
+    if (p.nameKey) return t(p.nameKey);
+    if (p.sourceOfficialId) {
+      const meta = resolveOfficialPresetI18nMeta(p.sourceOfficialId);
+      if (meta && p.name.trim().toLowerCase() === meta.rawEnglishName.toLowerCase()) {
+        return t(meta.nameKey);
+      }
+    }
+    return p.name;
+  };
   const gamepadUnsupported = capabilities && !capabilities.gamepad;
 
   const copyText = (text: string, mode: "code" | "short" | "json") => {
@@ -317,7 +324,10 @@ export function TouchKeymapPlanDrawer({
     if (entry.localPreset && !entry.cloudSummary) {
       if (cloneForEdit) {
         onCreateOrClonePlan(
-          clonePlanAsCustom(entry.localPreset, `${entry.name} Copy`),
+          clonePlanAsCustom(
+            entry.localPreset,
+            `${entry.name} (${t("touchKeymap.catCustom")})`
+          ),
           true
         );
       } else {
@@ -328,6 +338,11 @@ export function TouchKeymapPlanDrawer({
     }
     if (!entry.cloudSummary) return;
     const summary = entry.cloudSummary;
+    if (!cloneForEdit && summary.id === "official-default-general") {
+      onApplyPlan(defaultBuiltin.id);
+      onClose();
+      return;
+    }
     setApplyingId(summary.id);
     try {
       const existingLocal = !cloneForEdit
@@ -335,10 +350,11 @@ export function TouchKeymapPlanDrawer({
         : null;
       const detail = await remoteApi.getCloudKeymapPlanContent(summary.id);
       const parsed = JSON.parse(detail.plan_json) as unknown;
+      const localizedName = entry.name || detail.name;
       const sanitized = sanitizeTouchKeymapPlan(
         {
           ...(parsed && typeof parsed === "object" ? parsed : {}),
-          name: detail.name,
+          name: localizedName,
           category: detail.category,
         },
         { forceCustom: true }
@@ -355,7 +371,9 @@ export function TouchKeymapPlanDrawer({
           const cloned: TouchKeymapPlan = {
             ...clonePlanAsCustom(
               sanitized,
-              cloneForEdit ? `${detail.name} Copy` : detail.name
+              cloneForEdit
+                ? `${localizedName} (${t("touchKeymap.catCustom")})`
+                : localizedName
             ),
             ...(cloneForEdit ? {} : { sourceOfficialId: summary.id }),
           };
@@ -373,7 +391,10 @@ export function TouchKeymapPlanDrawer({
       if (localFallback) {
         if (cloneForEdit) {
           onCreateOrClonePlan(
-            clonePlanAsCustom(localFallback, `${getPlanTitle(localFallback)} Copy`),
+            clonePlanAsCustom(
+              localFallback,
+              `${getPlanTitle(localFallback)} (${t("touchKeymap.catCustom")})`
+            ),
             true
           );
         } else {
@@ -401,7 +422,7 @@ export function TouchKeymapPlanDrawer({
       const sanitized = sanitizeTouchKeymapPlan(
         {
           ...(parsed && typeof parsed === "object" ? parsed : {}),
-          name: detail.name,
+          name: entry.name || detail.name,
           category: detail.category,
         },
         { forceCustom: true }
@@ -500,15 +521,31 @@ export function TouchKeymapPlanDrawer({
   // Build Official Library entries grouped into Keyboard/Mouse vs Gamepad (Image 6).
   const officialEntries: OfficialDisplayEntry[] =
     cloudEnabled && cloudOfficial.length > 0
-      ? cloudOfficial.map((c) => ({
-          id: c.id,
-          name: c.name,
-          description: c.description,
-          category: c.category,
-          isRecommended: c.is_recommended,
-          controlCount: c.control_count,
-          cloudSummary: c,
-        }))
+      ? cloudOfficial
+          .map((c) => {
+            const loc = localizeOfficialPresetSummary(c.id, c.name, c.description, t);
+            return {
+              id: c.id,
+              name: loc.name,
+              description: loc.description,
+              category: c.category,
+              isRecommended: c.is_recommended,
+              controlCount: c.control_count,
+              cloudSummary: c,
+            };
+          })
+          .filter((entry) => {
+            if (!queryLower) return true;
+            const c = entry.cloudSummary;
+            return (
+              entry.name.toLowerCase().includes(queryLower) ||
+              entry.description.toLowerCase().includes(queryLower) ||
+              c.name.toLowerCase().includes(queryLower) ||
+              c.description.toLowerCase().includes(queryLower) ||
+              c.game_tag.toLowerCase().includes(queryLower) ||
+              c.category.toLowerCase().includes(queryLower)
+            );
+          })
       : BUILTIN_TOUCH_KEYMAP_PLANS.filter((p) => {
           if (!queryLower) return true;
           const title = getPlanTitle(p).toLowerCase();
@@ -851,7 +888,10 @@ export function TouchKeymapPlanDrawer({
                       () => {
                         if (isBuiltin) {
                           onCreateOrClonePlan(
-                            clonePlanAsCustom(p, `${getPlanTitle(p)} Copy`),
+                            clonePlanAsCustom(
+                              p,
+                              `${getPlanTitle(p)} (${t("touchKeymap.catCustom")})`
+                            ),
                             true
                           );
                         } else {

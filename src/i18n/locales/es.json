@@ -1317,6 +1317,14 @@
     "videoCodecAv1": "AV1",
     "videoCodecVp9": "VP9",
     "videoCodecUnsupportedHint": "No compatible en ambos extremos",
+    "videoDecoderLabel": "Decodificador de video",
+    "videoDecoderAuto": "Auto (preferir HW)",
+    "videoDecoderHardware": "Hardware",
+    "videoDecoderSoftware": "Software",
+    "videoDecoderAutoShort": "Auto",
+    "videoDecoderHardwareShort": "HW",
+    "videoDecoderSoftwareShort": "SW",
+    "videoDecoderHint": "Cambia a decodificación por software si la aceleración por hardware causa pantalla negra o artefactos en Linux o GPU antiguas (se aplica al instante)",
     "scaleCover": "Cubrir (recorte)",
     "scaleCoverShort": "Cubrir",
     "scaleCoverHint": "Llena la pantalla sin deformar; desplaza para ver bordes",
@@ -2644,6 +2652,7 @@
     "auditEmpty": "Sin eventos registrados."
   },
   "errors": {
+    "insufficientStorageOta": "No hay suficiente espacio libre en este dispositivo para guardar el paquete de actualización. Libera al menos 200 MB e inténtalo de nuevo.",
     "pinnedDirectFailedTimeout": "Tiempo agotado en {addr}",
     "pinnedDirectFailedUnreachable": "Falló {addr} ({reason})",
     "authCooldown": "Demasiados intentos; espera {sec}s",
@@ -3062,7 +3071,7 @@
     "configuredActionBtn": "Editar",
     "modalTitle": "Webhook de encendido",
     "modalDesc": "Opcional: dispara una solicitud HTTP(S) local para encender «{name}» (ej. enchufe inteligente).",
-    "localPrivacyHint": "URL, cabeceras y credenciales quedan solo en este dispositivo.",
+    "localPrivacyHint": "Privacidad y seguridad: se guarda localmente por defecto y nunca en los registros de diagnóstico. Opcionalmente puede activar la sincronización cifrada de extremo a extremo (solo texto cifrado kuku-webhook://enc1/).",
     "enabledLabel": "Activar webhook",
     "enabledDesc": "Enviar al pulsar Wake-on-LAN",
     "triggerModeLabel": "Modo disparo",
@@ -3094,14 +3103,30 @@
     "presetCustomTip": "Introduce tu endpoint, pruébalo y combínalo con WoL.",
     "biosAcRecoveryTip": "En BIOS/UEFI activa «Restore on AC Power Loss -> Power On».",
     "settingsSectionTitle": "Webhook de encendido (opc.)",
-    "settingsSectionDesc": "Configura una petición HTTP(S) local por equipo remoto.",
+    "settingsSectionDesc": "Función opcional: configure un disparador HTTP(S) de encendido remoto (enchufe inteligente + BIOS). Local por defecto, con sincronización E2EE opcional en su cuenta.",
     "settingsStatusCountBadge": "{count} activos",
     "settingsStatusOptionalBadge": "Apagado · opc.",
     "settingsQuickConfigured": "Activo en {count} equipo(s)",
     "settingsQuickUnconfigured": "Opcional: enchufe inteligente para encender sin par LAN",
     "settingsNoDevicesHint": "Sin equipos de escritorio elegibles aún.",
     "modeBadgeBoth": "WoL + Webhook",
-    "modeBadgeOnly": "Solo Webhook"
+    "modeBadgeOnly": "Solo Webhook",
+    "syncCardTitle": "Sincronización E2EE de cuenta",
+    "syncCardDesc": "Cifra los webhooks localmente con PBKDF2-SHA256 + AES-256-GCM antes de sincronizar (solo texto cifrado). Se borra localmente al cerrar sesión.",
+    "syncStatusLocalOnly": "Solo local",
+    "syncStatusEnabled": "Sincronizado E2EE",
+    "syncStatusLocked": "Bloqueado",
+    "syncPassphrasePlaceholder": "Frase clave (mín. 6 caracteres)",
+    "syncUnlockPlaceholder": "Introduzca la frase clave para desbloquear",
+    "syncEnableBtn": "Activar sincronización E2EE",
+    "syncUnlockBtn": "Desbloquear",
+    "syncWipeBtn": "Borrar copia en la nube",
+    "syncPassphraseTooShort": "La frase clave debe tener al menos 6 caracteres",
+    "syncEnabledToast": "Sincronización E2EE de webhooks activada",
+    "syncDisabledToast": "Sincronización local de webhooks pausada",
+    "syncUnlockedToast": "Webhooks de la cuenta desbloqueados y fusionados",
+    "syncWipedToast": "Copia cifrada de webhooks eliminada de la nube",
+    "syncWrongPassphrase": "Frase clave incorrecta para los webhooks en la nube"
   },
   "hostWol": {
     "sectionTitle": "Configuración Wake-on-LAN (host)",
@@ -4495,5 +4520,12 @@
     "deleteBtn": "Eliminar",
     "previewSummary": "Subir {upload} · Bajar {download} · Omitir {skipped} · Excluidos {excluded}",
     "syncResultSummary": "Completado: {uploaded} subidos, {downloaded} bajados, {skipped} omitidos, {errors} errores"
+  },
+  "hostGuard": {
+    "hideToTrayTooltip": "Ocultar en la bandeja durante esta sesión"
+  },
+  "settings": {
+    "defaultFitWindowOnConnectTitle": "Ajustar resolución automáticamente al conectar",
+    "defaultFitWindowOnConnectDesc": "Activa automáticamente «Ajustar resolución a la ventana» al conectar con un escritorio si no hay una política específica para el dispositivo."
   }
 }

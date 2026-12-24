@@ -1317,6 +1317,14 @@
     "videoCodecAv1": "AV1",
     "videoCodecVp9": "VP9",
     "videoCodecUnsupportedHint": "컨트롤러 디코더와 호스트 인코더 양쪽 모두에서 지원되지 않습니다",
+    "videoDecoderLabel": "비디오 디코더",
+    "videoDecoderAuto": "자동(하드웨어 우선)",
+    "videoDecoderHardware": "하드웨어",
+    "videoDecoderSoftware": "소프트웨어",
+    "videoDecoderAutoShort": "자동",
+    "videoDecoderHardwareShort": "HW",
+    "videoDecoderSoftwareShort": "SW",
+    "videoDecoderHint": "Linux 또는 구형 GPU에서 하드웨어 디코딩 시 검은 화면이나 깨짐이 발생하면 '소프트웨어'로 전환하면 즉시 적용됩니다",
     "scaleCover": "채우기 (자르기)",
     "scaleCoverShort": "채우기",
     "scaleCoverHint": "비율을 유지하면서 화면 채우기. 잘린 가장자리는 이동해서 확인",
@@ -2644,6 +2652,7 @@
     "auditEmpty": "아직 기록된 보안 감사 이벤트가 없습니다."
   },
   "errors": {
+    "insufficientStorageOta": "이 기기의 저장 공간이 부족하여 업데이트 패키지를 저장할 수 없습니다. 최소 200MB의 공간을 확보한 후 다시 시도하세요.",
     "pinnedDirectFailedTimeout": "고정된 엔드포인트 {addr} 시간 초과",
     "pinnedDirectFailedUnreachable": "고정된 엔드포인트 {addr} 실패 ({reason})",
     "authCooldown": "인증 시도가 너무 많습니다 — 보안 쿨다운 활성, {sec}초 후 재시도하세요",
@@ -3062,7 +3071,7 @@
     "configuredActionBtn": "구성됨 (편집)",
     "modalTitle": "사용자 지정 전원 켜기 웹훅",
     "modalDesc": "선택 사항: \"{name}\"용 클라이언트 측 HTTP(S) 트리거를 구성하세요 (예: LAN 피어가 없을 때 스마트 플러그 + BIOS AC 전원 복구). 일반 PC Wake-on-LAN은 웹훅 설정 없이 기본 버튼으로 바로 작동합니다.",
-    "localPrivacyHint": "개인정보 보장: 웹훅 URL, 헤더 및 자격 증명은 이 클라이언트 기기에만 저장되며 KuKu Cloud나 진단 로그에 절대 업로드되지 않습니다.",
+    "localPrivacyHint": "개인정보 및 보안: 기본적으로 이 기기에만 저장되며 진단 로그에 기록되지 않습니다. 필요 시 전원 Webhook 설정에서 종단간 암호화 계정 동기화를 켤 수 있습니다(kuku-webhook://enc1/ 암호문만 업로드).",
     "enabledLabel": "사용자 지정 전원 켜기 웹훅 활성화",
     "enabledDesc": "Wake-on-LAN 탭 시 이 요청을 자동 발송",
     "triggerModeLabel": "트리거 모드",
@@ -3094,14 +3103,30 @@
     "presetCustomTip": "Mi Home 자동화(HA Xiaomi 통합, Node-RED 또는 사용자 지정 HTTP 브리지)용: 엔드포인트를 입력하고 트리거 테스트 후 Wake-on-LAN과 함께 사용하세요.",
     "biosAcRecoveryTip": "BIOS 요구 사항: 스마트 플러그로 전원을 켤 때는 PC BIOS/UEFI에서 \"Restore on AC Power Loss -> Power On\"을 활성화해 전원 복구 시 자동 부팅되게 하세요.",
     "settingsSectionTitle": "사용자 지정 전원 켜기 웹훅 (스마트 플러그 / 선택)",
-    "settingsSectionDesc": "선택 고급 트리거: 원격 데스크톱별로 클라이언트 로컬 HTTP(S) 전원 켜기 요청(예: 스마트 플러그 + BIOS AC 전원 복구)을 구성하세요. 로컬에만 저장되며 오프라인 기기를 깨울 때 자동 실행됩니다.",
+    "settingsSectionDesc": "선택형 고급 기능: 원격 PC용 HTTP(S) 전원 트리거(스마트 플러그 + BIOS 자동 부팅 등)를 설정합니다. 기본은 로컬 저장이며 같은 계정의 기기 간 E2EE 동기화를 지원합니다.",
     "settingsStatusCountBadge": "{count}개 활성",
     "settingsStatusOptionalBadge": "꺼짐 · 선택",
     "settingsQuickConfigured": "기기 {count}대에서 활성 · 펼쳐서 관리",
     "settingsQuickUnconfigured": "선택 사항: LAN 피어 없는 WAN 전원 켜기를 위해 스마트 플러그와 연동 · 펼쳐서 구성",
     "settingsNoDevicesHint": "적격한 원격 데스크톱 기기가 없습니다. 전원 웹훅을 구성하려면 로그인하고 데스크톱 호스트를 연결하세요.",
     "modeBadgeBoth": "WoL + 웹훅",
-    "modeBadgeOnly": "웹훅 전용"
+    "modeBadgeOnly": "웹훅 전용",
+    "syncCardTitle": "계정 종단간 암호화 동기화",
+    "syncCardDesc": "PBKDF2-SHA256 + AES-256-GCM으로 로컬 암호화한 뒤 동기화합니다(암호문만 저장). 로그아웃 시 암호가 자동 삭제됩니다.",
+    "syncStatusLocalOnly": "로컬 전용",
+    "syncStatusEnabled": "암호화 동기화 중",
+    "syncStatusLocked": "잠김",
+    "syncPassphrasePlaceholder": "동기화 암호 설정(6자 이상)",
+    "syncUnlockPlaceholder": "동기화 암호를 입력해 잠금 해제",
+    "syncEnableBtn": "암호화 동기화 켜기",
+    "syncUnlockBtn": "잠금 해제",
+    "syncWipeBtn": "클라우드 사본 삭제",
+    "syncPassphraseTooShort": "동기화 암호는 최소 6자 이상이어야 합니다",
+    "syncEnabledToast": "전원 Webhook E2EE 동기화를 켰습니다",
+    "syncDisabledToast": "로컬 전원 Webhook 동기화를 일시 중지했습니다",
+    "syncUnlockedToast": "계정의 전원 Webhook을 잠금 해제하고 병합했습니다",
+    "syncWipedToast": "클라우드의 암호화된 Webhook 사본을 삭제했습니다",
+    "syncWrongPassphrase": "동기화 암호가 올바르지 않습니다"
   },
   "hostWol": {
     "sectionTitle": "피제어 호스트 Wake-on-LAN (WoL) 설정",
@@ -4495,5 +4520,12 @@
     "deleteBtn": "삭제",
     "previewSummary": "업로드 {upload} · 다운로드 {download} · 건너뜀 {skipped} · 제외 {excluded}",
     "syncResultSummary": "동기화 완료: 업로드 {uploaded}, 다운로드 {downloaded}, 건너뜀 {skipped}, 오류 {errors}"
+  },
+  "hostGuard": {
+    "hideToTrayTooltip": "이번 세션 동안 트레이로 숨기기"
+  },
+  "settings": {
+    "defaultFitWindowOnConnectTitle": "연결 시 해상도 자동 맞춤",
+    "defaultFitWindowOnConnectDesc": "기기별 해상도 정책이 없을 때 데스크톱 연결 시 '창 크기에 해상도 맞춤'을 자동으로 켭니다."
   }
 }

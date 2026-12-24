@@ -1643,6 +1643,18 @@ async fn smart_connect_mesh_node_inner(
     let mut clean_pin = security_pin
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    let mut auto_filled_from_bm: Option<(String, String)> = None;
+    if clean_pin.is_none()
+        && let Some((bm_hid, saved_pin)) = kuku_remote_backend::ops::lookup_saved_bookmark_pin(
+            &state,
+            &node.device_id,
+            "",
+            Some(&node.device_id),
+        )
+    {
+        auto_filled_from_bm = Some((bm_hid, saved_pin.clone()));
+        clean_pin = Some(saved_pin);
+    }
     let allow_overlay = !state.is_lan_only_mode() || state.is_lan_allow_overlay_mesh();
     let mut effective_node = node.clone();
     let mut explicit_custom_addrs: Vec<String> = Vec::new();
@@ -1843,6 +1855,15 @@ async fn smart_connect_mesh_node_inner(
     let (client, transport_kind) = match connect_res {
         Ok(pair) => pair,
         Err(err) => {
+            if err.contains("invalid_pin_or_token")
+                && let Some((bm_hid, mut bm_pin)) = auto_filled_from_bm.take()
+            {
+                let _ = kuku_remote_backend::ops::clear_stale_bookmark_pin(&state, &bm_hid, &bm_pin);
+                kuku_remote::zeroize_string(&mut bm_pin);
+            }
+            if let Some((_, ref mut bm_pin)) = auto_filled_from_bm {
+                kuku_remote::zeroize_string(bm_pin);
+            }
             if let Some(ref mut p) = clean_pin {
                 kuku_remote::zeroize_string(p);
             }
@@ -2795,6 +2816,9 @@ async fn connect_remote_host_inner(
                             })
                         });
                     if let Some(peer_target) = fallback_peer {
+                        // When the PIN came from a saved bookmark, pass `None` so
+                        // `smart_connect_mesh_node_inner` re-reads it with full provenance
+                        // (clearing stale bookmark PINs on `invalid_pin_or_token` and zeroizing).
                         let fallback_pin = if let Some((_, ref mut bm_pin)) = auto_filled_from_bm {
                             kuku_remote::zeroize_string(bm_pin);
                             if let Some(mut p) = clean_pin {
@@ -6483,7 +6507,10 @@ fn is_suppressed_clipboard_echo_against(
                 .all(|f| suppressed.paths.contains(&f.local_path));
     }
     if bundle.kind == "image" && suppressed.image_sha256.is_some() {
-        return seq_matches;
+        return seq_matches
+            || ((bundle.seq == 0 || suppressed.seq == 0)
+                && bundle.image_sha256.is_some()
+                && bundle.image_sha256 == suppressed.image_sha256);
     }
     #[cfg(desktop)]
     if bundle.kind == "text"
@@ -6703,6 +6730,18 @@ pub async fn write_local_clipboard_files(
     .await
 }
 
+fn should_suppress_duplicate_clipboard_image_write(
+    suppressed: &SuppressedClipboardEcho,
+    cur_seq: u64,
+    incoming_sha: &str,
+    current_local_image_sha: Option<&str>,
+) -> bool {
+    if suppressed.image_sha256.as_deref() != Some(incoming_sha) {
+        return false;
+    }
+    (cur_seq != 0 && suppressed.seq == cur_seq) || current_local_image_sha == Some(incoming_sha)
+}
+
 #[tauri::command]
 pub async fn write_local_clipboard_image(
     image_png_base64: String,
@@ -6734,18 +6773,68 @@ pub async fn write_local_clipboard_image(
             }
             let sha = crate::desktop_host::sha256_hex_bytes(&png_bytes);
             let cur_seq = crate::desktop_host::poll_clipboard_seq_probe();
-            if cur_seq != 0
-                && let Ok(g) = SUPPRESSED_CLIPBOARD_ECHO.lock()
-                && let Some(ref suppressed) = *g
-                && suppressed.seq == cur_seq
-                && suppressed.image_sha256.as_deref() == Some(sha.as_str())
-            {
+            let (fast_suppressed, maybe_same_sha_diff_seq) = SUPPRESSED_CLIPBOARD_ECHO
+                .lock()
+                .map(|g| match g.as_ref() {
+                    Some(suppressed) => (
+                        should_suppress_duplicate_clipboard_image_write(
+                            suppressed, cur_seq, &sha, None,
+                        ),
+                        suppressed.image_sha256.as_deref() == Some(sha.as_str())
+                            && (cur_seq == 0 || suppressed.seq != cur_seq),
+                    ),
+                    None => (false, false),
+                })
+                .unwrap_or((false, false));
+            if fast_suppressed {
                 return Ok(LocalClipboardWriteResult {
                     written: 0,
                     seq: cur_seq,
                     image_sha256: Some(sha),
                 });
             }
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            if maybe_same_sha_diff_seq {
+                // Release `SUPPRESSED_CLIPBOARD_ECHO` before reading OS clipboard I/O.
+                let cur_local_sha = crate::desktop_host::read_local_clipboard_bundle_ex(false)
+                    .ok()
+                    .filter(|b| b.kind == "image")
+                    .and_then(|b| b.image_sha256);
+                let content_suppressed = SUPPRESSED_CLIPBOARD_ECHO
+                    .lock()
+                    .map(|mut g| {
+                        let Some(suppressed) = g.as_mut() else {
+                            return false;
+                        };
+                        if should_suppress_duplicate_clipboard_image_write(
+                            suppressed,
+                            cur_seq,
+                            &sha,
+                            cur_local_sha.as_deref(),
+                        ) {
+                            if cur_seq != 0 {
+                                suppressed.seq = cur_seq;
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if content_suppressed {
+                    #[cfg(any(target_os = "macos", target_os = "windows"))]
+                    if cur_seq != 0 {
+                        record_last_remote_clipboard_write_seq(cur_seq);
+                    }
+                    return Ok(LocalClipboardWriteResult {
+                        written: 0,
+                        seq: cur_seq,
+                        image_sha256: Some(sha),
+                    });
+                }
+            }
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            let _ = maybe_same_sha_diff_seq;
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             let _write_guard = RemoteClipboardWriteGuard::enter();
             let seq = crate::desktop_host::write_local_clipboard_image(&png_bytes)?;
@@ -10199,6 +10288,20 @@ pub async fn set_host_guard_theme_layout(
 ) -> Result<(), String> {
     crate::desktop_tray::set_guard_window_layout_override(&app, layout);
     Ok(())
+}
+
+#[tauri::command]
+pub fn hide_host_guard_for_session(app: AppHandle) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let now_ms = kuku_remote::now_epoch_ms();
+        if now_ms.saturating_sub(crate::desktop_host::platform::last_remote_pointer_inject_ms())
+            < 250
+        {
+            return Ok(false);
+        }
+    }
+    Ok(crate::desktop_tray::hide_guard_window_for_session(&app))
 }
 
 #[tauri::command]
@@ -15245,6 +15348,80 @@ mod tests {
         assert!(!is_remote_clipboard_write_in_flight());
         assert!(is_last_remote_clipboard_write_seq(777));
         assert!(!is_last_remote_clipboard_write_seq(778));
+    }
+
+    #[test]
+    fn suppressed_clipboard_image_dedups_identical_sha_across_seq_bumps() {
+        let suppressed = SuppressedClipboardEcho {
+            seq: 50,
+            paths: HashSet::new(),
+            image_sha256: Some("sha-same".to_owned()),
+            #[cfg(desktop)]
+            text_sha256: None,
+            source_host_id: Some("host-a".to_owned()),
+        };
+        // Fast path: same seq + same sha.
+        assert!(should_suppress_duplicate_clipboard_image_write(
+            &suppressed, 50, "sha-same", None
+        ));
+        // Sequence bumped by another clipboard listener (e.g. RustDesk) with identical PNG bytes.
+        assert!(!should_suppress_duplicate_clipboard_image_write(
+            &suppressed, 51, "sha-same", None
+        ));
+        assert!(should_suppress_duplicate_clipboard_image_write(
+            &suppressed,
+            51,
+            "sha-same",
+            Some("sha-same")
+        ));
+        // Different image bytes must NOT be suppressed.
+        assert!(!should_suppress_duplicate_clipboard_image_write(
+            &suppressed,
+            51,
+            "sha-new",
+            Some("sha-new")
+        ));
+
+        let bumped_same_img = crate::desktop_host::LocalClipboardBundle {
+            kind: "image".to_owned(),
+            text: String::new(),
+            files: Vec::new(),
+            seq: 51,
+            updated_at_ms: 0,
+            age_ms: None,
+            image_png_base64: None,
+            image_sha256: Some("sha-same".to_owned()),
+        };
+        // Bumped OS seq must NOT permanently block a legitimate outbound re-copy (A -> B -> A).
+        assert!(!is_suppressed_clipboard_echo_against(
+            &suppressed,
+            &bumped_same_img,
+            Some("host-a"),
+        ));
+        // Untracked seq (0) with identical sha256 IS suppressed against origin host only.
+        let zero_seq_same_img = crate::desktop_host::LocalClipboardBundle {
+            seq: 0,
+            ..bumped_same_img.clone()
+        };
+        assert!(is_suppressed_clipboard_echo_against(
+            &suppressed,
+            &zero_seq_same_img,
+            Some("host-a"),
+        ));
+        assert!(!is_suppressed_clipboard_echo_against(
+            &suppressed,
+            &zero_seq_same_img,
+            Some("host-b"),
+        ));
+        let bumped_diff_img = crate::desktop_host::LocalClipboardBundle {
+            image_sha256: Some("sha-new".to_owned()),
+            ..bumped_same_img
+        };
+        assert!(!is_suppressed_clipboard_echo_against(
+            &suppressed,
+            &bumped_diff_img,
+            Some("host-a"),
+        ));
     }
 }
 

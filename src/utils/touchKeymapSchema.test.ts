@@ -16,9 +16,11 @@ import {
   findLocalPlanByOfficialId,
   isCloudShortShareCode,
   loadTouchKeymapStore,
+  localizeOfficialPresetSummary,
   mergeCloudKeymapPlansIntoStore,
   reconcileStoreForCloudAccount,
   resolveEffectivePlan,
+  resolveOfficialPresetI18nMeta,
   sanitizeTouchKeymapPlan,
   saveTouchKeymapStore,
   upsertCustomPlan,
@@ -349,6 +351,70 @@ describe("touchKeymapSchema", () => {
           configurable: true,
           value: prevLS,
         });
+      }
+    }
+  });
+
+  it("localizes all 10 official cloud and built-in presets across all 10 locales", async () => {
+    const NODE_FS_SPEC: string = "node:fs";
+    const fs = (await import(NODE_FS_SPEC)) as {
+      readFileSync: (p: string, enc: string) => string;
+    };
+    const locales = ["de", "en", "es", "fr", "ja", "ko", "pt-BR", "ru", "zh-CN", "zh-TW"];
+    const officialIds = [
+      "official-default-general",
+      "official-fps-standard",
+      "official-moba-arena",
+      "official-action-rpg",
+      "official-desktop-office",
+      "official-office-cad",
+      "official-office-docs",
+      "official-office-editor",
+      "official-office-code",
+      "official-gamepad-standard",
+    ];
+
+    for (const id of officialIds) {
+      assert.ok(resolveOfficialPresetI18nMeta(id) !== null, `missing official i18n meta for ${id}`);
+    }
+    for (const preset of BUILTIN_TOUCH_KEYMAP_PLANS) {
+      assert.ok(
+        resolveOfficialPresetI18nMeta(preset.id) !== null,
+        `missing preset i18n meta for ${preset.id}`
+      );
+    }
+    assert.equal(resolveOfficialPresetI18nMeta("official-custom-game"), null);
+
+    const customFallback = localizeOfficialPresetSummary(
+      "official-custom-game",
+      "My Custom CMS Preset",
+      "Custom description",
+      (k) => `tr:${k}`
+    );
+    assert.deepEqual(customFallback, {
+      name: "My Custom CMS Preset",
+      description: "Custom description",
+    });
+
+    const localesDir = new URL("../i18n/locales/", import.meta.url);
+    for (const locale of locales) {
+      const json = JSON.parse(
+        fs.readFileSync(new URL(`${locale}.json`, localesDir) as unknown as string, "utf8")
+      ) as { touchKeymap: Record<string, string> };
+      const t = (key: string) => {
+        const sub = key.startsWith("touchKeymap.") ? key.slice("touchKeymap.".length) : key;
+        return json.touchKeymap[sub] ?? "";
+      };
+      for (const id of officialIds) {
+        const localized = localizeOfficialPresetSummary(id, "FALLBACK_NAME", "FALLBACK_DESC", t);
+        assert.ok(
+          localized.name.trim().length > 0 && localized.name !== "FALLBACK_NAME",
+          `${locale} missing name for ${id}`
+        );
+        assert.ok(
+          localized.description.trim().length > 0 && localized.description !== "FALLBACK_DESC",
+          `${locale} missing description for ${id}`
+        );
       }
     }
   });

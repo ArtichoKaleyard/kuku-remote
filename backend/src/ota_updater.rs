@@ -300,6 +300,7 @@ pub fn sweep_stale_ota_artifacts_in_dirs(exe_dir: Option<&Path>, data_dir: Optio
                     || lower.ends_with(".staging.exe")
                     || lower.ends_with(".staging.bin")
                     || lower.ends_with(".staging.tmp")
+                    || (cfg!(target_os = "android") && lower.ends_with(".apk"))
                     || (lower.starts_with("core-patch-") && lower.ends_with(".pkg"))
                     || (lower.starts_with("ui-bundle-") && lower.ends_with(".tar.gz")))
                     && path.is_file()
@@ -2519,6 +2520,95 @@ where
     .await
 }
 
+#[cfg_attr(
+    not(any(
+        test,
+        not(any(
+            target_os = "ios",
+            all(target_os = "android", not(feature = "role-agent"))
+        ))
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn is_ota_disk_full_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("no space left on device")
+        || lower.contains("os error 28")
+        || lower.contains("os error 112")
+        || lower.contains("storage full")
+        || lower.contains("not enough space on the disk")
+        || lower.contains("insufficient_storage")
+}
+
+#[cfg_attr(
+    not(any(
+        test,
+        not(any(
+            target_os = "ios",
+            all(target_os = "android", not(feature = "role-agent"))
+        ))
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn format_ota_disk_full_error() -> String {
+    "INSUFFICIENT_STORAGE: 设备可用存储空间不足，无法保存更新包，请清理手机或电脑存储空间（建议保留至少 200 MB）后重试"
+        .to_owned()
+}
+
+/// Removes superseded OTA installers and partial staging files from `updates_dir` (preserving
+/// `keep_file_name` and unrelated non-installer files), returning the total bytes freed.
+#[cfg_attr(
+    not(any(
+        test,
+        not(any(
+            target_os = "ios",
+            all(target_os = "android", not(feature = "role-agent"))
+        ))
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn prune_superseded_ota_installers(
+    updates_dir: &Path,
+    keep_file_name: Option<&str>,
+) -> u64 {
+    let Ok(entries) = std::fs::read_dir(updates_dir) else {
+        return 0;
+    };
+    let mut freed = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if keep_file_name.is_some_and(|keep| keep == name) {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        let is_ota_artifact = lower.contains(".part.")
+            || lower.contains(".staging")
+            || lower.ends_with(".apk")
+            || lower.ends_with(".dmg")
+            || lower.ends_with(".exe")
+            || lower.ends_with(".msi")
+            || lower.ends_with(".deb")
+            || lower.ends_with(".appimage")
+            || lower.ends_with(".pkg")
+            || lower.ends_with(".tar.gz")
+            || lower.ends_with(".zip");
+        if !is_ota_artifact {
+            continue;
+        }
+        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        if std::fs::remove_file(&path).is_ok() {
+            freed = freed.saturating_add(len);
+        }
+    }
+    freed
+}
+
 /// Multi-mirror failover downloader (`GitHub Releases -> Cloudflare R2 -> Signaling Server`), returning
 /// structured per-mirror failure details on exhaustion.
 #[cfg(any(
@@ -2575,6 +2665,19 @@ where
             return Ok(dest_path.to_path_buf());
         }
     }
+    if let Some(parent) = dest_path.parent() {
+        let freed = prune_superseded_ota_installers(
+            parent,
+            dest_path.file_name().and_then(|n| n.to_str()),
+        );
+        if freed > 0 {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "ota.prune_cache",
+                &format!("pruned {freed} bytes of superseded OTA artifacts before download"),
+            );
+        }
+    }
     let mut last_err = String::new();
     let mut mirror_errors: Vec<String> = Vec::with_capacity(ordered.len());
     let total_candidates = ordered.len();
@@ -2597,6 +2700,17 @@ where
                     idx + 1,
                     total_candidates
                 ));
+                if is_ota_disk_full_error(&err) {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Error,
+                        "ota.disk_full",
+                        &format!("aborted OTA download on disk-full ({url_summary}): {err}"),
+                    );
+                    return Err(OtaDownloadError {
+                        message: format_ota_disk_full_error(),
+                        mirror_errors,
+                    });
+                }
                 if fast_failover {
                     kuku_proto::record_diag(
                         kuku_proto::DiagLevel::Warn,
@@ -2897,6 +3011,9 @@ async fn download_verified_ota_artifact_unboxed(
                 }
                 Err(err) => {
                     let _ = std::fs::remove_file(tmp_guard.path());
+                    if is_ota_disk_full_error(&err) {
+                        return Err(err);
+                    }
                     kuku_proto::record_diag(
                         kuku_proto::DiagLevel::Warn,
                         "ota.parallel_range_failed",
@@ -4371,7 +4488,7 @@ pub(crate) async fn install_linux_tier3_package(
         prepare_pre_installer_handoff(ui, latest_version, 4_500).await;
         emit_app_update_progress(
             Some(ui),
-            "done",
+            "handoff_ready",
             latest_version,
             saved_len.max(100),
             saved_len.max(100),
@@ -4426,7 +4543,7 @@ pub(crate) async fn install_linux_tier3_package(
             prepare_pre_installer_handoff(ui, latest_version, 4_500).await;
             emit_app_update_progress(
                 Some(ui),
-                "done",
+                "handoff_ready",
                 latest_version,
                 saved_len.max(100),
                 saved_len.max(100),
@@ -4439,7 +4556,7 @@ pub(crate) async fn install_linux_tier3_package(
         prepare_pre_installer_handoff(ui, latest_version, 4_500).await;
         emit_app_update_progress(
             Some(ui),
-            "done",
+            "handoff_ready",
             latest_version,
             100,
             100,
@@ -6726,6 +6843,46 @@ mod tests {
             }
             let _ = srv.await;
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ota_disk_full_detection_and_superseded_installer_pruning() {
+        assert!(is_ota_disk_full_error(
+            "创建临时更新包失败: No space left on device (os error 28)"
+        ));
+        assert!(is_ota_disk_full_error("write failed: os error 112"));
+        assert!(is_ota_disk_full_error("INSUFFICIENT_STORAGE: disk full"));
+        assert!(!is_ota_disk_full_error("connection reset by peer"));
+        assert!(format_ota_disk_full_error().starts_with("INSUFFICIENT_STORAGE:"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ota-prune-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stale_apk = dir.join("old.apk");
+        let stale_part = dir.join("new.apk.part.123");
+        let stale_dmg = dir.join("old.dmg");
+        let keep_apk = dir.join("kuku-remote-full-android-arm64.apk");
+        let unrelated = dir.join("notes.txt");
+        std::fs::write(&stale_apk, vec![1u8; 2048]).unwrap();
+        std::fs::write(&stale_part, vec![2u8; 1024]).unwrap();
+        std::fs::write(&stale_dmg, vec![3u8; 512]).unwrap();
+        std::fs::write(&keep_apk, vec![4u8; 4096]).unwrap();
+        std::fs::write(&unrelated, vec![5u8; 64]).unwrap();
+
+        let freed = prune_superseded_ota_installers(
+            &dir,
+            Some("kuku-remote-full-android-arm64.apk"),
+        );
+        assert_eq!(freed, 2048 + 1024 + 512);
+        assert!(!stale_apk.exists());
+        assert!(!stale_part.exists());
+        assert!(!stale_dmg.exists());
+        assert!(keep_apk.exists());
+        assert!(unrelated.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

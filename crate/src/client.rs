@@ -54,6 +54,10 @@ pub const KRP_HELLO_FLAG_USER_INITIATED: u32 = 1 << 2;
 /// background stage/pending reconnect or silent upgrade probe (honors host-side post-kick cooldown).
 pub const KRP_HELLO_FLAG_AUTO_RECONNECT: u32 = 1 << 3;
 
+/// `Hello.hello_flags` bit (`1 << 4`) advertising receiver support for large UDP video frames
+/// up to `MAX_VIDEO_FRAGS_PER_FRAME` (`2800` frags, ~2.68 MiB for 4K@120fps IDRs) (`#96`).
+pub const KRP_HELLO_FLAG_LARGE_UDP_FRAGS: u32 = 1 << 4;
+
 /// Unified remote OS clipboard bundle (UTF-8 text + copied file entries + host sequence counter + copy timestamp).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClipboardBundle {
@@ -2683,6 +2687,7 @@ pub struct KrpRemoteClient {
     kicked_reason_code: RwLock<Option<String>>,
     handoff_in_progress: AtomicBool,
     handoff_target_version: RwLock<Option<String>>,
+    last_ota_apply_mode: RwLock<Option<String>>,
     control_events_tx: tokio::sync::broadcast::Sender<KrpRpcMessage>,
     dead_tx: watch::Sender<bool>,
     pending_ack_flags: AtomicU8,
@@ -2698,6 +2703,7 @@ pub struct KrpRemoteClient {
     first_unanswered_req_ms: AtomicU64,
     last_keyframe_req_ms: AtomicU64,
     udp_video_demoted_until_ms: AtomicU64,
+    udp_drought_grace_until_ms: AtomicU64,
     tcp_video_frames_rx: AtomicU64,
     last_tcp_video_rx_ms: AtomicU64,
     last_tile_rx_ms: AtomicU64,
@@ -3823,6 +3829,7 @@ impl KrpRemoteClient {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let hello_flags = kuku_proto::KRP_HELLO_FLAG_SUPPORTS_HANDOFF
+            | KRP_HELLO_FLAG_LARGE_UDP_FRAGS
             | if clean_handoff_token.is_some() {
                 kuku_proto::KRP_HELLO_FLAG_HANDOFF_RESUME
             } else if is_current_connect_auto_reconnect() {
@@ -4531,6 +4538,7 @@ impl KrpRemoteClient {
             kicked_reason_code: RwLock::new(None),
             handoff_in_progress: AtomicBool::new(false),
             handoff_target_version: RwLock::new(None),
+            last_ota_apply_mode: RwLock::new(None),
             control_events_tx,
             dead_tx: dead_tx.clone(),
             pending_ack_flags: AtomicU8::new(0),
@@ -4546,6 +4554,7 @@ impl KrpRemoteClient {
             first_unanswered_req_ms: AtomicU64::new(0),
             last_keyframe_req_ms: AtomicU64::new(0),
             udp_video_demoted_until_ms: AtomicU64::new(0),
+            udp_drought_grace_until_ms: AtomicU64::new(0),
             tcp_video_frames_rx: AtomicU64::new(0),
             last_tcp_video_rx_ms: AtomicU64::new(0),
             last_tile_rx_ms: AtomicU64::new(0),
@@ -4659,6 +4668,10 @@ impl KrpRemoteClient {
                                         }
                                     }
                                 } else if !cli_bh.pure_tile_lite_active.load(Ordering::Relaxed)
+                                    && now_ms
+                                        >= cli_bh
+                                            .udp_drought_grace_until_ms
+                                            .load(Ordering::Relaxed)
                                     && should_demote_udp_on_post_activation_drought_with_first_req(
                                     now_ms,
                                     act_ms,
@@ -6110,10 +6123,63 @@ impl KrpRemoteClient {
                                         continue;
                                     }
                                 }
-                                if matches!(
-                                    msg,
-                                    KrpRpcMessage::RemoteSelfUpdateStatus { .. }
-                                ) {
+                                if let KrpRpcMessage::RemoteSelfUpdateStatus {
+                                    ref stage,
+                                    ref update_mode,
+                                    ref latest_version,
+                                    ..
+                                } = msg
+                                {
+                                    let st_lower = stage.trim().to_ascii_lowercase();
+                                    let mode_clean = update_mode.trim().to_ascii_lowercase();
+                                    if matches!(
+                                        st_lower.as_str(),
+                                        "applying"
+                                            | "installing"
+                                            | "handoff_ready"
+                                            | "restarting"
+                                            | "handoff"
+                                    ) && matches!(
+                                        mode_clean.as_str(),
+                                        "core_silent" | "full_installer"
+                                    ) {
+                                        if let Ok(mut g) =
+                                            client_reader.last_ota_apply_mode.write()
+                                        {
+                                            *g = Some(mode_clean);
+                                        }
+                                        if let Some(lv) = latest_version
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            && let Ok(mut g) =
+                                                client_reader.handoff_target_version.write()
+                                        {
+                                            *g = Some(lv.to_owned());
+                                        }
+                                    } else if matches!(
+                                        st_lower.as_str(),
+                                        "error"
+                                            | "failed"
+                                            | "done"
+                                            | "applied"
+                                            | "available"
+                                            | "none"
+                                            | "checking"
+                                            | "downloading"
+                                    ) {
+                                        if let Ok(mut g) =
+                                            client_reader.last_ota_apply_mode.write()
+                                        {
+                                            *g = None;
+                                        }
+                                        if !client_reader.is_handoff_in_progress()
+                                            && let Ok(mut g) =
+                                                client_reader.handoff_target_version.write()
+                                        {
+                                            *g = None;
+                                        }
+                                    }
                                     let _ = client_reader.control_events_tx.send(msg.clone());
                                     if resp_id.is_none() {
                                         continue;
@@ -7291,6 +7357,9 @@ impl KrpRemoteClient {
         allow_restart: bool,
     ) -> Result<KrpRpcMessage, String> {
         let req_target = target_version.clone();
+        if let Ok(mut g) = self.last_ota_apply_mode.write() {
+            *g = None;
+        }
         let res = self
             .call_rpc(
                 KrpRpcRequest::TriggerRemoteSelfUpdate {
@@ -7317,7 +7386,12 @@ impl KrpRemoteClient {
                     || lower.contains("broken pipe")
                     || lower.contains("reset by peer")
                     || lower.contains("disconnected");
-                if is_disconnect && self.is_handoff_in_progress() {
+                let applied_mode = self
+                    .last_ota_apply_mode
+                    .read()
+                    .ok()
+                    .and_then(|g| g.clone());
+                if is_disconnect && (self.is_handoff_in_progress() || applied_mode.is_some()) {
                     let handoff_ver = self
                         .handoff_target_version
                         .read()
@@ -7326,7 +7400,7 @@ impl KrpRemoteClient {
                     return Ok(KrpRpcMessage::RemoteSelfUpdateStatus {
                         current_version: self.host_app_version().unwrap_or_default(),
                         latest_version: handoff_ver.or(req_target),
-                        update_mode: "core_silent".to_owned(),
+                        update_mode: applied_mode.unwrap_or_else(|| "core_silent".to_owned()),
                         stage: "handoff_ready".to_owned(),
                         percent: 100,
                         file_size_bytes: 0,
@@ -9665,6 +9739,9 @@ impl KrpRemoteClient {
         name: Option<String>,
         scale_percent: Option<u32>,
     ) -> Result<Vec<RemoteTargetSummary>, String> {
+        let now_ms = self.session_started_at.elapsed().as_millis() as u64;
+        self.udp_drought_grace_until_ms
+            .store(now_ms.saturating_add(50_000), Ordering::Relaxed);
         let resp = self
             .call_rpc(
                 KrpRpcRequest::CreateVirtualDisplay {
@@ -9675,9 +9752,13 @@ impl KrpRemoteClient {
                     name,
                     scale_percent,
                 },
-                120,
+                45,
             )
-            .await?;
+            .await;
+        let done_ms = self.session_started_at.elapsed().as_millis() as u64;
+        self.udp_drought_grace_until_ms
+            .store(done_ms.saturating_add(8_000), Ordering::Relaxed);
+        let resp = resp?;
         match resp {
             KrpRpcMessage::TargetsSnapshot { targets } => {
                 if let Ok(mut g) = self.targets.write() {

@@ -145,6 +145,43 @@ export function shouldAutoEnableHiDpi(isMacHost = false): boolean {
   return (window.devicePixelRatio || 1) >= 1.25;
 }
 
+export const STANDARD_SECOND_DISPLAY_PRESETS: ReadonlyArray<readonly [number, number]> = [
+  [1280, 720],
+  [1600, 900],
+  [1920, 1080],
+  [1920, 1200],
+  [2560, 1440],
+  [2560, 1600],
+  [3840, 2160],
+];
+
+/**
+ * Snaps a desktop viewport pixel size to the nearest standard 16:9 / 16:10 display mode when
+ * both axes fall within `tolerance` (default 8%), preventing windowed chrome height deductions
+ * (e.g. `1536x824 @1.25x -> 1920x1030`) from producing odd non-standard modes that Windows VDD
+ * (`ChangeDisplaySettingsExW`) may reject.
+ */
+export function snapDesktopSecondDisplayResolution(
+  width: number,
+  height: number,
+  tolerance = 0.08
+): { width: number; height: number } {
+  let best: readonly [number, number] | null = null;
+  let bestErr = Number.POSITIVE_INFINITY;
+  for (const preset of STANDARD_SECOND_DISPLAY_PRESETS) {
+    const dw = Math.abs(width - preset[0]) / preset[0];
+    const dh = Math.abs(height - preset[1]) / preset[1];
+    if (dw <= tolerance && dh <= tolerance) {
+      const err = dw + dh;
+      if (err < bestErr) {
+        bestErr = err;
+        best = preset;
+      }
+    }
+  }
+  return best ? { width: best[0], height: best[1] } : { width, height };
+}
+
 export function computeMatchedSecondDisplayResolution(isMacHost = false): {
   width: number;
   height: number;
@@ -166,7 +203,8 @@ export function computeMatchedSecondDisplayResolution(isMacHost = false): {
     }
     const evenW = Math.max(800, Math.min(3840, Math.round(w / 2) * 2));
     const evenH = Math.max(600, Math.min(3840, Math.round(h / 2) * 2));
-    return { width: evenW, height: evenH, hiDpi: shouldAutoEnableHiDpi(isMacHost) };
+    const snapped = snapDesktopSecondDisplayResolution(evenW, evenH);
+    return { width: snapped.width, height: snapped.height, hiDpi: shouldAutoEnableHiDpi(isMacHost) };
   }
   const rawW = Math.max(window.screen.width || 1280, window.screen.height || 720) * dpr;
   const rawH = Math.min(window.screen.width || 1280, window.screen.height || 720) * dpr;
