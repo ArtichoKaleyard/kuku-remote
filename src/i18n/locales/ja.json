@@ -4321,7 +4321,13 @@
     "permDiffDesc": "{name}（{from} → {to}）には以下の新しい権限またはドメインが必要です。",
     "permDiffAddedPerms": "追加権限",
     "permDiffAddedDomains": "追加ドメイン",
-    "permDiffConfirmBtn": "許可してインストール"
+    "permDiffConfirmBtn": "許可してインストール",
+    "docsBtn": "ガイド",
+    "guideTab": "使用ガイド",
+    "changelogTab": "更新履歴",
+    "docsLocalesLabel": "対応言語:",
+    "docsEmptyGuide": "このプラグインの使用ガイドはまだありません。",
+    "docsEmptyChangelog": "このプラグインの更新履歴はまだありません。"
   },
   "pluginCatalog": {
     "terminal": {

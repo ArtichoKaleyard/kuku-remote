@@ -4321,7 +4321,13 @@
     "permDiffDesc": "Для {name} ({from} → {to}) требуются новые разрешения или домены.",
     "permDiffAddedPerms": "Новые разрешения",
     "permDiffAddedDomains": "Новые домены",
-    "permDiffConfirmBtn": "Подтвердить и установить"
+    "permDiffConfirmBtn": "Подтвердить и установить",
+    "docsBtn": "Справка",
+    "guideTab": "Инструкция",
+    "changelogTab": "История",
+    "docsLocalesLabel": "Языки:",
+    "docsEmptyGuide": "Для этого плагина пока нет инструкции.",
+    "docsEmptyChangelog": "Для этого плагина пока нет истории изменений."
   },
   "pluginCatalog": {
     "terminal": {

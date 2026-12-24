@@ -4320,7 +4320,13 @@
     "permDiffDesc": "安装或升级 {name}（{from} → {to}）需要以下新增权限或网络域名，请确认是否继续。",
     "permDiffAddedPerms": "新增权限",
     "permDiffAddedDomains": "新增网络域名",
-    "permDiffConfirmBtn": "确认并安装"
+    "permDiffConfirmBtn": "确认并安装",
+    "docsBtn": "说明",
+    "guideTab": "使用说明",
+    "changelogTab": "更新记录",
+    "docsLocalesLabel": "支持语言：",
+    "docsEmptyGuide": "该插件暂未提供使用说明。",
+    "docsEmptyChangelog": "该插件暂未提供更新记录。"
   },
   "pluginCatalog": {
     "terminal": {

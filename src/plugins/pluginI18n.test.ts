@@ -1,8 +1,10 @@
 import {
   CANONICAL_PLUGIN_LOCALES,
   PLUGIN_ICON_WHITELIST,
+  resolvePluginLocalizedMultilineText,
   resolvePluginLocalizedText,
   sanitizeLocalizedTextMap,
+  sanitizeMultilinePlainText,
   sanitizeSlotPlainText,
 } from "./pluginI18n.ts";
 
@@ -56,5 +58,11 @@ await describe("pluginI18n", async () => {
       24
     );
     assert.deepEqual(cleaned, { en: "OK" });
+  });
+
+  await it("preserves newlines in multiline guide text and falls back to English", () => {
+    assert.equal(sanitizeMultilinePlainText("<b>Step 1</b>\nStep 2", 200), "Step 1\nStep 2");
+    const guide = { en: "Line A\nLine B" };
+    assert.equal(resolvePluginLocalizedMultilineText(guide, "ja"), "Line A\nLine B");
   });
 });

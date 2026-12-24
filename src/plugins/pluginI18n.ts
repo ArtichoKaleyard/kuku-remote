@@ -87,6 +87,79 @@ export function sanitizeLocalizedTextMap(
 }
 
 /**
+ * Strips HTML angle brackets and control chars while preserving newlines for multi-line guides.
+ */
+export function sanitizeMultilinePlainText(raw: unknown, maxChars: number): string {
+  if (typeof raw !== "string") return "";
+  const cleaned = raw
+    .replace(/<[^>]*>/g, "")
+    .replace(/[<>]/g, "")
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "")
+    .replace(/\r\n/g, "\n")
+    .trim();
+  if (!cleaned) return "";
+  const chars = Array.from(cleaned);
+  return chars.length > maxChars ? chars.slice(0, maxChars).join("") : cleaned;
+}
+
+/**
+ * Deterministic 5-tier localization resolver for multi-line plugin guide bodies.
+ */
+export function resolvePluginLocalizedMultilineText(
+  text: Record<string, string> | string | undefined | null,
+  locale: string | undefined | null,
+  fallback = "",
+  maxChars = 2000
+): string {
+  if (typeof text === "string") {
+    return sanitizeMultilinePlainText(text, maxChars) || sanitizeMultilinePlainText(fallback, maxChars);
+  }
+  if (!text || typeof text !== "object") {
+    return sanitizeMultilinePlainText(fallback, maxChars);
+  }
+  const normalized = new Map<string, string>();
+  for (const [k, v] of Object.entries(text)) {
+    const cleaned = sanitizeMultilinePlainText(v, maxChars);
+    if (!cleaned) continue;
+    normalized.set(k.trim().replace(/_/g, "-").toLowerCase(), cleaned);
+  }
+  if (normalized.size === 0) {
+    return sanitizeMultilinePlainText(fallback, maxChars);
+  }
+  const rawLoc = (locale ?? "").trim().replace(/_/g, "-").toLowerCase();
+  if (rawLoc) {
+    const exact = normalized.get(rawLoc);
+    if (exact) return exact;
+    const base = rawLoc.split("-")[0];
+    if (base === "zh") {
+      if (rawLoc === "zh-hk" || rawLoc === "zh-mo" || rawLoc === "zh-hant") {
+        const trad = normalized.get("zh-tw");
+        if (trad) return trad;
+      }
+      const simp = normalized.get("zh-cn");
+      if (simp) return simp;
+    }
+    if (base === "pt") {
+      const br = normalized.get("pt-br");
+      if (br) return br;
+    }
+    if (base === "en") {
+      const en = normalized.get("en");
+      if (en) return en;
+    }
+    for (const [k, v] of normalized.entries()) {
+      if (k === base || k.startsWith(`${base}-`)) return v;
+    }
+  }
+  return (
+    normalized.get("en") ??
+    normalized.get("zh-cn") ??
+    normalized.values().next().value ??
+    sanitizeMultilinePlainText(fallback, maxChars)
+  );
+}
+
+/**
  * Deterministic 5-tier localization resolver shared across all plugin UI slots:
  * 1. Exact canonical match (`zh-TW`, `pt-BR`, `ja`, etc.)
  * 2. Case/underscore normalized match (`zh_CN`, `en-US`, `pt_BR`)

@@ -4321,7 +4321,13 @@
     "permDiffDesc": "{name} ({from} → {to}) solicita as seguintes permissões ou domínios novos.",
     "permDiffAddedPerms": "Permissões adicionadas",
     "permDiffAddedDomains": "Domínios adicionados",
-    "permDiffConfirmBtn": "Aprovar e instalar"
+    "permDiffConfirmBtn": "Aprovar e instalar",
+    "docsBtn": "Guia",
+    "guideTab": "Guia de uso",
+    "changelogTab": "Alterações",
+    "docsLocalesLabel": "Idiomas:",
+    "docsEmptyGuide": "Este plugin ainda não possui um guia de uso.",
+    "docsEmptyChangelog": "Este plugin ainda não possui registro de alterações."
   },
   "pluginCatalog": {
     "terminal": {

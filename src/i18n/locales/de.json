@@ -4321,7 +4321,13 @@
     "permDiffDesc": "{name} ({from} → {to}) benötigt folgende neue Berechtigungen oder Domains.",
     "permDiffAddedPerms": "Neue Berechtigungen",
     "permDiffAddedDomains": "Neue Domains",
-    "permDiffConfirmBtn": "Bestätigen & installieren"
+    "permDiffConfirmBtn": "Bestätigen & installieren",
+    "docsBtn": "Doku",
+    "guideTab": "Anleitung",
+    "changelogTab": "Änderungen",
+    "docsLocalesLabel": "Sprachen:",
+    "docsEmptyGuide": "Für dieses Plugin liegt noch keine Anleitung vor.",
+    "docsEmptyChangelog": "Für dieses Plugin liegen noch keine Änderungen vor."
   },
   "pluginCatalog": {
     "terminal": {

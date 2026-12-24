@@ -138,6 +138,41 @@ export interface PluginRuntimeState {
   lastError: string | null;
 }
 
+export interface PluginI18nMeta {
+  default_locale?: string;
+  locales_dir?: string;
+  supported_locales?: string[];
+}
+
+export interface PluginGuideSectionData {
+  id: string;
+  title: Record<string, string>;
+  body: Record<string, string>;
+}
+
+export interface PluginGuideData {
+  summary: Record<string, string>;
+  sections: PluginGuideSectionData[];
+}
+
+export type PluginChangelogItemKind =
+  | "feat"
+  | "fix"
+  | "perf"
+  | "security"
+  | "docs"
+  | "breaking"
+  | "chore";
+
+export interface PluginChangelogEntryData {
+  version: string;
+  date: string;
+  changes: Array<{
+    type: PluginChangelogItemKind;
+    text: Record<string, string>;
+  }>;
+}
+
 export interface InstalledCustomPluginManifest {
   id: string;
   version: string;
@@ -150,6 +185,9 @@ export interface InstalledCustomPluginManifest {
   permissions: string[];
   declaredDomains?: string[];
   slots: PluginSlotManifestEntry[];
+  i18n?: PluginI18nMeta;
+  guide?: PluginGuideData;
+  changelog?: PluginChangelogEntryData[];
 }
 
 export interface PluginsStateDocument {

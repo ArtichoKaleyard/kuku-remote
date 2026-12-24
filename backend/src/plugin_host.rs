@@ -1095,6 +1095,15 @@ mod tests {
             "settings_schema": [],
             "display_name": { "en": "Widget" },
             "description": { "en": "Widget" },
+            "guide": {
+                "summary": { "en": "Widget usage guide." },
+                "sections": [{ "id": "usage", "title": { "en": "Usage" }, "body": { "en": "Enable widget." } }]
+            },
+            "changelog": [{
+                "version": "1.0.0",
+                "date": "2026-12-24",
+                "changes": [{ "type": "feat", "text": { "en": "Initial release." } }]
+            }],
             "search_keywords": ["widget"]
         })
         .to_string();

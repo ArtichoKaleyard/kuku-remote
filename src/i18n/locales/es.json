@@ -4321,7 +4321,13 @@
     "permDiffDesc": "{name} ({from} → {to}) solicita los siguientes permisos o dominios nuevos.",
     "permDiffAddedPerms": "Permisos añadidos",
     "permDiffAddedDomains": "Dominios añadidos",
-    "permDiffConfirmBtn": "Aprobar e instalar"
+    "permDiffConfirmBtn": "Aprobar e instalar",
+    "docsBtn": "Guía",
+    "guideTab": "Guía de uso",
+    "changelogTab": "Cambios",
+    "docsLocalesLabel": "Idiomas:",
+    "docsEmptyGuide": "Este complemento aún no incluye una guía de uso.",
+    "docsEmptyChangelog": "Este complemento aún no incluye un historial de cambios."
   },
   "pluginCatalog": {
     "terminal": {

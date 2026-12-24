@@ -1,10 +1,12 @@
 import {
   ArrowLeft,
+  BookOpen,
   CheckCircle2,
   ChevronRight,
   Download,
   ExternalLink,
   Flag,
+  History,
   Layers,
   MessageSquare,
   PackagePlus,
@@ -43,8 +45,9 @@ import {
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { getOfficialPluginDescriptor, isOfficialPluginId } from "./officialCatalog";
+import officialPluginDocsRaw from "./officialPluginDocs.json";
 import { PluginIframeSandbox, type PluginIframeSandboxHostContext } from "./PluginIframeSandbox";
-import { resolvePluginLocalizedText } from "./pluginI18n";
+import { resolvePluginLocalizedMultilineText, resolvePluginLocalizedText } from "./pluginI18n";
 import { openPluginFloatingPanel } from "./pluginRuntimeBus";
 import {
   detectLegacyPluginMigrations,
@@ -59,7 +62,15 @@ import type {
   OfficialPluginDescriptor,
   OfficialPluginId,
   PluginCategory,
+  PluginChangelogEntryData,
+  PluginGuideData,
+  PluginI18nMeta,
 } from "./pluginTypes";
+
+const OFFICIAL_PLUGIN_DOCS = officialPluginDocsRaw as Record<
+  string,
+  { i18n?: PluginI18nMeta; guide?: PluginGuideData; changelog?: PluginChangelogEntryData[] }
+>;
 import type { ConnectedHostView } from "../types/remote";
 
 function compareSemver3(a: string | undefined, b: string | undefined): number {
@@ -281,6 +292,15 @@ export function PluginCenterView({
   const [reviewRating, setReviewRating] = useState(5);
   const [reviewComment, setReviewComment] = useState("");
   const [reviewBusy, setReviewBusy] = useState(false);
+  const [docsTarget, setDocsTarget] = useState<{
+    pluginId: string;
+    name: string;
+    version: string;
+    supportedLocales: string[];
+    guide?: PluginGuideData;
+    changelog: PluginChangelogEntryData[];
+  } | null>(null);
+  const [docsTab, setDocsTab] = useState<"guide" | "changelog">("guide");
   const [sandboxPluginId, setSandboxPluginId] = useState<string | null>(null);
   const [developerMode, setDeveloperMode] = useState<boolean>(() => {
     if (isStore || isWebRuntime) return false;
@@ -348,6 +368,10 @@ export function PluginCenterView({
       }
       if (reportPluginId) {
         setReportPluginId(null);
+        return true;
+      }
+      if (docsTarget) {
+        setDocsTarget(null);
         return true;
       }
       if (reviewsTarget) {
@@ -442,6 +466,7 @@ export function PluginCenterView({
         uniqueDownloaderCount?: number;
         ratingAvgX100?: number;
         ratingCount?: number;
+        manifestI18nJson?: Record<string, unknown>;
       }
     >();
     if (isStore) return map;
@@ -469,7 +494,19 @@ export function PluginCenterView({
         typeof (item.ratingCount ?? item.rating_count) === "number"
           ? Number(item.ratingCount ?? item.rating_count)
           : undefined;
-      map.set(id, { latestVersion, installCount, uniqueDownloaderCount, ratingAvgX100, ratingCount });
+      const rawI18n = item.manifestI18nJson ?? item.manifest_i18n_json;
+      const manifestI18nJson =
+        rawI18n && typeof rawI18n === "object" && !Array.isArray(rawI18n)
+          ? (rawI18n as Record<string, unknown>)
+          : undefined;
+      map.set(id, {
+        latestVersion,
+        installCount,
+        uniqueDownloaderCount,
+        ratingAvgX100,
+        ratingCount,
+        manifestI18nJson,
+      });
     }
     return map;
   }, [isStore, cloudCatalogItems]);
@@ -1497,6 +1534,36 @@ export function PluginCenterView({
                         <ChevronRight className="size-3.5" />
                       </Button>
                     )}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                      onClick={() => {
+                        const offDoc = OFFICIAL_PLUGIN_DOCS[plugin.id];
+                        const cloudI18n = cloudMetaById.get(plugin.id)?.manifestI18nJson ?? {};
+                        const guide = (offDoc?.guide ?? cloudI18n.guide) as PluginGuideData | undefined;
+                        const changelog = (offDoc?.changelog ??
+                          (Array.isArray(cloudI18n.changelog) ? cloudI18n.changelog : [])) as PluginChangelogEntryData[];
+                        const supportedLocales =
+                          offDoc?.i18n?.supported_locales ??
+                          (Array.isArray(cloudI18n.supported_locales)
+                            ? (cloudI18n.supported_locales as string[])
+                            : ["en"]);
+                        setDocsTab("guide");
+                        setDocsTarget({
+                          pluginId: plugin.id,
+                          name: t(plugin.titleKey),
+                          version: plugin.version,
+                          supportedLocales,
+                          guide,
+                          changelog,
+                        });
+                      }}
+                    >
+                      <BookOpen className="size-3" />
+                      {t("plugins.docsBtn")}
+                    </Button>
                     {isEnabled && (
                       <Button
                         type="button"
@@ -1965,6 +2032,35 @@ export function PluginCenterView({
                         size="sm"
                         className="h-7 gap-1 px-2 text-xs text-muted-foreground"
                         onClick={() => {
+                          const rawI18n = (item.manifestI18nJson ?? item.manifest_i18n_json ?? {}) as Record<string, unknown>;
+                          const offDoc = isOfficialPluginId(cid) ? OFFICIAL_PLUGIN_DOCS[cid] : undefined;
+                          const guide = (rawI18n.guide ?? offDoc?.guide) as PluginGuideData | undefined;
+                          const changelog = (Array.isArray(rawI18n.changelog)
+                            ? rawI18n.changelog
+                            : offDoc?.changelog ?? []) as PluginChangelogEntryData[];
+                          const supportedLocales = Array.isArray(rawI18n.supported_locales)
+                            ? (rawI18n.supported_locales as string[])
+                            : offDoc?.i18n?.supported_locales ?? ["en"];
+                          setDocsTab("guide");
+                          setDocsTarget({
+                            pluginId: cid,
+                            name: cname,
+                            version: cver,
+                            supportedLocales,
+                            guide,
+                            changelog,
+                          });
+                        }}
+                      >
+                        <BookOpen className="size-3" />
+                        {t("plugins.docsBtn")}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                        onClick={() => {
                           void handleOpenReviews({
                             pluginId: cid,
                             name: cname,
@@ -2111,6 +2207,35 @@ export function PluginCenterView({
                       )}
                     </div>
                     <div className="ku-plugins-card-actions">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                        onClick={() => {
+                          const cloudI18n = cloudMetaById.get(id)?.manifestI18nJson ?? {};
+                          const guide = (cm?.guide ?? cloudI18n.guide) as PluginGuideData | undefined;
+                          const changelog = (cm?.changelog ??
+                            (Array.isArray(cloudI18n.changelog) ? cloudI18n.changelog : [])) as PluginChangelogEntryData[];
+                          const supportedLocales =
+                            cm?.i18n?.supported_locales ??
+                            (Array.isArray(cloudI18n.supported_locales)
+                              ? (cloudI18n.supported_locales as string[])
+                              : ["en"]);
+                          setDocsTab("guide");
+                          setDocsTarget({
+                            pluginId: id,
+                            name: displayTitle,
+                            version: st.version,
+                            supportedLocales,
+                            guide,
+                            changelog,
+                          });
+                        }}
+                      >
+                        <BookOpen className="size-3" />
+                        {t("plugins.docsBtn")}
+                      </Button>
                       {effectiveCloudBase && (
                         <Button
                           type="button"
@@ -2589,6 +2714,33 @@ export function PluginCenterView({
                       </div>
                     </div>
                   )}
+                  {(() => {
+                    const cloudI18n = cloudMetaById.get(pendingInstallConfirm.pluginId)?.manifestI18nJson ?? {};
+                    const offDoc = OFFICIAL_PLUGIN_DOCS[pendingInstallConfirm.pluginId];
+                    const list = (Array.isArray(cloudI18n.changelog)
+                      ? cloudI18n.changelog
+                      : offDoc?.changelog ?? []) as PluginChangelogEntryData[];
+                    const latest = list.find((e) => e.version === pendingInstallConfirm.toVersion) ?? list[0];
+                    if (!latest || !latest.changes?.length) return null;
+                    const activeLoc = currentLocale ?? sandboxHostContext?.locale;
+                    return (
+                      <div className="flex flex-col gap-1.5 rounded-md border bg-muted/40 p-2.5">
+                        <span className="font-medium">
+                          {t("plugins.changelogTab")} (v{latest.version})
+                        </span>
+                        <ul className="flex flex-col gap-1 text-[11px] text-muted-foreground">
+                          {latest.changes.slice(0, 5).map((item, idx) => (
+                            <li key={idx} className="flex items-start gap-1.5">
+                              <Badge variant="outline" className="shrink-0 px-1 py-0 text-[10px]">
+                                {item.type}
+                              </Badge>
+                              <span>{resolvePluginLocalizedText(item.text, activeLoc, "", 300)}</span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    );
+                  })()}
                 </div>
                 <DialogFooter>
                   <Button
@@ -2612,6 +2764,123 @@ export function PluginCenterView({
           </DialogContent>
         </Dialog>
       )}
+
+      <Dialog
+        open={Boolean(docsTarget)}
+        onOpenChange={(open) => {
+          if (!open) setDocsTarget(null);
+        }}
+      >
+        <DialogContent className="w-[min(calc(100dvw-24px),38rem)] max-h-[84dvh] max-w-2xl overflow-y-auto">
+          {docsTarget && (() => {
+            const activeLoc = currentLocale ?? sandboxHostContext?.locale;
+            const summary = resolvePluginLocalizedText(docsTarget.guide?.summary, activeLoc, "", 400);
+            const sections = docsTarget.guide?.sections ?? [];
+            return (
+              <>
+                <DialogHeader>
+                  <DialogTitle className="flex flex-wrap items-center gap-2">
+                    <BookOpen className="size-4 text-primary" />
+                    <span>{docsTarget.name}</span>
+                    <Badge variant="outline" className="font-normal">
+                      v{docsTarget.version}
+                    </Badge>
+                  </DialogTitle>
+                  <DialogDescription className="flex flex-wrap items-center gap-1.5 pt-1">
+                    <span className="text-[11px]">{t("plugins.docsLocalesLabel")}</span>
+                    {docsTarget.supportedLocales.map((loc) => (
+                      <Badge key={loc} variant="secondary" className="px-1.5 py-0 text-[10px] font-mono">
+                        {loc}
+                      </Badge>
+                    ))}
+                  </DialogDescription>
+                </DialogHeader>
+                <div className="flex items-center gap-2 border-b pb-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={docsTab === "guide" ? "default" : "ghost"}
+                    className="h-7 gap-1.5 px-3 text-xs"
+                    onClick={() => setDocsTab("guide")}
+                  >
+                    <BookOpen className="size-3.5" />
+                    {t("plugins.guideTab")}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={docsTab === "changelog" ? "default" : "ghost"}
+                    className="h-7 gap-1.5 px-3 text-xs"
+                    onClick={() => setDocsTab("changelog")}
+                  >
+                    <History className="size-3.5" />
+                    {t("plugins.changelogTab")}
+                  </Button>
+                </div>
+                {docsTab === "guide" ? (
+                  <div className="flex flex-col gap-3 py-1 text-xs">
+                    {summary && (
+                      <p className="rounded-md bg-muted/50 p-3 leading-relaxed text-foreground">
+                        {summary}
+                      </p>
+                    )}
+                    {sections.length > 0 ? (
+                      sections.map((sec) => (
+                        <div key={sec.id} className="flex flex-col gap-1 rounded-md border p-3">
+                          <h4 className="font-semibold">
+                            {resolvePluginLocalizedText(sec.title, activeLoc, sec.id, 80)}
+                          </h4>
+                          <p className="whitespace-pre-line leading-relaxed text-muted-foreground">
+                            {resolvePluginLocalizedMultilineText(sec.body, activeLoc, "", 2000)}
+                          </p>
+                        </div>
+                      ))
+                    ) : (
+                      <p className="py-4 text-center text-muted-foreground">
+                        {t("plugins.docsEmptyGuide")}
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-3 py-1 text-xs">
+                    {docsTarget.changelog.length > 0 ? (
+                      docsTarget.changelog.map((entry) => (
+                        <div key={entry.version} className="flex flex-col gap-2 rounded-md border p-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono font-semibold">v{entry.version}</span>
+                            <span className="text-[11px] text-muted-foreground">{entry.date}</span>
+                          </div>
+                          <ul className="flex flex-col gap-1.5">
+                            {(entry.changes ?? []).map((item, idx) => (
+                              <li key={idx} className="flex items-start gap-2">
+                                <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-[10px] uppercase">
+                                  {item.type}
+                                </Badge>
+                                <span className="leading-relaxed text-muted-foreground">
+                                  {resolvePluginLocalizedText(item.text, activeLoc, "", 300)}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      ))
+                    ) : (
+                      <p className="py-4 text-center text-muted-foreground">
+                        {t("plugins.docsEmptyChangelog")}
+                      </p>
+                    )}
+                  </div>
+                )}
+                <DialogFooter>
+                  <Button type="button" variant="outline" onClick={() => setDocsTarget(null)}>
+                    {t("plugins.closeBtn")}
+                  </Button>
+                </DialogFooter>
+              </>
+            );
+          })()}
+        </DialogContent>
+      </Dialog>
 
       {!isStore && (
         <Dialog

@@ -296,6 +296,20 @@ export interface NativePluginHostSnapshotLike {
       permissions?: string[];
       declared_domains?: string[];
       slots?: Array<{ id: string; mode?: string; entry?: string; ui?: Record<string, unknown> }>;
+      i18n?: { default_locale?: string; locales_dir?: string; supported_locales?: string[] };
+      guide?: {
+        summary?: Record<string, string>;
+        sections?: Array<{
+          id?: string;
+          title?: Record<string, string>;
+          body?: Record<string, string>;
+        }>;
+      };
+      changelog?: Array<{
+        version?: string;
+        date?: string;
+        changes?: Array<{ type?: string; text?: Record<string, string> }>;
+      }>;
     }
   >;
 }
@@ -465,6 +479,43 @@ function normalizeCustomManifest(
     slots: Array.isArray(raw.slots)
       ? raw.slots.map(sanitizeSlotEntry).filter((s): s is PluginSlotManifestEntry => s !== null)
       : [],
+    i18n: raw.i18n
+      ? {
+          default_locale:
+            typeof raw.i18n.default_locale === "string" ? raw.i18n.default_locale : "en",
+          locales_dir:
+            typeof raw.i18n.locales_dir === "string" ? raw.i18n.locales_dir : "locales",
+          supported_locales: Array.isArray(raw.i18n.supported_locales)
+            ? raw.i18n.supported_locales.filter((l): l is string => typeof l === "string")
+            : ["en"],
+        }
+      : undefined,
+    guide:
+      raw.guide && raw.guide.summary && Array.isArray(raw.guide.sections)
+        ? {
+            summary: raw.guide.summary,
+            sections: raw.guide.sections
+              .filter(
+                (s): s is { id: string; title: Record<string, string>; body: Record<string, string> } =>
+                  Boolean(s && typeof s.id === "string" && s.title && s.body)
+              )
+              .map((s) => ({ id: s.id, title: s.title, body: s.body })),
+          }
+        : undefined,
+    changelog: Array.isArray(raw.changelog)
+      ? raw.changelog
+          .filter(
+            (e): e is {
+              version: string;
+              date: string;
+              changes: Array<{
+                type: "feat" | "fix" | "perf" | "security" | "docs" | "breaking" | "chore";
+                text: Record<string, string>;
+              }>;
+            } => Boolean(e && typeof e.version === "string" && typeof e.date === "string" && Array.isArray(e.changes))
+          )
+          .map((e) => ({ version: e.version, date: e.date, changes: e.changes }))
+      : undefined,
   };
 }
 

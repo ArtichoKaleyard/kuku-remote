@@ -4320,7 +4320,13 @@
     "permDiffDesc": "Installing or updating {name} ({from} → {to}) requests the following new permissions or network domains.",
     "permDiffAddedPerms": "Added permissions",
     "permDiffAddedDomains": "Added network domains",
-    "permDiffConfirmBtn": "Approve & Install"
+    "permDiffConfirmBtn": "Approve & Install",
+    "docsBtn": "Docs",
+    "guideTab": "User Guide",
+    "changelogTab": "Changelog",
+    "docsLocalesLabel": "Languages:",
+    "docsEmptyGuide": "No usage guide provided for this plugin yet.",
+    "docsEmptyChangelog": "No changelog entries provided for this plugin yet."
   },
   "pluginCatalog": {
     "terminal": {

@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef } from "react";
 import { remoteApi } from "../api/remote";
 import type { ConnectedHostView, RemoteTargetSummary } from "../types/remote";
-import { getOfficialPluginDescriptor } from "./officialCatalog";
+import { getOfficialPluginDescriptor, isOfficialPluginId } from "./officialCatalog";
+import officialPluginDocsRaw from "./officialPluginDocs.json";
 import { pluginRegistry } from "./pluginRegistry";
 import {
   applyPluginTheme,
@@ -36,7 +37,18 @@ import {
   type RuntimeGestureAction,
   type RuntimeGestureTrigger,
 } from "./pluginRuntimeBus";
-import { sanitizeLocalizedTextMap, sanitizeSlotPlainText } from "./pluginI18n";
+import {
+  resolvePluginLocalizedMultilineText,
+  resolvePluginLocalizedText,
+  sanitizeLocalizedTextMap,
+  sanitizeSlotPlainText,
+} from "./pluginI18n";
+import type { PluginChangelogEntryData, PluginGuideData, PluginI18nMeta } from "./pluginTypes";
+
+const OFFICIAL_PLUGIN_DOCS = officialPluginDocsRaw as Record<
+  string,
+  { i18n?: PluginI18nMeta; guide?: PluginGuideData; changelog?: PluginChangelogEntryData[] }
+>;
 
 export const HOST_PLUGIN_ABI_VERSION = "1.3.0";
 
@@ -165,6 +177,8 @@ function sanitizeHosts(hosts: ConnectedHostView[] | undefined) {
 
 const ABI_CAPABILITIES: readonly string[] = [
   "host.info",
+  "i18n.getBundle",
+  "plugin.getDocs",
   "config.get",
   "config.set",
   "config.reset",
@@ -364,6 +378,85 @@ function PluginIframeSandboxInner({
               capabilities: [...ABI_CAPABILITIES],
             },
           });
+          return;
+        }
+
+        if (method === "plugin.getDocs" || method === "i18n.getBundle") {
+          const reqLocale =
+            typeof params.locale === "string" && params.locale.trim()
+              ? params.locale.trim()
+              : ctx?.locale ?? (typeof navigator !== "undefined" ? navigator.language : "en");
+          const officialDoc = isOfficialPluginId(pluginId) ? OFFICIAL_PLUGIN_DOCS[pluginId] : undefined;
+          const customDoc = pluginRegistry.getCustomManifest(pluginId);
+          const i18nMeta = customDoc?.i18n ?? officialDoc?.i18n;
+          const guide = customDoc?.guide ?? officialDoc?.guide;
+          const changelog = customDoc?.changelog ?? officialDoc?.changelog ?? [];
+          const supportedLocales = i18nMeta?.supported_locales?.length
+            ? i18nMeta.supported_locales
+            : ["en"];
+          const resolvedGuide = {
+            summary: resolvePluginLocalizedText(guide?.summary, reqLocale, "", 400),
+            sections: (guide?.sections ?? []).map((sec) => ({
+              id: sec.id,
+              title: resolvePluginLocalizedText(sec.title, reqLocale, sec.id, 80),
+              body: resolvePluginLocalizedMultilineText(sec.body, reqLocale, "", 2000),
+            })),
+          };
+          const resolvedChangelog = changelog.map((entry) => ({
+            version: entry.version,
+            date: entry.date,
+            changes: (entry.changes ?? []).map((c) => ({
+              type: c.type,
+              text: resolvePluginLocalizedText(c.text, reqLocale, "", 300),
+            })),
+          }));
+
+          if (method === "plugin.getDocs") {
+            reply(msg.id, {
+              result: {
+                locale: reqLocale,
+                supportedLocales,
+                guide: resolvedGuide,
+                changelog: resolvedChangelog,
+              },
+            });
+            return;
+          }
+
+          const localesDir = i18nMeta?.locales_dir || "locales";
+          const loadBundle = async (loc: string): Promise<Record<string, unknown> | null> => {
+            try {
+              const resp = await fetch(`kukuplugin://${safeId}/${localesDir}/${encodeURIComponent(loc)}.json`);
+              if (!resp.ok) return null;
+              const json = (await resp.json()) as Record<string, unknown>;
+              return json && typeof json === "object" ? json : null;
+            } catch {
+              return null;
+            }
+          };
+          void (async () => {
+            const norm = reqLocale.replace(/_/g, "-");
+            const matched =
+              supportedLocales.find((l) => l.toLowerCase() === norm.toLowerCase()) ??
+              supportedLocales.find((l) => l.toLowerCase().startsWith(norm.split("-")[0].toLowerCase())) ??
+              i18nMeta?.default_locale ??
+              "en";
+            const loaded = (await loadBundle(matched)) ?? (matched !== "en" ? await loadBundle("en") : null);
+            reply(msg.id, {
+              result: {
+                schema_version: 1,
+                locale: matched,
+                activeLocale: matched,
+                defaultLocale: i18nMeta?.default_locale ?? "en",
+                supportedLocales,
+                display_name: loaded?.display_name ?? title,
+                description: loaded?.description ?? "",
+                guide: loaded?.guide ?? resolvedGuide,
+                changelog: loaded?.changelog ?? Object.fromEntries(resolvedChangelog.map((e) => [e.version, e.changes])),
+                messages: (loaded?.messages && typeof loaded.messages === "object") ? loaded.messages : {},
+              },
+            });
+          })();
           return;
         }
 

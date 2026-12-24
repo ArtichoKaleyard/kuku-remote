@@ -4321,7 +4321,13 @@
     "permDiffDesc": "安裝或升級 {name}（{from} → {to}）需要以下新增權限或網路網域，請確認是否繼續。",
     "permDiffAddedPerms": "新增權限",
     "permDiffAddedDomains": "新增網路網域",
-    "permDiffConfirmBtn": "確認並安裝"
+    "permDiffConfirmBtn": "確認並安裝",
+    "docsBtn": "說明",
+    "guideTab": "使用說明",
+    "changelogTab": "更新記錄",
+    "docsLocalesLabel": "支援語言：",
+    "docsEmptyGuide": "此外掛暫未提供使用說明。",
+    "docsEmptyChangelog": "此外掛暫未提供更新記錄。"
   },
   "pluginCatalog": {
     "terminal": {

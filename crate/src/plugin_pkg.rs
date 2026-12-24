@@ -62,6 +62,319 @@ const PLUGIN_SLOT_ACTIONS: &[&str] = &[
     "command",
 ];
 
+const CHANGELOG_ITEM_TYPES: &[&str] = &[
+    "feat",
+    "fix",
+    "perf",
+    "security",
+    "docs",
+    "breaking",
+    "chore",
+];
+
+fn validate_localized_plain_map(
+    map: &BTreeMap<String, String>,
+    field_path: &str,
+    max_chars: usize,
+    require_en: bool,
+    allow_newline: bool,
+    findings: &mut Vec<KpkSecurityFinding>,
+) {
+    if require_en {
+        let ok = map
+            .get("en")
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if !ok {
+            push_err(
+                findings,
+                "gate4_manifest_and_scopes",
+                Some("manifest.json"),
+                format!("{field_path} must include non-empty 'en'"),
+            );
+        }
+    }
+    for (loc, text) in map {
+        let char_len = text.chars().count();
+        if char_len == 0 || char_len > max_chars {
+            push_err(
+                findings,
+                "gate4_manifest_and_scopes",
+                Some("manifest.json"),
+                format!("{field_path}.{loc} length {char_len} exceeds 1..={max_chars}"),
+            );
+        }
+        let has_bad_ctrl = if allow_newline {
+            text.chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\r')
+        } else {
+            text.chars().any(|c| c.is_control())
+        };
+        if text.contains('<') || text.contains('>') || has_bad_ctrl {
+            push_err(
+                findings,
+                "gate4_manifest_and_scopes",
+                Some("manifest.json"),
+                format!("{field_path}.{loc} must be plain text without HTML or control chars"),
+            );
+        }
+    }
+}
+
+fn is_valid_iso_date(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+}
+
+fn is_valid_section_id(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_lowercase()
+        && s.len() <= 48
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+fn is_safe_locales_dir(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.starts_with('/')
+        && !s.ends_with('/')
+        && !s.contains("..")
+        && s.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+        })
+}
+
+fn validate_no_html_in_json(
+    val: &serde_json::Value,
+    entry_name: &str,
+    path_label: &str,
+    findings: &mut Vec<KpkSecurityFinding>,
+) {
+    match val {
+        serde_json::Value::String(s) => {
+            if s.contains('<')
+                || s.contains('>')
+                || s.chars()
+                    .any(|c| c.is_control() && c != '\n' && c != '\r')
+            {
+                push_err(
+                    findings,
+                    "gate4_manifest_and_scopes",
+                    Some(entry_name),
+                    format!("{path_label} must be plain text without HTML or control chars"),
+                );
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for (i, item) in arr.iter().enumerate() {
+                validate_no_html_in_json(item, entry_name, &format!("{path_label}[{i}]"), findings);
+            }
+        }
+        serde_json::Value::Object(obj) => {
+            for (k, v) in obj {
+                validate_no_html_in_json(v, entry_name, &format!("{path_label}.{k}"), findings);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn validate_guide_changelog_and_locales(
+    m: &KpkManifest,
+    entry_bytes_map: &BTreeMap<String, Vec<u8>>,
+    findings: &mut Vec<KpkSecurityFinding>,
+) {
+    validate_localized_plain_map(&m.display_name, "display_name", 120, true, false, findings);
+    validate_localized_plain_map(&m.description, "description", 400, true, false, findings);
+
+    match &m.guide {
+        None => push_err(
+            findings,
+            "gate4_manifest_and_scopes",
+            Some("manifest.json"),
+            "guide object is required",
+        ),
+        Some(guide) => {
+            validate_localized_plain_map(&guide.summary, "guide.summary", 400, true, false, findings);
+            if guide.sections.is_empty() || guide.sections.len() > 12 {
+                push_err(
+                    findings,
+                    "gate4_manifest_and_scopes",
+                    Some("manifest.json"),
+                    "guide.sections must contain 1..=12 sections",
+                );
+            }
+            let mut seen = BTreeSet::new();
+            for (idx, sec) in guide.sections.iter().enumerate() {
+                if !is_valid_section_id(&sec.id) || !seen.insert(sec.id.as_str()) {
+                    push_err(
+                        findings,
+                        "gate4_manifest_and_scopes",
+                        Some("manifest.json"),
+                        format!("guide.sections[{idx}].id '{}' is invalid or duplicated", sec.id),
+                    );
+                }
+                validate_localized_plain_map(
+                    &sec.title,
+                    &format!("guide.sections[{idx}].title"),
+                    80,
+                    true,
+                    false,
+                    findings,
+                );
+                validate_localized_plain_map(
+                    &sec.body,
+                    &format!("guide.sections[{idx}].body"),
+                    2000,
+                    true,
+                    true,
+                    findings,
+                );
+            }
+        }
+    }
+
+    if m.changelog.is_empty() || m.changelog.len() > 50 {
+        push_err(
+            findings,
+            "gate4_manifest_and_scopes",
+            Some("manifest.json"),
+            "changelog must contain 1..=50 entries",
+        );
+    } else {
+        let mut matches_current = false;
+        for (idx, entry) in m.changelog.iter().enumerate() {
+            if parse_strict_semver3(&entry.version).is_none() {
+                push_err(
+                    findings,
+                    "gate4_manifest_and_scopes",
+                    Some("manifest.json"),
+                    format!("changelog[{idx}].version '{}' must be SemVer X.Y.Z", entry.version),
+                );
+            } else if entry.version == m.version {
+                matches_current = true;
+            }
+            if !is_valid_iso_date(&entry.date) {
+                push_err(
+                    findings,
+                    "gate4_manifest_and_scopes",
+                    Some("manifest.json"),
+                    format!("changelog[{idx}].date '{}' must be YYYY-MM-DD", entry.date),
+                );
+            }
+            if entry.changes.is_empty() || entry.changes.len() > 20 {
+                push_err(
+                    findings,
+                    "gate4_manifest_and_scopes",
+                    Some("manifest.json"),
+                    format!("changelog[{idx}].changes must contain 1..=20 items"),
+                );
+            }
+            for (jdx, item) in entry.changes.iter().enumerate() {
+                if !CHANGELOG_ITEM_TYPES.contains(&item.change_type.as_str()) {
+                    push_err(
+                        findings,
+                        "gate4_manifest_and_scopes",
+                        Some("manifest.json"),
+                        format!(
+                            "changelog[{idx}].changes[{jdx}].type '{}' is invalid",
+                            item.change_type
+                        ),
+                    );
+                }
+                validate_localized_plain_map(
+                    &item.text,
+                    &format!("changelog[{idx}].changes[{jdx}].text"),
+                    300,
+                    true,
+                    false,
+                    findings,
+                );
+            }
+        }
+        if parse_strict_semver3(&m.version).is_some() && !matches_current {
+            push_err(
+                findings,
+                "gate4_manifest_and_scopes",
+                Some("manifest.json"),
+                format!("changelog must include an entry matching manifest version '{}'", m.version),
+            );
+        }
+    }
+
+    if let Some(i18n) = &m.i18n
+        && let Some(ref locales_dir) = i18n.locales_dir
+    {
+        if !is_safe_locales_dir(locales_dir) {
+            push_err(
+                findings,
+                "gate4_manifest_and_scopes",
+                Some("manifest.json"),
+                format!("i18n.locales_dir '{locales_dir}' is invalid"),
+            );
+            return;
+        }
+        let prefix = format!("{locales_dir}/");
+        let en_key = format!("{prefix}en.json");
+        if !entry_bytes_map.contains_key(&en_key) {
+            push_err(
+                findings,
+                "gate4_manifest_and_scopes",
+                Some(&en_key),
+                format!("missing required default locale bundle '{en_key}'"),
+            );
+        }
+        for (name, bytes) in entry_bytes_map {
+            if !name.starts_with(&prefix) || !name.ends_with(".json") {
+                continue;
+            }
+            let stem = &name[prefix.len()..name.len() - 5];
+            if stem.contains('/') {
+                continue;
+            }
+            match serde_json::from_slice::<serde_json::Value>(bytes) {
+                Ok(doc) => {
+                    if doc.get("schema_version").and_then(|v| v.as_u64()) != Some(1) {
+                        push_err(
+                            findings,
+                            "gate4_manifest_and_scopes",
+                            Some(name),
+                            "locale bundle schema_version must be 1",
+                        );
+                    }
+                    if doc.get("locale").and_then(|v| v.as_str()) != Some(stem) {
+                        push_err(
+                            findings,
+                            "gate4_manifest_and_scopes",
+                            Some(name),
+                            format!("locale bundle 'locale' must match filename '{stem}'"),
+                        );
+                    }
+                    validate_no_html_in_json(&doc, name, stem, findings);
+                }
+                Err(e) => push_err(
+                    findings,
+                    "gate4_manifest_and_scopes",
+                    Some(name),
+                    format!("invalid locale bundle JSON: {e}"),
+                ),
+            }
+        }
+    }
+}
+
 fn validate_slot_localized_text(
     val: &serde_json::Value,
     field_name: &str,
@@ -79,20 +392,18 @@ fn validate_slot_localized_text(
         return;
     };
     if require_base_locales {
-        for req in ["en", "zh-CN"] {
-            let ok = obj
-                .get(req)
-                .and_then(|v| v.as_str())
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false);
-            if !ok {
-                push_err(
-                    findings,
-                    "gate4_manifest_and_scopes",
-                    Some("manifest.json"),
-                    format!("slots[].ui.{field_name} must include non-empty '{req}'"),
-                );
-            }
+        let ok = obj
+            .get("en")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if !ok {
+            push_err(
+                findings,
+                "gate4_manifest_and_scopes",
+                Some("manifest.json"),
+                format!("slots[].ui.{field_name} must include non-empty 'en'"),
+            );
         }
     }
     for (loc, v) in obj {
@@ -206,6 +517,49 @@ fn default_setting_scope() -> String {
     "controller".to_owned()
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct KpkI18nConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locales_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_locales: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KpkGuideSection {
+    pub id: String,
+    #[serde(default)]
+    pub title: BTreeMap<String, String>,
+    #[serde(default)]
+    pub body: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KpkPluginGuide {
+    #[serde(default)]
+    pub summary: BTreeMap<String, String>,
+    #[serde(default)]
+    pub sections: Vec<KpkGuideSection>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KpkChangelogItem {
+    #[serde(rename = "type")]
+    pub change_type: String,
+    #[serde(default)]
+    pub text: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct KpkChangelogEntry {
+    pub version: String,
+    pub date: String,
+    #[serde(default)]
+    pub changes: Vec<KpkChangelogItem>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct KpkManifest {
     pub schema_version: u32,
@@ -242,6 +596,12 @@ pub struct KpkManifest {
     pub display_name: BTreeMap<String, String>,
     #[serde(default)]
     pub description: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i18n: Option<KpkI18nConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide: Option<KpkPluginGuide>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changelog: Vec<KpkChangelogEntry>,
     #[serde(default)]
     pub search_keywords: Vec<String>,
 }
@@ -780,6 +1140,7 @@ pub fn scan_kpk_archive_bytes(
                 for (idx, slot) in m.slots.iter().enumerate() {
                     validate_slot_ui_entry(slot, idx, &mut findings);
                 }
+                validate_guide_changelog_and_locales(&m, &entry_bytes_map, &mut findings);
                 for (field, val) in [
                     ("repository_url", m.repository_url.as_deref()),
                     ("support_url", m.support_url.as_deref()),
@@ -1173,6 +1534,25 @@ mod tests {
             "settings_schema": [],
             "display_name": { "en": "Demo Plugin" },
             "description": { "en": "Demo description" },
+            "guide": {
+                "summary": { "en": "Demo plugin guide summary." },
+                "sections": [
+                    {
+                        "id": "quick-start",
+                        "title": { "en": "Quick Start" },
+                        "body": { "en": "Enable the plugin in Plugin Center.\nConfigure options as needed." }
+                    }
+                ]
+            },
+            "changelog": [
+                {
+                    "version": "1.0.0",
+                    "date": "2026-12-24",
+                    "changes": [
+                        { "type": "feat", "text": { "en": "Initial release." } }
+                    ]
+                }
+            ],
             "search_keywords": ["demo"]
         })
         .to_string()
@@ -1347,6 +1727,15 @@ mod tests {
             "settings_schema": [],
             "display_name": { "en": "UI Slot", "zh-CN": "槽位插件" },
             "description": { "en": "UI slot test" },
+            "guide": {
+                "summary": { "en": "UI slot summary." },
+                "sections": [{ "id": "usage", "title": { "en": "Usage" }, "body": { "en": "Click the slot button." } }]
+            },
+            "changelog": [{
+                "version": "1.0.0",
+                "date": "2026-12-24",
+                "changes": [{ "type": "feat", "text": { "en": "Initial release." } }]
+            }],
             "search_keywords": ["ui"]
         })
         .to_string();
@@ -1386,10 +1775,110 @@ mod tests {
         let (bad_zip, _) = pack_signed(&[("manifest.json", bad.as_bytes())], None);
         let bad_res = scan_kpk_archive_bytes(&bad_zip, None);
         assert!(!bad_res.passed);
-        assert!(bad_res.findings.iter().any(|f| f.message.contains("zh-CN")));
         assert!(bad_res.findings.iter().any(|f| f.message.contains("exceeds")));
         assert!(bad_res.findings.iter().any(|f| f.message.contains("plain text")));
         assert!(bad_res.findings.iter().any(|f| f.message.contains("whitelist")));
         assert!(bad_res.findings.iter().any(|f| f.message.contains("action kind")));
+    }
+
+    #[test]
+    fn validates_plugin_guide_changelog_and_english_minimum_i18n() {
+        let en_only = serde_json::json!({
+            "schema_version": 1,
+            "id": "dev.alice.enonly",
+            "version": "1.0.0",
+            "publisher": "alice",
+            "trust_tier": "verified",
+            "runtime_tier": 2,
+            "topology": "controller_only",
+            "min_app_semver": "0.1.9",
+            "host_plugin_api": 1,
+            "supported_platforms": ["macos"],
+            "category": "ops",
+            "license": "AGPL-3.0-only",
+            "permissions": ["storage.local"],
+            "declared_domains": [],
+            "slots": [{
+                "id": "device.action",
+                "ui": { "label": { "en": "Run" } }
+            }],
+            "settings_schema": [],
+            "display_name": { "en": "English Only" },
+            "description": { "en": "Minimal English metadata." },
+            "i18n": {
+                "default_locale": "en",
+                "locales_dir": "locales",
+                "supported_locales": ["en"]
+            },
+            "guide": {
+                "summary": { "en": "English-only guide summary." },
+                "sections": [{
+                    "id": "start",
+                    "title": { "en": "Start" },
+                    "body": { "en": "Line 1\nLine 2" }
+                }]
+            },
+            "changelog": [{
+                "version": "1.0.0",
+                "date": "2026-12-24",
+                "changes": [{ "type": "feat", "text": { "en": "First release." } }]
+            }],
+            "search_keywords": ["en"]
+        })
+        .to_string();
+        let en_bundle = serde_json::json!({
+            "schema_version": 1,
+            "locale": "en",
+            "display_name": "English Only",
+            "messages": { "ok": "OK" }
+        })
+        .to_string();
+        let (ok_zip, _) = pack_signed(
+            &[
+                ("manifest.json", en_only.as_bytes()),
+                ("locales/en.json", en_bundle.as_bytes()),
+            ],
+            None,
+        );
+        let ok_res = scan_kpk_archive_bytes(&ok_zip, None);
+        assert!(ok_res.passed, "expected English-only plugin to pass: {:?}", ok_res.findings);
+
+        let bad_docs = serde_json::json!({
+            "schema_version": 1,
+            "id": "dev.alice.baddocs",
+            "version": "2.0.0",
+            "publisher": "alice",
+            "trust_tier": "verified",
+            "runtime_tier": 1,
+            "topology": "controller_only",
+            "min_app_semver": "0.1.9",
+            "host_plugin_api": 1,
+            "supported_platforms": ["macos"],
+            "category": "ops",
+            "license": "AGPL-3.0-only",
+            "permissions": [],
+            "declared_domains": [],
+            "slots": [],
+            "settings_schema": [],
+            "display_name": { "en": "Bad Docs" },
+            "description": { "en": "Bad Docs" },
+            "guide": {
+                "summary": { "en": "<script>xss</script>" },
+                "sections": []
+            },
+            "changelog": [{
+                "version": "1.0.0",
+                "date": "2026-12-24",
+                "changes": [{ "type": "feat", "text": { "en": "Old release." } }]
+            }],
+            "search_keywords": []
+        })
+        .to_string();
+        let (bad_zip, _) = pack_signed(&[("manifest.json", bad_docs.as_bytes())], None);
+        let bad_res = scan_kpk_archive_bytes(&bad_zip, None);
+        assert!(!bad_res.passed);
+        assert!(bad_res.findings.iter().any(|f| f.message.contains("plain text")));
+        assert!(bad_res.findings.iter().any(|f| f.message.contains("1..=12")));
+        assert!(bad_res.findings.iter().any(|f| f.message.contains("2.0.0")));
     }
 }

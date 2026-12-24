@@ -4321,7 +4321,13 @@
     "permDiffDesc": "{name} ({from} → {to}) 설치 또는 업데이트 시 다음 권한/도메인이 추가됩니다.",
     "permDiffAddedPerms": "추가 권한",
     "permDiffAddedDomains": "추가 도메인",
-    "permDiffConfirmBtn": "승인 및 설치"
+    "permDiffConfirmBtn": "승인 및 설치",
+    "docsBtn": "가이드",
+    "guideTab": "사용 가이드",
+    "changelogTab": "변경 기록",
+    "docsLocalesLabel": "지원 언어:",
+    "docsEmptyGuide": "이 플러그인의 사용 가이드가 아직 없습니다.",
+    "docsEmptyChangelog": "이 플러그인의 변경 기록이 아직 없습니다."
   },
   "pluginCatalog": {
     "terminal": {
