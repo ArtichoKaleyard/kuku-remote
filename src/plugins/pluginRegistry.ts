@@ -1234,6 +1234,31 @@ export function useEnabledPlugins(
   return pluginRegistry.getEnabledPlugins(ctx);
 }
 
+export type PluginGatedWorkspaceSection =
+  | "devices"
+  | "wall"
+  | "stage"
+  | "apps"
+  | "transfer"
+  | "settings"
+  | "plugins"
+  | "terminal"
+  | "assist";
+
+export function resolveActiveSectionForPlugins(
+  section: PluginGatedWorkspaceSection,
+  enabled: {
+    fileTools: boolean;
+    appLauncher: boolean;
+    screenWall: boolean;
+  }
+): PluginGatedWorkspaceSection {
+  if (section === "transfer" && !enabled.fileTools) return "devices";
+  if (section === "apps" && !enabled.appLauncher) return "devices";
+  if (section === "wall" && !enabled.screenWall) return "devices";
+  return section;
+}
+
 export function usePluginConfig(
   id: OfficialPluginId
 ): Record<string, boolean | number | string> {

@@ -662,6 +662,8 @@ pub struct LocalAgentHostBackend {
     targeted_kicked_sessions: RwLock<HashMap<String, (String, String)>>,
     revoked_peer_devices: RwLock<HashMap<String, u64>>,
     active_controllers: RwLock<Vec<ActiveControllerSessionView>>,
+    #[allow(clippy::type_complexity)]
+    active_outbound_client_checker: RwLock<Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>>,
     session_virtual_displays: RwLock<HashMap<String, Vec<String>>>,
     session_lock_on_disconnect: Mutex<HashSet<String>>,
     #[cfg(test)]
@@ -1126,6 +1128,7 @@ impl LocalAgentHostBackend {
             targeted_kicked_sessions: RwLock::new(HashMap::new()),
             revoked_peer_devices: RwLock::new(HashMap::new()),
             active_controllers: RwLock::new(Vec::new()),
+            active_outbound_client_checker: RwLock::new(None),
             session_virtual_displays: RwLock::new(HashMap::new()),
             session_lock_on_disconnect: Mutex::new(HashSet::new()),
             #[cfg(test)]
@@ -4442,11 +4445,7 @@ impl LocalAgentHostBackend {
             headless_virtual_display: self.headless_virtual_display.load(Ordering::SeqCst),
             linux_prefer_drm_capture: self.linux_prefer_drm_capture.load(Ordering::SeqCst),
             linux_close_portal_on_idle: self.linux_close_portal_on_idle.load(Ordering::SeqCst),
-            active_controllers: self
-                .active_controllers
-                .read()
-                .map(|g| g.clone())
-                .unwrap_or_default(),
+            active_controllers: self.resolve_active_controller_views(),
             requires_pin: if !expose_local_auth {
                 false
             } else {
@@ -4570,6 +4569,79 @@ impl LocalAgentHostBackend {
             .map(|g| g.trim().to_owned())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned())
+    }
+
+    /// Registers a weak callback checking whether this node currently has an active
+    /// outbound remote-control connection targeting a given device ID.
+    pub fn set_active_outbound_client_checker(
+        &self,
+        checker: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    ) {
+        if let Ok(mut g) = self.active_outbound_client_checker.write() {
+            *g = Some(checker);
+        }
+    }
+
+    fn resolve_active_controller_views(&self) -> Vec<ActiveControllerSessionView> {
+        let meta_map: HashMap<String, String> = self
+            .session_handoff_meta
+            .read()
+            .ok()
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(sid, meta)| {
+                        let cid = meta.client_id.trim();
+                        if cid.is_empty() || cid == sid.as_str() {
+                            None
+                        } else {
+                            Some((sid.clone(), cid.to_owned()))
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut list = self
+            .active_controllers
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        for item in &mut list {
+            if item.client_device_id.is_none()
+                && let Some(cid) = meta_map.get(&item.session_id)
+            {
+                item.client_device_id = Some(cid.clone());
+            }
+        }
+        list
+    }
+
+    /// Returns the active incoming controller session matching `target_id_or_code`
+    /// by case-insensitive exact device ID or 9-digit `derive_peer_code`.
+    pub fn is_active_controller_device_id(
+        &self,
+        target_id_or_code: &str,
+    ) -> Option<ActiveControllerSessionView> {
+        let clean = target_id_or_code.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let norm_code = kuku_proto::normalize_peer_code(clean);
+        let has_nine_digit_code =
+            norm_code.len() == 9 && norm_code.chars().all(|c| c.is_ascii_digit());
+        self.resolve_active_controller_views()
+            .into_iter()
+            .find(|sess| {
+                let Some(cid) = sess
+                    .client_device_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != sess.session_id)
+                else {
+                    return false;
+                };
+                cid.eq_ignore_ascii_case(clean)
+                    || (has_nine_digit_code && kuku_proto::derive_peer_code(cid) == norm_code)
+            })
     }
 
     /// Returns `true` when at least one remote controller session is currently active.
@@ -5734,6 +5806,19 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         self.revoke_peer_controller(revoked_device_id, revoked_pubkey_hex, reason, revoked_at_ms);
     }
 
+    fn is_actively_controlling_device(&self, client_device_id: &str) -> bool {
+        let clean = client_device_id.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        let checker = self
+            .active_outbound_client_checker
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        checker.is_some_and(|f| f(clean))
+    }
+
     fn is_peer_lease_revoked(
         &self,
         client_id: &str,
@@ -6117,6 +6202,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 ));
         let entry = ActiveControllerSessionView {
             session_id: session_id.to_owned(),
+            client_device_id: None,
             client_name: if client_name.trim().is_empty() {
                 "KuKu Controller".into()
             } else {
@@ -12188,6 +12274,7 @@ mod tests {
         if let Ok(mut list) = backend.active_controllers.write() {
             list.push(ActiveControllerSessionView {
                 session_id: "sess-1".into(),
+                client_device_id: None,
                 client_name: "Controller".into(),
                 client_platform: "windows".into(),
                 peer_addr: "127.0.0.1:50000".into(),
@@ -14932,6 +15019,7 @@ mod tests {
             .unwrap()
             .push(ActiveControllerSessionView {
                 session_id: "sess-2".into(),
+                client_device_id: None,
                 client_name: "Controller 2".into(),
                 client_platform: "linux".into(),
                 peer_addr: "127.0.0.1:0".into(),

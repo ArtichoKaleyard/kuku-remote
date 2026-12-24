@@ -283,6 +283,7 @@ export function isSwitchableConnectError(err: unknown): boolean {
     "totp",
     "kicked_by_host_user",
     "self_connection_forbidden",
+    "circular_control_forbidden",
     "agent_shield_paused",
     "agent_only_mode_locked",
     "manual_approval",

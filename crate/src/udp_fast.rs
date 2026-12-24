@@ -1076,6 +1076,10 @@ impl UdpVideoReassembler {
         !self.in_flight.is_empty()
     }
 
+    pub fn inflight_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
     /// Returns the lowest incomplete `frame_seq` currently undergoing multi-fragment reassembly
     /// (`0` when no multi-fragment frame is in flight).
     pub fn oldest_inflight_seq(&self) -> u32 {
@@ -2385,14 +2389,43 @@ fn bind_companion_ipv6_udp_socket(local_port: u16) -> Option<Arc<UdpSocket>> {
     Some(Arc::new(tok_v6))
 }
 
+fn select_wildcard_v4_bind_ifindex_with<FPub, FLan>(
+    tun_active: bool,
+    is_public: bool,
+    phys_egress_if: FPub,
+    phys_lan_if: FLan,
+) -> Option<u32>
+where
+    FPub: FnOnce() -> Option<u32>,
+    FLan: FnOnce() -> Option<u32>,
+{
+    if !tun_active {
+        return None;
+    }
+    if is_public {
+        phys_egress_if()
+    } else {
+        phys_lan_if()
+    }
+}
+
 fn route_wildcard_v4_socket_for_dest(
     sock: &UdpSocket,
     pinned_v4_if: &Mutex<Option<u32>>,
     dst_v4: std::net::Ipv4Addr,
 ) {
-    let desired = if crate::ws::is_public_unicast_ipv4(dst_v4) {
-        crate::discovery::find_primary_physical_egress_v4_if_tun_active()
-            .and_then(|(_, idx)| idx)
+    let tun_active = crate::discovery::is_any_tun_adapter_active();
+    let allow_if_pin = !cfg!(target_os = "android") || !tun_active;
+    let desired = if allow_if_pin {
+        select_wildcard_v4_bind_ifindex_with(
+            tun_active,
+            crate::ws::is_public_unicast_ipv4(dst_v4),
+            || {
+                crate::discovery::find_primary_physical_egress_v4_if_tun_active()
+                    .and_then(|(_, idx)| idx)
+            },
+            || crate::discovery::find_local_physical_lan_bind_v4(dst_v4).and_then(|(_, idx)| idx),
+        )
     } else {
         None
     };
@@ -2410,7 +2443,9 @@ fn route_wildcard_v6_socket_for_dest(
     pinned_v6_if: &Mutex<Option<u32>>,
     dst_v6: std::net::Ipv6Addr,
 ) {
-    let desired = if crate::discovery::is_global_unicast_ipv6(dst_v6) {
+    let tun_active = crate::discovery::is_any_tun_adapter_active();
+    let allow_if_pin = !cfg!(target_os = "android") || !tun_active;
+    let desired = if allow_if_pin && crate::discovery::is_global_unicast_ipv6(dst_v6) {
         crate::discovery::find_primary_physical_egress_v6_if_tun_active()
             .and_then(|(_, idx)| idx)
     } else {
@@ -4937,5 +4972,33 @@ mod tests {
             }
         }
         assert_eq!(completed.as_deref(), Some(big_idr.as_slice()));
+    }
+
+    #[test]
+    fn select_wildcard_v4_bind_ifindex_pins_same_lan_and_public_under_tun() {
+        // Without TUN active, never pin.
+        assert_eq!(
+            select_wildcard_v4_bind_ifindex_with(false, true, || Some(14), || Some(14)),
+            None
+        );
+        assert_eq!(
+            select_wildcard_v4_bind_ifindex_with(false, false, || Some(14), || Some(14)),
+            None
+        );
+        // With TUN active, public egress uses primary physical NIC.
+        assert_eq!(
+            select_wildcard_v4_bind_ifindex_with(true, true, || Some(14), || None),
+            Some(14)
+        );
+        // With TUN active, same-subnet LAN stays pinned on the physical NIC (no IP_BOUND_IF toggle).
+        assert_eq!(
+            select_wildcard_v4_bind_ifindex_with(true, false, || Some(99), || Some(14)),
+            Some(14)
+        );
+        // With TUN active, overlay/non-LAN subnets (e.g. 100.64.x.x where LAN lookup returns None) stay unpinned.
+        assert_eq!(
+            select_wildcard_v4_bind_ifindex_with(true, false, || Some(99), || None),
+            None
+        );
     }
 }

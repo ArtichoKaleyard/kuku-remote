@@ -1077,6 +1077,7 @@ impl OhosRemoteRuntime {
         );
 
         let (device_id, pubkey_hex) = load_or_create_device_identity(&meta.files_dir);
+        kuku_remote::client::init_global_controller_device_id(&device_id);
         let effective_name = resolve_device_name(&meta.files_dir, &meta.device_name);
         let bookmarks = load_bookmarks(&meta.files_dir);
         let account = hydrate_account_from_disk(&meta.files_dir, &device_id);
@@ -1126,6 +1127,23 @@ impl OhosRemoteRuntime {
         agent_backend.set_bound_user_id(account.user_id.clone());
 
         let clients: ClientsMap = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let clients_weak = Arc::downgrade(&clients);
+            agent_backend.set_active_outbound_client_checker(Arc::new(move |target_id: &str| {
+                let clean = target_id.trim();
+                if clean.is_empty() {
+                    return false;
+                }
+                let Some(clients_arc) = clients_weak.upgrade() else {
+                    return false;
+                };
+                let Ok(map) = clients_arc.lock() else {
+                    return false;
+                };
+                map.values()
+                    .any(|c| c.is_connected() && c.host_id.eq_ignore_ascii_case(clean))
+            }));
+        }
         let tickets = FrameWsTicketStore::new();
         let ws_port =
             spawn_frame_ws_server_on_handle(rt.handle(), Arc::clone(&clients), tickets.clone());
@@ -1886,6 +1904,7 @@ impl OhosRemoteRuntime {
 
                     ohos_migrate_legacy_standby_into_relays(&dir);
                     let (dev_id, pubkey) = load_or_create_device_identity(&dir);
+                    kuku_remote::client::init_global_controller_device_id(&dev_id);
                     let eff_name = resolve_device_name(&dir, &hw_device_name);
                     let bms = load_bookmarks(&dir);
                     let hydrated_acc = hydrate_account_from_disk(&dir, &dev_id);
@@ -3103,8 +3122,12 @@ impl OhosRemoteRuntime {
                     .trim()
                     .to_owned();
                 if target_device_id == self.current_device_id() {
-                    return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+                    return Err(
+                        "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）"
+                            .into(),
+                    );
                 }
+                self.ensure_not_circular_control_target(&target_device_id)?;
                 let security_pin = args
                     .get("securityPin")
                     .and_then(Value::as_str)
@@ -3151,6 +3174,17 @@ impl OhosRemoteRuntime {
                     uid_opt,
                 )
                 .await?;
+                if cli.host_id == ctrl_did {
+                    cli.disconnect();
+                    return Err(
+                        "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）"
+                            .into(),
+                    );
+                }
+                if let Err(err) = self.ensure_not_circular_control_target(&cli.host_id) {
+                    cli.disconnect();
+                    return Err(err);
+                }
                 let mut view = to_connected_host_view(&cli);
                 view.addr = format!("relay://{target_device_id}");
                 view.policy = ticket.policy;
@@ -3511,6 +3545,7 @@ impl OhosRemoteRuntime {
                     .map(str::to_owned);
                 let clean_target_ws = kuku_proto::normalize_private_node_ws_url(ws_url)
                     .unwrap_or_else(|_| ws_url.trim().to_owned());
+                self.ensure_not_circular_control_target(room_id)?;
                 let dir = self.current_files_dir();
                 let matched_saved = load_self_hosted_relays(&dir).into_iter().find(|n| {
                     kuku_proto::normalize_private_node_ws_url(&n.ws_url)
@@ -3535,7 +3570,14 @@ impl OhosRemoteRuntime {
                 .await?;
                 if cli.host_id == self.current_device_id() {
                     cli.disconnect();
-                    return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+                    return Err(
+                        "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）"
+                            .into(),
+                    );
+                }
+                if let Err(err) = self.ensure_not_circular_control_target(&cli.host_id) {
+                    cli.disconnect();
+                    return Err(err);
                 }
                 let mut view = to_connected_host_view(&cli);
                 view.transport_kind = transport_kind;
@@ -3710,6 +3752,7 @@ impl OhosRemoteRuntime {
                             .into(),
                     );
                 }
+                self.ensure_not_circular_control_target(&node.device_id)?;
                 let security_pin = args
                     .get("securityPin")
                     .and_then(Value::as_str)
@@ -3823,6 +3866,10 @@ impl OhosRemoteRuntime {
                     )
                     .await?
                 };
+                if let Err(err) = self.ensure_not_circular_control_target(&cli.host_id) {
+                    cli.disconnect();
+                    return Err(err);
+                }
                 let mut view = to_connected_host_view(&cli);
                 view.transport_kind = transport_kind;
                 self.hot_swap_connected_client(&cli).await;
@@ -4033,7 +4080,17 @@ impl OhosRemoteRuntime {
                     if let Some(mut p) = clean_pin {
                         zeroize_string(&mut p);
                     }
-                    return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+                    return Err(
+                        "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）"
+                            .into(),
+                    );
+                }
+                if let Err(err) = self.ensure_not_circular_control_target(&cli.host_id) {
+                    cli.disconnect();
+                    if let Some(mut p) = clean_pin {
+                        zeroize_string(&mut p);
+                    }
+                    return Err(err);
                 }
 
                 let expected_pk = pinned_pubkey_before.or_else(|| {
@@ -4236,8 +4293,13 @@ impl OhosRemoteRuntime {
                             if cli.host_id == self.current_device_id() {
                                 cli.disconnect();
                                 return Err(
-                                    "不能远程连接本机自身（已自动拦截自连死循环）".into(),
+                                    "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）"
+                                        .into(),
                                 );
+                            }
+                            if let Err(err) = self.ensure_not_circular_control_target(&cli.host_id) {
+                                cli.disconnect();
+                                return Err(err);
                             }
                             if cli.host_id != host_id {
                                 cli.disconnect();
@@ -7328,6 +7390,31 @@ impl OhosRemoteRuntime {
         Ok(to_connected_host_view(&client))
     }
 
+    fn ensure_not_circular_control_target(
+        &self,
+        target_id_or_code: &str,
+    ) -> Result<(), String> {
+        if let Some(sess) = self
+            .agent_backend
+            .is_active_controller_device_id(target_id_or_code)
+        {
+            let name = {
+                let trimmed = sess.client_name.trim();
+                if trimmed.is_empty() {
+                    sess.client_device_id
+                        .as_deref()
+                        .unwrap_or(target_id_or_code.trim())
+                } else {
+                    trimmed
+                }
+            };
+            return Err(format!(
+                "circular_control_forbidden: 不能反向控制当前正在控制本机的设备（{name}）"
+            ));
+        }
+        Ok(())
+    }
+
     async fn connect_peer_id_flow(
         &self,
         raw_peer_id: &str,
@@ -7340,7 +7427,13 @@ impl OhosRemoteRuntime {
         }
         let self_dev_id = self.current_device_id();
         if clean_code == kuku_proto::derive_peer_code(&self_dev_id) || raw_trimmed == self_dev_id {
-            return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+            return Err(
+                "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into(),
+            );
+        }
+        self.ensure_not_circular_control_target(raw_trimmed)?;
+        if !clean_code.is_empty() {
+            self.ensure_not_circular_control_target(&clean_code)?;
         }
 
         let lock_key = if clean_code.is_empty() {
@@ -7409,7 +7502,14 @@ impl OhosRemoteRuntime {
                 .await?;
                 if cli.host_id == self_dev_id {
                     cli.disconnect();
-                    return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+                    return Err(
+                        "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）"
+                            .into(),
+                    );
+                }
+                if let Err(err) = self.ensure_not_circular_control_target(&cli.host_id) {
+                    cli.disconnect();
+                    return Err(err);
                 }
                 let mut view = to_connected_host_view(&cli);
                 view.transport_kind = transport_kind;
@@ -7488,7 +7588,13 @@ impl OhosRemoteRuntime {
         .await?;
         if cli.host_id == self_dev_id {
             cli.disconnect();
-            return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+            return Err(
+                "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into(),
+            );
+        }
+        if let Err(err) = self.ensure_not_circular_control_target(&cli.host_id) {
+            cli.disconnect();
+            return Err(err);
         }
         let mut view = to_connected_host_view(&cli);
         view.transport_kind = transport_kind;

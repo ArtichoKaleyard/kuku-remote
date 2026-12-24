@@ -175,6 +175,7 @@ await describe("deviceEndpoints", async () => {
     assert.equal(isSwitchableConnectError("invalid_pin_or_token"), false);
     assert.equal(isSwitchableConnectError("AUTH_HOST_KEY_MISMATCH"), false);
     assert.equal(isSwitchableConnectError("self_connection_forbidden"), false);
+    assert.equal(isSwitchableConnectError("circular_control_forbidden"), false);
     assert.equal(isSwitchableConnectError("HOST_TOTP_REQUIRED"), false);
     assert.equal(isSwitchableConnectError("SELF_HOSTED_FALLBACK_CONSENT|my-relay|timeout"), false);
   });

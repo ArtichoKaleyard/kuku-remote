@@ -48,6 +48,7 @@ import {
   PLUGIN_SECRET_STORAGE_PREFIX,
   createPluginRegistryStore,
   detectLegacyPluginMigrations,
+  resolveActiveSectionForPlugins,
 } from "./pluginRegistry.ts";
 import type { PluginKeyValueStorage } from "./pluginTypes.ts";
 
@@ -514,5 +515,25 @@ void describe("PluginRegistry clean-core microkernel", () => {
     assert.equal(minProfile.uninstallPlugin("kuku.terminal", { purgeConfig: true }), true);
     assert.equal(minProfile.getPluginState("kuku.terminal")?.installed, false);
     assert.equal(minProfile.getPluginState("kuku.terminal")?.enabled, false);
+  });
+
+  void it("redirects disabled plugin sections back to devices without touching core sections", () => {
+    const allOff = { fileTools: false, appLauncher: false, screenWall: false };
+    assert.equal(resolveActiveSectionForPlugins("transfer", allOff), "devices");
+    assert.equal(resolveActiveSectionForPlugins("apps", allOff), "devices");
+    assert.equal(resolveActiveSectionForPlugins("wall", allOff), "devices");
+
+    // Core sections and headless terminal remain unaffected
+    assert.equal(resolveActiveSectionForPlugins("devices", allOff), "devices");
+    assert.equal(resolveActiveSectionForPlugins("stage", allOff), "stage");
+    assert.equal(resolveActiveSectionForPlugins("settings", allOff), "settings");
+    assert.equal(resolveActiveSectionForPlugins("plugins", allOff), "plugins");
+    assert.equal(resolveActiveSectionForPlugins("assist", allOff), "assist");
+    assert.equal(resolveActiveSectionForPlugins("terminal", allOff), "terminal");
+
+    const allOn = { fileTools: true, appLauncher: true, screenWall: true };
+    assert.equal(resolveActiveSectionForPlugins("transfer", allOn), "transfer");
+    assert.equal(resolveActiveSectionForPlugins("apps", allOn), "apps");
+    assert.equal(resolveActiveSectionForPlugins("wall", allOn), "wall");
   });
 });

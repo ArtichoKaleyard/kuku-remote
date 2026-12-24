@@ -1430,6 +1430,9 @@ pub(crate) fn untrack_remote_vm_window(app: &AppHandle, label: &str) -> Vec<Untr
     let Some(st) = app.try_state::<RemoteAppState>() else {
         return Vec::new();
     };
+    if let Ok(mut viewports) = st.stage_window_viewports.write() {
+        viewports.remove(label);
+    }
     st.detach_window_display_slots_async(label);
     let stream_hid = st.clear_window_stream(label, None);
     let removed_entry = st
@@ -3237,6 +3240,11 @@ fn run_gui_app() {
                 }
                 tauri::WindowEvent::Destroyed => {
                     clear_closing_window_label(window.label());
+                    if let Some(st) = window.app_handle().try_state::<RemoteAppState>()
+                        && let Ok(mut viewports) = st.stage_window_viewports.write()
+                    {
+                        viewports.remove(window.label());
+                    }
                     #[cfg(target_os = "windows")]
                     if let Ok(hwnd) = window.hwnd()
                         && let Ok(mut set) = WIRED_UIPI_HWNDS.lock()
@@ -4042,6 +4050,8 @@ fn run_gui_app() {
             commands::probe_stage_tab_drop_target,
             commands::cancel_stage_tab_drag,
             commands::complete_stage_tab_drop,
+            commands::set_stage_window_viewport_rect,
+            commands::route_cross_window_stage_pointer,
             commands::close_current_remote_window,
             commands::list_builtin_keymap_presets,
             commands::get_builtin_keymap_profile,

@@ -528,6 +528,9 @@
     "fbSubmittingBtn": "Enviando...",
     "fbSubmittedToast": "¡Gracias! Tu opinión fue enviada.",
     "fbImageTooLargeToast": "Máximo 5 MB por captura",
+    "fbImageUnsupportedToast": "Formato de imagen no compatible. Usa PNG, JPEG, WebP, BMP o GIF.",
+    "fbImageLimitToast": "Puedes adjuntar hasta 3 capturas de pantalla",
+    "fbImageReadFailedToast": "No se pudo leer la captura de pantalla. Vuelve a seleccionarla o pegarla.",
     "fbHistoryEmpty": "Aún no hay avisos.",
     "fbHistoryRefreshBtn": "Actualizar",
     "fbHistorySearchPlaceholder": "Buscar por ID, descripción o respuestas...",
@@ -2050,6 +2053,7 @@
     "targetOfflineSignalingToast": "El destino está sin conexión. Ponlo en línea y reintenta.",
     "targetHostingDisabledToast": "El control remoto está apagado en el destino.",
     "selfConnectionForbiddenToast": "No puedes controlar este equipo desde sí mismo",
+    "circularControlForbiddenToast": "Se detectó un bucle circular de control remoto (A→B→A) y se bloqueó para evitar recursión",
     "crossAccountForbiddenToast": "El equipo pertenece a otra cuenta; acceso bloqueado",
     "guardActViewing": "👁 Viendo pantalla",
     "guardActMouseClick": "🖱 Haciendo clic",
@@ -4385,7 +4389,12 @@
     "updatesEmptyDesc": "Todos los complementos instalados están actualizados.",
     "communityBadge": "Comunidad · {author}",
     "noDescriptionFallback": "El autor aún no ha añadido una descripción.",
-    "versionUpgradeLabel": "Actual v{from} → Última v{to}"
+    "versionUpgradeLabel": "Actual v{from} → Última v{to}",
+    "feedbackLoading": "Cargando comentarios...",
+    "feedbackLoadFailed": "Error al cargar comentarios: {error}",
+    "reviewsLoading": "Cargando reseñas...",
+    "reviewsLoadFailed": "Error al cargar reseñas: {error}",
+    "retryBtn": "Reintentar"
   },
   "pluginCatalog": {
     "terminal": {

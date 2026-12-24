@@ -1,7 +1,7 @@
 import { useId, type ReactNode } from "react";
 import {
   ArrowRight, ChevronDown, ChevronRight, ChevronsUpDown, CircleHelp,
-  CircleUserRound, Files, Grid2x2, House, Info, LayoutGrid, Lock, LogOut, Monitor, MonitorCog,
+  CircleUserRound, House, Info, Lock, LogOut, Monitor, MonitorCog,
   MonitorUp, Moon, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Puzzle, RefreshCw, Settings2, ShieldCheck, Sun,
   Unplug, Wrench, LoaderCircle,
 } from "lucide-react";
@@ -22,9 +22,9 @@ import { CLOUD_COMPILED_IN } from "../config/cloudFeature";
 import { isWebControllerRuntime, remoteApi } from "../api/remote";
 import {
   isStorePluginChannel,
-  usePluginEnabled,
   usePluginsSnapshot,
 } from "../plugins/pluginRegistry";
+import { PluginActionSlot } from "../plugins/PluginActionSlot";
 import { PluginSlotMount } from "../plugins/PluginSlotMount";
 
 type T = DesktopSplitHomeProps["t"];
@@ -48,25 +48,20 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, onJumpToReceive
   const cloudEnabled = CLOUD_COMPILED_IN && (model.cloudEnabled ?? true);
   const signedIn = Boolean((cloudEnabled && account?.signed_in) || privateCloud?.enabled);
   const temporary = cloudEnabled && account?.signed_in && account.trust_mode === "temporary";
-  const fileToolsEnabled = usePluginEnabled("kuku.file-tools");
-  const appLauncherEnabled = usePluginEnabled("kuku.app-launcher");
-  const screenWallEnabled = usePluginEnabled("kuku.screen-wall");
   const pluginSnap = usePluginsSnapshot();
   const enabledPluginCount = Object.values(pluginSnap.plugins).filter(
     (s) => s.installed && s.enabled && !s.quarantined
   ).length;
   const isStoreChannel = isStorePluginChannel();
   const current = activeSection === "devices" ? pane :
-    activeSection === "apps" ? (appLauncherEnabled ? "apps" : "transfer") :
     // The terminal belongs to a device: its sidebar device cell is highlighted instead of a rail link.
     activeSection === "terminal" ? null : activeSection;
-  const links = [
+  const coreLinksBeforePlugins = [
     ["device", House, t("bento.navHome")],
     ["assist", MonitorUp, t("bento.navRemoteConnect")],
     ["manager", MonitorCog, t("bento.navDeviceMgr")],
-    ...(appLauncherEnabled ? ([["apps", Grid2x2, t("mobile.tabApps")]] as const) : []),
-    ...(fileToolsEnabled ? ([["transfer", Files, t("proHome.toolbarTransfer")]] as const) : []),
-    ...(screenWallEnabled ? ([["wall", LayoutGrid, t("proHome.toolbarWall")]] as const) : []),
+  ] as const;
+  const coreLinksAfterPlugins = [
     ["toolbox", Wrench, t("bento.navToolbox")],
     ["plugins", Puzzle, isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle")],
   ] as const;
@@ -86,11 +81,32 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, onJumpToReceive
     </div>
     <div className="ku-rail-scroll kr-scroll">
       <nav aria-label={t("desk.navigation")} className="flex min-w-0 flex-col gap-0.5 px-3 py-3">
-        {links.map(([id, Icon, label]) =>
+        {coreLinksBeforePlugins.map(([id, Icon, label]) =>
           <Button type="button" key={id} variant="ghost" data-page={id}
             className="ku-nav-action" aria-current={current === id ? "page" : undefined}
             onClick={() => {
-              if (id === "wall" || id === "transfer" || id === "apps" || id === "plugins") {
+              onChangeSection("devices");
+              setPane(id);
+            }}>
+            <Icon className="size-[17px]" /><span className="min-w-0 flex-1 truncate text-left">{label}</span>
+          </Button>
+        )}
+        <PluginActionSlot
+          slot="nav.workspace.rail"
+          variant="rail"
+          ctx={{
+            t,
+            activeSection,
+            wallCount: model.wallCount,
+            onOpenWorkspaceSection: (section) =>
+              onChangeSection(activeSection === section ? "devices" : section),
+          }}
+        />
+        {coreLinksAfterPlugins.map(([id, Icon, label]) =>
+          <Button type="button" key={id} variant="ghost" data-page={id}
+            className="ku-nav-action" aria-current={current === id ? "page" : undefined}
+            onClick={() => {
+              if (id === "plugins") {
                 onChangeSection(activeSection === id ? "devices" : id);
               } else {
                 onChangeSection("devices");
@@ -98,7 +114,6 @@ export function WorkspaceRail({ model, pane, setPane, userTitle, onJumpToReceive
               }
             }}>
             <Icon className="size-[17px]" /><span className="min-w-0 flex-1 truncate text-left">{label}</span>
-            {id === "wall" && model.wallCount > 0 && <Badge variant="secondary" className="ml-auto shrink-0">{model.wallCount}</Badge>}
             {id === "plugins" && enabledPluginCount > 0 && <Badge variant="secondary" className="ml-auto shrink-0">{enabledPluginCount}</Badge>}
           </Button>
         )}

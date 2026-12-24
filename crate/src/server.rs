@@ -1358,6 +1358,11 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     ) -> bool {
         false
     }
+    /// Returns `true` when this node is currently acting as an active remote controller
+    /// connected outbound to `client_device_id` (blocks circular A -> B -> A control).
+    fn is_actively_controlling_device(&self, _client_device_id: &str) -> bool {
+        false
+    }
     fn session_kick_message(&self) -> (String, String) {
         (
             "kicked_by_host_user".into(),
@@ -3977,6 +3982,107 @@ pub(crate) fn should_hold_autonomous_codec_switch(
             .is_some_and(|t| now.saturating_duration_since(t) < AUTO_CODEC_SWITCH_COOLDOWN)
 }
 
+const ABUNDANT_RELAX_HOLD: Duration = Duration::from_secs(8);
+
+/// Computes the perceptual bitrate ceiling for `(coded_pixels, fps, codec)`:
+/// - Anchored at `9.2 Mbps` for `2560x1440 @ 60 FPS` H.264 (`abundant_network = false`), scaled
+///   linearly by pixel area, sub-linearly by `fps^0.75`, and linearly by `codec.efficiency_factor_vs_h264()`.
+/// - On verified abundant networks (`abundant_network = true`), relaxes the ceiling by `2.6x`
+///   (up to `100 Mbps`) to trade spare bandwidth for ultra-low latency and maximum fidelity.
+#[inline]
+pub(crate) fn compute_perceptual_bitrate_cap_bps(
+    coded_pixels: u64,
+    fps: u32,
+    codec: VideoFrameCodec,
+    abundant_network: bool,
+) -> u32 {
+    let area_scale = (coded_pixels.max(307_200) as f64) / (2560.0 * 1440.0);
+    let fps_scale = (f64::from(fps.clamp(5, 144)) / 60.0).powf(0.75);
+    let codec_factor = codec.efficiency_factor_vs_h264().clamp(0.58, 1.40);
+    let anchor_bps = if abundant_network {
+        9_200_000.0 * 2.6
+    } else {
+        9_200_000.0
+    };
+    ((anchor_bps * area_scale * fps_scale * codec_factor).round() as u32).clamp(450_000, 100_000_000)
+}
+
+/// Scales and caps a target bitrate using `(resolution, fps, codec)` perceptual budgets:
+/// - When `data_saver == true`, applies the incremental codec discount AND caps at `0.75x`
+///   of the perceptual ceiling.
+/// - When `!abundant_network`, preserves available bandwidth below `perceptual_cap` (zero
+///   self-starvation on tight links) while strictly capping excess traffic at `perceptual_cap`.
+/// - When `abundant_network`, applies incremental codec scaling capped at the relaxed `2.6x` ceiling.
+/// - `already_hevc_scaled` prevents double-discounting `AV1`/`VP9` on top of an already HEVC-scaled `raw_bps`.
+#[inline]
+pub(crate) fn compute_codec_scaled_bitrate_bps(
+    raw_bps: u32,
+    codec: VideoFrameCodec,
+    coded_pixels: u64,
+    fps: u32,
+    data_saver: bool,
+    abundant_network: bool,
+    already_hevc_scaled: bool,
+) -> u32 {
+    let perceptual_cap =
+        compute_perceptual_bitrate_cap_bps(coded_pixels, fps, codec, abundant_network);
+    let inc_factor = if !matches!(
+        codec,
+        VideoFrameCodec::HevcAnnexB | VideoFrameCodec::Av1 | VideoFrameCodec::Vp9
+    ) {
+        1.0
+    } else if already_hevc_scaled {
+        (codec.efficiency_factor_vs_h264() / VideoFrameCodec::HevcAnnexB.efficiency_factor_vs_h264())
+            .clamp(0.58, 1.0)
+    } else {
+        codec.efficiency_factor_vs_h264().clamp(0.58, 0.90)
+    };
+    if data_saver {
+        let discounted = (f64::from(raw_bps) * inc_factor).round() as u32;
+        let ds_cap = ((f64::from(perceptual_cap) * 0.75).round() as u32).max(220_000);
+        return discounted.min(ds_cap).clamp(180_000, 80_000_000);
+    }
+    if !abundant_network {
+        return raw_bps.min(perceptual_cap).clamp(180_000, 80_000_000);
+    }
+    let scaled = (f64::from(raw_bps) * inc_factor).round() as u32;
+    scaled.min(perceptual_cap).clamp(180_000, 100_000_000)
+}
+
+/// Asymmetric state machine for encoder compression effort:
+/// - **Fast tighten**: immediately drops to `HighCompression` when `!all_abundant_network`.
+/// - **Debounced relax**: transitions `HighCompression -> AbundantNetwork` only after `8s` of
+///   sustained abundant conditions and `>= 25s` since the last effort switch.
+#[inline]
+pub(crate) fn compute_next_compression_effort(
+    all_abundant_network: bool,
+    current: crate::h264_vt::VideoCompressionEffort,
+    abundant_since: Option<Instant>,
+    last_switch_at: Option<Instant>,
+    now: Instant,
+) -> (crate::h264_vt::VideoCompressionEffort, Option<Instant>, bool) {
+    use crate::h264_vt::VideoCompressionEffort;
+    if !all_abundant_network {
+        return (
+            VideoCompressionEffort::HighCompression,
+            None,
+            current != VideoCompressionEffort::HighCompression,
+        );
+    }
+    let since = abundant_since.unwrap_or(now);
+    if current == VideoCompressionEffort::AbundantNetwork {
+        return (VideoCompressionEffort::AbundantNetwork, Some(since), false);
+    }
+    let hold_elapsed = now.saturating_duration_since(since) >= ABUNDANT_RELAX_HOLD;
+    let cooldown_ok = last_switch_at
+        .is_none_or(|t| now.saturating_duration_since(t) >= AUTO_CODEC_SWITCH_COOLDOWN);
+    if hold_elapsed && cooldown_ok {
+        (VideoCompressionEffort::AbundantNetwork, Some(since), true)
+    } else {
+        (VideoCompressionEffort::HighCompression, Some(since), false)
+    }
+}
+
 /// Negotiates the optimal compressed wire codec from `(client_accepts_av1, client_accepts_hevc,
 /// client_accepts_vp9, client_accepts_h264)`, host-supported codecs, explicit `PreferredVideoCodec`,
 /// and link conditions (`prefer_efficiency`: narrowband relay / Data Saver / `<= 10 Mbps`).
@@ -4113,6 +4219,8 @@ struct TargetSharedStreamState {
     subscriber_is_relay: HashSet<String>,
     /// Subscribers currently reporting sustained decode/render delay bloat (`>= 34ms`).
     subscriber_decode_overload: HashSet<String>,
+    /// Subscribers currently verified on an abundant, low-RTT, uncongested network.
+    subscriber_abundant_network: HashSet<String>,
     /// Last wire codec emitted by the shared encode worker for this target.
     active_wire_codec: Option<VideoFrameCodec>,
     applied_hw_fps: u32,
@@ -4470,7 +4578,7 @@ pub(crate) fn compute_static_refinement_passes(
     step_bps: u32,
     any_data_saver: bool,
 ) -> u8 {
-    let weak_link = static_refinement_bpp_ratio(ew, eh, step_bps) < 0.75;
+    let weak_link = static_refinement_bpp_ratio(ew, eh, step_bps) <= 0.85;
     if emitted_kf {
         if weak_link {
             if any_data_saver { 2 } else { 3 }
@@ -4885,6 +4993,7 @@ impl SharedStreamHub {
                     st.subscriber_codec_prefs.remove(session_id);
                     st.subscriber_is_relay.remove(session_id);
                     st.subscriber_decode_overload.remove(session_id);
+                    st.subscriber_abundant_network.remove(session_id);
                 }
             }
             let st = guard.entry(target_id.to_owned()).or_default();
@@ -5110,6 +5219,7 @@ impl SharedStreamHub {
         target_id: &str,
         is_relay: bool,
         decode_overload: bool,
+        is_abundant_network: bool,
     ) {
         if let Ok(mut guard) = self.targets.lock()
             && let Some(st) = guard.get_mut(target_id)
@@ -5125,6 +5235,12 @@ impl SharedStreamHub {
                 st.subscriber_decode_overload.insert(session_id.to_owned());
             } else {
                 st.subscriber_decode_overload
+                    .retain(|k| k != session_id && !k.starts_with(&slot_prefix));
+            }
+            if is_abundant_network {
+                st.subscriber_abundant_network.insert(session_id.to_owned());
+            } else {
+                st.subscriber_abundant_network
                     .retain(|k| k != session_id && !k.starts_with(&slot_prefix));
             }
         }
@@ -5277,11 +5393,24 @@ impl SharedStreamHub {
                         }
                     }
                 }
+                fn set_compression_effort(
+                    &mut self,
+                    effort: crate::h264_vt::VideoCompressionEffort,
+                ) -> bool {
+                    match self {
+                        Self::Single(e) => e.set_compression_effort(effort),
+                        Self::DualYuv444(_) => true,
+                    }
+                }
             }
 
             let mut encoder: Option<SharedVideoEncoder> = None;
             let mut encoder_codec = VideoFrameCodec::H264AnnexB;
             let mut encoder_yuv444 = false;
+            let mut encoder_compression_effort =
+                crate::h264_vt::VideoCompressionEffort::HighCompression;
+            let mut abundant_since: Option<Instant> = None;
+            let mut last_compression_switch_at: Option<Instant> = None;
             let mut prev_pref_codec = kuku_proto::PreferredVideoCodec::Auto;
             let mut prev_cloud_pref_codec = kuku_proto::PreferredVideoCodec::Auto;
             let mut prev_prefer_efficiency = false;
@@ -5296,6 +5425,12 @@ impl SharedStreamHub {
             let mut sw_tier_changed_at = Instant::now();
             let mut applied_sw_backend_max_h: Option<u32> = None;
             let mut applied_sw_backend_fps: Option<u32> = None;
+            let mut last_src_h: u32 = backend
+                .list_targets()
+                .into_iter()
+                .find(|t| t.id == target_id)
+                .map(|t| t.resolution.1)
+                .unwrap_or(0);
             let mut last_captured_seq: u32 = 0;
             let mut observed_rebind_epoch: u32 = backend.capture_rebind_epoch(&target_id);
             let mut emitted_in_worker = false;
@@ -5385,6 +5520,23 @@ impl SharedStreamHub {
                             st.subscriber_decode_overload.contains(k)
                                 || st.subscriber_decode_overload.contains(base)
                         });
+                    let all_abundant_network = !any_data_saver
+                        && !any_relay_sub
+                        && {
+                            let mut any_sub = false;
+                            let mut all_ok = true;
+                            for (k, _) in st.subscribers.iter().filter(|(_, s)| s.want_shared_sw_enc) {
+                                any_sub = true;
+                                let base = k.split('#').next().unwrap_or(k.as_str());
+                                if !st.subscriber_abundant_network.contains(k)
+                                    && !st.subscriber_abundant_network.contains(base)
+                                {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                            any_sub && all_ok
+                        };
                     let (mut force_kf, dispatched_kf_epoch) =
                         st.pop_worker_force_keyframe(emitted_in_worker, capture_rebound);
                     let all_paused = {
@@ -5450,6 +5602,7 @@ impl SharedStreamHub {
                         any_data_saver,
                         any_relay_sub,
                         any_decode_overload,
+                        all_abundant_network,
                         agg_qp_min,
                         agg_qp_max,
                         agg_max_h,
@@ -5501,6 +5654,7 @@ impl SharedStreamHub {
                     any_data_saver,
                     any_relay_sub,
                     any_decode_overload,
+                    all_abundant_network,
                     qp_min,
                     qp_max,
                     max_h,
@@ -5613,15 +5767,17 @@ impl SharedStreamHub {
                 let desired_codec = if want_yuv444 {
                     VideoFrameCodec::H264Yuv444Dual
                 } else {
-                    let eff_coded_h = eff_max_h;
-                    let prefer_efficiency = compute_prefer_efficiency_with_hysteresis(
-                        any_data_saver,
-                        any_relay_sub,
-                        eff_coded_h,
-                        raw_target_bps,
-                        prev_prefer_efficiency,
-                    );
-                    let high_fps_lan = !any_data_saver
+                    let eff_coded_h = if eff_max_h > 0 { eff_max_h } else { last_src_h };
+                    let prefer_efficiency = !all_abundant_network
+                        || compute_prefer_efficiency_with_hysteresis(
+                            any_data_saver,
+                            any_relay_sub,
+                            eff_coded_h,
+                            raw_target_bps,
+                            prev_prefer_efficiency,
+                        );
+                    let high_fps_lan = all_abundant_network
+                        && !any_data_saver
                         && !any_relay_sub
                         && raw_encoder_fps > 60
                         && raw_target_bps >= 25_000_000;
@@ -5669,6 +5825,34 @@ impl SharedStreamHub {
                 prev_pref_codec = pref_codec;
                 prev_cloud_pref_codec = cloud_pref_codec;
 
+                let now_effort = Instant::now();
+                let (desired_effort, next_abundant_since, effort_changed) =
+                    compute_next_compression_effort(
+                        all_abundant_network,
+                        encoder_compression_effort,
+                        abundant_since,
+                        last_compression_switch_at,
+                        now_effort,
+                    );
+                abundant_since = next_abundant_since;
+                if !want_yuv444
+                    && effort_changed
+                    && let Some(ref mut enc) = encoder
+                    && !encoder_yuv444
+                {
+                    if enc.set_compression_effort(desired_effort) {
+                        encoder_compression_effort = desired_effort;
+                        last_compression_switch_at = Some(now_effort);
+                    } else {
+                        encoder = None;
+                        sw_enc_active = false;
+                        #[cfg(target_os = "windows")]
+                        backend.set_gpu_direct_encode_hint(&target_id, 0, false);
+                        pending_static_refinements = 0;
+                        pending_delayed_is_static_refinement = false;
+                        last_compression_switch_at = Some(now_effort);
+                    }
+                }
                 if encoder.is_some()
                     && (encoder_yuv444 != want_yuv444 || (!want_yuv444 && encoder_codec != desired_codec))
                 {
@@ -5793,15 +5977,37 @@ impl SharedStreamHub {
                     let t_cap = Instant::now();
                     #[cfg(target_os = "windows")]
                     let mut gpu_zc_failed = false;
-                    let scale_auto_bps_for_codec = |bps: u32, codec: VideoFrameCodec| -> u32 {
-                        if is_auto_bps && matches!(codec, VideoFrameCodec::Av1 | VideoFrameCodec::Vp9) {
-                            let base_factor = if prefer_hevc && !want_yuv444 { 0.80_f64 } else { 1.0_f64 };
-                            let eff_scale = codec.efficiency_factor_vs_h264() / base_factor;
-                            ((f64::from(bps) * eff_scale).round() as u32).clamp(180_000, 80_000_000)
-                        } else {
-                            bps
-                        }
-                    };
+                    let scale_auto_bps_for_codec =
+                        |bps: u32,
+                         codec: VideoFrameCodec,
+                         coded_w: u32,
+                         coded_h: u32,
+                         step_fps: u32|
+                         -> u32 {
+                            if is_auto_bps
+                                && matches!(
+                                    codec,
+                                    VideoFrameCodec::H264AnnexB
+                                        | VideoFrameCodec::HevcAnnexB
+                                        | VideoFrameCodec::Av1
+                                        | VideoFrameCodec::Vp9
+                                )
+                            {
+                                let coded_px =
+                                    u64::from(coded_w.max(640)) * u64::from(coded_h.max(360));
+                                compute_codec_scaled_bitrate_bps(
+                                    bps,
+                                    codec,
+                                    coded_px,
+                                    step_fps,
+                                    any_data_saver,
+                                    all_abundant_network,
+                                    prefer_hevc,
+                                )
+                            } else {
+                                bps
+                            }
+                        };
                     #[cfg(target_os = "windows")]
                     if try_gpu_zc
                         && let Some(SharedVideoEncoder::Single(ref mut single)) = enc_take
@@ -5871,9 +6077,15 @@ impl SharedStreamHub {
                                 .last_capture_tenths_ms(&tid_clone)
                                 .unwrap_or_else(|| duration_to_tenths_ms(t_cap.elapsed()));
                             let out_codec = single.wire_codec();
-                            let step_bps = scale_auto_bps_for_codec(target_bps, out_codec);
                             let (step_ew, step_eh) =
                                 crate::h264_vt::compute_scaled_even_dims(gw, gh, eff_max_h);
+                            let step_bps = scale_auto_bps_for_codec(
+                                target_bps,
+                                out_codec,
+                                step_ew,
+                                step_eh,
+                                encoder_fps,
+                            );
                             single.set_fps(encoder_fps);
                             let (eff_qmin, eff_qmax) = compute_shared_step_qp_bounds(
                                 step_ew,
@@ -6099,8 +6311,14 @@ impl SharedStreamHub {
                     let capture_tenths_ms = b_clone
                         .last_capture_tenths_ms(&tid_clone)
                         .unwrap_or_else(|| duration_to_tenths_ms(t_cap.elapsed()));
-                    let init_bps = scale_auto_bps_for_codec(target_bps, desired_codec);
                     let (ew, eh) = crate::h264_vt::compute_scaled_even_dims(w, h, eff_max_h);
+                    let init_bps = scale_auto_bps_for_codec(
+                        target_bps,
+                        desired_codec,
+                        ew,
+                        eh,
+                        encoder_fps,
+                    );
                     let (init_qmin, init_qmax) = compute_effective_shared_h264_qp_bounds(
                         ew, eh, init_bps, qp_min, qp_max,
                     );
@@ -6115,13 +6333,14 @@ impl SharedStreamHub {
                             )
                             .map(|enc| SharedVideoEncoder::DualYuv444(Box::new(enc)))
                         } else {
-                            VideoToolboxH264Encoder::new_with_wire_codec_and_qp(
+                            VideoToolboxH264Encoder::new_with_wire_codec_qp_and_effort(
                                 ew,
                                 eh,
                                 encoder_fps,
                                 init_bps,
                                 desired_codec,
                                 Some((init_qmin, init_qmax)),
+                                desired_effort,
                             )
                             .map(|enc| SharedVideoEncoder::Single(Box::new(enc)))
                         };
@@ -6176,7 +6395,6 @@ impl SharedStreamHub {
                     } else {
                         target_bps
                     };
-                    let step_bps = scale_auto_bps_for_codec(raw_step_bps, out_codec);
                     let step_max_h = if enc_is_sw {
                         desired_capture_max_h
                     } else {
@@ -6184,6 +6402,13 @@ impl SharedStreamHub {
                     };
                     let (step_ew, step_eh) =
                         crate::h264_vt::compute_scaled_even_dims(w, h, step_max_h);
+                    let step_bps = scale_auto_bps_for_codec(
+                        raw_step_bps,
+                        out_codec,
+                        step_ew,
+                        step_eh,
+                        step_enc_fps,
+                    );
                     enc.set_fps(step_enc_fps);
                     let (eff_qmin, eff_qmax) = compute_shared_step_qp_bounds(
                         step_ew,
@@ -6331,8 +6556,17 @@ impl SharedStreamHub {
                             .as_ref()
                             .map(|e| e.wire_codec())
                             .unwrap_or(VideoFrameCodec::H264AnnexB);
-                        if !had_encoder && encoder.is_some() && last_auto_codec_switch_at.is_none() {
-                            last_auto_codec_switch_at = Some(Instant::now());
+                        if !had_encoder && encoder.is_some() {
+                            encoder_compression_effort = desired_effort;
+                            if last_auto_codec_switch_at.is_none() {
+                                last_auto_codec_switch_at = Some(Instant::now());
+                            }
+                        }
+                        if eff_max_h == 0
+                            && let Some(u) = units.last()
+                            && u.height > 0
+                        {
+                            last_src_h = u.height;
                         }
                         if encoder.is_some()
                             && let Ok(mut guard) = hub.targets.lock()
@@ -7038,6 +7272,7 @@ impl SharedStreamHub {
                     st.subscriber_codec_prefs.remove(session_id);
                     st.subscriber_is_relay.remove(session_id);
                     st.subscriber_decode_overload.remove(session_id);
+                    st.subscriber_abundant_network.remove(session_id);
                 }
             }
             let st = guard.entry(target_id.to_owned()).or_default();
@@ -7161,6 +7396,7 @@ impl SharedStreamHub {
             st.subscriber_codec_prefs.remove(sub_key);
             st.subscriber_is_relay.remove(sub_key);
             st.subscriber_decode_overload.remove(sub_key);
+            st.subscriber_abundant_network.remove(sub_key);
             let _ = st.prune_consumed_and_unconsumed_backlog();
             !st.subscribers.is_empty() || st.worker_running
         });
@@ -7185,6 +7421,8 @@ impl SharedStreamHub {
                 st.subscriber_is_relay
                     .retain(|k| k != session_id && !k.starts_with(&slot_prefix));
                 st.subscriber_decode_overload
+                    .retain(|k| k != session_id && !k.starts_with(&slot_prefix));
+                st.subscriber_abundant_network
                     .retain(|k| k != session_id && !k.starts_with(&slot_prefix));
                 let _ = st.prune_consumed_and_unconsumed_backlog();
                 !st.subscribers.is_empty() || st.worker_running
@@ -12801,6 +13039,7 @@ fn sync_qos_to_stream_hub_and_backend(
         target_id,
         eff_is_relay,
         qos.is_decode_overloaded(),
+        qos.is_abundant_network(),
     );
     let (
         eff_hub_max_h,
@@ -13026,11 +13265,11 @@ async fn handle_rpc_text(
                 true,
             );
         }
-        if !client_id.trim().is_empty() && client_id.trim() == self_host_id {
+        if !client_id.trim().is_empty() && client_id.trim().eq_ignore_ascii_case(&self_host_id) {
             return (
                 vec![KrpRpcMessage::Error {
                     code: "self_connection_forbidden".into(),
-                    message: "不能远程连接本机自身（已自动拦截自连死循环）".into(),
+                    message: "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into(),
                 }],
                 true,
             );
@@ -13146,6 +13385,42 @@ async fn handle_rpc_text(
         let effective_client_id = certified_lease_device_id
             .filter(|_| !client_id.trim().is_empty() || certified_lease_device_id.is_some())
             .unwrap_or(client_id.as_str());
+
+        if let Some(lease_did) = certified_lease_device_id
+            && lease_did.eq_ignore_ascii_case(&self_host_id)
+        {
+            *authenticated = false;
+            return (
+                vec![KrpRpcMessage::Error {
+                    code: "self_connection_forbidden".into(),
+                    message: "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）"
+                        .into(),
+                }],
+                true,
+            );
+        }
+
+        if !effective_client_id.trim().is_empty()
+            && backend.is_actively_controlling_device(effective_client_id.trim())
+        {
+            *authenticated = false;
+            backend.on_security_event(
+                "auth_circular_control_rejected",
+                session_id,
+                Some(&format!(
+                    "client={client_name} platform={client_platform} effective_client_id={effective_client_id}"
+                )),
+            );
+            return (
+                vec![KrpRpcMessage::Error {
+                    code: "circular_control_forbidden".into(),
+                    message:
+                        "circular_control_forbidden: 对方正在被本机远程控制，已自动拦截反向循环控制"
+                            .into(),
+                }],
+                true,
+            );
+        }
 
         if backend.requires_piv_hardware_controller()
             && !certified_lease_device_id.is_some_and(kuku_proto::is_piv_portable_device_id)
@@ -19174,7 +19449,7 @@ impl VideoQosController {
     }
 
     pub fn set_active_wire_codec(&mut self, codec: VideoFrameCodec) {
-        self.active_codec_efficiency = codec.efficiency_factor_vs_h264().clamp(0.62, 1.0);
+        self.active_codec_efficiency = codec.efficiency_factor_vs_h264().clamp(0.58, 1.0);
     }
 
     #[inline]
@@ -19668,6 +19943,57 @@ impl VideoQosController {
 
     pub fn effective_user_bitrate_cap_bps(&self) -> Option<u32> {
         self.effective_user_bitrate_cap_bps_for_profile(self.link_profile)
+    }
+
+    /// Returns `true` ONLY when the current link is verified abundant, low-RTT, and uncongested
+    /// (`LanDirect <8ms`, proven `PrivateCloudRelay >=35M <12ms`, or proven `WanP2pDirect >=40M <20ms`).
+    /// `OfficialRelay`, Data Saver, user caps, unprobed links, and congested/TCP-demoted links
+    /// always return `false` so compression stays maximized.
+    fn is_abundant_network_for_profile(
+        &self,
+        profile: QosLinkProfile,
+        user_cap: Option<u32>,
+    ) -> bool {
+        if self.data_saver
+            || user_cap.is_some()
+            || self.in_active_congestion
+            || self.tcp_demoted
+            || self.congested_streak > 0
+            || self.mild_overuse_streak > 0
+            || self.last_queue_delay_ms >= 12.0
+            || self.last_render_bloat_ms >= 25.0
+        {
+            return false;
+        }
+        match profile {
+            QosLinkProfile::LanDirect => {
+                self.srtt_ms > 0.0
+                    && self.srtt_ms < 8.0
+                    && (!self.has_saturated_btl_bw || self.btl_bw_bps >= 40_000_000.0)
+            }
+            QosLinkProfile::PrivateCloudRelay => {
+                self.peer_supports_ack
+                    && !self.in_slow_start
+                    && self.has_saturated_btl_bw
+                    && self.btl_bw_bps >= 35_000_000.0
+                    && self.srtt_ms > 0.0
+                    && self.srtt_ms < 12.0
+            }
+            QosLinkProfile::WanP2pDirect => {
+                self.peer_supports_ack
+                    && !self.in_slow_start
+                    && self.has_saturated_btl_bw
+                    && self.btl_bw_bps >= 40_000_000.0
+                    && self.srtt_ms > 0.0
+                    && self.srtt_ms < 20.0
+            }
+            QosLinkProfile::OfficialRelay => false,
+        }
+    }
+
+    pub fn is_abundant_network(&self) -> bool {
+        let user_cap = self.effective_user_bitrate_cap_bps_for_profile(self.link_profile);
+        self.is_abundant_network_for_profile(self.link_profile, user_cap)
     }
 
     fn initial_auto_bps_for_profile_with_override(
@@ -21074,7 +21400,7 @@ impl VideoQosController {
                     self.last_ratio_adjust_at = Some(now);
                 }
                 let empty_pipe_ceiling = if !self.is_relay_link && !self.has_saturated_btl_bw {
-                    (7_200_000.0 * self.active_codec_efficiency.clamp(0.62, 1.0))
+                    (7_200_000.0 * self.active_codec_efficiency.clamp(0.58, 1.0))
                         .max(3_500_000.0)
                         .min(self.initial_auto_bps().min(self.auto_link_ceil_bps()))
                 } else {
@@ -21224,7 +21550,7 @@ impl VideoQosController {
                 } else {
                     self.conservative_btl_bw_seed()
                 };
-                let eff_codec = self.active_codec_efficiency.clamp(0.62, 1.0);
+                let eff_codec = self.active_codec_efficiency.clamp(0.58, 1.0);
                 let mut demoted_this_ack = false;
                 let hold_for_slow_start = self.in_slow_start && !self.in_active_congestion;
 
@@ -21280,9 +21606,9 @@ impl VideoQosController {
                             || source_short == 0
                             || source_short > 1080)
                     {
-                        let promote_1440_bps = 6_800_000.0 * eff_codec;
+                        let promote_1440_bps = 5_800_000.0 * eff_codec;
                         let bw_ok = !self.has_saturated_btl_bw
-                            || eff_btl_bw >= 7_200_000.0 * eff_codec;
+                            || eff_btl_bw >= 6_200_000.0 * eff_codec;
                         if cur_bps >= promote_1440_bps
                             && bw_ok
                             && queue_delay_ms < 24.0
@@ -21396,7 +21722,7 @@ impl VideoQosController {
                 let target_motion_bpp = if self.want_yuv444 {
                     0.042
                 } else {
-                    (0.042 * self.active_codec_efficiency.clamp(0.62, 1.0)).max(0.026)
+                    (0.035 * self.active_codec_efficiency.clamp(0.58, 1.0)).max(0.020)
                 };
                 let raw_bpp_fps = (cur_bps / (coded_px * target_motion_bpp)).round() as u32;
                 let clarity_floor = if self.data_saver {
@@ -22244,9 +22570,6 @@ impl VideoQosController {
             && self.srtt_ms > 0.0
             && self.srtt_ms < 10.0;
         if (is_auto || is_smooth) && !fast_uncongested {
-            if is_auto && self.congestion_scale < 0.999 && self.target_ratio >= 0.95 {
-                raw_bps = (f64::from(raw_bps) * self.congestion_scale).round() as u32;
-            }
             if is_smooth {
                 // Fixed `720P` (`Smooth`) stays crisp at 4.5-8.0 Mbps under normal WAN BDP (`fb_9d08fb4d` #3)
                 // and only engages emergency backoff when genuine sustained queue buildup (`>= 90ms` /
@@ -22295,9 +22618,53 @@ impl VideoQosController {
         let allow_low_floor =
             is_auto || self.data_saver || (is_smooth && self.in_active_congestion);
         let min_floor = if allow_low_floor { 220_000 } else { 3_000_000 };
+        let abundant_net = self.is_abundant_network_for_profile(eff_profile, user_cap);
+        let unprobed_fast_bootstrap = !self.data_saver
+            && user_cap.is_none()
+            && !self.peer_supports_ack
+            && !self.has_live_rate_control
+            && !self.in_slow_start
+            && !self.tcp_demoted
+            && self.srtt_ms == 0.0
+            && matches!(
+                eff_profile,
+                QosLinkProfile::LanDirect | QosLinkProfile::PrivateCloudRelay
+            );
+        let eff_abundant = abundant_net || unprobed_fast_bootstrap;
+        let has_known_source = self.source_width > 0 && self.source_height > 0;
+        let apply_perceptual_cap = is_auto && has_known_source;
+        let eff_fps = self.effective_stream_fps(self.fps_cap, !is_lan).max(1);
         let mut out = if eff_hevc {
-            let hevc_floor = if allow_low_floor { 180_000 } else { 2_400_000 };
-            ((u64::from(raw_bps) * 80) / 100).clamp(hevc_floor, 80_000_000) as u32
+            let active_res_cap =
+                self.target_max_height_for_link(0, false, is_relay, is_lan, true);
+            let (cw, ch) = crate::h264_vt::compute_scaled_even_dims(
+                self.source_width.max(1280),
+                self.source_height.max(720),
+                active_res_cap,
+            );
+            let coded_px = u64::from(cw) * u64::from(ch);
+            if apply_perceptual_cap {
+                let scaled = compute_codec_scaled_bitrate_bps(
+                    raw_bps,
+                    VideoFrameCodec::HevcAnnexB,
+                    coded_px,
+                    eff_fps,
+                    self.data_saver,
+                    eff_abundant,
+                    false,
+                );
+                let hevc_floor = if allow_low_floor || !eff_abundant {
+                    180_000
+                } else {
+                    2_400_000
+                };
+                scaled.clamp(hevc_floor, 80_000_000)
+            } else {
+                let hevc_floor = if allow_low_floor { 180_000 } else { 2_400_000 };
+                let scaled = (f64::from(raw_bps) * VideoFrameCodec::HevcAnnexB.efficiency_factor_vs_h264())
+                    .round() as u32;
+                scaled.clamp(hevc_floor, 80_000_000)
+            }
         } else if eff_yuv444 {
             let boosted =
                 ((u64::from(raw_bps) * 7) / 5).clamp(u64::from(min_floor), max_encoder_bps) as u32;
@@ -22309,9 +22676,34 @@ impl VideoQosController {
             } else {
                 boosted
             }
+        } else if apply_perceptual_cap && !eff_abundant {
+            let active_res_cap =
+                self.target_max_height_for_link(0, false, is_relay, is_lan, true);
+            let (cw, ch) = crate::h264_vt::compute_scaled_even_dims(
+                self.source_width.max(640),
+                self.source_height.max(360),
+                active_res_cap,
+            );
+            let coded_px = u64::from(cw) * u64::from(ch);
+            let eff_cap = compute_perceptual_bitrate_cap_bps(
+                coded_px,
+                eff_fps,
+                VideoFrameCodec::H264AnnexB,
+                false,
+            );
+            let cap_floor = if allow_low_floor { 220_000 } else { 450_000 };
+            raw_bps
+                .min(eff_cap)
+                .clamp(cap_floor, max_encoder_bps as u32)
         } else {
             raw_bps.clamp(min_floor, max_encoder_bps as u32)
         };
+        if is_auto && !fast_uncongested && self.congestion_scale < 0.999 && self.target_ratio >= 0.95 {
+            let floor = if eff_hevc { 180_000 } else { min_floor };
+            out = (f64::from(out) * self.congestion_scale)
+                .round()
+                .max(f64::from(floor)) as u32;
+        }
         if let Some(cap) = user_cap {
             out = out.min(cap);
         }
@@ -23037,7 +23429,7 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(qos.quality_tier(), 1);
         assert_eq!(qos.target_max_height(0, false, true, true), 0);
-        assert_eq!(qos.target_h264_bitrate_bps(true, false, false), 10_000_000);
+        assert_eq!(qos.target_h264_bitrate_bps(true, false, false), 5_175_000);
 
         // Simulate static screen / tiny hover P-frames where client receives only ~120 Kbps (`rx_kbps_div8 = 15`)
         for seq in 1..=8u32 {
@@ -23055,11 +23447,11 @@ mod tests {
             );
         }
 
-        // Moving the mouse immediately afterward MUST retain full >= 10 Mbps @ 2K (1440p) clarity!
+        // Moving the mouse immediately afterward MUST retain full 1080p60 perceptual clarity (5.175 Mbps)!
         assert!(qos.quality_tier() <= 1);
         assert_eq!(qos.target_max_height(0, false, true, true), 0);
         assert!(
-            qos.target_h264_bitrate_bps(true, false, false) >= 10_000_000,
+            qos.target_h264_bitrate_bps(true, false, false) >= 5_175_000,
             "idle rx_bps must never starve encoder bitrate on mouse movement"
         );
     }
@@ -23141,7 +23533,7 @@ mod tests {
         let mut qos = VideoQosController::new_for_link(true);
         let t0 = Instant::now();
         let initial_bps = qos.target_h264_bitrate_bps(false, false, false);
-        assert!(initial_bps >= 8_000_000);
+        assert!(initial_bps >= 5_000_000);
 
         // Establish true propagation floor (30ms)
         for seq in 1..=3u32 {
@@ -24626,7 +25018,7 @@ mod tests {
         let bps_1080 = p2p_1080.target_h264_bitrate_bps(false, false, false);
         let bps_2k = p2p_qos.target_h264_bitrate_bps(false, false, false);
         assert!(
-            bps_2k >= 24_000_000 && bps_2k > bps_1080,
+            bps_2k >= 8_500_000 && bps_2k > bps_1080,
             "expected WAN P2P 2K Auto bitrate > 1080p baseline ({bps_1080}), got {bps_2k}"
         );
 
@@ -29143,8 +29535,8 @@ mod tests {
         qos.last_queue_delay_ms = 4.0;
         let bps = qos.target_h264_bitrate_bps(false, true, false);
         assert!(
-            (18_000_000..=26_000_000).contains(&bps),
-            "expected BBR-governed bitrate ~22 Mbps on saturated Wi-Fi LAN, got {bps}"
+            (12_000_000..=26_000_000).contains(&bps),
+            "expected BBR-governed bitrate ~14.8-22 Mbps on saturated Wi-Fi LAN, got {bps}"
         );
     }
 
@@ -30695,7 +31087,7 @@ mod tests {
         p2p.set_fps_cap(120);
         p2p.update_source_resolution(3840, 2160);
         assert_eq!(p2p.target_max_height_for_link(0, false, false, false, true), 0);
-        assert!(p2p.target_h264_bitrate_bps(false, false, false) >= 24_000_000);
+        assert!(p2p.target_h264_bitrate_bps(false, false, false) >= 20_000_000);
         assert_eq!(p2p.h264_qp_bounds(), (12, 24));
 
         let mut relay = VideoQosController::new_for_link(true);
@@ -30729,7 +31121,7 @@ mod tests {
         assert!(!p2p.is_data_saver());
         assert!(compute_effective_yuv444(true, true, &p2p));
         assert_eq!(p2p.target_max_height_for_link(0, false, false, false, true), 0);
-        assert!(p2p.target_h264_bitrate_bps(false, false, false) >= 24_000_000);
+        assert!(p2p.target_h264_bitrate_bps(false, false, false) >= 20_000_000);
 
         let t0 = Instant::now();
         let mut cad = AdaptiveFrameCadence::new(t0);
@@ -30770,8 +31162,8 @@ mod tests {
         );
         let frontier_fps = bpp_qos.effective_stream_fps(60, true);
         assert!(
-            (28..=42).contains(&frontier_fps),
-            "expected 4K @ 12 Mbps BPP frontier FPS in 28..=42, got {frontier_fps}"
+            (28..=46).contains(&frontier_fps),
+            "expected 4K @ 12 Mbps BPP frontier FPS in 28..=46, got {frontier_fps}"
         );
 
         // 4. `fb_9d08fb4d` Fixed-preset anti-oscillation & display-resolution restore preservation
@@ -32877,7 +33269,7 @@ mod tests {
         qos.ensure_live_rate_control();
         qos.target_bps = 12_000_000.0;
         qos.in_slow_start = false;
-        let eff_codec = qos.active_codec_efficiency.clamp(0.62, 1.0);
+        let eff_codec = qos.active_codec_efficiency.clamp(0.58, 1.0);
         let demote_1440_bps = 5_000_000.0 * eff_codec;
 
         // Simulate 30s of light 5G desktop traffic (~40 KB/s: 1.8 KiB every 45ms)
@@ -32995,8 +33387,8 @@ mod tests {
         qos.ensure_live_rate_control();
         qos.target_bps = 6_000_000.0;
         qos.in_slow_start = false;
-        let eff_codec = qos.active_codec_efficiency.clamp(0.62, 1.0);
-        let promote_1440_bps = 6_800_000.0 * eff_codec;
+        let eff_codec = qos.active_codec_efficiency.clamp(0.58, 1.0);
+        let promote_1440_bps = 5_800_000.0 * eff_codec;
 
         // Brief UDP loss burst (~2s) pulls target_bps below promote_1440_bps.
         for i in 1..=5u32 {
@@ -33189,7 +33581,7 @@ mod tests {
         rec.ensure_live_rate_control();
         rec.target_bps = 4_800_000.0;
         rec.in_slow_start = false;
-        let expected_ceil = (7_200_000.0 * rec.active_codec_efficiency.clamp(0.62, 1.0))
+        let expected_ceil = (7_200_000.0 * rec.active_codec_efficiency.clamp(0.58, 1.0))
             .max(3_500_000.0)
             .min(rec.initial_auto_bps().min(rec.auto_link_ceil_bps()));
         for i in 1..=20u32 {
@@ -33762,5 +34154,684 @@ mod tests {
         };
         assert!(!should_push_host_clipboard_snapshot(&img_a, &img_a_bumped));
         assert!(should_push_host_clipboard_snapshot(&img_a_bumped, &img_b));
+    }
+
+    #[test]
+    fn one_mbps_2k_60fps_sustains_full_fps_and_full_bitrate_utilization() {
+        let t0 = Instant::now();
+        let px_2k = 2560u64 * 1440u64;
+
+        // 1. On 2K @ 60fps in non-abundant mode, H.264 uses the full 8 Mbps budget,
+        //    HEVC/VP9/AV1 trim smoothly to their perceptual caps (~6.44M / ~6.99M / ~5.34M)
+        //    to save bandwidth without starving tighter links (e.g. 4.5 Mbps keeps 100%).
+        assert_eq!(
+            compute_codec_scaled_bitrate_bps(
+                8_000_000,
+                VideoFrameCodec::H264AnnexB,
+                px_2k,
+                60,
+                false,
+                false,
+                false
+            ),
+            8_000_000
+        );
+        let hevc_8m = compute_codec_scaled_bitrate_bps(
+            8_000_000,
+            VideoFrameCodec::HevcAnnexB,
+            px_2k,
+            60,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            (6_300_000..=6_600_000).contains(&hevc_8m),
+            "HEVC 2K60 perceptual cap should be ~6.44M, got {hevc_8m}"
+        );
+        let av1_8m = compute_codec_scaled_bitrate_bps(
+            8_000_000,
+            VideoFrameCodec::Av1,
+            px_2k,
+            60,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            (5_200_000..=5_500_000).contains(&av1_8m),
+            "AV1 2K60 perceptual cap should be ~5.34M, got {av1_8m}"
+        );
+        for codec in [
+            VideoFrameCodec::Av1,
+            VideoFrameCodec::HevcAnnexB,
+            VideoFrameCodec::Vp9,
+        ] {
+            assert_eq!(
+                compute_codec_scaled_bitrate_bps(
+                    4_500_000, codec, px_2k, 60, false, false, false
+                ),
+                4_500_000,
+                "{codec:?} must utilize full 4.5 Mbps on tight 2K60 when !data_saver"
+            );
+            let ds = compute_codec_scaled_bitrate_bps(
+                8_000_000, codec, px_2k, 60, true, false, false,
+            );
+            assert!(
+                ds < 8_000_000,
+                "{codec:?} must discount bitrate under data_saver, got {ds}"
+            );
+            let hi = compute_codec_scaled_bitrate_bps(
+                30_000_000, codec, px_2k, 60, false, true, false,
+            );
+            assert!(
+                (9_500_000..24_000_000).contains(&hi),
+                "{codec:?} must still save BW on abundant 30 Mbps 2K60 links, got {hi}"
+            );
+        }
+
+        // 2. At 8 Mbps (1 MB/s) on 2K (2560x1440), H.264 / HEVC / AV1 all sustain 60 FPS on the
+        //    updated BPP frontier and promote cleanly from 1080p to 1440p.
+        for codec in [
+            VideoFrameCodec::H264AnnexB,
+            VideoFrameCodec::HevcAnnexB,
+            VideoFrameCodec::Av1,
+        ] {
+            let mut qos = VideoQosController::new_for_link(true);
+            qos.set_link_profile(QosLinkProfile::OfficialRelay);
+            qos.set_h264_mode(true);
+            qos.set_active_wire_codec(codec);
+            qos.set_fps_cap(60);
+            qos.update_source_resolution(2560, 1440);
+            qos.apply_quality_preset(StreamQualityPreset::Auto, None, None);
+            qos.auto_res_cap_px = 1080;
+            qos.seed_initial_rtt_ms(20);
+            qos.ensure_live_rate_control();
+            qos.target_bps = 8_000_000.0;
+            qos.relay_session_cap_kbps = Some(8_000);
+            qos.in_slow_start = false;
+            qos.current_fps = 60;
+            for i in 1..=200u32 {
+                // Realistic 1 MB/s (8 Mbps) @ 60fps: ~16.6 KB/frame every 16ms (~3.2s total).
+                let sent = t0 + Duration::from_millis(u64::from(i) * 16);
+                qos.record_frame_enqueued(i, 16_600, true, sent);
+                qos.on_ack(
+                    VideoFrameAck {
+                        acked_seq: i,
+                        flags: 0,
+                        render_delay_ms: 4,
+                        rx_kbps_div8: 1_000,
+                        jitter_ms: 2,
+                    },
+                    sent + Duration::from_millis(20),
+                );
+            }
+            assert_eq!(
+                qos.effective_stream_fps(60, true),
+                60,
+                "{codec:?} at 8 Mbps 2K must sustain 60 FPS"
+            );
+            assert_eq!(
+                qos.auto_res_cap_px, 1440,
+                "{codec:?} at 8 Mbps must promote cleanly to 1440p"
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_compression_tradeoff_across_resolutions_fps_and_network_states() {
+        use crate::h264_vt::VideoCompressionEffort;
+
+        // 1. Perceptual bitrate ceilings scale down sharply for lower res / lower FPS / better codecs.
+        let cap = |w: u64, h: u64, fps: u32, codec: VideoFrameCodec, abundant: bool| {
+            compute_perceptual_bitrate_cap_bps(w * h, fps, codec, abundant)
+        };
+        assert!(cap(1280, 720, 30, VideoFrameCodec::H264AnnexB, false) < 1_600_000);
+        assert!(cap(1280, 720, 30, VideoFrameCodec::HevcAnnexB, false) < 1_100_000);
+        assert!(cap(1280, 720, 30, VideoFrameCodec::Av1, false) < 900_000);
+        assert!(cap(1920, 1080, 30, VideoFrameCodec::H264AnnexB, false) < 3_300_000);
+        assert!(cap(1920, 1080, 30, VideoFrameCodec::HevcAnnexB, false) < 2_300_000);
+        assert!(cap(1920, 1080, 60, VideoFrameCodec::H264AnnexB, false) < 5_400_000);
+        assert!(cap(1920, 1080, 60, VideoFrameCodec::Av1, false) < 3_200_000);
+        assert!(cap(2560, 1440, 30, VideoFrameCodec::H264AnnexB, false) < 5_700_000);
+        assert!(cap(2560, 1440, 60, VideoFrameCodec::H264AnnexB, false) < 9_500_000);
+        assert!(cap(3840, 2160, 30, VideoFrameCodec::H264AnnexB, false) < 12_800_000);
+        assert!(cap(3840, 2160, 60, VideoFrameCodec::H264AnnexB, false) < 21_500_000);
+        // Abundant mode relaxes caps by 2.6x.
+        assert!(
+            cap(2560, 1440, 60, VideoFrameCodec::H264AnnexB, true)
+                > cap(2560, 1440, 60, VideoFrameCodec::H264AnnexB, false) * 2
+        );
+
+        // 2. `already_hevc_scaled = true` prevents double-discounting AV1/VP9 on top of HEVC.
+        let av1_from_h264 = compute_codec_scaled_bitrate_bps(
+            20_000_000,
+            VideoFrameCodec::Av1,
+            2560 * 1440,
+            60,
+            false,
+            true,
+            false,
+        );
+        let hevc_scaled = compute_codec_scaled_bitrate_bps(
+            20_000_000,
+            VideoFrameCodec::HevcAnnexB,
+            2560 * 1440,
+            60,
+            false,
+            true,
+            false,
+        );
+        let av1_from_hevc = compute_codec_scaled_bitrate_bps(
+            hevc_scaled,
+            VideoFrameCodec::Av1,
+            2560 * 1440,
+            60,
+            false,
+            true,
+            true,
+        );
+        assert!(
+            av1_from_h264.abs_diff(av1_from_hevc) <= 20_000,
+            "AV1 scaled via HEVC ({av1_from_hevc}) must match direct H.264->AV1 ({av1_from_h264})"
+        );
+        let ds_av1_from_h264 = compute_codec_scaled_bitrate_bps(
+            8_000_000,
+            VideoFrameCodec::Av1,
+            1920 * 1080,
+            30,
+            true,
+            false,
+            false,
+        );
+        let ds_hevc = compute_codec_scaled_bitrate_bps(
+            8_000_000,
+            VideoFrameCodec::HevcAnnexB,
+            1920 * 1080,
+            30,
+            true,
+            false,
+            false,
+        );
+        let ds_av1_from_hevc = compute_codec_scaled_bitrate_bps(
+            ds_hevc,
+            VideoFrameCodec::Av1,
+            1920 * 1080,
+            30,
+            true,
+            false,
+            true,
+        );
+        assert!(
+            ds_av1_from_h264.abs_diff(ds_av1_from_hevc) <= 20_000,
+            "DataSaver AV1 via HEVC ({ds_av1_from_hevc}) must match direct ({ds_av1_from_h264})"
+        );
+
+        // 3. `is_abundant_network()` strict verification across link states.
+        let mut relay = VideoQosController::new_for_link(true);
+        relay.set_link_profile(QosLinkProfile::OfficialRelay);
+        relay.peer_supports_ack = true;
+        relay.has_saturated_btl_bw = true;
+        relay.btl_bw_bps = 80_000_000.0;
+        relay.seed_initial_rtt_ms(5);
+        assert!(!relay.is_abundant_network(), "OfficialRelay is never abundant");
+
+        let mut wan = VideoQosController::new_for_link(false);
+        wan.set_link_profile(QosLinkProfile::WanP2pDirect);
+        assert!(!wan.is_abundant_network(), "Unprobed WAN is not abundant");
+        wan.peer_supports_ack = true;
+        wan.in_slow_start = false;
+        wan.has_saturated_btl_bw = true;
+        wan.btl_bw_bps = 45_000_000.0;
+        wan.seed_initial_rtt_ms(14);
+        assert!(wan.is_abundant_network(), "Proven 45M <20ms WAN is abundant");
+        wan.set_data_saver(Some(true));
+        assert!(!wan.is_abundant_network(), "Data saver disables abundant");
+        wan.set_data_saver(Some(false));
+        wan.tcp_demoted = true;
+        assert!(!wan.is_abundant_network(), "TCP demoted disables abundant");
+
+        let mut lan = VideoQosController::new_for_link(false);
+        lan.set_link_profile(QosLinkProfile::LanDirect);
+        lan.seed_initial_rtt_ms(3);
+        assert!(lan.is_abundant_network(), "3ms clean LAN is abundant");
+        let mut wifi_lan = VideoQosController::new_for_link(false);
+        wifi_lan.set_link_profile(QosLinkProfile::LanDirect);
+        wifi_lan.seed_initial_rtt_ms(12);
+        assert!(!wifi_lan.is_abundant_network(), "12ms Wi-Fi LAN is not abundant");
+
+        let mut priv_cloud = VideoQosController::new_for_link(true);
+        priv_cloud.set_link_profile(QosLinkProfile::PrivateCloudRelay);
+        priv_cloud.peer_supports_ack = true;
+        priv_cloud.in_slow_start = false;
+        priv_cloud.has_saturated_btl_bw = true;
+        priv_cloud.btl_bw_bps = 40_000_000.0;
+        priv_cloud.seed_initial_rtt_ms(8);
+        assert!(priv_cloud.is_abundant_network(), "Proven 40M <12ms private relay is abundant");
+        priv_cloud.btl_bw_bps = 20_000_000.0;
+        assert!(!priv_cloud.is_abundant_network(), "20M private relay is not abundant");
+
+        // 4. `compute_next_compression_effort`: fast tighten (0ms) & debounced relax (8s hold + 25s cooldown).
+        let t0 = Instant::now();
+        let (eff, since, changed) = compute_next_compression_effort(
+            false,
+            VideoCompressionEffort::AbundantNetwork,
+            Some(t0),
+            None,
+            t0 + Duration::from_millis(10),
+        );
+        assert_eq!(eff, VideoCompressionEffort::HighCompression);
+        assert!(since.is_none());
+        assert!(changed);
+
+        let (eff, since, changed) = compute_next_compression_effort(
+            true,
+            VideoCompressionEffort::HighCompression,
+            None,
+            Some(t0),
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(eff, VideoCompressionEffort::HighCompression);
+        assert_eq!(since, Some(t0 + Duration::from_secs(1)));
+        assert!(!changed);
+
+        let (eff, _, changed) = compute_next_compression_effort(
+            true,
+            VideoCompressionEffort::HighCompression,
+            since,
+            Some(t0),
+            t0 + Duration::from_secs(9),
+        );
+        assert_eq!(eff, VideoCompressionEffort::HighCompression, "cooldown must hold");
+        assert!(!changed);
+
+        let (eff, _, changed) = compute_next_compression_effort(
+            true,
+            VideoCompressionEffort::HighCompression,
+            since,
+            Some(t0),
+            t0 + Duration::from_secs(26),
+        );
+        assert_eq!(eff, VideoCompressionEffort::AbundantNetwork);
+        assert!(changed);
+
+        // 5. End-to-end `target_h264_bitrate_bps` trims 1080p30 and 720p30 on normal WAN,
+        //    while <5ms clean LAN relaxes to the abundant budget.
+        let mut wan_1080 = VideoQosController::new_for_link(false);
+        wan_1080.set_link_profile(QosLinkProfile::WanP2pDirect);
+        wan_1080.set_h264_mode(true);
+        wan_1080.set_fps_cap(30);
+        wan_1080.update_source_resolution(1920, 1080);
+        assert!(wan_1080.target_h264_bitrate_bps(false, false, false) <= 3_200_000);
+        assert!(wan_1080.target_h264_bitrate_bps(false, false, true) <= 2_250_000);
+
+        let mut wan_720 = VideoQosController::new_for_link(false);
+        wan_720.set_link_profile(QosLinkProfile::WanP2pDirect);
+        wan_720.set_h264_mode(true);
+        wan_720.set_fps_cap(30);
+        wan_720.update_source_resolution(1280, 720);
+        assert!(wan_720.target_h264_bitrate_bps(false, false, false) <= 1_500_000);
+        assert!(wan_720.target_h264_bitrate_bps(false, false, true) <= 1_100_000);
+
+        let mut fast_lan = VideoQosController::new_for_link(false);
+        fast_lan.set_link_profile(QosLinkProfile::LanDirect);
+        fast_lan.set_h264_mode(true);
+        fast_lan.set_fps_cap(60);
+        fast_lan.update_source_resolution(1920, 1080);
+        fast_lan.seed_initial_rtt_ms(3);
+        assert!(fast_lan.is_abundant_network());
+        assert!(fast_lan.target_h264_bitrate_bps(false, true, false) >= 20_000_000);
+    }
+
+    #[tokio::test]
+    async fn hello_rejects_circular_control_and_self_lease_device_id() {
+        struct CircularTestBackend {
+            host_id: String,
+            controlling_id: String,
+            auth_pubkey: Option<String>,
+            events: Mutex<Vec<String>>,
+        }
+        impl RemoteHostBackend for CircularTestBackend {
+            fn host_identity(&self) -> (String, String, String) {
+                (self.host_id.clone(), "Circular Host".into(), "macos".into())
+            }
+            fn requires_pin(&self) -> bool {
+                false
+            }
+            fn verify_pin(&self, _pin: Option<&str>) -> bool {
+                true
+            }
+            fn staging_dir(&self) -> PathBuf {
+                std::env::temp_dir()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![]
+            }
+            fn start_target(&self, _target_id: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _target_id: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(
+                &self,
+                _target_id: &str,
+                _new_name: Option<&str>,
+            ) -> Result<String, String> {
+                Ok("c".into())
+            }
+            fn list_apps(&self, _target_id: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(
+                &self,
+                _target_id: &str,
+                _package_name: &str,
+                _auto_start: bool,
+                _orientation: Option<&str>,
+            ) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _target_id: &str,
+                _package_path: &Path,
+                _auto_launch: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, _target_id: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(
+                &self,
+                _target_id: &str,
+            ) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn dispatch_input(
+                &self,
+                _target_id: &str,
+                _packet: KrpInputPacket,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn trusted_cloud_authority_pubkey(&self) -> Option<String> {
+                self.auth_pubkey.clone()
+            }
+            fn is_actively_controlling_device(&self, client_device_id: &str) -> bool {
+                client_device_id.eq_ignore_ascii_case(&self.controlling_id)
+            }
+            fn on_security_event(&self, event: &str, _session_id: &str, _detail: Option<&str>) {
+                if let Ok(mut g) = self.events.lock() {
+                    g.push(event.to_owned());
+                }
+            }
+        }
+
+        let auth_seed = [0x42u8; 32];
+        let auth_sk = ed25519_dalek::SigningKey::from_bytes(&auth_seed);
+        let auth_secret_hex = kuku_proto::hex_encode(&auth_seed);
+        let auth_pubkey_hex = kuku_proto::hex_encode(auth_sk.verifying_key().as_bytes());
+
+        let backend: Arc<dyn RemoteHostBackend> = Arc::new(CircularTestBackend {
+            host_id: "kcremote-host-a".into(),
+            controlling_id: "kcremote-host-b".into(),
+            auth_pubkey: Some(auth_pubkey_hex),
+            events: Mutex::new(Vec::new()),
+        });
+        let auth_failures = AuthBruteForceGuard::for_backend(&backend);
+        let mut authenticated = false;
+        let mut authenticated_ctrl_pubkey = None;
+        let mut authenticated_client_id = None;
+        let mut authenticated_account_user_id = None;
+        let mut controller_supports_handoff = false;
+        let mut controller_supports_large_udp_frags = false;
+        let mut authenticated_client_name = String::new();
+        let mut authenticated_client_platform = String::new();
+        let mut failed_auth_attempts = 0u8;
+        let mut subscribed_target = None;
+        let mut client_accepts_h264 = false;
+        let mut client_accepts_hevc = false;
+        let mut client_accepts_yuv444 = false;
+        let mut target_supports_yuv444 = false;
+        let mut target_stream_fps = 60u32;
+        let mut frame_interval = Duration::from_millis(16);
+        let mut last_sent_seq = 0u32;
+        let mut last_sent_cursor = None;
+        let mut cadence = AdaptiveFrameCadence::new(Instant::now());
+        let mut next_frame_at = tokio::time::Instant::now();
+        let mut last_user_input_at = Instant::now();
+        let mut qos = VideoQosController::new_for_link(false);
+        let mut auto_clipboard_enabled = false;
+        let last_pushed_clipboard = Arc::new(Mutex::new(ClipboardSyncState::default()));
+        let mut uploads = HashMap::new();
+        let mut downloads = HashMap::new();
+        let (async_rpc_tx, _async_rpc_rx) = mpsc::unbounded_channel();
+        let (async_display_tx, _async_display_rx) = mpsc::unbounded_channel();
+        let display_res_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let display_res_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut next_term_num = 1u16;
+        let (pty_ev_tx, _pty_ev_rx) = mpsc::unbounded_channel();
+        let loopback_tunnels = Arc::new(Mutex::new(HashMap::new()));
+        let tcp_tunnels = HostSessionTcpTunnels::with_backend(Arc::clone(&backend));
+        let (ctrl_tx, _ctrl_rx) = mpsc::unbounded_channel();
+        let mut terminal_access_verified = false;
+        let mut terminal_verify_attempts = 0u8;
+        let mut active_input_target = None;
+        let mut explicit_input_target = None;
+        let mut extra_stream_slots = HashMap::new();
+        let stream_hub = SharedStreamHub::for_backend(&backend);
+        let mut pending_auth = None;
+        let mut mic_uplink_enabled = false;
+        let mut mic_uplink_target = None;
+        let mut last_diag_export_at = None;
+
+        let hello_json = serde_json::to_string(&KrpRpcRequest::Hello {
+            client_id: "KCREMOTE-HOST-B".into(),
+            client_name: "Host B".into(),
+            client_platform: "macos".into(),
+            security_pin: None,
+            account_token: None,
+            account_user_id: None,
+            pin_channel_binding_hex: None,
+            reconnect_ticket: None,
+            controller_pubkey_hex: None,
+            controller_transcript_sig_hex: None,
+            trust_this_device: None,
+            account_lease: None,
+            interactive_auth: false,
+            hello_flags: 0,
+            handoff_token: None,
+            preferred_direct_cipher: None,
+            expected_host_id: None,
+            totp_channel_binding_hex: None,
+        })
+        .unwrap();
+
+        let tid = [7u8; 32];
+        let (msgs, should_close) = handle_rpc_text(
+            &hello_json,
+            true,
+            Some(1),
+            "sess-circ",
+            &backend,
+            true,
+            false,
+            false,
+            Some(&tid),
+            None,
+            &auth_failures,
+            None,
+            &mut authenticated,
+            &mut authenticated_ctrl_pubkey,
+            &mut authenticated_client_id,
+            &mut authenticated_account_user_id,
+            &mut controller_supports_handoff,
+            &mut controller_supports_large_udp_frags,
+            &mut authenticated_client_name,
+            &mut authenticated_client_platform,
+            &mut failed_auth_attempts,
+            &mut subscribed_target,
+            &mut client_accepts_h264,
+            &mut client_accepts_hevc,
+            &mut client_accepts_yuv444,
+            &mut target_supports_yuv444,
+            &mut target_stream_fps,
+            &mut frame_interval,
+            &mut last_sent_seq,
+            &mut last_sent_cursor,
+            &mut cadence,
+            &mut next_frame_at,
+            &mut last_user_input_at,
+            &mut qos,
+            &mut auto_clipboard_enabled,
+            &last_pushed_clipboard,
+            &mut uploads,
+            &mut downloads,
+            &async_rpc_tx,
+            &async_display_tx,
+            &display_res_lock,
+            &display_res_seq,
+            &mut next_term_num,
+            &pty_ev_tx,
+            &loopback_tunnels,
+            &tcp_tunnels,
+            &ctrl_tx,
+            &mut terminal_access_verified,
+            &mut terminal_verify_attempts,
+            &mut active_input_target,
+            &mut explicit_input_target,
+            &mut extra_stream_slots,
+            &stream_hub,
+            &mut pending_auth,
+            &mut mic_uplink_enabled,
+            &mut mic_uplink_target,
+            &mut last_diag_export_at,
+        )
+        .await;
+
+        assert!(should_close);
+        assert!(!authenticated);
+        assert!(
+            matches!(
+                msgs.as_slice(),
+                [KrpRpcMessage::Error { code, message }]
+                    if code == "circular_control_forbidden"
+                        && message.contains("circular_control_forbidden")
+            ),
+            "expected circular_control_forbidden, got {msgs:?}"
+        );
+
+        // Also reject when raw client_id is benign but certified lease device_id matches self_host_id.
+        let now_ms = crate::cloud::now_epoch_ms();
+        let mut self_lease = kuku_proto::DeviceMeshLease {
+            lease_id: "lease-self-1".into(),
+            user_id: "user-self".into(),
+            email: "self@kukuvm.com".into(),
+            device_id: "kcremote-host-a".into(),
+            node_kind: kuku_proto::RemoteNodeKind::MacOsDesktop,
+            apk_flavor: None,
+            display_name: "Self Mac".into(),
+            os_platform: "macos".into(),
+            public_key_hex: kuku_proto::hex_encode(&[0x11u8; 32]),
+            policy: EntitlementPolicy::pioneer_free(),
+            issued_at_ms: now_ms.saturating_sub(1_000),
+            expires_at_ms: now_ms + kuku_proto::CLOUD_LEASE_TTL_MS,
+            signature_hex: String::new(),
+        };
+        self_lease.sign_with_secret_hex(&auth_secret_hex).unwrap();
+        let self_hello_json = serde_json::to_string(&KrpRpcRequest::Hello {
+            client_id: "different-raw-client-id".into(),
+            client_name: "Spoofed Self".into(),
+            client_platform: "macos".into(),
+            security_pin: None,
+            account_token: None,
+            account_user_id: Some("user-self".into()),
+            pin_channel_binding_hex: None,
+            reconnect_ticket: None,
+            controller_pubkey_hex: None,
+            controller_transcript_sig_hex: None,
+            trust_this_device: None,
+            account_lease: Some(Box::new(self_lease)),
+            interactive_auth: false,
+            hello_flags: 0,
+            handoff_token: None,
+            preferred_direct_cipher: None,
+            expected_host_id: None,
+            totp_channel_binding_hex: None,
+        })
+        .unwrap();
+        let (self_msgs, self_close) = handle_rpc_text(
+            &self_hello_json,
+            true,
+            Some(2),
+            "sess-self",
+            &backend,
+            true,
+            false,
+            false,
+            Some(&tid),
+            None,
+            &auth_failures,
+            None,
+            &mut authenticated,
+            &mut authenticated_ctrl_pubkey,
+            &mut authenticated_client_id,
+            &mut authenticated_account_user_id,
+            &mut controller_supports_handoff,
+            &mut controller_supports_large_udp_frags,
+            &mut authenticated_client_name,
+            &mut authenticated_client_platform,
+            &mut failed_auth_attempts,
+            &mut subscribed_target,
+            &mut client_accepts_h264,
+            &mut client_accepts_hevc,
+            &mut client_accepts_yuv444,
+            &mut target_supports_yuv444,
+            &mut target_stream_fps,
+            &mut frame_interval,
+            &mut last_sent_seq,
+            &mut last_sent_cursor,
+            &mut cadence,
+            &mut next_frame_at,
+            &mut last_user_input_at,
+            &mut qos,
+            &mut auto_clipboard_enabled,
+            &last_pushed_clipboard,
+            &mut uploads,
+            &mut downloads,
+            &async_rpc_tx,
+            &async_display_tx,
+            &display_res_lock,
+            &display_res_seq,
+            &mut next_term_num,
+            &pty_ev_tx,
+            &loopback_tunnels,
+            &tcp_tunnels,
+            &ctrl_tx,
+            &mut terminal_access_verified,
+            &mut terminal_verify_attempts,
+            &mut active_input_target,
+            &mut explicit_input_target,
+            &mut extra_stream_slots,
+            &stream_hub,
+            &mut pending_auth,
+            &mut mic_uplink_enabled,
+            &mut mic_uplink_target,
+            &mut last_diag_export_at,
+        )
+        .await;
+        assert!(self_close);
+        assert!(!authenticated);
+        assert!(
+            matches!(
+                self_msgs.as_slice(),
+                [KrpRpcMessage::Error { code, message }]
+                    if code == "self_connection_forbidden"
+                        && message.contains("self_connection_forbidden")
+            ),
+            "expected self_connection_forbidden, got {self_msgs:?}"
+        );
     }
 }

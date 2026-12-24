@@ -40,6 +40,7 @@ pub(crate) struct LinuxEncodeParams {
     pub prefer_hevc: bool,
     pub target_codec: kuku_proto::VideoFrameCodec,
     pub stream_tag: &'static str,
+    pub high_compression: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -362,6 +363,7 @@ pub struct LinuxVideoEncoder {
     height: u32,
     fps: u32,
     bitrate_bps: u32,
+    compression_effort: crate::h264_vt::VideoCompressionEffort,
     scratch_nv12: Vec<u8>,
     frames_emitted: u64,
 }
@@ -409,6 +411,26 @@ impl LinuxVideoEncoder {
         target_codec: kuku_proto::VideoFrameCodec,
         explicit_qp: Option<(u8, u8)>,
     ) -> Result<Self, String> {
+        Self::new_with_wire_codec_qp_and_effort(
+            width,
+            height,
+            fps,
+            bitrate_bps,
+            target_codec,
+            explicit_qp,
+            crate::h264_vt::VideoCompressionEffort::HighCompression,
+        )
+    }
+
+    pub(crate) fn new_with_wire_codec_qp_and_effort(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+        target_codec: kuku_proto::VideoFrameCodec,
+        explicit_qp: Option<(u8, u8)>,
+        effort: crate::h264_vt::VideoCompressionEffort,
+    ) -> Result<Self, String> {
         use kuku_proto::VideoFrameCodec;
         let normalized_target = match target_codec {
             VideoFrameCodec::HevcAnnexB | VideoFrameCodec::Av1 | VideoFrameCodec::Vp9 => {
@@ -432,6 +454,7 @@ impl LinuxVideoEncoder {
             prefer_hevc: normalized_target == VideoFrameCodec::HevcAnnexB,
             target_codec: normalized_target,
             stream_tag: "single",
+            high_compression: effort == crate::h264_vt::VideoCompressionEffort::HighCompression,
         };
         let backend = select_and_create_linux_encoder(&params)?;
         Ok(Self {
@@ -440,9 +463,17 @@ impl LinuxVideoEncoder {
             height: even_h,
             fps: eff_fps,
             bitrate_bps: eff_bps,
+            compression_effort: effort,
             scratch_nv12: Vec::new(),
             frames_emitted: 0,
         })
+    }
+
+    pub(crate) fn set_compression_effort(
+        &mut self,
+        effort: crate::h264_vt::VideoCompressionEffort,
+    ) -> bool {
+        self.compression_effort == effort
     }
 
     pub(crate) fn new_with_codec_qp_and_tag(
@@ -474,6 +505,7 @@ impl LinuxVideoEncoder {
                 kuku_proto::VideoFrameCodec::H264AnnexB
             },
             stream_tag,
+            high_compression: true,
         };
         let backend = select_and_create_linux_encoder(&params)?;
         Ok(Self {
@@ -482,6 +514,7 @@ impl LinuxVideoEncoder {
             height: even_h,
             fps: eff_fps,
             bitrate_bps: eff_bps,
+            compression_effort: crate::h264_vt::VideoCompressionEffort::HighCompression,
             scratch_nv12: Vec::new(),
             frames_emitted: 0,
         })

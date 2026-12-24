@@ -8799,6 +8799,41 @@ pub async fn verify_local_wol_availability(
     }
 }
 
+/// Rejects outbound control connections targeting a device that is currently
+/// controlling this host (preventing A -> B -> A circular control deadlocks).
+pub fn ensure_not_circular_control_target(
+    state: &RemoteAppState,
+    target_id_or_code: &str,
+) -> Result<(), String> {
+    #[cfg(feature = "role-agent")]
+    {
+        if let Some(sess) = state
+            .agent_backend
+            .is_active_controller_device_id(target_id_or_code)
+        {
+            let name = {
+                let trimmed = sess.client_name.trim();
+                if trimmed.is_empty() {
+                    sess.client_device_id
+                        .as_deref()
+                        .unwrap_or(target_id_or_code.trim())
+                } else {
+                    trimmed
+                }
+            };
+            return Err(format!(
+                "circular_control_forbidden: 不能反向控制当前正在控制本机的设备（{name}）"
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (state, target_id_or_code);
+        Ok(())
+    }
+}
+
 pub async fn set_agent_wol_config(
     enabled: bool,
     selected_macs: Vec<String>,
@@ -10224,5 +10259,80 @@ mod tests {
             host_arch: "x86_64".into(),
         };
         assert!(super::summarize_remote_host_diag_zip("host-bad", &bad, 100).is_err());
+    }
+
+    #[cfg(feature = "role-agent")]
+    #[test]
+    fn ensure_not_circular_control_target_matches_id_and_peer_code_only_when_real() {
+        use kuku_remote::RemoteHostBackend;
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-ops-circular-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let state = crate::RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        let peer_id = "kcremote-peer-ctrl-1";
+        let peer_code = kuku_proto::derive_peer_code(peer_id);
+
+        state.agent_backend.on_controller_connected(
+            "sess-real",
+            "MacBook Pro",
+            "macos",
+            "192.168.1.20:5000",
+            false,
+        );
+        state.agent_backend.update_controller_session_state(
+            "sess-real",
+            Some(peer_id),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        // Placeholder session where client_id == session_id must NOT be exposed or matched.
+        state.agent_backend.on_controller_connected(
+            "sess-placeholder",
+            "Legacy",
+            "windows",
+            "192.168.1.21:5000",
+            false,
+        );
+        state.agent_backend.update_controller_session_state(
+            "sess-placeholder",
+            Some("sess-placeholder"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let err_id =
+            super::ensure_not_circular_control_target(&state, "KCREMOTE-PEER-CTRL-1").unwrap_err();
+        assert!(err_id.starts_with("circular_control_forbidden:"));
+        assert!(err_id.contains("MacBook Pro"));
+        let err_code = super::ensure_not_circular_control_target(&state, &peer_code).unwrap_err();
+        assert!(err_code.starts_with("circular_control_forbidden:"));
+        assert!(super::ensure_not_circular_control_target(&state, "sess-placeholder").is_ok());
+        assert!(super::ensure_not_circular_control_target(&state, "kcremote-unrelated").is_ok());
+
+        let status = state.agent_backend.status_view();
+        let real_view = status
+            .active_controllers
+            .iter()
+            .find(|c| c.session_id == "sess-real")
+            .expect("sess-real present");
+        assert_eq!(real_view.client_device_id.as_deref(), Some(peer_id));
+        let ph_view = status
+            .active_controllers
+            .iter()
+            .find(|c| c.session_id == "sess-placeholder")
+            .expect("sess-placeholder present");
+        assert!(ph_view.client_device_id.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

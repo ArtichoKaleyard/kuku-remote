@@ -290,6 +290,8 @@ pub struct PendingControlApprovalView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveControllerSessionView {
     pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_device_id: Option<String>,
     pub client_name: String,
     pub client_platform: String,
     pub peer_addr: String,
@@ -591,6 +593,15 @@ pub struct StageTabDropProbeResult {
     pub can_detach: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct StageWindowViewportRect {
+    pub left_css: f64,
+    pub top_css: f64,
+    pub width_css: f64,
+    pub height_css: f64,
+    pub css_rot_deg: i32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StageTabDropActionResult {
@@ -754,6 +765,7 @@ pub struct RemoteAppState {
     pub self_hosted_relays: RwLock<Vec<kuku_proto::SelfHostedRelayNode>>,
     pub network_proxy: RwLock<kuku_remote::system_proxy::NetworkProxySettings>,
     pub ui_preferences: RwLock<UiPreferencesView>,
+    pub stage_window_viewports: RwLock<HashMap<String, StageWindowViewportRect>>,
     pub pending_launch: Mutex<Option<RemoteAppLaunchUri>>,
     pub pending_packages: Mutex<Vec<String>>,
     pub mobile_host_antifraud_challenge: Mutex<Option<MobileHostAntiFraudChallengeState>>,
@@ -2099,6 +2111,7 @@ impl RemoteAppState {
                 load_or_init_device_pubkey_hex(&data_dir),
             )
         };
+        kuku_remote::client::init_global_controller_device_id(&device_id);
         let bookmarks = if portable_mode || piv_locked_boot {
             Vec::new()
         } else {
@@ -2244,7 +2257,26 @@ impl RemoteAppState {
             #[cfg(feature = "role-agent")]
             &agent_backend,
         );
-        let clients = Arc::new(Mutex::new(HashMap::new()));
+        let clients: Arc<Mutex<HashMap<String, Arc<kuku_remote::KrpRemoteClient>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        #[cfg(feature = "role-agent")]
+        {
+            let clients_weak = Arc::downgrade(&clients);
+            agent_backend.set_active_outbound_client_checker(Arc::new(move |target_id: &str| {
+                let clean = target_id.trim();
+                if clean.is_empty() {
+                    return false;
+                }
+                let Some(clients_arc) = clients_weak.upgrade() else {
+                    return false;
+                };
+                let Ok(map) = clients_arc.lock() else {
+                    return false;
+                };
+                map.values()
+                    .any(|c| c.is_connected() && c.host_id.eq_ignore_ascii_case(clean))
+            }));
+        }
         let port_mapping = Arc::new(port_mapping::PortMappingCoordinator::load_with_clients(
             &data_dir,
             Some(Arc::clone(&clients)),
@@ -2286,6 +2318,7 @@ impl RemoteAppState {
             self_hosted_relays: RwLock::new(self_hosted_relays),
             network_proxy: RwLock::new(boot_proxy_settings),
             ui_preferences: RwLock::new(ui_prefs_boot),
+            stage_window_viewports: RwLock::new(HashMap::new()),
             pending_launch: Mutex::new(None),
             pending_packages: Mutex::new(Vec::new()),
             mobile_host_antifraud_challenge: Mutex::new(None),

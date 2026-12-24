@@ -1218,6 +1218,7 @@ export interface ActiveControllerSessionView {
   session_id: string;
   client_name: string;
   client_platform: string;
+  client_device_id?: string | null;
   peer_addr: string;
   is_relay: boolean;
   is_lan?: boolean;

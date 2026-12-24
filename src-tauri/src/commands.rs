@@ -614,6 +614,20 @@ async fn connect_self_hosted_room_node_inner(
     let mut clean_pin = security_pin
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
+    if room_id.trim() == state.device_id {
+        if let Some(ref mut p) = clean_pin {
+            kuku_remote::zeroize_string(p);
+        }
+        return Err("self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
+    if let Err(err) =
+        kuku_remote_backend::ops::ensure_not_circular_control_target(&state, &room_id)
+    {
+        if let Some(ref mut p) = clean_pin {
+            kuku_remote::zeroize_string(p);
+        }
+        return Err(err);
+    }
     let clean_target_ws = kuku_proto::normalize_private_node_ws_url(&ws_url)
         .unwrap_or_else(|_| ws_url.trim().to_owned());
     let matched_saved_relay = state
@@ -659,7 +673,16 @@ async fn connect_self_hosted_room_node_inner(
         if let Some(ref mut p) = clean_pin {
             kuku_remote::zeroize_string(p);
         }
-        return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+        return Err("self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
+    if let Err(err) =
+        kuku_remote_backend::ops::ensure_not_circular_control_target(&state, &client.host_id)
+    {
+        client.disconnect();
+        if let Some(ref mut p) = clean_pin {
+            kuku_remote::zeroize_string(p);
+        }
+        return Err(err);
     }
 
     let view = build_connected_host_view(
@@ -760,6 +783,7 @@ fn is_terminal_or_auth_connect_error(err: &str) -> bool {
         || low.contains("host_key_changed")
         || low.contains("kicked_by_host_user")
         || low.contains("self_connection_forbidden")
+        || low.contains("circular_control_forbidden")
         || low.contains("mobile_self_account_only")
         || low.contains("mobile_self_hosted_disabled")
         || low.contains("rate_limited")
@@ -797,6 +821,8 @@ fn is_peer_connect_auth_error(err: &str) -> bool {
         || lower.contains("remote_control_disabled")
         || lower.contains("host_unconfigured_security")
         || lower.contains("agent_shield_paused")
+        || lower.contains("self_connection_forbidden")
+        || lower.contains("circular_control_forbidden")
         || lower.contains("不能远程连接本机自身")
 }
 
@@ -815,7 +841,16 @@ fn finalize_peer_id_connect(
         if let Some(p) = pin_opt.as_mut() {
             kuku_remote::zeroize_string(p);
         }
-        return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+        return Err("self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
+    if let Err(err) =
+        kuku_remote_backend::ops::ensure_not_circular_control_target(state, &client.host_id)
+    {
+        client.disconnect();
+        if let Some(p) = pin_opt.as_mut() {
+            kuku_remote::zeroize_string(p);
+        }
+        return Err(err);
     }
     let view = build_connected_host_view(
         &client,
@@ -1096,7 +1131,8 @@ async fn try_direct_lan_peer_connect_by_code(
                 let stop_now = is_peer_connect_auth_error(&err)
                     || err.contains("pin_or_token_required")
                     || err.contains("AUTH_HOST_KEY_MISMATCH")
-                    || err.contains("self_connection_forbidden");
+                    || err.contains("self_connection_forbidden")
+                    || err.contains("circular_control_forbidden");
                 if stop_now {
                     return DirectLanPeerLookupOutcome::AuthOrFatal(err);
                 }
@@ -1125,7 +1161,11 @@ async fn connect_private_cloud_peer_id_inner(
     if clean_code == kuku_proto::derive_peer_code(&state.device_id)
         || raw_trimmed.eq_ignore_ascii_case(&state.device_id)
     {
-        return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+        return Err("self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
+    kuku_remote_backend::ops::ensure_not_circular_control_target(&state, raw_trimmed)?;
+    if !clean_code.is_empty() {
+        kuku_remote_backend::ops::ensure_not_circular_control_target(&state, &clean_code)?;
     }
     ensure_active_cloud_lease_synced(&state);
 
@@ -1151,6 +1191,7 @@ async fn connect_private_cloud_peer_id_inner(
                     || c.host_id == clean_code)
         })
     {
+        kuku_remote_backend::ops::ensure_not_circular_control_target(&state, &c.host_id)?;
         return Ok(build_connected_host_view(
             c,
             c.addr.clone(),
@@ -1457,7 +1498,8 @@ async fn connect_private_cloud_peer_id_attempt(
             let stop_now = is_peer_connect_auth_error(&err)
                 || err.contains("pin_or_token_required")
                 || err.contains("AUTH_HOST_KEY_MISMATCH")
-                || err.contains("self_connection_forbidden");
+                || err.contains("self_connection_forbidden")
+                || err.contains("circular_control_forbidden");
             if !stop_now {
                 match try_direct_lan_peer_connect_by_code(
                     raw_trimmed,
@@ -1565,6 +1607,7 @@ async fn smart_connect_mesh_node_inner(
     if node.device_id.trim() == state.device_id {
         return Err("self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into());
     }
+    kuku_remote_backend::ops::ensure_not_circular_control_target(&state, &node.device_id)?;
     let is_auto = auto_reconnect.unwrap_or(false);
     if is_auto {
         if let Some(reason) = state.active_kicked_host_reason(&node.device_id) {
@@ -1831,6 +1874,7 @@ async fn smart_connect_mesh_node_inner(
                     && !err.contains("pin_or_token_required")
                     && !err.contains("AUTH_HOST_KEY_MISMATCH")
                     && !err.contains("self_connection_forbidden")
+                    && !err.contains("circular_control_forbidden")
                     && !err.contains("SELF_HOSTED_FALLBACK_CONSENT")
                     && !err.contains(kuku_remote::PINNED_DIRECT_FAILED_PREFIX) =>
             {
@@ -1870,6 +1914,28 @@ async fn smart_connect_mesh_node_inner(
             return Err(err);
         }
     };
+    if client.host_id == state.device_id {
+        client.disconnect();
+        if let Some((_, ref mut bm_pin)) = auto_filled_from_bm {
+            kuku_remote::zeroize_string(bm_pin);
+        }
+        if let Some(ref mut p) = clean_pin {
+            kuku_remote::zeroize_string(p);
+        }
+        return Err("self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
+    if let Err(err) =
+        kuku_remote_backend::ops::ensure_not_circular_control_target(&state, &client.host_id)
+    {
+        client.disconnect();
+        if let Some((_, ref mut bm_pin)) = auto_filled_from_bm {
+            kuku_remote::zeroize_string(bm_pin);
+        }
+        if let Some(ref mut p) = clean_pin {
+            kuku_remote::zeroize_string(p);
+        }
+        return Err(err);
+    }
     if is_auto
         && let Some(reason) = state.active_kicked_host_reason(&client.host_id)
     {
@@ -1978,6 +2044,17 @@ async fn reset_remote_network_stack_inner(
     // Flush DNS/NIC/preflight/egress caches BEFORE rebinding active UDP sockets so
     // rebind_udp_fast_path() binds onto the newly active interface instead of the dead one.
     kuku_remote::reset_network_transports();
+    let tun_active = kuku_remote::discovery::is_any_tun_adapter_active();
+    let phys_egress_v4 = kuku_remote::discovery::find_primary_physical_egress_v4_if_tun_active()
+        .map(|(ip, idx)| format!("{ip}(if={idx:?})"))
+        .unwrap_or_else(|| "none".to_owned());
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "net.env",
+        &format!(
+            "[net.env] reset_network_transports tun_active={tun_active} phys_egress_v4={phys_egress_v4} only_if_nic_changed={only_if_changed}"
+        ),
+    );
     if let Ok(mut map) = state.clients.lock() {
         if !only_if_changed
             && let Some(hid) = evict_host_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
@@ -2213,6 +2290,7 @@ fn should_skip_hostname_fallback_on_error(err: &str) -> bool {
     err.contains("HOST_KEY_CHANGED")
         || lower.contains("kicked_by_host_user")
         || lower.contains("self_connection_forbidden")
+        || lower.contains("circular_control_forbidden")
         || lower.contains("agent_shield_paused")
         || lower.contains("lan_only_mode")
         || err.contains("安全码")
@@ -2345,6 +2423,10 @@ async fn connect_remote_host_inner(
     let clean_addr = format_host_port(&addr, kuku_proto::DEFAULT_KRP_PORT);
     let is_auto = auto_reconnect.unwrap_or(!remember);
     let (known_hid_for_addr, lock_key) = resolve_connect_lock_key_for_addr(&state, &clean_addr);
+    kuku_remote_backend::ops::ensure_not_circular_control_target(&state, &clean_addr)?;
+    if let Some(ref hid) = known_hid_for_addr {
+        kuku_remote_backend::ops::ensure_not_circular_control_target(&state, hid)?;
+    }
     if is_auto {
         if let Some(ref hid) = known_hid_for_addr
             && let Some(reason) = state.active_kicked_host_reason(hid)
@@ -2601,11 +2683,18 @@ async fn connect_remote_host_inner(
                 h.abort();
             }
         }
-        let has_unprobed_non_tcp = tier1_lan.iter().chain(tier2_other.iter()).any(|addr_s| {
+        let has_tier1_non_tcp = tier1_lan.iter().any(|addr_s| {
             let lower = addr_s.to_ascii_lowercase();
             lower.starts_with("udp://") || lower.starts_with("ws://") || lower.starts_with("wss://")
         });
-        let skip_failed_redial = (auto_fast_fallback && dial_order.is_empty())
+        let has_unprobed_non_tcp = has_tier1_non_tcp
+            || tier2_other.iter().any(|addr_s| {
+                let lower = addr_s.to_ascii_lowercase();
+                lower.starts_with("udp://") || lower.starts_with("ws://") || lower.starts_with("wss://")
+            });
+        let skip_failed_redial = (auto_fast_fallback
+            && dial_order.is_empty()
+            && (ran_tcp_probe || !has_tier1_non_tcp))
             || (ran_tcp_probe
                 && dial_order.is_empty()
                 && can_smart_connect_fallback
@@ -2623,23 +2712,15 @@ async fn connect_remote_host_inner(
                     "connect_remote_host {reason} (is_auto={is_auto}); skipping dead redial for smart_connect addr={clean_addr}"
                 ),
             );
-        } else if ran_tcp_probe && dial_order.is_empty() && has_unprobed_non_tcp {
-            for c in tier1_lan.into_iter().chain(tier2_other) {
-                let lower = c.to_ascii_lowercase();
-                if (lower.starts_with("udp://")
-                    || lower.starts_with("ws://")
-                    || lower.starts_with("wss://"))
-                    && !dial_order.iter().any(|d| d.eq_ignore_ascii_case(&c))
-                {
-                    dial_order.push(c);
-                }
-            }
         } else {
-            for c in tier1_lan.into_iter().chain(tier2_other) {
-                if !dial_order.iter().any(|d| d.eq_ignore_ascii_case(&c)) {
-                    dial_order.push(c);
-                }
-            }
+            dial_order = finalize_direct_dial_order(
+                dial_order,
+                tier1_lan,
+                tier2_other,
+                auto_fast_fallback,
+                ran_tcp_probe,
+                has_unprobed_non_tcp,
+            );
         }
 
         let mut last_err: Option<String> = None;
@@ -2676,7 +2757,8 @@ async fn connect_remote_host_inner(
                             || err.contains("pin_or_token_required")
                             || err.contains("HOST_IDENTITY_MISMATCH")
                             || err.contains("AUTH_HOST_KEY_MISMATCH")
-                            || err.contains("self_connection_forbidden"));
+                            || err.contains("self_connection_forbidden")
+                            || err.contains("circular_control_forbidden"));
                     last_err = Some(err);
                     if stop_now {
                         break;
@@ -2781,6 +2863,7 @@ async fn connect_remote_host_inner(
                     && !err.contains("HOST_IDENTITY_MISMATCH")
                     && !err.contains("AUTH_HOST_KEY_MISMATCH")
                     && !err.contains("self_connection_forbidden")
+                    && !err.contains("circular_control_forbidden")
                     && !err.contains("kicked_by_host_user")
                     && !err.contains("mobile_self_account_only");
                 if can_smart_connect_fallback {
@@ -2929,7 +3012,19 @@ async fn connect_remote_host_inner(
         if let Some((_, ref mut bm_pin)) = auto_filled_from_bm {
             kuku_remote::zeroize_string(bm_pin);
         }
-        return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+        return Err("self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
+    if let Err(err) =
+        kuku_remote_backend::ops::ensure_not_circular_control_target(&state, &client.host_id)
+    {
+        client.disconnect();
+        if let Some(mut p) = clean_pin {
+            kuku_remote::zeroize_string(&mut p);
+        }
+        if let Some((_, ref mut bm_pin)) = auto_filled_from_bm {
+            kuku_remote::zeroize_string(bm_pin);
+        }
+        return Err(err);
     }
     if is_auto {
         if let Some(reason) = state.active_kicked_host_reason(&client.host_id) {
@@ -3794,8 +3889,9 @@ async fn reconnect_host_via_relay_inner(
         return Err("host_id cannot be empty".into());
     }
     if clean_hid == state.device_id {
-        return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+        return Err("self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into());
     }
+    kuku_remote_backend::ops::ensure_not_circular_control_target(&state, &clean_hid)?;
     let conn_lock = state.connect_lock_for(&clean_hid);
     let _conn_guard = conn_lock.lock().await;
 
@@ -3909,6 +4005,16 @@ async fn reconnect_host_via_relay_inner(
                         client.host_id
                     ));
                     continue;
+                }
+                if let Err(err) = kuku_remote_backend::ops::ensure_not_circular_control_target(
+                    &state,
+                    &client.host_id,
+                ) {
+                    client.disconnect();
+                    if let Some(ref mut p) = pin_opt {
+                        kuku_remote::zeroize_string(p);
+                    }
+                    return Err(err);
                 }
                 let existing_for_clone = state
                     .clients
@@ -4079,6 +4185,16 @@ async fn reconnect_host_via_relay_inner(
                             client.host_id
                         ));
                     }
+                    if let Err(err) = kuku_remote_backend::ops::ensure_not_circular_control_target(
+                        &state,
+                        &client.host_id,
+                    ) {
+                        client.disconnect();
+                        if let Some(ref mut p) = pin_opt {
+                            kuku_remote::zeroize_string(p);
+                        }
+                        return Err(err);
+                    }
                     let existing_for_clone = state
                         .clients
                         .lock()
@@ -4178,6 +4294,41 @@ fn is_private_lan_endpoint_str(addr: &str) -> bool {
 
 // Moved NIC hash helpers re-exported from `kuku_remote_backend::ops`.
 
+fn finalize_direct_dial_order(
+    mut dial_order: Vec<String>,
+    tier1_lan: Vec<String>,
+    tier2_other: Vec<String>,
+    auto_fast_fallback: bool,
+    ran_tcp_probe: bool,
+    has_unprobed_non_tcp: bool,
+) -> Vec<String> {
+    if ran_tcp_probe && dial_order.is_empty() && has_unprobed_non_tcp {
+        for c in tier1_lan.into_iter().chain(tier2_other) {
+            let lower = c.to_ascii_lowercase();
+            if (lower.starts_with("udp://")
+                || lower.starts_with("ws://")
+                || lower.starts_with("wss://"))
+                && !dial_order.iter().any(|d| d.eq_ignore_ascii_case(&c))
+            {
+                dial_order.push(c);
+            }
+        }
+    } else if auto_fast_fallback && !dial_order.is_empty() {
+        for c in tier1_lan {
+            if !dial_order.iter().any(|d| d.eq_ignore_ascii_case(&c)) {
+                dial_order.push(c);
+            }
+        }
+    } else {
+        for c in tier1_lan.into_iter().chain(tier2_other) {
+            if !dial_order.iter().any(|d| d.eq_ignore_ascii_case(&c)) {
+                dial_order.push(c);
+            }
+        }
+    }
+    dial_order
+}
+
 /// Exponential backoff schedule (`25s -> 60s -> 150s -> 300s` cap) applied after each failed
 /// background Relay-to-DirectP2P upgrade probe when local NICs have not changed.
 pub(crate) fn silent_upgrade_probe_backoff_duration(failures: u32) -> std::time::Duration {
@@ -4188,6 +4339,20 @@ pub(crate) fn silent_upgrade_probe_backoff_duration(failures: u32) -> std::time:
         _ => 300,
     };
     std::time::Duration::from_secs(secs)
+}
+
+/// Locality-aware silent upgrade backoff: caps `SameLan` peers at `<= 60s` so local LAN recovery
+/// after Wi-Fi/TUN wake jitter does not stall for 5 minutes.
+pub(crate) fn silent_upgrade_probe_backoff_duration_for_locality(
+    failures: u32,
+    same_lan: bool,
+) -> std::time::Duration {
+    let base = silent_upgrade_probe_backoff_duration(failures);
+    if same_lan {
+        base.min(std::time::Duration::from_secs(60))
+    } else {
+        base
+    }
 }
 
 /// Throttled backoff (`30s -> 60s -> 120s` cap) for nudging `rebind_udp_fast_path()` when `KRP-UDP`
@@ -4226,6 +4391,14 @@ fn record_initial_relay_fallback_backoff(
 }
 
 fn record_silent_upgrade_failure(state: &RemoteAppState, host_id: &str) {
+    record_silent_upgrade_failure_with_locality(state, host_id, false);
+}
+
+fn record_silent_upgrade_failure_with_locality(
+    state: &RemoteAppState,
+    host_id: &str,
+    same_lan: bool,
+) {
     let now = std::time::Instant::now();
     if let Ok(mut g) = state.silent_upgrade_backoff.lock() {
         let entry = g
@@ -4237,7 +4410,8 @@ fn record_silent_upgrade_failure(state: &RemoteAppState, host_id: &str) {
                 udp_rebind_failures: 0,
             });
         entry.failures = entry.failures.saturating_add(1);
-        entry.next_allowed_at = now + silent_upgrade_probe_backoff_duration(entry.failures);
+        entry.next_allowed_at =
+            now + silent_upgrade_probe_backoff_duration_for_locality(entry.failures, same_lan);
     }
 }
 
@@ -4347,6 +4521,7 @@ async fn try_silent_upgrade_connection_inner(
     }
     if clean_hid.is_empty()
         || clean_hid == state.device_id
+        || kuku_remote_backend::ops::ensure_not_circular_control_target(&state, clean_hid).is_err()
         || state.active_kicked_host_reason(clean_hid).is_some()
     {
         return Ok(None);
@@ -4421,6 +4596,15 @@ async fn try_silent_upgrade_connection_inner(
                 .await
             {
                 if lan_client.host_id == clean_hid {
+                    if kuku_remote_backend::ops::ensure_not_circular_control_target(
+                        &state,
+                        &lan_client.host_id,
+                    )
+                    .is_err()
+                    {
+                        lan_client.disconnect();
+                        return Ok(None);
+                    }
                     let require_initial_frame = existing.is_stream_subscribed()
                         || existing.frames.has_decodable_initial_frame();
                     lan_client.clone_stream_state_from(&existing).await;
@@ -4616,6 +4800,12 @@ async fn try_silent_upgrade_connection_inner(
         }
     });
 
+    let same_lan_peer = kuku_remote::is_endpoint_on_local_lan(&existing.addr, existing.via_relay)
+        || probe_node
+            .lan_addrs
+            .iter()
+            .any(|a| kuku_remote::is_endpoint_on_local_lan(a, false));
+
     let active_sh_id = (existing.transport_kind == TransportPathKind::SelfHostedRelay).then(|| {
         let relays = state
             .self_hosted_relays
@@ -4664,14 +4854,21 @@ async fn try_silent_upgrade_connection_inner(
     .await;
     let Ok(direct_client) = direct_probe_res
     else {
-        record_silent_upgrade_failure(&state, clean_hid);
+        record_silent_upgrade_failure_with_locality(&state, clean_hid, same_lan_peer);
         maybe_rebind_udp_throttled(&state, clean_hid, &existing, did_nic_change);
         return Ok(None);
     };
 
-    if direct_client.host_id != clean_hid || is_direct_p2p_media_blackholed(clean_hid) {
+    if direct_client.host_id != clean_hid
+        || kuku_remote_backend::ops::ensure_not_circular_control_target(
+            &state,
+            &direct_client.host_id,
+        )
+        .is_err()
+        || is_direct_p2p_media_blackholed(clean_hid)
+    {
         direct_client.disconnect();
-        record_silent_upgrade_failure(&state, clean_hid);
+        record_silent_upgrade_failure_with_locality(&state, clean_hid, same_lan_peer);
         return Ok(None);
     }
 
@@ -4697,7 +4894,7 @@ async fn try_silent_upgrade_connection_inner(
             ),
         );
         direct_client.disconnect();
-        record_silent_upgrade_failure(&state, clean_hid);
+        record_silent_upgrade_failure_with_locality(&state, clean_hid, same_lan_peer);
         return Ok(None);
     }
 
@@ -4726,7 +4923,7 @@ async fn try_silent_upgrade_connection_inner(
             ),
         );
         direct_client.disconnect();
-        record_silent_upgrade_failure(&state, clean_hid);
+        record_silent_upgrade_failure_with_locality(&state, clean_hid, same_lan_peer);
         return Ok(None);
     }
 
@@ -4924,8 +5121,9 @@ async fn handoff_reconnect_host_inner(
         return Err("host_id is required".into());
     }
     if clean_hid == state.device_id {
-        return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+        return Err("self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into());
     }
+    kuku_remote_backend::ops::ensure_not_circular_control_target(&state, &clean_hid)?;
 
     let conn_lock = state.connect_lock_for(&clean_hid);
     let _conn_guard = conn_lock.lock().await;
@@ -5251,6 +5449,15 @@ async fn handoff_reconnect_host_inner(
             "handoff reconnect mismatch: expected '{clean_hid}', got '{}'",
             client.host_id
         ));
+    }
+    if let Err(err) =
+        kuku_remote_backend::ops::ensure_not_circular_control_target(&state, &client.host_id)
+    {
+        client.disconnect();
+        if let Some(ref mut p) = pin_opt {
+            kuku_remote::zeroize_string(p);
+        }
+        return Err(err);
     }
 
     let expected_pk = state
@@ -8133,6 +8340,10 @@ async fn ensure_remote_app_ready_inner(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
+    if launch.host.trim() == state.device_id {
+        return Err("self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
+    kuku_remote_backend::ops::ensure_not_circular_control_target(&state, &launch.host)?;
     let existing = get_client(&state, &launch.host).ok();
     let client = match existing {
         Some(c) if c.is_connected() => c,
@@ -8241,6 +8452,19 @@ async fn ensure_remote_app_ready_inner(
                 .await?
             };
 
+            if connected.host_id == state.device_id {
+                connected.disconnect();
+                return Err(
+                    "self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into(),
+                );
+            }
+            if let Err(err) = kuku_remote_backend::ops::ensure_not_circular_control_target(
+                &state,
+                &connected.host_id,
+            ) {
+                connected.disconnect();
+                return Err(err);
+            }
             state.record_authorized_session_lease(&connected, None, None, None, None);
             install_connected_client(&state, &app, &connected);
             connected
@@ -9920,6 +10144,433 @@ pub fn complete_stage_tab_drop(
         Ok(StageTabDropActionResult {
             action: "none".to_owned(),
             target_window_label: None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CrossWindowStagePointerResult {
+    pub handled: bool,
+    pub target_window_label: Option<String>,
+    pub target_id: Option<String>,
+}
+
+#[cfg(any(not(mobile), test))]
+#[derive(Debug, Clone)]
+pub(crate) struct StagePointerWindowCandidate {
+    pub label: String,
+    pub host_id: String,
+    pub target_id: String,
+    pub visible: bool,
+    pub minimized: bool,
+    pub fullscreen: bool,
+    pub monitor_key: String,
+    pub outer_x: f64,
+    pub outer_y: f64,
+    pub outer_w: f64,
+    pub outer_h: f64,
+    pub inner_x: f64,
+    pub inner_y: f64,
+    pub inner_w: f64,
+    pub inner_h: f64,
+    pub scale_factor: f64,
+    pub viewport_rect: Option<kuku_remote_backend::StageWindowViewportRect>,
+}
+
+#[cfg(any(not(mobile), test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CrossWindowStagePointerHit {
+    pub target_window_label: String,
+    pub target_id: String,
+    pub dst_px: i32,
+    pub dst_py: i32,
+}
+
+#[cfg(any(not(mobile), test))]
+pub(crate) fn is_single_monitor_target_id(target_id: &str) -> bool {
+    let tid = target_id.trim();
+    !tid.is_empty()
+        && !tid.eq_ignore_ascii_case("all")
+        && !tid.eq_ignore_ascii_case("desktop-all")
+}
+
+#[cfg(any(not(mobile), test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn map_global_physical_to_remote_u16(
+    cursor_x: f64,
+    cursor_y: f64,
+    inner_x: f64,
+    inner_y: f64,
+    inner_w: f64,
+    inner_h: f64,
+    scale_factor: f64,
+    viewport_rect: Option<&kuku_remote_backend::StageWindowViewportRect>,
+) -> (i32, i32) {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let (local_x_css, local_y_css, rect_w_css, rect_h_css, rot_deg) = match viewport_rect {
+        Some(vp)
+            if vp.left_css.is_finite()
+                && vp.top_css.is_finite()
+                && vp.width_css.is_finite()
+                && vp.height_css.is_finite()
+                && vp.width_css > 0.0
+                && vp.height_css > 0.0 =>
+        {
+            let client_x_css = (cursor_x - inner_x) / scale;
+            let client_y_css = (cursor_y - inner_y) / scale;
+            (
+                client_x_css - vp.left_css,
+                client_y_css - vp.top_css,
+                vp.width_css,
+                vp.height_css,
+                vp.css_rot_deg.rem_euclid(360),
+            )
+        }
+        _ => (
+            (cursor_x - inner_x) / scale,
+            (cursor_y - inner_y) / scale,
+            (inner_w / scale).max(1.0),
+            (inner_h / scale).max(1.0),
+            0,
+        ),
+    };
+    let nx = (local_x_css / rect_w_css.max(1.0)).clamp(0.0, 1.0);
+    let ny = (local_y_css / rect_h_css.max(1.0)).clamp(0.0, 1.0);
+    let (ux, uy) = match rot_deg {
+        0 => (nx, ny),
+        90 => (ny, 1.0 - nx),
+        180 => (1.0 - nx, 1.0 - ny),
+        270 => (1.0 - ny, nx),
+        _ => {
+            let rad = -(f64::from(rot_deg)).to_radians();
+            let (s, c) = rad.sin_cos();
+            let dx = nx - 0.5;
+            let dy = ny - 0.5;
+            (
+                (dx * c - dy * s + 0.5).clamp(0.0, 1.0),
+                (dx * s + dy * c + 0.5).clamp(0.0, 1.0),
+            )
+        }
+    };
+    let px = (ux.clamp(0.0, 1.0) * 65535.0)
+        .round()
+        .clamp(0.0, 65535.0) as i32;
+    let py = (uy.clamp(0.0, 1.0) * 65535.0)
+        .round()
+        .clamp(0.0, 65535.0) as i32;
+    (px, py)
+}
+
+#[cfg(any(not(mobile), test))]
+pub(crate) fn resolve_cross_window_stage_pointer_target(
+    monitor_count: usize,
+    host_id: &str,
+    src: &StagePointerWindowCandidate,
+    candidates: &[StagePointerWindowCandidate],
+    cursor_x: f64,
+    cursor_y: f64,
+) -> Option<CrossWindowStagePointerHit> {
+    let clean_host = host_id.trim();
+    if monitor_count < 2 || clean_host.is_empty() || !cursor_x.is_finite() || !cursor_y.is_finite()
+    {
+        return None;
+    }
+    if !src.visible
+        || src.minimized
+        || !src.fullscreen
+        || src.monitor_key.is_empty()
+        || src.host_id.trim() != clean_host
+        || !is_single_monitor_target_id(&src.target_id)
+    {
+        return None;
+    }
+    let src_tid = src.target_id.trim();
+    for dst in candidates {
+        if dst.label == src.label
+            || !dst.visible
+            || dst.minimized
+            || !dst.fullscreen
+            || dst.monitor_key.is_empty()
+            || dst.monitor_key == src.monitor_key
+            || dst.host_id.trim() != clean_host
+            || !is_single_monitor_target_id(&dst.target_id)
+            || dst.target_id.trim() == src_tid
+            || dst.outer_w <= 0.0
+            || dst.outer_h <= 0.0
+        {
+            continue;
+        }
+        if cursor_x >= dst.outer_x
+            && cursor_x < dst.outer_x + dst.outer_w
+            && cursor_y >= dst.outer_y
+            && cursor_y < dst.outer_y + dst.outer_h
+        {
+            let (dst_px, dst_py) = map_global_physical_to_remote_u16(
+                cursor_x,
+                cursor_y,
+                dst.inner_x,
+                dst.inner_y,
+                dst.inner_w,
+                dst.inner_h,
+                dst.scale_factor,
+                dst.viewport_rect.as_ref(),
+            );
+            return Some(CrossWindowStagePointerHit {
+                target_window_label: dst.label.clone(),
+                target_id: dst.target_id.trim().to_owned(),
+                dst_px,
+                dst_py,
+            });
+        }
+    }
+    None
+}
+
+#[cfg(not(mobile))]
+fn monitor_stable_key(mon: &tauri::Monitor) -> String {
+    let name = mon.name().map(String::as_str).unwrap_or("");
+    let pos = mon.position();
+    let size = mon.size();
+    format!("{name}@{},{}:{}x{}", pos.x, pos.y, size.width, size.height)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn set_stage_window_viewport_rect(
+    window: tauri::WebviewWindow,
+    left_css: f64,
+    top_css: f64,
+    width_css: f64,
+    height_css: f64,
+    css_rot_deg: i32,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    #[cfg(mobile)]
+    {
+        let _ = (
+            window,
+            left_css,
+            top_css,
+            width_css,
+            height_css,
+            css_rot_deg,
+            state,
+        );
+        Ok(())
+    }
+    #[cfg(not(mobile))]
+    {
+        if !left_css.is_finite()
+            || !top_css.is_finite()
+            || !width_css.is_finite()
+            || !height_css.is_finite()
+            || width_css <= 0.0
+            || height_css <= 0.0
+        {
+            if let Ok(mut map) = state.stage_window_viewports.write() {
+                map.remove(window.label());
+            }
+            return Ok(());
+        }
+        let rect = kuku_remote_backend::StageWindowViewportRect {
+            left_css,
+            top_css,
+            width_css,
+            height_css,
+            css_rot_deg: css_rot_deg.rem_euclid(360),
+        };
+        if let Ok(mut map) = state.stage_window_viewports.write() {
+            map.insert(window.label().to_owned(), rect);
+        }
+        Ok(())
+    }
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn route_cross_window_stage_pointer(
+    window: tauri::WebviewWindow,
+    host_id: String,
+    buttons: u8,
+    client_x: f64,
+    client_y: f64,
+    is_up: bool,
+    focus_on_up: bool,
+    state: State<'_, RemoteAppState>,
+    app: AppHandle,
+) -> Result<CrossWindowStagePointerResult, String> {
+    #[cfg(mobile)]
+    {
+        let _ = (
+            window,
+            host_id,
+            buttons,
+            client_x,
+            client_y,
+            is_up,
+            focus_on_up,
+            state,
+            app,
+        );
+        Ok(CrossWindowStagePointerResult {
+            handled: false,
+            target_window_label: None,
+            target_id: None,
+        })
+    }
+    #[cfg(not(mobile))]
+    {
+        let none_res = || CrossWindowStagePointerResult {
+            handled: false,
+            target_window_label: None,
+            target_id: None,
+        };
+        let clean_host = host_id.trim();
+        if clean_host.is_empty() {
+            return Ok(none_res());
+        }
+        let monitor_count = app.available_monitors().map(|m| m.len()).unwrap_or(0);
+        if monitor_count < 2 {
+            return Ok(none_res());
+        }
+        if !window.is_visible().unwrap_or(false)
+            || window.is_minimized().unwrap_or(false)
+            || !window.is_fullscreen().unwrap_or(false)
+        {
+            return Ok(none_res());
+        }
+        let src_label = window.label().to_owned();
+        let (src_tid_opt, dst_bindings) = {
+            let Ok(slots) = state.window_display_slots.lock() else {
+                return Ok(none_res());
+            };
+            let src_tid = slots
+                .get(&(src_label.clone(), clean_host.to_owned()))
+                .and_then(|b| b.bound_target.lock().ok().and_then(|g| g.clone()));
+            let peers: Vec<(String, String)> = slots
+                .iter()
+                .filter_map(|((lbl, hid), b)| {
+                    if lbl == &src_label || hid != clean_host {
+                        return None;
+                    }
+                    let tid = b.bound_target.lock().ok().and_then(|g| g.clone())?;
+                    Some((lbl.clone(), tid))
+                })
+                .collect();
+            (src_tid, peers)
+        };
+        let Some(src_tid) = src_tid_opt else {
+            return Ok(none_res());
+        };
+        if !is_single_monitor_target_id(&src_tid) || dst_bindings.is_empty() {
+            return Ok(none_res());
+        }
+        let Some(src_mon) = window.current_monitor().ok().flatten() else {
+            return Ok(none_res());
+        };
+        let src_cand = StagePointerWindowCandidate {
+            label: src_label.clone(),
+            host_id: clean_host.to_owned(),
+            target_id: src_tid,
+            visible: true,
+            minimized: false,
+            fullscreen: true,
+            monitor_key: monitor_stable_key(&src_mon),
+            outer_x: 0.0,
+            outer_y: 0.0,
+            outer_w: 0.0,
+            outer_h: 0.0,
+            inner_x: 0.0,
+            inner_y: 0.0,
+            inner_w: 0.0,
+            inner_h: 0.0,
+            scale_factor: window.scale_factor().unwrap_or(1.0).max(0.5),
+            viewport_rect: None,
+        };
+        let viewports = state
+            .stage_window_viewports
+            .read()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        let mut candidates = Vec::with_capacity(dst_bindings.len());
+        for (dst_lbl, dst_tid) in dst_bindings {
+            let Some(dst_win) = app.get_webview_window(&dst_lbl) else {
+                continue;
+            };
+            let visible = dst_win.is_visible().unwrap_or(false);
+            let minimized = dst_win.is_minimized().unwrap_or(false);
+            let fullscreen = dst_win.is_fullscreen().unwrap_or(false);
+            if !visible || minimized || !fullscreen {
+                continue;
+            }
+            let Some(dst_mon) = dst_win.current_monitor().ok().flatten() else {
+                continue;
+            };
+            let Ok(outer_pos) = dst_win.outer_position() else {
+                continue;
+            };
+            let Ok(outer_size) = dst_win.outer_size() else {
+                continue;
+            };
+            let Ok(inner_pos) = dst_win.inner_position() else {
+                continue;
+            };
+            let Ok(inner_size) = dst_win.inner_size() else {
+                continue;
+            };
+            candidates.push(StagePointerWindowCandidate {
+                label: dst_lbl.clone(),
+                host_id: clean_host.to_owned(),
+                target_id: dst_tid,
+                visible,
+                minimized,
+                fullscreen,
+                monitor_key: monitor_stable_key(&dst_mon),
+                outer_x: f64::from(outer_pos.x),
+                outer_y: f64::from(outer_pos.y),
+                outer_w: f64::from(outer_size.width),
+                outer_h: f64::from(outer_size.height),
+                inner_x: f64::from(inner_pos.x),
+                inner_y: f64::from(inner_pos.y),
+                inner_w: f64::from(inner_size.width),
+                inner_h: f64::from(inner_size.height),
+                scale_factor: dst_win.scale_factor().unwrap_or(1.0).max(0.5),
+                viewport_rect: viewports.get(&dst_lbl).cloned(),
+            });
+        }
+        if candidates.is_empty() {
+            return Ok(none_res());
+        }
+        let (cursor_x, cursor_y) =
+            crate::resolve_global_cursor_physical_pos(&window, client_x, client_y)?;
+        let Some(hit) = resolve_cross_window_stage_pointer_target(
+            monitor_count,
+            clean_host,
+            &src_cand,
+            &candidates,
+            cursor_x,
+            cursor_y,
+        ) else {
+            return Ok(none_res());
+        };
+        let client = get_client(&state, clean_host)?;
+        client.ensure_input_target_bound(Some(&hit.target_id));
+        client.send_pointer_mouse(false, buttons, hit.dst_px, hit.dst_py)?;
+        if is_up
+            && buttons == 0
+            && focus_on_up
+            && let Some(dst_win) = app.get_webview_window(&hit.target_window_label)
+        {
+            let _ = dst_win.set_focus();
+        }
+        Ok(CrossWindowStagePointerResult {
+            handled: true,
+            target_window_label: Some(hit.target_window_label),
+            target_id: Some(hit.target_id),
         })
     }
 }
@@ -12321,7 +12972,10 @@ pub async fn trigger_custom_power_webhook(
             validate_custom_power_webhook_input(&url, &method, &headers_vec, body.as_deref())?;
         let timeout = std::time::Duration::from_millis(timeout_ms.unwrap_or(10_000).clamp(2_000, 15_000));
         let proxy_mode = kuku_remote::system_proxy::current_user_proxy_settings().mode;
+        let tls_cfg = kuku_remote::rustls_http_client_config()
+            .map_err(|e| format!("webhook_tls_init_failed: {e}"))?;
         let mut client_builder = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls_cfg)
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::limited(3));
         if proxy_mode == kuku_remote::system_proxy::NetworkProxyMode::Direct {
@@ -12343,7 +12997,7 @@ pub async fn trigger_custom_power_webhook(
         let resp = req_builder
             .send()
             .await
-            .map_err(|e| format!("webhook_request_failed: {e}"))?;
+            .map_err(|e| format!("webhook_request_failed: {}", e.without_url()))?;
         let status = resp.status();
         let raw_bytes = resp.bytes().await.unwrap_or_default();
         let capped = &raw_bytes[..raw_bytes.len().min(512)];
@@ -14238,6 +14892,26 @@ mod ipc_stack_budget_tests {
             silent_upgrade_probe_backoff_duration(99),
             std::time::Duration::from_secs(300)
         );
+        assert_eq!(
+            silent_upgrade_probe_backoff_duration_for_locality(1, true),
+            std::time::Duration::from_secs(25)
+        );
+        assert_eq!(
+            silent_upgrade_probe_backoff_duration_for_locality(2, true),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            silent_upgrade_probe_backoff_duration_for_locality(3, true),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            silent_upgrade_probe_backoff_duration_for_locality(99, true),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            silent_upgrade_probe_backoff_duration_for_locality(99, false),
+            std::time::Duration::from_secs(300)
+        );
 
         assert_eq!(
             udp_rebind_backoff_duration(1),
@@ -14468,6 +15142,7 @@ mod tests {
             standalone_windows: Mutex::new(HashMap::new()),
             active_window_streams: Mutex::new(HashMap::new()),
             window_display_slots: Mutex::new(HashMap::new()),
+            stage_window_viewports: RwLock::new(HashMap::new()),
             created_virtual_displays: Mutex::new(HashMap::new()),
             device_route_overrides: RwLock::new(HashMap::new()),
             last_net_reset_nic_hash: std::sync::atomic::AtomicU64::new(0),
@@ -15544,4 +16219,325 @@ pub fn sync_plugin_revocations_json(
 #[tauri::command]
 pub fn detect_legacy_disk_plugin_migrations(state: State<'_, RemoteAppState>) -> Vec<String> {
     kuku_remote_backend::plugin_host::detect_legacy_disk_migrations(&state.data_dir)
+}
+
+#[cfg(test)]
+mod cross_window_stage_pointer_tests {
+    use super::*;
+
+    fn mk_cand(
+        label: &str,
+        host_id: &str,
+        target_id: &str,
+        monitor_key: &str,
+        outer: (f64, f64, f64, f64),
+        scale: f64,
+        vp: Option<kuku_remote_backend::StageWindowViewportRect>,
+    ) -> StagePointerWindowCandidate {
+        StagePointerWindowCandidate {
+            label: label.to_owned(),
+            host_id: host_id.to_owned(),
+            target_id: target_id.to_owned(),
+            visible: true,
+            minimized: false,
+            fullscreen: true,
+            monitor_key: monitor_key.to_owned(),
+            outer_x: outer.0,
+            outer_y: outer.1,
+            outer_w: outer.2,
+            outer_h: outer.3,
+            inner_x: outer.0,
+            inner_y: outer.1,
+            inner_w: outer.2,
+            inner_h: outer.3,
+            scale_factor: scale,
+            viewport_rect: vp,
+        }
+    }
+
+    #[test]
+    fn rejects_single_monitor_non_fullscreen_different_host_same_monitor_and_all() {
+        let src = mk_cand(
+            "main",
+            "host-a",
+            "display-0",
+            "MON1@0,0:1920x1080",
+            (0.0, 0.0, 1920.0, 1080.0),
+            1.0,
+            None,
+        );
+        let dst = mk_cand(
+            "stage-2",
+            "host-a",
+            "display-1",
+            "MON2@1920,0:2560x1440",
+            (1920.0, 0.0, 2560.0, 1440.0),
+            1.25,
+            None,
+        );
+
+        // Single monitor rejected.
+        assert!(
+            resolve_cross_window_stage_pointer_target(
+                1,
+                "host-a",
+                &src,
+                std::slice::from_ref(&dst),
+                2100.0,
+                300.0,
+            )
+            .is_none()
+        );
+
+        // Non-fullscreen source rejected.
+        let mut src_win = src.clone();
+        src_win.fullscreen = false;
+        assert!(
+            resolve_cross_window_stage_pointer_target(
+                2,
+                "host-a",
+                &src_win,
+                std::slice::from_ref(&dst),
+                2100.0,
+                300.0,
+            )
+            .is_none()
+        );
+
+        // Non-fullscreen destination rejected.
+        let mut dst_win = dst.clone();
+        dst_win.fullscreen = false;
+        assert!(
+            resolve_cross_window_stage_pointer_target(
+                2,
+                "host-a",
+                &src,
+                &[dst_win],
+                2100.0,
+                300.0,
+            )
+            .is_none()
+        );
+
+        // Different host rejected.
+        let mut dst_other_host = dst.clone();
+        dst_other_host.host_id = "host-b".to_owned();
+        assert!(
+            resolve_cross_window_stage_pointer_target(
+                2,
+                "host-a",
+                &src,
+                &[dst_other_host],
+                2100.0,
+                300.0,
+            )
+            .is_none()
+        );
+
+        // Same local monitor rejected.
+        let mut dst_same_mon = dst.clone();
+        dst_same_mon.monitor_key = src.monitor_key.clone();
+        assert!(
+            resolve_cross_window_stage_pointer_target(
+                2,
+                "host-a",
+                &src,
+                &[dst_same_mon],
+                2100.0,
+                300.0,
+            )
+            .is_none()
+        );
+
+        // `all` and `desktop-all` rejected (source and destination).
+        for multi_tid in ["all", "desktop-all", "DESKTOP-ALL"] {
+            let mut src_all = src.clone();
+            src_all.target_id = multi_tid.to_owned();
+            assert!(
+                resolve_cross_window_stage_pointer_target(
+                    2,
+                    "host-a",
+                    &src_all,
+                    std::slice::from_ref(&dst),
+                    2100.0,
+                    300.0,
+                )
+                .is_none()
+            );
+            let mut dst_all = dst.clone();
+            dst_all.target_id = multi_tid.to_owned();
+            assert!(
+                resolve_cross_window_stage_pointer_target(2, "host-a", &src, &[dst_all], 2100.0, 300.0)
+                    .is_none()
+            );
+        }
+
+        // Same target_id rejected.
+        let mut dst_same_tid = dst.clone();
+        dst_same_tid.target_id = src.target_id.clone();
+        assert!(
+            resolve_cross_window_stage_pointer_target(
+                2,
+                "host-a",
+                &src,
+                &[dst_same_tid],
+                2100.0,
+                300.0,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn maps_mixed_dpi_letterboxed_and_rotated_viewport_coords() {
+        let src = mk_cand(
+            "main",
+            "host-a",
+            "display-0",
+            "MON1@0,0:1920x1080",
+            (0.0, 0.0, 1920.0, 1080.0),
+            1.0,
+            None,
+        );
+        // Monitor 2 is 2560x1440 at x=1920, scale 1.25 (logical 2048x1152),
+        // with a letterboxed video rect at CSS (100, 50, 1000, 500).
+        let vp = kuku_remote_backend::StageWindowViewportRect {
+            left_css: 100.0,
+            top_css: 50.0,
+            width_css: 1000.0,
+            height_css: 500.0,
+            css_rot_deg: 0,
+        };
+        let dst = mk_cand(
+            "stage-2",
+            "host-a",
+            "display-1",
+            "MON2@1920,0:2560x1440",
+            (1920.0, 0.0, 2560.0, 1440.0),
+            1.25,
+            Some(vp),
+        );
+
+        // CSS (600, 300) inside dst -> physical offset (750, 375) -> global (2670, 375).
+        // Inside letterboxed rect (100..1100, 50..550), that is exact center (0.5, 0.5).
+        let hit = resolve_cross_window_stage_pointer_target(
+            2,
+            "host-a",
+            &src,
+            std::slice::from_ref(&dst),
+            2670.0,
+            375.0,
+        )
+        .expect("should hit monitor 2");
+        assert_eq!(hit.target_window_label, "stage-2");
+        assert_eq!(hit.target_id, "display-1");
+        assert_eq!(hit.dst_px, 32768);
+        assert_eq!(hit.dst_py, 32768);
+
+        // Outside letterbox on the left clamps to 0.
+        let clamped_left = resolve_cross_window_stage_pointer_target(
+            2,
+            "host-a",
+            &src,
+            std::slice::from_ref(&dst),
+            1920.0 + 20.0 * 1.25,
+            50.0 * 1.25,
+        )
+        .expect("should clamp inside dst");
+        assert_eq!(clamped_left.dst_px, 0);
+        assert_eq!(clamped_left.dst_py, 0);
+
+        // CSS rotate(90deg): visual (nx=0.75, ny=0.25) -> unrotated (u=ny=0.25, v=1-nx=0.25).
+        let vp90 = kuku_remote_backend::StageWindowViewportRect {
+            css_rot_deg: 90,
+            ..vp
+        };
+        let (px90, py90) = map_global_physical_to_remote_u16(
+            1920.0 + (100.0 + 750.0) * 1.25,
+            (50.0 + 125.0) * 1.25,
+            1920.0,
+            0.0,
+            2560.0,
+            1440.0,
+            1.25,
+            Some(&vp90),
+        );
+        assert_eq!(px90, (0.25_f64 * 65535.0).round() as i32);
+        assert_eq!(py90, (0.25_f64 * 65535.0).round() as i32);
+
+        // CSS rotate(180deg): visual (0.25, 0.25) -> unrotated (0.75, 0.75).
+        let vp180 = kuku_remote_backend::StageWindowViewportRect {
+            css_rot_deg: 180,
+            ..vp
+        };
+        let (px180, py180) = map_global_physical_to_remote_u16(
+            1920.0 + (100.0 + 250.0) * 1.25,
+            (50.0 + 125.0) * 1.25,
+            1920.0,
+            0.0,
+            2560.0,
+            1440.0,
+            1.25,
+            Some(&vp180),
+        );
+        assert_eq!(px180, (0.75_f64 * 65535.0).round() as i32);
+        assert_eq!(py180, (0.75_f64 * 65535.0).round() as i32);
+
+        // CSS rotate(270deg): visual (0.25, 0.75) -> unrotated (u=1-ny=0.25, v=nx=0.25).
+        let vp270 = kuku_remote_backend::StageWindowViewportRect {
+            css_rot_deg: 270,
+            ..vp
+        };
+        let (px270, py270) = map_global_physical_to_remote_u16(
+            1920.0 + (100.0 + 250.0) * 1.25,
+            (50.0 + 375.0) * 1.25,
+            1920.0,
+            0.0,
+            2560.0,
+            1440.0,
+            1.25,
+            Some(&vp270),
+        );
+        assert_eq!(px270, (0.25_f64 * 65535.0).round() as i32);
+        assert_eq!(py270, (0.25_f64 * 65535.0).round() as i32);
+    }
+
+    #[test]
+    fn finalize_direct_dial_order_omits_stale_wan_when_lan_preprobe_passed() {
+        let out = finalize_direct_dial_order(
+            vec!["192.168.1.10:17582".to_owned()],
+            vec![
+                "192.168.1.10:17582".to_owned(),
+                "192.168.1.11:17582".to_owned(),
+            ],
+            vec!["203.0.113.99:17582".to_owned()],
+            true,
+            true,
+            false,
+        );
+        assert_eq!(
+            out,
+            vec![
+                "192.168.1.10:17582".to_owned(),
+                "192.168.1.11:17582".to_owned(),
+            ]
+        );
+
+        // Non-auto_fast_fallback keeps tier2_other behind tier1_lan.
+        let out_manual = finalize_direct_dial_order(
+            vec!["192.168.1.10:17582".to_owned()],
+            vec!["192.168.1.10:17582".to_owned()],
+            vec!["203.0.113.99:17582".to_owned()],
+            false,
+            true,
+            false,
+        );
+        assert_eq!(
+            out_manual,
+            vec![
+                "192.168.1.10:17582".to_owned(),
+                "203.0.113.99:17582".to_owned(),
+            ]
+        );
+    }
 }

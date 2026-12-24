@@ -403,7 +403,10 @@ interface SettingsCenterViewProps {
   onUnlockPowerWebhookCloudSync?: (passphrase: string) => Promise<boolean>;
   onShowToast?: (msg: string) => void;
   onOpenAddModal: () => void;
-  onOpenAboutFeedback?: (tab: "about" | "feedback" | "history") => void;
+  onOpenAboutFeedback?: (
+    tab: "about" | "feedback" | "history",
+    options?: { focusChangelog?: boolean }
+  ) => void;
   settingsBackHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
   settingsResetRootRef?: React.MutableRefObject<(() => void) | null>;
   localAvatar?: string;
@@ -4597,8 +4600,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         type="button"
                         variant="outline"
                         size="sm"
-                        disabled={changelogsLoading}
-                        onClick={() => void refreshChangelogs(true)}
+                        onClick={() => onOpenAboutFeedback?.("about", { focusChangelog: true })}
                       >
                         {t("app.aboutChangelogHeading")}
                       </Button>

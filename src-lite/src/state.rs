@@ -254,6 +254,7 @@ pub fn is_switchable_lite_connect_error(err: &str) -> bool {
         "totp",
         "kicked_by_host_user",
         "self_connection_forbidden",
+        "circular_control_forbidden",
         "agent_shield_paused",
         "manual_approval",
         "manual_rejected",
@@ -360,6 +361,10 @@ pub enum LiteMsg {
         fallback_reason: Option<kuku_proto::HybridGfxFallbackReason>,
     },
     RemoteClipboardPulled(Result<String, String>),
+    Toast {
+        message: String,
+        is_error: bool,
+    },
     RemoteDisplayModes {
         host_id: String,
         target_id: String,

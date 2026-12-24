@@ -134,11 +134,13 @@ import {
   projectStagePointToRemoteNorm,
   panViewportToRevealPoint,
   pinchZoomAround,
+  resolveDesktopMouseButtonMask,
   saveDesktopTouchMode,
   settleTouchViewport,
   type DesktopTouchMode,
   type ViewportTransform,
 } from "./utils/kukuDesktopInput";
+import { loadWebAuthSession } from "./web-runtime/webLocalStorage";
 import {
   TOUCH_KEYMAP_SYNC_EVENT,
   loadTouchKeymapStore,
@@ -148,8 +150,6 @@ import {
 // Pre-warm WebCodecs H.264 hardware capability check at module boot so entering a session subscribes in 0ms.
 void probeWebCodecsH264();
 import {
-  AppsLauncherIcon,
-  FolderTransferIcon,
   KuKuBotLogo,
   MonitorIcon,
   MoonIcon,
@@ -213,9 +213,11 @@ import type {
   PortMappingPrefillRequest,
 } from "./components/PortMappingPanel";
 import { PluginSlotErrorBoundary } from "./plugins/PluginSlotHost";
+import { PluginActionSlot } from "./plugins/PluginActionSlot";
 import {
   hydratePluginRegistryFromNativeHost,
   pluginRegistry,
+  resolveActiveSectionForPlugins,
   usePluginEnabled,
   type NativePluginHostSnapshotLike,
 } from "./plugins/pluginRegistry";
@@ -1254,6 +1256,7 @@ export default function App() {
   const [aboutModalOpen, setAboutModalOpen] = useState(false);
   const [aboutInitialTab, setAboutInitialTab] = useState<"about" | "feedback" | "history">("about");
   const [aboutInitialCategory, setAboutInitialCategory] = useState<string | undefined>(undefined);
+  const [aboutFocusChangelog, setAboutFocusChangelog] = useState(false);
   const [addDeviceInitialTab, setAddDeviceInitialTab] = useState<AddDeviceTab>("peer_id");
   const [agentPinDraft, setAgentPinDraft] = useState("");
   const apkFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1268,6 +1271,7 @@ export default function App() {
   const fileToolsPluginEnabled = usePluginEnabled("kuku.file-tools");
   const folderMappingPluginEnabled = usePluginEnabled("kuku.folder-mapping");
   const appLauncherPluginEnabled = usePluginEnabled("kuku.app-launcher");
+  const screenWallPluginEnabled = usePluginEnabled("kuku.screen-wall");
   const emulatorSupportEnabled = useEmulatorSupportEnabled();
   const [settingsMenuRequest, setSettingsMenuRequest] = useState<{
     // No explicit target means General on desktop, the Profile hub on mobile.
@@ -1292,10 +1296,15 @@ export default function App() {
   const [assistCodeInput, setAssistCodeInput] = useState("");
   const [deviceFilter, setDeviceFilter] = useState<DeviceFilterKind>("all");
   useEffect(() => {
-    if (activeSection === "apps" && !appLauncherPluginEnabled) {
-      setActiveSection("devices");
+    const safeSection = resolveActiveSectionForPlugins(activeSection, {
+      fileTools: fileToolsPluginEnabled,
+      appLauncher: appLauncherPluginEnabled,
+      screenWall: screenWallPluginEnabled,
+    });
+    if (safeSection !== activeSection) {
+      setActiveSection(safeSection);
     }
-  }, [activeSection, appLauncherPluginEnabled]);
+  }, [activeSection, appLauncherPluginEnabled, fileToolsPluginEnabled, screenWallPluginEnabled]);
   useEffect(() => {
     if (deviceFilter === "vm" && !emulatorSupportEnabled) {
       setDeviceFilter("all");
@@ -1479,6 +1488,20 @@ export default function App() {
   const pendingMouseHoverRef = useRef<{ hostId: string; buttons: number; px: number; py: number } | null>(null);
   const mouseHoverRafRef = useRef<number>(0);
   const lastMouseMoveSentAtRef = useRef<number>(0);
+  const crossWindowDragActiveRef = useRef<boolean>(false);
+  const crossWindowDragGenRef = useRef<number>(0);
+  const crossWindowDragInFlightRef = useRef<boolean>(false);
+  const crossWindowPendingMoveRef = useRef<{
+    hostId: string;
+    buttons: number;
+    clientX: number;
+    clientY: number;
+    px: number;
+    py: number;
+    gen: number;
+  } | null>(null);
+  const crossWindowInFlightPromiseRef = useRef<Promise<unknown> | null>(null);
+  const lastSyncedStageViewportKeyRef = useRef<string>("");
   const frameWsCursorLiveRef = useRef<boolean>(false);
   const [desktopTouchMode, setDesktopTouchMode] = useState<DesktopTouchMode>(() =>
     loadDesktopTouchMode("touch")
@@ -5004,11 +5027,13 @@ export default function App() {
               });
           }
         } else if (dest === "transfer") {
-          setActiveSection("transfer");
+          if (fileToolsPluginEnabled) {
+            setActiveSection("transfer");
+          }
         }
       }
     },
-    [refreshHosts, showToast, t]
+    [fileToolsPluginEnabled, refreshHosts, showToast, t]
   );
 
   const clearStageRevealTimer = useCallback(() => {
@@ -10382,7 +10407,28 @@ export default function App() {
     };
 
     const onBlur = () => {
+      if (crossWindowDragActiveRef.current) {
+        return;
+      }
       releaseAllHeldKeys();
+      if (heldMouseButtonsRef.current !== 0 || nativeMouseButtonsRef.current !== 0) {
+        heldMouseButtonsRef.current = 0;
+        nativeMouseButtonsRef.current = 0;
+        const hostNow = activeHostObjRef.current;
+        if (hostNow && hostNow.connected) {
+          const useRelative = relativeMouseLockedRef.current;
+          const pos = lastDesktopPosRef.current;
+          void remoteApi
+            .sendRemotePointer(
+              hostNow.host_id,
+              useRelative,
+              0,
+              useRelative ? 0 : pos.x,
+              useRelative ? 0 : pos.y
+            )
+            .catch(() => {});
+        }
+      }
       if (relativeMouseLockedRef.current || nativePointerLockActiveRef.current) {
         if (desktopCursorModeRef.current === "smart") {
           pauseSmartAutoLockWithCooldown();
@@ -11031,6 +11077,67 @@ export default function App() {
     showStageHudToast,
   ]);
 
+  // Native mouse button bridge (e.g. Android TV mouse KEYCODE_BACK -> right-click press/release).
+  const nativeMouseButtonsRef = useRef<number>(0);
+  useEffect(() => {
+    const winAny = window as unknown as {
+      __kukuIsAndroidTv?: boolean;
+      __kukuOnNativeMouseButton?: (button: number, pressed: boolean) => void;
+    };
+    winAny.__kukuOnNativeMouseButton = (button, pressed) => {
+      const hostNow = activeHostObjRef.current;
+      const targetNow = activeTargetObjRef.current;
+      const isAndroidTv = Boolean(winAny.__kukuIsAndroidTv);
+      const bit =
+        button === 2
+          ? 0x02
+          : button === 1
+            ? 0x04
+            : button === 0
+              ? 0x01
+              : button === 3
+                ? isAndroidTv
+                  ? 0x02
+                  : 0x08
+                : button === 4
+                  ? 0x10
+                  : 0;
+      if (bit === 0) return;
+      if (!hostNow || !targetNow || !hostNow.connected) {
+        if (!pressed) {
+          nativeMouseButtonsRef.current &= ~bit;
+          heldMouseButtonsRef.current &= ~bit;
+        }
+        return;
+      }
+      if (pressed && viewOnlyModeRef.current) return;
+      nativeMouseButtonsRef.current = pressed
+        ? (nativeMouseButtonsRef.current | bit) & 0x1f
+        : (nativeMouseButtonsRef.current & ~bit) & 0x1f;
+      const nextMask = pressed
+        ? ((heldMouseButtonsRef.current | bit) | nativeMouseButtonsRef.current) & 0x1f
+        : ((heldMouseButtonsRef.current & ~bit) | nativeMouseButtonsRef.current) & 0x1f;
+      heldMouseButtonsRef.current = nextMask;
+      if (pressed && (bit & 0x02) !== 0) {
+        void preSyncLocalClipboardForContextMenu(hostNow, targetNow);
+      }
+      const useRelative = relativeMouseLockedRef.current;
+      const pos = lastDesktopPosRef.current;
+      void remoteApi
+        .sendRemotePointer(
+          hostNow.host_id,
+          useRelative,
+          nextMask,
+          useRelative ? 0 : pos.x,
+          useRelative ? 0 : pos.y
+        )
+        .catch(() => {});
+    };
+    return () => {
+      delete winAny.__kukuOnNativeMouseButton;
+    };
+  }, [preSyncLocalClipboardForContextMenu]);
+
   // Mount-only native system-key (`WH_KEYBOARD_LL` / macOS event tap) & trackpad gesture event subscriptions.
   // Keeping these listeners bound for the lifetime of `<App />` prevents any async unsubscribed gap across
   // stage re-renders while native low-level keyboard capture is active.
@@ -11143,6 +11250,7 @@ export default function App() {
   // - Uses `flavorInfo.os_platform` before `isMobileClient()` so narrow (<760px) desktop windows keep `WH_KEYBOARD_LL`.
   useEffect(() => {
     const winAny = window as unknown as {
+      __kukuRemoteSessionActive?: boolean;
       __KUKU_ANDROID_UI__?: { setRemoteStageCaptureActive?: (active: boolean) => void };
     };
     const stageVisible =
@@ -11169,6 +11277,9 @@ export default function App() {
           : null;
       const effectiveCapture =
         shouldCaptureNativeHwKeys && !windowBlurredForGrabRef.current && !document.hidden;
+      winAny.__kukuRemoteSessionActive = Boolean(
+        activeHostId && activeTargetId && stageVisible && !document.hidden
+      );
       winAny.__KUKU_ANDROID_UI__?.setRemoteStageCaptureActive?.(
         effectiveCapture && !isLocalEditableElement(activeEl)
       );
@@ -11380,8 +11491,10 @@ export default function App() {
       lastSentSystemKeyGrabRef.current = null;
       lastSentTrackpadGrabRef.current = null;
       const winAny = window as unknown as {
+        __kukuRemoteSessionActive?: boolean;
         __KUKU_ANDROID_UI__?: { setRemoteStageCaptureActive?: (active: boolean) => void };
       };
+      winAny.__kukuRemoteSessionActive = false;
       winAny.__KUKU_ANDROID_UI__?.setRemoteStageCaptureActive?.(false);
       void remoteApi.setNativeSystemKeyCapture(false, undefined, false);
       void remoteApi.setNativeTrackpadCapture(false);
@@ -13991,6 +14104,125 @@ export default function App() {
     activeTargetId,
   ]);
 
+  // Keep native Rust cross-window drag router synced with the rendered video rect (debounced, zero per-frame IPC).
+  useEffect(() => {
+    if (isMobileClient() || activeSection !== "stage" || !activeIsDesktop) {
+      if (lastSyncedStageViewportKeyRef.current !== "") {
+        lastSyncedStageViewportKeyRef.current = "";
+        void remoteApi.setStageWindowViewportRect({
+          leftCss: 0,
+          topCss: 0,
+          widthCss: 0,
+          heightCss: 0,
+          cssRotDeg: 0,
+        });
+      }
+      return;
+    }
+    let disposed = false;
+    let syncTimer = 0;
+
+    const pushViewportRect = () => {
+      if (disposed) return;
+      const metrics = stageMetricsRef.current;
+      const wrapEl = stageWrapRef.current;
+      const canvasEl = canvasRef.current;
+      const rotDeg = cssRotated90Ref.current;
+      let leftCss = 0;
+      let topCss = 0;
+      let widthCss = 0;
+      let heightCss = 0;
+
+      if (metrics && wrapEl) {
+        const wrapRect = wrapEl.getBoundingClientRect();
+        if (rotDeg === 90) {
+          leftCss = wrapRect.right - metrics.renderedTop - metrics.renderedCssHeight;
+          topCss = wrapRect.top + metrics.renderedLeft;
+          widthCss = metrics.renderedCssHeight;
+          heightCss = metrics.renderedCssWidth;
+        } else if (rotDeg === -90) {
+          leftCss = wrapRect.left + metrics.renderedTop;
+          topCss = wrapRect.bottom - metrics.renderedLeft - metrics.renderedCssWidth;
+          widthCss = metrics.renderedCssHeight;
+          heightCss = metrics.renderedCssWidth;
+        } else if (rotDeg === 180) {
+          leftCss = wrapRect.right - metrics.renderedLeft - metrics.renderedCssWidth;
+          topCss = wrapRect.bottom - metrics.renderedTop - metrics.renderedCssHeight;
+          widthCss = metrics.renderedCssWidth;
+          heightCss = metrics.renderedCssHeight;
+        } else {
+          leftCss = wrapRect.left + metrics.renderedLeft;
+          topCss = wrapRect.top + metrics.renderedTop;
+          widthCss = metrics.renderedCssWidth;
+          heightCss = metrics.renderedCssHeight;
+        }
+      } else if (canvasEl) {
+        const r = canvasEl.getBoundingClientRect();
+        leftCss = r.left;
+        topCss = r.top;
+        widthCss = r.width;
+        heightCss = r.height;
+      }
+
+      if (widthCss <= 0 || heightCss <= 0) return;
+      const roundHalf = (v: number) => Math.round(v * 2) / 2;
+      const l = roundHalf(leftCss);
+      const tp = roundHalf(topCss);
+      const w = roundHalf(widthCss);
+      const h = roundHalf(heightCss);
+      const key = `${l}|${tp}|${w}|${h}|${rotDeg}`;
+      if (key === lastSyncedStageViewportKeyRef.current) return;
+      lastSyncedStageViewportKeyRef.current = key;
+      void remoteApi
+        .setStageWindowViewportRect({
+          leftCss: l,
+          topCss: tp,
+          widthCss: w,
+          heightCss: h,
+          cssRotDeg: rotDeg,
+        })
+        .catch(() => {});
+    };
+
+    const scheduleSync = () => {
+      if (syncTimer) window.clearTimeout(syncTimer);
+      syncTimer = window.setTimeout(() => {
+        syncTimer = 0;
+        pushViewportRect();
+      }, 60);
+    };
+
+    scheduleSync();
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(scheduleSync);
+      if (stageWrapRef.current) ro.observe(stageWrapRef.current);
+      if (canvasRef.current) ro.observe(canvasRef.current);
+    }
+    window.addEventListener("resize", scheduleSync, { passive: true });
+    window.addEventListener("kuku-window-fullscreen-changed", scheduleSync);
+    document.addEventListener("fullscreenchange", scheduleSync);
+    return () => {
+      disposed = true;
+      if (syncTimer) window.clearTimeout(syncTimer);
+      ro?.disconnect();
+      window.removeEventListener("resize", scheduleSync);
+      window.removeEventListener("kuku-window-fullscreen-changed", scheduleSync);
+      document.removeEventListener("fullscreenchange", scheduleSync);
+    };
+  }, [
+    activeSection,
+    activeHostId,
+    activeTargetId,
+    activeIsDesktop,
+    cssRotated90,
+    miniPipOpen,
+    stageViewportState.scaleMode,
+    stageViewportState.customPhysicalScale,
+    stageViewportState.panOffset.x,
+    stageViewportState.panOffset.y,
+  ]);
+
   const scheduleCursorAutoHide = useCallback(() => {
     if (cursorHideTimerRef.current) {
       window.clearTimeout(cursorHideTimerRef.current);
@@ -14204,6 +14436,7 @@ export default function App() {
         const winPtrFlags = window as unknown as {
           __kukuExternalTrackpadTouchActive?: boolean;
           __kukuExternalTrackpadButtons?: number;
+          __kukuIsAndroidTv?: boolean;
         };
         let isExternalTrackpadTouchClick = false;
         if (e.pointerType === "touch") {
@@ -14594,14 +14827,19 @@ export default function App() {
         if (virtualCursorRef.current.visible) {
           updateVirtualCursor(virtualCursorRef.current.x, virtualCursorRef.current.y, false, false);
         }
+        const isAndroidTv = Boolean(winPtrFlags.__kukuIsAndroidTv);
+        const externalTrackpadButtons = winPtrFlags.__kukuExternalTrackpadButtons ?? 0;
         const mouseButtonMask = (ev: React.PointerEvent<HTMLElement>, isDown: boolean) => {
-          const nativeBtns = (winPtrFlags.__kukuExternalTrackpadButtons ?? 0) & 0x1f;
-          if (nativeBtns !== 0 && isDown) return nativeBtns;
-          const live = ev.buttons & 0x1f;
-          if (live !== 0 || !isDown) return live;
+          const resolved = resolveDesktopMouseButtonMask(
+            ev.pointerType,
+            ev.buttons,
+            isDown ? externalTrackpadButtons : 0,
+            isAndroidTv
+          );
+          if (resolved !== 0 || !isDown) return resolved;
           if (ev.button === 2 || rightClickModeHeldRef.current) return 0x02;
           if (ev.button === 1) return 0x04;
-          if (ev.button === 3) return 0x08;
+          if (ev.button === 3) return isAndroidTv ? 0x02 : 0x08;
           if (ev.button === 4) return 0x10;
           return 0x01;
         };
@@ -14616,7 +14854,10 @@ export default function App() {
           }
           const prevButtons = heldMouseButtonsRef.current;
           const buttons = mouseButtonMask(e, phase === "down");
-          heldMouseButtonsRef.current = phase === "up" ? e.buttons & 0x1f : buttons;
+          heldMouseButtonsRef.current =
+            (phase === "up"
+              ? resolveDesktopMouseButtonMask(e.pointerType, e.buttons, 0, isAndroidTv)
+              : buttons) | nativeMouseButtonsRef.current;
           if (phase === "down" && (buttons & 0x02) !== 0) {
             void preSyncLocalClipboardForContextMenu(activeHost, activeTarget);
           }
@@ -14777,7 +15018,10 @@ export default function App() {
             active: insideViewport,
             localViewX: lvX,
             localViewY: lvY,
-            buttons: phase === "up" ? e.buttons & 0x1f : mouseButtonMask(e, phase === "down"),
+            buttons:
+              phase === "up"
+                ? resolveDesktopMouseButtonMask(e.pointerType, e.buttons, 0, isAndroidTv)
+                : mouseButtonMask(e, phase === "down"),
           };
           if (insideViewport) {
             wakeEdgePanRef.current?.();
@@ -14841,6 +15085,9 @@ export default function App() {
         };
 
         if (phase === "down") {
+          crossWindowDragGenRef.current += 1;
+          crossWindowDragActiveRef.current = false;
+          crossWindowPendingMoveRef.current = null;
           capturePointerSafe(e.currentTarget, e.pointerId);
           const buttons = mouseButtonMask(e, true);
           settlePendingMouseMove(buttons, true);
@@ -14866,14 +15113,127 @@ export default function App() {
         } else if (phase === "move") {
           const buttons = isExternalTrackpadTouchClick
             ? heldMouseButtonsRef.current || 0x01
-            : e.buttons & 0x1f;
+            : resolveDesktopMouseButtonMask(
+                e.pointerType,
+                e.buttons,
+                externalTrackpadButtons,
+                isAndroidTv
+              );
           if ((buttons & 0x01) === 0) {
             remoteDragProbeRef.current.active = false;
             if (activeRemoteFileDragRef.current) {
               remoteDragDockRectCacheRef.current = { at: 0, el: null, rect: null };
               setActiveRemoteFileDrag(null);
             }
+          }
+          if (buttons === 0) {
+            crossWindowDragGenRef.current += 1;
+            crossWindowDragActiveRef.current = false;
+            crossWindowPendingMoveRef.current = null;
           } else if (!isMobileClient()) {
+            const winW = window.innerWidth || 0;
+            const winH = window.innerHeight || 0;
+            const isOnOrOutsideWindowEdge =
+              winW > 0 &&
+              winH > 0 &&
+              (e.clientX <= 1 ||
+                e.clientY <= 1 ||
+                e.clientX >= winW - 1 ||
+                e.clientY >= winH - 1);
+            const isOutsideVideoRect =
+              rawNx < 0 || rawNx > 1 || rawNy < 0 || rawNy > 1;
+            if (
+              crossWindowDragActiveRef.current ||
+              isOnOrOutsideWindowEdge ||
+              isOutsideVideoRect
+            ) {
+              if (mouseHoverRafRef.current) {
+                cancelAnimationFrame(mouseHoverRafRef.current);
+                mouseHoverRafRef.current = 0;
+              }
+              pendingMouseHoverRef.current = null;
+
+              const dispatchCrossWindowMove = (move: {
+                hostId: string;
+                buttons: number;
+                clientX: number;
+                clientY: number;
+                px: number;
+                py: number;
+                gen: number;
+              }) => {
+                if (crossWindowDragInFlightRef.current) {
+                  crossWindowPendingMoveRef.current = move;
+                  return;
+                }
+                crossWindowDragInFlightRef.current = true;
+                const req = remoteApi
+                  .routeCrossWindowStagePointer({
+                    hostId: move.hostId,
+                    buttons: move.buttons,
+                    clientX: move.clientX,
+                    clientY: move.clientY,
+                    isUp: false,
+                    focusOnUp: false,
+                  })
+                  .then((res) => {
+                    if (
+                      move.gen !== crossWindowDragGenRef.current ||
+                      heldMouseButtonsRef.current === 0
+                    ) {
+                      return;
+                    }
+                    if (res.handled) {
+                      crossWindowDragActiveRef.current = true;
+                    } else {
+                      crossWindowDragActiveRef.current = false;
+                      if (!crossWindowPendingMoveRef.current) {
+                        lastMouseMoveSentAtRef.current = performance.now();
+                        void remoteApi.sendRemotePointer(
+                          move.hostId,
+                          false,
+                          move.buttons,
+                          move.px,
+                          move.py
+                        );
+                      }
+                    }
+                  })
+                  .catch(() => {
+                    if (move.gen === crossWindowDragGenRef.current) {
+                      crossWindowDragActiveRef.current = false;
+                    }
+                  })
+                  .finally(() => {
+                    crossWindowDragInFlightRef.current = false;
+                    const next = crossWindowPendingMoveRef.current;
+                    if (
+                      next &&
+                      heldMouseButtonsRef.current !== 0 &&
+                      next.gen === crossWindowDragGenRef.current
+                    ) {
+                      crossWindowPendingMoveRef.current = null;
+                      dispatchCrossWindowMove(next);
+                    } else {
+                      crossWindowPendingMoveRef.current = null;
+                    }
+                  });
+                crossWindowInFlightPromiseRef.current = req;
+              };
+
+              dispatchCrossWindowMove({
+                hostId: activeHost.host_id,
+                buttons,
+                clientX: e.clientX,
+                clientY: e.clientY,
+                px,
+                py,
+                gen: crossWindowDragGenRef.current,
+              });
+              return;
+            }
+          }
+          if ((buttons & 0x01) !== 0 && !isMobileClient()) {
             const probe = remoteDragProbeRef.current;
             const curDrag = activeRemoteFileDragRef.current;
             if (
@@ -14959,7 +15319,53 @@ export default function App() {
             }
           }
         } else {
-          const buttons = isExternalTrackpadTouchClick ? 0 : e.buttons & 0x1f;
+          crossWindowDragGenRef.current += 1;
+          crossWindowPendingMoveRef.current = null;
+          if (crossWindowDragActiveRef.current) {
+            if (mouseHoverRafRef.current) {
+              cancelAnimationFrame(mouseHoverRafRef.current);
+              mouseHoverRafRef.current = 0;
+            }
+            pendingMouseHoverRef.current = null;
+            crossWindowDragActiveRef.current = false;
+            heldMouseButtonsRef.current = 0;
+            remoteDragProbeRef.current.active = false;
+            if (activeRemoteFileDragRef.current) {
+              remoteDragDockRectCacheRef.current = { at: 0, el: null, rect: null };
+              setActiveRemoteFileDrag(null);
+            }
+            const prior = crossWindowInFlightPromiseRef.current;
+            const hostIdSnap = activeHost.host_id;
+            const upX = e.clientX;
+            const upY = e.clientY;
+            const upPx = px;
+            const upPy = py;
+            const sendUp = () =>
+              remoteApi
+                .routeCrossWindowStagePointer({
+                  hostId: hostIdSnap,
+                  buttons: 0,
+                  clientX: upX,
+                  clientY: upY,
+                  isUp: true,
+                  focusOnUp: true,
+                })
+                .then((res) => {
+                  if (!res?.handled) {
+                    void remoteApi.sendRemotePointer(hostIdSnap, false, 0, upPx, upPy);
+                  }
+                })
+                .catch(() => {
+                  void remoteApi.sendRemotePointer(hostIdSnap, false, 0, upPx, upPy);
+                });
+            void (prior ? prior.then(sendUp, sendUp) : sendUp());
+            return;
+          }
+          const buttons =
+            (isExternalTrackpadTouchClick
+              ? 0
+              : resolveDesktopMouseButtonMask(e.pointerType, e.buttons, 0, isAndroidTv)) |
+            nativeMouseButtonsRef.current;
           settlePendingMouseMove(buttons, true);
           heldMouseButtonsRef.current = buttons;
           remoteDragProbeRef.current.active = false;
@@ -19689,6 +20095,9 @@ export default function App() {
       setSshTerminalContext(null);
       markHostSessionChannel(host.host_id, "terminal");
     } else if (dest === "transfer") {
+      if (!fileToolsPluginEnabled) {
+        return;
+      }
       markHostSessionChannel(host.host_id, "transfer");
     }
     setActiveSection(dest);
@@ -19976,7 +20385,9 @@ export default function App() {
       }
       setActiveSection("terminal");
     } else if (dest === "transfer") {
-      setActiveSection("transfer");
+      if (fileToolsPluginEnabled) {
+        setActiveSection("transfer");
+      }
     } else if (immediateToStage) {
       if (selectedHostId && selectedHostId !== node.device_id) {
         selectedHostIdRef.current = null;
@@ -22869,9 +23280,10 @@ export default function App() {
         setAddDeviceInitialTab("lan");
         setAddDeviceModalOpen(true);
       }}
-      onOpenAboutFeedback={(tab) => {
+      onOpenAboutFeedback={(tab, options) => {
         setAboutInitialCategory(undefined);
         setAboutInitialTab(tab);
+        setAboutFocusChangelog(Boolean(options?.focusChangelog));
         setAboutModalOpen(true);
       }}
       settingsBackHandlerRef={settingsBackHandlerRef}
@@ -23507,6 +23919,7 @@ export default function App() {
                   setAccountManageOpen(false);
                   setAboutInitialTab("feedback");
                   setAboutInitialCategory("account");
+                  setAboutFocusChangelog(false);
                   setAboutModalOpen(true);
                 }}
               >
@@ -23720,12 +24133,21 @@ export default function App() {
         />
       )}
 
-      <PanelErrorBoundary onReset={() => setAboutModalOpen(false)}>
+      <PanelErrorBoundary
+        onReset={() => {
+          setAboutFocusChangelog(false);
+          setAboutModalOpen(false);
+        }}
+      >
         <AboutAndFeedbackModal
           open={aboutModalOpen}
           initialTab={aboutInitialTab}
           initialCategory={aboutInitialCategory}
-          onClose={() => setAboutModalOpen(false)}
+          focusChangelog={aboutFocusChangelog}
+          onClose={() => {
+            setAboutFocusChangelog(false);
+            setAboutModalOpen(false);
+          }}
           t={t}
           language={language}
           flavorInfo={flavorInfo}
@@ -25023,6 +25445,11 @@ export default function App() {
           migrationSignals={pluginMigrationSignals}
           cloudApiBase={account?.cloud_url ?? ""}
           isSignedIn={Boolean(account?.signed_in)}
+          authToken={
+            isWebControllerRuntime()
+              ? (loadWebAuthSession()?.access_token ?? undefined)
+              : undefined
+          }
           onShowToast={showToast}
           onOpenSettingsSection={(sec) => openSettings(sec)}
           onOpenPluginWorkspace={handleOpenPluginWorkspace}
@@ -25658,6 +26085,7 @@ export default function App() {
         setActiveSection("terminal");
       }}
       onOpenTransfer={(hostId, targetId) => {
+        if (!fileToolsPluginEnabled) return;
         markHostSessionChannel(hostId, "transfer");
         setSelectedHostId(hostId);
         setSelectedTargetId(targetId);
@@ -25722,6 +26150,7 @@ export default function App() {
           onOpenChangelog={() => {
             setAboutInitialCategory(undefined);
             setAboutInitialTab("about");
+            setAboutFocusChangelog(true);
             setAboutModalOpen(true);
           }}
           announcementsButton={announcementsButton}
@@ -25738,10 +26167,16 @@ export default function App() {
           wallFullscreen={screenWallFullscreen}
           onChangeSection={(sec) => {
             if (sec !== "terminal") setSshTerminalContext(null);
-            setActiveSection(sec);
+            setActiveSection(
+              resolveActiveSectionForPlugins(sec, {
+                fileTools: fileToolsPluginEnabled,
+                appLauncher: appLauncherPluginEnabled,
+                screenWall: screenWallPluginEnabled,
+              })
+            );
           }}
           transferSubView={
-            activeSection === "wall"
+            activeSection === "wall" && screenWallPluginEnabled
               ? renderScreenWallView()
               : (activeSection === "transfer" && fileToolsPluginEnabled) ||
                 (activeSection === "apps" && appLauncherPluginEnabled)
@@ -25819,6 +26254,7 @@ export default function App() {
           onOpenFeedback={() => {
             setAboutInitialCategory(undefined);
             setAboutInitialTab("feedback");
+            setAboutFocusChangelog(false);
             setAboutModalOpen(true);
           }}
           onSaveDeviceName={(deviceName) => {
@@ -25847,6 +26283,7 @@ export default function App() {
           }
           onToggleWallPin={handleToggleWallPin}
           onOpenTransferForTarget={(hostId, targetId) => {
+            if (!fileToolsPluginEnabled) return;
             markHostSessionChannel(hostId, "transfer");
             setSelectedHostId(hostId);
             setSelectedTargetId(targetId);
@@ -26468,31 +26905,17 @@ export default function App() {
             <MonitorIcon size={19} />
             <span>{t("mobile.tabDevices")}</span>
           </Button>
-          {appLauncherPluginEnabled && (
-          <Button variant="ghost" size="sm"
-            type="button"
-            data-page="apps"
-            aria-current={activeSection === "apps" ? "page" : undefined}
-            className={`kr-mobile-tab-btn ${activeSection === "apps" ? "active" : ""}`}
-            onClick={() => setActiveSection("apps")}
-          >
-            <AppsLauncherIcon size={19} />
-            <span>{t("mobile.tabApps")}</span>
-            {hosts.length > 0 && (
-              <span
-                style={{
-                  position: "absolute",
-                  top: 6,
-                  right: "24%",
-                  width: 6,
-                  height: 6,
-                  borderRadius: 999,
-                  background: "var(--online)",
-                }}
-              />
-            )}
-          </Button>
-          )}
+          <PluginActionSlot
+            slot="nav.workspace.mobile_tab"
+            variant="mobile-tab"
+            group="before_assist"
+            ctx={{
+              t,
+              activeSection,
+              hostsCount: hosts.length,
+              onOpenWorkspaceSection: (section) => setActiveSection(section),
+            }}
+          />
           <Button variant="ghost" size="sm"
             type="button"
             data-page="assist"
@@ -26505,18 +26928,17 @@ export default function App() {
             </span>
             <span>{t("mobile.tabAssist")}</span>
           </Button>
-          {fileToolsPluginEnabled && (
-          <Button variant="ghost" size="sm"
-            type="button"
-            data-page="transfer"
-            aria-current={activeSection === "transfer" ? "page" : undefined}
-            className={`kr-mobile-tab-btn ${activeSection === "transfer" ? "active" : ""}`}
-            onClick={() => setActiveSection("transfer")}
-          >
-            <FolderTransferIcon size={19} />
-            <span>{t("mobile.tabTools")}</span>
-          </Button>
-          )}
+          <PluginActionSlot
+            slot="nav.workspace.mobile_tab"
+            variant="mobile-tab"
+            group="after_assist"
+            ctx={{
+              t,
+              activeSection,
+              hostsCount: hosts.length,
+              onOpenWorkspaceSection: (section) => setActiveSection(section),
+            }}
+          />
           <Button variant="ghost" size="sm"
             type="button"
             data-page="settings"

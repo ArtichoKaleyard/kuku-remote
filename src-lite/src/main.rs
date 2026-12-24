@@ -1089,6 +1089,9 @@ impl KuKuLiteApp {
                     }
                 }
             }
+            LiteMsg::Toast { message, is_error } => {
+                self.state.toast(message, is_error);
+            }
             LiteMsg::RemoteDisplayModes {
                 host_id,
                 target_id,

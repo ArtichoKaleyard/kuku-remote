@@ -4849,6 +4849,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         }
       }}
       onMouseDown={(e) => {
+        if (e.button === 2 || e.button === 3) {
+          e.preventDefault();
+        }
         if (
           e.button === 1 &&
           (desktopLockedPointerActive || stageWrapRef?.current?.contains(e.target as Node)) &&
@@ -4858,7 +4861,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         }
       }}
       onAuxClick={(e) => {
-        if (e.button === 1 || desktopLockedPointerActive) {
+        if (e.button === 1 || e.button === 2 || e.button === 3 || desktopLockedPointerActive) {
           e.preventDefault();
         }
       }}
@@ -4868,9 +4871,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         }
       }}
       onContextMenu={(e) => {
-        if (desktopLockedPointerActive) {
-          e.preventDefault();
-        }
+        e.preventDefault();
       }}
       onDragEnter={(e) => {
         if (!activeHost?.connected || !onStageDragOverChange) return;
@@ -5199,6 +5200,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   ) {
                     return;
                   }
+                  if (e.button === 2 || e.button === 3) {
+                    e.preventDefault();
+                  }
                   if (desktopLockedPointerActive && e.pointerType !== "touch") {
                     e.preventDefault();
                   }
@@ -5307,6 +5311,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   }
                 }}
                 onMouseDown={(e) => {
+                  if (e.button === 2 || e.button === 3) {
+                    e.preventDefault();
+                  }
                   if (
                     e.button === 1 &&
                     !(e.target as HTMLElement | null)?.closest("input, textarea, select")
@@ -5315,7 +5322,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   }
                 }}
                 onAuxClick={(e) => {
-                  if (e.button === 1 || desktopLockedPointerActive) {
+                  if (e.button === 1 || e.button === 2 || e.button === 3 || desktopLockedPointerActive) {
                     e.preventDefault();
                   }
                 }}

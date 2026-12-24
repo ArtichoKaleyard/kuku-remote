@@ -528,6 +528,9 @@
     "fbSubmittingBtn": "送信中…",
     "fbSubmittedToast": "ご意見を受け付けました。担当チームが確認いたします。",
     "fbImageTooLargeToast": "各画像は5 MB以下にしてください",
+    "fbImageUnsupportedToast": "未対応の画像形式です。PNG・JPEG・WebP・BMP・GIF を指定してください。",
+    "fbImageLimitToast": "添付できるスクリーンショットは最大 3 枚までです",
+    "fbImageReadFailedToast": "スクリーンショットの読み込みに失敗しました。もう一度選択または貼り付けてください。",
     "fbHistoryEmpty": "送信履歴はまだありません。",
     "fbHistoryRefreshBtn": "返信を更新",
     "fbHistorySearchPlaceholder": "ID・内容・返信を検索...",
@@ -2050,6 +2053,7 @@
     "targetOfflineSignalingToast": "対象デバイスは現在オフラインです。オンラインにして再試行してください。",
     "targetHostingDisabledToast": "対象デバイスでリモートホストが無効です。セキュリティ設定から有効化してください。",
     "selfConnectionForbiddenToast": "このデバイス自身へリモート接続することはできません",
+    "circularControlForbiddenToast": "循環リモート制御ループ（A→B→A）が検出されたため、再帰を防ぐためにブロックされました",
     "crossAccountForbiddenToast": "別アカウントのデバイスのため接続がブロックされました",
     "guardActViewing": "👁 画面をリアルタイム閲覧中",
     "guardActMouseClick": "🖱 マウスクリック操作中",
@@ -4385,7 +4389,12 @@
     "updatesEmptyDesc": "すべてのプラグインは最新バージョンです。",
     "communityBadge": "コミュニティ · {author}",
     "noDescriptionFallback": "説明文はまだ登録されていません。",
-    "versionUpgradeLabel": "現在 v{from} → 最新 v{to}"
+    "versionUpgradeLabel": "現在 v{from} → 最新 v{to}",
+    "feedbackLoading": "フィードバックを読み込み中...",
+    "feedbackLoadFailed": "フィードバックの読み込みに失敗しました: {error}",
+    "reviewsLoading": "レビューを読み込み中...",
+    "reviewsLoadFailed": "レビューの読み込みに失敗しました: {error}",
+    "retryBtn": "再試行"
   },
   "pluginCatalog": {
     "terminal": {

@@ -167,6 +167,29 @@ void describe("Clean Core 4-tab settings outline", () => {
       }
     }
   });
+
+  void it("wires the clean-core #sec-about-app changelog button to open the changelog modal", () => {
+    const srcPath = path.default.resolve(
+      path.default.dirname(fileURLToPath(import.meta.url)),
+      "../components/SettingsCenterView.tsx"
+    );
+    const source = fs.default.readFileSync(srcPath, "utf8");
+    const startIdx = source.indexOf('id="sec-about-app"');
+    assert.ok(startIdx >= 0, 'missing id="sec-about-app" in SettingsCenterView.tsx');
+    const blockEnd = source.indexOf('activeMenu === "private_net"', startIdx);
+    const block = source.slice(startIdx, blockEnd > startIdx ? blockEnd : startIdx + 2500);
+    const changelogBtnIdx = block.indexOf('t("app.aboutChangelogHeading")');
+    assert.ok(changelogBtnIdx >= 0, "missing changelog button in #sec-about-app");
+    const btnSnippet = block.slice(Math.max(0, changelogBtnIdx - 280), changelogBtnIdx + 60);
+    assert.ok(
+      btnSnippet.includes('onOpenAboutFeedback?.("about", { focusChangelog: true })'),
+      "expected #sec-about-app changelog button to open About modal focused on changelog"
+    );
+    assert.ok(
+      !btnSnippet.includes("refreshChangelogs(true)"),
+      "expected #sec-about-app changelog button not to only call refreshChangelogs(true)"
+    );
+  });
 });
 
 void describe("resolveActiveOutlineSection", () => {

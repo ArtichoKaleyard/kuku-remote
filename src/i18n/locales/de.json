@@ -528,6 +528,9 @@
     "fbSubmittingBtn": "Sende...",
     "fbSubmittedToast": "Danke! Ihr Feedback wurde übermittelt.",
     "fbImageTooLargeToast": "Jeder Screenshot muss unter 5 MB sein",
+    "fbImageUnsupportedToast": "Nicht unterstütztes Bildformat. Bitte PNG, JPEG, WebP, BMP oder GIF verwenden.",
+    "fbImageLimitToast": "Es können maximal 3 Screenshots angehängt werden",
+    "fbImageReadFailedToast": "Screenshot konnte nicht gelesen werden. Bitte erneut auswählen oder einfügen.",
     "fbHistoryEmpty": "Noch keine Tickets.",
     "fbHistoryRefreshBtn": "Aktualisieren",
     "fbHistorySearchPlaceholder": "ID, Beschreibung oder Antworten suchen...",
@@ -2050,6 +2053,7 @@
     "targetOfflineSignalingToast": "Zielgerät ist offline. Bitte einschalten und erneut testen.",
     "targetHostingDisabledToast": "Fernzugriff ist am Zielgerät deaktiviert.",
     "selfConnectionForbiddenToast": "Gerät kann sich nicht selbst steuern",
+    "circularControlForbiddenToast": "Zirkuläre Fernsteuerungsschleife erkannt (A→B→A) und blockiert, um Rekursion zu verhindern",
     "crossAccountForbiddenToast": "Ziel gehört zu anderem Konto; gesperrt",
     "guardActViewing": "👁 Sieht Bildschirm live",
     "guardActMouseClick": "🖱 Klickt & steuert Maus",
@@ -4385,7 +4389,12 @@
     "updatesEmptyDesc": "Alle installierten Plugins sind aktuell.",
     "communityBadge": "Community · {author}",
     "noDescriptionFallback": "Vom Autor wurde noch keine Beschreibung hinterlegt.",
-    "versionUpgradeLabel": "Aktuell v{from} → Neu v{to}"
+    "versionUpgradeLabel": "Aktuell v{from} → Neu v{to}",
+    "feedbackLoading": "Feedback wird geladen...",
+    "feedbackLoadFailed": "Feedback konnte nicht geladen werden: {error}",
+    "reviewsLoading": "Bewertungen werden geladen...",
+    "reviewsLoadFailed": "Bewertungen konnten nicht geladen werden: {error}",
+    "retryBtn": "Erneut versuchen"
   },
   "pluginCatalog": {
     "terminal": {

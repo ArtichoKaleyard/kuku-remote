@@ -761,8 +761,8 @@ fn reclaim_auto_headless_virtual_display_if_physical_online(reason: &str) -> boo
         g.remove(&auto_did);
     }
     let _ = unsafe { kuku_macos_remove_virtual_display(auto_did) };
-    invalidate_monitor_topology_cache();
     drop(guard);
+    invalidate_monitor_topology_cache();
     wake_sleeping_macos_physical_displays_if_any();
     kuku_proto::record_diag(
         kuku_proto::DiagLevel::Info,
@@ -888,7 +888,7 @@ fn ensure_headless_virtual_display_inner(allow_when_online_asleep: bool) -> bool
         return false;
     }
     let lock = MAC_AUTO_HEADLESS_LOCK.get_or_init(|| std::sync::Mutex::new(()));
-    let Ok(_guard) = lock.lock() else {
+    let Ok(guard) = lock.lock() else {
         return false;
     };
     let auto_did_recheck =
@@ -910,6 +910,7 @@ fn ensure_headless_virtual_display_inner(allow_when_online_asleep: bool) -> bool
         if let Ok(mut g) = vbase_lock.lock() {
             g.insert(out_did, (1920, 1080));
         }
+        drop(guard);
         invalidate_monitor_topology_cache();
         kuku_proto::record_diag(
             kuku_proto::DiagLevel::Info,
@@ -2946,32 +2947,63 @@ pub fn stop_relative_mouse_monitor() {
     }
 }
 
-static MONITOR_TOPOLOGY_CACHE: std::sync::OnceLock<std::sync::Mutex<(std::time::Instant, u64)>> =
-    std::sync::OnceLock::new();
+static MONITOR_TOPOLOGY_INVALIDATION_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Clone, Copy)]
+struct MonitorTopologyCacheEntry {
+    updated_at: std::time::Instant,
+    invalidation_gen: u64,
+    epoch_sig: u64,
+}
+
+static MONITOR_TOPOLOGY_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<MonitorTopologyCacheEntry>>,
+> = std::sync::OnceLock::new();
 
 fn invalidate_monitor_topology_cache() {
-    if let Some(lk) = MONITOR_TOPOLOGY_CACHE.get()
-        && let Ok(mut g) = lk.lock()
+    MONITOR_TOPOLOGY_INVALIDATION_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+fn monitor_topology_epoch_with(
+    cache: &std::sync::Mutex<Option<MonitorTopologyCacheEntry>>,
+    invalidation_gen: &std::sync::atomic::AtomicU64,
+    ttl: std::time::Duration,
+    compute_sig: impl FnOnce() -> u64,
+) -> u64 {
+    let gen_before = invalidation_gen.load(std::sync::atomic::Ordering::Acquire);
+    if let Ok(g) = cache.lock()
+        && let Some(entry) = *g
+        && entry.invalidation_gen == gen_before
+        && entry.updated_at.elapsed() < ttl
     {
-        g.0 = std::time::Instant::now()
-            .checked_sub(std::time::Duration::from_secs(10))
-            .unwrap_or_else(std::time::Instant::now);
+        return entry.epoch_sig;
     }
+    let sig = compute_sig();
+    if let Ok(mut g) = cache.lock() {
+        let should_store = match *g {
+            Some(existing) => existing.invalidation_gen <= gen_before,
+            None => true,
+        };
+        if should_store {
+            *g = Some(MonitorTopologyCacheEntry {
+                updated_at: std::time::Instant::now(),
+                invalidation_gen: gen_before,
+                epoch_sig: sig,
+            });
+        }
+    }
+    sig
 }
 
 pub fn monitor_topology_epoch() -> u64 {
-    let lk = MONITOR_TOPOLOGY_CACHE.get_or_init(|| {
-        let init_sig = super::hash_monitor_topology(&list_monitors());
-        std::sync::Mutex::new((std::time::Instant::now(), init_sig))
-    });
-    if let Ok(mut g) = lk.lock() {
-        if g.0.elapsed() >= std::time::Duration::from_millis(1200) {
-            g.0 = std::time::Instant::now();
-            g.1 = super::hash_monitor_topology(&list_monitors());
-        }
-        return g.1;
-    }
-    1
+    let lk = MONITOR_TOPOLOGY_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    monitor_topology_epoch_with(
+        lk,
+        &MONITOR_TOPOLOGY_INVALIDATION_GEN,
+        std::time::Duration::from_millis(1200),
+        || super::hash_monitor_topology(&list_monitors()),
+    )
 }
 
 static MAC_SINGLE_INSTANCE_LOCK: std::sync::OnceLock<std::sync::Mutex<Option<std::fs::File>>> =
@@ -8148,5 +8180,98 @@ mod macos_host_tests {
             .expect("2 monitors produce virtual bounds");
         assert_eq!((bounds.width, bounds.height), (3360, 1080));
         assert_eq!((bounds.pixel_width, bounds.pixel_height), (0, 0));
+    }
+
+    #[test]
+    fn monitor_topology_epoch_never_deadlocks_under_ab_ba_lock_order() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let cache = Arc::new(Mutex::new(None));
+        let inv_gen = Arc::new(AtomicU64::new(1));
+        let secondary = Arc::new(Mutex::new(10u64));
+        let done = Arc::new(AtomicBool::new(false));
+
+        let cache_a = Arc::clone(&cache);
+        let inv_a = Arc::clone(&inv_gen);
+        let sec_a = Arc::clone(&secondary);
+        let done_a = Arc::clone(&done);
+        let th_a = std::thread::spawn(move || {
+            for _ in 0..200 {
+                let _ = monitor_topology_epoch_with(
+                    &cache_a,
+                    &inv_a,
+                    Duration::from_millis(1),
+                    || *sec_a.lock().unwrap(),
+                );
+                std::thread::yield_now();
+            }
+            done_a.store(true, Ordering::Release);
+        });
+
+        let inv_b = Arc::clone(&inv_gen);
+        let sec_b = Arc::clone(&secondary);
+        let th_b = std::thread::spawn(move || {
+            for i in 1..=200u64 {
+                let mut g = sec_b.lock().unwrap();
+                *g = 10 + i;
+                inv_b.fetch_add(1, Ordering::AcqRel);
+                drop(g);
+                std::thread::yield_now();
+            }
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !done.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        th_a.join().expect("thread A should not panic or deadlock");
+        th_b.join().expect("thread B should not panic or deadlock");
+        assert!(done.load(Ordering::Acquire), "thread A must complete without deadlocking");
+
+        let final_epoch = monitor_topology_epoch_with(
+            &cache,
+            &inv_gen,
+            Duration::from_secs(60),
+            || *secondary.lock().unwrap(),
+        );
+        assert_eq!(final_epoch, 210);
+    }
+
+    #[test]
+    fn monitor_topology_epoch_preserves_invalidation_during_compute() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        let cache = Mutex::new(None);
+        let inv_gen = AtomicU64::new(1);
+        let calls = AtomicU64::new(0);
+
+        let first = monitor_topology_epoch_with(&cache, &inv_gen, Duration::from_secs(60), || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            // Simulate a concurrent display reconfig invalidation while compute_sig runs.
+            inv_gen.fetch_add(1, Ordering::AcqRel);
+            100
+        });
+        assert_eq!(first, 100);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Next call must notice invalidation_gen mismatch and recompute instead of serving 100.
+        let second = monitor_topology_epoch_with(&cache, &inv_gen, Duration::from_secs(60), || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            200
+        });
+        assert_eq!(second, 200);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Subsequent call within TTL and same invalidation_gen hits cache.
+        let third = monitor_topology_epoch_with(&cache, &inv_gen, Duration::from_secs(60), || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            300
+        });
+        assert_eq!(third, 200);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 }

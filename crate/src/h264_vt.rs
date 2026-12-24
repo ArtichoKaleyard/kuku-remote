@@ -6,6 +6,19 @@
 //! - **Other targets** (Android/Linux/iOS controllers): clean no-op stub (Android hosts use `MediaCodec`
 //!   Surface encoding via `RemoteHostBackend::latest_h264_frame`).
 
+/// Controls the real-time encoder compression-vs-speed tradeoff:
+/// - `HighCompression` (default): spend encoder compute to minimize traffic across constrained,
+///   WAN, relay, jittery Wi-Fi, Data Saver, and capped links.
+/// - `AbundantNetwork`: relax encoder effort for lowest latency and GPU/CPU load ONLY on verified
+///   low-RTT abundant networks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum VideoCompressionEffort {
+    #[default]
+    HighCompression,
+    AbundantNetwork,
+}
+
 /// Computes proportional even dimensions `(dst_w, dst_h)` bounded by `max_short_edge_px` on the
 /// short edge (`0` = keep native even dimensions within the `4096`-px H.264 hardware encoder/decoder
 /// single-axis silicon limit):
@@ -3104,6 +3117,7 @@ mod macos_vt {
         height: u32,
         fps: u32,
         bitrate_bps: u32,
+        compression_effort: super::VideoCompressionEffort,
         qp_bounds: Option<(u8, u8)>,
         quality_applied: bool,
         frame_index: i64,
@@ -3178,8 +3192,60 @@ mod macos_vt {
             target_codec: kuku_proto::VideoFrameCodec,
             explicit_qp: Option<(u8, u8)>,
         ) -> Result<Self, String> {
+            Self::new_with_wire_codec_qp_and_effort(
+                width,
+                height,
+                fps,
+                bitrate_bps,
+                target_codec,
+                explicit_qp,
+                super::VideoCompressionEffort::HighCompression,
+            )
+        }
+
+        pub(crate) fn new_with_wire_codec_qp_and_effort(
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_bps: u32,
+            target_codec: kuku_proto::VideoFrameCodec,
+            explicit_qp: Option<(u8, u8)>,
+            effort: super::VideoCompressionEffort,
+        ) -> Result<Self, String> {
             let prefer_hevc = matches!(target_codec, kuku_proto::VideoFrameCodec::HevcAnnexB);
-            Self::new_with_codec_and_qp(width, height, fps, bitrate_bps, prefer_hevc, explicit_qp)
+            let mut enc = Self::new_with_codec_qp_and_tag(
+                width,
+                height,
+                fps,
+                bitrate_bps,
+                prefer_hevc,
+                explicit_qp,
+                "single",
+            )?;
+            let _ = enc.set_compression_effort(effort);
+            Ok(enc)
+        }
+
+        pub(crate) fn set_compression_effort(
+            &mut self,
+            effort: super::VideoCompressionEffort,
+        ) -> bool {
+            if self.compression_effort == effort {
+                return true;
+            }
+            self.compression_effort = effort;
+            unsafe {
+                let prioritize_speed = match effort {
+                    super::VideoCompressionEffort::AbundantNetwork => kCFBooleanTrue,
+                    super::VideoCompressionEffort::HighCompression => kCFBooleanFalse,
+                };
+                let _ = VTSessionSetProperty(
+                    self.session as VTSessionRef,
+                    kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                    prioritize_speed,
+                );
+            }
+            true
         }
 
         pub fn wire_codec(&self) -> kuku_proto::VideoFrameCodec {
@@ -3317,6 +3383,7 @@ mod macos_vt {
                 height: even_h,
                 fps: fps_clamped,
                 bitrate_bps: bps_clamped,
+                compression_effort: super::VideoCompressionEffort::HighCompression,
                 qp_bounds: None,
                 quality_applied: false,
                 frame_index: 0,
@@ -3358,7 +3425,10 @@ mod macos_vt {
                 let _ = VTSessionSetProperty(
                     self.session as VTSessionRef,
                     kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
-                    kCFBooleanFalse,
+                    match self.compression_effort {
+                        super::VideoCompressionEffort::AbundantNetwork => kCFBooleanTrue,
+                        super::VideoCompressionEffort::HighCompression => kCFBooleanFalse,
+                    },
                 );
                 // Tag explicit ITU-R BT.709 color space so Windows D3D11VA & Android MediaCodec
                 // never misinterpret macOS Display P3 / unspecified YCbCr matrices on UI text!
@@ -3449,8 +3519,15 @@ mod macos_vt {
             // (`fb_c7e4e6ef`) and `1.15x / 0.5s` default so keyframes/motion never blow past caps.
             let strict_cap = bitrate_bps <= 25_000_000
                 || self.qp_bounds.is_some_and(|(_, qmax)| qmax >= 40);
-            let period_secs: f64 = 0.5;
-            let burst_mult: f64 = if strict_cap { 1.08 } else { 1.15 };
+            let ultra_narrow = bitrate_bps <= 3_500_000;
+            let period_secs: f64 = if !strict_cap || ultra_narrow { 0.5 } else { 1.0 };
+            let burst_mult: f64 = if ultra_narrow {
+                1.08
+            } else if strict_cap {
+                1.18
+            } else {
+                1.15
+            };
             let bytes_per_sec = (((f64::from(bitrate_bps) / 8.0) * burst_mult * period_secs)
                 .round() as i32)
                 .max(96 * 1024);
@@ -4407,6 +4484,7 @@ mod win_mf {
         applied_vbv_bytes: u32,
         applied_quality_pct: u32,
         static_refinement_active: bool,
+        compression_effort: super::VideoCompressionEffort,
         last_rc_prop_update_at: Option<std::time::Instant>,
         explicit_qp_bounds: Option<(u32, u32)>,
         chosen_prof: u32,
@@ -4743,6 +4821,7 @@ mod win_mf {
             chosen_prof: u32,
             target_codec: kuku_proto::VideoFrameCodec,
             explicit_qp: Option<(u32, u32)>,
+            compression_effort: super::VideoCompressionEffort,
             qp_state: &mut (u32, u32),
             rate_state: &mut (u32, u32, u32, u32),
         ) {
@@ -4776,14 +4855,21 @@ mod win_mf {
                 // QualityVsSpeed=15 on GPU MFTs (AMF/NVENC/QSV) keeps High-profile CABAC sharp
                 // text while avoiding the slower offline TU heuristics (`35`) that push Intel Iris
                 // Xe and Kepler NVENC past the 16.67ms 60Hz VBlank budget.
-                let qvs = if is_hw_mft {
-                    15
-                } else if is_original_sw {
-                    28
-                } else if is_high_clarity_sw {
-                    24
-                } else {
-                    12
+                let qvs = match compression_effort {
+                    super::VideoCompressionEffort::AbundantNetwork => {
+                        if is_hw_mft { 0 } else { 5 }
+                    }
+                    super::VideoCompressionEffort::HighCompression => {
+                        if is_hw_mft {
+                            20
+                        } else if is_original_sw {
+                            28
+                        } else if is_high_clarity_sw {
+                            24
+                        } else {
+                            18
+                        }
+                    }
                 };
                 let v_speed = make_variant_u32(qvs);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_speed);
@@ -4899,6 +4985,7 @@ mod win_mf {
                 prefer_hw,
                 mapped_qp,
                 kuku_proto::VideoFrameCodec::H264AnnexB,
+                super::VideoCompressionEffort::HighCompression,
             )
         }
 
@@ -4927,6 +5014,7 @@ mod win_mf {
                 prefer_hw,
                 mapped_qp,
                 normalized_target,
+                super::VideoCompressionEffort::HighCompression,
             )
         }
 
@@ -4942,6 +5030,7 @@ mod win_mf {
             Self::new_with_codec_and_qp(width, height, fps, bitrate_bps, prefer_hevc, explicit_qp)
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn new_internal_with_codec(
             width: u32,
             height: u32,
@@ -4950,6 +5039,7 @@ mod win_mf {
             prefer_hw_mft: bool,
             explicit_qp_bounds: Option<(u32, u32)>,
             target_codec: kuku_proto::VideoFrameCodec,
+            compression_effort: super::VideoCompressionEffort,
         ) -> Result<Self, String> {
             struct InitializedMftConfig {
                 codec_api: Option<ICodecAPI>,
@@ -4990,6 +5080,7 @@ mod win_mf {
                     false,
                     explicit_qp_bounds,
                     kuku_proto::VideoFrameCodec::H264AnnexB,
+                    compression_effort,
                 );
             }
             let target_subtype = mf_subtype_for_wire_codec(target_codec);
@@ -5047,6 +5138,7 @@ mod win_mf {
                             if target_is_h264 { H264_PROFILE_HIGH } else { 0 },
                             target_codec,
                             explicit_qp_bounds,
+                            compression_effort,
                             &mut qp_state,
                             &mut rate_state,
                         );
@@ -5265,6 +5357,7 @@ mod win_mf {
                             chosen_prof,
                             target_codec,
                             explicit_qp_bounds,
+                            compression_effort,
                             &mut qp_state,
                             &mut rate_state,
                         );
@@ -5624,6 +5717,7 @@ mod win_mf {
                         prefer_hw_mft,
                         explicit_qp_bounds,
                         kuku_proto::VideoFrameCodec::H264AnnexB,
+                        compression_effort,
                     );
                 }
 
@@ -6024,6 +6118,7 @@ mod win_mf {
                     applied_vbv_bytes,
                     applied_quality_pct,
                     static_refinement_active: false,
+                    compression_effort,
                     last_rc_prop_update_at,
                     explicit_qp_bounds,
                     chosen_prof,
@@ -7751,6 +7846,7 @@ mod win_mf {
                 let saved_fps = self.fps;
                 let saved_bps = self.bitrate_bps;
                 let saved_qp = self.explicit_qp_bounds;
+                let saved_effort = self.compression_effort;
                 let saved_codec = if prefer_hw_now {
                     self.active_codec
                 } else {
@@ -7769,6 +7865,7 @@ mod win_mf {
                     prefer_hw_now,
                     saved_qp,
                     saved_codec,
+                    saved_effort,
                 )?;
                 self.async_empty_streak = 0;
                 if self.is_sw_cpu_mft && prev_cpu_720p_cap {
@@ -8039,6 +8136,7 @@ mod win_mf {
                         let saved_fps = self.fps;
                         let saved_bps = self.bitrate_bps;
                         let saved_qp = self.explicit_qp_bounds;
+                        let saved_effort = self.compression_effort;
                         self.shutdown_mft_resources();
                         *self = Self::new_internal_with_codec(
                             cw,
@@ -8048,6 +8146,7 @@ mod win_mf {
                             false,
                             saved_qp,
                             kuku_proto::VideoFrameCodec::H264AnnexB,
+                            saved_effort,
                         )?;
                         return match (input, rgba_max_short_edge_px) {
                             (MftInputSource::Rgba { rgba, src_w, src_h }, Some(max_short)) => {
@@ -8155,6 +8254,7 @@ mod win_mf {
     pub struct VideoToolboxH264Encoder {
         inner: WinEncoderImpl,
         pref_epoch: u64,
+        compression_effort: super::VideoCompressionEffort,
     }
 
     impl VideoToolboxH264Encoder {
@@ -8210,6 +8310,26 @@ mod win_mf {
             target_codec: kuku_proto::VideoFrameCodec,
             explicit_qp: Option<(u8, u8)>,
         ) -> Result<Self, String> {
+            Self::new_with_wire_codec_qp_and_effort(
+                width,
+                height,
+                fps,
+                bitrate_bps,
+                target_codec,
+                explicit_qp,
+                super::VideoCompressionEffort::HighCompression,
+            )
+        }
+
+        pub(crate) fn new_with_wire_codec_qp_and_effort(
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_bps: u32,
+            target_codec: kuku_proto::VideoFrameCodec,
+            explicit_qp: Option<(u8, u8)>,
+            effort: super::VideoCompressionEffort,
+        ) -> Result<Self, String> {
             use crate::win_enc::{
                 HostVideoEncoderBackendPref, active_win_encoder_preference, demote_win_nvenc,
                 dxgi_adapters::enumerate_hardware_adapters, is_win_nvenc_demoted,
@@ -8227,6 +8347,7 @@ mod win_mf {
             let pref_epoch = crate::win_enc::active_win_encoder_pref_epoch();
             let pref = active_win_encoder_preference();
             let net_prefer_hw = crate::net_profile::active_network_profile().win_prefer_hw_mft;
+            let high_compression = effort == super::VideoCompressionEffort::HighCompression;
 
             if pref.backend == HostVideoEncoderBackendPref::Software {
                 let mft = WinMfEncoder::new_internal_with_codec(
@@ -8237,6 +8358,7 @@ mod win_mf {
                     false,
                     explicit_qp.map(|(lo, hi)| (u32::from(lo), u32::from(hi))),
                     VideoFrameCodec::H264AnnexB,
+                    effort,
                 )?;
                 record_active_win_encoder(
                     "software",
@@ -8247,6 +8369,7 @@ mod win_mf {
                 return Ok(Self {
                     inner: WinEncoderImpl::Mft(Box::new(mft)),
                     pref_epoch,
+                    compression_effort: effort,
                 });
             }
 
@@ -8267,7 +8390,7 @@ mod win_mf {
                     if is_win_nvenc_demoted(normalized_target, ad.luid) {
                         continue;
                     }
-                    match WinD3d11NvencEncoder::new(
+                    match WinD3d11NvencEncoder::new_with_effort(
                         width,
                         height,
                         fps,
@@ -8275,6 +8398,7 @@ mod win_mf {
                         normalized_target,
                         explicit_qp,
                         ad,
+                        high_compression,
                     ) {
                         Ok(enc) => {
                             record_active_win_encoder(
@@ -8286,6 +8410,7 @@ mod win_mf {
                             return Ok(Self {
                                 inner: WinEncoderImpl::Nvenc(Box::new(enc)),
                                 pref_epoch,
+                                compression_effort: effort,
                             });
                         }
                         Err(NvencInitError::SessionLimit(msg)) => {
@@ -8334,6 +8459,7 @@ mod win_mf {
                 prefer_hw_mft,
                 mapped_qp,
                 normalized_target,
+                effort,
             )?;
             record_active_win_encoder(
                 if mft.is_hardware_accelerated() {
@@ -8348,7 +8474,15 @@ mod win_mf {
             Ok(Self {
                 inner: WinEncoderImpl::Mft(Box::new(mft)),
                 pref_epoch,
+                compression_effort: effort,
             })
+        }
+
+        pub(crate) fn set_compression_effort(
+            &mut self,
+            effort: super::VideoCompressionEffort,
+        ) -> bool {
+            self.compression_effort == effort
         }
 
         pub const fn supports_hevc() -> bool {
@@ -8537,13 +8671,14 @@ mod win_mf {
                 cache.clear();
             }
             let (even_w, even_h) = ((target_w & !1).max(16), (target_h & !1).max(16));
-            match Self::new_with_wire_codec_and_qp(
+            match Self::new_with_wire_codec_qp_and_effort(
                 even_w,
                 even_h,
                 fps,
                 bitrate_bps,
                 wire_codec,
                 explicit_qp,
+                self.compression_effort,
             ) {
                 Ok(rebuilt) => {
                     kuku_proto::record_diag(
@@ -8609,7 +8744,7 @@ mod win_mf {
                 && let Some(ad) = enumerate_hardware_adapters()
                     .into_iter()
                     .find(|a| a.luid == failed_luid)
-                && let Ok(recreated) = WinD3d11NvencEncoder::new(
+                && let Ok(recreated) = WinD3d11NvencEncoder::new_with_effort(
                     target_w,
                     target_h,
                     saved_fps,
@@ -8617,6 +8752,7 @@ mod win_mf {
                     failed_codec,
                     saved_qp,
                     &ad,
+                    self.compression_effort == super::VideoCompressionEffort::HighCompression,
                 )
             {
                 record_active_win_encoder(
@@ -8647,6 +8783,7 @@ mod win_mf {
                 prefer_hw_mft,
                 saved_qp.map(|(lo, hi)| (u32::from(lo), u32::from(hi))),
                 failed_codec,
+                self.compression_effort,
             )?;
             record_active_win_encoder(
                 if mft.is_hardware_accelerated() {
@@ -8851,6 +8988,25 @@ mod stub_vt {
             explicit_qp: Option<(u8, u8)>,
         ) -> Result<Self, String> {
             Self::new_with_codec_and_qp(width, height, fps, bitrate_bps, false, explicit_qp)
+        }
+
+        pub(crate) fn new_with_wire_codec_qp_and_effort(
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_bps: u32,
+            _target_codec: kuku_proto::VideoFrameCodec,
+            explicit_qp: Option<(u8, u8)>,
+            _effort: super::VideoCompressionEffort,
+        ) -> Result<Self, String> {
+            Self::new_with_codec_and_qp(width, height, fps, bitrate_bps, false, explicit_qp)
+        }
+
+        pub(crate) fn set_compression_effort(
+            &mut self,
+            _effort: super::VideoCompressionEffort,
+        ) -> bool {
+            true
         }
 
         pub fn wire_codec(&self) -> kuku_proto::VideoFrameCodec {
@@ -10314,11 +10470,19 @@ mod cross_platform_h264_tests {
         for req in [
             "h264_nvenc",
             "-preset",
-            "p1",
+            "p4",
             "-tune",
             "ull",
             "-rc",
             "cbr",
+            "-multipass",
+            "qres",
+            "-spatial-aq",
+            "1",
+            "-aq-strength",
+            "8",
+            "-refs",
+            "2",
             "-zerolatency",
             "1",
             "-bf",
@@ -10374,8 +10538,11 @@ mod cross_platform_h264_tests {
         );
         assert!(hevc_nvenc.iter().any(|a| a == "hevc_nvenc"));
         assert!(hevc_nvenc.iter().any(|a| a == "hevc"));
-        assert!(hevc_nvenc.windows(2).any(|w| w == ["-preset", "p1"]));
+        assert!(hevc_nvenc.windows(2).any(|w| w == ["-preset", "p3"]));
         assert!(hevc_nvenc.windows(2).any(|w| w == ["-tune", "ull"]));
+        assert!(hevc_nvenc.windows(2).any(|w| w == ["-multipass", "qres"]));
+        assert!(hevc_nvenc.windows(2).any(|w| w == ["-spatial-aq", "1"]));
+        assert!(hevc_nvenc.windows(2).any(|w| w == ["-refs", "2"]));
 
         let hevc_nvenc_legacy = build_linux_ffmpeg_args(
             LinuxFfmpegCodec::HevcNvenc(LinuxNvencProfile::LegacyLlhp),
@@ -10470,10 +10637,52 @@ mod cross_platform_h264_tests {
 
         let x264 = build_linux_ffmpeg_args(LinuxFfmpegCodec::Libx264, 1280, 720, 30, 3_000_000);
         assert!(x264.iter().any(|a| a == "libx264"));
-        assert!(x264.iter().any(|a| a == "ultrafast"));
+        assert!(x264.iter().any(|a| a == "veryfast"));
         assert!(x264.iter().any(|a| a == "zerolatency"));
-        assert!(x264.iter().any(|a| a.contains("aud=1")));
+        assert!(x264.iter().any(|a| a.contains("aud=1") && a.contains("aq-mode=2") && a.contains("ref=2")));
         assert!(!x264.iter().any(|a| a == "-fflags" || a == "nobuffer"));
+
+        // Abundant-network mode relaxes NVENC to P1/single-pass/1-ref and libx264 to ultrafast/1-ref.
+        let nvenc_fast = build_linux_ffmpeg_args_with_node_and_effort(
+            LinuxFfmpegCodec::H264Nvenc(LinuxNvencProfile::ModernUll),
+            2560,
+            1440,
+            60,
+            30_000_000,
+            None,
+            false,
+        );
+        let p_idx = nvenc_fast.iter().position(|a| a == "-preset").unwrap();
+        assert_eq!(nvenc_fast[p_idx + 1], "p1");
+        let mp_idx = nvenc_fast.iter().position(|a| a == "-multipass").unwrap();
+        assert_eq!(nvenc_fast[mp_idx + 1], "disabled");
+        let ref_idx = nvenc_fast.iter().position(|a| a == "-refs").unwrap();
+        assert_eq!(nvenc_fast[ref_idx + 1], "1");
+        assert!(!nvenc_fast.iter().any(|a| a == "-spatial-aq"));
+
+        let x264_fast = build_linux_ffmpeg_args_with_node_and_effort(
+            LinuxFfmpegCodec::Libx264,
+            1920,
+            1080,
+            60,
+            30_000_000,
+            None,
+            false,
+        );
+        assert!(x264_fast.iter().any(|a| a == "ultrafast"));
+        assert!(x264_fast.iter().any(|a| a.contains("aud=1") && a.contains("ref=1") && !a.contains("aq-mode=2")));
+
+        let x264_4k_hi = build_linux_ffmpeg_args_with_node_and_effort(
+            LinuxFfmpegCodec::Libx264,
+            3840,
+            2160,
+            60,
+            20_000_000,
+            None,
+            true,
+        );
+        assert!(x264_4k_hi.iter().any(|a| a == "superfast"));
+        assert!(x264_4k_hi.iter().any(|a| a.contains("aq-mode=2") && a.contains("ref=2")));
     }
 
     #[test]

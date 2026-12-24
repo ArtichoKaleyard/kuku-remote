@@ -1277,10 +1277,12 @@ pub async fn connect_udp_reliable_stream(
         } else {
             ([0, 0, 0, 0], 0).into()
         };
+        let tun_active = crate::discovery::is_any_tun_adapter_active();
+        let allow_if_pin = !cfg!(target_os = "android") || !tun_active;
         let mut bound_phys = false;
         if let std::net::IpAddr::V4(v4) = peer_addr.ip() {
             let phys_cand = crate::discovery::find_local_physical_lan_bind_v4(v4).or_else(|| {
-                if crate::discovery::should_bypass_tun_for_v4(v4) {
+                if allow_if_pin && crate::discovery::should_bypass_tun_for_v4(v4) {
                     crate::discovery::find_primary_physical_egress_v4_for_target_if_tun_active(v4)
                 } else {
                     None
@@ -1288,15 +1290,18 @@ pub async fn connect_udp_reliable_stream(
             });
             if let Some((local_v4, if_idx)) = phys_cand {
                 let sref = socket2::SockRef::from(&s2);
-                crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+                if allow_if_pin {
+                    crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+                }
                 let bind_sa = SocketAddr::from((local_v4, 0));
                 if s2.bind(&bind_sa.into()).is_ok() {
                     bound_phys = true;
-                } else {
+                } else if allow_if_pin {
                     crate::discovery::bind_ipv4_socket_to_interface(&sref, None);
                 }
             }
-        } else if let std::net::IpAddr::V6(v6) = peer_addr.ip()
+        } else if allow_if_pin
+            && let std::net::IpAddr::V6(v6) = peer_addr.ip()
             && crate::discovery::is_global_unicast_ipv6(v6)
             && let Some((local_v6, if_idx)) =
                 crate::discovery::find_primary_physical_egress_v6_if_tun_active()

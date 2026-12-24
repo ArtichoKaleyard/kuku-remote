@@ -6,6 +6,7 @@ import {
   ChevronsUpDown,
   LoaderCircle,
   MessagesSquare,
+  RefreshCw,
   Search,
   X,
 } from "lucide-react";
@@ -21,7 +22,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isIosClient, isIpadClient, listenHostEvent, remoteApi } from "../api/remote";
 import { CLOUD_COMPILED_IN, isCloudEnabled } from "../config/cloudFeature";
 import { AppUpdateCard } from "./UpdateAndAnnouncementCenter";
@@ -59,6 +60,194 @@ import type {
 } from "../types/remote";
 
 const LOCAL_TICKETS_KEY = "kuku_remote_feedback_tickets_v1";
+const MAX_FEEDBACK_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_FEEDBACK_SCREENSHOTS = 3;
+const DIRECT_FEEDBACK_IMAGE_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+]);
+const FEEDBACK_IMAGE_EXT_RE = /\.(png|jpe?g|webp|bmp|gif|avif|tiff?|heic|heif)$/i;
+
+type FeedbackImageReadError = "too_large" | "unsupported" | "read_failed";
+
+function inferImageMimeFromName(name: string): string {
+  const lower = name.toLowerCase();
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".bmp")) return "image/bmp";
+  if (lower.endsWith(".gif")) return "image/gif";
+  if (lower.endsWith(".avif")) return "image/avif";
+  if (lower.endsWith(".tif") || lower.endsWith(".tiff")) return "image/tiff";
+  if (lower.endsWith(".heic")) return "image/heic";
+  if (lower.endsWith(".heif")) return "image/heif";
+  return "";
+}
+
+function isCandidateFeedbackImageFile(file: File): boolean {
+  const rawType = (file.type || "").toLowerCase();
+  if (rawType.startsWith("image/")) return true;
+  if (!rawType && FEEDBACK_IMAGE_EXT_RE.test(file.name || "")) return true;
+  return false;
+}
+
+function extractClipboardImageFiles(
+  dataTransfer: DataTransfer | null | undefined
+): File[] {
+  if (!dataTransfer) return [];
+  const results: File[] = [];
+  const seenKeys = new Map<string, number>();
+  const keyOf = (f: File) => `${f.name}|${f.size}|${f.lastModified}`;
+  const items = dataTransfer.items;
+  if (items) {
+    for (let i = 0; i < items.length; i += 1) {
+      const it = items[i];
+      if (!it || it.kind !== "file") continue;
+      const itemType = (it.type || "").toLowerCase();
+      if (itemType && !itemType.startsWith("image/")) continue;
+      const file = it.getAsFile();
+      if (file && isCandidateFeedbackImageFile(file)) {
+        const k = keyOf(file);
+        seenKeys.set(k, (seenKeys.get(k) ?? 0) + 1);
+        results.push(file);
+      }
+    }
+  }
+  const files = dataTransfer.files;
+  if (files) {
+    const remaining = new Map(seenKeys);
+    for (let i = 0; i < files.length; i += 1) {
+      const file = files[i];
+      if (!file || !isCandidateFeedbackImageFile(file)) continue;
+      const k = keyOf(file);
+      const count = remaining.get(k) ?? 0;
+      if (count > 0) {
+        remaining.set(k, count - 1);
+        continue;
+      }
+      results.push(file);
+    }
+  }
+  return results;
+}
+
+function readBlobAsDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === "string" ? reader.result : "";
+      if (!dataUrl) {
+        reject("read_failed" satisfies FeedbackImageReadError);
+        return;
+      }
+      resolve(dataUrl);
+    };
+    reader.onerror = () => reject("read_failed" satisfies FeedbackImageReadError);
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function convertImageFileToPngDataUrl(file: File): Promise<string> {
+  let width = 0;
+  let height = 0;
+  let drawable: CanvasImageSource | null = null;
+  let cleanup: (() => void) | null = null;
+  try {
+    if (typeof createImageBitmap === "function") {
+      try {
+        const bitmap = await createImageBitmap(file);
+        width = bitmap.width;
+        height = bitmap.height;
+        drawable = bitmap;
+        cleanup = () => {
+          try {
+            bitmap.close();
+          } catch {
+            // ignore
+          }
+        };
+      } catch {
+        drawable = null;
+      }
+    }
+    if (!drawable) {
+      const objUrl = URL.createObjectURL(file);
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject("unsupported" satisfies FeedbackImageReadError);
+        el.src = objUrl;
+      }).catch((err) => {
+        URL.revokeObjectURL(objUrl);
+        throw err;
+      });
+      width = img.naturalWidth || img.width;
+      height = img.naturalHeight || img.height;
+      drawable = img;
+      cleanup = () => URL.revokeObjectURL(objUrl);
+    }
+    if (!drawable || width <= 0 || height <= 0) {
+      throw "unsupported" satisfies FeedbackImageReadError;
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      throw "read_failed" satisfies FeedbackImageReadError;
+    }
+    ctx.drawImage(drawable, 0, 0, width, height);
+    const pngDataUrl = canvas.toDataURL("image/png");
+    if (
+      !pngDataUrl ||
+      pngDataUrl === "data:," ||
+      !pngDataUrl.startsWith("data:image/png;base64,")
+    ) {
+      throw "unsupported" satisfies FeedbackImageReadError;
+    }
+    const base64Part = pngDataUrl.slice(pngDataUrl.indexOf(",") + 1);
+    const approxBytes = Math.floor((base64Part.length * 3) / 4);
+    if (approxBytes > MAX_FEEDBACK_IMAGE_BYTES) {
+      throw "too_large" satisfies FeedbackImageReadError;
+    }
+    return pngDataUrl;
+  } finally {
+    cleanup?.();
+  }
+}
+
+async function normalizeFeedbackImageFile(
+  file: File,
+  fallbackIndex: number
+): Promise<FeedbackScreenshotUpload> {
+  if (file.size > MAX_FEEDBACK_IMAGE_BYTES) {
+    throw "too_large" satisfies FeedbackImageReadError;
+  }
+  const rawType = (file.type || "").toLowerCase();
+  let mime = rawType === "image/jpg" ? "image/jpeg" : rawType;
+  if (!mime) {
+    mime = inferImageMimeFromName(file.name || "");
+  }
+  if (DIRECT_FEEDBACK_IMAGE_TYPES.has(mime)) {
+    const dataUrl = await readBlobAsDataUrl(file);
+    return {
+      file_name: file.name || `screenshot_${fallbackIndex}.png`,
+      content_type: mime,
+      data_base64: dataUrl,
+    };
+  }
+  if (mime.startsWith("image/") || FEEDBACK_IMAGE_EXT_RE.test(file.name || "")) {
+    const pngDataUrl = await convertImageFileToPngDataUrl(file);
+    const baseName = (file.name || `screenshot_${fallbackIndex}`).replace(/\.[^.]+$/, "");
+    return {
+      file_name: `${baseName || `screenshot_${fallbackIndex}`}.png`,
+      content_type: "image/png",
+      data_base64: pngDataUrl,
+    };
+  }
+  throw "unsupported" satisfies FeedbackImageReadError;
+}
 
 function loadSavedTickets(): CloudFeedbackLookupTicket[] {
   try {
@@ -170,6 +359,7 @@ interface AboutAndFeedbackModalProps {
   open: boolean;
   initialTab?: "about" | "feedback" | "history";
   initialCategory?: string;
+  focusChangelog?: boolean;
   onClose: () => void;
   t: (key: string, params?: Record<string, string | number>) => string;
   language: string;
@@ -189,6 +379,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     open,
     initialTab = "about",
     initialCategory,
+    focusChangelog = false,
     onClose,
     t,
     language,
@@ -207,6 +398,8 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     cloudEnabled ? initialTab : "about"
   );
   const [remoteChangelogs, setRemoteChangelogs] = useState<PublicChangelogEntry[] | null>(null);
+  const [changelogsLoading, setChangelogsLoading] = useState(false);
+  const changelogSectionRef = useRef<HTMLDivElement | null>(null);
   const changelogs = useMemo<PublicChangelogEntry[]>(() => {
     if (remoteChangelogs && remoteChangelogs.length > 0) return remoteChangelogs;
     const t018 = t("app.cl018Title");
@@ -273,6 +466,11 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     Record<string, RemoteHostDiagnosticLogSummary>
   >({});
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [mainDropActive, setMainDropActive] = useState(false);
+  const [fuDropActive, setFuDropActive] = useState(false);
+  const fuTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const screenshotsLenRef = useRef(0);
+  screenshotsLenRef.current = screenshots.length;
 
   // Follow-up / post-resolution review / versioned reopen composer state
   const [activeFollowup, setActiveFollowup] = useState<{
@@ -287,6 +485,8 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
   const [fuConsentRemoteHostLogs, setFuConsentRemoteHostLogs] = useState(false);
   const [fuShowRemoteLogPreview, setFuShowRemoteLogPreview] = useState(false);
   const [fuScreenshots, setFuScreenshots] = useState<FeedbackScreenshotUpload[]>([]);
+  const fuScreenshotsLenRef = useRef(0);
+  fuScreenshotsLenRef.current = fuScreenshots.length;
   const [fuShowLogPreview, setFuShowLogPreview] = useState(false);
   const [fuSubmitting, setFuSubmitting] = useState(false);
   const fuSubmittingRef = useRef(false);
@@ -373,6 +573,21 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     }
   };
 
+  const refreshChangelogs = useCallback(async () => {
+    if (!cloudEnabled) return;
+    setChangelogsLoading(true);
+    try {
+      const list = await remoteApi.fetchAppChangelogs();
+      if (Array.isArray(list) && list.length > 0) {
+        setRemoteChangelogs(list);
+      }
+    } catch {
+      // Keep existing cached changelogs or fallback on transient failure.
+    } finally {
+      setChangelogsLoading(false);
+    }
+  }, [cloudEnabled]);
+
   useEffect(() => {
     const wasOpen = wasOpenRef.current;
     wasOpenRef.current = open;
@@ -396,15 +611,33 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
       setContactEmail(accountEmail);
     }
     if (!cloudEnabled) return;
+    let cancelled = false;
+    setChangelogsLoading(true);
     remoteApi
       .fetchAppChangelogs()
       .then((list) => {
-        if (Array.isArray(list) && list.length > 0) {
+        if (!cancelled && Array.isArray(list) && list.length > 0) {
           setRemoteChangelogs(list);
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setChangelogsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [open, initialTab, initialCategory, accountEmail, cloudEnabled]);
+
+  useEffect(() => {
+    if (!open || tab !== "about" || !focusChangelog || !cloudEnabled) return;
+    const rafId = window.requestAnimationFrame(() => {
+      changelogSectionRef.current?.scrollIntoView({ block: "start", behavior: "smooth" });
+    });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [open, tab, focusChangelog, cloudEnabled]);
 
   useEffect(() => {
     if (open && (tab === "about" || tab === "feedback")) {
@@ -502,43 +735,54 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
 
   if (!open) return null;
 
-  const appendImageFile = (file: File) => {
-    if (screenshots.length >= 3) return;
-    if (file.size > 5 * 1024 * 1024) {
+  const showImageReadError = (err: unknown) => {
+    if (err === "too_large") {
       onShowToast(t("app.fbImageTooLargeToast"));
+    } else if (err === "unsupported") {
+      onShowToast(t("app.fbImageUnsupportedToast"));
+    } else {
+      onShowToast(t("app.fbImageReadFailedToast"));
+    }
+  };
+
+  const appendImageFile = (file: File) => {
+    if (screenshotsLenRef.current >= MAX_FEEDBACK_SCREENSHOTS) {
+      onShowToast(t("app.fbImageLimitToast"));
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = typeof reader.result === "string" ? reader.result : "";
-      if (!dataUrl) return;
-      setScreenshots((prev) =>
-        prev.length >= 3
-          ? prev
-          : [
-              ...prev,
-              {
-                file_name: file.name || `screenshot_${prev.length + 1}.png`,
-                content_type: file.type || "image/png",
-                data_base64: dataUrl,
-              },
-            ]
-      );
-    };
-    reader.readAsDataURL(file);
+    const targetIdx = screenshotsLenRef.current + 1;
+    void normalizeFeedbackImageFile(file, targetIdx)
+      .then((upload) => {
+        setScreenshots((prev) => {
+          if (prev.length >= MAX_FEEDBACK_SCREENSHOTS) {
+            onShowToast(t("app.fbImageLimitToast"));
+            return prev;
+          }
+          screenshotsLenRef.current = prev.length + 1;
+          return [...prev, upload];
+        });
+      })
+      .catch(showImageReadError);
+  };
+
+  const appendImageFiles = (files: File[]) => {
+    if (files.length === 0) return;
+    const remaining = MAX_FEEDBACK_SCREENSHOTS - screenshotsLenRef.current;
+    if (remaining <= 0) {
+      onShowToast(t("app.fbImageLimitToast"));
+      return;
+    }
+    if (files.length > remaining) {
+      onShowToast(t("app.fbImageLimitToast"));
+    }
+    files.slice(0, remaining).forEach(appendImageFile);
   };
 
   const handlePaste = (e: React.ClipboardEvent) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    for (let i = 0; i < items.length; i += 1) {
-      const item = items[i];
-      if (item && item.type.startsWith("image/")) {
-        const file = item.getAsFile();
-        if (file) {
-          appendImageFile(file);
-        }
-      }
+    const pastedImages = extractClipboardImageFiles(e.clipboardData);
+    if (pastedImages.length > 0) {
+      e.preventDefault();
+      appendImageFiles(pastedImages);
     }
   };
 
@@ -728,29 +972,36 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
   };
 
   const appendFollowupImageFile = (file: File) => {
-    if (fuScreenshots.length >= 3) return;
-    if (file.size > 5 * 1024 * 1024) {
-      onShowToast(t("app.fbImageTooLargeToast"));
+    if (fuScreenshotsLenRef.current >= MAX_FEEDBACK_SCREENSHOTS) {
+      onShowToast(t("app.fbImageLimitToast"));
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = typeof reader.result === "string" ? reader.result : "";
-      if (!dataUrl) return;
-      setFuScreenshots((prev) =>
-        prev.length >= 3
-          ? prev
-          : [
-              ...prev,
-              {
-                file_name: file.name || `screenshot_${prev.length + 1}.png`,
-                content_type: file.type || "image/png",
-                data_base64: dataUrl,
-              },
-            ]
-      );
-    };
-    reader.readAsDataURL(file);
+    const targetIdx = fuScreenshotsLenRef.current + 1;
+    void normalizeFeedbackImageFile(file, targetIdx)
+      .then((upload) => {
+        setFuScreenshots((prev) => {
+          if (prev.length >= MAX_FEEDBACK_SCREENSHOTS) {
+            onShowToast(t("app.fbImageLimitToast"));
+            return prev;
+          }
+          fuScreenshotsLenRef.current = prev.length + 1;
+          return [...prev, upload];
+        });
+      })
+      .catch(showImageReadError);
+  };
+
+  const appendFollowupImageFiles = (files: File[]) => {
+    if (files.length === 0) return;
+    const remaining = MAX_FEEDBACK_SCREENSHOTS - fuScreenshotsLenRef.current;
+    if (remaining <= 0) {
+      onShowToast(t("app.fbImageLimitToast"));
+      return;
+    }
+    if (files.length > remaining) {
+      onShowToast(t("app.fbImageLimitToast"));
+    }
+    files.slice(0, remaining).forEach(appendFollowupImageFile);
   };
 
   const openFollowupComposer = (item: CloudFeedbackStatusItem, mode: "comment" | "reopen") => {
@@ -758,6 +1009,8 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     setFuText("");
     setFuRating(null);
     setFuScreenshots([]);
+    fuScreenshotsLenRef.current = 0;
+    setFuDropActive(false);
     setFuShowLogPreview(false);
     setFuConsentVersion(true);
     setFuConsentSystem(mode === "reopen");
@@ -767,6 +1020,9 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     if (mode === "reopen") {
       void refreshDiagSnapshot(false);
     }
+    requestAnimationFrame(() => {
+      fuTextareaRef.current?.focus();
+    });
   };
 
   const handleFollowupSubmit = async (e: React.FormEvent, item: CloudFeedbackStatusItem) => {
@@ -1037,12 +1293,36 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
               </div>
 
               {cloudEnabled && (
-                <>
-                  <div style={{ fontSize: 13, fontWeight: 700 }}>{t("app.aboutChangelogHeading")}</div>
+                <div
+                  ref={changelogSectionRef}
+                  id="about-changelog-section"
+                  style={{ display: "flex", flexDirection: "column", gap: 10 }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <div style={{ fontSize: 13, fontWeight: 700 }}>{t("app.aboutChangelogHeading")}</div>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      disabled={changelogsLoading}
+                      onClick={() => void refreshChangelogs()}
+                      aria-label={t("desk.refresh")}
+                      style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 11.5, gap: 4 }}
+                    >
+                      <RefreshCw className={`size-3.5 ${changelogsLoading ? "animate-spin" : ""}`} />
+                      <span>{t("desk.refresh")}</span>
+                    </Button>
+                  </div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                     {changelogs.map((cl) => {
-                      const title = isZh ? cl.title_zh : cl.title_en;
-                      const items = isZh ? cl.items_zh : cl.items_en;
+                      const title = isZh ? cl.title_zh || cl.title_en : cl.title_en || cl.title_zh;
+                      const items = isZh
+                        ? cl.items_zh && cl.items_zh.length > 0
+                          ? cl.items_zh
+                          : cl.items_en
+                        : cl.items_en && cl.items_en.length > 0
+                          ? cl.items_en
+                          : cl.items_zh;
                       return (
                         <div
                           key={cl.version}
@@ -1072,7 +1352,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                       );
                     })}
                   </div>
-                </>
+                </div>
               )}
             </>
           )}
@@ -1141,21 +1421,42 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
 
               {/* Optional Screenshots */}
               <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  if (!mainDropActive) setMainDropActive(true);
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setMainDropActive(false);
+                  }
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setMainDropActive(false);
+                  const files = Array.from(e.dataTransfer?.files ?? []);
+                  appendImageFiles(files);
+                }}
                 style={{
                   padding: "9px 11px",
                   borderRadius: 9,
                   background: "var(--bg-elevated)",
-                  border: "1px solid var(--border-subtle)",
+                  border: mainDropActive
+                    ? "1px dashed var(--accent, var(--primary))"
+                    : "1px solid var(--border-subtle)",
                   display: "flex",
                   flexDirection: "column",
                   gap: 8,
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                  <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                    {t("app.fbScreenshotsLabel")}
+                  <span style={{ fontSize: 12, color: "var(--text-secondary)", display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <span>{t("app.fbScreenshotsLabel")}</span>
+                    <code style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                      {screenshots.length}/{MAX_FEEDBACK_SCREENSHOTS}
+                    </code>
                   </span>
-                  {screenshots.length < 3 && (
+                  {screenshots.length < MAX_FEEDBACK_SCREENSHOTS && (
                     <Button
                       type="button"
                       variant="outline" size="sm"
@@ -1168,7 +1469,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept="image/png,image/jpeg,image/webp"
+                    accept="image/png,image/jpeg,image/webp,image/bmp,image/gif"
                     multiple
                     tabIndex={-1}
                     aria-hidden="true"
@@ -1183,7 +1484,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                     }}
                     onChange={(e) => {
                       const files = Array.from(e.target.files ?? []);
-                      files.slice(0, 3 - screenshots.length).forEach(appendImageFile);
+                      appendImageFiles(files);
                       e.target.value = "";
                     }}
                   />
@@ -2087,14 +2388,10 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                           <form
                             onSubmit={(e) => void handleFollowupSubmit(e, item)}
                             onPaste={(e) => {
-                              const items = e.clipboardData?.items;
-                              if (!items) return;
-                              for (let i = 0; i < items.length; i += 1) {
-                                const it = items[i];
-                                if (it && it.type.startsWith("image/")) {
-                                  const file = it.getAsFile();
-                                  if (file) appendFollowupImageFile(file);
-                                }
+                              const pastedImages = extractClipboardImageFiles(e.clipboardData);
+                              if (pastedImages.length > 0) {
+                                e.preventDefault();
+                                appendFollowupImageFiles(pastedImages);
                               }
                             }}
                             style={{
@@ -2143,6 +2440,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                             )}
 
                             <Textarea
+                              ref={fuTextareaRef}
                               rows={3}
                               required
                               value={fuText}
@@ -2154,6 +2452,112 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                               }
                               style={{ resize: "vertical", minHeight: 72, padding: "7px 9px", lineHeight: 1.5 }}
                             />
+
+                            {/* Optional Follow-up Screenshots */}
+                            <div
+                              onDragOver={(e) => {
+                                e.preventDefault();
+                                if (!fuDropActive) setFuDropActive(true);
+                              }}
+                              onDragLeave={(e) => {
+                                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                                  setFuDropActive(false);
+                                }
+                              }}
+                              onDrop={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setFuDropActive(false);
+                                const files = Array.from(e.dataTransfer?.files ?? []);
+                                appendFollowupImageFiles(files);
+                              }}
+                              style={{
+                                padding: "8px 10px",
+                                borderRadius: 8,
+                                background: "var(--bg-elevated)",
+                                border: fuDropActive
+                                  ? "1px dashed var(--accent, var(--primary))"
+                                  : "1px solid var(--border-subtle)",
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 8,
+                              }}
+                            >
+                              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                                <span style={{ fontSize: 11.5, color: "var(--text-secondary)", display: "inline-flex", alignItems: "center", gap: 6 }}>
+                                  <span>{t("app.fbScreenshotsLabel")}</span>
+                                  <code style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                                    {fuScreenshots.length}/{MAX_FEEDBACK_SCREENSHOTS}
+                                  </code>
+                                </span>
+                                {fuScreenshots.length < MAX_FEEDBACK_SCREENSHOTS && (
+                                  <Button
+                                    type="button"
+                                    variant="outline" size="sm"
+                                    style={{ height: 24, minHeight: 24, fontSize: 11, padding: "0 8px" }}
+                                    onClick={() => fuFileInputRef.current?.click()}
+                                  >
+                                    {t("app.fbAddScreenshotBtn")}
+                                  </Button>
+                                )}
+                                <input
+                                  ref={fuFileInputRef}
+                                  type="file"
+                                  accept="image/png,image/jpeg,image/webp,image/bmp,image/gif"
+                                  multiple
+                                  tabIndex={-1}
+                                  aria-hidden="true"
+                                  style={{
+                                    position: "fixed",
+                                    left: "50%",
+                                    top: "50%",
+                                    width: 1,
+                                    height: 1,
+                                    opacity: 0,
+                                    pointerEvents: "none",
+                                  }}
+                                  onChange={(e) => {
+                                    const files = Array.from(e.target.files ?? []);
+                                    appendFollowupImageFiles(files);
+                                    e.target.value = "";
+                                  }}
+                                />
+                              </div>
+                              {fuScreenshots.length > 0 && (
+                                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                                  {fuScreenshots.map((shot, idx) => (
+                                    <div
+                                      key={idx}
+                                      style={{
+                                        position: "relative",
+                                        width: 84,
+                                        height: 64,
+                                        borderRadius: 7,
+                                        overflow: "hidden",
+                                        border: "1px solid var(--border-subtle)",
+                                        background: "#000",
+                                      }}
+                                    >
+                                      <img
+                                        src={shot.data_base64}
+                                        alt={shot.file_name}
+                                        style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                                      />
+                                      <Button
+                                        type="button"
+                                        aria-label={t("desk.removeScreenshot") + " " + (idx + 1)}
+                                        size="icon-xs"
+                                        variant="default"
+                                        className="absolute top-0.5 right-0.5"
+                                        onClick={() => setFuScreenshots((prev) => prev.filter((_, i) => i !== idx))}
+                                      >
+                                        ×
+                                      </Button>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
 
                             <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 11.5 }}>
                               <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, cursor: "pointer" }}>
@@ -2337,53 +2741,6 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                                 </div>
                               )}
 
-                              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                                {fuScreenshots.length < 3 && (
-                                  <Button
-                                    type="button"
-                                    variant="outline" size="sm"
-                                    style={{ height: 24, minHeight: 24, fontSize: 11, padding: "0 8px" }}
-                                    onClick={() => fuFileInputRef.current?.click()}
-                                  >
-                                    {t("app.fbAddScreenshotBtn")}
-                                  </Button>
-                                )}
-                                <input
-                                  ref={fuFileInputRef}
-                                  type="file"
-                                  accept="image/png,image/jpeg,image/webp"
-                                  multiple
-                                  style={{ display: "none" }}
-                                  onChange={(e) => {
-                                    const files = Array.from(e.target.files ?? []);
-                                    files.slice(0, 3 - fuScreenshots.length).forEach(appendFollowupImageFile);
-                                    e.target.value = "";
-                                  }}
-                                />
-                                {fuScreenshots.map((shot, idx) => (
-                                  <span
-                                    key={idx}
-                                    style={{
-                                      display: "inline-flex",
-                                      alignItems: "center",
-                                      gap: 4,
-                                      padding: "2px 6px",
-                                      borderRadius: 5,
-                                      background: "var(--bg-elevated)",
-                                      border: "1px solid var(--border-subtle)",
-                                      fontSize: 10.5,
-                                    }}
-                                  >
-                                    {shot.file_name}
-                                    <Button
-                                      type="button" aria-label={t("desk.removeScreenshot") + ": " + shot.file_name} size="icon-xs" variant="ghost"
-                                      onClick={() => setFuScreenshots((prev) => prev.filter((_, i) => i !== idx))}
-                                    >
-                                      ×
-                                    </Button>
-                                  </span>
-                                ))}
-                              </div>
                             </div>
 
                             <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>

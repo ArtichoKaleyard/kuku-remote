@@ -346,6 +346,7 @@ pub(crate) mod imp {
                             prefer_hevc: false,
                             target_codec: kuku_proto::VideoFrameCodec::H264AnnexB,
                             stream_tag: "vaapi-probe",
+                            high_compression: true,
                         };
                         if let Ok(mut enc) = VaapiEncoder::new_from_match(va, m.clone(), &test_params) {
                             let y_len = 256 * 144;

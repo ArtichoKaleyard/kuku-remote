@@ -528,6 +528,9 @@
     "fbSubmittingBtn": "Envoi…",
     "fbSubmittedToast": "Merci ! Votre avis a été transmis.",
     "fbImageTooLargeToast": "Chaque capture doit faire moins de 5 Mo",
+    "fbImageUnsupportedToast": "Format d’image non pris en charge. Veuillez utiliser PNG, JPEG, WebP, BMP ou GIF.",
+    "fbImageLimitToast": "Vous pouvez joindre jusqu’à 3 captures d’écran",
+    "fbImageReadFailedToast": "Impossible de lire la capture d’écran. Veuillez la sélectionner ou la coller à nouveau.",
     "fbHistoryEmpty": "Aucun ticket d’avis.",
     "fbHistoryRefreshBtn": "Actualiser",
     "fbHistorySearchPlaceholder": "Rechercher par ID, description ou réponses...",
@@ -2050,6 +2053,7 @@
     "targetOfflineSignalingToast": "Cible hors ligne. Vérifiez qu’elle est allumée et connectée.",
     "targetHostingDisabledToast": "Mode hôte désactivé sur la cible.",
     "selfConnectionForbiddenToast": "Impossible de contrôler cet appareil depuis lui-même",
+    "circularControlForbiddenToast": "Boucle de contrôle à distance circulaire détectée (A→B→A) et bloquée pour éviter toute récursion",
     "crossAccountForbiddenToast": "La cible appartient à un autre compte ; contrôle bloqué",
     "guardActViewing": "👁 Visualisation de l’écran",
     "guardActMouseClick": "🖱 Clics et souris",
@@ -4385,7 +4389,12 @@
     "updatesEmptyDesc": "Tous les plugins installés sont à jour.",
     "communityBadge": "Communauté · {author}",
     "noDescriptionFallback": "Aucune description fournie par l'auteur.",
-    "versionUpgradeLabel": "Actuelle v{from} → Dernière v{to}"
+    "versionUpgradeLabel": "Actuelle v{from} → Dernière v{to}",
+    "feedbackLoading": "Chargement des retours...",
+    "feedbackLoadFailed": "Échec du chargement des retours : {error}",
+    "reviewsLoading": "Chargement des avis...",
+    "reviewsLoadFailed": "Échec du chargement des avis : {error}",
+    "retryBtn": "Réessayer"
   },
   "pluginCatalog": {
     "terminal": {

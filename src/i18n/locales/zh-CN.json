@@ -527,6 +527,9 @@
     "fbSubmittingBtn": "正在提交...",
     "fbSubmittedToast": "感谢您的反馈！工单已提交，支持人员将人工审阅并回复。",
     "fbImageTooLargeToast": "单张截图不能超过 5 MB",
+    "fbImageUnsupportedToast": "不支持的图片格式，请上传 PNG、JPEG、WebP、BMP 或 GIF 图片",
+    "fbImageLimitToast": "最多只能添加 3 张截图",
+    "fbImageReadFailedToast": "读取截图失败，请重新选择或粘贴图片",
     "fbHistoryEmpty": "暂无反馈记录。",
     "fbHistoryRefreshBtn": "刷新回复状态",
     "fbHistorySearchPlaceholder": "搜索编号、描述或回复内容...",
@@ -2049,6 +2052,7 @@
     "targetOfflineSignalingToast": "目标被控设备当前未在线（可能已休眠、断网或退出客户端），请确认被控端开启并联网后重试",
     "targetHostingDisabledToast": "目标设备尚未开启「允许本机被控」，请先在该设备的安全中心开启被控开关",
     "selfConnectionForbiddenToast": "不能远程连接本机自身（已自动拦截自连）",
+    "circularControlForbiddenToast": "检测到循环远控链路（A→B→A），已自动拦截以避免死循环",
     "crossAccountForbiddenToast": "目标设备属于其他账号，已拦截跨账号远控请求",
     "guardActViewing": "👁 正在实时观看屏幕",
     "guardActMouseClick": "🖱 正在点击与操控鼠标",
@@ -4384,7 +4388,12 @@
     "updatesEmptyDesc": "当前所有已安装插件均为最新版本。",
     "communityBadge": "社区 · {author}",
     "noDescriptionFallback": "作者暂未填写插件简介。",
-    "versionUpgradeLabel": "当前 v{from} → 最新 v{to}"
+    "versionUpgradeLabel": "当前 v{from} → 最新 v{to}",
+    "feedbackLoading": "正在加载反馈记录...",
+    "feedbackLoadFailed": "加载反馈记录失败：{error}",
+    "reviewsLoading": "正在加载评分评价...",
+    "reviewsLoadFailed": "加载评分评价失败：{error}",
+    "retryBtn": "重试"
   },
   "pluginCatalog": {
     "terminal": {

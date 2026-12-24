@@ -6,6 +6,7 @@ import {
   useState,
 } from "react";
 import { remoteApi } from "../api/remote";
+import { PluginActionSlot } from "../plugins/PluginActionSlot";
 import type {
   ConnectedHostView,
   DiscoveredPeer,
@@ -992,63 +993,26 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
                 {/* Footer Quick Action Strip */}
                 <div className="kr-wall-tile-foot">
                   <div className="kr-wall-foot-left">
-                    {supportsTerminal && (
-                      <Button
-                        type="button"
-                        size="sm" variant="ghost"
-                        disabled={tile.state !== "live" || !tile.host || !tile.target}
-                        title={t("wall.openTerminalBtn")}
-                        aria-label={t("wall.openTerminalBtn")}
-                        onClick={() => {
-                          if (tile.host && tile.target) {
-                            onOpenTerminal(tile.host.host_id, tile.target.id);
-                          }
-                        }}
-                      >
-                        <svg
-                          width="14"
-                          height="14"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="1.95"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          aria-hidden="true"
-                        >
-                          <polyline points="4 17 10 11 4 5" />
-                          <line x1="12" y1="19" x2="20" y2="19" />
-                        </svg>
-                        <span>{t("wall.openTerminalBtn")}</span>
-                      </Button>
-                    )}
-
-                    {tile.state === "live" && tile.host && tile.target && (
-                      <Button
-                        type="button"
-                        size="sm" variant="ghost"
-                        title={t("wall.openTransferBtn")}
-                        aria-label={t("wall.openTransferBtn")}
-                        onClick={() =>
-                          onOpenTransfer(tile.host!.host_id, tile.target!.id)
-                        }
-                      >
-                        <svg
-                          width="14"
-                          height="14"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="1.9"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          aria-hidden="true"
-                        >
-                          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
-                        </svg>
-                        <span>{t("wall.openTransferBtn")}</span>
-                      </Button>
-                    )}
+                    <PluginActionSlot
+                      slot="wall.tile.action"
+                      variant="wall-tile"
+                      ctx={{
+                        t,
+                        deviceId: tile.host?.host_id ?? null,
+                        online: tile.state === "live",
+                        connected: tile.state === "live" && Boolean(tile.host && tile.target),
+                        isHeadless: tile.isHeadlessServer,
+                        supportsTerminal,
+                        onOpenTerminal:
+                          tile.host && tile.target
+                            ? () => onOpenTerminal(tile.host!.host_id, tile.target!.id)
+                            : undefined,
+                        onOpenTransfer:
+                          tile.host && tile.target
+                            ? () => onOpenTransfer(tile.host!.host_id, tile.target!.id)
+                            : undefined,
+                      }}
+                    />
 
                     {supportsVmLifecycle && tile.host && tile.target && (
                       <Button

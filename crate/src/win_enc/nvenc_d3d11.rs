@@ -46,16 +46,17 @@ use crate::nvenc_abi::{
     NV_ENC_BUFFER_FORMAT_NV12, NV_ENC_CAPS_HEIGHT_MAX, NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE,
     NV_ENC_CAPS_SUPPORT_DYN_RES_CHANGE, NV_ENC_CAPS_WIDTH_MAX, NV_ENC_CODEC_AV1_GUID,
     NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_DEVICE_TYPE_DIRECTX,
-    NV_ENC_ERR_NEED_MORE_INPUT, NV_ENC_INPUT_IMAGE, NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX,
-    NV_ENC_PIC_FLAG_FORCEIDR, NV_ENC_PIC_FLAG_OUTPUT_SPSPPS, NV_ENC_PIC_STRUCT_FRAME,
-    NV_ENC_PIC_TYPE_I, NV_ENC_PIC_TYPE_IDR, NV_ENC_PRESET_LOW_LATENCY_HP_GUID,
-    NV_ENC_PRESET_P1_GUID, NV_ENC_RECONFIG_FLAG_FORCE_IDR, NV_ENC_RECONFIG_FLAG_RESET_ENCODER,
-    NV_ENC_SUCCESS, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, NV_ENC_TUNING_INFO_UNDEFINED,
-    NvEncCapsParam, NvEncConfig, NvEncCreateBitstreamBuffer, NvEncInitializeParams,
-    NvEncLockBitstream, NvEncMapInputResource, NvEncOpenEncodeSessionExParams, NvEncPicParams,
-    NvEncPresetConfig, NvEncReconfigureParams, NvEncRegisterResource, NvEncodeApiFunctionList,
-    NvencApiProfile, apply_nvenc_rc_and_codec_params_for_codec, is_session_limit_error,
-    nvenc_status_name,
+    NV_ENC_ERR_INVALID_PARAM, NV_ENC_ERR_NEED_MORE_INPUT, NV_ENC_ERR_UNSUPPORTED_PARAM,
+    NV_ENC_INPUT_IMAGE, NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX, NV_ENC_PIC_FLAG_FORCEIDR,
+    NV_ENC_PIC_FLAG_OUTPUT_SPSPPS, NV_ENC_PIC_STRUCT_FRAME, NV_ENC_PIC_TYPE_I, NV_ENC_PIC_TYPE_IDR,
+    NV_ENC_PRESET_LOW_LATENCY_HP_GUID, NV_ENC_PRESET_P1_GUID, NV_ENC_RECONFIG_FLAG_FORCE_IDR,
+    NV_ENC_RECONFIG_FLAG_RESET_ENCODER, NV_ENC_SUCCESS, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+    NV_ENC_TUNING_INFO_UNDEFINED, NvEncCapsParam, NvEncConfig, NvEncCreateBitstreamBuffer,
+    NvEncInitializeParams, NvEncLockBitstream, NvEncMapInputResource,
+    NvEncOpenEncodeSessionExParams, NvEncPicParams, NvEncPresetConfig, NvEncReconfigureParams,
+    NvEncRegisterResource, NvEncodeApiFunctionList, NvencApiProfile,
+    apply_nvenc_rc_and_codec_params_ex, is_session_limit_error, nvenc_status_name,
+    select_nvenc_realtime_preset_for_effort,
 };
 
 use super::dxgi_adapters::{enumerate_hardware_adapters, find_dxgi_adapter_by_luid};
@@ -895,6 +896,7 @@ pub(crate) struct WinD3d11NvencEncoder {
     applied_bitrate_bps: u32,
     explicit_qp_bounds: Option<(u32, u32)>,
     applied_qp_bounds: Option<(u8, u8)>,
+    enhanced_rc: bool,
     static_refinement_active: bool,
     last_rejected_reconfig: Option<ReconfigKey>,
     encode_config: Box<NvEncConfig>,
@@ -927,6 +929,7 @@ impl Drop for WinD3d11NvencEncoder {
 }
 
 impl WinD3d11NvencEncoder {
+    #[allow(dead_code)]
     pub(crate) fn new(
         width: u32,
         height: u32,
@@ -935,6 +938,29 @@ impl WinD3d11NvencEncoder {
         target_codec: VideoFrameCodec,
         explicit_qp: Option<(u8, u8)>,
         adapter: &WinAdapterCandidate,
+    ) -> Result<Self, NvencInitError> {
+        Self::new_with_effort(
+            width,
+            height,
+            fps,
+            bitrate_bps,
+            target_codec,
+            explicit_qp,
+            adapter,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_effort(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+        target_codec: VideoFrameCodec,
+        explicit_qp: Option<(u8, u8)>,
+        adapter: &WinAdapterCandidate,
+        high_compression: bool,
     ) -> Result<Self, NvencInitError> {
         let even_w = (width & !1).max(16);
         let even_h = (height & !1).max(16);
@@ -997,32 +1023,45 @@ impl WinD3d11NvencEncoder {
 
         let mut preset_cfg = NvEncPresetConfig::new_for_profile(lib.profile);
         let mut ex_err: Option<String> = None;
+        let preferred_preset_guid =
+            select_nvenc_realtime_preset_for_effort(even_w, even_h, eff_fps, high_compression);
+        let mut enhanced_rc = high_compression;
         let (chosen_preset_guid, chosen_tuning_info) =
             if let Some(get_ex) = lib.fn_list.nv_enc_get_encode_preset_config_ex {
-                let st = unsafe {
-                    get_ex(
-                        encoder,
-                        codec_guid,
-                        NV_ENC_PRESET_P1_GUID,
-                        NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
-                        &mut preset_cfg,
-                    )
-                };
-                if st == NV_ENC_SUCCESS {
-                    (NV_ENC_PRESET_P1_GUID, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY)
+                let mut picked = None;
+                let preset_candidates: &[Guid] = if !high_compression
+                    || preferred_preset_guid == NV_ENC_PRESET_P1_GUID
+                {
+                    &[NV_ENC_PRESET_P1_GUID]
                 } else {
+                    &[preferred_preset_guid, NV_ENC_PRESET_P1_GUID]
+                };
+                for &cand in preset_candidates {
+                    preset_cfg = NvEncPresetConfig::new_for_profile(lib.profile);
+                    let st = unsafe {
+                        get_ex(
+                            encoder,
+                            codec_guid,
+                            cand,
+                            NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+                            &mut preset_cfg,
+                        )
+                    };
+                    if st == NV_ENC_SUCCESS {
+                        picked = Some((cand, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY));
+                        break;
+                    }
                     let err_tail = nvenc_last_error(lib, encoder);
-                    let msg = format!(
-                        "nvEncGetEncodePresetConfigEx(v{}, P1, ULL) failed: {} ({st}) {err_tail}",
+                    ex_err = Some(format!(
+                        "nvEncGetEncodePresetConfigEx(v{}, ULL) failed: {} ({st}) {err_tail}",
                         lib.profile.label(),
                         nvenc_status_name(st)
-                    );
-                    ex_err = Some(msg);
-                    (
-                        NV_ENC_PRESET_LOW_LATENCY_HP_GUID,
-                        NV_ENC_TUNING_INFO_UNDEFINED,
-                    )
+                    ));
                 }
+                picked.unwrap_or((
+                    NV_ENC_PRESET_LOW_LATENCY_HP_GUID,
+                    NV_ENC_TUNING_INFO_UNDEFINED,
+                ))
             } else {
                 (
                     NV_ENC_PRESET_LOW_LATENCY_HP_GUID,
@@ -1030,7 +1069,7 @@ impl WinD3d11NvencEncoder {
                 )
             };
 
-        if chosen_preset_guid != NV_ENC_PRESET_P1_GUID {
+        if chosen_tuning_info == NV_ENC_TUNING_INFO_UNDEFINED {
             let get_legacy = lib.fn_list.nv_enc_get_encode_preset_config.ok_or_else(|| {
                 NvencInitError::Permanent(ex_err.clone().unwrap_or_else(|| {
                     "missing nvEncGetEncodePresetConfig in NVENC function list".into()
@@ -1062,12 +1101,13 @@ impl WinD3d11NvencEncoder {
         let eff_qp = Self::compute_effective_qp(even_w, even_h, eff_bps, explicit_qp_u32, false);
 
         let mut encode_config = Box::new(preset_cfg.preset_cfg);
-        apply_nvenc_rc_and_codec_params_for_codec(
+        apply_nvenc_rc_and_codec_params_ex(
             lib.profile,
             target_codec,
             eff_fps,
             eff_bps,
             eff_qp,
+            enhanced_rc,
             &mut encode_config,
         );
 
@@ -1087,7 +1127,42 @@ impl WinD3d11NvencEncoder {
         let init_fn = lib.fn_list.nv_enc_initialize_encoder.ok_or_else(|| {
             NvencInitError::Permanent("missing nvEncInitializeEncoder".to_owned())
         })?;
-        let init_st = unsafe { init_fn(encoder, &mut *init_params) };
+        let mut init_st = unsafe { init_fn(encoder, &mut *init_params) };
+        if (init_st == NV_ENC_ERR_UNSUPPORTED_PARAM || init_st == NV_ENC_ERR_INVALID_PARAM)
+            && enhanced_rc
+        {
+            enhanced_rc = false;
+            if chosen_tuning_info == NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY
+                && chosen_preset_guid != NV_ENC_PRESET_P1_GUID
+                && let Some(get_ex) = lib.fn_list.nv_enc_get_encode_preset_config_ex
+            {
+                let mut fb_cfg = NvEncPresetConfig::new_for_profile(lib.profile);
+                if unsafe {
+                    get_ex(
+                        encoder,
+                        codec_guid,
+                        NV_ENC_PRESET_P1_GUID,
+                        NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
+                        &mut fb_cfg,
+                    )
+                } == NV_ENC_SUCCESS
+                {
+                    *encode_config = fb_cfg.preset_cfg;
+                    init_params.preset_guid = NV_ENC_PRESET_P1_GUID;
+                }
+            }
+            apply_nvenc_rc_and_codec_params_ex(
+                lib.profile,
+                target_codec,
+                eff_fps,
+                eff_bps,
+                eff_qp,
+                false,
+                &mut encode_config,
+            );
+            init_params.encode_config = &raw mut *encode_config;
+            init_st = unsafe { init_fn(encoder, &mut *init_params) };
+        }
         if init_st != NV_ENC_SUCCESS {
             let err_tail = nvenc_last_error(lib, encoder);
             let msg = format!(
@@ -1156,6 +1231,7 @@ impl WinD3d11NvencEncoder {
             applied_bitrate_bps: eff_bps,
             explicit_qp_bounds: explicit_qp_u32,
             applied_qp_bounds: eff_qp,
+            enhanced_rc,
             static_refinement_active: false,
             last_rejected_reconfig: None,
             encode_config,
@@ -1447,12 +1523,13 @@ impl WinD3d11NvencEncoder {
 
         let prev_cfg = *self.encode_config;
         let prev_init = *self.init_params;
-        apply_nvenc_rc_and_codec_params_for_codec(
+        apply_nvenc_rc_and_codec_params_ex(
             self.lib.profile,
             self.codec,
             self.fps,
             self.bitrate_bps,
             desired_qp,
+            self.enhanced_rc,
             &mut self.encode_config,
         );
         self.init_params.encode_width = self.width;

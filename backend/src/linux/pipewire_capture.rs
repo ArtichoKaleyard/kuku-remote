@@ -42,7 +42,7 @@ use super::drm_uapi::{
 #[cfg(target_os = "linux")]
 use super::egl_detile::{
     CursorOverlayDesc, DmaBufDesc, blend_rgba_cursor_scaled, detile_dmabuf_to_rgba,
-    is_egl_detile_available, query_supported_dmabuf_modifiers,
+    is_egl_detile_available, last_egl_vendor, query_supported_dmabuf_modifiers,
 };
 #[cfg(any(target_os = "linux", test))]
 use super::pipewire_dl::NegotiatedVideoFormat;
@@ -419,6 +419,40 @@ struct StreamCallbackCtx {
 unsafe impl Send for StreamCallbackCtx {}
 #[cfg(target_os = "linux")]
 unsafe impl Sync for StreamCallbackCtx {}
+
+#[cfg(target_os = "linux")]
+fn env_force_pw_shm() -> bool {
+    std::env::var("KUKU_PW_FORCE_SHM").ok().is_some_and(|v| {
+        let t = v.trim();
+        t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn spa_data_type_label(data_type: u32) -> &'static str {
+    match data_type {
+        SPA_DATA_DMABUF => "DMABUF",
+        SPA_DATA_MEMFD => "MemFd",
+        SPA_DATA_MEMPTR => "MemPtr",
+        _ => "unknown",
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn format_drm_fourcc(fourcc: u32) -> String {
+    let bytes = fourcc.to_le_bytes();
+    let chars: String = bytes
+        .iter()
+        .map(|&b| {
+            if b.is_ascii_graphic() {
+                b as char
+            } else {
+                '?'
+            }
+        })
+        .collect();
+    format!("{chars}(0x{fourcc:08x})")
+}
 
 #[cfg(target_os = "linux")]
 fn spa_format_to_drm_fourcc(spa_fmt: u32) -> u32 {
@@ -1012,15 +1046,20 @@ unsafe extern "C" fn on_pw_process(data: *mut c_void) {
                     *ra = None;
                 }
                 if !ctx.first_frame_logged.swap(true, Ordering::AcqRel) {
+                    let fourcc = spa_format_to_drm_fourcc(fmt.spa_format);
+                    let egl_vendor = last_egl_vendor().unwrap_or_else(|| "none".to_owned());
                     tracing::info!(
                         node_id = ctx.node_id,
                         src_width = fmt.width,
                         src_height = fmt.height,
                         width = fw,
                         height = fh,
-                        data_type = d0.type_id,
+                        data_type = spa_data_type_label(d0.type_id),
+                        data_type_id = d0.type_id,
+                        fourcc = %format_drm_fourcc(fourcc),
                         spa_format = fmt.spa_format,
                         modifier = ?fmt.modifier,
+                        egl_vendor = %egl_vendor,
                         "Received first PipeWire ScreenCast frame"
                     );
                 }
@@ -1252,8 +1291,9 @@ impl ActivePortalContext {
             // Offer per-FourCC DMA-BUF modifier EnumFormat pods FIRST (matching PipeWire ScreenCast
             // best practices so KWin/Mutter select zero-copy GPU DMA-BUF) and SHM pod LAST as fallback.
             let shm_pod = build_enum_video_format_pod(60);
+            let force_shm = env_force_pw_shm();
             let mut dmabuf_pods = Vec::new();
-            if egl_dmabuf_ok {
+            if egl_dmabuf_ok && !force_shm {
                 for (spa_fmt, fourcc) in [
                     (SPA_VIDEO_FORMAT_BGRX, DRM_FORMAT_XRGB8888),
                     (SPA_VIDEO_FORMAT_BGRA, DRM_FORMAT_ARGB8888),
@@ -1290,7 +1330,8 @@ impl ActivePortalContext {
             tracing::info!(
                 node_id = s.node_id,
                 egl_dmabuf_ok,
-                dmabuf_first = egl_dmabuf_ok,
+                force_shm,
+                dmabuf_first = egl_dmabuf_ok && !force_shm,
                 dmabuf_pod_count,
                 logical_w = s.logical_w,
                 logical_h = s.logical_h,

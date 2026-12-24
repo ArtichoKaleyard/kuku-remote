@@ -244,6 +244,34 @@ pub fn is_current_connect_auto_reconnect() -> bool {
 }
 
 #[allow(clippy::type_complexity)]
+static GLOBAL_CONTROLLER_DEVICE_ID: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+fn global_controller_device_id_slot() -> &'static RwLock<Option<String>> {
+    GLOBAL_CONTROLLER_DEVICE_ID.get_or_init(|| RwLock::new(None))
+}
+
+/// Registers the local device ID so outbound KRP `Hello` handshakes carry a stable
+/// `client_id` instead of a random UUID when no explicit override is provided.
+pub fn init_global_controller_device_id(device_id: &str) {
+    let clean = device_id.trim();
+    if clean.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = global_controller_device_id_slot().write() {
+        *g = Some(clean.to_owned());
+    }
+}
+
+/// Returns the registered local controller device ID, if initialized.
+pub fn active_controller_device_id() -> Option<String> {
+    global_controller_device_id_slot()
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|s| !s.trim().is_empty())
+}
+
+#[allow(clippy::type_complexity)]
 static AUTH_PENDING_NOTIFIER: OnceLock<
     RwLock<Option<Arc<dyn Fn(AuthPendingNotice) + Send + Sync>>>,
 > = OnceLock::new();
@@ -2030,11 +2058,22 @@ pub(crate) fn try_coalesce_wheel_scroll(acc: &mut [u8], next: &[u8]) -> bool {
     if !dx0.is_finite() || !dy0.is_finite() || !dx1.is_finite() || !dy1.is_finite() {
         return false;
     }
-    let sum_dx = (dx0 + dx1).clamp(-4096.0, 4096.0);
-    let sum_dy = (dy0 + dy1).clamp(-4096.0, 4096.0);
+    // Cap coalesced scroll bursts per packet (pixels: ±480px, lines: ±20) so TCP stalls
+    // never bundle a dozen detents into one sudden jump while preserving gesture delta.
+    let max_delta = if acc[1] == 0 { 480.0 } else { 20.0 };
+    let sum_dx = dx0 + dx1;
+    let sum_dy = dy0 + dy1;
+    if sum_dx.abs() > max_delta || sum_dy.abs() > max_delta {
+        return false;
+    }
     acc[2..6].copy_from_slice(&sum_dx.to_le_bytes());
     acc[6..10].copy_from_slice(&sum_dy.to_le_bytes());
     true
+}
+
+#[inline]
+pub(crate) fn should_send_target_bind_via_udp(has_active_mouse_buttons: bool) -> bool {
+    !has_active_mouse_buttons
 }
 
 fn default_port_forward_mode_str() -> String {
@@ -2707,6 +2746,10 @@ pub struct KrpRemoteClient {
     udp_loss_events_count: AtomicU64,
     udp_nack_sent_count: AtomicU64,
     udp_loss_pli_count: AtomicU64,
+    udp_reasm_inflight_count: AtomicUsize,
+    udp_reasm_oldest_inflight_seq: AtomicU32,
+    udp_orphan_pkts_count: AtomicU64,
+    udp_no_progress_frames_count: AtomicU64,
     last_reliable_hover_sync_ms: AtomicU64,
     pending_trailing_hover: Mutex<Option<(u64, Vec<u8>)>>,
     tcp_video_frames_rx: AtomicU64,
@@ -3820,6 +3863,7 @@ impl KrpRemoteClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
+            .or_else(active_controller_device_id)
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let ctrl_kp = crate::e2ee::active_controller_identity();
         let controller_pubkey_hex = Some(ctrl_kp.pubkey_hex());
@@ -4574,6 +4618,10 @@ impl KrpRemoteClient {
             udp_loss_events_count: AtomicU64::new(0),
             udp_nack_sent_count: AtomicU64::new(0),
             udp_loss_pli_count: AtomicU64::new(0),
+            udp_reasm_inflight_count: AtomicUsize::new(0),
+            udp_reasm_oldest_inflight_seq: AtomicU32::new(0),
+            udp_orphan_pkts_count: AtomicU64::new(0),
+            udp_no_progress_frames_count: AtomicU64::new(0),
             last_reliable_hover_sync_ms: AtomicU64::new(0),
             pending_trailing_hover: Mutex::new(None),
             tcp_video_frames_rx: AtomicU64::new(0),
@@ -4763,11 +4811,22 @@ impl KrpRemoteClient {
                                         cli_bh.udp_nack_sent_count.load(Ordering::Relaxed);
                                     let pli_cnt =
                                         cli_bh.udp_loss_pli_count.load(Ordering::Relaxed);
+                                    let inflight_count =
+                                        cli_bh.udp_reasm_inflight_count.load(Ordering::Relaxed);
+                                    let oldest_inflight_seq = cli_bh
+                                        .udp_reasm_oldest_inflight_seq
+                                        .load(Ordering::Relaxed);
+                                    let orphan_pkts =
+                                        cli_bh.udp_orphan_pkts_count.load(Ordering::Relaxed);
+                                    let fec_recovered =
+                                        cli_bh.fec_recovered_count.load(Ordering::Relaxed);
+                                    let no_progress_frames =
+                                        cli_bh.udp_no_progress_frames_count.load(Ordering::Relaxed);
                                     kuku_proto::record_diag(
                                         kuku_proto::DiagLevel::Warn,
                                         "net.udp",
                                         &format!(
-                                            "{reason}; demoting UDP video to TCP (round={udp_demote_round} drought_streak={udp_demote_round} loss={loss_cnt} nack={nack_cnt} pli={pli_cnt} host_platform={} host_ver={host_ver} last_frag_ms={last_frag_ms} tcp_frames_rx={tcp_frames_rx} via_relay={})",
+                                            "{reason}; demoting UDP video to TCP (round={udp_demote_round} drought_streak={udp_demote_round} loss={loss_cnt} nack={nack_cnt} pli={pli_cnt} inflight_count={inflight_count} oldest_inflight_seq={oldest_inflight_seq} orphan_pkts={orphan_pkts} fec_recovered={fec_recovered} no_progress_frames={no_progress_frames} host_platform={} host_ver={host_ver} last_frag_ms={last_frag_ms} tcp_frames_rx={tcp_frames_rx} via_relay={})",
                                             cli_bh.host_platform,
                                             cli_bh.via_relay,
                                         ),
@@ -5237,6 +5296,8 @@ impl KrpRemoteClient {
                                 if reasm.has_inflight() {
                                     reasm.reset();
                                     cli_udp.first_orphan_frag_ms.store(0, Ordering::Relaxed);
+                                    cli_udp.udp_reasm_inflight_count.store(0, Ordering::Relaxed);
+                                    cli_udp.udp_reasm_oldest_inflight_seq.store(0, Ordering::Relaxed);
                                     cli_udp.frames.set_reasm_oldest_inflight_seq(0);
                                 }
                                 return;
@@ -5246,12 +5307,21 @@ impl KrpRemoteClient {
                                 *observed_reasm_epoch = cur_epoch;
                                 reasm.reset();
                                 cli_udp.first_orphan_frag_ms.store(0, Ordering::Relaxed);
+                                cli_udp.udp_reasm_inflight_count.store(0, Ordering::Relaxed);
+                                cli_udp.udp_reasm_oldest_inflight_seq.store(0, Ordering::Relaxed);
                                 cli_udp.frames.set_reasm_oldest_inflight_seq(0);
                             }
                             let outcome = reasm.push_datagram(kind, plain, Instant::now());
+                            let oldest_inflight_seq = reasm.oldest_inflight_seq();
+                            cli_udp
+                                .udp_reasm_inflight_count
+                                .store(reasm.inflight_count(), Ordering::Relaxed);
+                            cli_udp
+                                .udp_reasm_oldest_inflight_seq
+                                .store(oldest_inflight_seq, Ordering::Relaxed);
                             cli_udp
                                 .frames
-                                .set_reasm_oldest_inflight_seq(reasm.oldest_inflight_seq());
+                                .set_reasm_oldest_inflight_seq(oldest_inflight_seq);
                             for (nack_seq, missing_idxs) in outcome.nack_requests {
                                 if let Ok(nack_pkt) = crate::udp_fast::seal_client_video_nack(
                                     &ep_rx.cipher,
@@ -5304,6 +5374,12 @@ impl KrpRemoteClient {
                                     // Orphan pre-IDR or post-gap P-frames do not produce decodable
                                     // video; keep tracking them as orphan activity so UDP drought /
                                     // blackhole breakers still fire when IDR bursts keep dropping.
+                                    cli_udp
+                                        .udp_no_progress_frames_count
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    cli_udp
+                                        .udp_orphan_pkts_count
+                                        .fetch_add(1, Ordering::Relaxed);
                                     let last_v =
                                         cli_udp.last_udp_video_rx_ms.load(Ordering::Relaxed);
                                     cli_udp
@@ -5325,6 +5401,11 @@ impl KrpRemoteClient {
                                     .last_udp_video_frag_rx_ms
                                     .swap(cur_mono_ms, Ordering::Relaxed);
                                 let last_v = cli_udp.last_udp_video_rx_ms.load(Ordering::Relaxed);
+                                if last_v == 0 || cur_mono_ms.saturating_sub(last_v) >= 500 {
+                                    cli_udp
+                                        .udp_orphan_pkts_count
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
                                 let cur_first =
                                     cli_udp.first_orphan_frag_ms.load(Ordering::Relaxed);
                                 if cur_first == 0
@@ -5363,6 +5444,8 @@ impl KrpRemoteClient {
                             if is_udp_video_demoted_at(demoted_until, cur_mono_ms) {
                                 reasm.reset();
                                 cli_udp.first_orphan_frag_ms.store(0, Ordering::Relaxed);
+                                cli_udp.udp_reasm_inflight_count.store(0, Ordering::Relaxed);
+                                cli_udp.udp_reasm_oldest_inflight_seq.store(0, Ordering::Relaxed);
                                 cli_udp.frames.set_reasm_oldest_inflight_seq(0);
                                 continue;
                             }
@@ -5371,9 +5454,16 @@ impl KrpRemoteClient {
                             if !reasm.has_inflight() {
                                 cli_udp.first_orphan_frag_ms.store(0, Ordering::Relaxed);
                             }
+                            let oldest_inflight_seq = reasm.oldest_inflight_seq();
+                            cli_udp
+                                .udp_reasm_inflight_count
+                                .store(reasm.inflight_count(), Ordering::Relaxed);
+                            cli_udp
+                                .udp_reasm_oldest_inflight_seq
+                                .store(oldest_inflight_seq, Ordering::Relaxed);
                             cli_udp
                                 .frames
-                                .set_reasm_oldest_inflight_seq(reasm.oldest_inflight_seq());
+                                .set_reasm_oldest_inflight_seq(oldest_inflight_seq);
                             for (nack_seq, missing_idxs) in tlp_nacks {
                                 if let Ok(nack_pkt) = crate::udp_fast::seal_client_video_nack(
                                     &ep_rx.cipher,
@@ -6834,7 +6924,9 @@ impl KrpRemoteClient {
             target_id: tid.to_owned(),
         }
         .encode();
-        let _ = self.try_send_udp_ctrl_now(&encoded);
+        if should_send_target_bind_via_udp(self.has_active_mouse_buttons.load(Ordering::Acquire)) {
+            let _ = self.try_send_udp_ctrl_now(&encoded);
+        }
         let _ = self.high_tx.send(OutboundItem::Binary(encoded));
     }
 
@@ -11514,6 +11606,8 @@ fn bind_connected_client_udp_socket_with_mode(
     peer_sock: std::net::SocketAddr,
     prefer_physical_nic: bool,
 ) -> Option<(tokio::net::UdpSocket, bool)> {
+    let tun_active = crate::discovery::is_any_tun_adapter_active();
+    let allow_if_pin = !cfg!(target_os = "android") || !tun_active;
     let try_build =
         |nic_bind: Option<(std::net::IpAddr, Option<u32>)>| -> Option<std::net::UdpSocket> {
             let domain = if peer_sock.is_ipv6() {
@@ -11532,17 +11626,19 @@ fn bind_connected_client_udp_socket_with_mode(
             let _ = sref.set_send_buffer_size(4 * 1024 * 1024);
             let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
             if let Some((local_ip, if_idx)) = nic_bind {
-                match local_ip {
-                    std::net::IpAddr::V4(_) => {
-                        crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
-                    }
-                    std::net::IpAddr::V6(_) => {
-                        crate::discovery::bind_ipv6_socket_to_interface(&sref, if_idx);
+                if allow_if_pin {
+                    match local_ip {
+                        std::net::IpAddr::V4(_) => {
+                            crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+                        }
+                        std::net::IpAddr::V6(_) => {
+                            crate::discovery::bind_ipv6_socket_to_interface(&sref, if_idx);
+                        }
                     }
                 }
                 let bind_sa = std::net::SocketAddr::new(local_ip, 0);
                 if raw_sock.bind(&bind_sa.into()).is_err() {
-                    if local_ip.is_ipv6() {
+                    if allow_if_pin && local_ip.is_ipv6() {
                         crate::discovery::bind_ipv6_socket_to_interface(&sref, None);
                     }
                     return None;
@@ -11572,7 +11668,7 @@ fn bind_connected_client_udp_socket_with_mode(
     let (std_udp, used_phys) = match peer_sock.ip() {
         std::net::IpAddr::V4(v4) if prefer_physical_nic => {
             let phys_cand = crate::discovery::find_local_physical_lan_bind_v4(v4).or_else(|| {
-                if crate::discovery::should_bypass_tun_for_v4(v4) {
+                if allow_if_pin && crate::discovery::should_bypass_tun_for_v4(v4) {
                     crate::discovery::find_primary_physical_egress_v4_for_target_if_tun_active(v4)
                 } else {
                     None
@@ -11604,7 +11700,7 @@ fn bind_connected_client_udp_socket_with_mode(
             (u, false)
         }
         std::net::IpAddr::V6(v6) if prefer_physical_nic => {
-            let phys_v6_cand = if crate::discovery::is_global_unicast_ipv6(v6) {
+            let phys_v6_cand = if allow_if_pin && crate::discovery::is_global_unicast_ipv6(v6) {
                 crate::discovery::find_primary_physical_egress_v6_if_tun_active()
             } else {
                 None
@@ -13955,19 +14051,26 @@ mod tests {
             )
         };
 
-        // 10-byte matching line_units sum deltas and clamp to [-4096, 4096]
+        // 10-byte matching line_units sum deltas and refuse to exceed ±20.0 (lines)
         let mut a = mk10(1, 1.5, -3.0);
         let b = mk10(1, 2.5, -4.5);
         assert!(try_coalesce_wheel_scroll(&mut a, &b));
         assert_eq!(read_dx_dy(&a), (4.0, -7.5));
-        let huge = mk10(1, 5000.0, -5000.0);
-        assert!(try_coalesce_wheel_scroll(&mut a, &huge));
-        assert_eq!(read_dx_dy(&a), (4096.0, -4096.0));
+        let ok_line_edge = mk10(1, 16.0, -12.5);
+        assert!(try_coalesce_wheel_scroll(&mut a, &ok_line_edge));
+        assert_eq!(read_dx_dy(&a), (20.0, -20.0));
+        let over_line = mk10(1, 1.0, 0.0);
+        assert!(!try_coalesce_wheel_scroll(&mut a, &over_line));
+        assert_eq!(read_dx_dy(&a), (20.0, -20.0));
 
-        // 11-byte phase=0 coalesces; non-zero phase boundaries rejected
-        let mut p0 = mk11(0, 10.0, 20.0, 0);
-        assert!(try_coalesce_wheel_scroll(&mut p0, &mk11(0, 5.0, -8.0, 0)));
-        assert_eq!(read_dx_dy(&p0), (15.0, 12.0));
+        // 11-byte pixel mode (line_units == 0) caps coalescing at ±480.0 so stalls never bundle 12 detents
+        let mut p0 = mk11(0, 120.0, -120.0, 0);
+        assert!(try_coalesce_wheel_scroll(&mut p0, &mk11(0, 120.0, -120.0, 0)));
+        assert!(try_coalesce_wheel_scroll(&mut p0, &mk11(0, 120.0, -120.0, 0)));
+        assert!(try_coalesce_wheel_scroll(&mut p0, &mk11(0, 120.0, -120.0, 0)));
+        assert_eq!(read_dx_dy(&p0), (480.0, -480.0));
+        assert!(!try_coalesce_wheel_scroll(&mut p0, &mk11(0, 120.0, -120.0, 0)));
+        assert_eq!(read_dx_dy(&p0), (480.0, -480.0));
         assert!(!try_coalesce_wheel_scroll(&mut p0, &mk11(0, 1.0, 1.0, 1)));
         let mut p1 = mk11(0, 1.0, 1.0, 1);
         assert!(!try_coalesce_wheel_scroll(&mut p1, &mk11(0, 1.0, 1.0, 0)));
@@ -13980,6 +14083,12 @@ mod tests {
         assert!(!try_coalesce_wheel_scroll(&mut a, &bad_op));
         assert!(!try_coalesce_wheel_scroll(&mut a, &mk10(1, f32::NAN, 1.0)));
         assert!(!try_coalesce_wheel_scroll(&mut a, &mk10(1, 1.0, f32::INFINITY)));
+    }
+
+    #[test]
+    fn target_bind_skips_udp_while_mouse_button_is_held() {
+        assert!(should_send_target_bind_via_udp(false));
+        assert!(!should_send_target_bind_via_udp(true));
     }
 
     #[test]

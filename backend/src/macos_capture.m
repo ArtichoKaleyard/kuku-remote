@@ -320,8 +320,16 @@ static void kuku_vt_apply_bitrate(VTCompressionSessionRef session, uint32_t bps)
     // (`fb_c7e4e6ef`), and `1.15x / 0.5s` default so sudden motion or IDR spikes never blow past
     // the requested bitrate cap.
     BOOL strictCap = (clampedBps <= 25000000u);
-    double periodSecs = 0.5;
-    double burstMult = strictCap ? 1.08 : 1.15;
+    BOOL ultraNarrow = (clampedBps <= 3500000u);
+    // Keep high compression effort on all normal/WAN/relay streams (<= 25 Mbps);
+    // switch to lowest-latency speed mode only on abundant > 25 Mbps links.
+    VTSessionSetProperty(
+        session,
+        kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+        strictCap ? kCFBooleanFalse : kCFBooleanTrue
+    );
+    double periodSecs = (!strictCap || ultraNarrow) ? 0.5 : 1.0;
+    double burstMult = ultraNarrow ? 1.08 : (strictCap ? 1.18 : 1.15);
     int64_t rawWindowBytes = (int64_t)llround(((double)clampedBps / 8.0) * burstMult * periodSecs);
     int64_t minWindowBytes = (clampedBps <= 3000000u) ? (32 * 1024) : (96 * 1024);
     if (rawWindowBytes < minWindowBytes) rawWindowBytes = minWindowBytes;

@@ -7597,6 +7597,7 @@ struct RecentDirectP2pEntry {
     nic_fp: u64,
     won_at: Instant,
     recent_hint_at: Instant,
+    consecutive_failures: u8,
 }
 
 #[derive(Default)]
@@ -7667,6 +7668,7 @@ impl RecentDirectP2pTable {
                 nic_fp,
                 won_at: now,
                 recent_hint_at: now,
+                consecutive_failures: 0,
             },
         );
     }
@@ -7720,13 +7722,30 @@ impl RecentDirectP2pTable {
         });
     }
 
+    #[cfg(test)]
     fn remove_addr(&mut self, target_device_id: &str) {
+        self.record_failure_or_remove(target_device_id, false);
+    }
+
+    fn record_failure_or_remove(
+        &mut self,
+        target_device_id: &str,
+        preserve_on_single_transient: bool,
+    ) {
         let key = target_device_id.trim();
         if key.is_empty() {
             return;
         }
         if let Some(entry) = self.entries.get_mut(key) {
-            entry.winning_addr = None;
+            if preserve_on_single_transient {
+                entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                if entry.consecutive_failures >= 2 {
+                    entry.winning_addr = None;
+                }
+            } else {
+                entry.winning_addr = None;
+                entry.consecutive_failures = 0;
+            }
         }
     }
 
@@ -7802,12 +7821,64 @@ fn clear_recent_direct_p2p_peers() {
     }
 }
 
-fn remove_recent_direct_p2p_peer(target_device_id: &str) {
+fn record_recent_direct_p2p_failure(target_device_id: &str, same_lan: bool) {
     if let Some(lock) = RECENT_DIRECT_P2P_PEERS.get()
         && let Ok(mut g) = lock.lock()
     {
-        g.remove_addr(target_device_id);
+        g.record_failure_or_remove(target_device_id, same_lan);
     }
+}
+
+
+fn format_probe_error_sample(addr: &str, err: &str) -> String {
+    let trimmed = addr.trim();
+    let (proto, rest) = if let Some((scheme, body)) = trimmed.split_once("://") {
+        let lower_scheme = scheme.to_ascii_lowercase();
+        let proto = match lower_scheme.as_str() {
+            "udp" => "udp",
+            "wss" => "wss",
+            "ws" => "ws",
+            _ => "tcp",
+        };
+        (proto, body)
+    } else {
+        ("tcp", trimmed)
+    };
+    let safe_authority = rest.split(['/', '?']).next().unwrap_or(rest);
+    let safe_addr = safe_authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(safe_authority);
+    let first_line = err.lines().next().unwrap_or(err).trim();
+    let lower_line = first_line.to_ascii_lowercase();
+    let cut = [
+        "token=",
+        "token:",
+        "pin=",
+        "pin:",
+        "secret=",
+        "key=",
+        "api_key=",
+        "password=",
+        "cookie:",
+        "authorization",
+        "bearer ",
+    ]
+        .iter()
+        .filter_map(|needle| lower_line.find(needle))
+        .min()
+        .unwrap_or(first_line.len());
+    let summary_src = first_line
+        .get(..cut)
+        .unwrap_or(first_line)
+        .trim()
+        .trim_end_matches([';', ',', '?', '&']);
+    let summary: String = if summary_src.is_empty() {
+        "redacted".to_owned()
+    } else {
+        summary_src.chars().take(72).collect()
+    };
+    format!("{proto}/{safe_addr}: {summary}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9669,6 +9740,7 @@ fn is_terminal_host_auth_error(err: &str) -> bool {
         || err.contains("target_hosting_disabled")
         || err.contains("RELAY_QUOTA_EXCEEDED")
         || err.contains("manual_rejected")
+        || err.contains("circular_control_forbidden")
         || err.contains("connection_cancelled")
         || err.contains("unauthorized")
         || err.contains("auth_required")
@@ -10657,6 +10729,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     || lower.contains("totp")
                     || lower.contains("kicked_by_host_user")
                     || lower.contains("self_connection_forbidden")
+                    || lower.contains("circular_control_forbidden")
                     || lower.contains("agent_shield_paused")
                     || lower.contains("manual_approval")
                     || lower.contains("invalid_pin")
@@ -10786,7 +10859,14 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     std::net::IpAddr::V4(v4) => crate::discovery::is_cgnat_or_sdwan_ipv4(v4),
                 })
         });
-    let lan_probe_timeout = Duration::from_millis((net_prof.lan_probe_timeout_ms as u64).max(750));
+    let tun_active = crate::discovery::is_any_tun_adapter_active();
+    let lan_probe_floor_ms = if tun_active && locality == PeerLanLocality::SameLan {
+        1200u64
+    } else {
+        750u64
+    };
+    let lan_probe_timeout =
+        Duration::from_millis((net_prof.lan_probe_timeout_ms as u64).max(lan_probe_floor_ms));
     let wan_probe_timeout = Duration::from_millis(net_prof.wan_probe_timeout_ms as u64);
     let stun_timeout_dur = Duration::from_millis(net_prof.stun_timeout_ms as u64);
     let allow_ipv6_ctrl = net_prof.enable_ipv6_direct;
@@ -10823,6 +10903,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
         punch_ready_cands: std::sync::atomic::AtomicUsize,
         prflx_arrived: Arc<std::sync::atomic::AtomicBool>,
         failure_reason: std::sync::Mutex<Option<String>>,
+        probe_err_samples: std::sync::Mutex<Vec<String>>,
         emitted: std::sync::atomic::AtomicBool,
     }
     impl P2pDiagStats {
@@ -10832,6 +10913,21 @@ async fn smart_connect_mesh_node_internal_unboxed(
             {
                 *g = Some(reason.to_owned());
             }
+        }
+        fn record_probe_err(&self, addr: &str, err: &str) {
+            if let Ok(mut g) = self.probe_err_samples.lock()
+                && g.len() < 4
+            {
+                g.push(format_probe_error_sample(addr, err));
+            }
+        }
+        fn format_probe_errs(&self) -> String {
+            self.probe_err_samples
+                .lock()
+                .ok()
+                .filter(|g| !g.is_empty())
+                .map(|g| format!("[{}]", g.join(" | ")))
+                .unwrap_or_else(|| "[]".to_owned())
         }
         fn emit_once(&self, target_id: &str, outcome: &str, err_override: Option<&str>) {
             if self.emitted.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -10991,6 +11087,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
             });
             set.spawn(async move {
                 let _lan_guard = lan_guard;
+                let addr_for_diag = addr.clone();
                 let probe_fut = tokio::time::timeout(probe_timeout, async move {
                     crate::client::KrpRemoteClient::connect_probe_with_account(
                         &addr, &cname, &cos, pin_c, tok_c, uid_c,
@@ -11011,7 +11108,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     Some(att_id) => crate::client::with_connect_attempt_id(att_id, id_scoped).await,
                     None => id_scoped.await,
                 };
-                (identity_verified, res)
+                (identity_verified, addr_for_diag, res)
             });
         };
 
@@ -12524,42 +12621,53 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     }
                 }
                 res = set.join_next(), if !set.is_empty() => {
-                    if let Some(Ok((probe_verified, Ok(probe_res)))) = res {
-                        match probe_res {
-                            Ok(stage_guard) => {
-                                if !target_for_p2p.trim().is_empty()
-                                    && stage_guard.host_id() != target_for_p2p.trim()
-                                {
-                                    drop(stage_guard);
-                                    continue;
-                                }
-                                set.abort_all();
-                                drop(set);
-                                return Ok((stage_guard, TransportPathKind::DirectP2p));
-                            }
-                            Err(err)
-                                if err.contains("HOST_IDENTITY_MISMATCH")
-                                    || err.contains("host_identity_mismatch") =>
-                            {
-                                continue;
-                            }
-                            Err(err) if is_terminal_host_auth_error(&err) => {
-                                let is_cross = err.contains("cross-account")
-                                    || err.contains("cross_account");
-                                if !is_cross && probe_verified {
+                    match res {
+                        Some(Ok((probe_verified, probe_addr, Ok(probe_res)))) => {
+                            match probe_res {
+                                Ok(stage_guard) => {
+                                    if !target_for_p2p.trim().is_empty()
+                                        && stage_guard.host_id() != target_for_p2p.trim()
+                                    {
+                                        p2p_diag_for_direct
+                                            .record_probe_err(&probe_addr, "host_id_mismatch");
+                                        drop(stage_guard);
+                                        continue;
+                                    }
                                     set.abort_all();
                                     drop(set);
-                                    return Err((err, true));
+                                    return Ok((stage_guard, TransportPathKind::DirectP2p));
                                 }
-                                if best_auth_err
-                                    .as_ref()
-                                    .is_none_or(|(_, def)| !*def && probe_verified)
+                                Err(err)
+                                    if err.contains("HOST_IDENTITY_MISMATCH")
+                                        || err.contains("host_identity_mismatch") =>
                                 {
-                                    best_auth_err = Some((err, probe_verified));
+                                    p2p_diag_for_direct.record_probe_err(&probe_addr, &err);
+                                    continue;
+                                }
+                                Err(err) if is_terminal_host_auth_error(&err) => {
+                                    let is_cross = err.contains("cross-account")
+                                        || err.contains("cross_account");
+                                    if !is_cross && probe_verified {
+                                        set.abort_all();
+                                        drop(set);
+                                        return Err((err, true));
+                                    }
+                                    if best_auth_err
+                                        .as_ref()
+                                        .is_none_or(|(_, def)| !*def && probe_verified)
+                                    {
+                                        best_auth_err = Some((err, probe_verified));
+                                    }
+                                }
+                                Err(err) => {
+                                    p2p_diag_for_direct.record_probe_err(&probe_addr, &err);
                                 }
                             }
-                            Err(_) => {}
                         }
+                        Some(Ok((_, probe_addr, Err(_elapsed)))) => {
+                            p2p_diag_for_direct.record_probe_err(&probe_addr, "timeout");
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -12661,7 +12769,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
             winner
         } else if p2p_exhausted {
             drop(direct_p2p_fut);
-            remove_recent_direct_p2p_peer(&node.device_id);
+            record_recent_direct_p2p_failure(&node.device_id, same_lan_subnet);
             p2p_diag_guard.emit("relay_p2p_exhausted", None);
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Info,
@@ -12747,13 +12855,14 @@ async fn smart_connect_mesh_node_internal_unboxed(
                             if definitive && is_terminal_host_auth_error(&p2p_err) {
                                 return Err(p2p_err);
                             }
-                            remove_recent_direct_p2p_peer(&node.device_id);
+                            record_recent_direct_p2p_failure(&node.device_id, same_lan_subnet);
                             if same_lan_subnet {
+                                let probe_errs = p2p_diag_stats.format_probe_errs();
                                 kuku_proto::record_diag(
                                     kuku_proto::DiagLevel::Warn,
                                     "net.connect",
                                     &format!(
-                                        "LAN direct failed for target={} (lan_cands={}): {p2p_err}; falling back to relay",
+                                        "LAN direct failed for target={} (lan_cands={}): {p2p_err}; probe_errs={probe_errs}; falling back to relay",
                                         node.device_id, lan_cands_count
                                     ),
                                 );
@@ -12817,14 +12926,15 @@ async fn smart_connect_mesh_node_internal_unboxed(
                                 (p2p_stage, p2p_kind)
                             } else {
                                 drop(direct_p2p_fut);
-                                remove_recent_direct_p2p_peer(&node.device_id);
+                                record_recent_direct_p2p_failure(&node.device_id, same_lan_subnet);
                                 p2p_diag_guard.emit("relay_timeout", Some("p2p_not_won_before_relay"));
                                 if same_lan_subnet {
+                                    let probe_errs = p2p_diag_stats.format_probe_errs();
                                     kuku_proto::record_diag(
                                         kuku_proto::DiagLevel::Warn,
                                         "net.connect",
                                         &format!(
-                                            "smart_connect used {:?} instead of LAN for target={} rtt={}ms",
+                                            "smart_connect used {:?} instead of LAN for target={} rtt={}ms probe_errs={probe_errs}",
                                             relay_kind,
                                             node.device_id,
                                             relay_stage.handshake_rtt_ms()
@@ -18833,6 +18943,19 @@ mod tests {
         assert_eq!(table.lookup("dev-evict", fp_wifi, t0 + Duration::from_secs(1)), None);
         assert!(table.has_hint("dev-evict", Some(fp_wifi), t0 + Duration::from_secs(5)));
         assert!(!table.has_hint("dev-evict", Some(fp_wifi), t0 + RECENT_DIRECT_P2P_HINT_TTL));
+
+        // SameLan transient probe failure preserves winning_addr on 1st failure, evicts on 2nd.
+        table.record("dev-lan", "192.168.1.20:17582", fp_wifi, t0);
+        table.record_failure_or_remove("dev-lan", true);
+        assert_eq!(
+            table.lookup("dev-lan", fp_wifi, t0 + Duration::from_secs(1)),
+            Some("192.168.1.20:17582".to_owned())
+        );
+        table.record_failure_or_remove("dev-lan", true);
+        assert_eq!(
+            table.lookup("dev-lan", fp_wifi, t0 + Duration::from_secs(1)),
+            None
+        );
     }
 
     #[test]

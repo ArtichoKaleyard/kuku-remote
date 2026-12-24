@@ -1,4 +1,5 @@
 import {
+  AlertCircle,
   ArrowLeft,
   BookOpen,
   CheckCircle2,
@@ -8,6 +9,7 @@ import {
   Flag,
   History,
   Layers,
+  Loader2,
   MessageSquare,
   PackagePlus,
   Play,
@@ -254,6 +256,8 @@ export function PluginCenterView({
   const [feedbackBusy, setFeedbackBusy] = useState(false);
   const [myFeedbackOpen, setMyFeedbackOpen] = useState(false);
   const [myFeedbackLoading, setMyFeedbackLoading] = useState(false);
+  const [myFeedbackError, setMyFeedbackError] = useState<string | null>(null);
+  const myFeedbackReqSeqRef = useRef(0);
   const [myFeedbackItems, setMyFeedbackItems] = useState<
     Array<{
       id: string;
@@ -273,6 +277,8 @@ export function PluginCenterView({
     version: string;
   } | null>(null);
   const [reviewsLoading, setReviewsLoading] = useState(false);
+  const [reviewsError, setReviewsError] = useState<string | null>(null);
+  const reviewsReqSeqRef = useRef(0);
   const [reviewsPage, setReviewsPage] = useState<{
     pluginId: string;
     totalDownloads: number;
@@ -385,6 +391,9 @@ export function PluginCenterView({
         return true;
       }
       if (reviewsTarget) {
+        reviewsReqSeqRef.current += 1;
+        setReviewsLoading(false);
+        setReviewsError(null);
         setReviewsTarget(null);
         return true;
       }
@@ -404,6 +413,7 @@ export function PluginCenterView({
     uninstallTarget,
     installDialogOpen,
     reportPluginId,
+    docsTarget,
     reviewsTarget,
     pendingInstallConfirm,
   ]);
@@ -1321,8 +1331,11 @@ export function PluginCenterView({
 
   const handleOpenMyFeedback = async () => {
     if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) return;
+    const seq = (myFeedbackReqSeqRef.current += 1);
     setMyFeedbackOpen(true);
+    setMyFeedbackError(null);
     if (!effectiveCloudBase || (!authToken && !isSignedIn)) {
+      setMyFeedbackLoading(false);
       setMyFeedbackItems([]);
       return;
     }
@@ -1330,21 +1343,33 @@ export function PluginCenterView({
     try {
       const remoteMod = await import("@/api/remote");
       const items = await remoteMod.fetchMyCloudPluginFeedback(effectiveCloudBase, authToken);
-      setMyFeedbackItems(items);
-    } catch {
-      setMyFeedbackItems([]);
+      if (seq === myFeedbackReqSeqRef.current) {
+        setMyFeedbackItems(items);
+      }
+    } catch (err) {
+      if (seq === myFeedbackReqSeqRef.current) {
+        setMyFeedbackItems([]);
+        setMyFeedbackError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setMyFeedbackLoading(false);
+      if (seq === myFeedbackReqSeqRef.current) {
+        setMyFeedbackLoading(false);
+      }
     }
   };
 
   const handleOpenReviews = async (target: { pluginId: string; name: string; version: string }) => {
     if (typeof __KUKU_STORE_CHANNEL__ !== "undefined" && __KUKU_STORE_CHANNEL__) return;
+    const seq = (reviewsReqSeqRef.current += 1);
     setReviewsTarget(target);
+    setReviewsError(null);
     setReviewsPage(null);
     setReviewRating(5);
     setReviewComment("");
-    if (!effectiveCloudBase) return;
+    if (!effectiveCloudBase) {
+      setReviewsLoading(false);
+      return;
+    }
     setReviewsLoading(true);
     try {
       const remoteMod = await import("@/api/remote");
@@ -1353,15 +1378,22 @@ export function PluginCenterView({
         target.pluginId,
         authToken
       );
-      setReviewsPage(page);
-      if (page.myReview) {
-        setReviewRating(page.myReview.rating);
-        setReviewComment(page.myReview.comment);
+      if (seq === reviewsReqSeqRef.current) {
+        setReviewsPage(page);
+        if (page.myReview) {
+          setReviewRating(page.myReview.rating);
+          setReviewComment(page.myReview.comment);
+        }
       }
-    } catch {
-      setReviewsPage(null);
+    } catch (err) {
+      if (seq === reviewsReqSeqRef.current) {
+        setReviewsPage(null);
+        setReviewsError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setReviewsLoading(false);
+      if (seq === reviewsReqSeqRef.current) {
+        setReviewsLoading(false);
+      }
     }
   };
 
@@ -1373,11 +1405,13 @@ export function PluginCenterView({
       return;
     }
     setReviewBusy(true);
+    const submitSeq = reviewsReqSeqRef.current;
+    const submitPluginId = reviewsTarget.pluginId;
     try {
       const remoteMod = await import("@/api/remote");
       await remoteMod.submitCloudPluginReview(
         effectiveCloudBase,
-        reviewsTarget.pluginId,
+        submitPluginId,
         {
           rating: reviewRating,
           comment: reviewComment.trim(),
@@ -1388,14 +1422,16 @@ export function PluginCenterView({
       onShowToast?.(t("plugins.reviewsSubmittedToast"));
       const page = await remoteMod.fetchCloudPluginReviews(
         effectiveCloudBase,
-        reviewsTarget.pluginId,
+        submitPluginId,
         authToken
       );
-      setReviewsPage(page);
+      if (reviewsReqSeqRef.current === submitSeq) {
+        setReviewsPage(page);
+      }
       setCloudCatalogItems((prev) =>
         prev.map((it) => {
           const cid = String(it.pluginId ?? it.plugin_id ?? "");
-          if (cid !== reviewsTarget.pluginId) return it;
+          if (cid !== submitPluginId) return it;
           return {
             ...it,
             ratingAvgX100: page.ratingAvgX100,
@@ -2934,7 +2970,12 @@ export function PluginCenterView({
         <Dialog
           open={Boolean(reviewsTarget)}
           onOpenChange={(open) => {
-            if (!open) setReviewsTarget(null);
+            if (!open) {
+              reviewsReqSeqRef.current += 1;
+              setReviewsLoading(false);
+              setReviewsError(null);
+              setReviewsTarget(null);
+            }
           }}
         >
           <DialogContent className="w-[min(calc(100dvw-24px),36rem)] max-h-[84dvh] max-w-xl overflow-y-auto">
@@ -2945,8 +2986,29 @@ export function PluginCenterView({
               </DialogDescription>
             </DialogHeader>
             {reviewsLoading ? (
-              <div className="py-6 text-center text-xs text-muted-foreground">
-                {t("plugins.loadingPanel")}
+              <div className="flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground">
+                <Loader2 className="size-4 animate-spin" />
+                <span>{t("plugins.reviewsLoading")}</span>
+              </div>
+            ) : reviewsError ? (
+              <div className="flex flex-col items-center gap-3 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-6 text-center text-xs text-destructive">
+                <div className="flex items-center gap-1.5 font-medium">
+                  <AlertCircle className="size-4 shrink-0" />
+                  <span>{t("plugins.reviewsLoadFailed", { error: reviewsError })}</span>
+                </div>
+                {reviewsTarget && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      void handleOpenReviews(reviewsTarget);
+                    }}
+                  >
+                    <RefreshCw className="mr-1.5 size-3.5" />
+                    {t("plugins.retryBtn")}
+                  </Button>
+                )}
               </div>
             ) : (
               <div className="flex flex-col gap-4 text-xs">
@@ -3104,7 +3166,16 @@ export function PluginCenterView({
               </div>
             )}
             <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setReviewsTarget(null)}>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  reviewsReqSeqRef.current += 1;
+                  setReviewsLoading(false);
+                  setReviewsError(null);
+                  setReviewsTarget(null);
+                }}
+              >
                 {t("plugins.closeBtn")}
               </Button>
             </DialogFooter>
@@ -3113,14 +3184,43 @@ export function PluginCenterView({
       )}
 
       {!isStore && (
-        <Dialog open={myFeedbackOpen} onOpenChange={setMyFeedbackOpen}>
+        <Dialog
+          open={myFeedbackOpen}
+          onOpenChange={(open) => {
+            setMyFeedbackOpen(open);
+            if (!open) {
+              myFeedbackReqSeqRef.current += 1;
+              setMyFeedbackLoading(false);
+              setMyFeedbackError(null);
+            }
+          }}
+        >
           <DialogContent className="w-[min(calc(100dvw-24px),36rem)] max-h-[82dvh] max-w-xl overflow-y-auto">
             <DialogHeader>
               <DialogTitle>{t("plugins.feedbackMyBtn")}</DialogTitle>
             </DialogHeader>
             {myFeedbackLoading ? (
-              <div className="py-6 text-center text-xs text-muted-foreground">
-                {t("plugins.loadingPanel")}
+              <div className="flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground">
+                <Loader2 className="size-4 animate-spin" />
+                <span>{t("plugins.feedbackLoading")}</span>
+              </div>
+            ) : myFeedbackError ? (
+              <div className="flex flex-col items-center gap-3 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-6 text-center text-xs text-destructive">
+                <div className="flex items-center gap-1.5 font-medium">
+                  <AlertCircle className="size-4 shrink-0" />
+                  <span>{t("plugins.feedbackLoadFailed", { error: myFeedbackError })}</span>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    void handleOpenMyFeedback();
+                  }}
+                >
+                  <RefreshCw className="mr-1.5 size-3.5" />
+                  {t("plugins.retryBtn")}
+                </Button>
               </div>
             ) : myFeedbackItems.length === 0 ? (
               <div className="py-6 text-center text-xs text-muted-foreground">
@@ -3161,7 +3261,16 @@ export function PluginCenterView({
               </div>
             )}
             <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setMyFeedbackOpen(false)}>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  myFeedbackReqSeqRef.current += 1;
+                  setMyFeedbackLoading(false);
+                  setMyFeedbackError(null);
+                  setMyFeedbackOpen(false);
+                }}
+              >
                 {t("plugins.closeBtn")}
               </Button>
             </DialogFooter>

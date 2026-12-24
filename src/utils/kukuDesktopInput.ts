@@ -714,3 +714,38 @@ export function normalizeDesktopWheel(e: {
     dy: roundAxis(-rawDy * scale),
   };
 }
+
+/**
+ * Normalizes desktop mouse button bitmasks for platform-specific quirks.
+ * On Android TV, USB/Bluetooth mice often report right-click as `0x08` (`BUTTON_BACK`),
+ * so remap `0x08` to right-click (`0x02`) while keeping non-TV side buttons untouched.
+ */
+export function normalizeDesktopMouseButtons(
+  rawButtons: number,
+  isAndroidTv: boolean
+): number {
+  const mask = rawButtons & 0x1f;
+  if (isAndroidTv && (mask & 0x08) !== 0) {
+    return (mask & ~0x08) | 0x02;
+  }
+  return mask;
+}
+
+/**
+ * Resolves the effective desktop pointer button bitmask.
+ * Real mouse events (`pointerType === "mouse"`) ignore `externalTrackpadButtons` so stale
+ * async native bridge masks never pollute mouse clicks or hover.
+ * Non-mouse events (e.g. `"touch"` / `"pen"`) merge `eventButtons | externalTrackpadButtons`.
+ */
+export function resolveDesktopMouseButtonMask(
+  pointerType: string,
+  eventButtons: number,
+  externalTrackpadButtons: number,
+  isAndroidTv: boolean
+): number {
+  const merged =
+    pointerType === "mouse"
+      ? eventButtons & 0x1f
+      : (eventButtons | externalTrackpadButtons) & 0x1f;
+  return normalizeDesktopMouseButtons(merged, isAndroidTv);
+}

@@ -54,7 +54,7 @@ import {
   useCustomDeviceGroups,
   type AssignableDeviceSummary,
 } from "../utils/deviceGroups";
-import { GroupFolderIcon, KukuLogo, WirelessSecondDisplayIcon } from "./Icons";
+import { GroupFolderIcon, KukuLogo } from "./Icons";
 import {
   inferEndpointScope,
   isLanEndpointAddr,
@@ -75,6 +75,7 @@ import {
 } from "./BentoDeviceWorkbench";
 import { hasActiveDevicePowerWebhook } from "../utils/devicePowerWebhook";
 import { usePluginEnabled, usePluginsSnapshot } from "../plugins/pluginRegistry";
+import { PluginActionSlot } from "../plugins/PluginActionSlot";
 import {
   isEmulatorHostEnabled,
   isKnownEmulatorHost,
@@ -399,7 +400,6 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     onRelaunchApp,
   } = props;
   const powerControlEnabled = usePluginEnabled("kuku.power-control");
-  const terminalEnabled = usePluginEnabled("kuku.terminal");
   const pluginSnap = usePluginsSnapshot();
   const emulatorSupportEnabled = useEmulatorSupportEnabled();
 
@@ -2351,209 +2351,102 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
 
                     {/* Horizontal Tool Bar (`NowDeviceToolBarView`) */}
                     <div className="kr-pro-device-toolbar">
-                      {terminalEnabled && (isDesktop ||
-                        (selectedItem.kind === "connected" &&
-                          Boolean(selectedItem.target.capabilities.terminal))) && (() => {
-                        const sshCfg = sshFallbackByDevice?.[selectedItem.deviceId];
-                        const canOpenOfflineSsh =
-                          (!selectedItem.online ||
-                            (selectedItem.kind === "cloud" && selectedItem.hostDisabled)) &&
-                          Boolean(sshCfg?.enabled && onOpenSshFallbackTerminal);
-                        const krpDisabled =
-                          connecting ||
-                          !selectedItem.online ||
-                          (selectedItem.kind === "cloud" && selectedItem.hostDisabled);
-                        return (
-                          <>
-                            <Button variant="ghost" size="xs"
-                              type="button"
-                              className="kr-pro-tool-btn"
-                              disabled={canOpenOfflineSsh ? false : krpDisabled}
-                              onClick={() => {
-                                if (canOpenOfflineSsh) {
-                                  onOpenSshFallbackTerminal?.({
-                                    deviceId: selectedItem.deviceId,
-                                    displayName: selectedItem.displayTitle,
-                                    osPlatform: osLabel,
-                                  });
-                                } else if (selectedItem.kind === "connected") {
-                                  onOpenTerminalForTarget(
-                                    selectedItem.host.host_id,
-                                    selectedItem.target.id
-                                  );
-                                } else if (selectedItem.online && !selectedItem.hostDisabled) {
-                                  onEnterCloudTarget(
-                                    selectedItem.node,
-                                    selectedItem.target?.id ?? "primary",
-                                    "terminal"
-                                  );
-                                }
-                              }}
-                            >
-                              <svg
-                                width="16"
-                                height="16"
-                                viewBox="0 0 24 24"
-                                fill="none"
-                                stroke="currentColor"
-                                strokeWidth="1.85"
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                              >
-                                <polyline points="4 17 10 11 4 5" />
-                                <line x1="12" y1="19" x2="20" y2="19" />
-                              </svg>
-                              <span>
-                                {canOpenOfflineSsh
-                                  ? t("sshFallback.openTerminalBtn")
-                                  : t("terminal.toolRemoteTerminal")}
-                              </span>
-                            </Button>
-                            {onOpenSshFallbackConfig && (
-                              <Button variant="ghost" size="xs"
-                                type="button"
-                                className={`kr-pro-tool-btn${sshCfg?.enabled ? " selected" : ""}`}
-                                onClick={() =>
-                                  onOpenSshFallbackConfig({
-                                    deviceId: selectedItem.deviceId,
-                                    displayName: selectedItem.displayTitle,
-                                    defaultHostHint:
-                                      selectedItem.kind === "connected"
-                                        ? selectedItem.host.addr
-                                        : selectedItem.node.lan_addrs?.[0] ||
-                                          selectedItem.node.wan_addrs?.[0] ||
-                                          "",
-                                  })
-                                }
-                              >
-                                <svg
-                                  width="16"
-                                  height="16"
-                                  viewBox="0 0 24 24"
-                                  fill="none"
-                                  stroke="currentColor"
-                                  strokeWidth="1.85"
-                                  strokeLinecap="round"
-                                  strokeLinejoin="round"
-                                >
-                                  <rect x="3" y="4" width="18" height="16" rx="2" />
-                                  <polyline points="7 9 10 12 7 15" />
-                                  <line x1="12" y1="15" x2="17" y2="15" />
-                                </svg>
-                                <span>
-                                  {sshCfg?.enabled
-                                    ? `${t("sshFallback.configShortBtn")} · ✓`
-                                    : t("sshFallback.configShortBtn")}
-                                </span>
-                              </Button>
-                            )}
-                          </>
-                        );
-                      })()}
-
-                      {isDesktop &&
-                        onOpenWirelessSecondDisplay &&
-                        (selectedItem.kind === "connected"
-                          ? isDesktopTargetSecondDisplayEligible(selectedItem.target)
-                          : isMeshNodeSecondDisplayEligible(selectedItem.node)) && (
-                          <Button variant="ghost" size="xs"
-                            type="button"
-                            className="kr-pro-tool-btn"
-                            disabled={
-                              !selectedItem.online ||
-                              (selectedItem.kind === "cloud" && selectedItem.hostDisabled)
+                      <PluginActionSlot
+                        slot="device.toolbar"
+                        variant="pro-toolbar"
+                        ctx={{
+                          t,
+                          deviceId: selectedItem.deviceId,
+                          deviceName: selectedItem.displayTitle,
+                          online: selectedItem.online,
+                          connected: selectedItem.kind === "connected",
+                          connecting,
+                          isDesktop,
+                          isAndroidOrVm: selectedAndroidCapable,
+                          hostDisabled:
+                            selectedItem.kind === "cloud" && selectedItem.hostDisabled,
+                          supportsTerminal:
+                            selectedItem.kind === "connected" &&
+                            Boolean(selectedItem.target.capabilities.terminal),
+                          supportsSecondDisplay:
+                            selectedItem.kind === "connected"
+                              ? isDesktopTargetSecondDisplayEligible(selectedItem.target)
+                              : isMeshNodeSecondDisplayEligible(selectedItem.node),
+                          apkInstalling,
+                          onWall,
+                          portMappingCount:
+                            portMappingActiveCountByDevice?.[selectedItem.deviceId] ?? 0,
+                          portMappingTotalCount: portMappingTotalActiveCount,
+                          sshFallbackEnabled: Boolean(
+                            sshFallbackByDevice?.[selectedItem.deviceId]?.enabled
+                          ),
+                          onOpenTerminal: () => {
+                            if (selectedItem.kind === "connected") {
+                              onOpenTerminalForTarget(
+                                selectedItem.host.host_id,
+                                selectedItem.target.id
+                              );
+                            } else if (selectedItem.online && !selectedItem.hostDisabled) {
+                              onEnterCloudTarget(
+                                selectedItem.node,
+                                selectedItem.target?.id ?? "primary",
+                                "terminal"
+                              );
                             }
-                            onClick={() =>
-                              onOpenWirelessSecondDisplay(
-                                selectedItem.kind === "connected"
-                                  ? selectedItem.host.host_id
-                                  : selectedItem.node.device_id
-                              )
+                          },
+                          onOpenSshFallbackTerminal: onOpenSshFallbackTerminal
+                            ? () =>
+                                onOpenSshFallbackTerminal({
+                                  deviceId: selectedItem.deviceId,
+                                  displayName: selectedItem.displayTitle,
+                                  osPlatform: osLabel,
+                                })
+                            : undefined,
+                          onOpenSshFallbackConfig: onOpenSshFallbackConfig
+                            ? () =>
+                                onOpenSshFallbackConfig({
+                                  deviceId: selectedItem.deviceId,
+                                  displayName: selectedItem.displayTitle,
+                                  defaultHostHint:
+                                    selectedItem.kind === "connected"
+                                      ? selectedItem.host.addr
+                                      : selectedItem.node.lan_addrs?.[0] ||
+                                        selectedItem.node.wan_addrs?.[0] ||
+                                        "",
+                                })
+                            : undefined,
+                          onOpenSecondDisplay: onOpenWirelessSecondDisplay
+                            ? () =>
+                                onOpenWirelessSecondDisplay(
+                                  selectedItem.kind === "connected"
+                                    ? selectedItem.host.host_id
+                                    : selectedItem.node.device_id
+                                )
+                            : undefined,
+                          onOpenPortMapping: onOpenPortMapping
+                            ? () =>
+                                onOpenPortMapping(selectedItem.deviceId, {
+                                  autoConnectIfOnline: true,
+                                })
+                            : undefined,
+                          onOpenTransfer: () => {
+                            if (selectedItem.kind === "connected") {
+                              onOpenTransferForTarget(
+                                selectedItem.host.host_id,
+                                selectedItem.target.id
+                              );
+                            } else if (selectedItem.online && !selectedItem.hostDisabled) {
+                              onEnterCloudTarget(
+                                selectedItem.node,
+                                selectedItem.target?.id ?? "display-0",
+                                "transfer"
+                              );
                             }
-                          >
-                            <WirelessSecondDisplayIcon size={16} />
-                            <span>{t("secondDisplay.shortBtn")}</span>
-                          </Button>
-                        )}
-
-                      {onOpenPortMapping && (() => {
-                        const devId = selectedItem.deviceId;
-                        const deviceActiveCount = portMappingActiveCountByDevice?.[devId] ?? 0;
-                        const badgeCount =
-                          deviceActiveCount > 0
-                            ? deviceActiveCount
-                            : portMappingTotalActiveCount;
-                        return (
-                          <Button variant="outline" size="xs"
-                            type="button"
-                            className={`kr-pro-tool-btn${deviceActiveCount > 0 ? " selected" : ""}`}
-                            onClick={() => onOpenPortMapping(devId, { autoConnectIfOnline: true })}
-                          >
-                            <svg
-                              width="16"
-                              height="16"
-                              viewBox="0 0 24 24"
-                              fill="none"
-                              stroke="currentColor"
-                              strokeWidth="1.85"
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                            >
-                              <polyline points="17 2 21 6 17 10" />
-                              <path d="M3 6h18" />
-                              <polyline points="7 14 3 18 7 22" />
-                              <path d="M21 18H3" />
-                            </svg>
-                            <span>{t("portMapping.entryBtn")}</span>
-                            {badgeCount > 0 && (
-                              <span
-                                style={{
-                                  display: "inline-flex",
-                                  alignItems: "center",
-                                  justifyContent: "center",
-                                  minWidth: 18,
-                                  height: 18,
-                                  padding: "0 5px",
-                                  borderRadius: 999,
-                                  fontSize: 11,
-                                  fontWeight: 700,
-                                  lineHeight: 1,
-                                  background: "var(--online-soft)",
-                                  color: "var(--online-text)",
-                                  border: "1px solid var(--online-border)",
-                                }}
-                              >
-                                {badgeCount}
-                              </span>
-                            )}
-                          </Button>
-                        );
-                      })()}
-
-                      <Button variant="ghost" size="xs"
-                        type="button"
-                        className="kr-pro-tool-btn"
-                        disabled={!selectedItem.online}
-                        onClick={() => {
-                          if (selectedItem.kind === "connected") {
-                            onOpenTransferForTarget(
-                              selectedItem.host.host_id,
-                              selectedItem.target.id
-                            );
-                          } else if (selectedItem.online && !selectedItem.hostDisabled) {
-                            onEnterCloudTarget(
-                              selectedItem.node,
-                              selectedItem.target?.id ?? "display-0",
-                              "transfer"
-                            );
-                          }
+                          },
+                          onToggleWallPin: toggleSelectedWallPin,
+                          onInstallApk: () => void handleInstallApkQuick(),
                         }}
-                      >
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
-                        </svg>
-                        <span>{t("proHome.toolFileTransfer")}</span>
-                      </Button>
+                      />
 
                       <Button variant="ghost" size="xs"
                         type="button"
@@ -2570,38 +2463,6 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                         </svg>
                         <span>{t("proHome.toolViewMode")}</span>
                       </Button>
-
-                      <Button variant="ghost" size="xs"
-                        type="button"
-                        className={`kr-pro-tool-btn${onWall ? " selected" : ""}`}
-                        onClick={toggleSelectedWallPin}
-                      >
-                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                          <rect x="3" y="3" width="8" height="8" rx="1.5" />
-                          <rect x="13" y="3" width="8" height="8" rx="1.5" />
-                          <rect x="3" y="13" width="8" height="8" rx="1.5" />
-                          <rect x="13" y="13" width="8" height="8" rx="1.5" />
-                        </svg>
-                        <span>
-                          {onWall ? t("proHome.toolOnScreenWall") : t("proHome.toolMultiScreen")}
-                        </span>
-                      </Button>
-
-                      {selectedAndroidCapable && (
-                        <Button variant="ghost" size="xs"
-                          type="button"
-                          className="kr-pro-tool-btn"
-                          disabled={selectedItem.kind !== "connected" || apkInstalling}
-                          onClick={() => void handleInstallApkQuick()}
-                        >
-                          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                            <polyline points="7 10 12 15 17 10" />
-                            <line x1="12" y1="15" x2="12" y2="3" />
-                          </svg>
-                          <span>{t("proHome.toolInstallApk")}</span>
-                        </Button>
-                      )}
 
                       {isVm &&
                         selectedItem.kind === "connected" &&

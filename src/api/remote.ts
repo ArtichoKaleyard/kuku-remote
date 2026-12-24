@@ -3595,6 +3595,54 @@ export const remoteApi = {
     return invoke<StageWindowTabsPayload>("merge_all_stage_windows_into_current");
   },
 
+  async setStageWindowViewportRect(params: {
+    leftCss: number;
+    topCss: number;
+    widthCss: number;
+    heightCss: number;
+    cssRotDeg: number;
+  }): Promise<void> {
+    if (!hasNativeRuntime()) {
+      return;
+    }
+    return invoke<void>("set_stage_window_viewport_rect", {
+      leftCss: params.leftCss,
+      topCss: params.topCss,
+      widthCss: params.widthCss,
+      heightCss: params.heightCss,
+      cssRotDeg: params.cssRotDeg,
+    });
+  },
+
+  async routeCrossWindowStagePointer(params: {
+    hostId: string;
+    buttons: number;
+    clientX: number;
+    clientY: number;
+    isUp: boolean;
+    focusOnUp: boolean;
+  }): Promise<{
+    handled: boolean;
+    target_window_label?: string | null;
+    target_id?: string | null;
+  }> {
+    if (!hasNativeRuntime()) {
+      return { handled: false };
+    }
+    return invoke<{
+      handled: boolean;
+      target_window_label?: string | null;
+      target_id?: string | null;
+    }>("route_cross_window_stage_pointer", {
+      hostId: params.hostId,
+      buttons: params.buttons,
+      clientX: params.clientX,
+      clientY: params.clientY,
+      isUp: params.isUp,
+      focusOnUp: params.focusOnUp,
+    });
+  },
+
   async probeStageTabDropTarget(
     hostId: string,
     clientX: number,

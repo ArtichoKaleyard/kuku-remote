@@ -1239,6 +1239,60 @@ pub async fn submit_app_feedback(
 }
 
 #[cfg(feature = "cloud")]
+fn build_plugin_market_http_client(bypass_proxy: bool) -> Result<reqwest::Client, String> {
+    let tls = kuku_remote::rustls_http_client_config()
+        .map_err(|e| format!("tls config init failed: {e}"))?;
+    let mut builder = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .connect_timeout(std::time::Duration::from_millis(4500))
+        .timeout(std::time::Duration::from_secs(15))
+        .tcp_nodelay(true)
+        .user_agent(concat!("KuKuRemote/", env!("CARGO_PKG_VERSION")));
+    if bypass_proxy {
+        builder = builder.no_proxy();
+    } else {
+        builder = builder.proxy(reqwest::Proxy::custom(
+            kuku_remote::system_proxy::resolve_http_proxy_for_url,
+        ));
+    }
+    builder
+        .build()
+        .map_err(|e| format!("http client init failed: {e}"))
+}
+
+#[cfg(feature = "cloud")]
+fn plugin_market_candidate_origins(requested_base_url: &str) -> Vec<String> {
+    let trimmed = requested_base_url.trim().trim_end_matches('/');
+    let (primary, fallbacks) = kuku_remote::cloud::resolve_effective_cloud_base_url(trimmed);
+    let mut out = Vec::with_capacity(1 + fallbacks.len());
+    let mut seen = std::collections::HashSet::with_capacity(1 + fallbacks.len());
+    for candidate in std::iter::once(primary).chain(fallbacks) {
+        let clean = candidate.trim().trim_end_matches('/');
+        if clean.is_empty() {
+            continue;
+        }
+        let key = clean.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(clean.to_owned());
+        }
+    }
+    out
+}
+
+#[cfg(feature = "cloud")]
+fn sanitize_plugin_market_diag_path(path: &str) -> &str {
+    path.split('?').next().unwrap_or(path)
+}
+
+#[cfg(feature = "cloud")]
+fn extract_plugin_market_host(origin: &str) -> String {
+    reqwest::Url::parse(origin)
+        .ok()
+        .and_then(|u| u.host_str().map(ToOwned::to_owned))
+        .unwrap_or_else(|| "<invalid-host>".to_owned())
+}
+
+#[cfg(feature = "cloud")]
 #[tauri::command]
 pub async fn cloud_plugin_market_api(
     method: String,
@@ -1274,30 +1328,140 @@ pub async fn cloud_plugin_market_api(
                 .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
             (u.trim_end_matches('/').to_owned(), a.access_token.clone())
         })
-        .unwrap_or_else(|| (kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.trim_end_matches('/').to_owned(), None));
-    let url = format!("{base_url}{clean_path}");
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("http client init failed: {e}"))?;
-    let mut req = if clean_method == "POST" {
-        client
-            .post(&url)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body_json.unwrap_or_else(|| "{}".to_owned()))
-    } else {
-        client.get(&url)
-    };
-    if let Some(tok) = tok_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        req = req.bearer_auth(tok);
+        .unwrap_or_else(|| {
+            (
+                kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL
+                    .trim_end_matches('/')
+                    .to_owned(),
+                None,
+            )
+        });
+    let origins = plugin_market_candidate_origins(&base_url);
+    if origins.is_empty() {
+        return Err("cloud base URL missing".to_owned());
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("network error: {e}"))?;
+    let diag_path = sanitize_plugin_market_diag_path(clean_path);
+    let request_body = if clean_method == "POST" {
+        Some(body_json.unwrap_or_else(|| "{}".to_owned()))
+    } else {
+        None
+    };
+    let mut proxied_client: Option<reqwest::Client> = None;
+    let mut direct_client: Option<reqwest::Client> = None;
+    let mut last_err = String::from("network error");
+
+    let mut resp_opt = None;
+    let mut active_host = String::new();
+    'attempts: for origin in &origins {
+        let host = extract_plugin_market_host(origin);
+        let url = format!("{origin}{clean_path}");
+        for bypass_proxy in [false, true] {
+            let client = if bypass_proxy {
+                if direct_client.is_none() {
+                    match build_plugin_market_http_client(true) {
+                        Ok(c) => direct_client = Some(c),
+                        Err(e) => {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "plugins.market",
+                                &format!(
+                                    "method={clean_method} path={diag_path} host={host} bypass_proxy=true client_init_err={e}"
+                                ),
+                            );
+                            return Err(e);
+                        }
+                    }
+                }
+                direct_client.as_ref().expect("direct client initialized")
+            } else {
+                if proxied_client.is_none() {
+                    match build_plugin_market_http_client(false) {
+                        Ok(c) => proxied_client = Some(c),
+                        Err(e) => {
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "plugins.market",
+                                &format!(
+                                    "method={clean_method} path={diag_path} host={host} bypass_proxy=false client_init_err={e}"
+                                ),
+                            );
+                            return Err(e);
+                        }
+                    }
+                }
+                proxied_client.as_ref().expect("proxied client initialized")
+            };
+            let mut req = if let Some(ref body) = request_body {
+                client
+                    .post(&url)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .body(body.clone())
+            } else {
+                client.get(&url)
+            };
+            if let Some(tok) = tok_opt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                req = req.bearer_auth(tok);
+            }
+            match req.send().await {
+                Ok(resp) => {
+                    resp_opt = Some(resp);
+                    active_host = host;
+                    break 'attempts;
+                }
+                Err(e) => {
+                    let is_connect_err = e.is_connect();
+                    let sanitized = e.without_url().to_string();
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "plugins.market",
+                        &format!(
+                            "method={clean_method} path={diag_path} host={host} bypass_proxy={bypass_proxy} connect_err={is_connect_err} transport_err={sanitized}"
+                        ),
+                    );
+                    last_err = format!("network error: {sanitized}");
+                    // Never retry non-idempotent POST after connect succeeded (request may already be committed).
+                    if request_body.is_some() && !is_connect_err {
+                        break 'attempts;
+                    }
+                }
+            }
+        }
+    }
+    let Some(mut resp) = resp_opt else {
+        return Err(last_err);
+    };
+    const MAX_PLUGIN_MARKET_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
     let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
+    if let Some(len) = resp.content_length()
+        && len > MAX_PLUGIN_MARKET_RESPONSE_BYTES as u64
+    {
+        return Err(format!(
+            "response too large ({len} bytes > {MAX_PLUGIN_MARKET_RESPONSE_BYTES})"
+        ));
+    }
+    let mut body_bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("response read error: {}", e.without_url()))?
+    {
+        if body_bytes.len().saturating_add(chunk.len()) > MAX_PLUGIN_MARKET_RESPONSE_BYTES {
+            return Err(format!(
+                "response too large (> {MAX_PLUGIN_MARKET_RESPONSE_BYTES} bytes)"
+            ));
+        }
+        body_bytes.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&body_bytes).into_owned();
     if !status.is_success() {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "plugins.market",
+            &format!(
+                "method={clean_method} path={diag_path} host={active_host} http_status={}",
+                status.as_u16()
+            ),
+        );
         let detail = serde_json::from_str::<serde_json::Value>(&text)
             .ok()
             .and_then(|v| {
@@ -1469,8 +1633,9 @@ async fn connect_cloud_relay_node_inner(
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
     if target_device_id.trim() == state.device_id {
-        return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+        return Err("self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into());
     }
+    kuku_remote_backend::ops::ensure_not_circular_control_target(&state, &target_device_id)?;
     ensure_active_cloud_lease_synced(&state);
     let (url_opt, token_opt, uid_opt) = state
         .account
@@ -1521,6 +1686,22 @@ async fn connect_cloud_relay_node_inner(
             return Err(err);
         }
     };
+    if client.host_id == state.device_id {
+        client.disconnect();
+        if let Some(ref mut p) = clean_pin {
+            kuku_remote::zeroize_string(p);
+        }
+        return Err("self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
+    if let Err(err) =
+        kuku_remote_backend::ops::ensure_not_circular_control_target(&state, &client.host_id)
+    {
+        client.disconnect();
+        if let Some(ref mut p) = clean_pin {
+            kuku_remote::zeroize_string(p);
+        }
+        return Err(err);
+    }
 
     let view = build_connected_host_view(
         &client,
@@ -2340,4 +2521,51 @@ pub async fn import_cloud_keymap_share_code(
 ) -> Result<serde_json::Value, String> {
     let _ = share_code;
     Err(kuku_remote::CLOUD_DISABLED_ERR.to_owned())
+}
+
+#[cfg(all(test, feature = "cloud"))]
+mod tests {
+    use super::{
+        build_plugin_market_http_client, extract_plugin_market_host,
+        plugin_market_candidate_origins, sanitize_plugin_market_diag_path,
+    };
+
+    #[test]
+    fn plugin_market_http_client_builds_with_preconfigured_tls() {
+        assert!(build_plugin_market_http_client(false).is_ok());
+        assert!(build_plugin_market_http_client(true).is_ok());
+    }
+
+    #[test]
+    fn plugin_market_candidate_origins_dedups_official_and_preserves_custom() {
+        let official = plugin_market_candidate_origins("https://API.KUKUVM.COM/");
+        let lowered: Vec<String> = official.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let unique: std::collections::HashSet<&str> = lowered.iter().map(String::as_str).collect();
+        assert_eq!(lowered.len(), unique.len(), "origins must be deduplicated: {official:?}");
+        for expected in [
+            "https://control-remote.kukuvm.com",
+            "https://cloud.kukuvm.com",
+            "https://api.kukuvm.com",
+        ] {
+            assert!(
+                lowered.iter().any(|s| s == expected),
+                "missing official origin {expected} in {official:?}"
+            );
+        }
+
+        let custom = plugin_market_candidate_origins("https://plugins.example.internal/");
+        assert_eq!(custom, vec!["https://plugins.example.internal".to_owned()]);
+    }
+
+    #[test]
+    fn plugin_market_diag_helpers_strip_query_and_extract_host() {
+        assert_eq!(
+            sanitize_plugin_market_diag_path("/v1/plugins/my-feedback?token=secret"),
+            "/v1/plugins/my-feedback"
+        );
+        assert_eq!(
+            extract_plugin_market_host("https://api.kukuvm.com"),
+            "api.kukuvm.com"
+        );
+    }
 }

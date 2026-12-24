@@ -294,6 +294,9 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (/self_connection_forbidden|SELF_CONNECTION_FORBIDDEN/i.test(raw)) {
     return t("kuku.selfConnectionForbiddenToast");
   }
+  if (/circular_control_forbidden|CIRCULAR_CONTROL_FORBIDDEN/i.test(raw)) {
+    return t("kuku.circularControlForbiddenToast");
+  }
   if (/cross_account_forbidden|CROSS_ACCOUNT_FORBIDDEN|cross-account control is disabled/i.test(raw)) {
     return t("kuku.crossAccountForbiddenToast");
   }

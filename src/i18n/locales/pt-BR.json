@@ -528,6 +528,9 @@
     "fbSubmittingBtn": "Enviando...",
     "fbSubmittedToast": "Obrigado! Seu feedback foi enviado para revisão humana.",
     "fbImageTooLargeToast": "Cada captura deve ter menos de 5 MB",
+    "fbImageUnsupportedToast": "Formato de imagem não suportado. Use PNG, JPEG, WebP, BMP ou GIF.",
+    "fbImageLimitToast": "Você pode anexar até 3 capturas de tela",
+    "fbImageReadFailedToast": "Falha ao ler a captura de tela. Selecione ou cole novamente.",
     "fbHistoryEmpty": "Nenhum ticket de feedback ainda.",
     "fbHistoryRefreshBtn": "Atualizar respostas",
     "fbHistorySearchPlaceholder": "Buscar por ID, descrição ou respostas...",
@@ -2050,6 +2053,7 @@
     "targetOfflineSignalingToast": "O dispositivo alvo está offline (em espera, sem rede ou fechado). Coloque-o online e tente de novo.",
     "targetHostingDisabledToast": "A hospedagem remota está desligada no alvo. Ative 'Permitir controle remoto' na Central de Segurança.",
     "selfConnectionForbiddenToast": "Não é possível controlar este dispositivo por ele mesmo",
+    "circularControlForbiddenToast": "Loop circular de controle remoto detectado (A→B→A) e bloqueado para evitar recursão",
     "crossAccountForbiddenToast": "O alvo pertence a outra conta; controle entre contas é desativado",
     "guardActViewing": "👁 Visualizando a tela ao vivo",
     "guardActMouseClick": "🖱 Clicando e controlando mouse",
@@ -4385,7 +4389,12 @@
     "updatesEmptyDesc": "Todos os plugins instalados estão atualizados.",
     "communityBadge": "Comunidade · {author}",
     "noDescriptionFallback": "O autor ainda não informou uma descrição.",
-    "versionUpgradeLabel": "Atual v{from} → Mais recente v{to}"
+    "versionUpgradeLabel": "Atual v{from} → Mais recente v{to}",
+    "feedbackLoading": "Carregando feedback...",
+    "feedbackLoadFailed": "Falha ao carregar feedback: {error}",
+    "reviewsLoading": "Carregando avaliações...",
+    "reviewsLoadFailed": "Falha ao carregar avaliações: {error}",
+    "retryBtn": "Tentar novamente"
   },
   "pluginCatalog": {
     "terminal": {

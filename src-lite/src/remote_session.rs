@@ -301,6 +301,7 @@ pub struct ActiveRemoteSession {
     pub hibernation_epoch: Arc<AtomicU64>,
     pub hibernation_rpc_lock: Arc<tokio::sync::Mutex<()>>,
     pub last_synced_local_clip_seq: Arc<AtomicU64>,
+    pub last_synced_local_file_clip_seq: Arc<AtomicU64>,
     pub last_remote_written_clip_seq: Arc<AtomicU64>,
     pub clip_sync_lock: Arc<tokio::sync::Mutex<()>>,
     pub prev_window_focused: bool,
@@ -481,12 +482,12 @@ pub async fn connect_direct(
         return Err("Host address (IP:port) is required".to_owned());
     }
     kuku_remote_backend::ops::ensure_active_cloud_lease_synced(&backend);
-    let clean_pin = pin.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let mut clean_pin = pin.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     let (tok, uid, lease_opt, piv_client_id) = account_credentials(&backend);
     let client_name = kuku_remote_backend::resolve_local_device_name(&backend.data_dir);
     let os_label = kuku_remote_backend::current_os_label();
 
-    let client = if let Some(ref cid) = piv_client_id {
+    let client_res = if let Some(ref cid) = piv_client_id {
         KrpRemoteClient::connect_probe_with_handoff(
             &clean_addr,
             None,
@@ -501,7 +502,7 @@ pub async fn connect_direct(
             15,
         )
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
     } else {
         KrpRemoteClient::connect_with_account(
             &clean_addr,
@@ -511,7 +512,16 @@ pub async fn connect_direct(
             tok,
             uid,
         )
-        .await?
+        .await
+    };
+    let client = match client_res {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(mut p) = clean_pin.take() {
+                kuku_remote::zeroize_string(&mut p);
+            }
+            return Err(e);
+        }
     };
 
     let transport_kind = client.transport_kind;
@@ -519,6 +529,9 @@ pub async fn connect_direct(
         .then_some(clean_pin.as_deref())
         .flatten()
         .map(str::to_owned);
+    if let Some(mut p) = clean_pin.take() {
+        kuku_remote::zeroize_string(&mut p);
+    }
     let derived_code = kuku_proto::derive_peer_code(&client.host_id);
     let candidates = client.peer_candidate_addrs().to_vec();
     let session = setup_session_after_connect(client, transport_kind, &backend, ui_port, tx).await?;
@@ -546,6 +559,8 @@ fn is_peer_connect_auth_error(err: &str) -> bool {
         || lower.contains("remote_control_disabled")
         || lower.contains("host_unconfigured_security")
         || lower.contains("agent_shield_paused")
+        || lower.contains("self_connection_forbidden")
+        || lower.contains("circular_control_forbidden")
         || lower.contains("不能远程连接本机自身")
 }
 
@@ -582,6 +597,10 @@ pub async fn connect_mesh_node(
     #[cfg(not(feature = "cloud"))]
     let _ = (&cloud_url, &tok);
     let self_device_id = effective_local_device_id(&backend);
+    if !self_device_id.is_empty() && node.device_id.trim().eq_ignore_ascii_case(&self_device_id) {
+        return Err("self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
+    kuku_remote_backend::ops::ensure_not_circular_control_target(&backend, &node.device_id)?;
     let self_name = kuku_remote_backend::resolve_local_device_name(&backend.data_dir);
     let self_os = kuku_remote_backend::current_os_label();
     let preferred_sh = kuku_remote_backend::ops::resolve_preferred_self_hosted_relay(&backend, None);
@@ -732,6 +751,7 @@ pub async fn connect_mesh_node(
                     && !err.contains("pin_or_token_required")
                     && !err.contains("AUTH_HOST_KEY_MISMATCH")
                     && !err.contains("self_connection_forbidden")
+                    && !err.contains("circular_control_forbidden")
                     && !err.contains(SELF_HOSTED_FALLBACK_CONSENT_PREFIX)
                     && !err.contains(kuku_remote::PINNED_DIRECT_FAILED_PREFIX) =>
             {
@@ -813,13 +833,17 @@ pub async fn connect_self_hosted_peer(
     if clean_code.is_empty() {
         return Err("Peer code or host ID is required".to_owned());
     }
+    kuku_remote_backend::ops::ensure_not_circular_control_target(&backend, &clean_code)?;
     kuku_remote_backend::ops::ensure_active_cloud_lease_synced(&backend);
-    let clean_pin = pin.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     let self_device_id = effective_local_device_id(&backend);
+    if !self_device_id.is_empty() && clean_code.eq_ignore_ascii_case(&self_device_id) {
+        return Err("self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
+    let mut clean_pin = pin.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     let self_name = kuku_remote_backend::resolve_local_device_name(&backend.data_dir);
     let self_os = kuku_remote_backend::current_os_label();
 
-    let (client, transport_kind) = smart_connect_self_hosted_peer_with_mode(
+    let (client, transport_kind) = match smart_connect_self_hosted_peer_with_mode(
         &relay.ws_url,
         &clean_code,
         relay.access_token.as_deref(),
@@ -830,7 +854,16 @@ pub async fn connect_self_hosted_peer(
         self_os,
         clean_pin.clone(),
     )
-    .await?;
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(mut p) = clean_pin.take() {
+                kuku_remote::zeroize_string(&mut p);
+            }
+            return Err(e);
+        }
+    };
 
     let norm_code = kuku_proto::normalize_peer_code(&clean_code);
     let effective_code = if norm_code.len() == 9 && norm_code.chars().all(|c| c.is_ascii_digit()) {
@@ -954,6 +987,14 @@ pub async fn connect_by_peer_id(
     let Some((cloud_lookup_id, relay_lookup_code)) = resolve_peer_lookup_targets(peer_code) else {
         return Err("Peer ID is empty".to_owned());
     };
+    let self_device_id = effective_local_device_id(&backend);
+    if !self_device_id.is_empty() && cloud_lookup_id.eq_ignore_ascii_case(&self_device_id) {
+        return Err("self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
+    kuku_remote_backend::ops::ensure_not_circular_control_target(&backend, &cloud_lookup_id)?;
+    if !relay_lookup_code.is_empty() {
+        kuku_remote_backend::ops::ensure_not_circular_control_target(&backend, &relay_lookup_code)?;
+    }
     let is_host_id = is_kcremote_host_id(&cloud_lookup_id);
     let allow_overlay = !backend.is_lan_only_mode() || backend.is_lan_allow_overlay_mesh();
 
@@ -1191,6 +1232,17 @@ async fn setup_session_after_connect(
     ui_port: Arc<LiteUiPort>,
     tx: UnboundedSender<LiteMsg>,
 ) -> Result<ActiveRemoteSession, String> {
+    let self_device_id = effective_local_device_id(backend);
+    if !self_device_id.is_empty() && client.host_id.trim().eq_ignore_ascii_case(&self_device_id) {
+        client.disconnect();
+        return Err("self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
+    if let Err(err) =
+        kuku_remote_backend::ops::ensure_not_circular_control_target(backend, &client.host_id)
+    {
+        client.disconnect();
+        return Err(err);
+    }
     let host_id = client.host_id.clone();
     if let Ok(mut g) = backend.clients.lock() {
         g.insert(host_id.clone(), Arc::clone(&client));
@@ -1338,6 +1390,7 @@ async fn setup_session_after_connect(
     let auto_clipboard_flag = Arc::new(AtomicBool::new(true));
     let initial_clip_seq = kuku_remote_backend::desktop_host::poll_clipboard_seq_probe();
     let last_synced_local_clip_seq = Arc::new(AtomicU64::new(initial_clip_seq));
+    let last_synced_local_file_clip_seq = Arc::new(AtomicU64::new(0));
     let last_remote_written_clip_seq = Arc::new(AtomicU64::new(0));
     let clip_sync_lock = Arc::new(tokio::sync::Mutex::new(()));
     {
@@ -1439,6 +1492,7 @@ async fn setup_session_after_connect(
         hibernation_epoch: Arc::new(AtomicU64::new(0)),
         hibernation_rpc_lock: Arc::new(tokio::sync::Mutex::new(())),
         last_synced_local_clip_seq,
+        last_synced_local_file_clip_seq,
         last_remote_written_clip_seq,
         clip_sync_lock,
         prev_window_focused: false,
@@ -2066,7 +2120,7 @@ fn spawn_video_pump(
                         let lr = Arc::clone(&pump_last_remote_clip);
                         let cl = Arc::clone(&pump_clip_lock);
                         kuku_remote_backend::spawn_bg(async move {
-                            sync_local_clipboard_if_changed(cli, tid, ls, lr, cl).await;
+                            sync_local_clipboard_passive(cli, tid, ls, lr, cl).await;
                         });
                     }
                 }
@@ -2297,6 +2351,254 @@ pub fn compute_remote_pointer_actions(
     actions
 }
 
+pub fn is_target_desktop_host(
+    targets: &[RemoteTargetSummary],
+    target_id: &str,
+    host_platform: &str,
+) -> bool {
+    if let Some(t) = targets.iter().find(|t| t.id == target_id) {
+        if t.capabilities.desktop.is_some() {
+            return true;
+        }
+        match t.capabilities.node_kind {
+            kuku_proto::RemoteNodeKind::WindowsDesktop
+            | kuku_proto::RemoteNodeKind::MacOsDesktop
+            | kuku_proto::RemoteNodeKind::LinuxDesktop => return true,
+            kuku_proto::RemoteNodeKind::AndroidDevice
+            | kuku_proto::RemoteNodeKind::HarmonyOsMobile => return false,
+            _ => {}
+        }
+    }
+    let p = host_platform.trim().to_ascii_lowercase();
+    (p.contains("win") || p.contains("mac") || p.contains("darwin") || p.contains("linux"))
+        && !p.contains("android")
+        && !p.contains("ios")
+        && !p.contains("harmony")
+}
+
+#[derive(Clone)]
+pub struct ClipboardToastSink {
+    pub tx: tokio::sync::mpsc::UnboundedSender<LiteMsg>,
+    pub ui_port: Arc<LiteUiPort>,
+    pub lang: crate::state::Lang,
+}
+
+impl ClipboardToastSink {
+    pub fn emit(&self, zh: &str, en: &str, is_error: bool) {
+        let _ = self.tx.send(LiteMsg::Toast {
+            message: self.lang.pick(zh, en).to_owned(),
+            is_error,
+        });
+        self.ui_port.wake();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExpandedClipboardFile {
+    pub local_path: String,
+    pub relative_path: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub is_dir: bool,
+}
+
+const MAX_CLIP_DROP_FILES: usize = 500;
+const MAX_CLIP_DROP_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_CLIP_DROP_DEPTH: usize = 32;
+
+fn is_ignored_clipboard_junk(name: &str) -> bool {
+    matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini") || name.starts_with("._")
+}
+
+pub(crate) fn expand_local_clipboard_paths_sync(
+    paths: &[String],
+) -> Result<Vec<ExpandedClipboardFile>, String> {
+    let mut out = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut seen_files: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
+    let mut visited_dirs: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
+
+    for raw in paths {
+        if raw.is_empty() {
+            continue;
+        }
+        let root_path = std::path::PathBuf::from(raw);
+        let sym_meta = std::fs::symlink_metadata(&root_path)
+            .map_err(|e| format!("无法读取剪贴板路径 {}: {e}", root_path.display()))?;
+        let resolved_meta = if sym_meta.file_type().is_symlink() {
+            std::fs::metadata(&root_path)
+                .map_err(|e| format!("无法解析符号链接 {}: {e}", root_path.display()))?
+        } else {
+            sym_meta
+        };
+
+        if resolved_meta.is_file() {
+            let dedup_key =
+                std::fs::canonicalize(&root_path).unwrap_or_else(|_| root_path.clone());
+            if !seen_files.insert(dedup_key) {
+                continue;
+            }
+            if out.len() >= MAX_CLIP_DROP_FILES {
+                return Err(format!(
+                    "单次复制文件数量超过上限（最多 {MAX_CLIP_DROP_FILES} 个）"
+                ));
+            }
+            let size = resolved_meta.len();
+            total_bytes = total_bytes.saturating_add(size);
+            if total_bytes > MAX_CLIP_DROP_BYTES {
+                return Err("单次复制文件总大小超过上限（最多 4 GiB）".to_owned());
+            }
+            let file_name = root_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "file".to_owned());
+            out.push(ExpandedClipboardFile {
+                local_path: root_path.to_string_lossy().into_owned(),
+                relative_path: file_name.clone(),
+                file_name,
+                size_bytes: size,
+                is_dir: false,
+            });
+        } else if resolved_meta.is_dir() {
+            let root_name = root_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "folder".to_owned());
+            let mut stack: Vec<(std::path::PathBuf, String, usize)> =
+                vec![(root_path, root_name, 0)];
+            while let Some((dir_path, rel_prefix, depth)) = stack.pop() {
+                let canonical_dir =
+                    std::fs::canonicalize(&dir_path).unwrap_or_else(|_| dir_path.clone());
+                if !visited_dirs.insert(canonical_dir) {
+                    continue;
+                }
+                let rd = std::fs::read_dir(&dir_path)
+                    .map_err(|e| format!("无法读取目录 {}: {e}", dir_path.display()))?;
+                let mut entries: Vec<_> = rd.flatten().collect();
+                entries.sort_by_key(|e| e.file_name());
+
+                let mut subdirs = Vec::new();
+                let mut added_child = false;
+                for entry in entries {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if is_ignored_clipboard_junk(&name) {
+                        continue;
+                    }
+                    let entry_path = entry.path();
+                    let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    let rel_path = format!("{rel_prefix}/{name}");
+                    if meta.is_dir() {
+                        if depth < MAX_CLIP_DROP_DEPTH {
+                            added_child = true;
+                            subdirs.push((entry_path, rel_path, depth + 1));
+                        }
+                    } else if meta.is_file() {
+                        let dedup_key = std::fs::canonicalize(&entry_path)
+                            .unwrap_or_else(|_| entry_path.clone());
+                        if !seen_files.insert(dedup_key) {
+                            continue;
+                        }
+                        if out.len() >= MAX_CLIP_DROP_FILES {
+                            return Err(format!(
+                                "单次复制文件数量超过上限（最多 {MAX_CLIP_DROP_FILES} 个）"
+                            ));
+                        }
+                        let size = meta.len();
+                        total_bytes = total_bytes.saturating_add(size);
+                        if total_bytes > MAX_CLIP_DROP_BYTES {
+                            return Err("单次复制文件总大小超过上限（最多 4 GiB）".to_owned());
+                        }
+                        added_child = true;
+                        out.push(ExpandedClipboardFile {
+                            local_path: entry_path.to_string_lossy().into_owned(),
+                            relative_path: rel_path,
+                            file_name: name,
+                            size_bytes: size,
+                            is_dir: false,
+                        });
+                    }
+                }
+                if !added_child {
+                    if out.len() >= MAX_CLIP_DROP_FILES {
+                        return Err(format!(
+                            "单次复制文件数量超过上限（最多 {MAX_CLIP_DROP_FILES} 个）"
+                        ));
+                    }
+                    let leaf_name = dir_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| rel_prefix.clone());
+                    out.push(ExpandedClipboardFile {
+                        local_path: dir_path.to_string_lossy().into_owned(),
+                        relative_path: rel_prefix,
+                        file_name: leaf_name,
+                        size_bytes: 0,
+                        is_dir: true,
+                    });
+                }
+                for sub in subdirs.into_iter().rev() {
+                    stack.push(sub);
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Computes `(dest_dir, remote_item_path, top_level_remote_path)` matching `StageUploadQueue`
+/// and `agent_host::stage_clipboard_files`.
+pub(crate) fn plan_clipboard_upload_item(
+    base_dir: &str,
+    item: &ExpandedClipboardFile,
+) -> (String, String, String) {
+    let base = base_dir.trim_end_matches('/');
+    let norm = item.relative_path.replace('\\', "/");
+    let parts: Vec<&str> = norm
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .collect();
+    if parts.is_empty() {
+        let leaf = item.file_name.trim_matches(['/', '\\']);
+        let safe_leaf = if leaf.is_empty() || leaf == "." || leaf == ".." {
+            "file"
+        } else {
+            leaf
+        };
+        let full = format!("{base}/{safe_leaf}");
+        return (base.to_owned(), full.clone(), full);
+    }
+    let top_seg = parts[0];
+    let top_level = format!("{base}/{top_seg}");
+    let remote_item = format!("{base}/{}", parts.join("/"));
+    let dest_dir = if parts.len() > 1 {
+        format!("{base}/{}", parts[..parts.len() - 1].join("/"))
+    } else {
+        base.to_owned()
+    };
+    (dest_dir, remote_item, top_level)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalClipSyncOutcome {
+    Skipped,
+    AlreadyStaged,
+    TextOrImageSynced,
+    FilesStaged(usize),
+    Error(String),
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn handle_remote_input(
     session: &mut ActiveRemoteSession,
     area: &Response,
@@ -2305,6 +2607,8 @@ pub fn handle_remote_input(
     prev_buttons: &mut u8,
     prev_norm: &mut Option<(i32, i32)>,
     needs_focus: &mut bool,
+    hud_popover_open: bool,
+    toast_sink: Option<ClipboardToastSink>,
 ) {
     if let Some((ack_gen, ack)) = session.client.latest_input_ack()
         && ack_gen > session.last_input_ack_gen
@@ -2347,9 +2651,22 @@ pub fn handle_remote_input(
         }
     }
 
-    if *needs_focus || area.pressed() || area.clicked() || area.secondary_clicked() {
+    let win_focused = ui.window_focused();
+    let focus_just_gained = win_focused && !session.prev_window_focused;
+    session.prev_window_focused = win_focused;
+
+    let just_focused = *needs_focus
+        || area.pressed()
+        || area.clicked()
+        || area.secondary_clicked()
+        || (focus_just_gained && !hud_popover_open);
+    if just_focused {
         *needs_focus = false;
         ui.focus(area);
+    }
+
+    if focus_just_gained && session.capture_system_shortcuts {
+        crate::win_key_hook::request_hook_refresh();
     }
 
     let latest = session.video_buf.latest();
@@ -2372,9 +2689,11 @@ pub fn handle_remote_input(
         .ensure_input_target_bound(Some(&session.selected_target_id));
 
     let input = ui.input();
-    let win_focused = ui.window_focused();
-    let focus_just_gained = win_focused && !session.prev_window_focused;
-    session.prev_window_focused = win_focused;
+    let target_is_desktop = is_target_desktop_host(
+        &session.targets,
+        &session.selected_target_id,
+        &session.host_platform,
+    );
     if session.auto_clipboard && focus_just_gained {
         let cli = Arc::clone(&session.client);
         let tid = session.selected_target_id.clone();
@@ -2382,7 +2701,7 @@ pub fn handle_remote_input(
         let lr = Arc::clone(&session.last_remote_written_clip_seq);
         let cl = Arc::clone(&session.clip_sync_lock);
         kuku_remote_backend::spawn_bg(async move {
-            sync_local_clipboard_if_changed(cli, tid, ls, lr, cl).await;
+            sync_local_clipboard_passive(cli, tid, ls, lr, cl).await;
         });
     }
     let pointer_active = area.hovered()
@@ -2394,10 +2713,19 @@ pub fn handle_remote_input(
         let cli = Arc::clone(&session.client);
         let tid = session.selected_target_id.clone();
         let ls = Arc::clone(&session.last_synced_local_clip_seq);
+        let ls_files = Arc::clone(&session.last_synced_local_file_clip_seq);
         let lr = Arc::clone(&session.last_remote_written_clip_seq);
         let cl = Arc::clone(&session.clip_sync_lock);
+        let sink = toast_sink.clone();
         kuku_remote_backend::spawn_bg(async move {
-            sync_local_clipboard_if_changed(cli, tid, ls, lr, cl).await;
+            if !cfg!(target_os = "macos") && target_is_desktop {
+                let _ = sync_local_clipboard_with_files(
+                    cli, tid, true, ls, ls_files, lr, cl, false, sink,
+                )
+                .await;
+            } else {
+                sync_local_clipboard_passive(cli, tid, ls, lr, cl).await;
+            }
         });
     }
     if pointer_active
@@ -2459,7 +2787,8 @@ pub fn handle_remote_input(
         }
     }
 
-    if !area.focused() {
+    let stage_focused = area.focused() || just_focused;
+    if !stage_focused {
         crate::win_key_hook::update_capture_state(false, None);
         if session.prev_command_held {
             session.prev_command_held = false;
@@ -2472,7 +2801,7 @@ pub fn handle_remote_input(
         return;
     }
     crate::win_key_hook::update_capture_state(
-        session.capture_system_shortcuts && win_focused && !session.use_local_ime,
+        session.capture_system_shortcuts && win_focused,
         Some(Arc::clone(&session.client)),
     );
 
@@ -2480,6 +2809,12 @@ pub fn handle_remote_input(
     let input_text = input.text.clone();
     let input_command = input.command;
     let input_shift = input.shift;
+    if session.capture_system_shortcuts
+        && win_focused
+        && (!shortcuts.is_empty() || !input_text.is_empty())
+    {
+        crate::win_key_hook::notify_stage_key_activity();
+    }
     let remote_is_macos = {
         let p = session.host_platform.to_ascii_lowercase();
         p.contains("mac") || p.contains("darwin")
@@ -2515,32 +2850,76 @@ pub fn handle_remote_input(
     let mut shortcut_used_ctrl = ime_committed || shortcuts.iter().any(|sc| sc.mods.ctrl);
     let mut shortcut_used_shift = ime_committed || shortcuts.iter().any(|sc| sc.mods.shift);
     for sc in &shortcuts {
-        if session.auto_clipboard && !session.use_local_ime && is_local_paste_shortcut(*sc) {
+        if session.auto_clipboard
+            && is_local_paste_shortcut(*sc)
+            && (!session.use_local_ime || target_is_desktop)
+        {
             let cli = Arc::clone(&session.client);
             let tid = session.selected_target_id.clone();
             let ls = Arc::clone(&session.last_synced_local_clip_seq);
+            let ls_files = Arc::clone(&session.last_synced_local_file_clip_seq);
             let lr = Arc::clone(&session.last_remote_written_clip_seq);
             let cl = Arc::clone(&session.clip_sync_lock);
+            let sink = toast_sink.clone();
+            let use_local_ime = session.use_local_ime;
             let (usage, mask) = resolve_remote_paste_hid_chord(*sc, remote_is_macos);
-            shortcut_used_ctrl = shortcut_used_ctrl || (mask & 0x01) != 0;
-            shortcut_used_shift = shortcut_used_shift || (mask & 0x02) != 0;
+            if !use_local_ime {
+                shortcut_used_ctrl = shortcut_used_ctrl || (mask & 0x01) != 0;
+                shortcut_used_shift = shortcut_used_shift || (mask & 0x02) != 0;
+            }
             kuku_remote_backend::spawn_bg(async move {
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(600),
-                    sync_local_clipboard_if_changed(Arc::clone(&cli), tid, ls, lr, cl),
-                )
-                .await;
-                if let Err(err) = cli.send_hid_key_with_modifiers(usage, true, mask) {
-                    record_input_send_error_throttled("send_hid_paste_down", &err);
-                }
-                if let Err(err) = cli.send_hid_key_with_modifiers(usage, false, 0) {
-                    record_input_send_error_throttled("send_hid_paste_up", &err);
+                let is_files_bundle = target_is_desktop
+                    && tokio::task::spawn_blocking(|| {
+                        kuku_remote_backend::desktop_host::read_local_clipboard_bundle_ex(true)
+                            .ok()
+                            .is_some_and(|b| b.kind == "files" && !b.files.is_empty())
+                    })
+                    .await
+                    .unwrap_or(false);
+                if is_files_bundle {
+                    let outcome = sync_local_clipboard_with_files(
+                        Arc::clone(&cli),
+                        tid,
+                        true,
+                        ls,
+                        ls_files,
+                        lr,
+                        cl,
+                        false,
+                        sink,
+                    )
+                    .await;
+                    if matches!(
+                        outcome,
+                        LocalClipSyncOutcome::FilesStaged(_) | LocalClipSyncOutcome::AlreadyStaged
+                    ) {
+                        if let Err(err) = cli.send_hid_key_with_modifiers(usage, true, mask) {
+                            record_input_send_error_throttled("send_hid_paste_down", &err);
+                        }
+                        if let Err(err) = cli.send_hid_key_with_modifiers(usage, false, 0) {
+                            record_input_send_error_throttled("send_hid_paste_up", &err);
+                        }
+                    }
+                } else if !use_local_ime {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(600),
+                        sync_local_clipboard_passive(Arc::clone(&cli), tid, ls, lr, cl),
+                    )
+                    .await;
+                    if let Err(err) = cli.send_hid_key_with_modifiers(usage, true, mask) {
+                        record_input_send_error_throttled("send_hid_paste_down", &err);
+                    }
+                    if let Err(err) = cli.send_hid_key_with_modifiers(usage, false, 0) {
+                        record_input_send_error_throttled("send_hid_paste_up", &err);
+                    }
                 }
             });
-            if let KeyCode::Named(k) = sc.key {
-                handled_named_with_mods.push(k);
+            if !session.use_local_ime {
+                if let KeyCode::Named(k) = sc.key {
+                    handled_named_with_mods.push(k);
+                }
+                continue;
             }
-            continue;
         }
         if let Some((handled_key, usage, mask)) =
             dispatch_cpui_shortcut(&session.client, *sc, !session.use_local_ime, remote_is_macos)
@@ -2884,26 +3263,48 @@ pub fn extract_unhandled_remote_text_chars(
     remaining
 }
 
-async fn sync_local_clipboard_if_changed(
+async fn sync_local_clipboard_passive(
     client: Arc<KrpRemoteClient>,
     target_id: String,
     last_synced: Arc<AtomicU64>,
     last_remote_written: Arc<AtomicU64>,
     sync_lock: Arc<tokio::sync::Mutex<()>>,
 ) {
+    sync_local_clipboard_passive_with_reader(
+        client,
+        target_id,
+        last_synced,
+        last_remote_written,
+        sync_lock,
+        kuku_remote_backend::desktop_host::poll_clipboard_seq_probe,
+        || kuku_remote_backend::desktop_host::read_local_clipboard_bundle_ex(false),
+    )
+    .await;
+}
+
+async fn sync_local_clipboard_passive_with_reader<FSeq, FRead>(
+    client: Arc<KrpRemoteClient>,
+    target_id: String,
+    last_synced: Arc<AtomicU64>,
+    last_remote_written: Arc<AtomicU64>,
+    sync_lock: Arc<tokio::sync::Mutex<()>>,
+    poll_seq: FSeq,
+    read_bundle: FRead,
+) where
+    FSeq: FnOnce() -> u64,
+    FRead: FnOnce() -> Result<kuku_remote_backend::desktop_host::LocalClipboardBundle, String>
+        + Send
+        + 'static,
+{
     let _guard = sync_lock.lock().await;
-    let seq = kuku_remote_backend::desktop_host::poll_clipboard_seq_probe();
+    let seq = poll_seq();
     if seq == 0
         || seq == last_synced.load(Ordering::Acquire)
         || seq == last_remote_written.load(Ordering::Acquire)
     {
         return;
     }
-    let Ok(Ok(bundle)) = tokio::task::spawn_blocking(|| {
-        kuku_remote_backend::desktop_host::read_local_clipboard_bundle_ex(false)
-    })
-    .await
-    else {
+    let Ok(Ok(bundle)) = tokio::task::spawn_blocking(read_bundle).await else {
         return;
     };
     let eff_seq = if bundle.seq > 0 { bundle.seq } else { seq };
@@ -2921,8 +3322,244 @@ async fn sync_local_clipboard_if_changed(
     } else {
         true
     };
+    // Intentionally update ONLY `last_synced` and NEVER `last_synced_local_file_clip_seq`:
+    // passive reads (`include_files = false`) see `kind = "empty"` for CF_HDROP file copies,
+    // which must remain eligible when the user explicitly pastes (`Ctrl+V` / right-click / Push).
     if ok {
         last_synced.store(eff_seq, Ordering::Release);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn sync_local_clipboard_with_files(
+    client: Arc<KrpRemoteClient>,
+    target_id: String,
+    target_is_desktop: bool,
+    last_synced: Arc<AtomicU64>,
+    last_synced_files: Arc<AtomicU64>,
+    last_remote_written: Arc<AtomicU64>,
+    sync_lock: Arc<tokio::sync::Mutex<()>>,
+    force: bool,
+    toast_sink: Option<ClipboardToastSink>,
+) -> LocalClipSyncOutcome {
+    sync_local_clipboard_with_files_inner(
+        client,
+        target_id,
+        target_is_desktop,
+        last_synced,
+        last_synced_files,
+        last_remote_written,
+        sync_lock,
+        force,
+        toast_sink,
+        kuku_remote_backend::desktop_host::poll_clipboard_seq_probe,
+        || kuku_remote_backend::desktop_host::read_local_clipboard_bundle_ex(true),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_local_clipboard_with_files_inner<FSeq, FRead>(
+    client: Arc<KrpRemoteClient>,
+    target_id: String,
+    target_is_desktop: bool,
+    last_synced: Arc<AtomicU64>,
+    last_synced_files: Arc<AtomicU64>,
+    last_remote_written: Arc<AtomicU64>,
+    sync_lock: Arc<tokio::sync::Mutex<()>>,
+    force: bool,
+    toast_sink: Option<ClipboardToastSink>,
+    poll_seq: FSeq,
+    read_bundle: FRead,
+) -> LocalClipSyncOutcome
+where
+    FSeq: FnOnce() -> u64,
+    FRead: FnOnce() -> Result<kuku_remote_backend::desktop_host::LocalClipboardBundle, String>
+        + Send
+        + 'static,
+{
+    let _guard = sync_lock.lock().await;
+    let seq = poll_seq();
+    if !force && seq != 0 && seq == last_remote_written.load(Ordering::Acquire) {
+        return LocalClipSyncOutcome::Skipped;
+    }
+    let Ok(Ok(bundle)) = tokio::task::spawn_blocking(read_bundle).await else {
+        return LocalClipSyncOutcome::Error("read_local_clipboard_failed".to_owned());
+    };
+    let eff_seq = if bundle.seq > 0 { bundle.seq } else { seq };
+    if !force && eff_seq != 0 && eff_seq == last_remote_written.load(Ordering::Acquire) {
+        last_synced.store(eff_seq, Ordering::Release);
+        return LocalClipSyncOutcome::Skipped;
+    }
+
+    if bundle.kind == "files" && !bundle.files.is_empty() && target_is_desktop {
+        if !force && eff_seq > 0 && eff_seq == last_synced_files.load(Ordering::Acquire) {
+            return LocalClipSyncOutcome::AlreadyStaged;
+        }
+        let raw_paths: Vec<String> = bundle
+            .files
+            .iter()
+            .map(|f| f.local_path.clone())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if raw_paths.is_empty() {
+            return LocalClipSyncOutcome::Skipped;
+        }
+        let expanded = match tokio::task::spawn_blocking(move || {
+            expand_local_clipboard_paths_sync(&raw_paths)
+        })
+        .await
+        {
+            Ok(Ok(items)) => items,
+            Ok(Err(err)) => {
+                if let Some(ref sink) = toast_sink {
+                    sink.emit(&format!("文件粘贴失败：{err}"), &format!("File paste failed: {err}"), true);
+                }
+                return LocalClipSyncOutcome::Error(err);
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                return LocalClipSyncOutcome::Error(msg);
+            }
+        };
+        if expanded.is_empty() {
+            return LocalClipSyncOutcome::Skipped;
+        }
+        let batch_tag = if eff_seq > 0 {
+            eff_seq
+        } else {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(1)
+        };
+        let base_dir = format!("@downloads/KuKuClipboard/batch-{batch_tag}");
+        if let Some(ref sink) = toast_sink {
+            let count = expanded.len();
+            sink.emit(
+                &format!("正在同步 {count} 个文件到远端..."),
+                &format!("Syncing {count} clipboard file(s) to remote..."),
+                false,
+            );
+        }
+
+        let mut top_level_paths: Vec<String> = Vec::new();
+        let mut seen_top: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for item in &expanded {
+            let (dest_dir, remote_item_path, top_level) =
+                plan_clipboard_upload_item(&base_dir, item);
+            if seen_top.insert(top_level.clone()) {
+                top_level_paths.push(top_level);
+            }
+            if item.is_dir {
+                if let Err(err) = client.create_dir(&target_id, &remote_item_path).await {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "lite.clipboard",
+                        &format!("create_dir failed path={remote_item_path}: {err}"),
+                    );
+                    if let Some(ref sink) = toast_sink {
+                        sink.emit(
+                            &format!("创建远端目录失败：{err}"),
+                            &format!("Failed to create remote directory: {err}"),
+                            true,
+                        );
+                    }
+                    return LocalClipSyncOutcome::Error(err);
+                }
+            } else if let Err(err) = client
+                .upload_and_push_file_to(
+                    std::path::Path::new(&item.local_path),
+                    &target_id,
+                    Some(&dest_dir),
+                )
+                .await
+            {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "lite.clipboard",
+                    &format!("upload clipboard file failed path={}: {err}", item.local_path),
+                );
+                if let Some(ref sink) = toast_sink {
+                    sink.emit(
+                        &format!("上传剪贴板文件失败：{err}"),
+                        &format!("Failed to upload clipboard file: {err}"),
+                        true,
+                    );
+                }
+                return LocalClipSyncOutcome::Error(err);
+            }
+        }
+        let staged_count = top_level_paths.len();
+        if let Err(err) = client
+            .stage_clipboard_files(&target_id, top_level_paths)
+            .await
+        {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "lite.clipboard",
+                &format!("stage_clipboard_files failed target={target_id}: {err}"),
+            );
+            if let Some(ref sink) = toast_sink {
+                sink.emit(
+                    &format!("写入远端文件剪贴板失败：{err}"),
+                    &format!("Failed to stage remote file clipboard: {err}"),
+                    true,
+                );
+            }
+            return LocalClipSyncOutcome::Error(err);
+        }
+        if eff_seq > 0 {
+            last_synced_files.store(eff_seq, Ordering::Release);
+            last_synced.store(eff_seq, Ordering::Release);
+        }
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "lite.clipboard",
+            &format!("staged {staged_count} clipboard item(s) to target={target_id} base={base_dir}"),
+        );
+        if let Some(ref sink) = toast_sink {
+            sink.emit(
+                &format!("已同步 {staged_count} 个文件到远端剪贴板"),
+                &format!("Synced {staged_count} file(s) to remote clipboard"),
+                false,
+            );
+        }
+        return LocalClipSyncOutcome::FilesStaged(staged_count);
+    }
+
+    if !force && eff_seq != 0 && eff_seq == last_synced.load(Ordering::Acquire) {
+        return LocalClipSyncOutcome::Skipped;
+    }
+    let sync_fut = async {
+        if let Some(ref b64) = bundle.image_png_base64
+            && !b64.trim().is_empty()
+            && b64.len() <= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BASE64_LEN
+        {
+            client.set_clipboard_image(&target_id, b64).await
+        } else if !bundle.text.is_empty() {
+            client.set_clipboard(&target_id, &bundle.text).await
+        } else {
+            Ok(())
+        }
+    };
+    let ok = match tokio::time::timeout(Duration::from_millis(600), sync_fut).await {
+        Ok(Ok(())) => true,
+        Ok(Err(err)) => return LocalClipSyncOutcome::Error(err),
+        Err(_) => return LocalClipSyncOutcome::Error("clipboard_sync_timeout".to_owned()),
+    };
+    if ok {
+        if eff_seq > 0 {
+            last_synced.store(eff_seq, Ordering::Release);
+        }
+        if let Some(ref sink) = toast_sink
+            && force
+        {
+            sink.emit("已推送本机剪贴板", "Clipboard sent", false);
+        }
+        LocalClipSyncOutcome::TextOrImageSynced
+    } else {
+        LocalClipSyncOutcome::Skipped
     }
 }
 
@@ -3710,6 +4347,8 @@ mod tests {
                     &mut self.prev_buttons,
                     &mut self.prev_norm,
                     &mut self.needs_focus,
+                    false,
+                    None,
                 );
             }
         }
@@ -4241,5 +4880,375 @@ mod tests {
             // Deterministic for identical inputs.
             assert_eq!(r1, video_paint_revision_for_session(1, video_rev, rot));
         }
+    }
+
+    #[test]
+    fn expand_local_clipboard_paths_handles_files_dirs_empty_dirs_and_junk() {
+        let root = std::env::temp_dir().join(format!(
+            "kuku-lite-clip-expand-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("proj");
+        let sub = dir.join("sub");
+        let empty = dir.join("empty_dir");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        let top_file = root.join("note.txt");
+        std::fs::write(&top_file, b"hello").unwrap();
+        std::fs::write(sub.join("a.bin"), b"1234").unwrap();
+        std::fs::write(dir.join(".DS_Store"), b"junk").unwrap();
+        std::fs::write(dir.join("Thumbs.db"), b"junk").unwrap();
+        std::fs::write(dir.join("desktop.ini"), b"junk").unwrap();
+        std::fs::write(dir.join("._hidden"), b"junk").unwrap();
+
+        let expanded = expand_local_clipboard_paths_sync(&[
+            top_file.to_string_lossy().into_owned(),
+            top_file.to_string_lossy().into_owned(), // duplicate should be skipped
+            dir.to_string_lossy().into_owned(),
+        ])
+        .expect("expand should succeed");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let summary: Vec<(&str, bool, u64)> = expanded
+            .iter()
+            .map(|e| (e.relative_path.as_str(), e.is_dir, e.size_bytes))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("note.txt", false, 5),
+                ("proj/empty_dir", true, 0),
+                ("proj/sub/a.bin", false, 4),
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_clipboard_upload_item_builds_expected_staging_paths() {
+        let root_file = ExpandedClipboardFile {
+            local_path: "/tmp/demo.txt".into(),
+            relative_path: "demo.txt".into(),
+            file_name: "demo.txt".into(),
+            size_bytes: 3,
+            is_dir: false,
+        };
+        assert_eq!(
+            plan_clipboard_upload_item("@downloads/KuKuClipboard/batch-42", &root_file),
+            (
+                "@downloads/KuKuClipboard/batch-42".into(),
+                "@downloads/KuKuClipboard/batch-42/demo.txt".into(),
+                "@downloads/KuKuClipboard/batch-42/demo.txt".into(),
+            )
+        );
+
+        let nested_file = ExpandedClipboardFile {
+            local_path: "/tmp/proj/sub/a.bin".into(),
+            relative_path: "proj/sub/a.bin".into(),
+            file_name: "a.bin".into(),
+            size_bytes: 4,
+            is_dir: false,
+        };
+        assert_eq!(
+            plan_clipboard_upload_item("@downloads/KuKuClipboard/batch-42/", &nested_file),
+            (
+                "@downloads/KuKuClipboard/batch-42/proj/sub".into(),
+                "@downloads/KuKuClipboard/batch-42/proj/sub/a.bin".into(),
+                "@downloads/KuKuClipboard/batch-42/proj".into(),
+            )
+        );
+
+        let empty_dir = ExpandedClipboardFile {
+            local_path: "/tmp/proj/empty".into(),
+            relative_path: "proj\\empty".into(),
+            file_name: "empty".into(),
+            size_bytes: 0,
+            is_dir: true,
+        };
+        assert_eq!(
+            plan_clipboard_upload_item("@downloads/KuKuClipboard/batch-42", &empty_dir),
+            (
+                "@downloads/KuKuClipboard/batch-42/proj".into(),
+                "@downloads/KuKuClipboard/batch-42/proj/empty".into(),
+                "@downloads/KuKuClipboard/batch-42/proj".into(),
+            )
+        );
+    }
+
+    #[test]
+    fn passive_empty_sync_does_not_block_explicit_file_paste_for_same_seq() {
+        use kuku_proto::{KrpInputPacket, RemoteAppEntry, TargetCapabilities};
+        use kuku_remote::server::{RemoteHostBackend, spawn_krp_host_server};
+        use kuku_remote_backend::desktop_host::{LocalClipboardBundle, LocalClipboardFileEntry};
+        use std::path::{Path, PathBuf};
+        use std::sync::Mutex;
+
+        struct MockFileHost {
+            staging: PathBuf,
+            staged_batches: Arc<Mutex<Vec<Vec<String>>>>,
+        }
+
+        impl RemoteHostBackend for MockFileHost {
+            fn host_identity(&self) -> (String, String, String) {
+                (
+                    "mock-win11-clip".into(),
+                    "Mock Win11 Clip Host".into(),
+                    "windows".into(),
+                )
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("654321")
+            }
+            fn verify_pin_channel_bound(
+                &self,
+                transcript_id: &[u8; 32],
+                proof: &str,
+            ) -> Option<bool> {
+                Some(kuku_remote::verify_exact_pin_channel_binding(
+                    transcript_id,
+                    proof,
+                    "654321",
+                ))
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "display-0".into(),
+                    name: "Display 1".into(),
+                    status: "online".into(),
+                    resolution: (1920, 1080),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: TargetCapabilities::for_desktop_host(
+                        kuku_proto::RemoteNodeKind::WindowsDesktop,
+                        1,
+                        60,
+                    ),
+                    battery_percent: None,
+                }]
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn start_target(&self, _t: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _t: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _t: &str, _n: Option<&str>) -> Result<String, String> {
+                Err("unsupported".into())
+            }
+            fn list_apps(&self, _t: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(Vec::new())
+            }
+            fn launch_app(
+                &self,
+                _t: &str,
+                _p: &str,
+                _a: bool,
+                _o: Option<&str>,
+            ) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _t: &str,
+                _p: &Path,
+                _a: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn get_clipboard(&self, _t: &str) -> Result<String, String> {
+                Ok(String::new())
+            }
+            fn set_clipboard(&self, _t: &str, _text: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stage_clipboard_files(
+                &self,
+                _target_id: &str,
+                remote_paths: &[String],
+            ) -> Result<(), String> {
+                self.staged_batches
+                    .lock()
+                    .unwrap()
+                    .push(remote_paths.to_vec());
+                Ok(())
+            }
+            fn latest_frame_seq(&self, _t: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(&self, _t: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn dispatch_input(&self, _t: &str, _p: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "kuku-lite-clip-e2e-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let staging_dir = tmp_dir.join("staging");
+        let data_dir = tmp_dir.join("data");
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let src_file = tmp_dir.join("copied.txt");
+        std::fs::write(&src_file, b"payload-from-win7").unwrap();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        kuku_remote_backend::register_runtime_handle(rt.handle().clone());
+
+        let staged_batches = Arc::new(Mutex::new(Vec::new()));
+        let mock_host = Arc::new(MockFileHost {
+            staging: staging_dir.clone(),
+            staged_batches: Arc::clone(&staged_batches),
+        });
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let port = rt
+            .block_on(async {
+                spawn_krp_host_server(
+                    "127.0.0.1:0",
+                    Arc::clone(&mock_host) as Arc<dyn RemoteHostBackend>,
+                    stop_rx,
+                )
+            })
+            .expect("spawn mock host");
+
+        let backend = Arc::new(RemoteAppState::with_data_dir_headless_mcp(data_dir));
+        let (msg_tx, _msg_rx) = tokio::sync::mpsc::unbounded_channel::<LiteMsg>();
+        let ui_port = Arc::new(LiteUiPort::new(msg_tx.clone(), false));
+        let session = rt
+            .block_on(connect_direct(
+                format!("127.0.0.1:{port}"),
+                Some("654321".to_owned()),
+                Arc::clone(&backend),
+                ui_port,
+                msg_tx,
+            ))
+            .expect("connect_direct");
+
+        let last_synced = Arc::new(AtomicU64::new(0));
+        let last_synced_files = Arc::new(AtomicU64::new(0));
+        let last_remote_written = Arc::new(AtomicU64::new(0));
+        let sync_lock = Arc::new(tokio::sync::Mutex::new(()));
+
+        // 1. Passive sync sees `kind = "empty"` at seq=42 (simulating Windows CF_HDROP with include_files=false).
+        rt.block_on(sync_local_clipboard_passive_with_reader(
+            Arc::clone(&session.client),
+            "display-0".into(),
+            Arc::clone(&last_synced),
+            Arc::clone(&last_remote_written),
+            Arc::clone(&sync_lock),
+            || 42,
+            || {
+                Ok(LocalClipboardBundle {
+                    kind: "empty".into(),
+                    text: String::new(),
+                    files: Vec::new(),
+                    seq: 42,
+                    updated_at_ms: 0,
+                    age_ms: None,
+                    image_png_base64: None,
+                    image_sha256: None,
+                })
+            },
+        ));
+        assert_eq!(last_synced.load(Ordering::Acquire), 42);
+        assert_eq!(last_synced_files.load(Ordering::Acquire), 0);
+
+        // 2. Explicit paste for the same seq=42 MUST still upload and call stage_clipboard_files.
+        let src_path = src_file.to_string_lossy().into_owned();
+        let src_path_clone = src_path.clone();
+        let first_outcome = rt.block_on(sync_local_clipboard_with_files_inner(
+            Arc::clone(&session.client),
+            "display-0".into(),
+            true,
+            Arc::clone(&last_synced),
+            Arc::clone(&last_synced_files),
+            Arc::clone(&last_remote_written),
+            Arc::clone(&sync_lock),
+            false,
+            None,
+            || 42,
+            move || {
+                Ok(LocalClipboardBundle {
+                    kind: "files".into(),
+                    text: String::new(),
+                    files: vec![LocalClipboardFileEntry {
+                        name: "copied.txt".into(),
+                        local_path: src_path_clone,
+                        size_bytes: 17,
+                        is_dir: false,
+                    }],
+                    seq: 42,
+                    updated_at_ms: 0,
+                    age_ms: None,
+                    image_png_base64: None,
+                    image_sha256: None,
+                })
+            },
+        ));
+        assert_eq!(first_outcome, LocalClipSyncOutcome::FilesStaged(1));
+        assert_eq!(last_synced_files.load(Ordering::Acquire), 42);
+        let batches = staged_batches.lock().unwrap().clone();
+        assert_eq!(
+            batches,
+            vec![vec!["@downloads/KuKuClipboard/batch-42/copied.txt".to_owned()]]
+        );
+
+        // 3. Second explicit paste for seq=42 returns AlreadyStaged without re-uploading.
+        let second_outcome = rt.block_on(sync_local_clipboard_with_files_inner(
+            Arc::clone(&session.client),
+            "display-0".into(),
+            true,
+            Arc::clone(&last_synced),
+            Arc::clone(&last_synced_files),
+            Arc::clone(&last_remote_written),
+            Arc::clone(&sync_lock),
+            false,
+            None,
+            || 42,
+            move || {
+                Ok(LocalClipboardBundle {
+                    kind: "files".into(),
+                    text: String::new(),
+                    files: vec![LocalClipboardFileEntry {
+                        name: "copied.txt".into(),
+                        local_path: src_path,
+                        size_bytes: 17,
+                        is_dir: false,
+                    }],
+                    seq: 42,
+                    updated_at_ms: 0,
+                    age_ms: None,
+                    image_png_base64: None,
+                    image_sha256: None,
+                })
+            },
+        ));
+        assert_eq!(second_outcome, LocalClipSyncOutcome::AlreadyStaged);
+        assert_eq!(staged_batches.lock().unwrap().len(), 1);
+
+        session.shutdown();
+        let _ = stop_tx.send(true);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

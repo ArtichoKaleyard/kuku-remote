@@ -52,6 +52,47 @@ pub(crate) const NV_ENC_PRESET_P1_GUID: Guid = Guid {
     data4: [0x80, 0xc7, 0x29, 0x88, 0x71, 0x59, 0x0e, 0xbf],
 };
 
+pub(crate) const NV_ENC_PRESET_P3_GUID: Guid = Guid {
+    data1: 0x3685_0110,
+    data2: 0x3a07,
+    data3: 0x441f,
+    data4: [0x94, 0xd5, 0x36, 0x70, 0x63, 0x1f, 0x91, 0xf6],
+};
+
+pub(crate) const NV_ENC_PRESET_P4_GUID: Guid = Guid {
+    data1: 0x90a7_b826,
+    data2: 0xdf06,
+    data3: 0x4862,
+    data4: [0xb9, 0xd2, 0xcd, 0x6d, 0x73, 0xa0, 0x86, 0x81],
+};
+
+/// Selects the optimal NVENC preset GUID for real-time low-latency desktop streaming:
+/// - When `high_compression == false` (abundant network): `P1` (lowest latency / lowest GPU load).
+/// - When `high_compression == true` (default / constrained): `P4` for `<= 2560x1600` @ `<= 60 FPS`,
+///   or `P3` for `> 2K` (4K+) or `> 60 Hz` high-refresh streams.
+#[inline]
+pub(crate) fn select_nvenc_realtime_preset_for_effort(
+    width: u32,
+    height: u32,
+    fps: u32,
+    high_compression: bool,
+) -> Guid {
+    if !high_compression {
+        return NV_ENC_PRESET_P1_GUID;
+    }
+    if u64::from(width) * u64::from(height) <= 2560 * 1600 && fps <= 60 {
+        NV_ENC_PRESET_P4_GUID
+    } else {
+        NV_ENC_PRESET_P3_GUID
+    }
+}
+
+/// Selects the high-compression NVENC preset GUID for real-time low-latency desktop streaming.
+#[inline]
+pub(crate) fn select_nvenc_realtime_preset(width: u32, height: u32, fps: u32) -> Guid {
+    select_nvenc_realtime_preset_for_effort(width, height, fps, true)
+}
+
 pub(crate) const NV_ENC_PRESET_LOW_LATENCY_HP_GUID: Guid = Guid {
     data1: 0x6708_2a44,
     data2: 0x4bad,
@@ -274,6 +315,7 @@ pub(crate) const NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY: u32 = 3;
 
 pub(crate) const NV_ENC_PARAMS_RC_CBR: u32 = 0x2;
 pub(crate) const NV_ENC_MULTI_PASS_DISABLED: u32 = 0x0;
+pub(crate) const NV_ENC_TWO_PASS_QUARTER_RESOLUTION: u32 = 0x1;
 
 pub(crate) const NV_ENC_PIC_STRUCT_FRAME: u32 = 0x01;
 pub(crate) const NV_ENC_PIC_TYPE_I: u32 = 0x02;
@@ -289,7 +331,10 @@ pub(crate) const NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE: u32 = 20;
 
 pub(crate) const NV_ENC_RC_FLAG_ENABLE_MIN_QP: u32 = 1 << 0;
 pub(crate) const NV_ENC_RC_FLAG_ENABLE_MAX_QP: u32 = 1 << 1;
+pub(crate) const NV_ENC_RC_FLAG_ENABLE_AQ: u32 = 1 << 3;
 pub(crate) const NV_ENC_RC_FLAG_ZERO_REORDER_DELAY: u32 = 1 << 9;
+pub(crate) const NV_ENC_RC_AQ_STRENGTH_SHIFT: u32 = 12;
+pub(crate) const NV_ENC_RC_AQ_STRENGTH_MASK: u32 = 0xF << NV_ENC_RC_AQ_STRENGTH_SHIFT;
 
 pub(crate) const NV_ENC_RECONFIG_FLAG_RESET_ENCODER: u32 = 1 << 0;
 pub(crate) const NV_ENC_RECONFIG_FLAG_FORCE_IDR: u32 = 1 << 1;
@@ -313,7 +358,7 @@ pub(crate) fn apply_nvenc_rc_and_codec_params(
 }
 
 /// Multi-codec variant supporting `H264AnnexB`, `HevcAnnexB`, and `Av1` (automatically scaling
-/// H.264-style `0..=51` QP bounds to AV1 `0..=255` `qindex`).
+/// H.264-style `0..=51` QP bounds to AV1 `0..=255` `qindex`) with enhanced RC enabled.
 pub(crate) fn apply_nvenc_rc_and_codec_params_for_codec(
     profile: NvencApiProfile,
     codec: kuku_proto::VideoFrameCodec,
@@ -322,13 +367,31 @@ pub(crate) fn apply_nvenc_rc_and_codec_params_for_codec(
     qp_bounds: Option<(u8, u8)>,
     cfg: &mut NvEncConfig,
 ) {
+    apply_nvenc_rc_and_codec_params_ex(profile, codec, fps, bitrate_bps, qp_bounds, true, cfg);
+}
+
+/// Extended multi-codec NVENC RC configurator. When `enhanced_rc` is `true`, engages zero-reorder
+/// quarter-resolution 2-pass RDO (`NV_ENC_TWO_PASS_QUARTER_RESOLUTION`) and Spatial AQ
+/// (`enableAQ=1`, `aqStrength=8` for H.264/HEVC, auto `0` for AV1). Set `enhanced_rc = false`
+/// when falling back on older Maxwell/Pascal GPUs that reject these flags.
+pub(crate) fn apply_nvenc_rc_and_codec_params_ex(
+    profile: NvencApiProfile,
+    codec: kuku_proto::VideoFrameCodec,
+    fps: u32,
+    bitrate_bps: u32,
+    qp_bounds: Option<(u8, u8)>,
+    enhanced_rc: bool,
+    cfg: &mut NvEncConfig,
+) {
     use kuku_proto::VideoFrameCodec;
 
     // 60s GOP eliminates periodic IDR spikes on 3M–5M relays; recovery uses instant force-IDR (`docs/33` §3).
     let gop_len = fps.saturating_mul(60).clamp(300, 3600);
     let bps = bitrate_bps.clamp(150_000, 100_000_000);
-    let vbv = if bps <= 8_000_000 {
+    let vbv = if bps <= 4_000_000 {
         (bps / 4).max(150_000)
+    } else if bps <= 12_000_000 {
+        (bps / 3).max(200_000)
     } else {
         (bps / 2).max(150_000)
     };
@@ -353,12 +416,25 @@ pub(crate) fn apply_nvenc_rc_and_codec_params_for_codec(
     cfg.rc_params.max_bit_rate = bps;
     cfg.rc_params.vbv_buffer_size = vbv;
     cfg.rc_params.vbv_initial_delay = vbv;
-    cfg.rc_params.multi_pass = NV_ENC_MULTI_PASS_DISABLED;
+    cfg.rc_params.multi_pass = if enhanced_rc {
+        NV_ENC_TWO_PASS_QUARTER_RESOLUTION
+    } else {
+        NV_ENC_MULTI_PASS_DISABLED
+    };
     cfg.rc_params.low_delay_key_frame_scale = 2;
 
-    let mut rc_flags =
-        (cfg.rc_params.flags & !(NV_ENC_RC_FLAG_ENABLE_MIN_QP | NV_ENC_RC_FLAG_ENABLE_MAX_QP))
-            | NV_ENC_RC_FLAG_ZERO_REORDER_DELAY;
+    let mut rc_flags = (cfg.rc_params.flags
+        & !(NV_ENC_RC_FLAG_ENABLE_MIN_QP
+            | NV_ENC_RC_FLAG_ENABLE_MAX_QP
+            | NV_ENC_RC_FLAG_ENABLE_AQ
+            | NV_ENC_RC_AQ_STRENGTH_MASK))
+        | NV_ENC_RC_FLAG_ZERO_REORDER_DELAY;
+    if enhanced_rc {
+        rc_flags |= NV_ENC_RC_FLAG_ENABLE_AQ;
+        if !is_av1 {
+            rc_flags |= 8 << NV_ENC_RC_AQ_STRENGTH_SHIFT;
+        }
+    }
     if let Some((qmin, qmax)) = qp_bounds {
         let (lo, hi) = if is_av1 {
             // Map H.264/HEVC QP `[0..=51]` linearly onto AV1 `qindex` `[0..=255]`.
@@ -490,7 +566,7 @@ impl Default for NvEncCodecConfigRaw {
 
 impl NvEncCodecConfigRaw {
     /// Applies low-latency H.264 parameters (`outputAUD=1`, `repeatSPSPPS=1`, `disableSPSPPS=0`,
-    /// `idrPeriod=gop_len`, `maxNumRefFrames=1`, `chromaFormatIDC=1`, BT.709 Video-Range VUI).
+    /// `idrPeriod=gop_len`, `maxNumRefFrames=2`, `chromaFormatIDC=1`, BT.709 Video-Range VUI).
     pub(crate) fn configure_h264_low_latency(&mut self, gop_len: u32) {
         const H264_FLAG_OUTPUT_AUD: u32 = 0x0000_0040;
         const H264_FLAG_DISABLE_SPSPPS: u32 = 0x0000_0080;
@@ -500,7 +576,7 @@ impl NvEncCodecConfigRaw {
             | H264_FLAG_OUTPUT_AUD
             | H264_FLAG_REPEAT_SPSPPS;
         self.words[2] = gop_len; // idrPeriod @ offset 8
-        self.words[15] = 1; // maxNumRefFrames @ offset 60
+        self.words[15] = 2; // maxNumRefFrames @ offset 60
         self.words[48] = 1; // chromaFormatIDC = 1 (4:2:0) @ offset 192
         // h264VUIParameters @ offset 72 (words 20..=26)
         self.words[20] = 1; // videoSignalTypePresentFlag @ 80
@@ -513,7 +589,7 @@ impl NvEncCodecConfigRaw {
     }
 
     /// Applies low-latency HEVC parameters (`outputAUD=1`, `repeatSPSPPS=1`, `disableSPSPPS=0`,
-    /// `idrPeriod=gop_len`, `maxNumRefFramesInDPB=1`, `chromaFormatIDC=1`, BT.709 Video-Range VUI).
+    /// `idrPeriod=gop_len`, `maxNumRefFramesInDPB=2`, `chromaFormatIDC=1`, BT.709 Video-Range VUI).
     pub(crate) fn configure_hevc_low_latency(&mut self, gop_len: u32) {
         const HEVC_FLAG_OUTPUT_AUD: u32 = 0x0000_0010;
         const HEVC_FLAG_DISABLE_SPSPPS: u32 = 0x0000_0040;
@@ -526,7 +602,7 @@ impl NvEncCodecConfigRaw {
             | HEVC_FLAG_REPEAT_SPSPPS
             | HEVC_CHROMA_IDC_420;
         self.words[5] = gop_len; // idrPeriod @ offset 20
-        self.words[8] = 1; // maxNumRefFramesInDPB @ offset 32
+        self.words[8] = 2; // maxNumRefFramesInDPB @ offset 32
         // hevcVUIParameters @ offset 64 (words 18..=24)
         self.words[18] = 1; // videoSignalTypePresentFlag @ 72
         self.words[19] = 5; // videoFormat = Unspecified @ 76
@@ -539,7 +615,7 @@ impl NvEncCodecConfigRaw {
 
     /// Applies low-latency AV1 parameters verified against `nv-codec-headers n12.0.16.1`
     /// (`outputAnnexBFormat=0` OBU stream, `disableSeqHdr=0`, `repeatSeqHdr=1`, `chromaFormatIDC=1`
-    /// 4:2:0, 8-bit input/output, `idrPeriod=gop_len`, `maxNumRefFramesInDPB=1`, `numFwdRefs=1`,
+    /// 4:2:0, 8-bit input/output, `idrPeriod=gop_len`, `maxNumRefFramesInDPB=2`, `numFwdRefs=2`,
     /// `numBwdRefs=0`, BT.709 / sRGB IEC 61966-2-1 Video-Range colorimetry).
     pub(crate) fn configure_av1_low_latency(&mut self, gop_len: u32) {
         const AV1_FLAG_OUTPUT_ANNEX_B: u32 = 1 << 0;
@@ -559,12 +635,12 @@ impl NvEncCodecConfigRaw {
             | AV1_FLAG_REPEAT_SEQ_HDR
             | AV1_CHROMA_IDC_420;
         self.words[5] = gop_len; // idrPeriod @ offset 20
-        self.words[8] = 1; // maxNumRefFramesInDPB @ offset 32
+        self.words[8] = 2; // maxNumRefFramesInDPB @ offset 32
         self.words[17] = 1; // colorPrimaries = BT.709 @ offset 68
         self.words[18] = 13; // transferCharacteristics = IEC 61966-2-1 (sRGB) @ offset 72
         self.words[19] = 1; // matrixCoefficients = BT.709 @ offset 76
         self.words[20] = 0; // colorRange = studio swing (0) @ offset 80
-        self.words[26] = 1; // numFwdRefs = 1 @ offset 104
+        self.words[26] = 2; // numFwdRefs = 2 @ offset 104
         self.words[27] = 0; // numBwdRefs = 0 @ offset 108
     }
 }
@@ -1245,7 +1321,7 @@ mod tests {
         assert_eq!(h264.words[0] & 0x0000_0080, 0);
         assert_eq!(h264.words[0] & 0x0000_1040, 0x0000_1040);
         assert_eq!(h264.words[2], 240);
-        assert_eq!(h264.words[15], 1);
+        assert_eq!(h264.words[15], 2);
         assert_eq!(h264.words[48], 1);
         assert_eq!(&h264.words[20..=26], &[1, 5, 0, 1, 1, 13, 1]);
 
@@ -1256,7 +1332,7 @@ mod tests {
         assert_eq!(hevc.words[4] & 0x0000_0090, 0x0000_0090);
         assert_eq!(hevc.words[4] & 0x0000_0600, 0x0000_0200);
         assert_eq!(hevc.words[5], 300);
-        assert_eq!(hevc.words[8], 1);
+        assert_eq!(hevc.words[8], 2);
         assert_eq!(&hevc.words[18..=24], &[1, 5, 0, 1, 1, 13, 1]);
 
         assert!(is_session_limit_error(NV_ENC_ERR_OUT_OF_MEMORY));
@@ -1326,7 +1402,13 @@ mod tests {
         assert_eq!(cfg.frame_interval_p, 1);
         assert_eq!(cfg.rc_params.rate_control_mode, NV_ENC_PARAMS_RC_CBR);
         assert_eq!(cfg.rc_params.average_bit_rate, 12_000_000);
-        assert_eq!(cfg.rc_params.vbv_buffer_size, 6_000_000);
+        assert_eq!(cfg.rc_params.vbv_buffer_size, 4_000_000);
+        assert_eq!(cfg.rc_params.multi_pass, NV_ENC_TWO_PASS_QUARTER_RESOLUTION);
+        assert_ne!(cfg.rc_params.flags & NV_ENC_RC_FLAG_ENABLE_AQ, 0);
+        assert_eq!(
+            (cfg.rc_params.flags & NV_ENC_RC_AQ_STRENGTH_MASK) >> NV_ENC_RC_AQ_STRENGTH_SHIFT,
+            8
+        );
         assert_eq!(cfg.rc_params.min_qp.qp_intra, 14);
         assert_eq!(cfg.rc_params.max_qp.qp_intra, 34);
         assert_ne!(cfg.rc_params.flags & NV_ENC_RC_FLAG_ZERO_REORDER_DELAY, 0);
@@ -1373,12 +1455,84 @@ mod tests {
         assert_eq!((w[4] >> 12) & 0x7, 0, "inputPixelBitDepthMinus8 must be 0 (8-bit)");
         assert_eq!((w[4] >> 15) & 0x7, 0, "pixelBitDepthMinus8 must be 0 (8-bit)");
         assert_eq!(w[5], 3600);
-        assert_eq!(w[8], 1);
+        assert_eq!(w[8], 2);
         assert_eq!(w[17], 1);
         assert_eq!(w[18], 13);
         assert_eq!(w[19], 1);
         assert_eq!(w[20], 0);
-        assert_eq!(w[26], 1);
+        assert_eq!(w[26], 2);
         assert_eq!(w[27], 0);
+        assert_eq!(cfg.rc_params.multi_pass, NV_ENC_TWO_PASS_QUARTER_RESOLUTION);
+        assert_ne!(cfg.rc_params.flags & NV_ENC_RC_FLAG_ENABLE_AQ, 0);
+        assert_eq!(
+            (cfg.rc_params.flags & NV_ENC_RC_AQ_STRENGTH_MASK) >> NV_ENC_RC_AQ_STRENGTH_SHIFT,
+            0,
+            "AV1 keeps aqStrength auto (0)"
+        );
+    }
+
+    #[test]
+    fn nvenc_preset_selection_and_enhanced_rc_fallback() {
+        assert_eq!(select_nvenc_realtime_preset(1920, 1080, 60), NV_ENC_PRESET_P4_GUID);
+        assert_eq!(select_nvenc_realtime_preset(2560, 1440, 60), NV_ENC_PRESET_P4_GUID);
+        assert_eq!(select_nvenc_realtime_preset(3840, 2160, 60), NV_ENC_PRESET_P3_GUID);
+        assert_eq!(select_nvenc_realtime_preset(2560, 1440, 120), NV_ENC_PRESET_P3_GUID);
+        assert_eq!(
+            select_nvenc_realtime_preset_for_effort(1920, 1080, 60, false),
+            NV_ENC_PRESET_P1_GUID
+        );
+        assert_eq!(
+            select_nvenc_realtime_preset_for_effort(2560, 1440, 60, false),
+            NV_ENC_PRESET_P1_GUID
+        );
+        assert_eq!(
+            select_nvenc_realtime_preset_for_effort(3840, 2160, 60, false),
+            NV_ENC_PRESET_P1_GUID
+        );
+        assert_eq!(
+            select_nvenc_realtime_preset_for_effort(2560, 1440, 120, false),
+            NV_ENC_PRESET_P1_GUID
+        );
+        assert_eq!(
+            select_nvenc_realtime_preset_for_effort(2560, 1440, 60, true),
+            NV_ENC_PRESET_P4_GUID
+        );
+        assert_eq!(
+            select_nvenc_realtime_preset_for_effort(3840, 2160, 60, true),
+            NV_ENC_PRESET_P3_GUID
+        );
+
+        let mut cfg = NvEncConfig::default();
+        // Seed enhanced flags first, then verify enhanced_rc=false clears them cleanly.
+        apply_nvenc_rc_and_codec_params_ex(
+            NvencApiProfile::V12_0,
+            kuku_proto::VideoFrameCodec::H264AnnexB,
+            60,
+            8_000_000,
+            Some((14, 34)),
+            true,
+            &mut cfg,
+        );
+        assert_eq!(cfg.rc_params.multi_pass, NV_ENC_TWO_PASS_QUARTER_RESOLUTION);
+        assert_ne!(cfg.rc_params.flags & NV_ENC_RC_FLAG_ENABLE_AQ, 0);
+        assert_eq!(
+            (cfg.rc_params.flags & NV_ENC_RC_AQ_STRENGTH_MASK) >> NV_ENC_RC_AQ_STRENGTH_SHIFT,
+            8
+        );
+        assert_eq!(cfg.rc_params.vbv_buffer_size, 8_000_000 / 3);
+
+        apply_nvenc_rc_and_codec_params_ex(
+            NvencApiProfile::V12_0,
+            kuku_proto::VideoFrameCodec::H264AnnexB,
+            60,
+            8_000_000,
+            Some((14, 34)),
+            false,
+            &mut cfg,
+        );
+        assert_eq!(cfg.rc_params.multi_pass, NV_ENC_MULTI_PASS_DISABLED);
+        assert_eq!(cfg.rc_params.flags & NV_ENC_RC_FLAG_ENABLE_AQ, 0);
+        assert_eq!(cfg.rc_params.flags & NV_ENC_RC_AQ_STRENGTH_MASK, 0);
+        assert_ne!(cfg.rc_params.flags & NV_ENC_RC_FLAG_ZERO_REORDER_DELAY, 0);
     }
 }

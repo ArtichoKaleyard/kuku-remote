@@ -535,6 +535,305 @@ pub fn probe_drm_kms_status() -> DrmProbeStatus {
 }
 
 #[cfg(target_os = "linux")]
+const DRM_MODE_OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
+
+#[cfg(target_os = "linux")]
+fn drm_connection_label(connection: u32) -> &'static str {
+    match connection {
+        1 => "connected",
+        2 => "disconnected",
+        _ => "unknown",
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_drm_card_driver_name(card_idx: u32) -> String {
+    let uevent_path = format!("/sys/class/drm/card{card_idx}/device/uevent");
+    if let Ok(txt) = fs::read_to_string(&uevent_path) {
+        for line in txt.lines() {
+            if let Some(drv) = line.strip_prefix("DRIVER=") {
+                let trimmed = drv.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_owned();
+                }
+            }
+        }
+    }
+    let drv_link = format!("/sys/class/drm/card{card_idx}/device/driver");
+    if let Ok(target) = fs::read_link(&drv_link)
+        && let Some(name) = target.file_name().and_then(|n| n.to_str())
+        && !name.is_empty()
+    {
+        return name.to_owned();
+    }
+    "unknown".to_owned()
+}
+
+#[cfg(target_os = "linux")]
+fn query_connector_dpms(card: &mut CachedDrmCard, connector_id: u32) -> Option<u64> {
+    let fd = card.fd.as_raw_fd();
+    let mut obj_props = DrmModeObjGetProperties {
+        obj_id: connector_id,
+        obj_type: DRM_MODE_OBJECT_CONNECTOR,
+        ..Default::default()
+    };
+    if drm_ioctl_retry(
+        fd,
+        DRM_IOCTL_MODE_OBJ_GETPROPERTIES,
+        (&raw mut obj_props).cast::<c_void>(),
+    ) < 0
+        || obj_props.count_props == 0
+    {
+        return None;
+    }
+    let n = (obj_props.count_props as usize).min(64);
+    let mut prop_ids = vec![0u32; n];
+    let mut prop_vals = vec![0u64; n];
+    obj_props.count_props = n as u32;
+    obj_props.props_ptr = prop_ids.as_mut_ptr() as u64;
+    obj_props.prop_values_ptr = prop_vals.as_mut_ptr() as u64;
+    if drm_ioctl_retry(
+        fd,
+        DRM_IOCTL_MODE_OBJ_GETPROPERTIES,
+        (&raw mut obj_props).cast::<c_void>(),
+    ) < 0
+    {
+        return None;
+    }
+    let actual_n = (obj_props.count_props as usize).min(prop_ids.len());
+    for i in 0..actual_n {
+        let pid = prop_ids[i];
+        let name = if let Some(cached) = card.prop_names.get(&pid) {
+            cached.as_str()
+        } else {
+            let mut prop = DrmModeGetProperty {
+                prop_id: pid,
+                ..Default::default()
+            };
+            if drm_ioctl_retry(
+                fd,
+                DRM_IOCTL_MODE_GETPROPERTY,
+                (&raw mut prop).cast::<c_void>(),
+            ) < 0
+            {
+                continue;
+            }
+            let name_end = prop
+                .name
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(prop.name.len());
+            let resolved = std::str::from_utf8(&prop.name[..name_end])
+                .unwrap_or("")
+                .to_owned();
+            card.prop_names.insert(pid, resolved);
+            card.prop_names.get(&pid).map(String::as_str).unwrap_or("")
+        };
+        if name == "DPMS" {
+            return Some(prop_vals[i]);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn collect_sysfs_connector_diag(card_idx: u32) -> Vec<String> {
+    let prefix = format!("card{card_idx}-");
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/class/drm") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        let dir = entry.path();
+        let status = fs::read_to_string(dir.join("status"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_else(|| "n/a".to_owned());
+        let enabled = fs::read_to_string(dir.join("enabled"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_else(|| "n/a".to_owned());
+        let modes = fs::read_to_string(dir.join("modes"))
+            .ok()
+            .map(|s| {
+                let first: Vec<&str> = s.lines().map(str::trim).filter(|l| !l.is_empty()).take(3).collect();
+                if first.is_empty() {
+                    "none".to_owned()
+                } else {
+                    first.join(",")
+                }
+            })
+            .unwrap_or_else(|| "n/a".to_owned());
+        out.push(format!("{name}(status={status},enabled={enabled},modes=[{modes}])"));
+    }
+    out.sort();
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn collect_single_card_zero_crtc_diag(card_idx: u32, card_path: &str) -> String {
+    let driver = read_drm_card_driver_name(card_idx);
+    let sysfs = collect_sysfs_connector_diag(card_idx);
+    let sysfs_str = if sysfs.is_empty() {
+        "none".to_owned()
+    } else {
+        sysfs.join("; ")
+    };
+
+    let ioctl_detail = with_cached_drm_card(card_path, |card| {
+        let fd = card.fd.as_raw_fd();
+        let mut res = DrmModeCardRes::default();
+        if drm_ioctl_retry(fd, DRM_IOCTL_MODE_GETRESOURCES, (&raw mut res).cast::<c_void>()) < 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            return format!("GETRESOURCES_errno={errno}");
+        }
+        let mut crtc_ids = vec![0u32; (res.count_crtcs as usize).min(64)];
+        let mut conn_ids = vec![0u32; (res.count_connectors as usize).min(64)];
+        let orig_crtcs = res.count_crtcs;
+        let orig_conns = res.count_connectors;
+        let orig_encs = res.count_encoders;
+        let orig_fbs = res.count_fbs;
+        res.count_crtcs = crtc_ids.len() as u32;
+        res.count_connectors = conn_ids.len() as u32;
+        res.count_fbs = 0;
+        res.count_encoders = 0;
+        res.crtc_id_ptr = if crtc_ids.is_empty() {
+            0
+        } else {
+            crtc_ids.as_mut_ptr() as u64
+        };
+        res.connector_id_ptr = if conn_ids.is_empty() {
+            0
+        } else {
+            conn_ids.as_mut_ptr() as u64
+        };
+        res.fb_id_ptr = 0;
+        res.encoder_id_ptr = 0;
+        if drm_ioctl_retry(fd, DRM_IOCTL_MODE_GETRESOURCES, (&raw mut res).cast::<c_void>()) < 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            return format!("GETRESOURCES_2_errno={errno}");
+        }
+        let actual_crtcs = (res.count_crtcs as usize).min(crtc_ids.len());
+        let actual_conns = (res.count_connectors as usize).min(conn_ids.len());
+
+        let mut conn_parts = Vec::new();
+        for &cid in &conn_ids[..actual_conns] {
+            if cid == 0 {
+                continue;
+            }
+            let mut dummy_mode = DrmModeModeInfo::default();
+            let mut conn = DrmModeGetConnector {
+                connector_id: cid,
+                count_modes: 1,
+                modes_ptr: (&raw mut dummy_mode) as u64,
+                ..Default::default()
+            };
+            if drm_ioctl_retry(
+                fd,
+                DRM_IOCTL_MODE_GETCONNECTOR,
+                (&raw mut conn).cast::<c_void>(),
+            ) < 0
+            {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                conn_parts.push(format!("conn#{cid}(errno={errno})"));
+                continue;
+            }
+            let prefix = drm_connector_type_prefix(conn.connector_type);
+            let cname = format!("{prefix}-{}", conn.connector_type_id);
+            let dpms = query_connector_dpms(card, cid)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "n/a".to_owned());
+            conn_parts.push(format!(
+                "{cname}(status={},enc={},dpms={dpms})",
+                drm_connection_label(conn.connection),
+                conn.encoder_id
+            ));
+        }
+
+        let mut crtc_parts = Vec::new();
+        for &crtc_id in &crtc_ids[..actual_crtcs] {
+            if crtc_id == 0 {
+                continue;
+            }
+            let mut crtc = DrmModeCrtc {
+                crtc_id,
+                ..Default::default()
+            };
+            if drm_ioctl_retry(fd, DRM_IOCTL_MODE_GETCRTC, (&raw mut crtc).cast::<c_void>()) < 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                crtc_parts.push(format!("crtc#{crtc_id}(errno={errno})"));
+                continue;
+            }
+            crtc_parts.push(format!(
+                "crtc#{crtc_id}(errno=0,fb={},mode_valid={},{}x{})",
+                crtc.fb_id, crtc.mode_valid, crtc.mode.hdisplay, crtc.mode.vdisplay
+            ));
+        }
+        format!(
+            "GETRESOURCES_errno=0 counts=(crtcs={orig_crtcs},conns={orig_conns},encs={orig_encs},fbs={orig_fbs}) conns=[{}] crtcs=[{}]",
+            if conn_parts.is_empty() {
+                "none".to_owned()
+            } else {
+                conn_parts.join(",")
+            },
+            if crtc_parts.is_empty() {
+                "none".to_owned()
+            } else {
+                crtc_parts.join(",")
+            }
+        )
+    })
+    .unwrap_or_else(|| {
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        format!("open_failed_errno={errno}")
+    });
+
+    format!("card={card_path} driver={driver} {ioctl_detail} sysfs=[{sysfs_str}]")
+}
+
+/// Emits throttled (10s/card) per-card DRM ioctl + sysfs diagnostic lines when `active_crtcs == 0`.
+#[cfg(target_os = "linux")]
+pub fn log_drm_zero_crtc_diagnostics() {
+    static LAST_LOG: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    const PER_CARD_COOLDOWN: Duration = Duration::from_secs(10);
+
+    for idx in 0..8u32 {
+        let path = format!("/dev/dri/card{idx}");
+        if !std::path::Path::new(&path).exists() {
+            continue;
+        }
+        let should_log = LAST_LOG
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .ok()
+            .is_some_and(|mut map| {
+                if map
+                    .get(&path)
+                    .is_some_and(|t| t.elapsed() < PER_CARD_COOLDOWN)
+                {
+                    return false;
+                }
+                map.insert(path.clone(), Instant::now());
+                true
+            });
+        if !should_log {
+            continue;
+        }
+        let line = collect_single_card_zero_crtc_diag(idx, &path);
+        tracing::warn!("[video.prelogin_drm.diag] {line}");
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "video.prelogin_drm",
+            &format!("[zero_crtc_diag] {line}"),
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
 struct PlaneFbInfo {
     fb_id: u32,
     crtc_x: i32,

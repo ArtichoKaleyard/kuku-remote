@@ -527,6 +527,9 @@
     "fbSubmittingBtn": "Submitting...",
     "fbSubmittedToast": "Thank you! Your feedback has been submitted for human review.",
     "fbImageTooLargeToast": "Each screenshot must be under 5 MB",
+    "fbImageUnsupportedToast": "Unsupported image format. Please use PNG, JPEG, WebP, BMP, or GIF.",
+    "fbImageLimitToast": "You can attach up to 3 screenshots",
+    "fbImageReadFailedToast": "Failed to read screenshot. Please try selecting or pasting it again.",
     "fbHistoryEmpty": "No feedback tickets yet.",
     "fbHistoryRefreshBtn": "Refresh Replies",
     "fbHistorySearchPlaceholder": "Search ID, description, or replies...",
@@ -2049,6 +2052,7 @@
     "targetOfflineSignalingToast": "Target device is currently offline (asleep, disconnected, or app closed). Please bring the host online and retry.",
     "targetHostingDisabledToast": "Remote hosting is turned off on the target device. Enable 'Allow Remote Control' in its Security Center first.",
     "selfConnectionForbiddenToast": "Cannot remote-control this device from itself",
+    "circularControlForbiddenToast": "Circular remote control loop detected (A→B→A) and blocked to prevent recursion",
     "crossAccountForbiddenToast": "Target device belongs to another account; cross-account control is disabled",
     "guardActViewing": "👁 Viewing screen live",
     "guardActMouseClick": "🖱 Clicking & controlling mouse",
@@ -4384,7 +4388,12 @@
     "updatesEmptyDesc": "All installed plugins are currently up to date.",
     "communityBadge": "Community · {author}",
     "noDescriptionFallback": "No description provided by the author yet.",
-    "versionUpgradeLabel": "Current v{from} → Latest v{to}"
+    "versionUpgradeLabel": "Current v{from} → Latest v{to}",
+    "feedbackLoading": "Loading feedback...",
+    "feedbackLoadFailed": "Failed to load feedback: {error}",
+    "reviewsLoading": "Loading reviews...",
+    "reviewsLoadFailed": "Failed to load reviews: {error}",
+    "retryBtn": "Retry"
   },
   "pluginCatalog": {
     "terminal": {

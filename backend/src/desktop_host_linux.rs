@@ -4151,6 +4151,9 @@ fn linux_capture_worker_loop() {
                 if drm_status.cards_found > 0
                     && (drm_status.active_crtcs == 0 || last_err.contains("no_primary_plane_fb"))
                 {
+                    if drm_status.active_crtcs == 0 {
+                        crate::linux::drm_capture::log_drm_zero_crtc_diagnostics();
+                    }
                     maybe_wake_linux_dpms_display(if last_err.contains("no_primary_plane_fb") {
                         "prelogin_drm_no_primary_fb"
                     } else {
@@ -6084,7 +6087,30 @@ fn spawn_fire_and_forget(bin: &str, args: &[&str]) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub fn compute_wheel_clicks(line_units: bool, dx: f32, dy: f32) -> (i32, i32) {
+fn accumulate_pixel_wheel_axis(acc: &mut f32, delta: f32) -> i32 {
+    const PIXELS_PER_WHEEL_NOTCH: f32 = 120.0;
+    const MAX_WHEEL_CLICKS_PER_PACKET: i32 = 4;
+    const MAX_WHEEL_ACCUM: f32 = 480.0;
+    if delta.abs() < 0.01 {
+        return 0;
+    }
+    *acc = (*acc + delta).clamp(-MAX_WHEEL_ACCUM, MAX_WHEEL_ACCUM);
+    let raw_clicks = (*acc / PIXELS_PER_WHEEL_NOTCH).round() as i32;
+    if raw_clicks == 0 {
+        return 0;
+    }
+    let clicks = raw_clicks.clamp(-MAX_WHEEL_CLICKS_PER_PACKET, MAX_WHEEL_CLICKS_PER_PACKET);
+    *acc -= (clicks as f32) * PIXELS_PER_WHEEL_NOTCH;
+    clicks
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn compute_wheel_clicks_with_acc(
+    acc: &mut (f32, f32),
+    line_units: bool,
+    dx: f32,
+    dy: f32,
+) -> (i32, i32) {
     if !dx.is_finite() || !dy.is_finite() {
         return (0, 0);
     }
@@ -6095,7 +6121,7 @@ pub fn compute_wheel_clicks(line_units: bool, dx: f32, dy: f32) -> (i32, i32) {
         let vx = if eff_dx.abs() < 0.05 {
             0
         } else {
-            let r = eff_dx.round().clamp(-12.0, 12.0) as i32;
+            let r = eff_dx.round().clamp(-4.0, 4.0) as i32;
             if r != 0 {
                 r
             } else if eff_dx > 0.0 {
@@ -6107,7 +6133,7 @@ pub fn compute_wheel_clicks(line_units: bool, dx: f32, dy: f32) -> (i32, i32) {
         let vy = if dy.abs() < 0.05 {
             0
         } else {
-            let r = dy.round().clamp(-12.0, 12.0) as i32;
+            let r = dy.round().clamp(-4.0, 4.0) as i32;
             if r != 0 {
                 r
             } else if dy > 0.0 {
@@ -6118,42 +6144,29 @@ pub fn compute_wheel_clicks(line_units: bool, dx: f32, dy: f32) -> (i32, i32) {
         };
         return (vx, vy);
     }
+    let step_x = accumulate_pixel_wheel_axis(&mut acc.0, eff_dx);
+    let step_y = accumulate_pixel_wheel_axis(&mut acc.1, dy);
+    (step_x, step_y)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn compute_wheel_clicks(line_units: bool, dx: f32, dy: f32) -> (i32, i32) {
+    if !dx.is_finite() || !dy.is_finite() {
+        return (0, 0);
+    }
     let acc_lk = LINUX_PIXEL_SCROLL_ACCUM.get_or_init(|| std::sync::Mutex::new((0.0, 0.0)));
     let Ok(mut acc) = acc_lk.lock() else {
+        let eff_dx = -dx;
+        if line_units {
+            let mut tmp = (0.0, 0.0);
+            return compute_wheel_clicks_with_acc(&mut tmp, true, dx, dy);
+        }
         return (
-            (eff_dx / 32.0).round().clamp(-12.0, 12.0) as i32,
-            (dy / 32.0).round().clamp(-12.0, 12.0) as i32,
+            (eff_dx / 120.0).round().clamp(-4.0, 4.0) as i32,
+            (dy / 120.0).round().clamp(-4.0, 4.0) as i32,
         );
     };
-    let step_x = if eff_dx.abs() >= 32.0 {
-        acc.0 = 0.0;
-        (eff_dx / 32.0).round().clamp(-12.0, 12.0) as i32
-    } else if eff_dx.abs() < 0.01 {
-        0
-    } else {
-        if acc.0 * eff_dx < 0.0 {
-            acc.0 = 0.0;
-        }
-        acc.0 = (acc.0 + eff_dx).clamp(-640.0, 640.0);
-        let s = (acc.0 / 32.0).trunc() as i32;
-        acc.0 -= (s as f32) * 32.0;
-        s.clamp(-12, 12)
-    };
-    let step_y = if dy.abs() >= 32.0 {
-        acc.1 = 0.0;
-        (dy / 32.0).round().clamp(-12.0, 12.0) as i32
-    } else if dy.abs() < 0.01 {
-        0
-    } else {
-        if acc.1 * dy < 0.0 {
-            acc.1 = 0.0;
-        }
-        acc.1 = (acc.1 + dy).clamp(-640.0, 640.0);
-        let s = (acc.1 / 32.0).trunc() as i32;
-        acc.1 -= (s as f32) * 32.0;
-        s.clamp(-12, 12)
-    };
-    (step_x, step_y)
+    compute_wheel_clicks_with_acc(&mut acc, line_units, dx, dy)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -7600,15 +7613,24 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                 }
                 "wake_screen" => {
                     if !cfg!(test) {
+                        let mut xset_ok = false;
                         if has_x11_env() && command_exists("xset") {
-                            let _ = spawn_fire_and_forget("xset", &["dpms", "force", "on"]);
-                            let _ = spawn_fire_and_forget("xset", &["s", "reset"]);
+                            let dpms_ok = spawn_fire_and_forget("xset", &["dpms", "force", "on"]);
+                            let reset_ok = spawn_fire_and_forget("xset", &["s", "reset"]);
+                            xset_ok = dpms_ok || reset_ok;
                         }
+                        let prelogin = crate::linux_service::is_linux_prelogin_service_mode();
+                        let locked = is_session_locked_fast();
+                        let mut ok_steps = 0u32;
+                        let mut errs: Vec<String> = Vec::new();
+                        let mut attempted_input = false;
+                        let mut detail = format!("xset_ok={xset_ok}");
                         if is_wayland_session()
-                            || crate::linux_service::is_linux_prelogin_service_mode()
+                            || prelogin
                             || ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire)
                             || crate::linux::helper_ipc::is_helper_connected_or_available()
                         {
+                            attempted_input = true;
                             let mon = list_monitors()
                                 .into_iter()
                                 .next()
@@ -7627,34 +7649,55 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                                     native_id: 1,
                                 });
                             let mut tmp_state = DesktopInputState::default();
-                            let _ = dispatch_input(
+                            static WAKE_NUDGE_PARITY: std::sync::atomic::AtomicU32 =
+                                std::sync::atomic::AtomicU32::new(0);
+                            let (dx1, dy1, dx2, dy2, sleep_ms): (i32, i32, i32, i32, u64) =
+                                if prelogin || locked {
+                                    let sign = if WAKE_NUDGE_PARITY
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                        .is_multiple_of(2)
+                                    {
+                                        1
+                                    } else {
+                                        -1
+                                    };
+                                    (16 * sign, 8 * sign, -12 * sign, -6 * sign, 45)
+                                } else {
+                                    (2, 0, -2, 0, 40)
+                                };
+                            match dispatch_input(
                                 &mon,
                                 &mut tmp_state,
                                 &KrpInputPacket::PointerMouse {
                                     relative: true,
                                     buttons: 0,
-                                    x_or_dx: 2,
-                                    y_or_dy: 0,
+                                    x_or_dx: dx1,
+                                    y_or_dy: dy1,
                                 },
-                            );
-                            std::thread::sleep(Duration::from_millis(40));
-                            let _ = dispatch_input(
+                            ) {
+                                Ok(()) => ok_steps += 1,
+                                Err(e) => errs.push(format!("ptr1({dx1},{dy1}): {e}")),
+                            }
+                            std::thread::sleep(Duration::from_millis(sleep_ms));
+                            match dispatch_input(
                                 &mon,
                                 &mut tmp_state,
                                 &KrpInputPacket::PointerMouse {
                                     relative: true,
                                     buttons: 0,
-                                    x_or_dx: -2,
-                                    y_or_dy: 0,
+                                    x_or_dx: dx2,
+                                    y_or_dy: dy2,
                                 },
-                            );
-                            // Also tap harmless Left Shift on pre-login/lockscreen so GDM/Mutter
-                            // wakes reliably even if it coalesces zero-net relative pointer motion,
+                            ) {
+                                Ok(()) => ok_steps += 1,
+                                Err(e) => errs.push(format!("ptr2({dx2},{dy2}): {e}")),
+                            }
+                            // Tap harmless KEY_LEFTSHIFT (80ms) on pre-login/lockscreen so
+                            // GDM/Mutter wakes reliably even if it coalesces relative motion,
                             // without toggling fcitx5/ibus IME inside an unlocked user session.
-                            if crate::linux_service::is_linux_prelogin_service_mode()
-                                || is_session_locked_fast()
-                            {
-                                let _ = dispatch_input(
+                            let shift_ms = if prelogin || locked { 80u64 } else { 0u64 };
+                            if shift_ms > 0 {
+                                match dispatch_input(
                                     &mon,
                                     &mut tmp_state,
                                     &KrpInputPacket::HidKey {
@@ -7663,20 +7706,70 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                                         modifiers: kuku_proto::HID_MOD_LSHIFT,
                                         lock_flags: 0,
                                     },
-                                );
-                                std::thread::sleep(Duration::from_millis(15));
-                                let _ = dispatch_input(
-                                    &mon,
-                                    &mut tmp_state,
-                                    &KrpInputPacket::HidKey {
-                                        usb_hid_usage: 0x00E1,
-                                        pressed: false,
-                                        modifiers: 0,
-                                        lock_flags: 0,
-                                    },
-                                );
+                                ) {
+                                    Ok(()) => {
+                                        ok_steps += 1;
+                                        std::thread::sleep(Duration::from_millis(shift_ms));
+                                        match dispatch_input(
+                                            &mon,
+                                            &mut tmp_state,
+                                            &KrpInputPacket::HidKey {
+                                                usb_hid_usage: 0x00E1,
+                                                pressed: false,
+                                                modifiers: 0,
+                                                lock_flags: 0,
+                                            },
+                                        ) {
+                                            Ok(()) => ok_steps += 1,
+                                            Err(e) => errs.push(format!("shift_up: {e}")),
+                                        }
+                                    }
+                                    Err(e) => errs.push(format!("shift_down: {e}")),
+                                }
                             }
+                            detail = format!(
+                                "mode={} xset_ok={xset_ok} ok_steps={ok_steps} ptr=({dx1},{dy1})->({dx2},{dy2}) shift_ms={shift_ms} errs={}",
+                                if prelogin {
+                                    "prelogin"
+                                } else if locked {
+                                    "locked"
+                                } else {
+                                    "session"
+                                },
+                                errs.len()
+                            );
                         }
+                        if attempted_input && ok_steps == 0 && !xset_ok {
+                            let msg = format!("wake_screen failed ({detail}): {}", errs.join("; "));
+                            tracing::warn!("[video.linux] {msg}");
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "video.linux",
+                                &msg,
+                            );
+                            return Err(msg);
+                        }
+                        if !errs.is_empty() {
+                            let msg = format!(
+                                "wake_screen partial failure ({detail}): {}",
+                                errs.join("; ")
+                            );
+                            tracing::warn!("[video.linux] {msg}");
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "video.linux",
+                                &msg,
+                            );
+                        } else {
+                            let msg = if attempted_input {
+                                format!("woke Linux display ({detail})")
+                            } else {
+                                format!("woke Linux display (xset_ok={xset_ok})")
+                            };
+                            tracing::info!("[video.linux] {msg}");
+                            return Ok(msg);
+                        }
+                        return Ok(format!("woke Linux display ({detail})"));
                     }
                     Ok("woke Linux display".into())
                 }
@@ -10309,17 +10402,40 @@ pub fn maybe_wake_linux_dpms_display(reason: &str) {
         return;
     }
     let reason_owned = reason.to_owned();
-    let _ = std::thread::Builder::new()
+    let spawn_res = std::thread::Builder::new()
         .name("kuku-dpms-wake".to_owned())
         .spawn(move || {
             tracing::info!(
                 reason = %reason_owned,
-                "[video.linux] triggered DPMS display wake nudge"
+                "[video.linux] triggering DPMS display wake nudge"
             );
-            let _ = send_key_combo("wake_screen");
+            match send_key_combo("wake_screen") {
+                Ok(detail) => {
+                    tracing::info!(
+                        reason = %reason_owned,
+                        detail = %detail,
+                        "[video.linux] DPMS display wake nudge succeeded"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        reason = %reason_owned,
+                        err = %err,
+                        "[video.linux] DPMS display wake nudge failed"
+                    );
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "video.linux",
+                        &format!("DPMS wake nudge failed (reason={reason_owned}): {err}"),
+                    );
+                }
+            }
             crate::linux::drm_capture::invalidate_drm_caches(None);
             invalidate_monitor_cache();
         });
+    if let Err(err) = spawn_res {
+        tracing::warn!(err = %err, "[video.linux] failed to spawn kuku-dpms-wake thread");
+    }
 }
 
 #[cfg(test)]
@@ -10790,10 +10906,51 @@ VIRTUAL1 connected 1600x900+2560+0 (normal)
         // KRP `dx < 0` = scroll RIGHT -> `sx > 0` (`Button 7` / `REL_HWHEEL > 0`)
         assert_eq!(compute_wheel_clicks(true, -2.0, 0.0), (2, 0));
         assert_eq!(compute_wheel_clicks(true, 2.0, -3.0), (-2, -3));
+        // Line-unit bursts are capped to [-4, 4] per packet
+        assert_eq!(compute_wheel_clicks(true, -9.0, 12.0), (4, 4));
 
-        // Seed sub-step residual (`+20.0`), then verify `|dy| >= 32.0` has ZERO accumulator drift
-        let _ = compute_wheel_clicks(false, 0.0, 20.0);
-        assert_eq!(compute_wheel_clicks(false, -64.0, -128.0), (2, -4));
+        // Single Windows notch (115..138 pixel units) -> 1 discrete click with remainder carried
+        let mut acc = (0.0, 0.0);
+        assert_eq!(compute_wheel_clicks_with_acc(&mut acc, false, 0.0, 115.0), (0, 1));
+        assert!((acc.1 - (-5.0)).abs() < 1e-4);
+
+        let mut acc2 = (0.0, 0.0);
+        assert_eq!(compute_wheel_clicks_with_acc(&mut acc2, false, 0.0, 138.0), (0, 1));
+        assert!((acc2.1 - 18.0).abs() < 1e-4);
+
+        // Fractional accumulation carries remainder across ticks without resetting to 0.0 on emit
+        let mut frac = (0.0, 0.0);
+        assert_eq!(compute_wheel_clicks_with_acc(&mut frac, false, 0.0, 40.0), (0, 0));
+        assert_eq!(compute_wheel_clicks_with_acc(&mut frac, false, 0.0, 40.0), (0, 1));
+        assert!((frac.1 - (-40.0)).abs() < 1e-4);
+        assert_eq!(compute_wheel_clicks_with_acc(&mut frac, false, 0.0, 40.0), (0, 0));
+        assert!(frac.1.abs() < 1e-4);
+
+        // Carry-over remainder after 138.0 accumulates to an extra notch on the 4th 138.0 tick
+        let mut notch_acc = (0.0, 0.0);
+        let clicks: Vec<i32> = (0..4)
+            .map(|_| compute_wheel_clicks_with_acc(&mut notch_acc, false, 0.0, 138.0).1)
+            .collect();
+        assert_eq!(clicks, vec![1, 1, 1, 2]);
+        assert!((notch_acc.1 - (-48.0)).abs() < 1e-4);
+
+        // Seed sub-step residual (`+20.0`), verify 120px divisor and horizontal negation
+        let mut seeded = (0.0, 0.0);
+        assert_eq!(compute_wheel_clicks_with_acc(&mut seeded, false, 0.0, 20.0), (0, 0));
+        assert_eq!(compute_wheel_clicks_with_acc(&mut seeded, false, -64.0, -128.0), (1, -1));
+        assert!((seeded.0 - (-56.0)).abs() < 1e-4);
+        assert!((seeded.1 - 12.0).abs() < 1e-4);
+
+        // Burst clamping caps pixel-mode discrete clicks per packet to [-4, 4]
+        let mut burst = (0.0, 0.0);
+        assert_eq!(
+            compute_wheel_clicks_with_acc(&mut burst, false, -1200.0, 1200.0),
+            (4, 4)
+        );
+        assert_eq!(
+            compute_wheel_clicks_with_acc(&mut burst, false, 960.0, -960.0),
+            (-4, -4)
+        );
 
         // Linux `/sys/power/state` preflight
         assert!(validate_linux_sys_power_state("freeze mem disk\n", Some("[platform] shutdown reboot\n"), true).is_ok());

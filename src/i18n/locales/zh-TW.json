@@ -528,6 +528,9 @@
     "fbSubmittingBtn": "正在提交...",
     "fbSubmittedToast": "感謝您的意見回饋！支援單已提交，支援人員將人工審閱並回覆。",
     "fbImageTooLargeToast": "單張截圖不能超過 5 MB",
+    "fbImageUnsupportedToast": "不支援的圖片格式，請上傳 PNG、JPEG、WebP、BMP 或 GIF 圖片",
+    "fbImageLimitToast": "最多只能新增 3 張截圖",
+    "fbImageReadFailedToast": "讀取截圖失敗，請重新選擇或貼上圖片",
     "fbHistoryEmpty": "暫無意見回饋記錄。",
     "fbHistoryRefreshBtn": "重新整理回覆狀態",
     "fbHistorySearchPlaceholder": "搜尋編號、描述或回覆內容...",
@@ -2050,6 +2053,7 @@
     "targetOfflineSignalingToast": "目標被控裝置目前未上線（可能已休眠、斷網或結束用戶端），請確認被控端開啟並聯網後重試",
     "targetHostingDisabledToast": "目標裝置尚未開啟「允許本機被控」，請先在該裝置的安全中心開啟被控開關",
     "selfConnectionForbiddenToast": "不能遠端連線本機自身（已自動攔截自連）",
+    "circularControlForbiddenToast": "偵測到循環遠控鏈路（A→B→A），已自動攔截以避免死循環",
     "crossAccountForbiddenToast": "目標裝置屬於其他帳號，已攔截跨帳號遠控請求",
     "guardActViewing": "👁 正在即時觀看螢幕",
     "guardActMouseClick": "🖱 正在點擊與操控滑鼠",
@@ -4385,7 +4389,12 @@
     "updatesEmptyDesc": "目前所有已安裝外掛皆為最新版本。",
     "communityBadge": "社群 · {author}",
     "noDescriptionFallback": "作者暫未填寫外掛簡介。",
-    "versionUpgradeLabel": "目前 v{from} → 最新 v{to}"
+    "versionUpgradeLabel": "目前 v{from} → 最新 v{to}",
+    "feedbackLoading": "正在載入回饋紀錄...",
+    "feedbackLoadFailed": "載入回饋紀錄失敗：{error}",
+    "reviewsLoading": "正在載入評分評價...",
+    "reviewsLoadFailed": "載入評分評價失敗：{error}",
+    "retryBtn": "重試"
   },
   "pluginCatalog": {
     "terminal": {
