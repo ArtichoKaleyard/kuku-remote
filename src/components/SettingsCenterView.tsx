@@ -373,6 +373,15 @@ interface SettingsCenterViewProps {
   }) => Promise<boolean>;
   onUnlockSessionPrefsSync?: (passphrase: string) => Promise<boolean>;
   onDisableSessionPrefsSync?: (opts?: { wipeCloudCopy?: boolean }) => Promise<void>;
+  powerWebhookSyncEnabled?: boolean;
+  powerWebhookSyncNeedsUnlock?: boolean;
+  hasCloudPowerWebhookEnvelope?: boolean;
+  onUpdatePowerWebhookCloudSync?: (opts: {
+    enabled: boolean;
+    passphrase?: string | null;
+    wipeCloudCopy?: boolean;
+  }) => Promise<boolean>;
+  onUnlockPowerWebhookCloudSync?: (passphrase: string) => Promise<boolean>;
   onShowToast?: (msg: string) => void;
   onOpenAddModal: () => void;
   onOpenAboutFeedback?: (tab: "about" | "feedback" | "history") => void;
@@ -702,6 +711,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onUpdateSessionPrefsSyncWithPassphrase,
     onUnlockSessionPrefsSync,
     onDisableSessionPrefsSync,
+    powerWebhookSyncEnabled = false,
+    powerWebhookSyncNeedsUnlock = false,
+    hasCloudPowerWebhookEnvelope = false,
+    onUpdatePowerWebhookCloudSync,
+    onUnlockPowerWebhookCloudSync,
     onShowToast,
     onOpenAddModal,
     onOpenAboutFeedback,
@@ -8590,6 +8604,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     selfDeviceId={selfDeviceId}
                     onShowToast={onShowToast}
                     hasHostWolAbove={!isNativeMobilePlatform && Boolean(agentHostStatus?.supported)}
+                    accountSignedIn={Boolean(account?.signed_in)}
+                    isTemporaryAccount={account?.trust_mode === "temporary"}
+                    powerWebhookSyncEnabled={powerWebhookSyncEnabled}
+                    powerWebhookSyncNeedsUnlock={powerWebhookSyncNeedsUnlock}
+                    hasCloudPowerWebhookEnvelope={hasCloudPowerWebhookEnvelope}
+                    hasSyncPassphrase={hasSessionPrefsSyncPassphrase}
+                    onUpdatePowerWebhookCloudSync={onUpdatePowerWebhookCloudSync}
+                    onUnlockPowerWebhookCloudSync={onUnlockPowerWebhookCloudSync}
                   />
                 </Card>
               )}

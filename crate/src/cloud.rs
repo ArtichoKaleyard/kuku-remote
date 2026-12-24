@@ -7080,8 +7080,18 @@ impl CloudClient {
                         })?;
                     return Ok(dest_path.to_path_buf());
                 }
-                Err(_) => {
+                Err(err) => {
                     let _ = std::fs::remove_file(&tmp_path);
+                    let lower = err.to_ascii_lowercase();
+                    if lower.contains("no space left on device")
+                        || lower.contains("os error 28")
+                        || lower.contains("os error 112")
+                    {
+                        return Err(
+                            "INSUFFICIENT_STORAGE: 设备可用存储空间不足，无法保存更新包，请清理存储空间（建议保留至少 200 MB）后重试"
+                                .into(),
+                        );
+                    }
                 }
             }
         }
@@ -13172,6 +13182,18 @@ impl CloudMeshHandle {
 /// - Registers device capabilities & LAN addresses,
 /// - Keeps live node directory and `EntitlementPolicy` synchronized,
 /// - Automatically dials reverse Relay tunnels when `SignalEnvelope::RelayOpen` arrives.
+#[cfg_attr(not(any(feature = "cloud", test)), allow(dead_code))]
+pub(crate) fn signal_reconnect_delay_for_server_error(
+    code: &str,
+    default_delay: Duration,
+) -> Duration {
+    if code.eq_ignore_ascii_case("client_verification_required") {
+        Duration::from_secs(60)
+    } else {
+        default_delay
+    }
+}
+
 #[cfg(feature = "cloud")]
 pub fn spawn_cloud_mesh_agent(
     cloud_base_url: String,
@@ -13338,6 +13360,7 @@ fn spawn_cloud_mesh_agent_inner(
             let ws_url = http_base_to_ws_signal(&active_base_url);
             let _ = reconnect_rx.borrow_and_update();
             let mut fast_rebind = false;
+            let mut reconnect_delay = Duration::from_millis(1200);
             match client_ws_connect(&ws_url, "/v1/signal").await {
                 Err(err) => {
                     origin_idx = origin_idx.wrapping_add(1);
@@ -14238,6 +14261,11 @@ fn spawn_cloud_mesh_agent_inner(
                                                     "cloud.signal",
                                                     &format!("signal server error code={code}: {message}"),
                                                 );
+                                                reconnect_delay =
+                                                    signal_reconnect_delay_for_server_error(
+                                                        &code,
+                                                        reconnect_delay,
+                                                    );
                                             }
                                             if matches!(
                                                 code.as_str(),
@@ -14666,7 +14694,7 @@ fn spawn_cloud_mesh_agent_inner(
                     _ = power_suspend_rx.changed() => {}
                     _ = net_wake_rx.changed() => {}
                     _ = reconnect_rx.changed() => {}
-                    _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+                    _ = tokio::time::sleep(reconnect_delay) => {}
                 }
             }
         }
@@ -18910,6 +18938,23 @@ mod tests {
             part.lan_only_direct
                 .contains(&"udp://[2409:8a34:1122:3344::20]:17582".to_owned()),
             "same-/64 IPv6 LAN candidate must synthesize udp://[v6]:port into lan_only_direct"
+        );
+    }
+
+    #[test]
+    fn signal_reconnect_delay_for_server_error_backs_off_outdated_clients() {
+        let base = Duration::from_millis(1200);
+        assert_eq!(
+            signal_reconnect_delay_for_server_error("client_verification_required", base),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            signal_reconnect_delay_for_server_error("CLIENT_VERIFICATION_REQUIRED", base),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            signal_reconnect_delay_for_server_error("internal_error", base),
+            base
         );
     }
 }

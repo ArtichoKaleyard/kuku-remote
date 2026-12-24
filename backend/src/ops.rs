@@ -2405,13 +2405,12 @@ pub async fn probe_saved_custom_endpoints_tcp(
     if candidates.is_empty() {
         return Vec::new();
     }
-    let dur = std::time::Duration::from_millis(timeout_ms.clamp(250, 1200));
+    let dur = std::time::Duration::from_millis(timeout_ms.clamp(400, 1500));
     let mut join_set = tokio::task::JoinSet::new();
     for (host_id, host_name, requires_pin, addr, port) in candidates {
         join_set.spawn(async move {
-            let ok = tokio::time::timeout(dur, tokio::net::TcpStream::connect(&addr))
-                .await
-                .is_ok_and(|res| res.is_ok());
+            let ok =
+                kuku_remote::ws::probe_krp_endpoint_alive(&addr, Some(&host_id), dur).await;
             if ok {
                 Some((host_id, host_name, requires_pin, addr, port))
             } else {

@@ -258,6 +258,15 @@ import {
   parseFallbackConsentError,
 } from "./utils/relayNodeCode";
 import {
+  buildSyncedPowerWebhooksEnvelope,
+  decryptSyncedPowerWebhooksEnvelope,
+  DEVICE_POWER_WEBHOOK_EVENT,
+  DEVICE_POWER_WEBHOOK_SYNC_ENABLED_KEY,
+  DEVICE_POWER_WEBHOOK_SYNC_OPTOUT_KEY,
+  mergeDevicePowerWebhooksFromCloud,
+  type SyncedPowerWebhooksEnvelope,
+} from "./utils/devicePowerWebhook";
+import {
   AddDeviceModal,
   type AddDeviceTab,
   HostKeyChangedModal,
@@ -336,6 +345,7 @@ import {
   clampPhysicalScale,
   compensateNativeRecenterWarpDelta,
   isVisualMutatingDesktopPointerInput,
+  shouldAllowUnlockedEdgeAutoPan,
   projectClientToStageNorm,
   rotateDeltaForStage,
   stepCustomPhysicalScale,
@@ -883,6 +893,23 @@ export default function App() {
     typeof window !== "undefined" &&
       window.localStorage.getItem("kuku-remote-session-prefs-sync-optout") === "1"
   );
+  const [powerWebhookSyncEnabled, setPowerWebhookSyncEnabled] = useState<boolean>(
+    () =>
+      typeof window !== "undefined" &&
+      window.localStorage.getItem(DEVICE_POWER_WEBHOOK_SYNC_ENABLED_KEY) === "1"
+  );
+  const [powerWebhookSyncNeedsUnlock, setPowerWebhookSyncNeedsUnlock] = useState<boolean>(false);
+  const [hasCloudPowerWebhookEnvelope, setHasCloudPowerWebhookEnvelope] = useState<boolean>(false);
+  const powerWebhookSyncEnabledRef = useRef<boolean>(false);
+  powerWebhookSyncEnabledRef.current = powerWebhookSyncEnabled;
+  const powerWebhookSyncNeedsUnlockRef = useRef<boolean>(false);
+  powerWebhookSyncNeedsUnlockRef.current = powerWebhookSyncNeedsUnlock;
+  const applyingRemotePowerWebhookRef = useRef<boolean>(false);
+  const lastMergedPowerWebhookTsRef = useRef<number>(0);
+  const localPowerWebhookOptOutRef = useRef<boolean>(
+    typeof window !== "undefined" &&
+      window.localStorage.getItem(DEVICE_POWER_WEBHOOK_SYNC_OPTOUT_KEY) === "1"
+  );
   const [fallbackConsentPrompt, setFallbackConsentPrompt] =
     useState<SelfHostedFallbackPromptState | null>(null);
   const [fallbackConsentBusy, setFallbackConsentBusy] = useState<boolean>(false);
@@ -965,6 +992,7 @@ export default function App() {
       includeKeys?: boolean;
       passphrase?: string | null;
       sessionPrefsEnvelopeOverride?: SyncedSessionPrefsEnvelope | null;
+      powerWebhooksEnvelopeOverride?: SyncedPowerWebhooksEnvelope | null;
     }) => {
       if (!account?.signed_in || account.trust_mode === "temporary") return;
       const wantSync = overrides?.syncEnabled ?? relaySyncEnabledRef.current;
@@ -1020,17 +1048,46 @@ export default function App() {
           sessionPrefsEnvelope = existingSessionEnv;
         }
       }
+      let powerWebhooksEnvelope: SyncedPowerWebhooksEnvelope | undefined;
+      if (overrides && "powerWebhooksEnvelopeOverride" in overrides) {
+        powerWebhooksEnvelope = overrides.powerWebhooksEnvelopeOverride ?? undefined;
+      } else {
+        const existingWebhookEnv = parseCloudClientPreferences(
+          accountLatestRef.current?.client_prefs_json
+        )?.powerWebhooks;
+        if (
+          powerWebhookSyncEnabledRef.current &&
+          !powerWebhookSyncNeedsUnlockRef.current &&
+          sessionPrefsSyncPassphraseRef.current
+        ) {
+          try {
+            powerWebhooksEnvelope = await buildSyncedPowerWebhooksEnvelope({
+              enabled: true,
+              passphrase: sessionPrefsSyncPassphraseRef.current,
+            });
+          } catch {
+            // Keep existing cloud envelope if local webhook payload exceeds the sync budget
+            // so theme/device/session preference uploads are never blocked.
+            powerWebhooksEnvelope = existingWebhookEnv;
+          }
+        } else {
+          // Never wipe another device's E2EE webhooks when this device is opted out or locked.
+          powerWebhooksEnvelope = existingWebhookEnv;
+        }
+      }
       const json = serializeCloudClientPreferences(
         overrides?.theme ?? themePrefsLatestRef.current,
         overrides?.devices ?? deviceMetaLatestRef.current,
         relayEnvelope,
         portMappingEnvelope,
-        sessionPrefsEnvelope
+        sessionPrefsEnvelope,
+        powerWebhooksEnvelope
       );
       lastAppliedCloudPrefsRef.current = json;
       const nextAcc = await remoteApi.updateAccountProfile({ clientPrefsJson: json });
       setAccount(nextAcc);
       setHasCloudRelaySyncEnvelope(Boolean(relayEnvelope?.enabled));
+      setHasCloudPowerWebhookEnvelope(Boolean(powerWebhooksEnvelope?.enabled));
     },
     [account?.signed_in, account?.trust_mode]
   );
@@ -2831,6 +2888,58 @@ export default function App() {
       sessionPrefsSyncEnabledRef.current = false;
     }
 
+    const remotePowerWebhookEnv = remotePrefs.powerWebhooks;
+    setHasCloudPowerWebhookEnvelope(Boolean(remotePowerWebhookEnv?.enabled));
+    if (
+      remotePowerWebhookEnv?.enabled &&
+      remotePowerWebhookEnv.mode === "e2ee" &&
+      remotePowerWebhookEnv.encryptedBundle
+    ) {
+      if (localPowerWebhookOptOutRef.current) {
+        setPowerWebhookSyncNeedsUnlock(false);
+      } else {
+        const isNewerWebhook =
+          remotePowerWebhookEnv.updatedAtMs > lastMergedPowerWebhookTsRef.current;
+        void (async () => {
+          const pass =
+            sessionPrefsSyncPassphraseRef.current ??
+            (await remoteApi.getSessionPrefsSyncPassphrase().catch(() => null));
+          if (!pass || !pass.trim()) {
+            setPowerWebhookSyncNeedsUnlock(true);
+            return;
+          }
+          if (!sessionPrefsSyncPassphraseRef.current) {
+            setSessionPrefsSyncPassphraseState(pass);
+            sessionPrefsSyncPassphraseRef.current = pass;
+          }
+          try {
+            const decoded = await decryptSyncedPowerWebhooksEnvelope(remotePowerWebhookEnv, pass);
+            setPowerWebhookSyncNeedsUnlock(false);
+            setPowerWebhookSyncEnabled(true);
+            powerWebhookSyncEnabledRef.current = true;
+            try {
+              window.localStorage.setItem(DEVICE_POWER_WEBHOOK_SYNC_ENABLED_KEY, "1");
+            } catch {
+              // ignore
+            }
+            if (isNewerWebhook) {
+              lastMergedPowerWebhookTsRef.current = remotePowerWebhookEnv.updatedAtMs;
+              applyingRemotePowerWebhookRef.current = true;
+              try {
+                mergeDevicePowerWebhooksFromCloud(decoded);
+              } finally {
+                applyingRemotePowerWebhookRef.current = false;
+              }
+            }
+          } catch {
+            setPowerWebhookSyncNeedsUnlock(true);
+          }
+        })();
+      }
+    } else if (!remotePowerWebhookEnv?.enabled) {
+      setPowerWebhookSyncNeedsUnlock(false);
+    }
+
     const remoteRelayEnv = remotePrefs.selfHostedRelays;
     setHasCloudRelaySyncEnvelope(Boolean(remoteRelayEnv?.enabled));
     if (!remoteRelayEnv || !remoteRelayEnv.enabled) {
@@ -3044,6 +3153,17 @@ export default function App() {
         scheduleCloudPrefsUpload();
       }
     };
+    const onPowerWebhookDirty = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ source?: string }>).detail;
+      if (detail?.source === "remote" || applyingRemotePowerWebhookRef.current) return;
+      if (
+        powerWebhookSyncEnabledRef.current &&
+        !powerWebhookSyncNeedsUnlockRef.current
+      ) {
+        scheduleCloudPrefsUpload();
+      }
+    };
+    window.addEventListener(DEVICE_POWER_WEBHOOK_EVENT, onPowerWebhookDirty);
     window.addEventListener(THEME_V2_SYNC_EVENT, onThemeV2Sync);
     window.addEventListener(STAGE_PREFS_SYNC_EVENT, onStagePrefsSync);
     window.addEventListener(STAGE_DISPLAY_PREFS_SYNC_EVENT, onStageDisplayPrefsSync);
@@ -3053,6 +3173,7 @@ export default function App() {
     window.addEventListener(STAGE_PRIVACY_PREFS_SYNC_EVENT, onHostPrivacyPrefsSync);
     return () => {
       window.removeEventListener("storage", onStorage);
+      window.removeEventListener(DEVICE_POWER_WEBHOOK_EVENT, onPowerWebhookDirty);
       window.removeEventListener(THEME_V2_SYNC_EVENT, onThemeV2Sync);
       window.removeEventListener(STAGE_PREFS_SYNC_EVENT, onStagePrefsSync);
       window.removeEventListener(STAGE_DISPLAY_PREFS_SYNC_EVENT, onStageDisplayPrefsSync);
@@ -14381,12 +14502,15 @@ export default function App() {
             rawMoveY = warpComp.moveY;
             const winW = Math.max(200, window.innerWidth || wrapRect.width || 800);
             const winH = Math.max(200, window.innerHeight || wrapRect.height || 600);
+            const warpEdgeFrac = heldMouseButtonsRef.current !== 0 ? 0.1 : 0.22;
+            const hasMotion = rawMoveX !== 0 || rawMoveY !== 0;
             if (
               !pendingNativeWarpRef.current &&
-              (e.clientX < winW * 0.22 ||
-                e.clientX > winW * 0.78 ||
-                e.clientY < winH * 0.22 ||
-                e.clientY > winH * 0.78)
+              hasMotion &&
+              (e.clientX < winW * warpEdgeFrac ||
+                e.clientX > winW * (1 - warpEdgeFrac) ||
+                e.clientY < winH * warpEdgeFrac ||
+                e.clientY > winH * (1 - warpEdgeFrac))
             ) {
               pendingNativeWarpRef.current = {
                 at: nowMs,
@@ -14578,9 +14702,9 @@ export default function App() {
               probe.active &&
               !curDrag &&
               !probe.probeInFlight &&
-              probe.probedCount < 2 &&
+              probe.probedCount < 1 &&
               Math.hypot(e.clientX - probe.startX, e.clientY - probe.startY) >= 18 &&
-              nowMs - probe.downAt >= (probe.probedCount === 0 ? 150 : 480)
+              nowMs - probe.downAt >= 220
             ) {
               probe.probeInFlight = true;
               probe.probedCount += 1;
@@ -14903,12 +15027,14 @@ export default function App() {
       const metrics = stageMetricsRef.current;
       const isLocked = relativeMouseLocked || relativeMouseLockedRef.current;
       const unlockedHover = unlockedOverflowHoverRef.current;
-      const canUnlockedPan =
-        !isLocked &&
-        unlockedHover.active &&
-        !handToolActiveRef.current &&
-        !spacePanHeldRef.current &&
-        !isMobileClient();
+      const canUnlockedPan = shouldAllowUnlockedEdgeAutoPan({
+        isLocked,
+        active: unlockedHover.active,
+        buttons: unlockedHover.buttons | heldMouseButtonsRef.current,
+        handToolActive: handToolActiveRef.current,
+        spacePanHeld: spacePanHeldRef.current,
+        isMobile: isMobileClient(),
+      });
 
       if (!metrics || !metrics.isOverflowing || (!isLocked && !canUnlockedPan)) {
         setEdgePushGlow((prev) =>
@@ -15055,12 +15181,14 @@ export default function App() {
       if (cancelled || rafId !== 0) return;
       const metrics = stageMetricsRef.current;
       const isLocked = relativeMouseLocked || relativeMouseLockedRef.current;
-      const canUnlockedPan =
-        !isLocked &&
-        unlockedOverflowHoverRef.current.active &&
-        !handToolActiveRef.current &&
-        !spacePanHeldRef.current &&
-        !isMobileClient();
+      const canUnlockedPan = shouldAllowUnlockedEdgeAutoPan({
+        isLocked,
+        active: unlockedOverflowHoverRef.current.active,
+        buttons: unlockedOverflowHoverRef.current.buttons | heldMouseButtonsRef.current,
+        handToolActive: handToolActiveRef.current,
+        spacePanHeld: spacePanHeldRef.current,
+        isMobile: isMobileClient(),
+      });
       if (!metrics || !metrics.isOverflowing || (!isLocked && !canUnlockedPan)) {
         return;
       }
@@ -18120,9 +18248,11 @@ export default function App() {
             // proceed with current local preferences if old passphrase no longer matches
           }
         }
-        await remoteApi.setSessionPrefsSyncPassphrase(null).catch(() => {});
-        setSessionPrefsSyncPassphraseState(null);
-        sessionPrefsSyncPassphraseRef.current = null;
+        if (!powerWebhookSyncEnabledRef.current) {
+          await remoteApi.setSessionPrefsSyncPassphrase(null).catch(() => {});
+          setSessionPrefsSyncPassphraseState(null);
+          sessionPrefsSyncPassphraseRef.current = null;
+        }
         localSessionPrefsOptOutRef.current = false;
         try {
           window.localStorage.removeItem("kuku-remote-session-prefs-sync-optout");
@@ -18167,9 +18297,11 @@ export default function App() {
             // ignore
           }
           if (opts.wipeCloudCopy) {
-            await remoteApi.setSessionPrefsSyncPassphrase(null).catch(() => {});
-            setSessionPrefsSyncPassphraseState(null);
-            sessionPrefsSyncPassphraseRef.current = null;
+            if (!powerWebhookSyncEnabledRef.current) {
+              await remoteApi.setSessionPrefsSyncPassphrase(null).catch(() => {});
+              setSessionPrefsSyncPassphraseState(null);
+              sessionPrefsSyncPassphraseRef.current = null;
+            }
             const wiped = await buildSyncedSessionPrefsEnvelope({
               enabled: false,
               authMode: sessionPrefsSyncAuthModeRef.current,
@@ -18249,6 +18381,140 @@ export default function App() {
       }
     },
     [pushCloudPrefsNow, showToast, t]
+  );
+
+  const handleUpdatePowerWebhookCloudSync = useCallback(
+    async (opts: {
+      enabled: boolean;
+      passphrase?: string | null;
+      wipeCloudCopy?: boolean;
+    }): Promise<boolean> => {
+      try {
+        if (!opts.enabled) {
+          setPowerWebhookSyncEnabled(false);
+          powerWebhookSyncEnabledRef.current = false;
+          localPowerWebhookOptOutRef.current = true;
+          try {
+            window.localStorage.removeItem(DEVICE_POWER_WEBHOOK_SYNC_ENABLED_KEY);
+            window.localStorage.setItem(DEVICE_POWER_WEBHOOK_SYNC_OPTOUT_KEY, "1");
+          } catch {
+            // ignore
+          }
+          if (opts.wipeCloudCopy) {
+            await pushCloudPrefsNow({ powerWebhooksEnvelopeOverride: null });
+            setHasCloudPowerWebhookEnvelope(false);
+            setPowerWebhookSyncNeedsUnlock(false);
+            lastMergedPowerWebhookTsRef.current = 0;
+            showToast(t("powerWebhook.syncWipedToast"));
+          } else {
+            showToast(t("powerWebhook.syncDisabledToast"));
+          }
+          return true;
+        }
+        const cleanPass = (
+          (opts.passphrase !== undefined
+            ? opts.passphrase
+            : sessionPrefsSyncPassphraseRef.current) ?? ""
+        ).trim();
+        if ([...cleanPass].length < 6) {
+          showToast(t("powerWebhook.syncPassphraseTooShort"));
+          return false;
+        }
+        const existingEnv = parseCloudClientPreferences(
+          accountLatestRef.current?.client_prefs_json
+        )?.powerWebhooks;
+        if (existingEnv?.enabled && existingEnv.mode === "e2ee" && existingEnv.encryptedBundle) {
+          try {
+            const decoded = await decryptSyncedPowerWebhooksEnvelope(existingEnv, cleanPass);
+            applyingRemotePowerWebhookRef.current = true;
+            try {
+              mergeDevicePowerWebhooksFromCloud(decoded);
+            } finally {
+              applyingRemotePowerWebhookRef.current = false;
+            }
+          } catch {
+            // Refuse silently clobbering another device's encrypted cloud webhooks on passphrase mismatch.
+            setPowerWebhookSyncNeedsUnlock(true);
+            showToast(t("powerWebhook.syncWrongPassphrase"));
+            return false;
+          }
+        }
+        await remoteApi.setSessionPrefsSyncPassphrase(cleanPass);
+        setSessionPrefsSyncPassphraseState(cleanPass);
+        sessionPrefsSyncPassphraseRef.current = cleanPass;
+        localPowerWebhookOptOutRef.current = false;
+        setPowerWebhookSyncEnabled(true);
+        powerWebhookSyncEnabledRef.current = true;
+        setPowerWebhookSyncNeedsUnlock(false);
+        powerWebhookSyncNeedsUnlockRef.current = false;
+        try {
+          window.localStorage.setItem(DEVICE_POWER_WEBHOOK_SYNC_ENABLED_KEY, "1");
+          window.localStorage.removeItem(DEVICE_POWER_WEBHOOK_SYNC_OPTOUT_KEY);
+        } catch {
+          // ignore
+        }
+        const env = await buildSyncedPowerWebhooksEnvelope({
+          enabled: true,
+          passphrase: cleanPass,
+        });
+        await pushCloudPrefsNow({ powerWebhooksEnvelopeOverride: env });
+        setHasCloudPowerWebhookEnvelope(Boolean(env?.enabled));
+        if (env) lastMergedPowerWebhookTsRef.current = env.updatedAtMs;
+        showToast(t("powerWebhook.syncEnabledToast"));
+        return true;
+      } catch (err) {
+        showToast(localizeRemoteError(err, t));
+        return false;
+      }
+    },
+    [pushCloudPrefsNow, showToast, t]
+  );
+
+  const handleUnlockPowerWebhookCloudSync = useCallback(
+    async (passphrase: string): Promise<boolean> => {
+      const cleanPass = passphrase.trim();
+      if (!cleanPass) return false;
+      const existingEnv = parseCloudClientPreferences(
+        accountLatestRef.current?.client_prefs_json
+      )?.powerWebhooks;
+      if (!existingEnv?.enabled || !existingEnv.encryptedBundle) {
+        await remoteApi.setSessionPrefsSyncPassphrase(cleanPass);
+        setSessionPrefsSyncPassphraseState(cleanPass);
+        sessionPrefsSyncPassphraseRef.current = cleanPass;
+        setPowerWebhookSyncNeedsUnlock(false);
+        return true;
+      }
+      try {
+        const decoded = await decryptSyncedPowerWebhooksEnvelope(existingEnv, cleanPass);
+        await remoteApi.setSessionPrefsSyncPassphrase(cleanPass);
+        setSessionPrefsSyncPassphraseState(cleanPass);
+        sessionPrefsSyncPassphraseRef.current = cleanPass;
+        localPowerWebhookOptOutRef.current = false;
+        setPowerWebhookSyncEnabled(true);
+        powerWebhookSyncEnabledRef.current = true;
+        setPowerWebhookSyncNeedsUnlock(false);
+        powerWebhookSyncNeedsUnlockRef.current = false;
+        try {
+          window.localStorage.setItem(DEVICE_POWER_WEBHOOK_SYNC_ENABLED_KEY, "1");
+          window.localStorage.removeItem(DEVICE_POWER_WEBHOOK_SYNC_OPTOUT_KEY);
+        } catch {
+          // ignore
+        }
+        lastMergedPowerWebhookTsRef.current = existingEnv.updatedAtMs;
+        applyingRemotePowerWebhookRef.current = true;
+        try {
+          mergeDevicePowerWebhooksFromCloud(decoded);
+        } finally {
+          applyingRemotePowerWebhookRef.current = false;
+        }
+        showToast(t("powerWebhook.syncUnlockedToast"));
+        return true;
+      } catch {
+        showToast(t("powerWebhook.syncWrongPassphrase"));
+        return false;
+      }
+    },
+    [showToast, t]
   );
 
   const handleUnlockSessionPrefsSync = useCallback(
@@ -22380,6 +22646,11 @@ export default function App() {
       onUpdateSessionPrefsSyncWithPassphrase={handleUpdateSessionPrefsSyncWithPassphrase}
       onUnlockSessionPrefsSync={handleUnlockSessionPrefsSync}
       onDisableSessionPrefsSync={handleDisableSessionPrefsSync}
+      powerWebhookSyncEnabled={powerWebhookSyncEnabled}
+      powerWebhookSyncNeedsUnlock={powerWebhookSyncNeedsUnlock}
+      hasCloudPowerWebhookEnvelope={hasCloudPowerWebhookEnvelope}
+      onUpdatePowerWebhookCloudSync={handleUpdatePowerWebhookCloudSync}
+      onUnlockPowerWebhookCloudSync={handleUnlockPowerWebhookCloudSync}
       onShowToast={showToast}
       onOpenAddModal={() => {
         setAddDeviceInitialTab("lan");
@@ -22416,6 +22687,18 @@ export default function App() {
         setActiveSection((sec) => nextSectionAfterHostCleared(sec));
         setSessionPrefsSyncPassphraseState(null);
         sessionPrefsSyncPassphraseRef.current = null;
+        setPowerWebhookSyncEnabled(false);
+        powerWebhookSyncEnabledRef.current = false;
+        localPowerWebhookOptOutRef.current = false;
+        setPowerWebhookSyncNeedsUnlock(false);
+        setHasCloudPowerWebhookEnvelope(false);
+        lastMergedPowerWebhookTsRef.current = 0;
+        try {
+          window.localStorage.removeItem(DEVICE_POWER_WEBHOOK_SYNC_ENABLED_KEY);
+          window.localStorage.removeItem(DEVICE_POWER_WEBHOOK_SYNC_OPTOUT_KEY);
+        } catch {
+          // ignore
+        }
         void remoteApi.setSessionPrefsSyncPassphrase(null).catch(() => {});
         void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
       })

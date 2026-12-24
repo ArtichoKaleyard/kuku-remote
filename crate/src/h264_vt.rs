@@ -1158,6 +1158,7 @@ unsafe fn convert_rgba_band_to_nv12_avx2(
     rgba: &[u8],
     src_stride: usize,
     ew: usize,
+    dst_stride: usize,
     y_start_row: usize,
     y_band: &mut [u8],
     uv_band: &mut [u8],
@@ -1195,13 +1196,18 @@ unsafe fn convert_rgba_band_to_nv12_avx2(
         0, 8, 2, 10, 4, 12, 6, 14, -1, -1, -1, -1, -1, -1, -1, -1,
     );
 
-    let band_rows = y_band.len() / ew;
+    let band_rows = y_band.len() / dst_stride;
     for local_py in (0..band_rows).step_by(2) {
         let py = y_start_row + local_py;
         let r0 = &rgba[py * src_stride..py * src_stride + ew * 4];
         let r1 = &rgba[(py + 1) * src_stride..(py + 1) * src_stride + ew * 4];
-        let (y_row0, y_row1) = y_band[local_py * ew..(local_py + 2) * ew].split_at_mut(ew);
-        let uv_row = &mut uv_band[(local_py / 2) * ew..(local_py / 2 + 1) * ew];
+        let (y_full0, y_full1) =
+            y_band[local_py * dst_stride..(local_py + 2) * dst_stride].split_at_mut(dst_stride);
+        let uv_full =
+            &mut uv_band[(local_py / 2) * dst_stride..(local_py / 2 + 1) * dst_stride];
+        let y_row0 = &mut y_full0[..ew];
+        let y_row1 = &mut y_full1[..ew];
+        let uv_row = &mut uv_full[..ew];
 
         let mut px = 0usize;
         while px + 16 <= ew {
@@ -1273,6 +1279,11 @@ unsafe fn convert_rgba_band_to_nv12_avx2(
         if px < ew {
             convert_rgba_row_pair_to_nv12_scalar_tail(r0, r1, px, ew, y_row0, y_row1, uv_row);
         }
+        if dst_stride > ew {
+            y_full0[ew..dst_stride].fill(0x10);
+            y_full1[ew..dst_stride].fill(0x10);
+            uv_full[ew..dst_stride].fill(0x80);
+        }
     }
 }
 
@@ -1296,6 +1307,7 @@ unsafe fn convert_rgba_band_to_nv12_ssse3(
     rgba: &[u8],
     src_stride: usize,
     ew: usize,
+    dst_stride: usize,
     y_start_row: usize,
     y_band: &mut [u8],
     uv_band: &mut [u8],
@@ -1319,13 +1331,18 @@ unsafe fn convert_rgba_band_to_nv12_ssse3(
     let c240 = _mm_set1_epi16(240);
     let shuf_uv = _mm_setr_epi8(0, 8, 2, 10, 4, 12, 6, 14, -1, -1, -1, -1, -1, -1, -1, -1);
 
-    let band_rows = y_band.len() / ew;
+    let band_rows = y_band.len() / dst_stride;
     for local_py in (0..band_rows).step_by(2) {
         let py = y_start_row + local_py;
         let r0 = &rgba[py * src_stride..py * src_stride + ew * 4];
         let r1 = &rgba[(py + 1) * src_stride..(py + 1) * src_stride + ew * 4];
-        let (y_row0, y_row1) = y_band[local_py * ew..(local_py + 2) * ew].split_at_mut(ew);
-        let uv_row = &mut uv_band[(local_py / 2) * ew..(local_py / 2 + 1) * ew];
+        let (y_full0, y_full1) =
+            y_band[local_py * dst_stride..(local_py + 2) * dst_stride].split_at_mut(dst_stride);
+        let uv_full =
+            &mut uv_band[(local_py / 2) * dst_stride..(local_py / 2 + 1) * dst_stride];
+        let y_row0 = &mut y_full0[..ew];
+        let y_row1 = &mut y_full1[..ew];
+        let uv_row = &mut uv_full[..ew];
 
         let mut px = 0usize;
         while px + 8 <= ew {
@@ -1377,6 +1394,11 @@ unsafe fn convert_rgba_band_to_nv12_ssse3(
         if px < ew {
             convert_rgba_row_pair_to_nv12_scalar_tail(r0, r1, px, ew, y_row0, y_row1, uv_row);
         }
+        if dst_stride > ew {
+            y_full0[ew..dst_stride].fill(0x10);
+            y_full1[ew..dst_stride].fill(0x10);
+            uv_full[ew..dst_stride].fill(0x80);
+        }
     }
 }
 
@@ -1395,6 +1417,7 @@ fn convert_rgba_band_to_nv12(
     rgba: &[u8],
     src_stride: usize,
     ew: usize,
+    dst_stride: usize,
     y_start_row: usize,
     y_band: &mut [u8],
     uv_band: &mut [u8],
@@ -1404,26 +1427,57 @@ fn convert_rgba_band_to_nv12(
         if ew >= 16 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: Runtime `avx2` support verified above; slice bounds match scalar path.
             unsafe {
-                convert_rgba_band_to_nv12_avx2(rgba, src_stride, ew, y_start_row, y_band, uv_band);
+                convert_rgba_band_to_nv12_avx2(
+                    rgba,
+                    src_stride,
+                    ew,
+                    dst_stride,
+                    y_start_row,
+                    y_band,
+                    uv_band,
+                );
             }
             return;
         }
         if ew >= 8 && std::arch::is_x86_feature_detected!("ssse3") {
             // SAFETY: Runtime `ssse3` support verified above; slice bounds match scalar path.
             unsafe {
-                convert_rgba_band_to_nv12_ssse3(rgba, src_stride, ew, y_start_row, y_band, uv_band);
+                convert_rgba_band_to_nv12_ssse3(
+                    rgba,
+                    src_stride,
+                    ew,
+                    dst_stride,
+                    y_start_row,
+                    y_band,
+                    uv_band,
+                );
             }
             return;
         }
     }
-    let band_rows = y_band.len() / ew;
+    let band_rows = y_band.len() / dst_stride;
     for local_py in (0..band_rows).step_by(2) {
         let py = y_start_row + local_py;
         let r0 = &rgba[py * src_stride..py * src_stride + ew * 4];
         let r1 = &rgba[(py + 1) * src_stride..(py + 1) * src_stride + ew * 4];
-        let (y_row0, y_row1) = y_band[local_py * ew..(local_py + 2) * ew].split_at_mut(ew);
-        let uv_row = &mut uv_band[(local_py / 2) * ew..(local_py / 2 + 1) * ew];
-        convert_rgba_row_pair_to_nv12_scalar_tail(r0, r1, 0, ew, y_row0, y_row1, uv_row);
+        let (y_full0, y_full1) =
+            y_band[local_py * dst_stride..(local_py + 2) * dst_stride].split_at_mut(dst_stride);
+        let uv_full =
+            &mut uv_band[(local_py / 2) * dst_stride..(local_py / 2 + 1) * dst_stride];
+        convert_rgba_row_pair_to_nv12_scalar_tail(
+            r0,
+            r1,
+            0,
+            ew,
+            &mut y_full0[..ew],
+            &mut y_full1[..ew],
+            &mut uv_full[..ew],
+        );
+        if dst_stride > ew {
+            y_full0[ew..dst_stride].fill(0x10);
+            y_full1[ew..dst_stride].fill(0x10);
+            uv_full[ew..dst_stride].fill(0x80);
+        }
     }
 }
 
@@ -1443,6 +1497,7 @@ enum Nv12BandKind {
     Unscaled {
         src_stride: usize,
         ew: usize,
+        dst_stride: usize,
         y_start_row: usize,
     },
     Scaled {
@@ -1561,8 +1616,9 @@ fn run_nv12_band_task(rgba: &[u8], kind: Nv12BandKind, yb: &mut [u8], uvb: &mut 
         Nv12BandKind::Unscaled {
             src_stride,
             ew,
+            dst_stride,
             y_start_row,
-        } => convert_rgba_band_to_nv12(rgba, src_stride, ew, y_start_row, yb, uvb),
+        } => convert_rgba_band_to_nv12(rgba, src_stride, ew, dst_stride, y_start_row, yb, uvb),
         Nv12BandKind::Scaled { params, dy_start } => {
             convert_rgba_scaled_band_to_nv12(rgba, params, dy_start, yb, uvb);
         }
@@ -1701,6 +1757,7 @@ pub(crate) fn rgba_to_nv12_into_slice(
         Nv12BandKind::Unscaled {
             src_stride,
             ew,
+            dst_stride: ew,
             y_start_row,
         }
     });
@@ -1983,6 +2040,34 @@ pub(crate) fn rgba_to_nv12_scaled_strided_into_slice(
         .ok_or_else(|| "strided NV12 buffer span overflow".to_owned())?;
     if out_strided_nv12.len() < min_span {
         return Err("short destination buffer for strided NV12 conversion".into());
+    }
+    // Direct parallel strided path for unscaled frames using the reusable `Nv12WorkerPool`
+    // (eliminates 12.4 MB `packed_scratch` write + 24.8 MB single-threaded scatter copy on 4K
+    // padded D3D11/MFT surfaces with zero per-frame thread spawns!).
+    if src_w >= dst_w && src_h >= dst_h && (src_w & !1) == dst_w && (src_h & !1) == dst_h {
+        let sw = src_w as usize;
+        let src_stride = sw
+            .checked_mul(4)
+            .ok_or_else(|| "source stride overflow for strided NV12 conversion".to_owned())?;
+        let needed = src_stride
+            .checked_mul(dh)
+            .ok_or_else(|| "RGBA buffer size overflow for strided NV12 conversion".to_owned())?;
+        let full_span = total_rows
+            .checked_mul(dst_stride)
+            .ok_or_else(|| "strided NV12 full span overflow".to_owned())?;
+        if rgba.len() >= needed && out_strided_nv12.len() >= full_span {
+            let y_bytes = dh * dst_stride;
+            let (y_plane, uv_plane) = out_strided_nv12[..full_span].split_at_mut(y_bytes);
+            dispatch_nv12_bands(rgba, dst_stride, dh, y_plane, uv_plane, |y_start_row| {
+                Nv12BandKind::Unscaled {
+                    src_stride,
+                    ew: dw,
+                    dst_stride,
+                    y_start_row,
+                }
+            });
+            return Ok(());
+        }
     }
     let packed_y = dw
         .checked_mul(dh)
@@ -9910,7 +9995,7 @@ mod cross_platform_h264_tests {
                     let mut ssse3_nv12 = vec![0u8; ew * eh * 3 / 2];
                     let (sy, suv) = ssse3_nv12.split_at_mut(ew * eh);
                     unsafe {
-                        convert_rgba_band_to_nv12_ssse3(&rgba, ew * 4, ew, 0, sy, suv);
+                        convert_rgba_band_to_nv12_ssse3(&rgba, ew * 4, ew, ew, 0, sy, suv);
                     }
                     assert_eq!(ssse3_nv12, ref_nv12, "SSSE3 NV12 mismatch for {w}x{h}");
                 }
@@ -9918,7 +10003,7 @@ mod cross_platform_h264_tests {
                     let mut avx2_nv12 = vec![0u8; ew * eh * 3 / 2];
                     let (ay, auv) = avx2_nv12.split_at_mut(ew * eh);
                     unsafe {
-                        convert_rgba_band_to_nv12_avx2(&rgba, ew * 4, ew, 0, ay, auv);
+                        convert_rgba_band_to_nv12_avx2(&rgba, ew * 4, ew, ew, 0, ay, auv);
                     }
                     assert_eq!(avx2_nv12, ref_nv12, "AVX2 NV12 mismatch for {w}x{h}");
                 }

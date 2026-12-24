@@ -531,6 +531,13 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   }
 
   // 6. General Cloud API, Update, Network & Timeout Errors
+  if (
+    /INSUFFICIENT_STORAGE|no space left on device|os error 28\b|os error 112\b|storage full/i.test(
+      raw
+    )
+  ) {
+    return t("errors.insufficientStorageOta");
+  }
   if (/\bforbidden\b|\bhttp 403\b/i.test(raw)) {
     return t("errors.forbidden");
   }

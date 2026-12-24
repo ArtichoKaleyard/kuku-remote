@@ -1042,6 +1042,26 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn last_capture_tenths_ms(&self, _target_id: &str) -> Option<u16> {
         None
     }
+    /// Hints the Windows capture engine to keep captured BGRA frames GPU-resident on the shared
+    /// `ID3D11Device` (`d3d11_device_ptr`) for zero-copy `ID3D11VideoProcessor` -> NVENC encoding (`docs/37` W3.3).
+    #[cfg(target_os = "windows")]
+    fn set_gpu_direct_encode_hint(
+        &self,
+        _target_id: &str,
+        _d3d11_device_ptr: usize,
+        _enabled: bool,
+    ) {
+    }
+    /// Returns the latest GPU-resident BGRA `ID3D11Texture2D` frame for `target_id` when Windows
+    /// DXGI/WGC capture shares the same `ID3D11Device` as NVENC (`#96`).
+    #[cfg(target_os = "windows")]
+    #[allow(clippy::type_complexity)]
+    fn latest_d3d11_bgra_frame(
+        &self,
+        _target_id: &str,
+    ) -> Option<(u32, u32, u32, u16, crate::win_enc::SharedD3d11BgraTexture)> {
+        None
+    }
     /// Monotonic epoch bumped whenever the host's screen capture session rebinds or switches tier
     /// (e.g. Windows `DXGI -> GDI diff + rebind`, `WGC -> DXGI`, or secure-desktop return) so the
     /// shared H.264/HEVC encoder immediately emits a clean IDR keyframe on the post-rebind frame.
@@ -3338,9 +3358,10 @@ async fn handle_krp_connection(
     pre_auth_permit: tokio::sync::OwnedSemaphorePermit,
 ) -> std::io::Result<()> {
     crate::ws::configure_low_latency_tcp(&stream);
+    let host_id = backend.host_identity().0;
     let (_path, raw_stream, mut leftover, has_proxy_headers) = tokio::time::timeout(
         Duration::from_secs(3),
-        crate::ws::accept_ws_upgrade_with_leftover_and_proxy_check(stream),
+        crate::ws::accept_ws_upgrade_with_leftover_proxy_and_host_proof(stream, &host_id),
     )
     .await
     .map_err(|_| {
@@ -5286,6 +5307,10 @@ impl SharedStreamHub {
             let mut last_motion_at = Instant::now();
             let mut backlog_stall_since: Option<Instant> = None;
             let mut worker_no_output_since: Option<Instant> = None;
+            #[cfg(target_os = "windows")]
+            let mut gpu_zerocopy_disabled = false;
+            #[cfg(target_os = "windows")]
+            let mut gpu_zerocopy_logged = false;
 
             loop {
                 let cur_rebind_epoch = backend.capture_rebind_epoch(&target_id);
@@ -5647,6 +5672,8 @@ impl SharedStreamHub {
                 {
                     encoder = None;
                     sw_enc_active = false;
+                    #[cfg(target_os = "windows")]
+                    backend.set_gpu_direct_encode_hint(&target_id, 0, false);
                     pending_static_refinements = 0;
                     pending_delayed_is_static_refinement = false;
                 }
@@ -5748,14 +5775,208 @@ impl SharedStreamHub {
                     encode_dur: Option<Duration>,
                     did_static_refinement: bool,
                     step_bps: u32,
+                    #[cfg(target_os = "windows")]
+                    used_gpu_zerocopy: bool,
+                    #[cfg(target_os = "windows")]
+                    gpu_zc_failed: bool,
                 }
 
                 let b_clone = Arc::clone(&backend);
                 let tid_clone = target_id.clone();
                 let mut enc_take = encoder.take();
+                #[cfg(target_os = "windows")]
+                let try_gpu_zc = !want_yuv444 && !gpu_zerocopy_disabled;
 
                 let job = tokio::task::spawn_blocking(move || -> SharedEncodeStepOut {
                     let t_cap = Instant::now();
+                    #[cfg(target_os = "windows")]
+                    let mut gpu_zc_failed = false;
+                    let scale_auto_bps_for_codec = |bps: u32, codec: VideoFrameCodec| -> u32 {
+                        if is_auto_bps && matches!(codec, VideoFrameCodec::Av1 | VideoFrameCodec::Vp9) {
+                            let base_factor = if prefer_hevc && !want_yuv444 { 0.80_f64 } else { 1.0_f64 };
+                            let eff_scale = codec.efficiency_factor_vs_h264() / base_factor;
+                            ((f64::from(bps) * eff_scale).round() as u32).clamp(180_000, 80_000_000)
+                        } else {
+                            bps
+                        }
+                    };
+                    #[cfg(target_os = "windows")]
+                    if try_gpu_zc
+                        && let Some(SharedVideoEncoder::Single(ref mut single)) = enc_take
+                        && let Some(nv_dev) = single.nvenc_d3d11_device()
+                    {
+                        use windows::core::Interface;
+                        let dev_ptr = nv_dev.as_raw() as usize;
+                        b_clone.set_gpu_direct_encode_hint(&tid_clone, dev_ptr, true);
+                        if let Some((gw, gh, gs, grot, gpu_tex)) =
+                            b_clone.latest_d3d11_bgra_frame(&tid_clone)
+                            && gpu_tex.device_ptr() == dev_ptr
+                        {
+                            let mut used_static_refinement = false;
+                            if gs == prev_cap_seq && !eff_force_kf {
+                                match Self::poll_delayed_encoder_units(single, grot, gs) {
+                                    Ok(units) if !units.is_empty() => {
+                                        return SharedEncodeStepOut {
+                                            encoder: enc_take,
+                                            enc_err: None,
+                                            units,
+                                            unchanged: false,
+                                            attempted_encode: true,
+                                            cap_seq: gs,
+                                            encode_dur: None,
+                                            did_static_refinement: pending_delayed_is_static_refinement,
+                                            step_bps: target_bps,
+                                            used_gpu_zerocopy: true,
+                                            gpu_zc_failed: false,
+                                        };
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => {
+                                        return SharedEncodeStepOut {
+                                            encoder: None,
+                                            enc_err: Some((gw, gh, e)),
+                                            units: Vec::new(),
+                                            unchanged: false,
+                                            attempted_encode: true,
+                                            cap_seq: gs,
+                                            encode_dur: None,
+                                            did_static_refinement: false,
+                                            step_bps: 0,
+                                            used_gpu_zerocopy: false,
+                                            gpu_zc_failed: false,
+                                        };
+                                    }
+                                }
+                                if do_static_refinement {
+                                    used_static_refinement = true;
+                                } else {
+                                    return SharedEncodeStepOut {
+                                        encoder: enc_take,
+                                        enc_err: None,
+                                        units: Vec::new(),
+                                        unchanged: true,
+                                        attempted_encode: false,
+                                        cap_seq: gs,
+                                        encode_dur: None,
+                                        did_static_refinement: false,
+                                        step_bps: 0,
+                                        used_gpu_zerocopy: true,
+                                        gpu_zc_failed: false,
+                                    };
+                                }
+                            }
+                            let capture_tenths_ms = b_clone
+                                .last_capture_tenths_ms(&tid_clone)
+                                .unwrap_or_else(|| duration_to_tenths_ms(t_cap.elapsed()));
+                            let out_codec = single.wire_codec();
+                            let step_bps = scale_auto_bps_for_codec(target_bps, out_codec);
+                            let (step_ew, step_eh) =
+                                crate::h264_vt::compute_scaled_even_dims(gw, gh, eff_max_h);
+                            single.set_fps(encoder_fps);
+                            let (eff_qmin, eff_qmax) = compute_shared_step_qp_bounds(
+                                step_ew,
+                                step_eh,
+                                step_bps,
+                                qp_min,
+                                qp_max,
+                                false,
+                                is_auto_bps,
+                                used_static_refinement,
+                            );
+                            single.set_quality_bounds_for_step(
+                                eff_qmin,
+                                eff_qmax,
+                                used_static_refinement,
+                            );
+                            single.set_bitrate(step_bps);
+                            let t_enc = Instant::now();
+                            match single.encode_d3d11_bgra_texture(
+                                gpu_tex.texture(),
+                                gw,
+                                gh,
+                                step_ew,
+                                step_eh,
+                                eff_force_kf,
+                            ) {
+                                Ok((annex_b, is_key, out_w, out_h)) if !annex_b.is_empty() => {
+                                    let enc_dur = t_enc.elapsed();
+                                    let encode_tenths_ms = duration_to_tenths_ms(enc_dur);
+                                    let mut units = Vec::with_capacity(2);
+                                    units.push(SharedEncodedVideoUnit {
+                                        codec: out_codec,
+                                        width: out_w,
+                                        height: out_h,
+                                        seq: 0,
+                                        cap_seq: gs,
+                                        rot: grot,
+                                        keyframe: is_key,
+                                        annex_b: Arc::new(annex_b),
+                                        capture_tenths_ms,
+                                        encode_tenths_ms,
+                                    });
+                                    while let Some((extra_b, extra_key, extra_w, extra_h)) =
+                                        single.take_pending_output()
+                                    {
+                                        if !extra_b.is_empty() {
+                                            units.push(SharedEncodedVideoUnit {
+                                                codec: out_codec,
+                                                width: extra_w,
+                                                height: extra_h,
+                                                seq: 0,
+                                                cap_seq: gs,
+                                                rot: grot,
+                                                keyframe: extra_key,
+                                                annex_b: Arc::new(extra_b),
+                                                capture_tenths_ms: 0,
+                                                encode_tenths_ms: 0,
+                                            });
+                                        }
+                                    }
+                                    return SharedEncodeStepOut {
+                                        encoder: enc_take,
+                                        enc_err: None,
+                                        units,
+                                        unchanged: false,
+                                        attempted_encode: true,
+                                        cap_seq: gs,
+                                        encode_dur: Some(enc_dur),
+                                        did_static_refinement: used_static_refinement,
+                                        step_bps,
+                                        used_gpu_zerocopy: true,
+                                        gpu_zc_failed: false,
+                                    };
+                                }
+                                Ok(_) => {
+                                    return SharedEncodeStepOut {
+                                        encoder: enc_take,
+                                        enc_err: None,
+                                        units: Vec::new(),
+                                        unchanged: false,
+                                        attempted_encode: true,
+                                        cap_seq: gs,
+                                        encode_dur: Some(t_enc.elapsed()),
+                                        did_static_refinement: used_static_refinement,
+                                        step_bps,
+                                        used_gpu_zerocopy: true,
+                                        gpu_zc_failed: false,
+                                    };
+                                }
+                                Err(e) => {
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Warn,
+                                        "video.encoder",
+                                        &format!(
+                                            "windows NVENC GPU zero-copy encode failed ({gw}x{gh} -> {step_ew}x{step_eh}): {e}; falling back to RGBA path"
+                                        ),
+                                    );
+                                    b_clone.set_gpu_direct_encode_hint(&tid_clone, 0, false);
+                                    gpu_zc_failed = true;
+                                }
+                            }
+                        }
+                    } else if !try_gpu_zc {
+                        b_clone.set_gpu_direct_encode_hint(&tid_clone, 0, false);
+                    }
                     let Some((w, h, s, rot, rgba)) = b_clone.latest_rgba_frame(&tid_clone) else {
                         if let Some(SharedVideoEncoder::Single(ref mut enc)) = enc_take {
                             match Self::poll_delayed_encoder_units(enc, 0, prev_cap_seq) {
@@ -5770,6 +5991,10 @@ impl SharedStreamHub {
                                         encode_dur: None,
                                         did_static_refinement: pending_delayed_is_static_refinement,
                                         step_bps: target_bps,
+                                        #[cfg(target_os = "windows")]
+                                        used_gpu_zerocopy: false,
+                                        #[cfg(target_os = "windows")]
+                                        gpu_zc_failed,
                                     };
                                 }
                                 Ok(_) => {}
@@ -5784,6 +6009,10 @@ impl SharedStreamHub {
                                         encode_dur: None,
                                         did_static_refinement: false,
                                         step_bps: 0,
+                                        #[cfg(target_os = "windows")]
+                                        used_gpu_zerocopy: false,
+                                        #[cfg(target_os = "windows")]
+                                        gpu_zc_failed,
                                     };
                                 }
                             }
@@ -5798,6 +6027,10 @@ impl SharedStreamHub {
                             encode_dur: None,
                             did_static_refinement: false,
                             step_bps: 0,
+                            #[cfg(target_os = "windows")]
+                            used_gpu_zerocopy: false,
+                            #[cfg(target_os = "windows")]
+                            gpu_zc_failed,
                         };
                     };
                     let mut used_static_refinement = false;
@@ -5815,6 +6048,10 @@ impl SharedStreamHub {
                                         encode_dur: None,
                                         did_static_refinement: pending_delayed_is_static_refinement,
                                         step_bps: target_bps,
+                                        #[cfg(target_os = "windows")]
+                                        used_gpu_zerocopy: false,
+                                        #[cfg(target_os = "windows")]
+                                        gpu_zc_failed,
                                     };
                                 }
                                 Ok(_) => {}
@@ -5829,6 +6066,10 @@ impl SharedStreamHub {
                                         encode_dur: None,
                                         did_static_refinement: false,
                                         step_bps: 0,
+                                        #[cfg(target_os = "windows")]
+                                        used_gpu_zerocopy: false,
+                                        #[cfg(target_os = "windows")]
+                                        gpu_zc_failed,
                                     };
                                 }
                             }
@@ -5846,21 +6087,16 @@ impl SharedStreamHub {
                                 encode_dur: None,
                                 did_static_refinement: false,
                                 step_bps: 0,
+                                #[cfg(target_os = "windows")]
+                                used_gpu_zerocopy: false,
+                                #[cfg(target_os = "windows")]
+                                gpu_zc_failed,
                             };
                         }
                     }
                     let capture_tenths_ms = b_clone
                         .last_capture_tenths_ms(&tid_clone)
                         .unwrap_or_else(|| duration_to_tenths_ms(t_cap.elapsed()));
-                    let scale_auto_bps_for_codec = |bps: u32, codec: VideoFrameCodec| -> u32 {
-                        if is_auto_bps && matches!(codec, VideoFrameCodec::Av1 | VideoFrameCodec::Vp9) {
-                            let base_factor = if prefer_hevc && !want_yuv444 { 0.80_f64 } else { 1.0_f64 };
-                            let eff_scale = codec.efficiency_factor_vs_h264() / base_factor;
-                            ((f64::from(bps) * eff_scale).round() as u32).clamp(180_000, 80_000_000)
-                        } else {
-                            bps
-                        }
-                    };
                     let init_bps = scale_auto_bps_for_codec(target_bps, desired_codec);
                     let (ew, eh) = crate::h264_vt::compute_scaled_even_dims(w, h, eff_max_h);
                     let (init_qmin, init_qmax) = compute_effective_shared_h264_qp_bounds(
@@ -5900,6 +6136,10 @@ impl SharedStreamHub {
                                     encode_dur: None,
                                     did_static_refinement: false,
                                     step_bps: 0,
+                                    #[cfg(target_os = "windows")]
+                                    used_gpu_zerocopy: false,
+                                    #[cfg(target_os = "windows")]
+                                    gpu_zc_failed,
                                 };
                             }
                         }
@@ -5915,6 +6155,10 @@ impl SharedStreamHub {
                             encode_dur: None,
                             did_static_refinement: false,
                             step_bps: 0,
+                            #[cfg(target_os = "windows")]
+                            used_gpu_zerocopy: false,
+                            #[cfg(target_os = "windows")]
+                            gpu_zc_failed,
                         };
                     };
                     let out_codec = enc.wire_codec();
@@ -6007,6 +6251,10 @@ impl SharedStreamHub {
                                 encode_dur: Some(enc_dur),
                                 did_static_refinement: used_static_refinement,
                                 step_bps,
+                                #[cfg(target_os = "windows")]
+                                used_gpu_zerocopy: false,
+                                #[cfg(target_os = "windows")]
+                                gpu_zc_failed,
                             }
                         }
                         Ok(_) => SharedEncodeStepOut {
@@ -6019,6 +6267,10 @@ impl SharedStreamHub {
                             encode_dur: Some(t_enc.elapsed()),
                             did_static_refinement: used_static_refinement,
                             step_bps,
+                            #[cfg(target_os = "windows")]
+                            used_gpu_zerocopy: false,
+                            #[cfg(target_os = "windows")]
+                            gpu_zc_failed,
                         },
                         Err(e) => SharedEncodeStepOut {
                             encoder: None,
@@ -6030,6 +6282,10 @@ impl SharedStreamHub {
                             encode_dur: None,
                             did_static_refinement: false,
                             step_bps: 0,
+                            #[cfg(target_os = "windows")]
+                            used_gpu_zerocopy: false,
+                            #[cfg(target_os = "windows")]
+                            gpu_zc_failed,
                         },
                     }
                 })
@@ -6046,7 +6302,27 @@ impl SharedStreamHub {
                         encode_dur,
                         did_static_refinement,
                         step_bps: out_step_bps,
+                        #[cfg(target_os = "windows")]
+                        used_gpu_zerocopy,
+                        #[cfg(target_os = "windows")]
+                        gpu_zc_failed,
                     }) => {
+                        #[cfg(target_os = "windows")]
+                        {
+                            if gpu_zc_failed {
+                                gpu_zerocopy_disabled = true;
+                            }
+                            if used_gpu_zerocopy && !gpu_zerocopy_logged {
+                                gpu_zerocopy_logged = true;
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Info,
+                                    "video.encoder",
+                                    &format!(
+                                        "windows NVENC GPU zero-copy active on {target_id} (DXGI/WGC -> ID3D11VideoProcessor -> NVENC, 0% CPU readback)"
+                                    ),
+                                );
+                            }
+                        }
                         let had_encoder = encoder.is_some();
                         encoder = ret_enc;
                         encoder_codec = encoder
@@ -6511,6 +6787,9 @@ impl SharedStreamHub {
                     next_tick = now_tk;
                 }
             }
+
+            #[cfg(target_os = "windows")]
+            backend.set_gpu_direct_encode_hint(&target_id, 0, false);
 
             if applied_sw_backend_max_h.is_some() || applied_sw_backend_fps.is_some() {
                 let restore_cfg = {
@@ -7161,6 +7440,7 @@ async fn serve_krp_ws_stream(
     let mut authenticated_client_id: Option<String> = None;
     let mut authenticated_account_user_id: Option<String> = None;
     let mut controller_supports_handoff = false;
+    let mut controller_supports_large_udp_frags = false;
     let mut authenticated_client_name = String::new();
     let mut authenticated_client_platform = String::new();
     let mut failed_auth_attempts: u8 = 0;
@@ -8249,6 +8529,7 @@ async fn serve_krp_ws_stream(
                 &active_media_lane_count,
                 negotiated_cipher,
                 handshake_rtt_ms,
+                controller_supports_large_udp_frags,
             );
             for msg in resp_list {
                 if let Ok(json) = serialize_rpc_reply(&msg, None) {
@@ -8931,6 +9212,7 @@ async fn serve_krp_ws_stream(
                         &mut authenticated_client_id,
                         &mut authenticated_account_user_id,
                         &mut controller_supports_handoff,
+                        &mut controller_supports_large_udp_frags,
                         &mut authenticated_client_name,
                         &mut authenticated_client_platform,
                         &mut failed_auth_attempts,
@@ -9016,6 +9298,7 @@ async fn serve_krp_ws_stream(
                             &active_media_lane_count,
                             neg,
                             handshake_rtt_ms,
+                            controller_supports_large_udp_frags,
                         );
                     }
                     let did_subscribe_stream = resp_list.iter().any(|m| {
@@ -11659,6 +11942,8 @@ async fn serve_krp_ws_stream(
                             authenticated_client_id = Some(pa.client_id.clone());
                             authenticated_account_user_id = pa.account_user_id.clone();
                             controller_supports_handoff = pa.controller_supports_handoff;
+                            controller_supports_large_udp_frags =
+                                pa.controller_supports_large_udp_frags;
                             let trimmed_name = pa.client_name.trim();
                             authenticated_client_name = if trimmed_name.is_empty() {
                                 "KuKu Controller".to_owned()
@@ -11806,6 +12091,7 @@ struct PendingHandshakeAuth {
     trust_this_device: bool,
     effective_policy: EntitlementPolicy,
     controller_supports_handoff: bool,
+    controller_supports_large_udp_frags: bool,
     selected_direct_cipher: kuku_proto::DirectCipherMode,
     host_totp_mode: kuku_proto::HostTotpMode,
     totp_only_challenge: bool,
@@ -11992,6 +12278,7 @@ fn attach_newly_authenticated_session(
     active_media_lane_count: &Arc<std::sync::atomic::AtomicUsize>,
     selected_direct_cipher: kuku_proto::DirectCipherMode,
     initial_rtt_ms: Option<u32>,
+    controller_supports_large_udp_frags: bool,
 ) {
     session_disconnect_guard.mark_active();
     if let Some(pty_mgr) = backend.pty_manager() {
@@ -12044,6 +12331,9 @@ fn attach_newly_authenticated_session(
                 }
                 if let Some(rtt_ms) = initial_rtt_ms.filter(|&r| r > 0) {
                     uhandle.update_srtt_ms(rtt_ms);
+                }
+                if controller_supports_large_udp_frags {
+                    uhandle.set_peer_max_video_frags(crate::udp_fast::MAX_VIDEO_FRAGS_PER_FRAME);
                 }
                 *udp_inbound_rx = Some(urx);
                 let _ = ctrl_tx.send(ServerCtrlOutbound::AttachUdp {
@@ -12559,6 +12849,7 @@ async fn handle_rpc_text(
     authenticated_client_id: &mut Option<String>,
     authenticated_account_user_id: &mut Option<String>,
     controller_supports_handoff: &mut bool,
+    controller_supports_large_udp_frags: &mut bool,
     authenticated_client_name: &mut String,
     authenticated_client_platform: &mut String,
     failed_auth_attempts: &mut u8,
@@ -12671,6 +12962,8 @@ async fn handle_rpc_text(
         );
         *controller_supports_handoff =
             (*hello_flags & kuku_proto::KRP_HELLO_FLAG_SUPPORTS_HANDOFF) != 0;
+        *controller_supports_large_udp_frags =
+            (*hello_flags & crate::client::KRP_HELLO_FLAG_LARGE_UDP_FRAGS) != 0;
         if let Some(mut prev_pa) = pending_auth.take() {
             prev_pa.cancel_now();
         }
@@ -13458,6 +13751,7 @@ async fn handle_rpc_text(
                         trust_this_device: trust_this_device.unwrap_or(true),
                         effective_policy,
                         controller_supports_handoff: *controller_supports_handoff,
+                        controller_supports_large_udp_frags: *controller_supports_large_udp_frags,
                         selected_direct_cipher: negotiated_direct_cipher,
                         host_totp_mode,
                         totp_only_challenge: false,
@@ -13570,6 +13864,7 @@ async fn handle_rpc_text(
                     trust_this_device: trust_this_device.unwrap_or(true),
                     effective_policy,
                     controller_supports_handoff: *controller_supports_handoff,
+                    controller_supports_large_udp_frags: *controller_supports_large_udp_frags,
                     selected_direct_cipher: negotiated_direct_cipher,
                     host_totp_mode: kuku_proto::HostTotpMode::TotpOnly,
                     totp_only_challenge: true,
@@ -13884,6 +14179,7 @@ async fn handle_rpc_text(
             *authenticated_client_id = Some(pa.client_id.clone());
             *authenticated_account_user_id = pa.account_user_id.clone();
             *controller_supports_handoff = pa.controller_supports_handoff;
+            *controller_supports_large_udp_frags = pa.controller_supports_large_udp_frags;
             let trimmed_name = pa.client_name.trim();
             *authenticated_client_name = if trimmed_name.is_empty() {
                 "KuKu Controller".to_owned()
@@ -18671,7 +18967,9 @@ impl VideoQosController {
         self.srtt_fast_ms = sample;
         self.baseline_rtt_ms = Some(sample);
         self.min_rtt.observe(sample, Instant::now());
-        if self.link_profile == QosLinkProfile::LanDirect && rtt_ms >= 20 {
+        // Distinguish real same-subnet Wi-Fi LAN jitter (20–54ms power-save/contention spikes)
+        // from high-RTT VPN/routed pseudo-LAN links (`>= 55ms`) (`#96`).
+        if self.link_profile == QosLinkProfile::LanDirect && rtt_ms >= 55 {
             self.reclassify_high_rtt_lan_to_wan(sample, "handshake_rtt");
         }
     }
@@ -20354,18 +20652,18 @@ impl VideoQosController {
         self.baseline_rtt_ms = Some(base_rtt_ms);
         self.ack_count = self.ack_count.saturating_add(1);
         if self.link_profile == QosLinkProfile::LanDirect
-            && self.ack_count >= 10
+            && self.ack_count >= 15
             && self
                 .min_rtt
                 .min_rtt_ms()
-                .is_some_and(|min_r| min_r >= 20.0)
+                .is_some_and(|min_r| min_r >= 40.0)
         {
             self.reclassify_high_rtt_lan_to_wan(base_rtt_ms, "ack_min_rtt");
         } else if self.origin_is_lan_direct && self.link_profile == QosLinkProfile::WanP2pDirect {
             let clean_low_rtt = self
                 .min_rtt
                 .min_rtt_ms()
-                .is_some_and(|min_r| min_r > 0.0 && min_r < 10.0)
+                .is_some_and(|min_r| min_r > 0.0 && min_r < 18.0)
                 && !is_live_udp_loss
                 && !ack.has_fec_recovered()
                 && !self.in_active_congestion;
@@ -31555,6 +31853,7 @@ mod tests {
         let mut failed = 0u8;
         let mut pending = None;
         let mut handoff = false;
+        let mut large_udp_frags = false;
         let mut subscribed_target = None;
         let mut accept_h264 = false;
         let mut accept_hevc = false;
@@ -31628,6 +31927,7 @@ mod tests {
             &mut auth_cid,
             &mut auth_uid,
             &mut handoff,
+            &mut large_udp_frags,
             &mut auth_name,
             &mut auth_plat,
             &mut failed,
@@ -31933,6 +32233,7 @@ mod tests {
             let mut auth_plat = String::new();
             let mut failed = 0u8;
             let mut handoff = false;
+            let mut large_udp_frags = false;
             let mut subscribed_target = None;
             let mut accept_h264 = false;
             let mut accept_hevc = false;
@@ -31986,6 +32287,7 @@ mod tests {
                 &mut auth_cid,
                 &mut auth_uid,
                 &mut handoff,
+                &mut large_udp_frags,
                 &mut auth_name,
                 &mut auth_plat,
                 &mut failed,
@@ -32275,8 +32577,8 @@ mod tests {
     #[test]
     fn lan_direct_wifi_jitter_guard_reverse_recovery_fast_snap_and_native_dims() {
         let t0 = Instant::now();
-        // (a) Low-RTT Wi-Fi handshake RTT 8-19ms stays LanDirect; routed-campus >=20ms reclassifies.
-        for rtt in [8u32, 14, 19] {
+        // (a) Real Wi-Fi LAN handshake RTT 8–54ms stays LanDirect; routed/VPN >=55ms reclassifies.
+        for rtt in [8u32, 14, 28, 38, 54] {
             let mut q = VideoQosController::new_for_link(false);
             q.set_link_profile(QosLinkProfile::LanDirect);
             assert!(q.origin_is_lan_direct);
@@ -32296,36 +32598,50 @@ mod tests {
         assert_eq!(routed_tcp.link_profile(), QosLinkProfile::LanDirect);
         let routed_bps = routed_tcp.target_h264_bitrate_bps_for_mode(false, true, true, false);
         assert!(routed_bps <= 12_000_000, "14ms TCP-demoted LanDirect must honor BBR target_bps, got {routed_bps}");
-        // 24ms routed-campus handshake RTT immediately reclassifies LanDirect -> WanP2pDirect.
+        // 60ms routed/VPN handshake RTT immediately reclassifies LanDirect -> WanP2pDirect.
         let mut campus = VideoQosController::new_for_link(false);
         campus.set_link_profile(QosLinkProfile::LanDirect);
-        campus.seed_initial_rtt_ms(24);
+        campus.seed_initial_rtt_ms(60);
         assert_eq!(campus.link_profile(), QosLinkProfile::WanP2pDirect);
 
-        // (b) Sustained >= 20ms pseudo-LAN ACKs (>= 10 ACKs) reclassify LanDirect -> WanP2pDirect.
+        // (b) 15 Wi-Fi LAN ACKs at 28ms stay LanDirect; sustained >=40ms pseudo-LAN ACKs (>=15 ACKs) reclassify.
+        let mut wifi_lan = VideoQosController::new_for_link(false);
+        wifi_lan.set_link_profile(QosLinkProfile::LanDirect);
+        wifi_lan.set_h264_mode(true);
+        wifi_lan.target_bps = 80_000_000.0;
+        for i in 1..=15u32 {
+            let sent = t0 + Duration::from_millis(u64::from(i) * 10);
+            wifi_lan.record_frame_enqueued(i, 20_000, true, sent);
+            wifi_lan.on_ack(
+                VideoFrameAck { acked_seq: i, flags: 0, render_delay_ms: 4, rx_kbps_div8: 0, jitter_ms: 2 },
+                sent + Duration::from_millis(28),
+            );
+            assert_eq!(wifi_lan.link_profile(), QosLinkProfile::LanDirect);
+        }
+
         let mut pseudo_lan = VideoQosController::new_for_link(false);
         pseudo_lan.set_link_profile(QosLinkProfile::LanDirect);
         pseudo_lan.set_h264_mode(true);
         pseudo_lan.target_bps = 80_000_000.0;
-        for i in 1..=9u32 {
+        for i in 1..=14u32 {
             let sent = t0 + Duration::from_millis(u64::from(i) * 10);
             pseudo_lan.record_frame_enqueued(i, 20_000, true, sent);
             pseudo_lan.on_ack(
                 VideoFrameAck { acked_seq: i, flags: 0, render_delay_ms: 4, rx_kbps_div8: 0, jitter_ms: 2 },
-                sent + Duration::from_millis(24),
+                sent + Duration::from_millis(45),
             );
             assert_eq!(pseudo_lan.link_profile(), QosLinkProfile::LanDirect);
         }
-        let sent10 = t0 + Duration::from_millis(100);
-        pseudo_lan.record_frame_enqueued(10, 20_000, true, sent10);
+        let sent15 = t0 + Duration::from_millis(150);
+        pseudo_lan.record_frame_enqueued(15, 20_000, true, sent15);
         pseudo_lan.on_ack(
-            VideoFrameAck { acked_seq: 10, flags: 0, render_delay_ms: 4, rx_kbps_div8: 0, jitter_ms: 2 },
-            sent10 + Duration::from_millis(24),
+            VideoFrameAck { acked_seq: 15, flags: 0, render_delay_ms: 4, rx_kbps_div8: 0, jitter_ms: 2 },
+            sent15 + Duration::from_millis(45),
         );
         assert_eq!(pseudo_lan.link_profile(), QosLinkProfile::WanP2pDirect);
         assert!(pseudo_lan.origin_is_lan_direct);
 
-        // (c) Reverse hysteresis restores LanDirect and clears auto_res_cap_px once min_rtt < 10ms for >= 3s.
+        // (c) Reverse hysteresis restores LanDirect and clears auto_res_cap_px once min_rtt < 18ms for >= 3s.
         pseudo_lan.auto_res_cap_px = 1080;
         pseudo_lan.res_failed_promotions = 2;
         pseudo_lan.res_demote_cond_since = Some(t0);
@@ -32334,21 +32650,21 @@ mod tests {
         pseudo_lan.record_frame_enqueued(16, 20_000, true, rec_start);
         pseudo_lan.on_ack(
             VideoFrameAck { acked_seq: 16, flags: 0, render_delay_ms: 4, rx_kbps_div8: 0, jitter_ms: 1 },
-            rec_start + Duration::from_millis(5),
+            rec_start + Duration::from_millis(14),
         );
         assert_eq!(pseudo_lan.link_profile(), QosLinkProfile::WanP2pDirect);
         let rec_early = rec_start + Duration::from_millis(2900);
         pseudo_lan.record_frame_enqueued(17, 20_000, true, rec_early);
         pseudo_lan.on_ack(
             VideoFrameAck { acked_seq: 17, flags: 0, render_delay_ms: 4, rx_kbps_div8: 0, jitter_ms: 1 },
-            rec_early + Duration::from_millis(5),
+            rec_early + Duration::from_millis(14),
         );
         assert_eq!(pseudo_lan.link_profile(), QosLinkProfile::WanP2pDirect);
         let rec_done = rec_start + Duration::from_millis(3100);
         pseudo_lan.record_frame_enqueued(18, 20_000, true, rec_done);
         pseudo_lan.on_ack(
             VideoFrameAck { acked_seq: 18, flags: 0, render_delay_ms: 4, rx_kbps_div8: 0, jitter_ms: 1 },
-            rec_done + Duration::from_millis(5),
+            rec_done + Duration::from_millis(14),
         );
         assert_eq!(pseudo_lan.link_profile(), QosLinkProfile::LanDirect);
         assert_eq!(pseudo_lan.auto_res_cap_px, 0);

@@ -54,6 +54,10 @@ pub const KRP_HELLO_FLAG_USER_INITIATED: u32 = 1 << 2;
 /// background stage/pending reconnect or silent upgrade probe (honors host-side post-kick cooldown).
 pub const KRP_HELLO_FLAG_AUTO_RECONNECT: u32 = 1 << 3;
 
+/// `Hello.hello_flags` bit (`1 << 4`) advertising receiver support for large UDP video frames
+/// up to `MAX_VIDEO_FRAGS_PER_FRAME` (`2800` frags, ~2.68 MiB for 4K@120fps IDRs) (`#96`).
+pub const KRP_HELLO_FLAG_LARGE_UDP_FRAGS: u32 = 1 << 4;
+
 /// Unified remote OS clipboard bundle (UTF-8 text + copied file entries + host sequence counter + copy timestamp).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClipboardBundle {
@@ -2699,6 +2703,7 @@ pub struct KrpRemoteClient {
     first_unanswered_req_ms: AtomicU64,
     last_keyframe_req_ms: AtomicU64,
     udp_video_demoted_until_ms: AtomicU64,
+    udp_drought_grace_until_ms: AtomicU64,
     tcp_video_frames_rx: AtomicU64,
     last_tcp_video_rx_ms: AtomicU64,
     last_tile_rx_ms: AtomicU64,
@@ -3824,6 +3829,7 @@ impl KrpRemoteClient {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let hello_flags = kuku_proto::KRP_HELLO_FLAG_SUPPORTS_HANDOFF
+            | KRP_HELLO_FLAG_LARGE_UDP_FRAGS
             | if clean_handoff_token.is_some() {
                 kuku_proto::KRP_HELLO_FLAG_HANDOFF_RESUME
             } else if is_current_connect_auto_reconnect() {
@@ -4548,6 +4554,7 @@ impl KrpRemoteClient {
             first_unanswered_req_ms: AtomicU64::new(0),
             last_keyframe_req_ms: AtomicU64::new(0),
             udp_video_demoted_until_ms: AtomicU64::new(0),
+            udp_drought_grace_until_ms: AtomicU64::new(0),
             tcp_video_frames_rx: AtomicU64::new(0),
             last_tcp_video_rx_ms: AtomicU64::new(0),
             last_tile_rx_ms: AtomicU64::new(0),
@@ -4661,6 +4668,10 @@ impl KrpRemoteClient {
                                         }
                                     }
                                 } else if !cli_bh.pure_tile_lite_active.load(Ordering::Relaxed)
+                                    && now_ms
+                                        >= cli_bh
+                                            .udp_drought_grace_until_ms
+                                            .load(Ordering::Relaxed)
                                     && should_demote_udp_on_post_activation_drought_with_first_req(
                                     now_ms,
                                     act_ms,
@@ -9728,6 +9739,9 @@ impl KrpRemoteClient {
         name: Option<String>,
         scale_percent: Option<u32>,
     ) -> Result<Vec<RemoteTargetSummary>, String> {
+        let now_ms = self.session_started_at.elapsed().as_millis() as u64;
+        self.udp_drought_grace_until_ms
+            .store(now_ms.saturating_add(50_000), Ordering::Relaxed);
         let resp = self
             .call_rpc(
                 KrpRpcRequest::CreateVirtualDisplay {
@@ -9738,9 +9752,13 @@ impl KrpRemoteClient {
                     name,
                     scale_percent,
                 },
-                120,
+                45,
             )
-            .await?;
+            .await;
+        let done_ms = self.session_started_at.elapsed().as_millis() as u64;
+        self.udp_drought_grace_until_ms
+            .store(done_ms.saturating_add(8_000), Ordering::Relaxed);
+        let resp = resp?;
         match resp {
             KrpRpcMessage::TargetsSnapshot { targets } => {
                 if let Ok(mut g) = self.targets.write() {

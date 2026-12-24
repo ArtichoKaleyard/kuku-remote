@@ -7672,6 +7672,46 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    fn set_gpu_direct_encode_hint(
+        &self,
+        target_id: &str,
+        d3d11_device_ptr: usize,
+        enabled: bool,
+    ) {
+        if !self.is_desktop_host() {
+            return;
+        }
+        if let Some(mon) = self.resolve_desktop_monitor(target_id) {
+            desktop_host::platform::set_gpu_direct_encode_hint(&mon.id, d3d11_device_ptr, enabled);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[allow(clippy::type_complexity)]
+    fn latest_d3d11_bgra_frame(
+        &self,
+        target_id: &str,
+    ) -> Option<(u32, u32, u32, u16, kuku_remote::win_enc::SharedD3d11BgraTexture)> {
+        if self.is_shield_paused() || !self.is_desktop_host() {
+            return None;
+        }
+        let now = now_epoch_ms();
+        self.desktop_last_poll_ms.store(now, Ordering::Relaxed);
+        let mon = self.resolve_desktop_monitor(target_id)?;
+        desktop_host::register_frame_notify(&self.frame_notify);
+        let fps = self.target_capture_fps.load(Ordering::Relaxed).clamp(8, 144);
+        let (w, h, seq, rot, gpu_tex) =
+            desktop_host::platform::latest_captured_d3d11_bgra(&mon, fps)?;
+        let prev_seq = self.last_frame_seq.swap(seq, Ordering::SeqCst);
+        if seq != prev_seq
+            && let Ok(mut vd) = self.video_dimensions.write()
+        {
+            *vd = (w, h);
+        }
+        Some((w, h, seq, rot, gpu_tex))
+    }
+
     fn latest_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
         if self.is_shield_paused() {
             return None;

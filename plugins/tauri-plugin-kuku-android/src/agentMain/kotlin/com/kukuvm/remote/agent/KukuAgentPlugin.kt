@@ -822,6 +822,13 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         }
         val stagingDir = File(activity.cacheDir, "updates").apply { mkdirs() }
         val stagedFile = File(stagingDir, apkFile.name.ifBlank { "kuku-remote-update.apk" })
+        runCatching {
+            stagingDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name != stagedFile.name && f.name.endsWith(".apk", ignoreCase = true)) {
+                    f.delete()
+                }
+            }
+        }
         if (stagedFile.absolutePath != apkFile.absolutePath) {
             apkFile.copyTo(stagedFile, overwrite = true)
         }

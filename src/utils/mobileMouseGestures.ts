@@ -305,9 +305,17 @@ export class MobileMouseGestures {
     if (tap) io.reveal(p);
   }
 
-  private beginDrag(io: MouseSurface, contact: Contact, hold: boolean) {
+  private beginDrag(
+    io: MouseSurface,
+    contact: Contact,
+    hold: boolean,
+    anchorPoint?: Point | null
+  ) {
     if (io.readOnly || io.held() || this.down) return;
-    const p = io.mode === "trackpad" ? io.cursor() : io.project(contact.start, false);
+    this.finishPulse();
+    const p =
+      anchorPoint ??
+      (io.mode === "trackpad" ? io.cursor() : io.project(contact.start, false));
     if (!p) {
       this.single = "blocked";
       return;
@@ -346,8 +354,9 @@ export class MobileMouseGestures {
         this.holdTimer = undefined;
         if (this.contacts.size === 1 && this.contacts.get(c.id) === c &&
             this.single === "tap" && this.surface) {
+          const anchor = this.doubleTapArmed ? (this.lastClick?.point ?? null) : null;
           this.doubleTapArmed = false;
-          this.beginDrag(this.surface, c, true);
+          this.beginDrag(this.surface, c, true, anchor);
         }
       }, TAP_MS);
     } else {
@@ -408,12 +417,19 @@ export class MobileMouseGestures {
       if (c.travel <= this.halfSlop && quick(c.time - this.pendingRight)) return;
       this.pendingRight = null;
     }
-    if (c.travel > this.halfSlop) this.disarm();
-    if (this.doubleTapArmed && !this.down && this.single === "tap" && c.travel > this.slop) {
-      this.doubleTapArmed = false;
-      this.disarm();
-      this.beginDrag(io, c, false);
+    if (this.doubleTapArmed && !this.down && this.single === "tap") {
+      // Keep the cursor locked on the exact Tap #1 point (e.g. a narrow 1–4px Windows resize
+      // border) instead of drifting with `buttons = 0` between `halfSlop` and `slop`.
+      if (c.travel > this.halfSlop) {
+        const anchor = this.lastClick?.point ?? null;
+        this.doubleTapArmed = false;
+        this.disarm();
+        this.beginDrag(io, c, false, anchor);
+        return;
+      }
+      return;
     }
+    if (c.travel > this.halfSlop) this.disarm();
     if (this.single === "tap" && c.travel > this.slop) {
       this.single = "move";
       this.doubleTapArmed = false;

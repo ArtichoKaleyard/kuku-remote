@@ -13,8 +13,29 @@ pub(crate) fn pack_luid(high: i32, low: u32) -> u64 {
     ((high as u32 as u64) << 32) | u64::from(low)
 }
 
-/// Enumerates all hardware DXGI adapters (skipping WARP/software adapters) and assigns a
-/// deterministic [`AdapterFingerprint::ordinal_within_model`] per `(vendor_id, device_id, subsys_id)`.
+fn is_virtual_or_software_adapter_desc(vendor_id: u32, device_id: u32, name: &str) -> bool {
+    if vendor_id == 0x1414 && device_id == 0x008c {
+        return true;
+    }
+    let low = name.to_ascii_lowercase();
+    low.contains("microsoft basic")
+        || low.contains("remote display")
+        || low.contains("virtual display")
+        || low.contains("indirect display")
+        || low.contains("parsec virtual")
+        || low.contains("iddsample")
+        || low.contains("mttvdd")
+        || low.contains("sudovda")
+        || low.contains("todesk")
+        || low.contains("sunlogin")
+        || low.contains("oray")
+        || low.contains("gameviewer")
+        || low.contains("uu remote")
+}
+
+/// Enumerates all hardware DXGI adapters (skipping WARP/software, 0-VRAM, and virtual/indirect
+/// display adapters) and assigns a deterministic [`AdapterFingerprint::ordinal_within_model`] per
+/// `(vendor_id, device_id, subsys_id)`.
 pub(crate) fn enumerate_hardware_adapters() -> Vec<WinAdapterCandidate> {
     let mut out = Vec::new();
     let mut model_counts: HashMap<(u32, u32, u32), u32> = HashMap::new();
@@ -39,6 +60,16 @@ pub(crate) fn enumerate_hardware_adapters() -> Vec<WinAdapterCandidate> {
             let adapter_name = String::from_utf16_lossy(&desc.Description[..end_pos])
                 .trim()
                 .to_owned();
+            let dedicated_vram_mb = (desc.DedicatedVideoMemory as u64) / (1024 * 1024);
+            if (dedicated_vram_mb == 0 && desc.VendorId != 0x8086)
+                || is_virtual_or_software_adapter_desc(
+                    desc.VendorId,
+                    desc.DeviceId,
+                    &adapter_name,
+                )
+            {
+                continue;
+            }
             let model_key = (desc.VendorId, desc.DeviceId, desc.SubSysId);
             let ordinal = model_counts.entry(model_key).or_insert(0);
             let ord_val = *ordinal;
@@ -46,7 +77,6 @@ pub(crate) fn enumerate_hardware_adapters() -> Vec<WinAdapterCandidate> {
 
             let luid = pack_luid(desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
             let has_display_output = ad1.EnumOutputs(0).is_ok();
-            let dedicated_vram_mb = (desc.DedicatedVideoMemory as u64) / (1024 * 1024);
 
             out.push(WinAdapterCandidate {
                 luid,
