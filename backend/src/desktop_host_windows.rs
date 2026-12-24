@@ -7159,7 +7159,7 @@ fn is_win_ccd_target_physical_connected(
         return false;
     }
     let low = adapter_device_path.to_ascii_lowercase();
-    if low.contains("root#")
+    !(low.contains("root#")
         || low.contains("swd#")
         || low.contains("mttvdd")
         || low.contains("vdd")
@@ -7169,11 +7169,7 @@ fn is_win_ccd_target_physical_connected(
         || low.contains("uuvdd")
         || low.contains("basicdisplay")
         || low.contains("rdp")
-        || low.contains("virtual")
-    {
-        return false;
-    }
-    true
+        || low.contains("virtual"))
 }
 
 fn has_connected_physical_ccd_target() -> bool {
