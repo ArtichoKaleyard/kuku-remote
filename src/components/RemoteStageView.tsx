@@ -110,6 +110,8 @@ import {
   publishStageLongPressProgress,
   publishStagePointerPosition,
   usePluginGestureBindings,
+  usePluginHudDockLayout,
+  usePluginHudPolicy,
   usePluginStageCursor,
 } from "../plugins/pluginRuntimeBus";
 
@@ -1398,6 +1400,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const gamepadPluginEnabled = usePluginEnabled("kuku.gamepad-vigem");
   const pluginStageCursor = usePluginStageCursor();
   const pluginGestureBindings = usePluginGestureBindings();
+  const pluginHudPolicy = usePluginHudPolicy();
+  const pluginHudDock = usePluginHudDockLayout();
   const pluginLpTimerRef = useRef<number | null>(null);
   const pluginLpRafRef = useRef<number | null>(null);
   const pluginLpStartRef = useRef<{ x: number; y: number; button: number; ts: number } | null>(null);
@@ -5486,12 +5490,19 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           minWidth: 0,
                         }}
                       >
-                        {/* Dedicated Back Pill (never squeezed by signal or lag icons) */}
+                        {/* Dedicated Back / Collapse Pill (respects ABI v1.4 hud.policy topBarLeftAction) */}
                         <Button variant="ghost" size="sm"
                           type="button"
                           className="kr-kuku-hud-pill kr-kuku-floating-ctl"
                           style={{ flexShrink: 0 }}
-                          onClick={onBackToDevices}
+                          onClick={() => {
+                            if (pluginHudPolicy.topBarLeftAction === "collapse") {
+                              setMobileTopHudCollapsed((v) => !v);
+                              setMobileTopHudTempExpanded(false);
+                            } else {
+                              onBackToDevices();
+                            }
+                          }}
                         >
                           <span style={{ fontSize: 13, lineHeight: 1 }}>‹</span>
                           <span
@@ -8187,6 +8198,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       isLandscape={isLandscapeStage}
                       imeShortcutBarMode={stagePrefs.mobileImeShortcutBarMode}
                       imeShortcutBarStyle={stagePrefs.mobileImeShortcutBarStyle}
+                      showImeHint={pluginHudPolicy.showImeHint}
+                      showImeShortcutBar={pluginHudPolicy.showImeShortcutBar}
                       pcKeyboardLayout={stagePrefs.mobilePcKeyboardLayout}
                       onChangeImeShortcutBar={(mode, style) => {
                         saveStageShortcutPreferences({
@@ -8234,11 +8247,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   </PanelErrorBoundary>
 
                   {/* KuKu-Remote Frosted-Glass Bar (Bottom in Portrait, Collapsible Right Rail in Landscape) */}
-                  {!mobileKeyboardOpen && (
+                  {(!mobileKeyboardOpen || pluginHudPolicy.keepSideDockOnIme) && (
                     <>
                       <div
                         {...panelNavigation}
                         data-btn-count={isDesktopTarget ? 4 : 5}
+                        data-hud-dock-edge={pluginHudDock.edge}
+                        data-hud-dock-order={pluginHudDock.order.join(",")}
+                        data-hud-dock-hidden={pluginHudDock.hiddenIds.join(",")}
                         className={`kr-kuku-bottom-bar kr-kuku-floating-ctl ${
                           toolbarAutoHidden || (isLandscapeStage && railCollapsed) ? "auto-hidden" : ""
                         }`}

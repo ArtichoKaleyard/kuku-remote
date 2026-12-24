@@ -1796,7 +1796,15 @@ mod tests {
             "supported_platforms": ["macos"],
             "category": "ops",
             "license": "AGPL-3.0-only",
-            "permissions": ["storage.local"],
+            "permissions": [
+                "storage.local",
+                "stage.viewport",
+                "input.policy:read",
+                "input.policy:write",
+                "ui.ime",
+                "input.speech",
+                "ui.hud.layout"
+            ],
             "declared_domains": [],
             "slots": [{
                 "id": "device.action",

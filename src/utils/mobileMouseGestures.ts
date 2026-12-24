@@ -81,6 +81,11 @@ export function resolveFloatingWheelStripTapDy(
 export interface MouseSurface {
   mode: "trackpad" | "touch";
   longPressAction?: MobileLongPressAction;
+  enableLeftClick?: boolean;
+  enableRightClick?: boolean;
+  enableWheel?: boolean;
+  rightLongPressMs?: number;
+  disableBuiltinLongPress?: boolean;
   readOnly: boolean;
   mainButton: number;
   shortSide: number;
@@ -286,6 +291,8 @@ export class MobileMouseGestures {
 
   private click(io: MouseSurface, position: Point, button: number, tap?: Contact) {
     if (io.readOnly || io.held()) return;
+    if (button === 1 && io.enableLeftClick === false) return;
+    if (button === 2 && io.enableRightClick === false) return;
     this.finishPulse();
     this.release();
     let p = position;
@@ -307,6 +314,8 @@ export class MobileMouseGestures {
 
   private beginDrag(io: MouseSurface, contact: Contact, hold: boolean) {
     if (io.readOnly || io.held() || this.down) return;
+    if (this.button === 1 && io.enableLeftClick === false) return;
+    if (this.button === 2 && io.enableRightClick === false) return;
     const p = io.mode === "trackpad" ? io.cursor() : io.project(contact.start, false);
     if (!p) {
       this.single = "blocked";
@@ -350,7 +359,11 @@ export class MobileMouseGestures {
           this.beginDrag(this.surface, c, true);
         }
       }, TAP_MS);
-    } else {
+    } else if (!io.disableBuiltinLongPress && io.enableRightClick !== false) {
+      const holdMs = Math.max(
+        200,
+        Math.min(3000, io.rightLongPressMs ?? LONG_PRESS_RIGHT_CLICK_MS)
+      );
       this.holdTimer = window.setTimeout(() => {
         this.holdTimer = undefined;
         if (this.contacts.size === 1 && this.contacts.get(c.id) === c &&
@@ -363,7 +376,7 @@ export class MobileMouseGestures {
             this.single = "blocked";
           }
         }
-      }, LONG_PRESS_RIGHT_CLICK_MS);
+      }, holdMs);
     }
   }
 
@@ -457,6 +470,7 @@ export class MobileMouseGestures {
   }
 
   private emitWheel(io: MouseSurface, dx: number, dy: number) {
+    if (io.enableWheel === false) return;
     const phase: WheelGesturePhase = this.wheelActive ? "changed" : "began";
     this.wheelActive = true;
     io.wheel(dx, dy, phase);
@@ -471,7 +485,7 @@ export class MobileMouseGestures {
   }
 
   private scroll(io: MouseSurface, dx: number, dy: number) {
-    if (io.readOnly || (!dx && !dy)) return;
+    if (io.readOnly || io.enableWheel === false || (!dx && !dy)) return;
     // KRP negates horizontal wheel data on the Windows host.
     if (Math.abs(dx) > Math.abs(dy)) this.emitWheel(io, wheelAmount(dx), 0);
     else this.emitWheel(io, 0, wheelAmount(dy));

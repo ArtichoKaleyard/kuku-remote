@@ -217,7 +217,16 @@ import {
   usePluginEnabled,
   type NativePluginHostSnapshotLike,
 } from "./plugins/pluginRegistry";
-import { attachNativeHostGuardLayoutBridge } from "./plugins/pluginRuntimeBus";
+import {
+  attachNativeHostGuardLayoutBridge,
+  emitImeVisibilityChanged,
+  emitPluginBusEvent,
+  emitSpeechResult,
+  emitStageCursorShapeChanged,
+  emitStageViewportChanged,
+  getPluginHudPolicy,
+  getPluginInputPolicy,
+} from "./plugins/pluginRuntimeBus";
 import {
   isKnownEmulatorHost,
   useEmulatorSupportEnabled,
@@ -230,7 +239,6 @@ import {
 import { PluginFloatingDock } from "./plugins/PluginFloatingDock";
 import { PluginSurfaceHost } from "./plugins/PluginSurfaceHost";
 import type { PluginIframeSandboxHostContext } from "./plugins/PluginIframeSandbox";
-import { emitPluginBusEvent } from "./plugins/pluginRuntimeBus";
 import type { LegacyMigrationSignals, OfficialPluginId } from "./plugins/pluginTypes";
 
 const LazyScreenWallGridView = lazy(() =>
@@ -14119,9 +14127,15 @@ export default function App() {
           if (refreshRectsNow) {
             mouseInsetsRef.current = readMouseInsets(wrapEl);
           }
+          const inputPolicy = getPluginInputPolicy(activeHost.host_id);
           const surface: MouseSurface = {
             mode: gestureTouchMode,
             longPressAction: stageShortcutPrefs.mobileLongPressAction,
+            enableLeftClick: inputPolicy.enableLeftClick,
+            enableRightClick: inputPolicy.enableRightClick,
+            enableWheel: inputPolicy.enableWheel,
+            rightLongPressMs: inputPolicy.rightLongPressMs,
+            disableBuiltinLongPress: inputPolicy.disableBuiltinLongPress,
             mainButton: rightClickModeHeldRef.current ? 2 : 1,
             shortSide: Math.min(effWrapW, effWrapH),
             readOnly: viewOnlyModeRef.current,
@@ -24206,6 +24220,169 @@ export default function App() {
         if (target === "settings") openSettings();
         else setActiveSection(target);
       },
+      getStageViewport: () => {
+        const vp = viewportRef.current;
+        const sm = stageViewportStateRef.current.scaleMode;
+        const fitMode =
+          sm === "actual_1_1"
+            ? "actual"
+            : sm === "stretch"
+              ? "stretch"
+              : sm === "custom"
+                ? "custom"
+                : "fit";
+        return { scale: vp.zoom, panX: vp.panX, panY: vp.panY, fitMode };
+      },
+      setStageViewport: async (patch) => {
+        const cur = viewportRef.current;
+        let nextZoom = cur.zoom;
+        let nextPanX = cur.panX;
+        let nextPanY = cur.panY;
+        let nextFit = patch.fitMode;
+        if (patch.reset) {
+          nextZoom = 1;
+          nextPanX = 0;
+          nextPanY = 0;
+          nextFit = patch.fitMode ?? "fit";
+        } else {
+          if (patch.scale !== undefined) nextZoom = Math.max(0.25, Math.min(8, patch.scale));
+          if (patch.panX !== undefined) nextPanX = Math.max(-4, Math.min(4, patch.panX));
+          if (patch.panY !== undefined) nextPanY = Math.max(-4, Math.min(4, patch.panY));
+        }
+        const nextVp = { zoom: nextZoom, panX: nextPanX, panY: nextPanY };
+        viewportRef.current = nextVp;
+        setViewport(nextVp);
+        if (nextFit) {
+          const scaleMode =
+            nextFit === "actual"
+              ? "actual_1_1"
+              : nextFit === "stretch"
+                ? "stretch"
+                : nextFit === "custom"
+                  ? "custom"
+                  : "adaptive";
+          const nextStageVp: StageViewportState = {
+            ...stageViewportStateRef.current,
+            scaleMode,
+            ...(patch.reset ? { panOffset: { x: 0, y: 0 } } : {}),
+          };
+          stageViewportStateRef.current = nextStageVp;
+          setStageViewportState(nextStageVp);
+        }
+        const resolvedFit =
+          nextFit ??
+          (stageViewportStateRef.current.scaleMode === "actual_1_1"
+            ? "actual"
+            : stageViewportStateRef.current.scaleMode === "stretch"
+              ? "stretch"
+              : stageViewportStateRef.current.scaleMode === "custom"
+                ? "custom"
+                : "fit");
+        const out = { scale: nextZoom, panX: nextPanX, panY: nextPanY, fitMode: resolvedFit } as const;
+        emitStageViewportChanged(out);
+        return out;
+      },
+      getImeState: () => ({
+        visible: softKeyboardVisible,
+        heightPx: keyboardInsetPx,
+        decoupled: getPluginHudPolicy().decoupleSystemIme,
+      }),
+      setImeVisible: async (visible) => {
+        const bridge = typeof window !== "undefined" ? window.__KUKU_ANDROID_UI__ : undefined;
+        if (bridge) {
+          const ok = visible
+            ? Boolean(bridge.showSoftKeyboard?.())
+            : Boolean(bridge.hideSoftKeyboard?.());
+          emitImeVisibilityChanged({
+            visible,
+            heightPx: visible ? keyboardInsetPx : 0,
+            decoupled: getPluginHudPolicy().decoupleSystemIme,
+          });
+          return { ok, visible };
+        }
+        return { ok: false, visible: softKeyboardVisible };
+      },
+      startSpeechRecognition: async (reqPluginId, opts) => {
+        const bridge = typeof window !== "undefined" ? window.__KUKU_ANDROID_UI__ : undefined;
+        if (bridge?.startSpeechRecognition) {
+          const started = Boolean(
+            bridge.startSpeechRecognition(opts.locale ?? "", Boolean(opts.partialResults))
+          );
+          return {
+            started,
+            supported: Boolean(bridge.isSpeechRecognitionAvailable?.()),
+            ...(started ? {} : { reason: "unavailable_or_permission_denied" }),
+          };
+        }
+        const winAny = typeof window !== "undefined"
+          ? (window as unknown as {
+              SpeechRecognition?: new () => {
+                lang: string;
+                interimResults: boolean;
+                onresult: ((ev: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+                onerror: ((ev: { error?: string }) => void) | null;
+                start: () => void;
+                stop: () => void;
+              };
+              webkitSpeechRecognition?: new () => {
+                lang: string;
+                interimResults: boolean;
+                onresult: ((ev: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+                onerror: ((ev: { error?: string }) => void) | null;
+                start: () => void;
+                stop: () => void;
+              };
+            })
+          : undefined;
+        const Ctor = winAny?.SpeechRecognition ?? winAny?.webkitSpeechRecognition;
+        if (!Ctor) {
+          return { started: false, supported: false, reason: "unsupported" };
+        }
+        try {
+          const rec = new Ctor();
+          rec.lang = opts.locale ?? language;
+          rec.interimResults = Boolean(opts.partialResults);
+          rec.onresult = (ev) => {
+            const last = ev.results[ev.results.length - 1];
+            const txt = last?.[0]?.transcript ?? "";
+            if (txt) {
+              emitSpeechResult({
+                text: txt,
+                isFinal: Boolean(last.isFinal),
+                locale: rec.lang,
+                targetPluginId: reqPluginId,
+              });
+            }
+          };
+          rec.onerror = (ev) => {
+            emitSpeechResult({
+              text: "",
+              isFinal: true,
+              error: ev.error ?? "error",
+              targetPluginId: reqPluginId,
+            });
+          };
+          (window as unknown as { __kukuActiveSpeechRec?: { stop: () => void } }).__kukuActiveSpeechRec?.stop?.();
+          (window as unknown as { __kukuActiveSpeechRec?: { stop: () => void } }).__kukuActiveSpeechRec = rec;
+          rec.start();
+          return { started: true, supported: true };
+        } catch (err) {
+          return { started: false, supported: true, reason: String(err) };
+        }
+      },
+      stopSpeechRecognition: async () => {
+        const bridge = typeof window !== "undefined" ? window.__KUKU_ANDROID_UI__ : undefined;
+        bridge?.stopSpeechRecognition?.();
+        const wAny = typeof window !== "undefined"
+          ? (window as unknown as { __kukuActiveSpeechRec?: { stop: () => void } })
+          : undefined;
+        try {
+          wAny?.__kukuActiveSpeechRec?.stop?.();
+        } catch {
+          // ignore
+        }
+        return { stopped: true };
+      },
       captureStageSnapshot: async (opts) => {
         const src = canvasRef.current;
         if (!src || src.width === 0 || src.height === 0) {
@@ -24282,6 +24459,49 @@ export default function App() {
       },
     });
   }, [activeHost?.host_id, activeHost?.connected, activeTarget?.id]);
+
+  useEffect(() => {
+    emitStageCursorShapeChanged(remoteCursorCss);
+  }, [remoteCursorCss]);
+
+  useEffect(() => {
+    emitImeVisibilityChanged({
+      visible: softKeyboardVisible,
+      heightPx: keyboardInsetPx,
+      decoupled: getPluginHudPolicy().decoupleSystemIme,
+    });
+  }, [softKeyboardVisible, keyboardInsetPx]);
+
+  useEffect(() => {
+    const sm = stageViewportState.scaleMode;
+    emitStageViewportChanged({
+      scale: viewport.zoom,
+      panX: viewport.panX,
+      panY: viewport.panY,
+      fitMode:
+        sm === "actual_1_1"
+          ? "actual"
+          : sm === "stretch"
+            ? "stretch"
+            : sm === "custom"
+              ? "custom"
+              : "fit",
+    });
+  }, [viewport.zoom, viewport.panX, viewport.panY, stageViewportState.scaleMode]);
+
+  useEffect(() => {
+    const onNativeSpeech = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ text?: string; isFinal?: boolean; error?: string | null }>).detail;
+      if (!detail) return;
+      emitSpeechResult({
+        text: typeof detail.text === "string" ? detail.text : "",
+        isFinal: Boolean(detail.isFinal),
+        ...(detail.error ? { error: String(detail.error) } : {}),
+      });
+    };
+    window.addEventListener("kuku-speech-result", onNativeSpeech);
+    return () => window.removeEventListener("kuku-speech-result", onNativeSpeech);
+  }, []);
 
   const renderPluginCenterView = () => (
     <PluginSlotErrorBoundary pluginId="core.plugins">

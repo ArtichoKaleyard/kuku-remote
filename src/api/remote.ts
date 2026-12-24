@@ -159,6 +159,11 @@ export interface AndroidUiJsBridge {
   performHaptic?(kind?: string): void;
   setGestureExclusionRect?(leftDp: number, topDp: number, widthDp: number, heightDp: number): void;
   clearGestureExclusionRect?(): void;
+  showSoftKeyboard?(): boolean;
+  hideSoftKeyboard?(): boolean;
+  isSpeechRecognitionAvailable?(): boolean;
+  startSpeechRecognition?(locale: string, partialResults: boolean): boolean;
+  stopSpeechRecognition?(): void;
 }
 
 declare global {

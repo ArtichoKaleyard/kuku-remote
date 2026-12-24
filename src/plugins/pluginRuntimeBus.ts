@@ -158,6 +158,57 @@ export interface RuntimeBinaryStream {
   openedAtMs: number;
 }
 
+export type RuntimeViewportFitMode = "fit" | "actual" | "stretch" | "custom";
+
+export interface RuntimeViewportState {
+  scale: number;
+  panX: number;
+  panY: number;
+  fitMode: RuntimeViewportFitMode;
+}
+
+export interface RuntimeInputPolicy {
+  enableLeftClick: boolean;
+  enableRightClick: boolean;
+  enableWheel: boolean;
+  rightLongPressMs: number;
+  disableBuiltinLongPress: boolean;
+  persistScope: "global" | "host";
+}
+
+export interface RuntimeImeState {
+  visible: boolean;
+  heightPx: number;
+  decoupled: boolean;
+}
+
+export type RuntimeCursorShapeKind =
+  | "default"
+  | "ibeam"
+  | "pointer"
+  | "resize"
+  | "crosshair"
+  | "move"
+  | "wait"
+  | "not_allowed"
+  | "hidden";
+
+export interface RuntimeHudPolicy {
+  showImeHint: boolean;
+  showImeShortcutBar: boolean;
+  decoupleSystemIme: boolean;
+  keepSideDockOnIme: boolean;
+  topBarLeftAction: "collapse" | "disconnect";
+}
+
+export type RuntimeHudDockEdge = "left" | "right" | "top" | "bottom";
+
+export interface RuntimeHudDockLayout {
+  edge: RuntimeHudDockEdge;
+  order: string[];
+  hiddenIds: string[];
+}
+
 export interface RuntimePluginSurface {
   pluginId: string;
   title: string;
@@ -174,6 +225,32 @@ export interface PluginBusEvent {
 
 const NETWORK_POLICY_KEY = "kuku_plugin_network_policy_v1";
 const MEDIA_QOS_KEY = "kuku_plugin_media_qos_v1";
+const INPUT_POLICY_KEY = "kuku_plugin_input_policy_v1";
+const HUD_POLICY_KEY = "kuku_plugin_hud_policy_v1";
+const HUD_DOCK_KEY = "kuku_plugin_hud_dock_v1";
+
+const DEFAULT_INPUT_POLICY: RuntimeInputPolicy = {
+  enableLeftClick: true,
+  enableRightClick: true,
+  enableWheel: true,
+  rightLongPressMs: 380,
+  disableBuiltinLongPress: false,
+  persistScope: "global",
+};
+
+const DEFAULT_HUD_POLICY: RuntimeHudPolicy = {
+  showImeHint: true,
+  showImeShortcutBar: true,
+  decoupleSystemIme: false,
+  keepSideDockOnIme: false,
+  topBarLeftAction: "disconnect",
+};
+
+const DEFAULT_HUD_DOCK_LAYOUT: RuntimeHudDockLayout = {
+  edge: "right",
+  order: [],
+  hiddenIds: [],
+};
 const MAX_STREAMS_PER_PLUGIN = 8;
 const MAX_STREAM_WRITE_BYTES = 1024 * 1024;
 const MAX_NOTIF_PER_WINDOW = 3;
@@ -1363,6 +1440,311 @@ export function closePluginBinaryStream(pluginId: string, streamId: string): voi
 }
 
 // ---------- Lifecycle Cleanup ----------
+
+const SAFE_DOCK_ID_RE = /^[a-zA-Z0-9._-]{1,48}$/;
+
+function sanitizeDockIdList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const clean = item.trim();
+    if (!SAFE_DOCK_ID_RE.test(clean) || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= 40) break;
+  }
+  return out;
+}
+
+function sanitizeInputPolicy(
+  base: RuntimeInputPolicy,
+  patch: Partial<RuntimeInputPolicy>
+): RuntimeInputPolicy {
+  return {
+    enableLeftClick:
+      typeof patch.enableLeftClick === "boolean" ? patch.enableLeftClick : base.enableLeftClick,
+    enableRightClick:
+      typeof patch.enableRightClick === "boolean" ? patch.enableRightClick : base.enableRightClick,
+    enableWheel:
+      typeof patch.enableWheel === "boolean" ? patch.enableWheel : base.enableWheel,
+    rightLongPressMs:
+      typeof patch.rightLongPressMs === "number" && Number.isFinite(patch.rightLongPressMs)
+        ? Math.round(clamp(patch.rightLongPressMs, 200, 3000))
+        : base.rightLongPressMs,
+    disableBuiltinLongPress:
+      typeof patch.disableBuiltinLongPress === "boolean"
+        ? patch.disableBuiltinLongPress
+        : base.disableBuiltinLongPress,
+    persistScope:
+      patch.persistScope === "host" || patch.persistScope === "global"
+        ? patch.persistScope
+        : base.persistScope,
+  };
+}
+
+function sanitizeHudPolicy(
+  base: RuntimeHudPolicy,
+  patch: Partial<RuntimeHudPolicy>
+): RuntimeHudPolicy {
+  return {
+    showImeHint: typeof patch.showImeHint === "boolean" ? patch.showImeHint : base.showImeHint,
+    showImeShortcutBar:
+      typeof patch.showImeShortcutBar === "boolean"
+        ? patch.showImeShortcutBar
+        : base.showImeShortcutBar,
+    decoupleSystemIme:
+      typeof patch.decoupleSystemIme === "boolean"
+        ? patch.decoupleSystemIme
+        : base.decoupleSystemIme,
+    keepSideDockOnIme:
+      typeof patch.keepSideDockOnIme === "boolean"
+        ? patch.keepSideDockOnIme
+        : base.keepSideDockOnIme,
+    topBarLeftAction:
+      patch.topBarLeftAction === "collapse" || patch.topBarLeftAction === "disconnect"
+        ? patch.topBarLeftAction
+        : base.topBarLeftAction,
+  };
+}
+
+function sanitizeHudDockLayout(
+  base: RuntimeHudDockLayout,
+  patch: Partial<RuntimeHudDockLayout>
+): RuntimeHudDockLayout {
+  return {
+    edge:
+      patch.edge === "left" ||
+      patch.edge === "right" ||
+      patch.edge === "top" ||
+      patch.edge === "bottom"
+        ? patch.edge
+        : base.edge,
+    order: patch.order !== undefined ? sanitizeDockIdList(patch.order) : [...base.order],
+    hiddenIds:
+      patch.hiddenIds !== undefined ? sanitizeDockIdList(patch.hiddenIds) : [...base.hiddenIds],
+  };
+}
+
+let globalInputPolicy: RuntimeInputPolicy = sanitizeInputPolicy(
+  DEFAULT_INPUT_POLICY,
+  loadJsonStorage(INPUT_POLICY_KEY, DEFAULT_INPUT_POLICY)
+);
+const hostInputPolicies = new Map<string, RuntimeInputPolicy>();
+
+let hudPolicy: RuntimeHudPolicy = sanitizeHudPolicy(
+  DEFAULT_HUD_POLICY,
+  loadJsonStorage(HUD_POLICY_KEY, DEFAULT_HUD_POLICY)
+);
+
+let hudDockLayout: RuntimeHudDockLayout = sanitizeHudDockLayout(
+  DEFAULT_HUD_DOCK_LAYOUT,
+  loadJsonStorage(HUD_DOCK_KEY, DEFAULT_HUD_DOCK_LAYOUT)
+);
+
+let lastEmittedCursorShape: RuntimeCursorShapeKind | null = null;
+let lastEmittedImeKey = "";
+let lastEmittedViewportKey = "";
+let lastEmittedViewportAtMs = 0;
+
+export function getPluginInputPolicy(hostId?: string | null): RuntimeInputPolicy {
+  const hid = hostId?.trim();
+  if (hid) {
+    let cached = hostInputPolicies.get(hid);
+    if (!cached) {
+      const stored = loadJsonStorage<Partial<RuntimeInputPolicy>>(
+        `${INPUT_POLICY_KEY}:${hid}`,
+        {}
+      );
+      if (Object.keys(stored).length > 0) {
+        cached = sanitizeInputPolicy(globalInputPolicy, stored);
+        hostInputPolicies.set(hid, cached);
+        return { ...cached };
+      }
+    } else {
+      return { ...cached };
+    }
+  }
+  return { ...globalInputPolicy };
+}
+
+export function setPluginInputPolicy(
+  patch: Partial<RuntimeInputPolicy>,
+  hostId?: string | null
+): RuntimeInputPolicy {
+  const scope = patch.persistScope ?? globalInputPolicy.persistScope;
+  const hid = hostId?.trim();
+  if (scope === "host" && hid) {
+    const base = getPluginInputPolicy(hid);
+    const next = sanitizeInputPolicy(base, { ...patch, persistScope: "host" });
+    hostInputPolicies.set(hid, next);
+    saveJsonStorage(`${INPUT_POLICY_KEY}:${hid}`, next);
+    rebuildCachesAndNotify();
+    return { ...next };
+  }
+  globalInputPolicy = sanitizeInputPolicy(globalInputPolicy, { ...patch, persistScope: "global" });
+  saveJsonStorage(INPUT_POLICY_KEY, globalInputPolicy);
+  rebuildCachesAndNotify();
+  return { ...globalInputPolicy };
+}
+
+export function resetPluginInputPolicy(hostId?: string | null): RuntimeInputPolicy {
+  const hid = hostId?.trim();
+  if (hid) {
+    hostInputPolicies.delete(hid);
+    removeLocalStorageKey(`${INPUT_POLICY_KEY}:${hid}`);
+  } else {
+    globalInputPolicy = { ...DEFAULT_INPUT_POLICY };
+    hostInputPolicies.clear();
+    removeLocalStorageKey(INPUT_POLICY_KEY);
+  }
+  rebuildCachesAndNotify();
+  return getPluginInputPolicy(hostId);
+}
+
+export function usePluginInputPolicy(hostId?: string | null): RuntimeInputPolicy {
+  const hid = hostId?.trim() || "";
+  return useSyncExternalStore(
+    subscribeState,
+    () => (hid && hostInputPolicies.get(hid)) || globalInputPolicy,
+    () => DEFAULT_INPUT_POLICY
+  );
+}
+
+export function getPluginHudPolicy(): RuntimeHudPolicy {
+  return { ...hudPolicy };
+}
+
+export function setPluginHudPolicy(patch: Partial<RuntimeHudPolicy>): RuntimeHudPolicy {
+  hudPolicy = sanitizeHudPolicy(hudPolicy, patch);
+  saveJsonStorage(HUD_POLICY_KEY, hudPolicy);
+  rebuildCachesAndNotify();
+  return { ...hudPolicy };
+}
+
+export function resetPluginHudPolicy(): RuntimeHudPolicy {
+  hudPolicy = { ...DEFAULT_HUD_POLICY };
+  removeLocalStorageKey(HUD_POLICY_KEY);
+  rebuildCachesAndNotify();
+  return { ...hudPolicy };
+}
+
+export function usePluginHudPolicy(): RuntimeHudPolicy {
+  return useSyncExternalStore(
+    subscribeState,
+    () => hudPolicy,
+    () => DEFAULT_HUD_POLICY
+  );
+}
+
+export function getPluginHudDockLayout(): RuntimeHudDockLayout {
+  return {
+    edge: hudDockLayout.edge,
+    order: [...hudDockLayout.order],
+    hiddenIds: [...hudDockLayout.hiddenIds],
+  };
+}
+
+export function setPluginHudDockLayout(
+  patch: Partial<RuntimeHudDockLayout>
+): RuntimeHudDockLayout {
+  hudDockLayout = sanitizeHudDockLayout(hudDockLayout, patch);
+  saveJsonStorage(HUD_DOCK_KEY, hudDockLayout);
+  rebuildCachesAndNotify();
+  return getPluginHudDockLayout();
+}
+
+export function resetPluginHudDockLayout(): RuntimeHudDockLayout {
+  hudDockLayout = { edge: "right", order: [], hiddenIds: [] };
+  removeLocalStorageKey(HUD_DOCK_KEY);
+  rebuildCachesAndNotify();
+  return getPluginHudDockLayout();
+}
+
+export function usePluginHudDockLayout(): RuntimeHudDockLayout {
+  return useSyncExternalStore(
+    subscribeState,
+    () => hudDockLayout,
+    () => DEFAULT_HUD_DOCK_LAYOUT
+  );
+}
+
+export function normalizeCursorCssToShape(css: string): RuntimeCursorShapeKind {
+  const c = (css || "").trim().toLowerCase();
+  if (!c || c === "default" || c === "auto") return "default";
+  if (c === "none") return "hidden";
+  if (c === "text" || c === "vertical-text") return "ibeam";
+  if (c === "pointer") return "pointer";
+  if (c.includes("resize")) return "resize";
+  if (c === "crosshair") return "crosshair";
+  if (c === "move" || c === "grab" || c === "grabbing" || c === "all-scroll") return "move";
+  if (c === "wait" || c === "progress") return "wait";
+  if (c === "not-allowed" || c === "no-drop") return "not_allowed";
+  return "default";
+}
+
+export function emitStageCursorShapeChanged(css: string): RuntimeCursorShapeKind {
+  const shape = normalizeCursorCssToShape(css);
+  if (shape === lastEmittedCursorShape) return shape;
+  lastEmittedCursorShape = shape;
+  emitPluginBusEvent({
+    name: "stage.cursorShapeChanged",
+    params: { shape, css },
+  });
+  return shape;
+}
+
+export function emitStageViewportChanged(state: RuntimeViewportState): void {
+  const key = `${state.scale.toFixed(3)}:${state.panX.toFixed(3)}:${state.panY.toFixed(3)}:${state.fitMode}`;
+  if (key === lastEmittedViewportKey) return;
+  const now = Date.now();
+  if (now - lastEmittedViewportAtMs < 50) return;
+  lastEmittedViewportKey = key;
+  lastEmittedViewportAtMs = now;
+  emitPluginBusEvent({
+    name: "stage.viewportChanged",
+    params: {
+      scale: Number(state.scale.toFixed(4)),
+      panX: Number(state.panX.toFixed(4)),
+      panY: Number(state.panY.toFixed(4)),
+      fitMode: state.fitMode,
+    },
+  });
+}
+
+export function emitImeVisibilityChanged(state: RuntimeImeState): void {
+  const key = `${state.visible ? 1 : 0}:${Math.round(state.heightPx)}:${state.decoupled ? 1 : 0}`;
+  if (key === lastEmittedImeKey) return;
+  lastEmittedImeKey = key;
+  emitPluginBusEvent({
+    name: "ime.visibilityChanged",
+    params: {
+      visible: state.visible,
+      heightPx: Math.round(state.heightPx),
+      decoupled: state.decoupled,
+    },
+  });
+}
+
+export function emitSpeechResult(payload: {
+  text: string;
+  isFinal: boolean;
+  locale?: string;
+  error?: string;
+  targetPluginId?: string;
+}): void {
+  emitPluginBusEvent({
+    name: "speech.result",
+    targetPluginId: payload.targetPluginId,
+    params: {
+      text: payload.text,
+      isFinal: payload.isFinal,
+      ...(payload.locale ? { locale: payload.locale } : {}),
+      ...(payload.error ? { error: payload.error } : {}),
+    },
+  });
+}
 
 export function revokePluginRuntimeResources(pluginId: string): void {
   let changed = false;

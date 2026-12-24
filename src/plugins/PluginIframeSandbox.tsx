@@ -13,6 +13,9 @@ import {
   getPluginMediaQosPolicy,
   getPluginNetworkPolicy,
   getPluginHostGuardStyle,
+  getPluginHudDockLayout,
+  getPluginHudPolicy,
+  getPluginInputPolicy,
   listPluginGestures,
   listPluginThemes,
   markPluginInputInjected,
@@ -21,9 +24,13 @@ import {
   registerPluginGesture,
   registerPluginTheme,
   resetPluginHostGuardStyle,
+  resetPluginHudDockLayout,
   resetPluginStageCursor,
   resetPluginTheme,
   setPluginHostGuardStyle,
+  setPluginHudDockLayout,
+  setPluginHudPolicy,
+  setPluginInputPolicy,
   setPluginMediaQosPolicy,
   setPluginNetworkPolicy,
   setPluginSlotState,
@@ -36,6 +43,12 @@ import {
   writePluginBinaryStream,
   type RuntimeGestureAction,
   type RuntimeGestureTrigger,
+  type RuntimeHudDockLayout,
+  type RuntimeHudPolicy,
+  type RuntimeImeState,
+  type RuntimeInputPolicy,
+  type RuntimeViewportFitMode,
+  type RuntimeViewportState,
 } from "./pluginRuntimeBus";
 import {
   resolvePluginLocalizedMultilineText,
@@ -50,7 +63,7 @@ const OFFICIAL_PLUGIN_DOCS = officialPluginDocsRaw as Record<
   { i18n?: PluginI18nMeta; guide?: PluginGuideData; changelog?: PluginChangelogEntryData[] }
 >;
 
-export const HOST_PLUGIN_ABI_VERSION = "1.3.0";
+export const HOST_PLUGIN_ABI_VERSION = "1.4.0";
 
 export interface PluginIframeSandboxHostContext {
   appVersion?: string;
@@ -82,6 +95,21 @@ export interface PluginIframeSandboxHostContext {
   }>;
   injectStageInput?: (action: Record<string, unknown>) => Promise<void>;
   onEmergencyStopInput?: () => void;
+  getStageViewport?: () => RuntimeViewportState;
+  setStageViewport?: (patch: {
+    scale?: number;
+    panX?: number;
+    panY?: number;
+    fitMode?: RuntimeViewportFitMode;
+    reset?: boolean;
+  }) => Promise<RuntimeViewportState>;
+  getImeState?: () => RuntimeImeState;
+  setImeVisible?: (visible: boolean) => Promise<{ ok: boolean; visible: boolean }>;
+  startSpeechRecognition?: (
+    pluginId: string,
+    opts: { locale?: string; partialResults?: boolean }
+  ) => Promise<{ started: boolean; supported: boolean; reason?: string }>;
+  stopSpeechRecognition?: (pluginId: string) => Promise<{ stopped: boolean }>;
   onToast?: (msg: string) => void;
   onOpenSlot?: (target: "devices" | "settings" | "transfer" | "terminal") => void;
   onSendBinaryExt?: (
@@ -205,6 +233,20 @@ const ABI_CAPABILITIES: readonly string[] = [
   "session.emergencyStop",
   "stage.setCursor",
   "stage.resetCursor",
+  "stage.getViewport",
+  "stage.setViewport",
+  "input.getPolicy",
+  "input.setPolicy",
+  "ime.show",
+  "ime.hide",
+  "ime.getState",
+  "speech.startRecognition",
+  "speech.stopRecognition",
+  "hud.getPolicy",
+  "hud.setPolicy",
+  "hud.dock.getLayout",
+  "hud.dock.setLayout",
+  "hud.dock.reset",
   "gesture.register",
   "gesture.unregister",
   "gesture.list",
@@ -849,6 +891,176 @@ function PluginIframeSandboxInner({
         if (method === "stage.resetCursor") {
           resetPluginStageCursor(pluginId);
           reply(msg.id, { result: { ok: true } });
+          return;
+        }
+
+        if (method === "stage.getViewport") {
+          if (!permSet.has("stage.viewport") && !permSet.has("session.lifecycle:read")) {
+            reply(msg.id, { error: { code: -32001, message: "missing stage.viewport permission" } });
+            return;
+          }
+          const vp = ctx?.getStageViewport?.() ?? { scale: 1, panX: 0, panY: 0, fitMode: "fit" as const };
+          reply(msg.id, { result: vp });
+          return;
+        }
+
+        if (method === "stage.setViewport") {
+          if (!permSet.has("stage.viewport")) {
+            reply(msg.id, { error: { code: -32001, message: "missing stage.viewport permission" } });
+            return;
+          }
+          if (!ctx?.setStageViewport) {
+            reply(msg.id, { error: { code: -32004, message: "stage viewport bridge unavailable" } });
+            return;
+          }
+          const fitRaw = params.fitMode;
+          const fitMode: RuntimeViewportFitMode | undefined =
+            fitRaw === "fit" || fitRaw === "actual" || fitRaw === "stretch" || fitRaw === "custom"
+              ? fitRaw
+              : undefined;
+          const clampNum = (v: unknown, lo: number, hi: number): number | undefined =>
+            typeof v === "number" && Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : undefined;
+          void ctx
+            .setStageViewport({
+              scale: clampNum(params.scale, 0.25, 8),
+              panX: clampNum(params.panX, -4, 4),
+              panY: clampNum(params.panY, -4, 4),
+              fitMode,
+              reset: Boolean(params.reset),
+            })
+            .then((next) => reply(msg.id, { result: next }))
+            .catch((err: unknown) => reply(msg.id, { error: { code: -32005, message: String(err) } }));
+          return;
+        }
+
+        if (method === "input.getPolicy") {
+          if (!permSet.has("input.policy:read") && !permSet.has("input.policy:write")) {
+            reply(msg.id, { error: { code: -32001, message: "missing input.policy:read permission" } });
+            return;
+          }
+          reply(msg.id, { result: getPluginInputPolicy(ctx?.activeHostId) });
+          return;
+        }
+
+        if (method === "input.setPolicy") {
+          if (!permSet.has("input.policy:write")) {
+            reply(msg.id, { error: { code: -32001, message: "missing input.policy:write permission" } });
+            return;
+          }
+          reply(msg.id, {
+            result: setPluginInputPolicy(params as Partial<RuntimeInputPolicy>, ctx?.activeHostId),
+          });
+          return;
+        }
+
+        if (method === "ime.getState") {
+          if (!permSet.has("ui.ime")) {
+            reply(msg.id, { error: { code: -32001, message: "missing ui.ime permission" } });
+            return;
+          }
+          const st = ctx?.getImeState?.() ?? {
+            visible: false,
+            heightPx: 0,
+            decoupled: getPluginHudPolicy().decoupleSystemIme,
+          };
+          reply(msg.id, { result: st });
+          return;
+        }
+
+        if (method === "ime.show" || method === "ime.hide") {
+          if (!permSet.has("ui.ime")) {
+            reply(msg.id, { error: { code: -32001, message: "missing ui.ime permission" } });
+            return;
+          }
+          const visible = method === "ime.show";
+          if (!ctx?.setImeVisible) {
+            reply(msg.id, { result: { ok: false, visible: false } });
+            return;
+          }
+          void ctx
+            .setImeVisible(visible)
+            .then((res) => reply(msg.id, { result: res }))
+            .catch((err: unknown) => reply(msg.id, { error: { code: -32005, message: String(err) } }));
+          return;
+        }
+
+        if (method === "speech.startRecognition") {
+          if (!permSet.has("input.speech")) {
+            reply(msg.id, { error: { code: -32001, message: "missing input.speech permission" } });
+            return;
+          }
+          if (!ctx?.startSpeechRecognition) {
+            reply(msg.id, { result: { started: false, supported: false, reason: "unsupported" } });
+            return;
+          }
+          void ctx
+            .startSpeechRecognition(pluginId, {
+              locale: typeof params.locale === "string" ? params.locale.slice(0, 16) : undefined,
+              partialResults: Boolean(params.partialResults),
+            })
+            .then((res) => reply(msg.id, { result: res }))
+            .catch((err: unknown) => reply(msg.id, { error: { code: -32005, message: String(err) } }));
+          return;
+        }
+
+        if (method === "speech.stopRecognition") {
+          if (!permSet.has("input.speech")) {
+            reply(msg.id, { error: { code: -32001, message: "missing input.speech permission" } });
+            return;
+          }
+          if (!ctx?.stopSpeechRecognition) {
+            reply(msg.id, { result: { stopped: true } });
+            return;
+          }
+          void ctx
+            .stopSpeechRecognition(pluginId)
+            .then((res) => reply(msg.id, { result: res }))
+            .catch((err: unknown) => reply(msg.id, { error: { code: -32005, message: String(err) } }));
+          return;
+        }
+
+        if (method === "hud.getPolicy") {
+          if (!permSet.has("ui.hud.layout")) {
+            reply(msg.id, { error: { code: -32001, message: "missing ui.hud.layout permission" } });
+            return;
+          }
+          reply(msg.id, { result: getPluginHudPolicy() });
+          return;
+        }
+
+        if (method === "hud.setPolicy") {
+          if (!permSet.has("ui.hud.layout")) {
+            reply(msg.id, { error: { code: -32001, message: "missing ui.hud.layout permission" } });
+            return;
+          }
+          reply(msg.id, { result: setPluginHudPolicy(params as Partial<RuntimeHudPolicy>) });
+          return;
+        }
+
+        if (method === "hud.dock.getLayout") {
+          if (!permSet.has("ui.hud.layout")) {
+            reply(msg.id, { error: { code: -32001, message: "missing ui.hud.layout permission" } });
+            return;
+          }
+          reply(msg.id, { result: getPluginHudDockLayout() });
+          return;
+        }
+
+        if (method === "hud.dock.setLayout") {
+          if (!permSet.has("ui.hud.layout")) {
+            reply(msg.id, { error: { code: -32001, message: "missing ui.hud.layout permission" } });
+            return;
+          }
+          reply(msg.id, { result: setPluginHudDockLayout(params as Partial<RuntimeHudDockLayout>) });
+          return;
+        }
+
+        if (method === "hud.dock.reset") {
+          if (!permSet.has("ui.hud.layout")) {
+            reply(msg.id, { error: { code: -32001, message: "missing ui.hud.layout permission" } });
+            return;
+          }
+          reply(msg.id, { result: resetPluginHudDockLayout() });
           return;
         }
 

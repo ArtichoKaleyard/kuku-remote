@@ -23,12 +23,16 @@ import {
   dispatchPluginSlotAction,
   getActivePluginThemeKey,
   getPluginHostGuardStyle,
+  getPluginHudDockLayout,
+  getPluginHudPolicy,
+  getPluginInputPolicy,
   getPluginMediaQosPolicy,
   getPluginNetworkPolicy,
   getPluginSlotState,
   isSafeCssValue,
   isWithinMoveTolerance,
   listPluginGestures,
+  normalizeCursorCssToShape,
   openPluginBinaryStream,
   openPluginFloatingPanel,
   publishStageLongPressProgress,
@@ -36,11 +40,17 @@ import {
   registerPluginGesture,
   registerPluginTheme,
   resetPluginHostGuardStyle,
+  resetPluginHudDockLayout,
+  resetPluginHudPolicy,
+  resetPluginInputPolicy,
   revokePluginRuntimeResources,
   sanitizeHostGuardStyle,
   sanitizeSvgDataUri,
   sanitizeThemeTokens,
   setPluginHostGuardStyle,
+  setPluginHudDockLayout,
+  setPluginHudPolicy,
+  setPluginInputPolicy,
   setPluginMediaQosPolicy,
   setPluginNetworkPolicy,
   setPluginSlotState,
@@ -294,5 +304,52 @@ describe("pluginRuntimeBus (ABI v1.2)", () => {
     revokePluginRuntimeResources(pid);
     assert.equal(getPluginSlotState(pid, "stage.toolbar"), null);
     offEv();
+  });
+
+  it("sanitizes and persists ABI v1.4 input.policy, hud.policy, hud.dock, and cursor shapes", () => {
+    const ip = setPluginInputPolicy({
+      enableLeftClick: false,
+      enableRightClick: false,
+      enableWheel: true,
+      rightLongPressMs: 99999,
+      disableBuiltinLongPress: true,
+      persistScope: "host",
+    }, "host-a");
+    assert.equal(ip.rightLongPressMs, 3000);
+    assert.equal(getPluginInputPolicy("host-a").enableLeftClick, false);
+    assert.equal(getPluginInputPolicy("host-a").enableWheel, true);
+    assert.equal(getPluginInputPolicy("host-b").enableLeftClick, true);
+    resetPluginInputPolicy("host-a");
+    assert.equal(getPluginInputPolicy("host-a").enableLeftClick, true);
+
+    const hp = setPluginHudPolicy({
+      showImeHint: false,
+      showImeShortcutBar: false,
+      decoupleSystemIme: true,
+      keepSideDockOnIme: true,
+      topBarLeftAction: "collapse",
+    });
+    assert.equal(hp.showImeHint, false);
+    assert.equal(hp.topBarLeftAction, "collapse");
+    assert.equal(getPluginHudPolicy().keepSideDockOnIme, true);
+    resetPluginHudPolicy();
+    assert.equal(getPluginHudPolicy().topBarLeftAction, "disconnect");
+
+    const dock = setPluginHudDockLayout({
+      edge: "left",
+      order: ["wheel", "kb", "bad id!", "wheel"],
+      hiddenIds: ["tips"],
+    });
+    assert.equal(dock.edge, "left");
+    assert.deepEqual(dock.order, ["wheel", "kb"]);
+    assert.deepEqual(dock.hiddenIds, ["tips"]);
+    assert.equal(getPluginHudDockLayout().edge, "left");
+    assert.equal(resetPluginHudDockLayout().edge, "right");
+
+    assert.equal(normalizeCursorCssToShape("text"), "ibeam");
+    assert.equal(normalizeCursorCssToShape("ew-resize"), "resize");
+    assert.equal(normalizeCursorCssToShape("none"), "hidden");
+    assert.equal(normalizeCursorCssToShape("pointer"), "pointer");
+    assert.equal(normalizeCursorCssToShape("default"), "default");
   });
 });
