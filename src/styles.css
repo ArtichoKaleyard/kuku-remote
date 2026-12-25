@@ -284,6 +284,17 @@ select {
   background: var(--bg-canvas);
 }
 
+/* iOS 17 WKWebView full-bleed: avoid 100dvh shrinking by safe-area inset (~81pt) */
+@supports (-webkit-touch-callout: none) {
+  html,
+  body,
+  #root,
+  .kr-shell {
+    height: 100%;
+    height: 100vh;
+  }
+}
+
 .kr-nav-rail {
   width: 204px;
   flex-shrink: 0;
@@ -590,7 +601,7 @@ select {
   padding: calc(max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px)) + 16px)
     16px
     calc(max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) + 16px);
-  z-index: 60;
+  z-index: 130;
   overflow-y: auto;
 }
 

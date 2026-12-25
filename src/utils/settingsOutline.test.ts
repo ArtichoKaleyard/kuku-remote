@@ -190,6 +190,91 @@ void describe("Clean Core 4-tab settings outline", () => {
       "expected #sec-about-app changelog button not to only call refreshChangelogs(true)"
     );
   });
+
+  void it("splits mobile hub About & Updates entry from Account profile and hides #sec-about-app on mobile account", () => {
+    const srcPath = path.default.resolve(
+      path.default.dirname(fileURLToPath(import.meta.url)),
+      "../components/SettingsCenterView.tsx"
+    );
+    const source = fs.default.readFileSync(srcPath, "utf8");
+
+    const entriesStart = source.indexOf("const entries: Array<");
+    assert.ok(entriesStart >= 0, "missing mobile entries array in SettingsCenterView.tsx");
+    const entriesEnd = source.indexOf("];", entriesStart);
+    const entriesBlock = source.slice(entriesStart, entriesEnd > entriesStart ? entriesEnd : entriesStart + 2000);
+    assert.ok(
+      entriesBlock.includes('key: "about"'),
+      'expected mobile entries to use key: "about"'
+    );
+    assert.ok(
+      entriesBlock.includes('isStoreChannel ? t("desk.secAboutApp") : t("mobile.settingsMenuAboutUpdates")'),
+      "expected mobile about entry to use settingsMenuAboutUpdates (and desk.secAboutApp in store channel)"
+    );
+    assert.ok(
+      !entriesBlock.includes('key: "account"'),
+      'expected mobile entries not to duplicate key: "account"'
+    );
+
+    const accountStart = source.indexOf('{activeMenu === "account" && (');
+    assert.ok(accountStart >= 0, 'missing activeMenu === "account" block');
+    const privateNetStart = source.indexOf('activeMenu === "private_net"', accountStart);
+    const accountBlock = source.slice(accountStart, privateNetStart > accountStart ? privateNetStart : accountStart + 25000);
+    const aboutIdx = accountBlock.indexOf('id="sec-about-app"');
+    assert.ok(aboutIdx >= 0, 'missing #sec-about-app inside desktop activeMenu === "account"');
+    const guardSnippet = accountBlock.slice(Math.max(0, aboutIdx - 80), aboutIdx);
+    assert.ok(
+      guardSnippet.includes("!isMobile && ("),
+      'expected #sec-about-app inside activeMenu === "account" to be wrapped in {!isMobile && (...)}'
+    );
+
+    const standaloneAboutStart = source.indexOf('{activeMenu === "about" && (');
+    assert.ok(standaloneAboutStart >= 0, 'missing standalone activeMenu === "about" block');
+    const standaloneAboutBlock = source.slice(standaloneAboutStart, standaloneAboutStart + 4500);
+    const mobileChangelogBtnIdx = standaloneAboutBlock.indexOf('t("app.aboutChangelogHeading")');
+    assert.ok(mobileChangelogBtnIdx >= 0, "missing changelog button in standalone about block");
+    const mobileChangelogSnippet = standaloneAboutBlock.slice(
+      Math.max(0, mobileChangelogBtnIdx - 360),
+      mobileChangelogBtnIdx + 80
+    );
+    assert.ok(
+      mobileChangelogSnippet.includes("!isStoreChannel && ("),
+      "expected standalone mobile about changelog button to be gated by !isStoreChannel"
+    );
+    assert.ok(
+      mobileChangelogSnippet.includes('onOpenAboutFeedback?.("about", { focusChangelog: true })'),
+      "expected standalone mobile about changelog button to open About modal focused on changelog"
+    );
+  });
+
+  void it("renders an always-visible KuKuRemoteService bridge row below winAdminTitle outside unattended-host plugin", () => {
+    const srcPath = path.default.resolve(
+      path.default.dirname(fileURLToPath(import.meta.url)),
+      "../components/SettingsCenterView.tsx"
+    );
+    const source = fs.default.readFileSync(srcPath, "utf8");
+    const helperIdx = source.indexOf("const renderWindowsServiceBridgeRow");
+    assert.ok(helperIdx >= 0, "missing renderWindowsServiceBridgeRow helper");
+    const helperBlock = source.slice(helperIdx, helperIdx + 2600);
+    assert.ok(helperBlock.includes("isWinDesktop || !winPrelogin?.supported"));
+    assert.ok(helperBlock.includes('t("kuku.winServiceBridgeTitle")'));
+    assert.ok(helperBlock.includes("installWindowsPreloginService()"));
+    assert.ok(
+      !helperBlock.includes("is_elevated"),
+      "expected KuKuRemoteService row not to hide when elevated"
+    );
+    assert.ok(
+      !helperBlock.includes("kuku.unattended-host"),
+      "expected KuKuRemoteService row not to depend on kuku.unattended-host"
+    );
+    assert.ok(
+      source.includes("{renderWindowsServiceBridgeRow(true)}"),
+      "expected security tab to render KuKuRemoteService row"
+    );
+    assert.ok(
+      source.includes("{renderWindowsServiceBridgeRow(false)}"),
+      "expected permissions tab to render KuKuRemoteService row"
+    );
+  });
 });
 
 void describe("resolveActiveOutlineSection", () => {

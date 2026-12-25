@@ -603,4 +603,36 @@ void describe("kukuTileDecoder", () => {
       assert.equal(fnv1a64Slot10(buf), refFnv1a64Slot10(buf));
     }
   });
+
+  void it("shouldApplyMoveRect clears sharpMask and decrements sharpCount without underflow", () => {
+    const wm = new HybridTileWatermarkTracker();
+    // 256x128 => 4x2 = 8 tiles
+    wm.onVideoFrame(256, 128, 10, true);
+    assert.equal(wm.getSharpCoveragePct(), 0);
+
+    // Mark 3 tiles as sharp at seq=11: (0,0), (1,0), (3,1)
+    assert.equal(wm.shouldApplyTile(256, 128, 0, 0, 11), true);
+    assert.equal(wm.shouldApplyTile(256, 128, 1, 0, 11), true);
+    assert.equal(wm.shouldApplyTile(256, 128, 3, 1, 11), true);
+    assert.equal(wm.getSharpCoveragePct(), 37.5); // 3/8
+
+    // MoveRect covering (0,0), (1,0), (2,0) at seq=12 clears 2 sharp tiles, leaving (3,1)
+    assert.equal(wm.shouldApplyMoveRect(256, 128, 0, 0, 192, 64, 12), true);
+    assert.equal(wm.getSharpCoveragePct(), 12.5); // 1/8
+
+    // Applying a move over already-non-sharp tiles (0,0) at seq=13 does not underflow
+    assert.equal(wm.shouldApplyMoveRect(256, 128, 0, 0, 64, 64, 13), true);
+    assert.equal(wm.getSharpCoveragePct(), 12.5); // still 1/8
+
+    // Equal-seq video frame at seq=13 must NOT keep (0,0) protected because sharpMask was cleared
+    const mask = new Uint8Array([0b0000_0001]); // bit 0 => (0,0) only; (3,1) stays sharp
+    const filtered = wm.applyAndFilterVideoMask(256, 128, 13, false, 4, mask);
+    assert.ok(filtered !== null);
+    assert.equal(filtered[0] & 0b0000_0001, 0b0000_0001);
+    assert.equal(wm.getSharpCoveragePct(), 12.5); // (3,1) still sharp
+
+    // MoveRect covering (3,1) at seq=14 clears the final sharp tile -> 0%
+    assert.equal(wm.shouldApplyMoveRect(256, 128, 192, 64, 64, 64, 14), true);
+    assert.equal(wm.getSharpCoveragePct(), 0);
+  });
 });

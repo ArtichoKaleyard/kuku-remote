@@ -9,6 +9,13 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { ArrowLeft, Copy, House, LoaderCircle, Monitor, MonitorOff, PanelsTopLeft, ShieldAlert, X } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -54,7 +61,18 @@ import {
 import { CrispFrameRenderer } from "./utils/crispCanvas";
 import { logDiag } from "./utils/diagLogger";
 import { localizeRemoteError, parseHostKeyChangedError } from "./utils/errorLocalizer";
-import { ensureFileTransferProgressListener } from "./utils/fileTransferStore";
+import {
+  clearFinishedFileTransferJobs,
+  enqueueFileTransferTasks,
+  ensureFileTransferProgressListener,
+  getRememberedLocalDir,
+  getRememberedRemoteDir,
+  setRememberedLocalDir,
+  setRememberedRemoteDir,
+  useFileTransferJobs,
+  type FileTransferRunnerHooks,
+  type FileTransferTaskSpec,
+} from "./utils/fileTransferStore";
 import {
   runStageOpWithReconnectRetry,
   StageRemotePullQueue,
@@ -72,7 +90,6 @@ import {
 } from "./utils/smartAutoLockGuard";
 import {
   buildCompletedRemoteHostOtaStatus,
-  isExpectedHandoffDisconnectError,
   isRemoteHostOtaActive,
   isRemoteHostOtaDone,
   isRemoteHostOtaError,
@@ -111,6 +128,7 @@ import {
   HID_LOCK_CAPS_SYNC,
   HID_LOCK_NUM_ON,
   HID_LOCK_NUM_SYNC,
+  isClipboardCopyPollChord,
   isPrimaryClipboardChord,
   keyboardEventLockFlags,
   keyboardEventModifiersMask,
@@ -163,7 +181,10 @@ import {
   buildEligibleSecondDisplayHosts,
   type WirelessDesktopHostOption,
   type WirelessSecondDisplayLaunchParams,
-} from "./components/WirelessSecondDisplayModal";
+} from "./utils/secondDisplayEligibility";
+import { WirelessSecondDisplayModal } from "./components/WirelessSecondDisplayModal";
+import { HostConnectionTotpPanel } from "./components/HostConnectionTotpPanel";
+import { RemotePowerWebhookSettings } from "./components/RemotePowerWebhookSettings";
 import { DeviceDashboard, type DeviceFilterKind } from "./components/DeviceDashboard";
 import { DesktopSplitHome } from "./components/DesktopSplitHome";
 import { shouldExitWallFullscreenOnEscape } from "./utils/workspaceSidebarState";
@@ -209,9 +230,11 @@ import {
   type SettingsMenuSection,
 } from "./components/SettingsCenterView";
 import type {
+  HostTotpStatusView,
   PortMappingDeviceOption,
   PortMappingPrefillRequest,
-} from "./components/PortMappingPanel";
+  PortMappingUpsertInput,
+} from "./types/remote";
 import { PluginSlotErrorBoundary } from "./plugins/PluginSlotHost";
 import { PluginActionSlot } from "./plugins/PluginActionSlot";
 import {
@@ -233,6 +256,7 @@ import {
 } from "./plugins/pluginRuntimeBus";
 import {
   isKnownEmulatorHost,
+  listRegisteredEmulatorProviders,
   useEmulatorSupportEnabled,
 } from "./plugins/emulatorProviders";
 import {
@@ -242,28 +266,15 @@ import {
 } from "./plugins/folderMappingEngine";
 import { PluginFloatingDock } from "./plugins/PluginFloatingDock";
 import { PluginSurfaceHost } from "./plugins/PluginSurfaceHost";
-import type { PluginIframeSandboxHostContext } from "./plugins/PluginIframeSandbox";
+import {
+  PluginIframeSandbox,
+  type PluginIframeSandboxHostContext,
+} from "./plugins/PluginIframeSandbox";
+import { getOfficialPluginDescriptor } from "./plugins/officialCatalog";
 import type { LegacyMigrationSignals, OfficialPluginId } from "./plugins/pluginTypes";
 
-const LazyScreenWallGridView = lazy(() =>
-  import("./components/ScreenWallGridView").then((m) => ({ default: m.ScreenWallGridView }))
-);
-const LazyTransferToolsView = lazy(() =>
-  import("./components/TransferToolsView").then((m) => ({ default: m.TransferToolsView }))
-);
 const LazyRemoteTerminalView = lazy(() =>
   import("./components/RemoteTerminalView").then((m) => ({ default: m.RemoteTerminalView }))
-);
-const LazyPortMappingPanel = lazy(() =>
-  import("./components/PortMappingPanel").then((m) => ({ default: m.PortMappingPanel }))
-);
-const LazyFolderMappingPanel = lazy(() =>
-  import("./components/FolderMappingPanel").then((m) => ({ default: m.FolderMappingPanel }))
-);
-const LazyWirelessSecondDisplayModal = lazy(() =>
-  import("./components/WirelessSecondDisplayModal").then((m) => ({
-    default: m.WirelessSecondDisplayModal,
-  }))
 );
 const LazyPluginCenterView = lazy(() =>
   import("./plugins/PluginCenterView").then((m) => ({ default: m.PluginCenterView }))
@@ -1259,13 +1270,10 @@ export default function App() {
   const [aboutFocusChangelog, setAboutFocusChangelog] = useState(false);
   const [addDeviceInitialTab, setAddDeviceInitialTab] = useState<AddDeviceTab>("peer_id");
   const [agentPinDraft, setAgentPinDraft] = useState("");
-  const apkFileInputRef = useRef<HTMLInputElement | null>(null);
-  const genericFileInputRef = useRef<HTMLInputElement | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [activeSection, setActiveSection] = useState<
     "devices" | "wall" | "stage" | "apps" | "transfer" | "settings" | "plugins" | "terminal" | "assist"
   >("devices");
-  const virtualDisplayPluginEnabled = usePluginEnabled("kuku.virtual-display");
   const portMappingPluginEnabled = usePluginEnabled("kuku.port-mapping");
   const terminalPluginEnabled = usePluginEnabled("kuku.terminal");
   const fileToolsPluginEnabled = usePluginEnabled("kuku.file-tools");
@@ -2068,21 +2076,11 @@ export default function App() {
   const [screenWallConfig, setScreenWallConfig] = useState<ScreenWallConfig>(() =>
     loadScreenWallConfig()
   );
+  const screenWallConfigRef = useRef<ScreenWallConfig>(screenWallConfig);
+  screenWallConfigRef.current = screenWallConfig;
+  const [wallStorageRevision, setWallStorageRevision] = useState(0);
   const [screenWallFullscreen, setScreenWallFullscreen] = useState<boolean>(false);
   const screenWallEnteredFsRef = useRef<boolean>(false);
-  const handleToggleScreenWallFullscreen = useCallback(() => {
-    const nextFs = !screenWallFullscreen;
-    void remoteApi
-      .setWindowFullscreen(nextFs)
-      .then((actualFs) => {
-        screenWallEnteredFsRef.current = actualFs;
-        setScreenWallFullscreen(actualFs);
-      })
-      .catch(() => {
-        screenWallEnteredFsRef.current = false;
-        setScreenWallFullscreen(false);
-      });
-  }, [screenWallFullscreen]);
   useEffect(() => {
     if (activeSection !== "wall" && screenWallEnteredFsRef.current) {
       screenWallEnteredFsRef.current = false;
@@ -2154,8 +2152,13 @@ export default function App() {
   const [apkPathInput, setApkPathInput] = useState("");
   const [apkPreview, setApkPreview] = useState<LocalPackagePreview | null>(null);
   const [installingApk, setInstallingApk] = useState(false);
-  const [genericFilePath, setGenericFilePath] = useState("");
-  const [sendingFile, setSendingFile] = useState(false);
+  const fileTransferJobs = useFileTransferJobs();
+  const [trustedHostTotpOpen, setTrustedHostTotpOpen] = useState(false);
+  const [trustedHostTotpStatus, setTrustedHostTotpStatus] = useState<HostTotpStatusView | null>(null);
+  const [trustedPowerWebhookOpen, setTrustedPowerWebhookOpen] = useState(false);
+  const [hostWolSummary, setHostWolSummary] = useState("");
+  const [hostKeepAwakeActive, setHostKeepAwakeActive] = useState(false);
+  const [workspaceBump, setWorkspaceBump] = useState(0);
   const [presets, setPresets] = useState<BuiltinKeymapSummary[]>([]);
   const [activeKeymap, setActiveKeymap] = useState<KeymapProfile | null>(null);
   const heldKeysRef = useRef<Set<string>>(new Set());
@@ -2549,6 +2552,8 @@ export default function App() {
   const lastAppliedRemoteTextByHostRef = useRef<Map<string, { seq: number; hash: string }>>(
     new Map()
   );
+  const lastRemoteClipEnqueueGenRef = useRef<Map<string, number>>(new Map());
+  const copyPollTimersByHostRef = useRef<Map<string, number>>(new Map());
   const lastAutoClipToastRef = useRef<{ sig: string; atMs: number }>({
     sig: "",
     atMs: 0,
@@ -2578,6 +2583,7 @@ export default function App() {
   const lastSmartReconciledSigRef = useRef<string>("");
   const smartReconcileInFlightRef = useRef<boolean>(false);
   const lastStageBlurSnapshotRef = useRef<{ blurredAtMs: number; localSig: string } | null>(null);
+  const lastBlurRemotePullAtRef = useRef<number>(0);
   const pasteSyncInFlightRef = useRef<boolean>(false);
   const preSyncClipInFlightRef = useRef<boolean>(false);
   const autoClipboardRef = useRef<boolean>(autoClipboard);
@@ -3169,7 +3175,13 @@ export default function App() {
 
   useEffect(() => {
     if (hosts.length === 0) return;
-    setScreenWallConfig((prev) => reconcileConnectedWallTargets(prev, hosts));
+    setScreenWallConfig((prev) => {
+      const next = reconcileConnectedWallTargets(prev, hosts);
+      if (next !== prev) {
+        setWallStorageRevision((r) => r + 1);
+      }
+      return next;
+    });
   }, [hosts]);
 
   useEffect(() => {
@@ -7263,7 +7275,26 @@ export default function App() {
     for (const hid of lastAppliedRemoteTextByHostRef.current.keys()) {
       if (!connectedIds.has(hid)) lastAppliedRemoteTextByHostRef.current.delete(hid);
     }
+    for (const hid of lastRemoteClipEnqueueGenRef.current.keys()) {
+      if (!connectedIds.has(hid)) lastRemoteClipEnqueueGenRef.current.delete(hid);
+    }
+    for (const [hid, tid] of copyPollTimersByHostRef.current.entries()) {
+      if (!connectedIds.has(hid)) {
+        window.clearTimeout(tid);
+        copyPollTimersByHostRef.current.delete(hid);
+      }
+    }
   }, [hosts]);
+
+  useEffect(
+    () => () => {
+      for (const tid of copyPollTimersByHostRef.current.values()) {
+        window.clearTimeout(tid);
+      }
+      copyPollTimersByHostRef.current.clear();
+    },
+    []
+  );
 
   useEffect(() => {
     const prev = prevClipActiveHostRef.current;
@@ -8414,58 +8445,75 @@ export default function App() {
       if (!text) return false;
       const hostKey = sourceHostId?.trim() || "__default__";
       const textHash = computeFastTextHash(text);
-      const prevApplied = lastAppliedRemoteTextByHostRef.current.get(hostKey);
-      if (
-        shouldSkipDuplicateRemoteClipboardText(
-          prevApplied,
-          remoteSeq,
-          textHash,
-          lastLocalClipboardTextRef.current === text
-        )
-      ) {
-        if (remoteSeq > 0) {
-          const prevRemoteSeq = lastSyncedRemoteClipSeqByHostRef.current.get(hostKey) ?? 0;
-          if (remoteSeq > prevRemoteSeq) {
-            lastSyncedRemoteClipSeqByHostRef.current.set(hostKey, remoteSeq);
-          }
-          if (sourceHostId && activeHostIdRef.current === sourceHostId) {
-            lastSyncedRemoteClipSeqRef.current = Math.max(
-              lastSyncedRemoteClipSeqRef.current,
-              remoteSeq
-            );
-          }
-          if (prevApplied && remoteSeq > prevApplied.seq) {
-            lastAppliedRemoteTextByHostRef.current.set(hostKey, {
-              seq: remoteSeq,
-              hash: textHash,
-            });
-          }
-        }
-        return false;
-      }
-      if (remoteSeq > 0) {
-        const prevRemoteSeq = lastSyncedRemoteClipSeqByHostRef.current.get(hostKey) ?? 0;
-        if (remoteSeq > prevRemoteSeq) {
-          lastSyncedRemoteClipSeqByHostRef.current.set(hostKey, remoteSeq);
-        }
-        if (sourceHostId && activeHostIdRef.current === sourceHostId) {
-          lastSyncedRemoteClipSeqRef.current = Math.max(
-            lastSyncedRemoteClipSeqRef.current,
-            remoteSeq
-          );
-        }
-      }
-      const appliedToken = {
-        seq: remoteSeq > 0 ? remoteSeq : (prevApplied?.seq ?? 0),
-        hash: textHash,
-      };
-      lastAppliedRemoteTextByHostRef.current.set(hostKey, appliedToken);
+      const callGen = (lastRemoteClipEnqueueGenRef.current.get(hostKey) ?? 0) + 1;
+      lastRemoteClipEnqueueGenRef.current.set(hostKey, callGen);
 
       const writeTask = localClipboardWritePromiseRef.current
         .catch(() => {})
         .then(async () => {
+          const prevApplied = lastAppliedRemoteTextByHostRef.current.get(hostKey);
+          if (remoteSeq > 0 && prevApplied && prevApplied.seq > remoteSeq) {
+            return false;
+          }
+          const latestGen = lastRemoteClipEnqueueGenRef.current.get(hostKey) ?? 0;
+          if (remoteSeq === 0 && latestGen !== callGen) {
+            return false;
+          }
+          let localMatches = lastLocalClipboardTextRef.current === text;
+          if (prevApplied && remoteSeq > prevApplied.seq && prevApplied.hash === textHash) {
+            const liveLocal = await remoteApi
+              .readLocalClipboardBundle(false, null, false)
+              .catch(() => null);
+            localMatches = liveLocal?.kind === "text" && liveLocal.text === text;
+          }
+          if (
+            shouldSkipDuplicateRemoteClipboardText(
+              prevApplied,
+              remoteSeq,
+              textHash,
+              localMatches
+            )
+          ) {
+            if (remoteSeq > 0) {
+              const prevRemoteSeq = lastSyncedRemoteClipSeqByHostRef.current.get(hostKey) ?? 0;
+              if (remoteSeq > prevRemoteSeq) {
+                lastSyncedRemoteClipSeqByHostRef.current.set(hostKey, remoteSeq);
+              }
+              if (sourceHostId && activeHostIdRef.current === sourceHostId) {
+                lastSyncedRemoteClipSeqRef.current = Math.max(
+                  lastSyncedRemoteClipSeqRef.current,
+                  remoteSeq
+                );
+              }
+              if (prevApplied && remoteSeq > prevApplied.seq) {
+                lastAppliedRemoteTextByHostRef.current.set(hostKey, {
+                  seq: remoteSeq,
+                  hash: textHash,
+                });
+              }
+            }
+            return false;
+          }
           const ok = await copyTextSafe(text, sourceHostId);
           if (!ok) return false;
+          // Advance seq and applied-text markers only after copyTextSafe succeeds
+          const nextApplied = {
+            seq: remoteSeq > 0 ? remoteSeq : (prevApplied?.seq ?? 0),
+            hash: textHash,
+          };
+          lastAppliedRemoteTextByHostRef.current.set(hostKey, nextApplied);
+          if (remoteSeq > 0) {
+            const prevRemoteSeq = lastSyncedRemoteClipSeqByHostRef.current.get(hostKey) ?? 0;
+            if (remoteSeq > prevRemoteSeq) {
+              lastSyncedRemoteClipSeqByHostRef.current.set(hostKey, remoteSeq);
+            }
+            if (sourceHostId && activeHostIdRef.current === sourceHostId) {
+              lastSyncedRemoteClipSeqRef.current = Math.max(
+                lastSyncedRemoteClipSeqRef.current,
+                remoteSeq
+              );
+            }
+          }
           const curActive = activeHostIdRef.current;
           if (sourceHostId && curActive === sourceHostId) {
             remoteClipboardOwnedRef.current = true;
@@ -8492,13 +8540,6 @@ export default function App() {
       localClipboardWritePromiseRef.current = writeTask;
       const wrote = await writeTask;
       if (!wrote) {
-        if (lastAppliedRemoteTextByHostRef.current.get(hostKey) === appliedToken) {
-          if (prevApplied) {
-            lastAppliedRemoteTextByHostRef.current.set(hostKey, prevApplied);
-          } else {
-            lastAppliedRemoteTextByHostRef.current.delete(hostKey);
-          }
-        }
         return false;
       }
 
@@ -8560,10 +8601,29 @@ export default function App() {
 
   const triggerRemoteClipboardPollAfterCopy = useCallback(
     (host: ConnectedHostView, target: RemoteTargetSummary) => {
-      if (target.capabilities?.transfer?.clipboard_sync === false) return;
+      if (
+        target.capabilities?.transfer?.clipboard_sync === false ||
+        (!autoClipboardRef.current && !clipboardFileSyncEnabledRef.current)
+      ) {
+        return;
+      }
+      const existingTid = copyPollTimersByHostRef.current.get(host.host_id);
+      if (existingTid !== undefined) {
+        window.clearTimeout(existingTid);
+        copyPollTimersByHostRef.current.delete(host.host_id);
+      }
       const seqBeforeCopy = lastSyncedRemoteClipSeqByHostRef.current.get(host.host_id) ?? 0;
-      const pollOnce = async (isRetry: boolean) => {
+      const pollOnce = async (attempt: number) => {
+        copyPollTimersByHostRef.current.delete(host.host_id);
         try {
+          const curHost = hostsLatestRef.current.find((h) => h.host_id === host.host_id);
+          if (
+            !curHost?.connected ||
+            activeHostIdRef.current !== host.host_id ||
+            (!autoClipboardRef.current && !clipboardFileSyncEnabledRef.current)
+          ) {
+            return;
+          }
           const curSyncedSeq = lastSyncedRemoteClipSeqByHostRef.current.get(host.host_id) ?? 0;
           if (curSyncedSeq > seqBeforeCopy) return;
           const rb = await remoteApi.getRemoteClipboardBundle(
@@ -8571,21 +8631,32 @@ export default function App() {
             host.host_id,
             Boolean(clipboardFileSyncEnabledRef.current)
           );
-          if (rb.seq > 0 && rb.seq <= curSyncedSeq) {
-            if (!isRetry) {
-              window.setTimeout(() => void pollOnce(true), 360);
+          const hostAfter = hostsLatestRef.current.find((h) => h.host_id === host.host_id);
+          const isStillActiveHost =
+            Boolean(hostAfter?.connected) && activeHostIdRef.current === host.host_id;
+          if (
+            !isStillActiveHost ||
+            (!autoClipboardRef.current && !clipboardFileSyncEnabledRef.current)
+          ) {
+            return;
+          }
+          const latestSyncedSeq = lastSyncedRemoteClipSeqByHostRef.current.get(host.host_id) ?? 0;
+          const hasPayload =
+            rb.files.length > 0 ||
+            (rb.kind === "image" && Boolean(rb.imagePngBase64)) ||
+            Boolean(rb.text);
+          if ((rb.seq > 0 && rb.seq <= latestSyncedSeq) || !hasPayload) {
+            if (attempt < 2 && !copyPollTimersByHostRef.current.has(host.host_id)) {
+              const delayMs = attempt === 0 ? 320 : 500;
+              const retryTid = window.setTimeout(() => void pollOnce(attempt + 1), delayMs);
+              copyPollTimersByHostRef.current.set(host.host_id, retryTid);
             }
             return;
           }
-          if (rb.seq > 0) {
-            lastSyncedRemoteClipSeqByHostRef.current.set(host.host_id, rb.seq);
-            if (activeHostIdRef.current === host.host_id) {
-              lastSyncedRemoteClipSeqRef.current = rb.seq;
-            }
-          }
-          const isStillActiveHost = activeHostIdRef.current === host.host_id;
           if (rb.files.length > 0) {
-            if (!isStillActiveHost) return;
+            if (!isStillActiveHost || (!autoClipboardRef.current && !clipboardFileSyncEnabledRef.current)) {
+              return;
+            }
             remoteClipboardOwnedRef.current = true;
             const totalBytes = rb.files.reduce((acc, f) => acc + Math.max(0, f.sizeBytes), 0);
             if (!isMobileClient() && totalBytes <= 100 * 1024 * 1024) {
@@ -8596,6 +8667,15 @@ export default function App() {
                   host.host_id
                 )
               );
+              if (rb.seq > 0) {
+                lastSyncedRemoteClipSeqByHostRef.current.set(host.host_id, rb.seq);
+                if (activeHostIdRef.current === host.host_id) {
+                  lastSyncedRemoteClipSeqRef.current = Math.max(
+                    lastSyncedRemoteClipSeqRef.current,
+                    rb.seq
+                  );
+                }
+              }
               if (res.seq > 0) {
                 lastSyncedLocalClipSeqRef.current = res.seq;
                 lastLocalSeqAtRemoteCopyRef.current = res.seq;
@@ -8603,6 +8683,15 @@ export default function App() {
               const cnt = res.stagedPaths.length || rb.files.length;
               showToast(tFuncRef.current("stage.remoteClipboardAutoCopied", { count: cnt }));
             } else if (stageShortcutPrefsRef.current.clipboardFilePromptEnabled !== false) {
+              if (rb.seq > 0) {
+                lastSyncedRemoteClipSeqByHostRef.current.set(host.host_id, rb.seq);
+                if (activeHostIdRef.current === host.host_id) {
+                  lastSyncedRemoteClipSeqRef.current = Math.max(
+                    lastSyncedRemoteClipSeqRef.current,
+                    rb.seq
+                  );
+                }
+              }
               setPendingRemoteClipboardBanner({
                 files: rb.files,
                 totalBytes,
@@ -8610,12 +8699,27 @@ export default function App() {
                 hostId: host.host_id,
               });
             }
-          } else if (rb.kind === "image" && rb.imagePngBase64 && autoClipboardRef.current && !isMobileClient()) {
+          } else if (
+            rb.kind === "image" &&
+            rb.imagePngBase64 &&
+            isStillActiveHost &&
+            autoClipboardRef.current &&
+            !isMobileClient()
+          ) {
             const res = await remoteApi.writeLocalClipboardImage(
               rb.imagePngBase64,
               host.host_id
             );
             if (res.written > 0 || (res.seq > 0 && res.imageSha256)) {
+              if (rb.seq > 0) {
+                lastSyncedRemoteClipSeqByHostRef.current.set(host.host_id, rb.seq);
+                if (activeHostIdRef.current === host.host_id) {
+                  lastSyncedRemoteClipSeqRef.current = Math.max(
+                    lastSyncedRemoteClipSeqRef.current,
+                    rb.seq
+                  );
+                }
+              }
               if (activeHostIdRef.current === host.host_id) {
                 remoteClipboardOwnedRef.current = true;
                 if (res.seq > 0) {
@@ -8659,7 +8763,8 @@ export default function App() {
           // ignore transient clipboard poll error
         }
       };
-      window.setTimeout(() => void pollOnce(false), 160);
+      const initialTid = window.setTimeout(() => void pollOnce(0), 160);
+      copyPollTimersByHostRef.current.set(host.host_id, initialTid);
     },
     [computeLocalClipFingerprint, enqueueLocalClipboardTextWrite, showToast]
   );
@@ -10094,8 +10199,17 @@ export default function App() {
       const isCopyOrCutChord =
         canSyncClipboardTarget &&
         !e.repeat &&
-        (effCode === "KeyC" || effCode === "KeyX") &&
-        isPrimaryClipboardMod;
+        isClipboardCopyPollChord({
+          isDesktopTarget: activeIsDesktop,
+          targetNodeKind: targetNow.capabilities.node_kind,
+          adaptedModifiers: adaptedChordProbe ? adaptedChordProbe.modifiers : chordMods,
+          rawCtrl: e.ctrlKey,
+          rawMeta: e.metaKey,
+          rawAlt: e.altKey,
+          rawShift: e.shiftKey,
+          localMac: isLocalMacClient(),
+          code: effCode,
+        });
       if (isCopyOrCutChord) {
         triggerRemoteClipboardPollAfterCopy(hostNow, targetNow);
       }
@@ -10664,10 +10778,9 @@ export default function App() {
       if (
         down &&
         !repeat &&
-        hwIsPrimaryClipMod &&
         (activeIsDesktop || targetNow.capabilities?.transfer?.clipboard_sync !== false)
       ) {
-        if (code === "KeyV") {
+        if (hwIsPrimaryClipMod && code === "KeyV") {
           if (hybridActive && meta) {
             hybridMetaCtrlRef.current.markConsumedByClipboardPaste();
           }
@@ -10675,7 +10788,19 @@ export default function App() {
           void syncLocalClipboardBeforePaste(hostNow, targetNow, rawMods, true);
           return;
         }
-        if (code === "KeyC" || code === "KeyX") {
+        if (
+          isClipboardCopyPollChord({
+            isDesktopTarget: activeIsDesktop,
+            targetNodeKind: targetNow.capabilities.node_kind,
+            adaptedModifiers: adapted.modifiers,
+            rawCtrl: ctrl,
+            rawMeta: meta,
+            rawAlt: alt,
+            rawShift: shift,
+            localMac: isLocalMacClient(),
+            code,
+          })
+        ) {
           triggerRemoteClipboardPollAfterCopy(hostNow, targetNow);
         }
       }
@@ -11729,13 +11854,185 @@ export default function App() {
       void reconcileSmartClipboard();
     }
 
+    const syncRemoteClipboardOnBlur = async (blurredAtMs: number) => {
+      if (!autoClipboardRef.current || isMobileClient()) return;
+      const now = Date.now();
+      if (now - lastBlurRemotePullAtRef.current < 400) return;
+      lastBlurRemotePullAtRef.current = now;
+      const host = hostsLatestRef.current.find((h) => h.host_id === activeHostId);
+      if (!host?.connected) return;
+      const target =
+        activeTargetObjRef.current ??
+        host.targets.find((tg) => tg.id === activeTargetId) ??
+        host.targets[0];
+      if (
+        !target ||
+        target.capabilities?.node_kind !== "linux_desktop" ||
+        target.capabilities?.transfer?.clipboard_sync === false
+      ) {
+        return;
+      }
+      try {
+        const local = await remoteApi.readLocalClipboardBundle(true, null, false);
+        const localUnchanged =
+          local.kind === "empty" ||
+          (local.seq > 0 &&
+            (local.seq === lastSyncedLocalClipSeqRef.current ||
+              local.seq === lastLocalSeqAtRemoteCopyRef.current));
+        if (!localUnchanged) {
+          if (lastStageBlurSnapshotRef.current?.blurredAtMs === blurredAtMs) {
+            lastStageBlurSnapshotRef.current = {
+              blurredAtMs,
+              localSig: computeClipboardContentSignature(local),
+            };
+          }
+          return;
+        }
+        const rb = await remoteApi.getRemoteClipboardBundle(target.id, host.host_id, false);
+        if (
+          activeHostIdRef.current !== host.host_id ||
+          lastStageBlurSnapshotRef.current?.blurredAtMs !== blurredAtMs
+        ) {
+          return;
+        }
+        const localAfter = await remoteApi
+          .readLocalClipboardBundle(false, null, false)
+          .catch(() => null);
+        if (
+          activeHostIdRef.current !== host.host_id ||
+          lastStageBlurSnapshotRef.current?.blurredAtMs !== blurredAtMs
+        ) {
+          return;
+        }
+        if (
+          !localAfter ||
+          localAfter.seq !== local.seq ||
+          localAfter.kind !== local.kind ||
+          (localAfter.kind === "text" && localAfter.text !== local.text)
+        ) {
+          if (localAfter && lastStageBlurSnapshotRef.current?.blurredAtMs === blurredAtMs) {
+            lastStageBlurSnapshotRef.current = {
+              blurredAtMs,
+              localSig: computeClipboardContentSignature(localAfter),
+            };
+          }
+          return;
+        }
+        const prevSyncedSeq = lastSyncedRemoteClipSeqByHostRef.current.get(host.host_id) ?? 0;
+        let updatedBlurSig = false;
+        if (rb.text && rb.files.length === 0 && !rb.imagePngBase64) {
+          const prevText = lastAppliedRemoteTextByHostRef.current.get(host.host_id);
+          const rbHash = computeFastTextHash(rb.text);
+          const isFreshRemoteText = isAgeWithinFreshnessWindow(
+            resolveClipboardAgeMs(rb, Date.now(), null),
+            stageShortcutPrefsRef.current.smartClipboardWindowMinutes
+          );
+          const isNewRemoteText = !prevText
+            ? (rb.seq > prevSyncedSeq && prevSyncedSeq > 0) || isFreshRemoteText
+            : (rb.seq > 0 && rb.seq > prevSyncedSeq) || prevText.hash !== rbHash;
+          if (isNewRemoteText) {
+            const wrote = await enqueueLocalClipboardTextWrite(
+              host.host_id,
+              rb.seq,
+              rb.text,
+              {
+                showSyncedToast: false,
+                triggerCrossTabReconcile: false,
+              }
+            );
+            if (wrote && lastStageBlurSnapshotRef.current?.blurredAtMs === blurredAtMs) {
+              lastStageBlurSnapshotRef.current = {
+                blurredAtMs,
+                localSig: computeClipboardContentSignature({
+                  kind: "text",
+                  text: rb.text,
+                  files: [],
+                }),
+              };
+              updatedBlurSig = true;
+            }
+          }
+        } else if (rb.kind === "image" && rb.imagePngBase64 && rb.seq > prevSyncedSeq) {
+          const res = await remoteApi.writeLocalClipboardImage(
+            rb.imagePngBase64,
+            host.host_id
+          );
+          if (res.written > 0 || (res.seq > 0 && res.imageSha256)) {
+            lastSyncedRemoteClipSeqByHostRef.current.set(host.host_id, rb.seq);
+            const imgSig = computeClipboardContentSignature({
+              kind: "image",
+              text: "",
+              files: [],
+              imagePngBase64: rb.imagePngBase64,
+              imageSha256: res.imageSha256 ?? rb.imageSha256 ?? null,
+            });
+            if (activeHostIdRef.current === host.host_id) {
+              lastSyncedRemoteClipSeqRef.current = Math.max(
+                lastSyncedRemoteClipSeqRef.current,
+                rb.seq
+              );
+              remoteClipboardOwnedRef.current = true;
+              if (res.seq > 0) {
+                lastLocalSeqAtRemoteCopyRef.current = res.seq;
+                lastSyncedLocalClipSeqRef.current = res.seq;
+              }
+              if (res.imageSha256) {
+                lastLocalClipboardImageShaRef.current = res.imageSha256;
+              }
+              lastSmartReconciledSigRef.current = `R>${rb.seq}:${imgSig}`;
+              const syncedFp = computeLocalClipFingerprint(host.host_id, {
+                kind: "image",
+                text: "",
+                files: [],
+                seq: res.seq,
+                imageSha256: res.imageSha256 ?? rb.imageSha256 ?? null,
+                imagePngBase64: rb.imagePngBase64,
+              });
+              if (syncedFp) {
+                lastPreSyncedClipFingerprintRef.current = syncedFp;
+              }
+            }
+            if (lastStageBlurSnapshotRef.current?.blurredAtMs === blurredAtMs) {
+              lastStageBlurSnapshotRef.current = {
+                blurredAtMs,
+                localSig: imgSig,
+              };
+              updatedBlurSig = true;
+            }
+          }
+        }
+        if (!updatedBlurSig && lastStageBlurSnapshotRef.current?.blurredAtMs === blurredAtMs) {
+          lastStageBlurSnapshotRef.current = {
+            blurredAtMs,
+            localSig: computeClipboardContentSignature(local),
+          };
+        }
+      } catch {
+        // Non-blocking blur clipboard pull for Linux desktop targets
+      }
+    };
+
     const captureBlurClipboardSnapshot = () => {
+      const shouldPullLinuxRemote =
+        autoClipboardRef.current &&
+        !isMobileClient() &&
+        activeTargetObjRef.current?.capabilities?.node_kind === "linux_desktop" &&
+        activeTargetObjRef.current?.capabilities?.transfer?.clipboard_sync !== false;
+      if (
+        shouldPullLinuxRemote &&
+        Date.now() - lastBlurRemotePullAtRef.current < 400 &&
+        lastStageBlurSnapshotRef.current
+      ) {
+        return;
+      }
       const blurredAtMs = Date.now();
       lastStageBlurSnapshotRef.current = {
         blurredAtMs,
         localSig: lastStageBlurSnapshotRef.current?.localSig ?? "",
       };
-      if (!isMobileClient()) {
+      if (shouldPullLinuxRemote) {
+        void syncRemoteClipboardOnBlur(blurredAtMs);
+      } else if (!isMobileClient()) {
         void remoteApi
           .readLocalClipboardBundle(true, null, false)
           .then((b) => {
@@ -11784,6 +12081,9 @@ export default function App() {
     activeTargetId,
     autoClipboard,
     stageShortcutPrefs.smartClipboardWindowMinutes,
+    computeFastTextHash,
+    computeLocalClipFingerprint,
+    enqueueLocalClipboardTextWrite,
     reconcileSmartClipboard,
   ]);
 
@@ -16281,7 +16581,7 @@ export default function App() {
   );
   triggerSilentDirectUpgradeRef.current = triggerSilentDirectUpgrade;
 
-  // Silent Relay -> Direct P2P / LAN background promotion with progressive backoff (`25s -> 60s -> 150s -> 300s`).
+  // Silent Relay -> Direct P2P / LAN background promotion with progressive backoff (`3s -> 15s -> 45s -> 120s -> 300s`).
   // Skips polling entirely when `transportKind === "direct_p2p"` or when Force-Relay is active (global or per-device),
   // and resets immediately when `local_nic_hash` changes.
   useEffect(() => {
@@ -16300,14 +16600,10 @@ export default function App() {
     }
     const RECENT_DIRECT_P2P_TTL_MS = 15 * 60 * 1000;
     const lastDirectAt = recentDirectP2pAtRef.current.get(activeHostId) ?? 0;
-    const wasRecentlyDirect =
-      lastDirectAt > 0 && Date.now() - lastDirectAt <= RECENT_DIRECT_P2P_TTL_MS;
-    if (lastDirectAt > 0 && !wasRecentlyDirect) {
+    if (lastDirectAt > 0 && Date.now() - lastDirectAt > RECENT_DIRECT_P2P_TTL_MS) {
       recentDirectP2pAtRef.current.delete(activeHostId);
     }
-    const SILENT_UPGRADE_BACKOFF_MS = wasRecentlyDirect
-      ? ([4_000, 25_000, 60_000, 150_000, 300_000] as const)
-      : ([25_000, 60_000, 150_000, 300_000] as const);
+    const SILENT_UPGRADE_BACKOFF_MS = [3_000, 15_000, 45_000, 120_000, 300_000] as const;
     let cancelled = false;
     let timer = 0;
     let step = 0;
@@ -16364,6 +16660,7 @@ export default function App() {
             );
             return;
           }
+          scheduleNext(15_000);
         });
       }, waitMs);
     };
@@ -17935,19 +18232,6 @@ export default function App() {
     });
   }, [activeHost, activeTarget, activeIsDesktop, preSyncLocalClipboardForContextMenu]);
 
-  const handleLoadApps = useCallback(async () => {
-    if (!activeHost || !activeTarget) return;
-    setLoadingApps(true);
-    try {
-      const list = await remoteApi.listRemoteApps(activeHost.host_id, activeTarget.id);
-      setApps(list);
-    } catch (err) {
-      showToast(localizeRemoteError(err, t));
-    } finally {
-      setLoadingApps(false);
-    }
-  }, [activeHost, activeTarget, showToast]);
-
   const handlePinShortcut = useCallback(
     async (app: RemoteAppEntry) => {
       if (!activeHost || !activeTarget) return;
@@ -18007,58 +18291,6 @@ export default function App() {
     },
     [activeHost, activeTarget, showToast]
   );
-
-  const handleInspectApk = useCallback(async () => {
-    if (!apkPathInput.trim()) return;
-    try {
-      const preview = await remoteApi.inspectLocalPackage(apkPathInput.trim());
-      setApkPreview(preview);
-    } catch (err) {
-      showToast(localizeRemoteError(err, t));
-    }
-  }, [apkPathInput, showToast]);
-
-  const handleInstallApk = useCallback(async () => {
-    if (!activeHost || !activeTarget || !apkPathInput.trim()) return;
-    setInstallingApk(true);
-    try {
-      const outcome = await remoteApi.installLocalPackageToRemote(
-        activeHost.host_id,
-        activeTarget.id,
-        apkPathInput.trim(),
-        true
-      );
-      showToast(
-        outcome.instant_dedup_hit
-          ? t("drawer.installDedupHit", { pkg: outcome.package_name ?? "APK" })
-          : t("drawer.installSuccess", {
-              pkg: outcome.package_name ?? "APK",
-              detail: outcome.detail,
-            })
-      );
-    } catch (err) {
-      showToast(localizeRemoteError(err, t));
-    } finally {
-      setInstallingApk(false);
-    }
-  }, [activeHost, activeTarget, apkPathInput, showToast, t]);
-
-  const handleSendGenericFile = useCallback(async () => {
-    if (!activeHost || !activeTarget || !genericFilePath.trim()) return;
-    setSendingFile(true);
-    try {
-      const outcome = await remoteApi.pushLocalFileToRemote(
-        activeHost.host_id,
-        activeTarget.id,
-        genericFilePath.trim()
-      );
-      showToast(t("drawer.fileSentToast", { detail: outcome.detail }));
-    } catch (err) {
-      showToast(localizeRemoteError(err, t));
-    } finally {
-      setSendingFile(false);
-    }
-  }, [activeHost, activeTarget, genericFilePath, showToast, t]);
 
   const policy = activeHost?.policy ?? account?.policy ?? flavorInfo?.policy;
   const displayVersion = flavorInfo?.app_version ?? "0.1.0.0000";
@@ -19170,6 +19402,7 @@ export default function App() {
     }) => {
       const { added } = toggleScreenWallItem(screenWallConfig, item);
       setScreenWallConfig((prev) => toggleScreenWallItem(prev, item).next);
+      setWallStorageRevision((r) => r + 1);
       showToast(
         t(added ? "wall.addedToast" : "wall.removedToast", {
           name: item.label,
@@ -22912,6 +23145,1100 @@ export default function App() {
     />
   ) : null;
 
+  const pluginWorkspaceRevision = useMemo(
+    () =>
+      workspaceBump +
+      fileTransferJobs.length +
+      apps.length +
+      (loadingApps ? 1000 : 0) +
+      (installingApk ? 2000 : 0) +
+      portMappingRules.length +
+      ephemeralTunnels.length +
+      folderMappingRules.length +
+      (wirelessSecondDisplayBusy ? 4000 : 0) +
+      (wirelessSecondDisplayError ? 1 : 0) +
+      (trustedHostTotpStatus?.enabled ? 8000 : 0) +
+      (activeKeymap ? 16000 : 0),
+    [
+      workspaceBump,
+      fileTransferJobs,
+      apps.length,
+      loadingApps,
+      installingApk,
+      portMappingRules,
+      ephemeralTunnels.length,
+      folderMappingRules.length,
+      wirelessSecondDisplayBusy,
+      wirelessSecondDisplayError,
+      trustedHostTotpStatus,
+      activeKeymap,
+    ]
+  );
+
+  const fileTransferHooks = useMemo<FileTransferRunnerHooks>(
+    () => ({
+      createRemoteDir: (hid, tid, remoteDir) => remoteApi.createRemoteDir(hid, tid, remoteDir),
+      pushLocalFile: (hid, tid, localPath, destDir, transferId) =>
+        remoteApi.pushLocalFileToRemote(hid, tid, localPath, destDir ?? undefined, transferId),
+      pullRemoteFile: (hid, tid, remotePath, localDest, transferId) =>
+        remoteApi.pullRemoteFileToLocal(hid, tid, remotePath, localDest, transferId),
+      pullRemoteDir: (tid, remotePaths, localDest, hid, transferId) =>
+        remoteApi.pullRemoteDragFilesToLocal(tid, remotePaths, localDest, hid, transferId),
+      stageLocalFile: (file) => remoteApi.stageLocalPackageFile(file),
+      onBatchFinished: () => setWorkspaceBump((n) => n + 1),
+      onToast: showToast,
+      formatUploadDoneToast: (detail) => t("drawer.fileSentToast", { detail }),
+      formatDownloadDoneToast: (detail) => t("drawer.filePulledToast", { detail }),
+      localizeError: (err) => localizeRemoteError(err, t),
+    }),
+    [showToast, t]
+  );
+
+  const pluginSandboxHostContext = useMemo<PluginIframeSandboxHostContext>(
+    () => ({
+      appVersion: "0.1.9",
+      platform: isNativeMobilePlatform() ? "mobile" : isWebControllerRuntime() ? "web" : "desktop",
+      locale: language,
+      theme,
+      hosts,
+      cloudNodes,
+      discovered,
+      bookmarks,
+      thumbnails,
+      connectingHostIds: effectiveWallConnectingIds,
+      selfDeviceIds: selfDeviceIdSet,
+      windowFullscreen: screenWallFullscreen,
+      canOpenTerminal: terminalPluginEnabled,
+      canOpenTransfer: fileToolsPluginEnabled,
+      canToggleFullscreen: true,
+      storageRevision: wallStorageRevision,
+      workspaceRevision: pluginWorkspaceRevision,
+      fileToolsBridge: {
+        getState: () => {
+          const targets: Array<{ hostId: string; targetId: string; label: string; isCloud?: boolean }> = [];
+          const seen = new Set<string>();
+          for (const h of hosts) {
+            if (!h.connected) continue;
+            seen.add(h.host_id);
+            for (const tg of h.targets) {
+              targets.push({
+                hostId: h.host_id,
+                targetId: tg.id,
+                label: h.targets.length > 1 ? `${h.host_name} · ${tg.name}` : h.host_name,
+              });
+            }
+          }
+          for (const n of cloudNodes) {
+            if (seen.has(n.device_id) || selfDeviceIdSet.has(n.device_id) || !n.online) continue;
+            targets.push({
+              hostId: n.device_id,
+              targetId: n.targets?.[0]?.id ?? "",
+              label: `${n.display_name} (${n.os_platform})`,
+              isCloud: true,
+            });
+          }
+          const remKey = activeHost && activeTarget ? `${activeHost.host_id}:${activeTarget.id}` : "";
+          return {
+            activeHostId: activeHost?.host_id ?? null,
+            activeTargetId: activeTarget?.id ?? null,
+            targets,
+            jobs: fileTransferJobs,
+            allFilesAccessGranted:
+              isAndroidMobile && flavorInfo?.supports_agent_target !== false
+                ? agentHostStatus?.all_files_access_granted
+                : true,
+            isAndroidControllerOnly:
+              isNativeMobilePlatform() && !isIosMobile && flavorInfo?.supports_agent_target === false,
+            rememberedLocalDir: getRememberedLocalDir() ?? "",
+            rememberedRemoteDir: remKey ? (getRememberedRemoteDir(remKey) ?? "") : "",
+          };
+        },
+        selectTarget: ({ hostId, targetId, isCloud }) => {
+          if (isCloud) {
+            const node = cloudNodes.find((n) => n.device_id === hostId);
+            if (node) handleConnectCloudMesh(node, targetId, "transfer");
+            return { ok: true };
+          }
+          const found = hosts.find((h) => h.host_id === hostId);
+          setSelectedHostId(hostId);
+          setSelectedTargetId(targetId || found?.targets[0]?.id || "");
+          return { ok: true };
+        },
+        enqueueTransfers: async (items) => {
+          const specs: FileTransferTaskSpec[] = [];
+          for (const raw of items) {
+            const dir = raw.direction === "pull" ? "pull" : "push";
+            const hid = typeof raw.hostId === "string" ? raw.hostId : activeHost?.host_id ?? "";
+            const tid = typeof raw.targetId === "string" ? raw.targetId : activeTarget?.id ?? "";
+            const fileName = typeof raw.fileName === "string" ? raw.fileName : "file";
+            const sizeBytes = Number(raw.sizeBytes ?? 0);
+            const isDir = Boolean(raw.isDir);
+            if (!hid || !tid) continue;
+            if (dir === "push" && typeof raw.localPath === "string") {
+              const destDir = typeof raw.remoteDir === "string" ? raw.remoteDir : "/";
+              if (isDir) {
+                const expanded = await remoteApi.expandLocalDropPaths([raw.localPath]).catch(() => []);
+                for (const ex of expanded) {
+                  const rel = ex.relativePath.replace(/\\/g, "/");
+                  const idx = rel.lastIndexOf("/");
+                  const sub = idx > 0 ? `${destDir.replace(/\/+$/, "")}/${rel.slice(0, idx)}` : destDir;
+                  if (ex.isDir) {
+                    specs.push({
+                      kind: "create_remote_dir",
+                      hostId: hid,
+                      targetId: tid,
+                      remoteDir: `${destDir.replace(/\/+$/, "")}/${rel}`,
+                      batchDestDir: destDir,
+                    });
+                  } else {
+                    specs.push({
+                      kind: "upload_local",
+                      hostId: hid,
+                      targetId: tid,
+                      localPath: ex.localPath,
+                      fileName: ex.fileName,
+                      sizeBytes: ex.sizeBytes,
+                      destDir: sub,
+                      batchDestDir: destDir,
+                    });
+                  }
+                }
+              } else {
+                specs.push({
+                  kind: "upload_local",
+                  hostId: hid,
+                  targetId: tid,
+                  localPath: raw.localPath,
+                  fileName,
+                  sizeBytes,
+                  destDir,
+                  batchDestDir: destDir,
+                });
+              }
+            } else if (dir === "pull" && typeof raw.remotePath === "string") {
+              const localDest = typeof raw.localDir === "string" ? raw.localDir : "/";
+              specs.push({
+                kind: isDir ? "download_dir" : "download_file",
+                hostId: hid,
+                targetId: tid,
+                remotePath: raw.remotePath,
+                fileName,
+                sizeBytes,
+                localDest,
+              });
+            }
+          }
+          enqueueFileTransferTasks(specs, fileTransferHooks);
+          setWorkspaceBump((n) => n + 1);
+          return { ok: true, count: specs.length };
+        },
+        clearFinished: () => {
+          clearFinishedFileTransferJobs();
+          setWorkspaceBump((n) => n + 1);
+        },
+        pickUploadFiles: ({ hostId, targetId, remoteDir }) =>
+          new Promise((resolve) => {
+            const inp = document.createElement("input");
+            inp.type = "file";
+            inp.multiple = true;
+            inp.onchange = () => {
+              const files = Array.from(inp.files ?? []);
+              if (!files.length) {
+                resolve({ ok: true, count: 0 });
+                return;
+              }
+              const specs: FileTransferTaskSpec[] = files.map((file) => ({
+                kind: "upload_web_file",
+                hostId,
+                targetId,
+                file,
+                fileName: file.name,
+                sizeBytes: file.size,
+                destDir: remoteDir || "/",
+                batchDestDir: remoteDir || "/",
+              }));
+              enqueueFileTransferTasks(specs, fileTransferHooks);
+              setWorkspaceBump((n) => n + 1);
+              resolve({ ok: true, count: specs.length });
+            };
+            inp.click();
+          }),
+        requestAllFilesPermission: async () => {
+          await remoteApi.openAndroidPermissionWizard("all_files");
+          const st = await remoteApi.getAgentHostStatus().catch(() => null);
+          if (st) setAgentHostStatus(st);
+          setWorkspaceBump((n) => n + 1);
+          return { ok: true };
+        },
+        rememberDir: ({ side, targetKey, path }) => {
+          if (side === "remote" && targetKey) setRememberedRemoteDir(targetKey, path);
+          else if (side === "local") setRememberedLocalDir(path);
+        },
+      },
+      appsBridge: {
+        getState: () => {
+          const targets: Array<{ hostId: string; targetId: string; label: string; isCloud?: boolean }> = [];
+          const seen = new Set<string>();
+          for (const h of hosts) {
+            if (!h.connected) continue;
+            for (const tg of h.targets) {
+              const nk = tg.capabilities.node_kind;
+              if (nk === "android_device" || nk === "kuku_vm_instance" || /android/i.test(h.host_platform)) {
+                seen.add(h.host_id);
+                targets.push({
+                  hostId: h.host_id,
+                  targetId: tg.id,
+                  label: h.targets.length > 1 ? `${h.host_name} · ${tg.name}` : h.host_name,
+                });
+              }
+            }
+          }
+          for (const n of cloudNodes) {
+            if (seen.has(n.device_id) || selfDeviceIdSet.has(n.device_id) || !n.online) continue;
+            if (n.node_kind === "android_device" || n.node_kind === "kuku_vm_instance" || /android/i.test(n.os_platform)) {
+              targets.push({
+                hostId: n.device_id,
+                targetId: n.targets?.[0]?.id ?? "",
+                label: `${n.display_name} (${n.os_platform})`,
+                isCloud: true,
+              });
+            }
+          }
+          return {
+            activeHostId: activeHost?.host_id ?? null,
+            activeTargetId: activeTarget?.id ?? null,
+            targets,
+            apps,
+            loadingApps,
+            apkPath: apkPathInput,
+            apkPreview,
+            installingApk,
+            canPinShortcut: !isNativeMobilePlatform() && !isWebControllerRuntime(),
+            canWebClip: isIosMobile,
+          };
+        },
+        selectTarget: ({ hostId, targetId, isCloud }) => {
+          if (isCloud) {
+            const node = cloudNodes.find((n) => n.device_id === hostId);
+            if (node) handleConnectCloudMesh(node, targetId, "none");
+            return { ok: true };
+          }
+          const found = hosts.find((h) => h.host_id === hostId);
+          setSelectedHostId(hostId);
+          setSelectedTargetId(targetId || found?.targets[0]?.id || "");
+          return { ok: true };
+        },
+        refresh: async () => {
+          if (!activeHost || !activeTarget) return { ok: false };
+          setLoadingApps(true);
+          try {
+            const list = await remoteApi.listRemoteApps(activeHost.host_id, activeTarget.id);
+            setApps(list);
+            return { ok: true, count: list.length };
+          } finally {
+            setLoadingApps(false);
+          }
+        },
+        launch: async (packageName, orientation) => {
+          if (!activeHost || !activeTarget) return { ok: false };
+          const found = apps.find((a) => a.package_name === packageName);
+          const ori =
+            orientation === "portrait" || orientation === "landscape"
+              ? orientation
+              : found?.recommended_orientation ?? "auto";
+          await remoteApi.launchRemoteApp(
+            activeHost.host_id,
+            activeTarget.id,
+            packageName,
+            true,
+            ori
+          );
+          handleEnterVmControl(activeHost.host_id, activeTarget);
+          return { ok: true };
+        },
+        pinShortcut: async (packageName) => {
+          const found = apps.find((a) => a.package_name === packageName);
+          if (found) await handlePinShortcut(found);
+          return { ok: true };
+        },
+        downloadWebClip: async (packageName) => {
+          const found = apps.find((a) => a.package_name === packageName);
+          if (found) await handleDownloadIosWebClip(found);
+          return { ok: true };
+        },
+        pickApk: () =>
+          new Promise((resolve) => {
+            const inp = document.createElement("input");
+            inp.type = "file";
+            inp.accept = ".apk";
+            inp.onchange = async () => {
+              const file = inp.files?.[0];
+              if (!file) {
+                resolve({ ok: false });
+                return;
+              }
+              try {
+                const staged = await remoteApi.stageLocalPackageFile(file);
+                setApkPathInput(staged);
+                const prev = await remoteApi.inspectLocalPackage(staged);
+                setApkPreview(prev);
+                setWorkspaceBump((n) => n + 1);
+                resolve({ ok: true, path: staged });
+              } catch (err) {
+                showToast(localizeRemoteError(err, t));
+                resolve({ ok: false });
+              }
+            };
+            inp.click();
+          }),
+        inspectApk: async (path) => {
+          setApkPathInput(path);
+          const prev = await remoteApi.inspectLocalPackage(path);
+          setApkPreview(prev);
+          setWorkspaceBump((n) => n + 1);
+          return prev;
+        },
+        installApk: async (path) => {
+          const effectivePath = (path ?? apkPathInput).trim();
+          if (!activeHost || !activeTarget || !effectivePath) return { ok: false };
+          setInstallingApk(true);
+          try {
+            const outcome = await remoteApi.installLocalPackageToRemote(
+              activeHost.host_id,
+              activeTarget.id,
+              effectivePath,
+              true
+            );
+            showToast(
+              outcome.instant_dedup_hit
+                ? t("drawer.installDedupHit", { pkg: outcome.package_name ?? "APK" })
+                : t("drawer.installSuccess", {
+                    pkg: outcome.package_name ?? "APK",
+                    detail: outcome.detail,
+                  })
+            );
+            return outcome;
+          } finally {
+            setInstallingApk(false);
+          }
+        },
+      },
+      portMappingBridge: {
+        getState: () => ({
+          devices: portMappingDevices,
+          selectedDeviceId: portMappingDeviceId,
+          rules: portMappingRules,
+          ephemeralTunnels,
+          isWebRuntime: isWebControllerRuntime(),
+          connectingDevice: connecting,
+          prefillRequest: portMappingPrefill,
+        }),
+        selectDevice: (devId) => {
+          setPortMappingDeviceId(devId);
+          setWorkspaceBump((n) => n + 1);
+        },
+        connectTunnelOnly: (devId) => {
+          handleConnectTunnelOnly(devId);
+          return { ok: true };
+        },
+        upsertRule: async (input) => {
+          const res = await remoteApi.upsertPortMappingRule(input as unknown as PortMappingUpsertInput);
+          await refreshPortMappingState();
+          scheduleCloudPrefsUpload();
+          return res;
+        },
+        deleteRule: async (ruleId) => {
+          await remoteApi.deletePortMappingRule(ruleId);
+          await refreshPortMappingState();
+          scheduleCloudPrefsUpload();
+          return { ok: true };
+        },
+        toggleRule: async (ruleId, enabled) => {
+          const res = await remoteApi.togglePortMappingRule(ruleId, enabled);
+          await refreshPortMappingState();
+          scheduleCloudPrefsUpload();
+          return res;
+        },
+        probeTarget: ({ deviceId, targetHost, targetPort }) =>
+          remoteApi.probePortMappingTarget({
+            hostId: deviceId,
+            remoteHost: targetHost,
+            remotePort: targetPort,
+          }),
+        pickFreePort: (bindIp) => remoteApi.pickFreeLocalPort(bindIp ?? null),
+        closeEphemeral: async (tunnelId) => {
+          const found = ephemeralTunnels.find((et) => et.tunnel_id === tunnelId);
+          const hid = found?.host_id ?? portMappingDeviceId;
+          if (hid) {
+            await remoteApi.closeEphemeralTunnel(hid, tunnelId);
+            await refreshPortMappingState();
+          }
+          return { ok: true };
+        },
+        triggerRemoteUpgrade: (hostId) => remoteApi.triggerRemoteHostUpdate(hostId),
+      },
+      virtualDisplayBridge: {
+        getState: () => ({
+          hosts: eligibleSecondDisplayHosts.map((o) => ({
+            id: o.id,
+            name: o.name,
+            osPlatform: o.osPlatform,
+            online: o.online,
+            virtualDisplayReady: o.virtualDisplayReady,
+            supportsHideHostCursor: o.supportsHideHostCursor,
+          })),
+          defaultHostId: wirelessSecondDisplayHostId || eligibleSecondDisplayHosts[0]?.id || "",
+          launching: wirelessSecondDisplayBusy,
+          lastError: wirelessSecondDisplayError,
+        }),
+        launch: async (req) => {
+          const option = eligibleSecondDisplayHosts.find((o) => o.id === req.hostId);
+          if (!option) throw new Error("Desktop host unavailable");
+          await handleEnableAndConnectSecondDisplay({
+            option,
+            width: req.width,
+            height: req.height,
+            refreshRate: req.refreshRate === 120 ? 120 : 60,
+            hiDpi: req.hiDpi,
+            touchMode: req.touchMode,
+            hidePhysicalCursor: req.hidePhysicalCursor,
+          });
+          return { ok: true };
+        },
+        openRemoteToAuth: async (hostId) => {
+          const option = eligibleSecondDisplayHosts.find((o) => o.id === hostId);
+          if (option) await handleOpenRemoteDesktopFromSecondDisplay(option);
+          return { ok: true };
+        },
+        dismissError: () => setWirelessSecondDisplayError(null),
+      },
+      powerControlBridge: {
+        getState: () => ({
+          hostSupported: Boolean(agentHostStatus?.supported),
+          hostWolEnabled: Boolean(agentHostStatus?.wol_enabled),
+          hostNicSummary: hostWolSummary,
+          devices: cloudNodes.map((n) => ({
+            id: n.device_id,
+            name: n.display_name,
+            online: n.online,
+            isSelf: selfDeviceIdSet.has(n.device_id),
+          })),
+        }),
+        wakeDevice: (deviceId) => remoteApi.wakeRemoteDevice(deviceId),
+        setHostWol: async ({ enabled, broadcastAddrs }) => {
+          const rep = await remoteApi.inspectLocalWolReadiness().catch(() => null);
+          const macs = rep?.recommended_macs ?? [];
+          const bcasts = broadcastAddrs ?? rep?.recommended_broadcast_addrs ?? ["255.255.255.255"];
+          const st = await remoteApi.setAgentWolConfig({
+            enabled,
+            selectedMacs: macs,
+            broadcastAddrs: bcasts,
+            biosConfirmed: true,
+          });
+          setAgentHostStatus(st);
+          setWorkspaceBump((n) => n + 1);
+          return { ok: true };
+        },
+        inspectHostWol: async () => {
+          const rep = await remoteApi.inspectLocalWolReadiness();
+          const summary = rep.adapters
+            .map((a) => `${a.display_name}: ${a.os_wol_enabled ? "WoL Ready" : "Off"}`)
+            .join(" · ");
+          setHostWolSummary(summary);
+          setWorkspaceBump((n) => n + 1);
+          return { summary, ready: rep.os_ready };
+        },
+        applyHostWolSetup: async () => {
+          const rep = await remoteApi.inspectLocalWolReadiness();
+          const res = await remoteApi.applyLocalWolOsSetup({
+            adapterIds: rep.adapters.map((a) => a.id),
+          });
+          setHostWolSummary(res.message);
+          setWorkspaceBump((n) => n + 1);
+          return { ok: res.applied, summary: res.message };
+        },
+      },
+      keymapBridge: {
+        getState: () => ({
+          presets,
+          activeProfileId: activeKeymap?.package_name?.replace(/^com\.kukuvm\.preset\./, "") ?? null,
+          activeProfileName: activeKeymap?.package_name ?? "",
+        }),
+        activatePreset: async (presetId) => {
+          const prof = await remoteApi.getBuiltinKeymapProfile(
+            presetId,
+            `com.kukuvm.preset.${presetId}`
+          );
+          setActiveKeymap(prof);
+          return { ok: true };
+        },
+        disableActive: () => {
+          setActiveKeymap(null);
+          return { ok: true };
+        },
+        importShareCode: async (code) => {
+          const res = await remoteApi.importCloudKeymapShareCode(code);
+          setWorkspaceBump((n) => n + 1);
+          return res;
+        },
+        exportShareCode: async () => ({
+          code: activeKeymap
+            ? `kuku-keymap://v1/${encodeURIComponent(activeKeymap.package_name)}`
+            : "",
+        }),
+      },
+      hostControlBridge: {
+        getState: () => ({
+          supported: Boolean(agentHostStatus?.supported),
+          platform: flavorInfo?.os_platform ?? "desktop",
+          filesystemScope: agentHostStatus?.filesystem_scope ?? "full_filesystem",
+          allowRemoteTerminal: Boolean(agentHostStatus?.allow_remote_terminal),
+          allowPortMapping: Boolean(agentHostStatus?.allow_port_mapping),
+          mcpAllowed: Boolean(agentHostStatus?.mcp_allowed),
+          hybridGfxEnabled,
+          hostHybridGfxAllowed,
+          keepAwakeActive: hostKeepAwakeActive,
+          totpEnabled: Boolean(trustedHostTotpStatus?.enabled),
+          totpMode: trustedHostTotpStatus?.mode ?? "off",
+          totpExemptTrusted: !(trustedHostTotpStatus?.require_totp_for_trusted ?? false),
+          hasStaticPin: Boolean(
+            agentHostStatus?.has_static_pin || agentHostStatus?.has_custom_password
+          ),
+          pivSupported: !isNativeMobilePlatform() && !isWebControllerRuntime(),
+          pivBound: false,
+          folderMappingDeviceId,
+          emulatorProviders: listRegisteredEmulatorProviders().map((p) => ({
+            pluginId: p.pluginId,
+            engineId: p.engineId,
+            displayName: p.displayName,
+            capabilities: { ...p.capabilities },
+          })),
+        }),
+        setPolicy: async (patch) => {
+          if (
+            typeof patch.allowRemoteTerminal === "boolean" ||
+            typeof patch.mcpAllowed === "boolean" ||
+            typeof patch.filesystemScope === "string"
+          ) {
+            const st = await remoteApi.setAgentTerminalAndMcpOptions({
+              allowRemoteTerminal:
+                typeof patch.allowRemoteTerminal === "boolean"
+                  ? patch.allowRemoteTerminal
+                  : undefined,
+              mcpAllowed: typeof patch.mcpAllowed === "boolean" ? patch.mcpAllowed : undefined,
+              filesystemScope:
+                typeof patch.filesystemScope === "string" ? patch.filesystemScope : undefined,
+            });
+            setAgentHostStatus(st);
+          }
+          if (typeof patch.allowPortMapping === "boolean") {
+            const st = await remoteApi.setAgentPortMappingOptions({
+              allowPortMapping: patch.allowPortMapping,
+            });
+            setAgentHostStatus(st);
+          }
+          if (typeof patch.hybridGfxEnabled === "boolean") {
+            setHybridGfxEnabled(patch.hybridGfxEnabled);
+            try {
+              localStorage.setItem(
+                "kuku_remote_exp_hybrid_gfx_v1",
+                patch.hybridGfxEnabled ? "1" : "0"
+              );
+            } catch {
+              // ignore storage errors
+            }
+          }
+          if (typeof patch.hostHybridGfxAllowed === "boolean") {
+            const allowed = await remoteApi.setHostHybridGfxPolicy(patch.hostHybridGfxAllowed);
+            setHostHybridGfxAllowed(Boolean(allowed));
+          }
+          if (typeof patch.keepAwakeActive === "boolean") {
+            const ka = await remoteApi.setKeepAwakePreferences({
+              enabled: patch.keepAwakeActive,
+            });
+            setHostKeepAwakeActive(Boolean(ka.active));
+          }
+          setWorkspaceBump((n) => n + 1);
+          return { ok: true };
+        },
+        openSurface: async (target, params) => {
+          if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent("kuku:close-plugin-config-dialog"));
+          }
+          if (target === "workspace:kuku.file-tools") setActiveSection("transfer");
+          else if (target === "workspace:kuku.app-launcher") {
+            if (typeof params?.apkPath === "string" && params.apkPath.trim()) {
+              const p = params.apkPath.trim();
+              setApkPathInput(p);
+              void remoteApi
+                .inspectLocalPackage(p)
+                .then((prev) => {
+                  setApkPreview(prev);
+                  setWorkspaceBump((n) => n + 1);
+                })
+                .catch(() => {});
+            }
+            setActiveSection("apps");
+          } else if (target === "modal:kuku.folder-mapping") handleOpenFolderMapping();
+          else if (target === "modal:kuku.port-mapping") setPortMappingModalOpen(true);
+          else if (target === "modal:kuku.virtual-display") handleOpenWirelessSecondDisplay();
+          else if (target === "trusted:host-totp") {
+            void remoteApi
+              .getHostTotpStatus()
+              .then(setTrustedHostTotpStatus)
+              .catch(() => {});
+            setTrustedHostTotpOpen(true);
+          } else if (target === "trusted:power-webhook") {
+            setTrustedPowerWebhookOpen(true);
+          } else if (target === "settings:general") openSettings("general");
+          else if (target === "settings:display") openSettings("display");
+          else if (target === "settings:security") openSettings("security");
+          else if (target === "settings:shortcuts") openSettings("shortcuts");
+          else if (target === "settings:extensions") openSettings("extensions");
+          return { ok: true };
+        },
+      },
+      activeHostId: activeHost?.host_id ?? null,
+      activeTargetId: activeTarget?.id ?? null,
+      activeHost,
+      activeTarget,
+      stageStats: {
+        rttMs: activeHost?.rtt_ms ?? 0,
+        transportKind: activeHost?.transport_kind ?? "unknown",
+        viewportWidth: activeTarget?.resolution?.[0] ?? 0,
+        viewportHeight: activeTarget?.resolution?.[1] ?? 0,
+      },
+      onToast: showToast,
+      onOpenSlot: (target) => {
+        if (target === "settings") openSettings();
+        else setActiveSection(target);
+      },
+      getStageViewport: () => {
+        const vp = viewportRef.current;
+        const sm = stageViewportStateRef.current.scaleMode;
+        const fitMode =
+          sm === "actual_1_1"
+            ? "actual"
+            : sm === "stretch"
+              ? "stretch"
+              : sm === "custom"
+                ? "custom"
+                : "fit";
+        return { scale: vp.zoom, panX: vp.panX, panY: vp.panY, fitMode };
+      },
+      setStageViewport: async (patch) => {
+        const cur = viewportRef.current;
+        let nextZoom = cur.zoom;
+        let nextPanX = cur.panX;
+        let nextPanY = cur.panY;
+        let nextFit = patch.fitMode;
+        if (patch.reset) {
+          nextZoom = 1;
+          nextPanX = 0;
+          nextPanY = 0;
+          nextFit = patch.fitMode ?? "fit";
+        } else {
+          if (patch.scale !== undefined) nextZoom = Math.max(0.25, Math.min(8, patch.scale));
+          if (patch.panX !== undefined) nextPanX = Math.max(-4, Math.min(4, patch.panX));
+          if (patch.panY !== undefined) nextPanY = Math.max(-4, Math.min(4, patch.panY));
+        }
+        const nextVp = { zoom: nextZoom, panX: nextPanX, panY: nextPanY };
+        viewportRef.current = nextVp;
+        setViewport(nextVp);
+        if (nextFit) {
+          const scaleMode =
+            nextFit === "actual"
+              ? "actual_1_1"
+              : nextFit === "stretch"
+                ? "stretch"
+                : nextFit === "custom"
+                  ? "custom"
+                  : "adaptive";
+          const nextStageVp: StageViewportState = {
+            ...stageViewportStateRef.current,
+            scaleMode,
+            ...(patch.reset ? { panOffset: { x: 0, y: 0 } } : {}),
+          };
+          stageViewportStateRef.current = nextStageVp;
+          setStageViewportState(nextStageVp);
+        }
+        const resolvedFit =
+          nextFit ??
+          (stageViewportStateRef.current.scaleMode === "actual_1_1"
+            ? "actual"
+            : stageViewportStateRef.current.scaleMode === "stretch"
+              ? "stretch"
+              : stageViewportStateRef.current.scaleMode === "custom"
+                ? "custom"
+                : "fit");
+        const out = { scale: nextZoom, panX: nextPanX, panY: nextPanY, fitMode: resolvedFit } as const;
+        emitStageViewportChanged(out);
+        return out;
+      },
+      getImeState: () => ({
+        visible: softKeyboardVisible,
+        heightPx: keyboardInsetPx,
+        decoupled: getPluginHudPolicy().decoupleSystemIme,
+      }),
+      setImeVisible: async (visible) => {
+        const bridge = typeof window !== "undefined" ? window.__KUKU_ANDROID_UI__ : undefined;
+        if (bridge) {
+          const ok = visible
+            ? Boolean(bridge.showSoftKeyboard?.())
+            : Boolean(bridge.hideSoftKeyboard?.());
+          emitImeVisibilityChanged({
+            visible,
+            heightPx: visible ? keyboardInsetPx : 0,
+            decoupled: getPluginHudPolicy().decoupleSystemIme,
+          });
+          return { ok, visible };
+        }
+        return { ok: false, visible: softKeyboardVisible };
+      },
+      startSpeechRecognition: async (reqPluginId, opts) => {
+        const bridge = typeof window !== "undefined" ? window.__KUKU_ANDROID_UI__ : undefined;
+        if (bridge?.startSpeechRecognition) {
+          const started = Boolean(
+            bridge.startSpeechRecognition(opts.locale ?? "", Boolean(opts.partialResults))
+          );
+          return {
+            started,
+            supported: Boolean(bridge.isSpeechRecognitionAvailable?.()),
+            ...(started ? {} : { reason: "unavailable_or_permission_denied" }),
+          };
+        }
+        const winAny = typeof window !== "undefined"
+          ? (window as unknown as {
+              SpeechRecognition?: new () => {
+                lang: string;
+                interimResults: boolean;
+                onresult: ((ev: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+                onerror: ((ev: { error?: string }) => void) | null;
+                start: () => void;
+                stop: () => void;
+              };
+              webkitSpeechRecognition?: new () => {
+                lang: string;
+                interimResults: boolean;
+                onresult: ((ev: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
+                onerror: ((ev: { error?: string }) => void) | null;
+                start: () => void;
+                stop: () => void;
+              };
+            })
+          : undefined;
+        const Ctor = winAny?.SpeechRecognition ?? winAny?.webkitSpeechRecognition;
+        if (!Ctor) {
+          return { started: false, supported: false, reason: "unsupported" };
+        }
+        try {
+          const rec = new Ctor();
+          rec.lang = opts.locale ?? language;
+          rec.interimResults = Boolean(opts.partialResults);
+          rec.onresult = (ev) => {
+            const last = ev.results[ev.results.length - 1];
+            const txt = last?.[0]?.transcript ?? "";
+            if (txt) {
+              emitSpeechResult({
+                text: txt,
+                isFinal: Boolean(last.isFinal),
+                locale: rec.lang,
+                targetPluginId: reqPluginId,
+              });
+            }
+          };
+          rec.onerror = (ev) => {
+            emitSpeechResult({
+              text: "",
+              isFinal: true,
+              error: ev.error ?? "error",
+              targetPluginId: reqPluginId,
+            });
+          };
+          (window as unknown as { __kukuActiveSpeechRec?: { stop: () => void } }).__kukuActiveSpeechRec?.stop?.();
+          (window as unknown as { __kukuActiveSpeechRec?: { stop: () => void } }).__kukuActiveSpeechRec = rec;
+          rec.start();
+          return { started: true, supported: true };
+        } catch (err) {
+          return { started: false, supported: true, reason: String(err) };
+        }
+      },
+      stopSpeechRecognition: async () => {
+        const bridge = typeof window !== "undefined" ? window.__KUKU_ANDROID_UI__ : undefined;
+        bridge?.stopSpeechRecognition?.();
+        const wAny = typeof window !== "undefined"
+          ? (window as unknown as { __kukuActiveSpeechRec?: { stop: () => void } })
+          : undefined;
+        try {
+          wAny?.__kukuActiveSpeechRec?.stop?.();
+        } catch {
+          // ignore
+        }
+        return { stopped: true };
+      },
+      captureStageSnapshot: async (opts) => {
+        const src = canvasRef.current;
+        if (!src || src.width === 0 || src.height === 0) {
+          throw new Error("active stage canvas is empty");
+        }
+        const maxW = Math.max(120, Math.min(1920, opts.maxWidth ?? 720));
+        const scale = src.width > maxW ? maxW / src.width : 1;
+        const w = Math.max(1, Math.round(src.width * scale));
+        const h = Math.max(1, Math.round(src.height * scale));
+        const off = document.createElement("canvas");
+        off.width = w;
+        off.height = h;
+        const ctx2d = off.getContext("2d");
+        if (!ctx2d) throw new Error("2d context unavailable");
+        ctx2d.drawImage(src, 0, 0, w, h);
+        const fmt = opts.format === "image/png" ? "image/png" : "image/jpeg";
+        return {
+          dataUrl: off.toDataURL(fmt, opts.quality ?? 0.72),
+          width: w,
+          height: h,
+          format: fmt,
+          capturedAtMs: Date.now(),
+        };
+      },
+      onCaptureTargetThumbnail: async ({ hostId, targetId, maxWidth, knownDhash }) => {
+        const res = await remoteApi.captureTargetThumbnailIfChanged(
+          hostId,
+          targetId,
+          maxWidth,
+          knownDhash
+        );
+        if (!res.unchanged && res.data_url && res.data_url.trim().length > 0) {
+          handleUpdateThumbnail(hostId, targetId, res.data_url);
+        }
+        return {
+          dataUrl: res.data_url ?? null,
+          dhashHex: res.dhash_hex ?? null,
+          unchanged: Boolean(res.unchanged),
+        };
+      },
+      onConnectDevice: ({ hostId, targetId, label, platform, savedAddr }) => {
+        const foundCloud = cloudNodes.find((n) => n.device_id === hostId) ?? null;
+        const foundLan = discovered.find((p) => p.beacon.host_id === hostId) ?? null;
+        const foundBookmark = bookmarks.find((b) => b.host_id === hostId) ?? null;
+        const fakeTile: ResolvedWallTile = {
+          item: {
+            key: `${hostId}:${targetId || "primary"}`,
+            hostId,
+            targetId: targetId || "primary",
+            label: label || hostId,
+            platform: platform || "",
+            savedAddr: savedAddr ?? null,
+            addedAtMs: Date.now(),
+          },
+          state: "ready_unconnected",
+          host: null,
+          target: null,
+          cloudNode: foundCloud,
+          lanPeer: foundLan,
+          bookmark: foundBookmark,
+          displayTitle: label || hostId,
+          subtitle: platform || hostId,
+          platformKind: "linux",
+          isPortrait: false,
+          isHeadlessServer: false,
+          requiresPin: Boolean(foundCloud?.requires_pin || foundLan?.beacon.requires_pin),
+        };
+        handleConnectWallTile(fakeTile);
+      },
+      onOpenDeviceSession: ({ hostId, targetId, mode }) => {
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("kuku:close-plugin-config-dialog"));
+        }
+        if (mode === "terminal") {
+          setSshTerminalContext(null);
+          markHostSessionChannel(hostId, "terminal");
+          setSelectedHostId(hostId);
+          setSelectedTargetId(targetId);
+          setActiveSection("terminal");
+          return;
+        }
+        if (mode === "transfer") {
+          if (!fileToolsPluginEnabled) return;
+          markHostSessionChannel(hostId, "transfer");
+          setSelectedHostId(hostId);
+          setSelectedTargetId(targetId);
+          setActiveSection("transfer");
+          return;
+        }
+        const foundHost = hosts.find((h) => h.host_id === hostId);
+        const foundTarget =
+          foundHost?.targets.find((tg) => tg.id === targetId) ?? foundHost?.targets[0];
+        if (foundHost && foundTarget) {
+          handleEnterVmControl(hostId, foundTarget, mode === "view_only");
+        }
+      },
+      onControlDeviceTarget: ({ hostId, targetId, action }) => {
+        if (action === "start") {
+          const foundHost = hosts.find((h) => h.host_id === hostId);
+          const found = foundHost?.targets.find((tg) => tg.id === targetId);
+          if (foundHost && found) {
+            startTargetIfNeeded(foundHost, found);
+            return;
+          }
+        }
+        void remoteApi
+          .controlRemoteTarget(hostId, targetId, action)
+          .then(refreshHosts)
+          .catch((e) => {
+            showToast(localizeRemoteError(e, t));
+            void refreshHosts();
+          });
+      },
+      onSetWindowFullscreen: async (req) => {
+        const nextFs = req.toggle ? !screenWallFullscreen : Boolean(req.fullscreen);
+        try {
+          const actualFs = await remoteApi.setWindowFullscreen(nextFs);
+          screenWallEnteredFsRef.current = actualFs;
+          setScreenWallFullscreen(actualFs);
+          return { fullscreen: actualFs };
+        } catch {
+          screenWallEnteredFsRef.current = false;
+          setScreenWallFullscreen(false);
+          return { fullscreen: false };
+        }
+      },
+      onReadPluginStorage: (reqPluginId, key) => {
+        if (reqPluginId === "kuku.screen-wall" && key === "wall_config") {
+          return screenWallConfigRef.current;
+        }
+        if (reqPluginId === "kuku.folder-mapping" && key === "folder_mapping_rules") {
+          return folderMappingRules;
+        }
+        try {
+          const raw = window.localStorage.getItem(`kuku_plugin_data_v1:${reqPluginId}:${key}`);
+          return raw ? JSON.parse(raw) : null;
+        } catch {
+          return null;
+        }
+      },
+      onWritePluginStorage: (reqPluginId, key, value) => {
+        if (reqPluginId === "kuku.screen-wall" && key === "wall_config" && value && typeof value === "object") {
+          const next = value as ScreenWallConfig;
+          screenWallConfigRef.current = next;
+          setScreenWallConfig(next);
+          return true;
+        }
+        if (reqPluginId === "kuku.folder-mapping" && key === "folder_mapping_rules" && Array.isArray(value)) {
+          handleFolderMappingRulesChanged(value as FolderMappingRule[]);
+          return true;
+        }
+        return false;
+      },
+      injectStageInput: async (action) => {
+        if (!activeHost || !activeTarget) {
+          throw new Error("no active remote session");
+        }
+        const kind = String(action.kind ?? "");
+        const x = Number(action.x ?? 0);
+        const y = Number(action.y ?? 0);
+        const btn =
+          action.button === "right" ? 2 : action.button === "middle" ? 4 : 1;
+        if (kind === "mouse_move") {
+          await remoteApi.sendRemotePointer(activeHost.host_id, Boolean(action.relative), 0, Math.round(x), Math.round(y));
+        } else if (kind === "mouse_down") {
+          await remoteApi.sendRemotePointer(activeHost.host_id, false, btn, Math.round(x), Math.round(y));
+        } else if (kind === "mouse_up") {
+          await remoteApi.sendRemotePointer(activeHost.host_id, false, 0, Math.round(x), Math.round(y));
+        } else if (kind === "mouse_click") {
+          await remoteApi.sendRemotePointer(activeHost.host_id, false, btn, Math.round(x), Math.round(y));
+          await remoteApi.sendRemotePointer(activeHost.host_id, false, 0, Math.round(x), Math.round(y));
+        } else if (kind === "mouse_long_press") {
+          const holdMs = Math.max(200, Math.min(3000, Number(action.holdMs ?? 550)));
+          await remoteApi.sendRemotePointer(activeHost.host_id, false, btn, Math.round(x), Math.round(y));
+          await new Promise((r) => window.setTimeout(r, holdMs));
+          await remoteApi.sendRemotePointer(activeHost.host_id, false, 0, Math.round(x), Math.round(y));
+        } else if (kind === "mouse_wheel") {
+          await remoteApi.sendRemoteWheel(activeHost.host_id, Boolean(action.lineUnits), Number(action.dx ?? 0), Number(action.dy ?? 0));
+        } else if (kind === "trackpad_gesture") {
+          await remoteApi.sendRemoteTrackpadGesture(
+            activeHost.host_id,
+            Number(action.gestureKind ?? 0),
+            Number(action.phase ?? 0),
+            Number(action.value ?? 0),
+            Number(action.auxValue ?? 0)
+          );
+        } else if (kind === "key_combo" && typeof action.combo === "string") {
+          await remoteApi.sendRemoteKeyCombo(activeHost.host_id, activeTarget.id, action.combo);
+        } else if (kind === "text_type" && typeof action.text === "string") {
+          await remoteApi.sendRemoteText(activeHost.host_id, action.text);
+        }
+      },
+    }),
+    [
+      theme,
+      language,
+      hosts,
+      cloudNodes,
+      discovered,
+      bookmarks,
+      thumbnails,
+      effectiveWallConnectingIds,
+      selfDeviceIdSet,
+      screenWallFullscreen,
+      terminalPluginEnabled,
+      fileToolsPluginEnabled,
+      wallStorageRevision,
+      pluginWorkspaceRevision,
+      fileTransferJobs,
+      fileTransferHooks,
+      isAndroidMobile,
+      isIosMobile,
+      flavorInfo,
+      agentHostStatus,
+      handleConnectCloudMesh,
+      apps,
+      loadingApps,
+      apkPathInput,
+      apkPreview,
+      installingApk,
+      handlePinShortcut,
+      handleDownloadIosWebClip,
+      portMappingDevices,
+      portMappingDeviceId,
+      portMappingRules,
+      ephemeralTunnels,
+      connecting,
+      portMappingPrefill,
+      handleConnectTunnelOnly,
+      refreshPortMappingState,
+      scheduleCloudPrefsUpload,
+      eligibleSecondDisplayHosts,
+      wirelessSecondDisplayHostId,
+      wirelessSecondDisplayBusy,
+      wirelessSecondDisplayError,
+      handleEnableAndConnectSecondDisplay,
+      handleOpenRemoteDesktopFromSecondDisplay,
+      hostWolSummary,
+      presets,
+      activeKeymap,
+      hybridGfxEnabled,
+      hostHybridGfxAllowed,
+      hostKeepAwakeActive,
+      trustedHostTotpStatus,
+      folderMappingDeviceId,
+      folderMappingRules,
+      handleFolderMappingRulesChanged,
+      handleOpenFolderMapping,
+      handleOpenWirelessSecondDisplay,
+      activeHost,
+      activeTarget,
+      showToast,
+      openSettings,
+      handleUpdateThumbnail,
+      handleConnectWallTile,
+      handleEnterVmControl,
+      startTargetIfNeeded,
+      refreshHosts,
+      t,
+    ]
+  );
+
+
   const renderSettingsView = () => (
     <SettingsCenterView
       announcementsButton={announcementsButton}
@@ -23968,64 +25295,127 @@ export default function App() {
       />
 
       {folderMappingPluginEnabled && folderMappingModalOpen && (
-        <PluginSlotErrorBoundary pluginId="kuku.folder-mapping">
-          <Suspense fallback={null}>
-            <LazyFolderMappingPanel
-              open={folderMappingModalOpen}
-              t={t}
-              hosts={hosts}
-              selectedDeviceId={folderMappingDeviceId}
-              rules={folderMappingRules}
-              onRulesChanged={handleFolderMappingRulesChanged}
-              onClose={() => setFolderMappingModalOpen(false)}
-              onShowToast={showToast}
-            />
-          </Suspense>
-        </PluginSlotErrorBoundary>
+        <Dialog open={folderMappingModalOpen} onOpenChange={setFolderMappingModalOpen}>
+          <DialogContent className="w-[min(calc(100dvw-24px),50rem)] max-w-3xl sm:max-w-3xl p-0 overflow-hidden gap-0">
+            <DialogHeader className="px-5 pt-4 pb-3 border-b border-border/60">
+              <DialogTitle>{t("pluginCatalog.folderMapping.title")}</DialogTitle>
+              <DialogDescription>{t("pluginCatalog.folderMapping.desc")}</DialogDescription>
+            </DialogHeader>
+            <PluginSlotErrorBoundary pluginId="kuku.folder-mapping">
+              <PluginIframeSandbox
+                pluginId="kuku.folder-mapping"
+                entryPath="ui/index.html?surface=modal"
+                permissions={
+                  getOfficialPluginDescriptor("kuku.folder-mapping")?.permissions ?? [
+                    "storage.local",
+                    "ui.settings",
+                    "ui.workspace",
+                    "device.list:read",
+                    "fs.scoped:readwrite",
+                    "krp.ext:send",
+                  ]
+                }
+                title={t("pluginCatalog.folderMapping.title")}
+                hostContext={pluginSandboxHostContext}
+                allowStaticBundledInStore
+                className="block h-[min(70dvh,500px)] w-full border-0 bg-background"
+              />
+            </PluginSlotErrorBoundary>
+          </DialogContent>
+        </Dialog>
       )}
 
       {portMappingModalOpen && (
-        <PluginSlotErrorBoundary pluginId="kuku.port-mapping">
-          <Suspense fallback={null}>
-            <LazyPortMappingPanel
-              open={portMappingModalOpen}
-              devices={portMappingDevices}
-              selectedDeviceId={portMappingDeviceId}
-              onSelectDevice={(devId) => setPortMappingDeviceId(devId)}
-              rules={portMappingRules}
-              ephemeralTunnels={ephemeralTunnels}
-              isWebRuntime={isWebControllerRuntime()}
-              isMobilePlatform={isMobileClient()}
-              connectingDevice={connecting}
-              onConnectTunnelOnly={(devId) => handleConnectTunnelOnly(devId)}
-              onRefresh={() => {
-                void refreshPortMappingState();
+        <Dialog
+          open={portMappingModalOpen}
+          onOpenChange={(open) => {
+            setPortMappingModalOpen(open);
+            if (!open) setPortMappingPrefill(null);
+          }}
+        >
+          <DialogContent className="w-[min(calc(100dvw-24px),54rem)] max-w-4xl sm:max-w-4xl p-0 overflow-hidden gap-0">
+            <DialogHeader className="px-5 pt-4 pb-3 border-b border-border/60">
+              <DialogTitle>{t("pluginCatalog.portMapping.title")}</DialogTitle>
+              <DialogDescription>{t("pluginCatalog.portMapping.desc")}</DialogDescription>
+            </DialogHeader>
+            <PluginSlotErrorBoundary pluginId="kuku.port-mapping">
+              <PluginIframeSandbox
+                pluginId="kuku.port-mapping"
+                entryPath="ui/index.html?surface=modal"
+                permissions={
+                  getOfficialPluginDescriptor("kuku.port-mapping")?.permissions ?? [
+                    "storage.local",
+                    "ui.settings",
+                    "ui.workspace",
+                    "device.list:read",
+                    "krp.ext:send",
+                  ]
+                }
+                title={t("pluginCatalog.portMapping.title")}
+                hostContext={pluginSandboxHostContext}
+                allowStaticBundledInStore={false}
+                className="block h-[min(76dvh,640px)] w-full border-0 bg-background"
+              />
+            </PluginSlotErrorBoundary>
+          </DialogContent>
+        </Dialog>
+      )}
+
+      {trustedHostTotpOpen && (
+        <Dialog open={trustedHostTotpOpen} onOpenChange={setTrustedHostTotpOpen}>
+          <DialogContent className="w-[min(calc(100dvw-24px),36rem)] max-h-[84dvh] max-w-xl overflow-y-auto">
+            <DialogHeader>
+              <DialogTitle>{t("pluginCatalog.hostTotp.title")}</DialogTitle>
+              <DialogDescription>{t("pluginCatalog.hostTotp.desc")}</DialogDescription>
+            </DialogHeader>
+            <HostConnectionTotpPanel
+              status={trustedHostTotpStatus}
+              hasStaticPin={Boolean(
+                agentHostStatus?.has_static_pin || agentHostStatus?.has_custom_password
+              )}
+              onRefresh={async () => {
+                const next = await remoteApi.getHostTotpStatus();
+                setTrustedHostTotpStatus(next);
               }}
-              onRulesChanged={() => {
-                void refreshPortMappingState();
-                scheduleCloudPrefsUpload();
+              onSetup={(pw) => remoteApi.setupHostTotp(pw)}
+              onConfirm={async (code, mode) => {
+                const res = await remoteApi.confirmHostTotp(code, mode);
+                const next = await remoteApi.getHostTotpStatus().catch(() => null);
+                if (next) setTrustedHostTotpStatus(next);
+                return res;
               }}
-              onTriggerRemoteUpgrade={(hostId) => {
-                void remoteApi
-                  .triggerRemoteHostUpdate(hostId)
-                  .then(() => showToast(t("portMapping.upgradeHostBtn")))
-                  .catch((e) => {
-                    if (isExpectedHandoffDisconnectError(e)) {
-                      showToast(t("stage.hostOtaStageHandoff"));
-                    } else {
-                      showToast(localizeRemoteError(e, t));
-                    }
-                  });
+              onDisable={async (opts) => {
+                const next = await remoteApi.disableHostTotp(opts);
+                setTrustedHostTotpStatus(next);
+                return next;
               }}
-              onClose={() => {
-                setPortMappingModalOpen(false);
-                setPortMappingPrefill(null);
+              onRegenerateRecovery={(code) => remoteApi.regenerateHostTotpRecovery(code)}
+              onUpdatePolicy={async (opts) => {
+                const next = await remoteApi.setHostTotpPolicy(opts);
+                setTrustedHostTotpStatus(next);
+                return next;
               }}
-              onShowToast={showToast}
-              prefillRequest={portMappingPrefill}
             />
-          </Suspense>
-        </PluginSlotErrorBoundary>
+          </DialogContent>
+        </Dialog>
+      )}
+
+      {trustedPowerWebhookOpen && (
+        <Dialog open={trustedPowerWebhookOpen} onOpenChange={setTrustedPowerWebhookOpen}>
+          <DialogContent className="w-[min(calc(100dvw-24px),40rem)] max-h-[84dvh] max-w-2xl overflow-y-auto">
+            <DialogHeader>
+              <DialogTitle>{t("pluginCatalog.powerControl.title")}</DialogTitle>
+              <DialogDescription>{t("pluginCatalog.powerControl.desc")}</DialogDescription>
+            </DialogHeader>
+            <RemotePowerWebhookSettings
+              t={t}
+              cloudNodes={cloudNodes}
+              hosts={hosts}
+              selfDeviceId={account?.device_id ?? null}
+              onShowToast={showToast}
+            />
+          </DialogContent>
+        </Dialog>
       )}
 
       {disconnectConfirmHostId && (
@@ -24674,26 +26064,20 @@ export default function App() {
       })()}
 
       {wirelessSecondDisplayOpen && (
-        <PluginSlotErrorBoundary pluginId="kuku.virtual-display">
-          <Suspense fallback={null}>
-            <LazyWirelessSecondDisplayModal
-              open={wirelessSecondDisplayOpen}
-              onClose={() => {
-                setWirelessSecondDisplayOpen(false);
-                setWirelessSecondDisplayError(null);
-              }}
-              t={t}
-              options={eligibleSecondDisplayHosts}
-              initialHostId={wirelessSecondDisplayHostId}
-              isMobile={isMobileUi}
-              busy={wirelessSecondDisplayBusy}
-              error={wirelessSecondDisplayError}
-              onDismissError={() => setWirelessSecondDisplayError(null)}
-              onOpenRemoteDesktop={handleOpenRemoteDesktopFromSecondDisplay}
-              onEnableAndConnect={handleEnableAndConnectSecondDisplay}
-            />
-          </Suspense>
-        </PluginSlotErrorBoundary>
+        <WirelessSecondDisplayModal
+          open={wirelessSecondDisplayOpen}
+          onOpenChange={(open) => {
+            setWirelessSecondDisplayOpen(open);
+            if (!open) setWirelessSecondDisplayError(null);
+          }}
+          hosts={eligibleSecondDisplayHosts}
+          initialHostId={wirelessSecondDisplayHostId}
+          busy={wirelessSecondDisplayBusy}
+          error={wirelessSecondDisplayError}
+          isTouchDevice={isMobileUi}
+          onLaunch={(params) => handleEnableAndConnectSecondDisplay(params)}
+          onOpenRemoteDesktop={(option) => handleOpenRemoteDesktopFromSecondDisplay(option)}
+        />
       )}
 
       {secondDisplayStageProvisioning &&
@@ -24885,6 +26269,258 @@ export default function App() {
     </>
   );
 
+  const [diskMigrationIds, setDiskMigrationIds] = useState<string[]>([]);
+
+  useEffect(() => {
+    if (isWebControllerRuntime() || windowView.kind === "crash" || windowView.kind === "host-guard") {
+      return;
+    }
+    pluginRegistry.attachNativeSyncBridge({
+      setState: setNativePluginHostState,
+      saveConfig: saveNativePluginIsolatedConfig,
+      recordFault: recordNativePluginFault,
+      clearQuarantine: clearNativePluginQuarantine,
+    });
+    attachNativeHostGuardLayoutBridge((layout) =>
+      remoteApi.setHostGuardThemeLayout(layout)
+    );
+    let cancelled = false;
+    void hydratePluginRegistryFromNativeHost({
+      getSnapshot: () => getNativePluginHostSnapshot() as Promise<NativePluginHostSnapshotLike>,
+      detectDiskMigrations: detectNativeLegacyDiskPluginMigrations,
+    }).then((ids) => {
+      if (!cancelled && ids.length > 0) {
+        setDiskMigrationIds(ids);
+      }
+    });
+    return () => {
+      cancelled = true;
+      pluginRegistry.attachNativeSyncBridge(null);
+      attachNativeHostGuardLayoutBridge(null);
+    };
+  }, [windowView.kind]);
+
+  const pluginMigrationSignals = useMemo<LegacyMigrationSignals>(() => {
+    let hasCustomTouchKeymapPlans = false;
+    try {
+      hasCustomTouchKeymapPlans = loadTouchKeymapStore().plans.some((p) => !p.builtin);
+    } catch {
+      hasCustomTouchKeymapPlans = false;
+    }
+    return {
+      hasPortMappingRules:
+        portMappingRules.length > 0 || diskMigrationIds.includes("kuku.port-mapping"),
+      hasScreenWallPins: screenWallConfig.items.length > 0,
+      hasCustomTouchKeymapPlans,
+      hasHostTotp:
+        Boolean(agentHostStatus?.host_totp_enabled) ||
+        diskMigrationIds.includes("kuku.host-totp"),
+      hasPowerWolOrWebhook:
+        Boolean(agentHostStatus?.wol_enabled) ||
+        diskMigrationIds.includes("kuku.power-control"),
+      hasMcpGatewayEnabled: diskMigrationIds.includes("kuku.mcp-gateway"),
+      hasClipboardFileSyncOrFsScope: Boolean(
+        clipboardFileSyncEnabled ||
+          (agentHostStatus?.filesystem_scope &&
+            agentHostStatus.filesystem_scope !== "full_filesystem")
+      ),
+      hasVirtualDisplayActive: Boolean(agentHostStatus?.headless_virtual_display),
+      hasHybridGfxActive: Boolean(hybridGfxEnabled),
+      hasKuKuVmHosts:
+        hosts.some((h) =>
+          isKnownEmulatorHost({
+            targets: h.targets,
+            osPlatform: h.host_platform,
+            nodeKind: h.targets[0]?.capabilities.node_kind,
+            hostName: h.host_name,
+          })
+        ) ||
+        cloudNodes.some((n) =>
+          isKnownEmulatorHost({
+            targets: n.targets,
+            osPlatform: n.os_platform,
+            nodeKind: n.node_kind,
+            hostName: n.display_name,
+          })
+        ),
+    };
+  }, [
+    portMappingRules.length,
+    screenWallConfig.items.length,
+    agentHostStatus?.host_totp_enabled,
+    agentHostStatus?.wol_enabled,
+    agentHostStatus?.filesystem_scope,
+    agentHostStatus?.headless_virtual_display,
+    clipboardFileSyncEnabled,
+    hybridGfxEnabled,
+    diskMigrationIds,
+    hosts,
+    cloudNodes,
+  ]);
+
+  const handleOpenPluginWorkspace = useCallback(
+    (pluginId: OfficialPluginId) => {
+      switch (pluginId) {
+        case "kuku.screen-wall":
+          setActiveSection("wall");
+          break;
+        case "kuku.file-tools":
+          setActiveSection("transfer");
+          break;
+        case "kuku.app-launcher":
+          setActiveSection("apps");
+          break;
+        case "kuku.terminal":
+          setActiveSection("terminal");
+          break;
+        case "kuku.port-mapping":
+          setPortMappingModalOpen(true);
+          break;
+        case "kuku.folder-mapping":
+          setFolderMappingModalOpen(true);
+          break;
+        default:
+          openSettings("extensions");
+          break;
+      }
+    },
+    [handleOpenWirelessSecondDisplay, openSettings]
+  );
+
+  useEffect(() => {
+    emitPluginBusEvent({
+      name: activeHost?.connected && activeTarget ? "session.connected" : "session.disconnected",
+      params: {
+        hostId: activeHost?.host_id ?? null,
+        targetId: activeTarget?.id ?? null,
+      },
+    });
+  }, [activeHost?.host_id, activeHost?.connected, activeTarget?.id]);
+
+  useEffect(() => {
+    emitStageCursorShapeChanged(remoteCursorCss);
+  }, [remoteCursorCss]);
+
+  useEffect(() => {
+    emitImeVisibilityChanged({
+      visible: softKeyboardVisible,
+      heightPx: keyboardInsetPx,
+      decoupled: getPluginHudPolicy().decoupleSystemIme,
+    });
+  }, [softKeyboardVisible, keyboardInsetPx]);
+
+  useEffect(() => {
+    const sm = stageViewportState.scaleMode;
+    emitStageViewportChanged({
+      scale: viewport.zoom,
+      panX: viewport.panX,
+      panY: viewport.panY,
+      fitMode:
+        sm === "actual_1_1"
+          ? "actual"
+          : sm === "stretch"
+            ? "stretch"
+            : sm === "custom"
+              ? "custom"
+              : "fit",
+    });
+  }, [viewport.zoom, viewport.panX, viewport.panY, stageViewportState.scaleMode]);
+
+  useEffect(() => {
+    const onNativeSpeech = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ text?: string; isFinal?: boolean; error?: string | null }>).detail;
+      if (!detail) return;
+      emitSpeechResult({
+        text: typeof detail.text === "string" ? detail.text : "",
+        isFinal: Boolean(detail.isFinal),
+        ...(detail.error ? { error: String(detail.error) } : {}),
+      });
+    };
+    window.addEventListener("kuku-speech-result", onNativeSpeech);
+    return () => window.removeEventListener("kuku-speech-result", onNativeSpeech);
+  }, []);
+
+  const renderPluginCenterView = () => (
+    <PluginSlotErrorBoundary pluginId="core.plugins">
+      <Suspense
+        fallback={
+          <div className="p-6 text-xs text-muted-foreground">{t("plugins.loadingPanel")}</div>
+        }
+      >
+        <LazyPluginCenterView
+          t={t}
+          isWebRuntime={isWebControllerRuntime()}
+          isNativeMobilePlatform={isNativeMobilePlatform()}
+          isMobile={isMobileUi}
+          currentLocale={language}
+          onBack={() =>
+            setActiveSection(
+              windowView.kind === "settings"
+                ? "settings"
+                : prevNonPluginSectionRef.current || "devices"
+            )
+          }
+          onBackMobile={() => openSettings()}
+          backHandlerRef={pluginsBackHandlerRef}
+          migrationSignals={pluginMigrationSignals}
+          cloudApiBase={account?.cloud_url ?? ""}
+          isSignedIn={Boolean(account?.signed_in)}
+          authToken={
+            isWebControllerRuntime()
+              ? (loadWebAuthSession()?.access_token ?? undefined)
+              : undefined
+          }
+          onShowToast={showToast}
+          onOpenSettingsSection={(sec) => openSettings(sec)}
+          onOpenPluginWorkspace={handleOpenPluginWorkspace}
+          sandboxHostContext={pluginSandboxHostContext}
+          richPanelContext={{
+            agentHostStatus,
+            cloudNodes,
+            hosts,
+            selfDeviceId: account?.device_id ?? null,
+            hasStaticPin: Boolean(
+              agentHostStatus?.has_static_pin || agentHostStatus?.has_custom_password
+            ),
+            onRefreshAgentStatus: () => {
+              void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+              void remoteApi.getDesktopPermissions().then(setDesktopPermissions).catch(() => {});
+            },
+            onShowToast: showToast,
+            onOpenFolderMapping: () => handleOpenFolderMapping(),
+            folderMappingRuleCount: folderMappingRules.length,
+            onUpdateTerminalAndMcpOptions: (opts: {
+              allowRemoteTerminal?: boolean;
+              allowGuestPowerControl?: boolean;
+              mcpAllowed?: boolean;
+              filesystemScope?: string;
+            }) => {
+              void remoteApi
+                .setAgentTerminalAndMcpOptions(opts)
+                .then(setAgentHostStatus)
+                .catch((e) => showToast(localizeRemoteError(e, t)));
+            },
+            onUpdatePortMappingOptions: (opts: {
+              allowPortMapping?: boolean;
+              portMappingScope?: string;
+            }) => {
+              void remoteApi
+                .setAgentPortMappingOptions(opts)
+                .then(setAgentHostStatus)
+                .catch((e) => showToast(localizeRemoteError(e, t)));
+            },
+            onOpenPortMapping: () => setPortMappingModalOpen(true),
+            onOpenPluginWorkspace: handleOpenPluginWorkspace,
+            onOpenLegacyFullSettings: () => openSettings("extensions"),
+            onOpenShortcutsSettings: () => openSettings("shortcuts"),
+            onOpenDisplaySettings: () => openSettings("display"),
+            onOpenGeneralSettings: () => openSettings("general"),
+          }}
+        />
+      </Suspense>
+    </PluginSlotErrorBoundary>
+  );
+
   // Standalone single-app chrome-free layout (`docs/08` §7.3)
   if (standaloneReq) {
     return (
@@ -24974,8 +26610,14 @@ export default function App() {
         className={`kr-shell${isMobileUi ? " kr-is-mobile" : ""}`}
         style={{ display: "flex", flexDirection: "column" }}
       >
-        {renderSettingsView()}
+        {activeSection === "plugins" ? renderPluginCenterView() : renderSettingsView()}
         {sharedModals}
+        <PluginFloatingDock hostContext={pluginSandboxHostContext} />
+        <PluginSurfaceHost
+          hostContext={pluginSandboxHostContext}
+          isMobile={isMobileUi}
+          closeLabel={t("plugins.surfaceCloseBtn")}
+        />
       </div>
     );
   }
@@ -24988,6 +26630,12 @@ export default function App() {
       >
         {renderStageView(true)}
         {sharedModals}
+        <PluginFloatingDock hostContext={pluginSandboxHostContext} />
+        <PluginSurfaceHost
+          hostContext={pluginSandboxHostContext}
+          isMobile={isStageMobile}
+          closeLabel={t("plugins.surfaceCloseBtn")}
+        />
       </div>
     );
   }
@@ -25000,671 +26648,37 @@ export default function App() {
   const isMobileTerminalActive = Boolean(isMobileUi && activeSection === "terminal");
   const isMobileTerminalFullscreen = Boolean(isMobileTerminalActive && terminalFullscreen);
 
-  const [diskMigrationIds, setDiskMigrationIds] = useState<string[]>([]);
-
-  useEffect(() => {
-    if (isWebControllerRuntime()) {
-      return;
-    }
-    pluginRegistry.attachNativeSyncBridge({
-      setState: setNativePluginHostState,
-      saveConfig: saveNativePluginIsolatedConfig,
-      recordFault: recordNativePluginFault,
-      clearQuarantine: clearNativePluginQuarantine,
-    });
-    attachNativeHostGuardLayoutBridge((layout) =>
-      remoteApi.setHostGuardThemeLayout(layout)
-    );
-    let cancelled = false;
-    void hydratePluginRegistryFromNativeHost({
-      getSnapshot: () => getNativePluginHostSnapshot() as Promise<NativePluginHostSnapshotLike>,
-      detectDiskMigrations: detectNativeLegacyDiskPluginMigrations,
-    }).then((ids) => {
-      if (!cancelled && ids.length > 0) {
-        setDiskMigrationIds(ids);
-      }
-    });
-    return () => {
-      cancelled = true;
-      pluginRegistry.attachNativeSyncBridge(null);
-      attachNativeHostGuardLayoutBridge(null);
-    };
-  }, []);
-
-  const pluginMigrationSignals = useMemo<LegacyMigrationSignals>(() => {
-    let hasCustomTouchKeymapPlans = false;
-    try {
-      hasCustomTouchKeymapPlans = loadTouchKeymapStore().plans.some((p) => !p.builtin);
-    } catch {
-      hasCustomTouchKeymapPlans = false;
-    }
-    return {
-      hasPortMappingRules:
-        portMappingRules.length > 0 || diskMigrationIds.includes("kuku.port-mapping"),
-      hasScreenWallPins: screenWallConfig.items.length > 0,
-      hasCustomTouchKeymapPlans,
-      hasHostTotp:
-        Boolean(agentHostStatus?.host_totp_enabled) ||
-        diskMigrationIds.includes("kuku.host-totp"),
-      hasPowerWolOrWebhook:
-        Boolean(agentHostStatus?.wol_enabled) ||
-        diskMigrationIds.includes("kuku.power-control"),
-      hasMcpGatewayEnabled: diskMigrationIds.includes("kuku.mcp-gateway"),
-      hasClipboardFileSyncOrFsScope: Boolean(
-        clipboardFileSyncEnabled ||
-          (agentHostStatus?.filesystem_scope &&
-            agentHostStatus.filesystem_scope !== "full_filesystem")
-      ),
-      hasVirtualDisplayActive: Boolean(agentHostStatus?.headless_virtual_display),
-      hasHybridGfxActive: Boolean(hybridGfxEnabled),
-      hasKuKuVmHosts:
-        hosts.some((h) =>
-          isKnownEmulatorHost({
-            targets: h.targets,
-            osPlatform: h.host_platform,
-            nodeKind: h.targets[0]?.capabilities.node_kind,
-            hostName: h.host_name,
-          })
-        ) ||
-        cloudNodes.some((n) =>
-          isKnownEmulatorHost({
-            targets: n.targets,
-            osPlatform: n.os_platform,
-            nodeKind: n.node_kind,
-            hostName: n.display_name,
-          })
-        ),
-    };
-  }, [
-    portMappingRules.length,
-    screenWallConfig.items.length,
-    agentHostStatus?.host_totp_enabled,
-    agentHostStatus?.wol_enabled,
-    agentHostStatus?.filesystem_scope,
-    agentHostStatus?.headless_virtual_display,
-    clipboardFileSyncEnabled,
-    hybridGfxEnabled,
-    diskMigrationIds,
-    hosts,
-    cloudNodes,
-  ]);
-
-  const handleOpenPluginWorkspace = useCallback(
-    (pluginId: OfficialPluginId) => {
-      switch (pluginId) {
-        case "kuku.screen-wall":
-          setActiveSection("wall");
-          break;
-        case "kuku.file-tools":
-          setActiveSection("transfer");
-          break;
-        case "kuku.app-launcher":
-          setActiveSection("apps");
-          break;
-        case "kuku.terminal":
-          setActiveSection("terminal");
-          break;
-        case "kuku.port-mapping":
-          setPortMappingModalOpen(true);
-          break;
-        case "kuku.folder-mapping":
-          setFolderMappingModalOpen(true);
-          break;
-        case "kuku.virtual-display":
-          handleOpenWirelessSecondDisplay();
-          break;
-        default:
-          openSettings("extensions");
-          break;
-      }
-    },
-    [handleOpenWirelessSecondDisplay, openSettings]
-  );
-
-  const pluginSandboxHostContext = useMemo<PluginIframeSandboxHostContext>(
-    () => ({
-      appVersion: "0.1.9",
-      platform: isNativeMobilePlatform() ? "mobile" : isWebControllerRuntime() ? "web" : "desktop",
-      locale: language,
-      theme,
-      hosts,
-      activeHostId: activeHost?.host_id ?? null,
-      activeTargetId: activeTarget?.id ?? null,
-      activeHost,
-      activeTarget,
-      stageStats: {
-        rttMs: activeHost?.rtt_ms ?? 0,
-        transportKind: activeHost?.transport_kind ?? "unknown",
-        viewportWidth: activeTarget?.resolution?.[0] ?? 0,
-        viewportHeight: activeTarget?.resolution?.[1] ?? 0,
-      },
-      onToast: showToast,
-      onOpenSlot: (target) => {
-        if (target === "settings") openSettings();
-        else setActiveSection(target);
-      },
-      getStageViewport: () => {
-        const vp = viewportRef.current;
-        const sm = stageViewportStateRef.current.scaleMode;
-        const fitMode =
-          sm === "actual_1_1"
-            ? "actual"
-            : sm === "stretch"
-              ? "stretch"
-              : sm === "custom"
-                ? "custom"
-                : "fit";
-        return { scale: vp.zoom, panX: vp.panX, panY: vp.panY, fitMode };
-      },
-      setStageViewport: async (patch) => {
-        const cur = viewportRef.current;
-        let nextZoom = cur.zoom;
-        let nextPanX = cur.panX;
-        let nextPanY = cur.panY;
-        let nextFit = patch.fitMode;
-        if (patch.reset) {
-          nextZoom = 1;
-          nextPanX = 0;
-          nextPanY = 0;
-          nextFit = patch.fitMode ?? "fit";
-        } else {
-          if (patch.scale !== undefined) nextZoom = Math.max(0.25, Math.min(8, patch.scale));
-          if (patch.panX !== undefined) nextPanX = Math.max(-4, Math.min(4, patch.panX));
-          if (patch.panY !== undefined) nextPanY = Math.max(-4, Math.min(4, patch.panY));
-        }
-        const nextVp = { zoom: nextZoom, panX: nextPanX, panY: nextPanY };
-        viewportRef.current = nextVp;
-        setViewport(nextVp);
-        if (nextFit) {
-          const scaleMode =
-            nextFit === "actual"
-              ? "actual_1_1"
-              : nextFit === "stretch"
-                ? "stretch"
-                : nextFit === "custom"
-                  ? "custom"
-                  : "adaptive";
-          const nextStageVp: StageViewportState = {
-            ...stageViewportStateRef.current,
-            scaleMode,
-            ...(patch.reset ? { panOffset: { x: 0, y: 0 } } : {}),
-          };
-          stageViewportStateRef.current = nextStageVp;
-          setStageViewportState(nextStageVp);
-        }
-        const resolvedFit =
-          nextFit ??
-          (stageViewportStateRef.current.scaleMode === "actual_1_1"
-            ? "actual"
-            : stageViewportStateRef.current.scaleMode === "stretch"
-              ? "stretch"
-              : stageViewportStateRef.current.scaleMode === "custom"
-                ? "custom"
-                : "fit");
-        const out = { scale: nextZoom, panX: nextPanX, panY: nextPanY, fitMode: resolvedFit } as const;
-        emitStageViewportChanged(out);
-        return out;
-      },
-      getImeState: () => ({
-        visible: softKeyboardVisible,
-        heightPx: keyboardInsetPx,
-        decoupled: getPluginHudPolicy().decoupleSystemIme,
-      }),
-      setImeVisible: async (visible) => {
-        const bridge = typeof window !== "undefined" ? window.__KUKU_ANDROID_UI__ : undefined;
-        if (bridge) {
-          const ok = visible
-            ? Boolean(bridge.showSoftKeyboard?.())
-            : Boolean(bridge.hideSoftKeyboard?.());
-          emitImeVisibilityChanged({
-            visible,
-            heightPx: visible ? keyboardInsetPx : 0,
-            decoupled: getPluginHudPolicy().decoupleSystemIme,
-          });
-          return { ok, visible };
-        }
-        return { ok: false, visible: softKeyboardVisible };
-      },
-      startSpeechRecognition: async (reqPluginId, opts) => {
-        const bridge = typeof window !== "undefined" ? window.__KUKU_ANDROID_UI__ : undefined;
-        if (bridge?.startSpeechRecognition) {
-          const started = Boolean(
-            bridge.startSpeechRecognition(opts.locale ?? "", Boolean(opts.partialResults))
-          );
-          return {
-            started,
-            supported: Boolean(bridge.isSpeechRecognitionAvailable?.()),
-            ...(started ? {} : { reason: "unavailable_or_permission_denied" }),
-          };
-        }
-        const winAny = typeof window !== "undefined"
-          ? (window as unknown as {
-              SpeechRecognition?: new () => {
-                lang: string;
-                interimResults: boolean;
-                onresult: ((ev: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
-                onerror: ((ev: { error?: string }) => void) | null;
-                start: () => void;
-                stop: () => void;
-              };
-              webkitSpeechRecognition?: new () => {
-                lang: string;
-                interimResults: boolean;
-                onresult: ((ev: { results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void) | null;
-                onerror: ((ev: { error?: string }) => void) | null;
-                start: () => void;
-                stop: () => void;
-              };
-            })
-          : undefined;
-        const Ctor = winAny?.SpeechRecognition ?? winAny?.webkitSpeechRecognition;
-        if (!Ctor) {
-          return { started: false, supported: false, reason: "unsupported" };
-        }
-        try {
-          const rec = new Ctor();
-          rec.lang = opts.locale ?? language;
-          rec.interimResults = Boolean(opts.partialResults);
-          rec.onresult = (ev) => {
-            const last = ev.results[ev.results.length - 1];
-            const txt = last?.[0]?.transcript ?? "";
-            if (txt) {
-              emitSpeechResult({
-                text: txt,
-                isFinal: Boolean(last.isFinal),
-                locale: rec.lang,
-                targetPluginId: reqPluginId,
-              });
-            }
-          };
-          rec.onerror = (ev) => {
-            emitSpeechResult({
-              text: "",
-              isFinal: true,
-              error: ev.error ?? "error",
-              targetPluginId: reqPluginId,
-            });
-          };
-          (window as unknown as { __kukuActiveSpeechRec?: { stop: () => void } }).__kukuActiveSpeechRec?.stop?.();
-          (window as unknown as { __kukuActiveSpeechRec?: { stop: () => void } }).__kukuActiveSpeechRec = rec;
-          rec.start();
-          return { started: true, supported: true };
-        } catch (err) {
-          return { started: false, supported: true, reason: String(err) };
-        }
-      },
-      stopSpeechRecognition: async () => {
-        const bridge = typeof window !== "undefined" ? window.__KUKU_ANDROID_UI__ : undefined;
-        bridge?.stopSpeechRecognition?.();
-        const wAny = typeof window !== "undefined"
-          ? (window as unknown as { __kukuActiveSpeechRec?: { stop: () => void } })
-          : undefined;
-        try {
-          wAny?.__kukuActiveSpeechRec?.stop?.();
-        } catch {
-          // ignore
-        }
-        return { stopped: true };
-      },
-      captureStageSnapshot: async (opts) => {
-        const src = canvasRef.current;
-        if (!src || src.width === 0 || src.height === 0) {
-          throw new Error("active stage canvas is empty");
-        }
-        const maxW = Math.max(120, Math.min(1920, opts.maxWidth ?? 720));
-        const scale = src.width > maxW ? maxW / src.width : 1;
-        const w = Math.max(1, Math.round(src.width * scale));
-        const h = Math.max(1, Math.round(src.height * scale));
-        const off = document.createElement("canvas");
-        off.width = w;
-        off.height = h;
-        const ctx2d = off.getContext("2d");
-        if (!ctx2d) throw new Error("2d context unavailable");
-        ctx2d.drawImage(src, 0, 0, w, h);
-        const fmt = opts.format === "image/png" ? "image/png" : "image/jpeg";
-        return {
-          dataUrl: off.toDataURL(fmt, opts.quality ?? 0.72),
-          width: w,
-          height: h,
-          format: fmt,
-          capturedAtMs: Date.now(),
-        };
-      },
-      injectStageInput: async (action) => {
-        if (!activeHost || !activeTarget) {
-          throw new Error("no active remote session");
-        }
-        const kind = String(action.kind ?? "");
-        const x = Number(action.x ?? 0);
-        const y = Number(action.y ?? 0);
-        const btn =
-          action.button === "right" ? 2 : action.button === "middle" ? 4 : 1;
-        if (kind === "mouse_move") {
-          await remoteApi.sendRemotePointer(activeHost.host_id, Boolean(action.relative), 0, Math.round(x), Math.round(y));
-        } else if (kind === "mouse_down") {
-          await remoteApi.sendRemotePointer(activeHost.host_id, false, btn, Math.round(x), Math.round(y));
-        } else if (kind === "mouse_up") {
-          await remoteApi.sendRemotePointer(activeHost.host_id, false, 0, Math.round(x), Math.round(y));
-        } else if (kind === "mouse_click") {
-          await remoteApi.sendRemotePointer(activeHost.host_id, false, btn, Math.round(x), Math.round(y));
-          await remoteApi.sendRemotePointer(activeHost.host_id, false, 0, Math.round(x), Math.round(y));
-        } else if (kind === "mouse_long_press") {
-          const holdMs = Math.max(200, Math.min(3000, Number(action.holdMs ?? 550)));
-          await remoteApi.sendRemotePointer(activeHost.host_id, false, btn, Math.round(x), Math.round(y));
-          await new Promise((r) => window.setTimeout(r, holdMs));
-          await remoteApi.sendRemotePointer(activeHost.host_id, false, 0, Math.round(x), Math.round(y));
-        } else if (kind === "mouse_wheel") {
-          await remoteApi.sendRemoteWheel(activeHost.host_id, Boolean(action.lineUnits), Number(action.dx ?? 0), Number(action.dy ?? 0));
-        } else if (kind === "trackpad_gesture") {
-          await remoteApi.sendRemoteTrackpadGesture(
-            activeHost.host_id,
-            Number(action.gestureKind ?? 0),
-            Number(action.phase ?? 0),
-            Number(action.value ?? 0),
-            Number(action.auxValue ?? 0)
-          );
-        } else if (kind === "key_combo" && typeof action.combo === "string") {
-          await remoteApi.sendRemoteKeyCombo(activeHost.host_id, activeTarget.id, action.combo);
-        } else if (kind === "text_type" && typeof action.text === "string") {
-          await remoteApi.sendRemoteText(activeHost.host_id, action.text);
-        }
-      },
-    }),
-    [theme, hosts, activeHost, activeTarget, showToast, openSettings]
-  );
-
-  useEffect(() => {
-    emitPluginBusEvent({
-      name: activeHost?.connected && activeTarget ? "session.connected" : "session.disconnected",
-      params: {
-        hostId: activeHost?.host_id ?? null,
-        targetId: activeTarget?.id ?? null,
-      },
-    });
-  }, [activeHost?.host_id, activeHost?.connected, activeTarget?.id]);
-
-  useEffect(() => {
-    emitStageCursorShapeChanged(remoteCursorCss);
-  }, [remoteCursorCss]);
-
-  useEffect(() => {
-    emitImeVisibilityChanged({
-      visible: softKeyboardVisible,
-      heightPx: keyboardInsetPx,
-      decoupled: getPluginHudPolicy().decoupleSystemIme,
-    });
-  }, [softKeyboardVisible, keyboardInsetPx]);
-
-  useEffect(() => {
-    const sm = stageViewportState.scaleMode;
-    emitStageViewportChanged({
-      scale: viewport.zoom,
-      panX: viewport.panX,
-      panY: viewport.panY,
-      fitMode:
-        sm === "actual_1_1"
-          ? "actual"
-          : sm === "stretch"
-            ? "stretch"
-            : sm === "custom"
-              ? "custom"
-              : "fit",
-    });
-  }, [viewport.zoom, viewport.panX, viewport.panY, stageViewportState.scaleMode]);
-
-  useEffect(() => {
-    const onNativeSpeech = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ text?: string; isFinal?: boolean; error?: string | null }>).detail;
-      if (!detail) return;
-      emitSpeechResult({
-        text: typeof detail.text === "string" ? detail.text : "",
-        isFinal: Boolean(detail.isFinal),
-        ...(detail.error ? { error: String(detail.error) } : {}),
-      });
-    };
-    window.addEventListener("kuku-speech-result", onNativeSpeech);
-    return () => window.removeEventListener("kuku-speech-result", onNativeSpeech);
-  }, []);
-
-  const renderPluginCenterView = () => (
-    <PluginSlotErrorBoundary pluginId="core.plugins">
-      <Suspense
-        fallback={
-          <div className="p-6 text-xs text-muted-foreground">{t("plugins.loadingPanel")}</div>
-        }
-      >
-        <LazyPluginCenterView
-          t={t}
-          isWebRuntime={isWebControllerRuntime()}
-          isNativeMobilePlatform={isNativeMobilePlatform()}
-          isMobile={isMobileUi}
-          currentLocale={language}
-          onBack={() => setActiveSection(prevNonPluginSectionRef.current || "devices")}
-          onBackMobile={() => openSettings()}
-          backHandlerRef={pluginsBackHandlerRef}
-          migrationSignals={pluginMigrationSignals}
-          cloudApiBase={account?.cloud_url ?? ""}
-          isSignedIn={Boolean(account?.signed_in)}
-          authToken={
-            isWebControllerRuntime()
-              ? (loadWebAuthSession()?.access_token ?? undefined)
-              : undefined
+  const renderTransferTools = () => {
+    const isAppsWorkspace = activeSection === "apps";
+    const targetPluginId = isAppsWorkspace ? "kuku.app-launcher" : "kuku.file-tools";
+    const desc = getOfficialPluginDescriptor(targetPluginId);
+    return (
+      <PluginSlotErrorBoundary pluginId={targetPluginId}>
+        <PluginIframeSandbox
+          pluginId={targetPluginId}
+          entryPath="ui/index.html?surface=workspace"
+          permissions={
+            desc?.permissions ?? [
+              "storage.local",
+              "ui.settings",
+              "ui.workspace",
+              "device.list:read",
+              "fs.scoped:readwrite",
+              "krp.ext:send",
+            ]
           }
-          onShowToast={showToast}
-          onOpenSettingsSection={(sec) => openSettings(sec)}
-          onOpenPluginWorkspace={handleOpenPluginWorkspace}
-          sandboxHostContext={pluginSandboxHostContext}
-          richPanelContext={{
-            agentHostStatus,
-            cloudNodes,
-            hosts,
-            selfDeviceId: account?.device_id ?? null,
-            hasStaticPin: Boolean(
-              agentHostStatus?.has_static_pin || agentHostStatus?.has_custom_password
-            ),
-            onRefreshAgentStatus: () => {
-              void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
-              void remoteApi.getDesktopPermissions().then(setDesktopPermissions).catch(() => {});
-            },
-            onShowToast: showToast,
-            onOpenFolderMapping: () => handleOpenFolderMapping(),
-            folderMappingRuleCount: folderMappingRules.length,
-            onUpdateTerminalAndMcpOptions: (opts: {
-              allowRemoteTerminal?: boolean;
-              allowGuestPowerControl?: boolean;
-              mcpAllowed?: boolean;
-              filesystemScope?: string;
-            }) => {
-              void remoteApi
-                .setAgentTerminalAndMcpOptions(opts)
-                .then(setAgentHostStatus)
-                .catch((e) => showToast(localizeRemoteError(e, t)));
-            },
-            onUpdatePortMappingOptions: (opts: {
-              allowPortMapping?: boolean;
-              portMappingScope?: string;
-            }) => {
-              void remoteApi
-                .setAgentPortMappingOptions(opts)
-                .then(setAgentHostStatus)
-                .catch((e) => showToast(localizeRemoteError(e, t)));
-            },
-            onOpenPortMapping: () => setPortMappingModalOpen(true),
-            onOpenPluginWorkspace: handleOpenPluginWorkspace,
-            onOpenLegacyFullSettings: () => openSettings("extensions"),
-            onOpenShortcutsSettings: () => openSettings("shortcuts"),
-            onOpenDisplaySettings: () => openSettings("display"),
-            onOpenGeneralSettings: () => openSettings("general"),
-          }}
+          title={t(
+            isAppsWorkspace
+              ? "pluginCatalog.appLauncher.title"
+              : "pluginCatalog.fileTools.title"
+          )}
+          hostContext={pluginSandboxHostContext}
+          allowStaticBundledInStore
+          className="block h-full min-h-0 w-full flex-1 border-0 bg-background"
         />
-      </Suspense>
-    </PluginSlotErrorBoundary>
-  );
-
-  const renderTransferTools = () => (
-    <PluginSlotErrorBoundary
-      pluginId={activeSection === "apps" ? "kuku.app-launcher" : "kuku.file-tools"}
-    >
-      <Suspense
-        fallback={
-          <div className="p-6 text-xs text-muted-foreground">{t("plugins.loadingPanel")}</div>
-        }
-      >
-        <LazyTransferToolsView
-      t={t}
-      mode={
-        activeSection === "apps"
-          ? "apps-only"
-          : !appLauncherPluginEnabled || isMobileClient()
-          ? "files-only"
-          : "all"
-      }
-      hosts={hosts}
-      cloudNodes={cloudNodes}
-      activeHost={activeHost}
-      activeTarget={activeTarget}
-      onSelectTransferTarget={(hostId, targetId) => {
-        setSelectedHostId(hostId);
-        setSelectedTargetId(targetId);
-      }}
-      onConnectCloudHostForTransfer={(node, targetId) =>
-        handleConnectCloudMesh(node, targetId, activeSection === "apps" ? "none" : "transfer")
-      }
-      onReconnectHost={async (hostId) => {
-        const matchedNode = cloudNodes.find((n) => n.device_id === hostId);
-        if (matchedNode) {
-          try {
-            await remoteApi.smartConnectMeshNode(
-              matchedNode,
-              pinInput,
-              effectiveSelfHostedRelayId,
-              selectedOfficialNodeId || null
-            );
-            await refreshHosts();
-            return true;
-          } catch (err) {
-            const fb = parseFallbackConsentError(err);
-            if (fb) {
-              setFallbackConsentPrompt({
-                relayName: fb.relayName,
-                detail: fb.detail,
-                targetLabel: matchedNode.display_name,
-                onApproveOnce: () => {
-                  void remoteApi
-                    .smartConnectMeshNode(
-                      matchedNode,
-                      pinInput,
-                      effectiveSelfHostedRelayId,
-                      selectedOfficialNodeId || null,
-                      false,
-                      false,
-                      true
-                    )
-                    .then(() => refreshHosts())
-                    .catch((retryErr) => showToast(localizeRemoteError(retryErr, t)));
-                },
-              });
-            }
-            return false;
-          }
-        }
-        const existing = hosts.find((h) => h.host_id === hostId);
-        if (existing?.addr && !existing.addr.startsWith("ws")) {
-          try {
-            await remoteApi.connectRemoteHost(existing.addr, pinInput || null);
-            await refreshHosts();
-            return true;
-          } catch {
-            return false;
-          }
-        }
-        return false;
-      }}
-      apps={apps}
-      loadingApps={loadingApps}
-      apkPathInput={apkPathInput}
-      setApkPathInput={setApkPathInput}
-      apkPreview={apkPreview}
-      installingApk={installingApk}
-      apkFileInputRef={apkFileInputRef}
-      genericFileInputRef={genericFileInputRef}
-      genericFilePath={genericFilePath}
-      setGenericFilePath={setGenericFilePath}
-      sendingFile={sendingFile}
-      presets={presets}
-      activeKeymap={activeKeymap}
-      onGoDevices={() => setActiveSection("devices")}
-      onLoadApps={() => void handleLoadApps()}
-      onLaunchApp={(app) => {
-        if (!activeHost || !activeTarget) return;
-        void remoteApi.launchRemoteApp(
-          activeHost.host_id,
-          activeTarget.id,
-          app.package_name,
-          true,
-          app.recommended_orientation
-        );
-        handleEnterVmControl(activeHost.host_id, activeTarget);
-      }}
-      onPinShortcut={(app) => void handlePinShortcut(app)}
-      onDownloadWebClip={(app) => void handleDownloadIosWebClip(app)}
-      onPickApkFile={(file) => {
-        void remoteApi
-          .stageLocalPackageFile(file)
-          .then(async (staged) => {
-            setApkPathInput(staged);
-            setApkPreview(await remoteApi.inspectLocalPackage(staged));
-          })
-          .catch((err) => showToast(localizeRemoteError(err, t)));
-      }}
-      onPickGenericFile={(file) => {
-        void remoteApi
-          .stageLocalPackageFile(file)
-          .then((staged) => setGenericFilePath(staged))
-          .catch((err) => showToast(localizeRemoteError(err, t)));
-      }}
-      onInspectApk={() => void handleInspectApk()}
-      onInstallApk={() => void handleInstallApk()}
-      onSendGenericFile={() => void handleSendGenericFile()}
-      onTogglePreset={(p) => {
-        const isOn = activeKeymap?.package_name === `com.kukuvm.preset.${p.id}`;
-        if (isOn) {
-          setActiveKeymap(null);
-          return;
-        }
-        void remoteApi
-          .getBuiltinKeymapProfile(p.id, `com.kukuvm.preset.${p.id}`)
-          .then((prof) => {
-            setActiveKeymap(prof);
-            showToast(t("drawer.keymapActivated", { name: p.name }));
-          })
-          .catch((e) => showToast(localizeRemoteError(e, t)));
-      }}
-      onDisableKeymap={() => setActiveKeymap(null)}
-      onShowToast={showToast}
-      allFilesAccessGranted={
-        isAndroidMobile && flavorInfo?.supports_agent_target !== false
-          ? agentHostStatus?.all_files_access_granted
-          : undefined
-      }
-      isAndroidControllerOnly={
-        isNativeMobilePlatform() &&
-        !isIosMobile &&
-        flavorInfo?.supports_agent_target === false
-      }
-      onOpenAllFilesPermission={() => {
-        void remoteApi
-          .openAndroidPermissionWizard("all_files")
-          .then(() => remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {}))
-          .catch((err) => showToast(localizeRemoteError(err, t)));
-      }}
-      onRefreshAgentStatus={() => {
-        void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
-      }}
-    />
-      </Suspense>
-    </PluginSlotErrorBoundary>
-  );
+      </PluginSlotErrorBoundary>
+    );
+  };
 
   const renderTerminalView = () => {
     const matchedLiveHost = sshTerminalContext
@@ -26054,67 +27068,30 @@ export default function App() {
     );
   };
 
-  const renderScreenWallView = () => (
-    <PluginSlotErrorBoundary pluginId="kuku.screen-wall">
-      <Suspense
-        fallback={
-          <div className="p-6 text-xs text-muted-foreground">{t("plugins.loadingPanel")}</div>
-        }
-      >
-        <LazyScreenWallGridView
-      t={t}
-      config={screenWallConfig}
-      onChangeConfig={setScreenWallConfig}
-      hosts={hosts}
-      cloudNodes={cloudNodes}
-      discovered={discovered}
-      bookmarks={bookmarks}
-      thumbnails={thumbnails}
-      onUpdateThumbnail={handleUpdateThumbnail}
-      connectingHostIds={effectiveWallConnectingIds}
-      selfDeviceIds={selfDeviceIdSet}
-      onOpenDedicatedWindow={(hostId, target, viewOnly) =>
-        handleEnterVmControl(hostId, target, viewOnly)
-      }
-      onConnectWallTile={handleConnectWallTile}
-      onOpenTerminal={(hostId, targetId) => {
-        setSshTerminalContext(null);
-        markHostSessionChannel(hostId, "terminal");
-        setSelectedHostId(hostId);
-        setSelectedTargetId(targetId);
-        setActiveSection("terminal");
-      }}
-      onOpenTransfer={(hostId, targetId) => {
-        if (!fileToolsPluginEnabled) return;
-        markHostSessionChannel(hostId, "transfer");
-        setSelectedHostId(hostId);
-        setSelectedTargetId(targetId);
-        setActiveSection("transfer");
-      }}
-      onControlTarget={(hostId, targetId, action) => {
-        if (action === "start") {
-          const foundHost = hosts.find((h) => h.host_id === hostId);
-          const found = foundHost?.targets.find((tg) => tg.id === targetId);
-          if (foundHost && found) {
-            startTargetIfNeeded(foundHost, found);
-            return;
-          }
-        }
-        void remoteApi
-          .controlRemoteTarget(hostId, targetId, action)
-          .then(refreshHosts)
-          .catch((e) => {
-            showToast(localizeRemoteError(e, t));
-            void refreshHosts();
-          });
-      }}
-      onShowToast={showToast}
-      isFullscreen={screenWallFullscreen}
-      onToggleFullscreen={handleToggleScreenWallFullscreen}
-    />
-      </Suspense>
-    </PluginSlotErrorBoundary>
-  );
+  const renderScreenWallView = () => {
+    const wallPermissions = getOfficialPluginDescriptor("kuku.screen-wall")?.permissions ?? [
+      "storage.local",
+      "ui.settings",
+      "ui.workspace",
+      "device.list:read",
+      "session.lifecycle:read",
+      "session.frame:snapshot",
+      "krp.ext:send",
+    ];
+    return (
+      <PluginSlotErrorBoundary pluginId="kuku.screen-wall">
+        <PluginIframeSandbox
+          pluginId="kuku.screen-wall"
+          entryPath="ui/index.html"
+          permissions={wallPermissions}
+          title={t("pluginCatalog.screenWall.title")}
+          hostContext={pluginSandboxHostContext}
+          allowStaticBundledInStore
+          className="block h-full min-h-0 w-full flex-1 border-0 bg-background"
+        />
+      </PluginSlotErrorBoundary>
+    );
+  };
 
   if (!isMobileUi) {
     if (activeSection === "stage") {
@@ -26393,13 +27370,9 @@ export default function App() {
           }
           localAvatar={localAvatar}
           onOpenAvatarPicker={() => setAvatarPickerOpen(true)}
-          hasWirelessSecondDisplayTarget={
-            virtualDisplayPluginEnabled && eligibleSecondDisplayHosts.length > 0
-          }
-          onOpenWirelessSecondDisplay={
-            virtualDisplayPluginEnabled
-              ? (preferredHostId) => handleOpenWirelessSecondDisplay(preferredHostId)
-              : undefined
+          hasWirelessSecondDisplayTarget={eligibleSecondDisplayHosts.length > 0}
+          onOpenWirelessSecondDisplay={(preferredHostId) =>
+            handleOpenWirelessSecondDisplay(preferredHostId)
           }
           onOpenPortMapping={
             portMappingPluginEnabled
@@ -26512,7 +27485,7 @@ export default function App() {
               {theme === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
             </Button>
             {announcementsButton}
-            {virtualDisplayPluginEnabled && eligibleSecondDisplayHosts.length > 0 && (
+            {eligibleSecondDisplayHosts.length > 0 && (
               <Button variant="ghost" size="icon"
                 type="button"
                 className="ku-mobile-action"
@@ -26746,13 +27719,9 @@ export default function App() {
               handleReconnectWithEndpoint(devId, payload)
             }
             onShowToast={showToast}
-            hasWirelessSecondDisplayTarget={
-              virtualDisplayPluginEnabled && eligibleSecondDisplayHosts.length > 0
-            }
-            onOpenWirelessSecondDisplay={
-              virtualDisplayPluginEnabled
-                ? (preferredHostId) => handleOpenWirelessSecondDisplay(preferredHostId)
-                : undefined
+            hasWirelessSecondDisplayTarget={eligibleSecondDisplayHosts.length > 0}
+            onOpenWirelessSecondDisplay={(preferredHostId) =>
+              handleOpenWirelessSecondDisplay(preferredHostId)
             }
             onOpenPortMapping={
               portMappingPluginEnabled
@@ -26764,6 +27733,12 @@ export default function App() {
             }
             portMappingTotalActiveCount={
               portMappingPluginEnabled ? portMappingTotalActiveCount : 0
+            }
+            onOpenFolderMapping={
+              folderMappingPluginEnabled ? (devId) => handleOpenFolderMapping(devId) : undefined
+            }
+            folderMappingRuleCountByDevice={
+              folderMappingPluginEnabled ? folderMappingRuleCountByDevice : undefined
             }
             sshFallbackByDevice={sshFallbackByDevice}
             onOpenSshFallbackConfig={
@@ -26803,6 +27778,8 @@ export default function App() {
         {activeSection === "terminal" && renderTerminalView()}
 
         {activeSection === "assist" && renderMobileAssistView()}
+
+        {activeSection === "wall" && screenWallPluginEnabled && renderScreenWallView()}
 
         {((activeSection === "transfer" && fileToolsPluginEnabled) ||
           (activeSection === "apps" && appLauncherPluginEnabled)) &&

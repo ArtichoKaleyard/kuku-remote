@@ -185,12 +185,16 @@ pub fn is_trusted_local_origin(origin_hdr: Option<&str>) -> bool {
         return true;
     };
     let lower = raw.to_ascii_lowercase();
+    #[cfg(not(feature = "store-channel"))]
+    let is_hot_ota_origin = lower == "kukuota://localhost"
+        || lower == "http://kukuota.localhost"
+        || lower == "https://kukuota.localhost";
+    #[cfg(feature = "store-channel")]
+    let is_hot_ota_origin = false;
     lower == "tauri://localhost"
         || lower == "http://tauri.localhost"
         || lower == "https://tauri.localhost"
-        || lower == "kukuota://localhost"
-        || lower == "http://kukuota.localhost"
-        || lower == "https://kukuota.localhost"
+        || is_hot_ota_origin
         || lower == "resource://rawfile"
         || lower.starts_with("resource://rawfile/")
         || lower == "app://kuku.localhost"

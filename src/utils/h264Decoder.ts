@@ -2178,11 +2178,22 @@ export function rewriteHevcSpsForHybridColor(
   }
 }
 
-function buildHvcCDecoderConfig(
+export function minHevcLevelIdcForResolution(width: number, height: number): number {
+  const pixels = Math.max(0, width || 0) * Math.max(0, height || 0);
+  if (pixels <= 552_960) return 90; // Level 3.0
+  if (pixels <= 983_040) return 93; // Level 3.1
+  if (pixels <= 2_228_224) return 120; // Level 4.0
+  if (pixels <= 8_912_896) return 150; // Level 5.0
+  return 153; // Level 5.1
+}
+
+export function buildHvcCDecoderConfig(
   vps: Uint8Array,
   rawSps: Uint8Array,
   pps: Uint8Array,
-  colorFlags?: number
+  colorFlags?: number,
+  targetWidth?: number,
+  targetHeight?: number
 ): { hvcC: Uint8Array; codec: string } {
   const sps = rewriteHevcSpsForHybridColor(rawSps, colorFlags);
   const rbsp = stripRbspHeaderBytes(sps, 24);
@@ -2199,7 +2210,14 @@ function buildHvcCDecoderConfig(
     rbsp.length >= 12
       ? rbsp.subarray(6, 12)
       : new Uint8Array([0xb0, 0x00, 0x00, 0x00, 0x00, 0x00]);
-  const levelIdc = rbsp.length >= 13 && rbsp[12] > 0 ? rbsp[12] : 120;
+  const rawLevelIdc = rbsp.length >= 13 && rbsp[12] > 0 ? rbsp[12] : 120;
+  const levelIdc =
+    targetWidth !== undefined &&
+    targetHeight !== undefined &&
+    targetWidth > 0 &&
+    targetHeight > 0
+      ? Math.max(rawLevelIdc, minHevcLevelIdcForResolution(targetWidth, targetHeight))
+      : rawLevelIdc;
 
   const codec = `hvc1.${profileIdc}.6.${tierChar}${levelIdc}.B0`;
   const arrays: Array<{ type: number; data: Uint8Array }> = [
@@ -3532,7 +3550,9 @@ export class HardwareH264StreamDecoder {
           this.lastHevcVps,
           this.lastHevcSps,
           this.lastHevcPps,
-          this.lastAppliedHevcColorFlags
+          this.lastAppliedHevcColorFlags,
+          w,
+          h
         );
         this.cachedHvcC = built.hvcC;
         this.cachedHevcCodec = built.codec;

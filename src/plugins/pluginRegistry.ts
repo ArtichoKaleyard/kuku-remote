@@ -27,7 +27,15 @@ import type {
 } from "./pluginTypes.ts";
 
 export const PLUGINS_STATE_STORAGE_KEY = "kuku_plugins_state_v1";
-const RETIRED_OFFICIAL_PLUGIN_IDS = new Set<string>(["kuku.expert-tuning"]);
+const RETIRED_OFFICIAL_PLUGIN_IDS = new Set<string>([
+  "kuku.expert-tuning",
+  "kuku.unattended-host",
+  "kuku.virtual-display",
+]);
+
+export function isRetiredOfficialPluginId(id: string): boolean {
+  return RETIRED_OFFICIAL_PLUGIN_IDS.has(id.trim());
+}
 export const PLUGIN_CONFIG_STORAGE_PREFIX = "kuku_plugin_cfg_v1:";
 export const PLUGIN_SECRET_STORAGE_PREFIX = "kuku_plugin_secret_v1:";
 export const PLUGIN_QUARANTINE_WINDOW_MS = 5 * 60 * 1000;
@@ -130,6 +138,17 @@ function getBrowserStorage(): PluginKeyValueStorage {
   return createMemoryStorage();
 }
 
+function parseSemverTuple(raw: string): [number, number, number] {
+  const parts = raw.split(".").map((n) => Number.parseInt(n, 10));
+  return [parts[0] || 0, parts[1] || 0, parts[2] || 0];
+}
+
+function isSemverStrictlyNewer(candidate: string, baseline: string): boolean {
+  const [ca, cb, cc] = parseSemverTuple(candidate);
+  const [ba, bb, bc] = parseSemverTuple(baseline);
+  return ca !== ba ? ca > ba : cb !== bb ? cb > bb : cc > bc;
+}
+
 function sanitizeRuntimeState(
   raw: unknown,
   desc: OfficialPluginDescriptor,
@@ -142,13 +161,19 @@ function sanitizeRuntimeState(
   const installed = bundled ? true : Boolean(obj.installed);
   const quarantined = Boolean(obj.quarantined);
   const enabled = installed && !quarantined ? Boolean(obj.enabled) : false;
+  const storedVer =
+    typeof obj.version === "string" && obj.version.trim()
+      ? obj.version.trim()
+      : "";
+  const resolvedVer = !storedVer
+    ? desc.version
+    : bundled && isSemverStrictlyNewer(desc.version, storedVer)
+      ? desc.version
+      : storedVer;
   return {
     installed,
     enabled,
-    version:
-      typeof obj.version === "string" && obj.version.trim()
-        ? obj.version.trim()
-        : desc.version,
+    version: resolvedVer,
     source: bundled ? "bundled" : obj.source === "bundled" ? "bundled" : "market",
     faultCount:
       typeof obj.faultCount === "number" && Number.isFinite(obj.faultCount)
@@ -234,7 +259,6 @@ export function detectLegacyPluginMigrations(
   pushIfNeeded("kuku.power-control", signals.hasPowerWolOrWebhook);
   pushIfNeeded("kuku.touch-keymap", signals.hasCustomTouchKeymapPlans);
   pushIfNeeded("kuku.file-tools", signals.hasClipboardFileSyncOrFsScope);
-  pushIfNeeded("kuku.virtual-display", signals.hasVirtualDisplayActive);
   pushIfNeeded("kuku.labs-gfx", signals.hasHybridGfxActive);
   pushIfNeeded("kuku.vm-kukuvm", signals.hasKuKuVmHosts);
   pushIfNeeded(
@@ -243,7 +267,6 @@ export function detectLegacyPluginMigrations(
   );
   pushIfNeeded("kuku.hotkeys", signals.hasCustomShortcutsOrBossKey);
   pushIfNeeded("kuku.codec-qos", signals.hasCodecQosPrefs);
-  pushIfNeeded("kuku.unattended-host", signals.hasUnattendedPrefs);
   return candidates;
 }
 
@@ -527,6 +550,8 @@ export interface PluginRegistryStore {
   applyNativeSnapshot(snapshot: NativePluginHostSnapshotLike): void;
   getPluginState(id: string): PluginRuntimeState | null;
   getCustomManifest(id: string): InstalledCustomPluginManifest | null;
+  getInstalledPackageVersion(id: string): string | null;
+  hasInstalledPackage(id: string): boolean;
   isPluginBundled(id: string): boolean;
   isPluginEnabled(id: string): boolean;
   getVisibleCatalog(ctx: PluginPlatformContext): OfficialPluginDescriptor[];
@@ -616,6 +641,7 @@ export function createPluginRegistryStore(
   };
 
   let snapshot: PluginsStateDocument = loadState();
+  let installedPackageVersions: Record<string, string> = {};
 
   const persistState = (next: PluginsStateDocument) => {
     snapshot = next;
@@ -682,6 +708,8 @@ export function createPluginRegistryStore(
       const nextCustomManifests: Record<string, InstalledCustomPluginManifest> =
         profile === "store" ? {} : { ...(snapshot.customManifests ?? {}) };
       let changed = false;
+      let pkgChanged = false;
+      const nextInstalledPackageVersions: Record<string, string> = {};
 
       for (const desc of OFFICIAL_PLUGIN_CATALOG) {
         const cur = snapshot.plugins[desc.id] ?? createInitialPluginState(desc, profile);
@@ -701,6 +729,26 @@ export function createPluginRegistryStore(
           changed = true;
         }
         nextPlugins[desc.id] = sanitized;
+        if (profile !== "store" && sanitized.installed) {
+          const incomingManifest = nativeSnap.installedManifests?.[desc.id];
+          const kpkVer =
+            incomingManifest && typeof incomingManifest.version === "string"
+              ? incomingManifest.version.trim()
+              : "";
+          if (kpkVer) {
+            const parseVer = (v: string): [number, number, number] => {
+              const parts = v.split(".").map((n) => Number.parseInt(n, 10));
+              return [parts[0] || 0, parts[1] || 0, parts[2] || 0];
+            };
+            const [ka, kb, kc] = parseVer(kpkVer);
+            const [da, db, dc] = parseVer(desc.version);
+            const isStrictlyNewer =
+              ka !== da ? ka > da : kb !== db ? kb > db : kc > dc;
+            if (!isBundledInProfile(desc, profile) || isStrictlyNewer) {
+              nextInstalledPackageVersions[desc.id] = kpkVer;
+            }
+          }
+        }
       }
 
       if (profile !== "store") {
@@ -731,8 +779,21 @@ export function createPluginRegistryStore(
           if (incomingManifest) {
             nextCustomManifests[id] = normalizeCustomManifest(id, incomingManifest);
             changed = true;
+            if (typeof incomingManifest.version === "string" && incomingManifest.version.trim()) {
+              nextInstalledPackageVersions[id] = incomingManifest.version.trim();
+            }
           }
         }
+      }
+
+      const prevPkgKeys = Object.keys(installedPackageVersions);
+      const nextPkgKeys = Object.keys(nextInstalledPackageVersions);
+      if (
+        prevPkgKeys.length !== nextPkgKeys.length ||
+        nextPkgKeys.some((k) => installedPackageVersions[k] !== nextInstalledPackageVersions[k])
+      ) {
+        installedPackageVersions = nextInstalledPackageVersions;
+        pkgChanged = true;
       }
 
       if (changed) {
@@ -741,10 +802,14 @@ export function createPluginRegistryStore(
           plugins: nextPlugins,
           customManifests: nextCustomManifests,
         });
+      } else if (pkgChanged) {
+        notifyOnly();
       }
     },
     getPluginState: (id) => snapshot.plugins[id] ?? null,
     getCustomManifest: (id) => snapshot.customManifests?.[id] ?? null,
+    getInstalledPackageVersion: (id) => installedPackageVersions[id] ?? null,
+    hasInstalledPackage: (id) => Boolean(installedPackageVersions[id]),
     isPluginBundled: (id) => {
       const desc = getOfficialPluginDescriptor(id);
       if (!desc) return false;
@@ -921,6 +986,7 @@ export function createPluginRegistryStore(
         delete nextPlugins[id];
         const nextCustomManifests = { ...(snapshot.customManifests ?? {}) };
         delete nextCustomManifests[id];
+        delete installedPackageVersions[id];
         persistState({
           ...snapshot,
           plugins: nextPlugins,
@@ -950,6 +1016,7 @@ export function createPluginRegistryStore(
         storage.removeItem(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`);
         storage.removeItem(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`);
       }
+      delete installedPackageVersions[id];
       persistState({
         ...snapshot,
         plugins: {
@@ -1171,6 +1238,16 @@ export function createPluginRegistryStore(
       const desc = getOfficialPluginDescriptor(id);
       storage.removeItem(`${PLUGIN_CONFIG_STORAGE_PREFIX}${id}`);
       storage.removeItem(`${PLUGIN_SECRET_STORAGE_PREFIX}${id}`);
+      if (nativeBridge?.saveConfig) {
+        const b = nativeBridge.saveConfig;
+        fireBridge(() =>
+          b({
+            pluginId: id,
+            plain: {},
+            secrets: {},
+          })
+        );
+      }
       notifyOnly();
       if (!desc) return {};
       return sanitizeConfigValue(desc, {}, {});
@@ -1224,6 +1301,14 @@ export function usePluginEnabled(id: string): boolean {
     pluginRegistry.subscribe,
     () => pluginRegistry.isPluginEnabled(id),
     () => false
+  );
+}
+
+export function useInstalledPluginPackageVersion(id: string): string | null {
+  return useSyncExternalStore(
+    pluginRegistry.subscribe,
+    () => pluginRegistry.getInstalledPackageVersion(id),
+    () => null
   );
 }
 

@@ -305,6 +305,73 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 }
 .ku-workspace .kr-wall-root.ku-wall { background:var(--background); }
 .ku-wall-head { padding:22px 28px 0; display:flex; align-items:center; flex-wrap:wrap; gap:9px; }
+.ku-wall-folders {
+  padding: 12px 28px 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.ku-workspace[data-wall-fullscreen="true"] .ku-wall-folders {
+  padding-top: 10px;
+}
+.ku-wall-folders-list {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  padding-bottom: 2px;
+}
+.ku-wall-folder-pill {
+  flex: 0 0 auto;
+  gap: 6px;
+  max-width: 220px;
+  color: var(--muted-foreground);
+  border-color: var(--border);
+}
+.ku-wall-folder-pill[aria-pressed="true"] {
+  color: var(--foreground);
+  background: var(--muted);
+}
+.ku-wall-folder-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ku-wall-folder-count {
+  font-size: 11px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--foreground) 8%, transparent);
+  color: var(--muted-foreground);
+}
+.ku-wall-folder-pill[aria-pressed="true"] .ku-wall-folder-count {
+  background: color-mix(in srgb, var(--foreground) 12%, transparent);
+  color: var(--foreground);
+}
+.ku-wall-folder-add {
+  border-style: dashed;
+}
+.ku-wall-folder-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+  padding-left: 6px;
+  border-left: 1px solid var(--border);
+}
+@media (max-width: 720px) {
+  .ku-wall-head,
+  .ku-wall-folders {
+    padding-inline: 16px;
+  }
+}
 .ku-wall .ku-wall-empty { min-height: max(365px,84%); padding:32px 20px; }
 .ku-wall .kr-wall-tile { box-shadow:none; border-color:var(--border); background:var(--card); }
 .ku-wall .kr-wall-tile-head,.ku-wall .kr-wall-tile-foot { background:var(--card); }
@@ -316,7 +383,6 @@ button:focus-visible:not([data-slot]), [tabindex]:focus-visible:not([data-slot])
 /* Settings use one section rail. The existing mobile back-stack stays separate. */
 .ku-settings-nav { display:flex; align-items:center; gap:14px; border-bottom:1px solid var(--border); padding:12px clamp(16px,2vw,28px); }
 .ku-settings-sections { display:flex; align-items:center; min-width:0; flex:1; flex-wrap:wrap; gap:4px; }
-.ku-settings-sections [data-section=account] { margin-inline-start:auto; }
 .ku-settings-nav button:not([aria-current]) { color:var(--muted-foreground); }
 .ku-settings-nav button:hover { color:var(--foreground); }
 .ku-settings [data-slot=card] { min-width:0; overflow-wrap:anywhere; }

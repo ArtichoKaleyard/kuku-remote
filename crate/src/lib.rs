@@ -245,6 +245,58 @@ where
         });
 }
 
+/// Spawns `fut` onto a shared dedicated multi-thread Tokio runtime isolated from the caller's
+/// runtime (so UI/cloud worker saturation cannot starve TCP `17582` `accept()`). Calls
+/// `runtime.spawn(fut)` directly without `block_on`, so it is safe inside nested `#[tokio::test]`
+/// contexts.
+pub(crate) fn spawn_on_dedicated_runtime<F>(
+    thread_name: &'static str,
+    worker_threads: usize,
+    fut: F,
+) where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    static DEDICATED_RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    let rt_opt = DEDICATED_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(worker_threads.max(1))
+            .thread_name(thread_name)
+            .enable_all()
+            .build()
+            .ok()
+    });
+    if let Some(rt) = rt_opt.as_ref() {
+        drop(rt.spawn(fut));
+    } else {
+        spawn_detached(thread_name, fut);
+    }
+}
+
+/// Spawns `fut` onto a separate shared multi-thread Tokio runtime dedicated to accepted KRP
+/// sessions (`"kuku-krp-session"`, 4 workers) so blocking file/IO work inside sessions can never
+/// starve the 2-worker `"kuku-krp-accept"` listener loop, watchdog, or `HostUdpMux` RX loops.
+pub(crate) fn spawn_on_dedicated_session_runtime<F>(fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    static SESSION_RUNTIME: std::sync::OnceLock<Option<tokio::runtime::Runtime>> =
+        std::sync::OnceLock::new();
+    let rt_opt = SESSION_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_name("kuku-krp-session")
+            .enable_all()
+            .build()
+            .ok()
+    });
+    if let Some(rt) = rt_opt.as_ref() {
+        drop(rt.spawn(fut));
+    } else {
+        spawn_detached("kuku-krp-session", fut);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

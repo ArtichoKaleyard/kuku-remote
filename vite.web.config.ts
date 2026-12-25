@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import { kukuLegacyCssCompatPlugin } from "./scripts/legacyCssCompat";
+import { kukuBundledOfficialPluginsPlugin } from "./scripts/bundledOfficialPluginsVite";
 
 const HERE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const VERSION_PATH = [
@@ -88,7 +89,16 @@ export default defineConfig({
     __KUKU_BUNDLED_PLUGIN_IDS__: JSON.stringify(bundledPluginIds),
   },
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
-  plugins: [react(), tailwindcss(), kukuLegacyCssCompatPlugin(), kukuWebRemotePlugin()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    kukuLegacyCssCompatPlugin(),
+    kukuWebRemotePlugin(),
+    kukuBundledOfficialPluginsPlugin({
+      rootDir: HERE_DIR,
+      profile: bundleProfile,
+    }),
+  ],
   clearScreen: false,
   worker: {
     format: "es",
@@ -111,7 +121,7 @@ export default defineConfig({
             id.includes("/src/components/DecisionDialog") ||
             id.includes("/src/components/KrSelect") ||
             id.includes("/src/components/Icons") ||
-            id.includes("/src/components/WirelessSecondDisplayModal") ||
+            id.includes("/src/utils/secondDisplayEligibility") ||
             id.includes("node_modules/lucide-react/") ||
             id.includes("node_modules/radix-ui/") ||
             id.includes("node_modules/@radix-ui/") ||
@@ -131,10 +141,7 @@ export default defineConfig({
           if (id.includes("/src/web-runtime/")) {
             return "web-runtime";
           }
-          if (
-            id.includes("/src/plugins/OfficialPluginSettingsPanels") ||
-            id.includes("/src/plugins/PluginCenterView")
-          ) {
+          if (id.includes("/src/plugins/PluginCenterView")) {
             return "remote-plugins-ui";
           }
           if (
@@ -144,11 +151,7 @@ export default defineConfig({
           ) {
             return "remote-modals";
           }
-          if (
-            id.includes("/src/components/ScreenWallGridView") ||
-            id.includes("/src/components/RemoteTerminalView") ||
-            id.includes("/src/components/TransferToolsView")
-          ) {
+          if (id.includes("/src/components/RemoteTerminalView")) {
             return "remote-workspace";
           }
           if (

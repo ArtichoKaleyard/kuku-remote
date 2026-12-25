@@ -1139,6 +1139,7 @@ pub struct LatestRemoteFrameStore {
     ever_received_decodable_frame: AtomicBool,
     stream_epoch: AtomicU64,
     last_delivered_h264_seq: AtomicU32,
+    last_h264_keyframe_seq: AtomicU32,
     last_contiguous_tile_seq: AtomicU32,
     striped_tcp_mode: AtomicBool,
     reasm_oldest_inflight_seq: AtomicU32,
@@ -1165,6 +1166,7 @@ impl Default for LatestRemoteFrameStore {
             ever_received_decodable_frame: AtomicBool::new(false),
             stream_epoch: AtomicU64::new(0),
             last_delivered_h264_seq: AtomicU32::new(0),
+            last_h264_keyframe_seq: AtomicU32::new(0),
             last_contiguous_tile_seq: AtomicU32::new(0),
             striped_tcp_mode: AtomicBool::new(false),
             reasm_oldest_inflight_seq: AtomicU32::new(0),
@@ -1243,6 +1245,7 @@ impl LatestRemoteFrameStore {
             hq.clear();
         }
         self.last_delivered_h264_seq.store(0, Ordering::Relaxed);
+        self.last_h264_keyframe_seq.store(0, Ordering::Relaxed);
         self.last_contiguous_tile_seq.store(0, Ordering::Relaxed);
         self.reasm_oldest_inflight_seq.store(0, Ordering::Relaxed);
         if let Ok(mut g) = self.last_pli_gap.lock() {
@@ -1268,6 +1271,10 @@ impl LatestRemoteFrameStore {
 
     pub fn last_delivered_h264_seq(&self) -> u32 {
         self.last_delivered_h264_seq.load(Ordering::Relaxed)
+    }
+
+    pub fn last_h264_keyframe_seq(&self) -> u32 {
+        self.last_h264_keyframe_seq.load(Ordering::Relaxed)
     }
 
     fn normalize_and_cache_parameter_sets(&self, frame: &mut EncodedH264Frame) -> bool {
@@ -1431,6 +1438,8 @@ impl LatestRemoteFrameStore {
         if is_keyframe {
             self.ever_received_decodable_frame
                 .store(true, Ordering::Relaxed);
+            self.last_h264_keyframe_seq
+                .store(frame.seq, Ordering::Relaxed);
         }
         let now = Instant::now();
         let mut restarted_epoch = false;
@@ -1525,6 +1534,7 @@ impl LatestRemoteFrameStore {
             *g = None;
         }
         self.last_delivered_h264_seq.store(0, Ordering::Relaxed);
+        self.last_h264_keyframe_seq.store(0, Ordering::Relaxed);
         self.last_contiguous_tile_seq.store(0, Ordering::Relaxed);
         self.reasm_oldest_inflight_seq.store(0, Ordering::Relaxed);
         if let Ok(mut g) = self.last_pli_gap.lock() {
@@ -3044,6 +3054,12 @@ fn udp_loss_pli_interval_ms(streak: u8) -> u64 {
         1 => 400,
         _ => 800,
     }
+}
+
+#[inline]
+fn should_request_no_progress_pli(consecutive_no_progress: u32, stall_elapsed: Duration) -> bool {
+    (consecutive_no_progress >= 3 && stall_elapsed >= Duration::from_millis(40))
+        || stall_elapsed >= Duration::from_millis(250)
 }
 
 fn compute_client_udp_demote_until_ms(via_relay: bool, now_ms: u64, next_round: u8) -> u64 {
@@ -5156,6 +5172,8 @@ impl KrpRemoteClient {
                 let mut observed_reasm_epoch = cli_udp.frames.stream_epoch();
                 let mut last_udp_rx = Instant::now();
                 let mut last_pli_at = Instant::now() - Duration::from_secs(2);
+                let mut no_progress_streak = 0u32;
+                let mut first_no_progress_at: Option<Instant> = None;
                 let mut unreach_backoff_step = 0u32;
                 let mut unactivated_rebind_attempts = 0u32;
                 let mut last_rebind_at: Option<Instant> = None;
@@ -5176,6 +5194,8 @@ impl KrpRemoteClient {
                                                 observed_reasm_epoch: &mut u64,
                                                 last_udp_rx: &mut Instant,
                                                 last_pli_at: &mut Instant,
+                                                no_progress_streak: &mut u32,
+                                                first_no_progress_at: &mut Option<Instant>,
                                                 unreach_backoff_step: &mut u32,
                                                 cur_sock: &Arc<tokio::net::UdpSocket>| {
                     let n = pkt.len();
@@ -5295,6 +5315,8 @@ impl KrpRemoteClient {
                             {
                                 if reasm.has_inflight() {
                                     reasm.reset();
+                                    *no_progress_streak = 0;
+                                    *first_no_progress_at = None;
                                     cli_udp.first_orphan_frag_ms.store(0, Ordering::Relaxed);
                                     cli_udp.udp_reasm_inflight_count.store(0, Ordering::Relaxed);
                                     cli_udp.udp_reasm_oldest_inflight_seq.store(0, Ordering::Relaxed);
@@ -5306,6 +5328,8 @@ impl KrpRemoteClient {
                             if cur_epoch != *observed_reasm_epoch {
                                 *observed_reasm_epoch = cur_epoch;
                                 reasm.reset();
+                                *no_progress_streak = 0;
+                                *first_no_progress_at = None;
                                 cli_udp.first_orphan_frag_ms.store(0, Ordering::Relaxed);
                                 cli_udp.udp_reasm_inflight_count.store(0, Ordering::Relaxed);
                                 cli_udp.udp_reasm_oldest_inflight_seq.store(0, Ordering::Relaxed);
@@ -5362,6 +5386,8 @@ impl KrpRemoteClient {
                             if let Some(full_pkt) = outcome.completed_frame {
                                 let did_progress = ingest_inbound_video_packet(&cli_udp, &full_pkt);
                                 if did_progress {
+                                    *no_progress_streak = 0;
+                                    *first_no_progress_at = None;
                                     if !outcome.loss_detected {
                                         loss_pli_streak.store(0, Ordering::Relaxed);
                                     }
@@ -5394,6 +5420,34 @@ impl KrpRemoteClient {
                                             Ordering::Relaxed,
                                             Ordering::Relaxed,
                                         );
+                                    }
+                                    if VideoFrameHeader::decode_packet_with_hybrid(&full_pkt)
+                                        .is_ok_and(|(hdr, _, _)| !hdr.keyframe)
+                                    {
+                                        let now = Instant::now();
+                                        *no_progress_streak =
+                                            no_progress_streak.saturating_add(1);
+                                        let stall_since = *first_no_progress_at.get_or_insert(now);
+                                        if should_request_no_progress_pli(
+                                            *no_progress_streak,
+                                            now.saturating_duration_since(stall_since),
+                                        ) {
+                                            let streak = loss_pli_streak.load(Ordering::Relaxed);
+                                            let min_pli_ms = udp_loss_pli_interval_ms(streak);
+                                            if last_pli_at.elapsed()
+                                                >= Duration::from_millis(min_pli_ms)
+                                            {
+                                                *last_pli_at = now;
+                                                loss_pli_streak.store(
+                                                    streak.saturating_add(1),
+                                                    Ordering::Relaxed,
+                                                );
+                                                cli_udp
+                                                    .udp_loss_pli_count
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                                let _ = cli_udp.request_keyframe_with_loss_hint();
+                                            }
+                                        }
                                     }
                                 }
                             } else if reasm.has_inflight() {
@@ -5433,6 +5487,8 @@ impl KrpRemoteClient {
                                 break;
                             }
                             let _ = rebind_rx_reader.borrow_and_update();
+                            no_progress_streak = 0;
+                            first_no_progress_at = None;
                             if let Ok(g) = ep_rx.sock.read() {
                                 cur_sock = Arc::clone(&g);
                             }
@@ -5443,6 +5499,8 @@ impl KrpRemoteClient {
                                 cli_udp.udp_video_demoted_until_ms.load(Ordering::Relaxed);
                             if is_udp_video_demoted_at(demoted_until, cur_mono_ms) {
                                 reasm.reset();
+                                no_progress_streak = 0;
+                                first_no_progress_at = None;
                                 cli_udp.first_orphan_frag_ms.store(0, Ordering::Relaxed);
                                 cli_udp.udp_reasm_inflight_count.store(0, Ordering::Relaxed);
                                 cli_udp.udp_reasm_oldest_inflight_seq.store(0, Ordering::Relaxed);
@@ -5487,13 +5545,13 @@ impl KrpRemoteClient {
                             let Some(mut first_pkt) = shared_pkt else {
                                 break;
                             };
-                            process_one_fast_pkt(&mut first_pkt, &mut reasm, &mut rtt_filter, &mut observed_reasm_epoch, &mut last_udp_rx, &mut last_pli_at, &mut unreach_backoff_step, &cur_sock);
+                            process_one_fast_pkt(&mut first_pkt, &mut reasm, &mut rtt_filter, &mut observed_reasm_epoch, &mut last_udp_rx, &mut last_pli_at, &mut no_progress_streak, &mut first_no_progress_at, &mut unreach_backoff_step, &cur_sock);
                             if let Some(ref mut rx) = shared_udp_fast_rx {
                                 for _ in 0..31 {
                                     let Ok(mut next_pkt) = rx.try_recv() else {
                                         break;
                                     };
-                                    process_one_fast_pkt(&mut next_pkt, &mut reasm, &mut rtt_filter, &mut observed_reasm_epoch, &mut last_udp_rx, &mut last_pli_at, &mut unreach_backoff_step, &cur_sock);
+                                    process_one_fast_pkt(&mut next_pkt, &mut reasm, &mut rtt_filter, &mut observed_reasm_epoch, &mut last_udp_rx, &mut last_pli_at, &mut no_progress_streak, &mut first_no_progress_at, &mut unreach_backoff_step, &cur_sock);
                                 }
                             }
                         }
@@ -5501,6 +5559,8 @@ impl KrpRemoteClient {
                             if last_udp_rx.elapsed() >= Duration::from_millis(4500)
                                 && cli_udp.udp_active.load(Ordering::Relaxed)
                             {
+                                no_progress_streak = 0;
+                                first_no_progress_at = None;
                                 cli_udp.udp_active.store(false, Ordering::Relaxed);
                                 cli_udp.set_all_stores_striped_tcp_mode(multi_lane_relay);
                                 cli_udp.clear_all_stores_reasm_inflight();
@@ -5547,7 +5607,7 @@ impl KrpRemoteClient {
                                         {
                                             continue;
                                         }
-                                        process_one_fast_pkt(&mut buf[..n], &mut reasm, &mut rtt_filter, &mut observed_reasm_epoch, &mut last_udp_rx, &mut last_pli_at, &mut unreach_backoff_step, &cur_sock);
+                                        process_one_fast_pkt(&mut buf[..n], &mut reasm, &mut rtt_filter, &mut observed_reasm_epoch, &mut last_udp_rx, &mut last_pli_at, &mut no_progress_streak, &mut first_no_progress_at, &mut unreach_backoff_step, &cur_sock);
                                     }
                                 }
                                 Ok(Err(e))
@@ -5557,6 +5617,8 @@ impl KrpRemoteClient {
                                     // Transient Windows Winsock ICMP Port Unreachable: ignore without tearing down fast-path
                                 }
                                 Ok(Err(e)) if is_udp_unreachable_or_refused(&e) => {
+                                    no_progress_streak = 0;
+                                    first_no_progress_at = None;
                                     cli_udp.udp_active.store(false, Ordering::Relaxed);
                                     cli_udp.set_all_stores_striped_tcp_mode(multi_lane_relay);
                                     cli_udp.clear_all_stores_reasm_inflight();
@@ -5598,6 +5660,8 @@ impl KrpRemoteClient {
                                 }
                                 Ok(Err(_)) => {
                                     // OS interface switch invalidated previous UDP socket: self-heal with backoff guard.
+                                    no_progress_streak = 0;
+                                    first_no_progress_at = None;
                                     cli_udp.udp_active.store(false, Ordering::Relaxed);
                                     cli_udp.set_all_stores_striped_tcp_mode(multi_lane_relay);
                                     cli_udp.clear_all_stores_reasm_inflight();
@@ -7123,6 +7187,11 @@ impl KrpRemoteClient {
         let is_bulk_chunk = matches!(req, KrpRpcRequest::UploadPackageChunk { .. });
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         let mut val = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+        let rpc_method = val
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_owned();
         if let Some(obj) = val.as_object_mut() {
             obj.insert("req_id".to_owned(), serde_json::json!(req_id));
         }
@@ -7147,7 +7216,9 @@ impl KrpRemoteClient {
             return Err("remote connection closed".to_owned());
         }
 
-        let wait_result = tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), wait_rx).await;
+        let eff_timeout_secs = timeout_secs.max(1);
+        let wait_result =
+            tokio::time::timeout(Duration::from_secs(eff_timeout_secs), wait_rx).await;
         let msg = match wait_result {
             Ok(Ok(m)) => m,
             Ok(Err(_)) => return Err("remote connection closed while awaiting RPC".to_owned()),
@@ -7155,6 +7226,13 @@ impl KrpRemoteClient {
                 if let Ok(mut q) = self.rpc_waiters.lock() {
                     q.remove(&req_id);
                 }
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "net.rpc",
+                    &format!(
+                        "rpc timeout method={rpc_method} req_id={req_id} timeout_secs={eff_timeout_secs}"
+                    ),
+                );
                 return Err("remote RPC timed out".to_owned());
             }
         };
@@ -7289,12 +7367,20 @@ impl KrpRemoteClient {
             .store(smoothed_tenths, Ordering::Relaxed);
         let enriched = self.enrich_ack(ack);
         let raw = enriched.encode_auto();
-        if self.try_send_udp_ctrl_now(&raw) {
+        let is_keyframe_ack = ack.requests_keyframe()
+            || (ack.acked_seq > 0 && ack.acked_seq == self.frames.last_h264_keyframe_seq());
+        let sent_udp = self.try_send_udp_ctrl_now(&raw);
+        if sent_udp && !is_keyframe_ack {
             return Ok(());
         }
-        self.high_tx
+        // Mirror keyframe ACKs over the reliable TCP/WS lane too (`server.rs` handles
+        // `OP_VIDEO_ACK` on TCP identically and deduplicates in-flight entries), preventing
+        // dropped Frame-0/IDR UDP ACKs from triggering false `UDP video unacked` demotions.
+        let tcp_res = self
+            .high_tx
             .send(OutboundItem::Binary(raw))
-            .map_err(|_| "remote send channel closed".to_owned())
+            .map_err(|_| "remote send channel closed".to_owned());
+        if sent_udp { Ok(()) } else { tcp_res }
     }
 
     /// Sends a compact 8-byte `OP_VIDEO_ACK` with `VIDEO_ACK_FLAG_REQUEST_KEYFRAME` so the host
@@ -8556,22 +8642,23 @@ impl KrpRemoteClient {
         if prev.viewer_sends_acks.load(Ordering::Relaxed) {
             self.viewer_sends_acks.store(true, Ordering::Relaxed);
         }
-        if let (Ok(prev_clip), Ok(mut dst_clip)) =
-            (prev.pushed_clipboard.read(), self.pushed_clipboard.write())
+        let prev_clip_opt = prev.pushed_clipboard.read().ok().map(|g| g.clone());
+        if let Some(clip) = prev_clip_opt
+            && let Ok(mut dst_clip) = self.pushed_clipboard.write()
         {
-            *dst_clip = prev_clip.clone();
+            *dst_clip = clip;
         }
-        if let (Ok(prev_bundle), Ok(mut dst_bundle)) = (
-            prev.pushed_clipboard_bundle.read(),
-            self.pushed_clipboard_bundle.write(),
-        ) {
-            *dst_bundle = prev_bundle.clone();
+        let prev_bundle_opt = prev.pushed_clipboard_bundle.read().ok().map(|g| g.clone());
+        if let Some(bundle) = prev_bundle_opt
+            && let Ok(mut dst_bundle) = self.pushed_clipboard_bundle.write()
+        {
+            *dst_bundle = bundle;
         }
-        if let (Ok(prev_cb), Ok(mut dst_cb)) = (
-            prev.clipboard_bundle_callback.lock(),
-            self.clipboard_bundle_callback.lock(),
-        ) {
-            *dst_cb = prev_cb.clone();
+        let prev_cb_opt = prev.clipboard_bundle_callback.lock().ok().map(|g| g.clone());
+        if let Some(cb) = prev_cb_opt
+            && let Ok(mut dst_cb) = self.clipboard_bundle_callback.lock()
+        {
+            *dst_cb = cb;
         }
         let want_auto_clipboard = prev.auto_clipboard_enabled.load(Ordering::Relaxed);
         let cursor_opt = prev
@@ -8686,12 +8773,17 @@ impl KrpRemoteClient {
         {
             let _ = self.set_host_cursor_hidden(&hc_tid, true).await;
         }
-        if let Ok(prev_map) = prev.target_slots.lock()
-            && !prev_map.is_empty()
+        let prev_slots: Vec<(String, u16)> = prev
+            .target_slots
+            .lock()
+            .ok()
+            .map(|m| m.iter().map(|(tid, &slot)| (tid.clone(), slot)).collect())
+            .unwrap_or_default();
+        if !prev_slots.is_empty()
             && let Ok(mut my_map) = self.target_slots.lock()
         {
-            for (tid, &slot) in prev_map.iter() {
-                my_map.insert(tid.clone(), slot);
+            for (tid, slot) in prev_slots {
+                my_map.insert(tid, slot);
             }
         }
         let extra_subs: Vec<(u16, String, u32, Vec<VideoFrameCodec>)> = prev
@@ -11887,7 +11979,7 @@ fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) -> bool {
                 ..Default::default()
             });
             let raw = ack.encode_auto();
-            if !client.try_send_udp_ctrl_now(&raw) {
+            if !client.try_send_udp_ctrl_now(&raw) || hdr.keyframe {
                 let _ = client.high_tx.send(OutboundItem::Binary(raw));
             }
         }
@@ -13507,6 +13599,11 @@ mod tests {
         assert_eq!(udp_loss_pli_interval_ms(1), 400);
         assert_eq!(udp_loss_pli_interval_ms(2), 800);
         assert_eq!(udp_loss_pli_interval_ms(10), 800);
+        assert!(!should_request_no_progress_pli(0, Duration::from_millis(0)));
+        assert!(!should_request_no_progress_pli(2, Duration::from_millis(249)));
+        assert!(!should_request_no_progress_pli(3, Duration::from_millis(39)));
+        assert!(should_request_no_progress_pli(3, Duration::from_millis(40)));
+        assert!(should_request_no_progress_pli(1, Duration::from_millis(250)));
 
         // Healthy continuous UDP frames < 60s keep demote_round; >= 60s reset demote_round to 0.
         assert!(!track.on_healthy_udp_frame(1_301_000, 1_300_500));

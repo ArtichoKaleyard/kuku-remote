@@ -594,6 +594,7 @@ pub struct X11RasterFormat {
     pub stride: usize,
     pub bits_per_pixel: u32,
     pub red_mask: u32,
+    pub green_mask: u32,
     pub blue_mask: u32,
 }
 
@@ -611,6 +612,7 @@ pub fn swizzle_bgra_to_rgba_into(
         stride: src_stride,
         bits_per_pixel,
         red_mask,
+        green_mask: _,
         blue_mask,
     } = fmt;
     if width == 0 || height == 0 {
@@ -760,6 +762,103 @@ pub fn hash_rgba_dirty_grid(rgba: &[u8], width: u32, height: u32) -> u64 {
         super::fast_hash_frame_u64(rgba)
     };
     base ^ ((u64::from(width) << 32) | u64::from(height))
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn x11_raw_hash_mix(state: &mut u64, word: u64) {
+    *state = (*state ^ word).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    *state = state.rotate_left(27);
+}
+
+/// Computes a 64-bit dirty hash over an X11 raw `ZPixmap` raster before swizzle, cursor
+/// compositing, or downscaling. For 32-bpp rasters (`BGRX`/`RGBX`), masks out undefined
+/// padding/alpha bytes so driver garbage in the unused channel never triggers false dirty frames.
+#[cfg(any(target_os = "linux", test))]
+fn hash_x11_raw_raster_dirty(raw: &[u8], fmt: X11RasterFormat) -> u64 {
+    let X11RasterFormat {
+        width,
+        height,
+        stride: src_stride,
+        bits_per_pixel,
+        red_mask,
+        green_mask,
+        blue_mask,
+    } = fmt;
+    let mut h: u64 = 0x9E37_79B9_7F4A_7C15
+        ^ (width as u64).rotate_left(7)
+        ^ (height as u64).rotate_left(19)
+        ^ (src_stride as u64).rotate_left(31)
+        ^ u64::from(bits_per_pixel).rotate_left(43)
+        ^ u64::from(red_mask).rotate_left(11)
+        ^ u64::from(green_mask).rotate_left(37)
+        ^ u64::from(blue_mask).rotate_left(29);
+    if width == 0 || height == 0 {
+        return h;
+    }
+    let (row_bytes, rgb_mask_opt) = match bits_per_pixel {
+        32 => {
+            let raw_mask = red_mask | green_mask | blue_mask;
+            let rgb_mask = if raw_mask == 0 { 0x00FF_FFFF } else { raw_mask };
+            (width.saturating_mul(4), Some(rgb_mask))
+        }
+        24 => (width.saturating_mul(3), None),
+        16 => (width.saturating_mul(2), None),
+        _ => (
+            width
+                .saturating_mul(bits_per_pixel.max(8) as usize)
+                .div_ceil(8),
+            None,
+        ),
+    };
+    let stride = src_stride.max(row_bytes);
+    let Some(req) = height
+        .saturating_sub(1)
+        .checked_mul(stride)
+        .and_then(|o| o.checked_add(row_bytes))
+    else {
+        return h;
+    };
+    if raw.len() < req {
+        return h ^ (raw.len() as u64);
+    }
+    let sample_step = if req > 2 * 1024 * 1024 && height >= 16 {
+        4
+    } else {
+        1
+    };
+    let hash_row = |state: &mut u64, row: &[u8]| {
+        if let Some(mask) = rgb_mask_opt {
+            let mut rh: u64 = 0x517C_C1B7_2722_0A95 ^ (row.len() as u64);
+            let (chunks, _) = row.as_chunks::<4>();
+            let mut pairs = chunks.chunks_exact(2);
+            for pair in pairs.by_ref() {
+                let p0 = u64::from(u32::from_ne_bytes(pair[0]) & mask);
+                let p1 = u64::from(u32::from_ne_bytes(pair[1]) & mask);
+                let combined = p0 | (p1 << 32);
+                rh = (rh ^ combined).wrapping_mul(0x94D0_49BB_1331_11EB);
+            }
+            for rem in pairs.remainder() {
+                let p = u64::from(u32::from_ne_bytes(*rem) & mask);
+                rh = (rh ^ p).wrapping_mul(0x94D0_49BB_1331_11EB);
+            }
+            x11_raw_hash_mix(state, rh);
+        } else {
+            let rh = super::fast_hash_frame_u64(row);
+            x11_raw_hash_mix(state, rh);
+        }
+    };
+    for y in (0..height).step_by(sample_step) {
+        let start = y * stride;
+        let end = (start + row_bytes).min(raw.len());
+        hash_row(&mut h, &raw[start..end]);
+    }
+    if sample_step > 1 {
+        let last_start = (height - 1) * stride;
+        let last_end = (last_start + row_bytes).min(raw.len());
+        hash_row(&mut h, &raw[last_start..last_end]);
+    }
+    h
 }
 
 /// Maps USB HID Usage Page `0x07` (`0x04..=0xE7`) to standard X11 `KeySym` (`<X11/keysymdef.h>`).
@@ -3563,6 +3662,13 @@ impl Drop for ShmSegmentGuard {
 }
 
 #[cfg(target_os = "linux")]
+enum X11CaptureOutcome {
+    Changed(u32, u32),
+    Unchanged,
+    Failed,
+}
+
+#[cfg(target_os = "linux")]
 struct X11CaptureSession {
     x11: &'static X11Lib,
     dpy: *mut c_void,
@@ -3572,6 +3678,7 @@ struct X11CaptureSession {
     shm_supported: bool,
     shm_guard: Option<ShmSegmentGuard>,
     xfixes_ready: bool,
+    last_raw_hash: Option<u64>,
 }
 
 #[cfg(target_os = "linux")]
@@ -3621,6 +3728,7 @@ impl X11CaptureSession {
             shm_supported,
             shm_guard: None,
             xfixes_ready,
+            last_raw_hash: None,
         })
     }
 
@@ -3721,8 +3829,75 @@ impl X11CaptureSession {
         }
     }
 
-    fn capture_monitor_into(&mut self, mon: &DesktopMonitorInfo, rgba_buf: &mut Vec<u8>) -> Option<(u32, u32)> {
-        let (root_w, root_h) = self.root_dimensions()?;
+    fn probe_x11_cursor_sig(&self, cap_x: i32, cap_y: i32, cap_w: u32, cap_h: u32) -> Option<u64> {
+        if !super::is_cursor_capture_enabled() {
+            return Some(0);
+        }
+        if !self.xfixes_ready {
+            return Some(0);
+        }
+        let xf = XFixesLib::get()?;
+        let (cur_ptr, had_err) = self
+            .x11
+            .with_error_trap(|| unsafe { (xf.get_cursor_image)(self.dpy) });
+        if cur_ptr.is_null() || had_err {
+            if !cur_ptr.is_null() {
+                unsafe {
+                    let _ = (self.x11.free)(cur_ptr.cast());
+                }
+            }
+            return None;
+        }
+        let sig = unsafe {
+            let cur = &*cur_ptr;
+            let cw = i32::from(cur.width);
+            let ch = i32::from(cur.height);
+            let base_x = i32::from(cur.x) - i32::from(cur.xhot) - cap_x;
+            let base_y = i32::from(cur.y) - i32::from(cur.yhot) - cap_y;
+            let overlaps = cw > 0
+                && ch > 0
+                && base_x < (cap_w as i32)
+                && base_y < (cap_h as i32)
+                && base_x.saturating_add(cw) > 0
+                && base_y.saturating_add(ch) > 0;
+            let s = if overlaps {
+                #[allow(clippy::unnecessary_cast)]
+                let cursor_serial = cur.cursor_serial as u64;
+                let mut h: u64 = 0xD6E8_FEB8_6659_FD93;
+                for v in [
+                    cursor_serial,
+                    u64::from(cur.x as u16),
+                    u64::from(cur.y as u16),
+                    u64::from(cur.width),
+                    u64::from(cur.height),
+                    u64::from(cur.xhot),
+                    u64::from(cur.yhot),
+                ] {
+                    h = (h ^ v).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    h = h.rotate_left(23);
+                }
+                h
+            } else {
+                0
+            };
+            let _ = (self.x11.free)(cur_ptr.cast());
+            s
+        };
+        Some(sig)
+    }
+
+    fn capture_monitor_into(
+        &mut self,
+        mon: &DesktopMonitorInfo,
+        rgba_buf: &mut Vec<u8>,
+        allow_unchanged_skip: bool,
+    ) -> X11CaptureOutcome {
+        if !allow_unchanged_skip {
+            self.last_raw_hash = None;
+        }
+        let Some((root_w, root_h)) = self.root_dimensions() else {
+            return X11CaptureOutcome::Failed;
+        };
         let cap_x = mon.origin_x.clamp(0, (root_w.saturating_sub(1)) as i32);
         let cap_y = mon.origin_y.clamp(0, (root_h.saturating_sub(1)) as i32);
         let avail_w = root_w.saturating_sub(cap_x as u32);
@@ -3730,7 +3905,13 @@ impl X11CaptureSession {
         let cap_w = mon.width.min(avail_w);
         let cap_h = mon.height.min(avail_h);
         if cap_w < 64 || cap_h < 64 {
-            return None;
+            return X11CaptureOutcome::Failed;
+        }
+
+        enum X11Step {
+            Changed(Option<u64>),
+            Unchanged,
+            Failed,
         }
 
         // Tier 1a: MIT-SHM zero-socket-copy shared-memory capture (`XShmGetImage`)
@@ -3742,6 +3923,7 @@ impl X11CaptureSession {
                 .as_ref()
                 .is_none_or(|g| g.width != cap_w || g.height != cap_h);
             if needs_recreate {
+                self.last_raw_hash = None;
                 self.shm_guard = None;
                 self.shm_guard = ShmSegmentGuard::create(
                     self.x11,
@@ -3762,33 +3944,50 @@ impl X11CaptureSession {
                     (xshm.get_image)(self.dpy, self.root, ximg_ptr, cap_x, cap_y, ALL_PLANES) != 0
                 });
                 if ok && !had_err {
-                    let converted = unsafe {
+                    let cursor_sig = self.probe_x11_cursor_sig(cap_x, cap_y, cap_w, cap_h);
+                    let step = unsafe {
                         let img = &*ximg_ptr;
                         let bpl = img.bytes_per_line.max(0) as usize;
                         let total = bpl.saturating_mul(cap_h as usize);
                         if !img.data.is_null() && total > 0 {
                             let raw = std::slice::from_raw_parts(img.data.cast::<u8>(), total);
-                            swizzle_bgra_to_rgba_into(
-                                raw,
-                                X11RasterFormat {
-                                    width: cap_w as usize,
-                                    height: cap_h as usize,
-                                    stride: bpl,
-                                    bits_per_pixel: img.bits_per_pixel.max(0) as u32,
-                                    red_mask: img.red_mask as u32,
-                                    blue_mask: img.blue_mask as u32,
-                                },
-                                rgba_buf,
-                            )
+                            let fmt = X11RasterFormat {
+                                width: cap_w as usize,
+                                height: cap_h as usize,
+                                stride: bpl,
+                                bits_per_pixel: img.bits_per_pixel.max(0) as u32,
+                                red_mask: img.red_mask as u32,
+                                green_mask: img.green_mask as u32,
+                                blue_mask: img.blue_mask as u32,
+                            };
+                            let combined = cursor_sig.map(|csig| {
+                                hash_x11_raw_raster_dirty(raw, fmt) ^ csig.rotate_left(17)
+                            });
+                            if allow_unchanged_skip
+                                && let Some(c) = combined
+                                && self.last_raw_hash == Some(c)
+                            {
+                                X11Step::Unchanged
+                            } else if swizzle_bgra_to_rgba_into(raw, fmt, rgba_buf) {
+                                X11Step::Changed(combined)
+                            } else {
+                                X11Step::Failed
+                            }
                         } else {
-                            false
+                            X11Step::Failed
                         }
                     };
-                    if converted {
-                        self.composite_cursor_if_requested(cap_x, cap_y, cap_w, cap_h, rgba_buf);
-                        return Some((cap_w, cap_h));
+                    match step {
+                        X11Step::Unchanged => return X11CaptureOutcome::Unchanged,
+                        X11Step::Changed(combined) => {
+                            self.composite_cursor_if_requested(cap_x, cap_y, cap_w, cap_h, rgba_buf);
+                            self.last_raw_hash = combined;
+                            return X11CaptureOutcome::Changed(cap_w, cap_h);
+                        }
+                        X11Step::Failed => {}
                     }
                 } else {
+                    self.last_raw_hash = None;
                     self.shm_guard = None;
                     self.shm_supported = false;
                 }
@@ -3814,37 +4013,51 @@ impl X11CaptureSession {
                     self.x11.destroy_ximage(img_ptr);
                 }
             }
-            return None;
+            return X11CaptureOutcome::Failed;
         }
-        let converted = unsafe {
+        let cursor_sig = self.probe_x11_cursor_sig(cap_x, cap_y, cap_w, cap_h);
+        let step = unsafe {
             let img = &*img_ptr;
             let bpl = img.bytes_per_line.max(0) as usize;
             let total = bpl.saturating_mul(cap_h as usize);
-            let ok = if !img.data.is_null() && total > 0 {
+            let res = if !img.data.is_null() && total > 0 {
                 let raw = std::slice::from_raw_parts(img.data.cast::<u8>(), total);
-                swizzle_bgra_to_rgba_into(
-                    raw,
-                    X11RasterFormat {
-                        width: cap_w as usize,
-                        height: cap_h as usize,
-                        stride: bpl,
-                        bits_per_pixel: img.bits_per_pixel.max(0) as u32,
-                        red_mask: img.red_mask as u32,
-                        blue_mask: img.blue_mask as u32,
-                    },
-                    rgba_buf,
-                )
+                let fmt = X11RasterFormat {
+                    width: cap_w as usize,
+                    height: cap_h as usize,
+                    stride: bpl,
+                    bits_per_pixel: img.bits_per_pixel.max(0) as u32,
+                    red_mask: img.red_mask as u32,
+                    green_mask: img.green_mask as u32,
+                    blue_mask: img.blue_mask as u32,
+                };
+                let combined = cursor_sig.map(|csig| {
+                    hash_x11_raw_raster_dirty(raw, fmt) ^ csig.rotate_left(17)
+                });
+                if allow_unchanged_skip
+                    && let Some(c) = combined
+                    && self.last_raw_hash == Some(c)
+                {
+                    X11Step::Unchanged
+                } else if swizzle_bgra_to_rgba_into(raw, fmt, rgba_buf) {
+                    X11Step::Changed(combined)
+                } else {
+                    X11Step::Failed
+                }
             } else {
-                false
+                X11Step::Failed
             };
             self.x11.destroy_ximage(img_ptr);
-            ok
+            res
         };
-        if converted {
-            self.composite_cursor_if_requested(cap_x, cap_y, cap_w, cap_h, rgba_buf);
-            Some((cap_w, cap_h))
-        } else {
-            None
+        match step {
+            X11Step::Unchanged => X11CaptureOutcome::Unchanged,
+            X11Step::Changed(combined) => {
+                self.composite_cursor_if_requested(cap_x, cap_y, cap_w, cap_h, rgba_buf);
+                self.last_raw_hash = combined;
+                X11CaptureOutcome::Changed(cap_w, cap_h)
+            }
+            X11Step::Failed => X11CaptureOutcome::Failed,
         }
     }
 }
@@ -3990,6 +4203,22 @@ fn should_use_direct_root_drm_fallback(
     !captured_already && !portal_unchanged && !has_portal_frame && !prelogin_mode && is_root_euid
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn compute_still_capture_backoff_fps(req_fps: u32, still_elapsed_ms: u64) -> u32 {
+    let base = req_fps.max(1);
+    if still_elapsed_ms < 300 {
+        base
+    } else if still_elapsed_ms < 1_000 {
+        base.min(30)
+    } else if still_elapsed_ms < 2_000 {
+        base.min(15)
+    } else if still_elapsed_ms < 4_000 {
+        base.min(8)
+    } else {
+        base.min(4)
+    }
+}
+
 #[cfg(target_os = "linux")]
 static ACTIVE_CAPTURE_USING_DRM: AtomicBool = AtomicBool::new(false);
 
@@ -4002,6 +4231,7 @@ fn linux_capture_worker_loop() {
     let mut scratch_rgba: Vec<u8> = Vec::new();
     let mut last_dirty_hash: u64 = 0;
     let mut has_emitted_seed = false;
+    let mut still_since: Option<Instant> = None;
     let mut active_mon_key: (String, u32, u32, i32, i32) = (String::new(), 0, 0, 0, 0);
     let mut last_lock_probe_at: Option<Instant> = None;
     let mut last_prelogin_drm_warn_at: Option<Instant> = None;
@@ -4057,6 +4287,7 @@ fn linux_capture_worker_loop() {
                     scratch_rgba.shrink_to_fit();
                     has_emitted_seed = false;
                     last_dirty_hash = 0;
+                    still_since = None;
                     let mut parked = lock.lock().unwrap_or_else(|p| p.into_inner());
                     while !parked.active || parked.monitor.is_none() {
                         parked = cvar.wait(parked).unwrap_or_else(|p| p.into_inner());
@@ -4078,6 +4309,7 @@ fn linux_capture_worker_loop() {
             active_mon_key = mon_key;
             has_emitted_seed = false;
             last_dirty_hash = 0;
+            still_since = None;
             if mon.id != super::ALL_MONITORS_TARGET_ID && !x11_multi_sessions.is_empty() {
                 x11_multi_sessions.clear();
                 multi_bufs.clear();
@@ -4086,11 +4318,13 @@ fn linux_capture_worker_loop() {
 
         let tick_start = Instant::now();
         let slot_empty = LINUX_CAPTURE_SEQ.load(Ordering::Acquire) == 0;
+        let allow_x11_unchanged_skip = has_emitted_seed && !force_seed && !slot_empty;
         let mut frame_published = false;
         let mut captured_dims: Option<(u32, u32)> = None;
         let mut tried_helper_drm = false;
         let mut portal_arc_frame: Option<(u32, u32, std::sync::Arc<Vec<u8>>)> = None;
         let mut portal_unchanged = false;
+        let mut x11_unchanged = false;
         let mut already_scaled = false;
         let mut using_wayland_grim = false;
         let wayland_sess = is_wayland_session();
@@ -4336,11 +4570,14 @@ fn linux_capture_worker_loop() {
                                 x11_multi_sessions[idx] = X11CaptureSession::open();
                             }
                             let got = if let Some(ref mut sess) = x11_multi_sessions[idx] {
-                                let d = sess.capture_monitor_into(m, &mut multi_bufs[idx]);
-                                if d.is_none() {
-                                    x11_multi_sessions[idx] = None;
+                                match sess.capture_monitor_into(m, &mut multi_bufs[idx], false) {
+                                    X11CaptureOutcome::Changed(w, h) => Some((w, h)),
+                                    X11CaptureOutcome::Unchanged => None,
+                                    X11CaptureOutcome::Failed => {
+                                        x11_multi_sessions[idx] = None;
+                                        None
+                                    }
                                 }
-                                d
                             } else {
                                 None
                             };
@@ -4405,9 +4642,14 @@ fn linux_capture_worker_loop() {
                         x11_sess = X11CaptureSession::open();
                     }
                     if let Some(ref mut sess) = x11_sess {
-                        captured_dims = sess.capture_monitor_into(single, &mut scratch_rgba);
-                        if captured_dims.is_none() {
-                            x11_sess = None;
+                        match sess.capture_monitor_into(
+                            single,
+                            &mut scratch_rgba,
+                            allow_x11_unchanged_skip,
+                        ) {
+                            X11CaptureOutcome::Changed(w, h) => captured_dims = Some((w, h)),
+                            X11CaptureOutcome::Unchanged => x11_unchanged = true,
+                            X11CaptureOutcome::Failed => x11_sess = None,
                         }
                     }
                 }
@@ -4440,17 +4682,29 @@ fn linux_capture_worker_loop() {
                     x11_sess = X11CaptureSession::open();
                 }
                 if let Some(ref mut sess) = x11_sess {
-                    captured_dims = sess.capture_monitor_into(&mon, &mut scratch_rgba);
-                    if captured_dims.is_none() {
-                        // Display connection dropped or root reconfigured: reopen on next tick.
-                        x11_sess = None;
-                    } else {
-                        ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
+                    match sess.capture_monitor_into(
+                        &mon,
+                        &mut scratch_rgba,
+                        allow_x11_unchanged_skip,
+                    ) {
+                        X11CaptureOutcome::Changed(w, h) => {
+                            captured_dims = Some((w, h));
+                            ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
+                        }
+                        X11CaptureOutcome::Unchanged => {
+                            x11_unchanged = true;
+                            ACTIVE_CAPTURE_USING_DRM.store(false, Ordering::Release);
+                        }
+                        X11CaptureOutcome::Failed => {
+                            // Display connection dropped or root reconfigured: reopen on next tick.
+                            x11_sess = None;
+                        }
                     }
                 }
             }
 
             if captured_dims.is_none()
+                && !x11_unchanged
                 && !tried_helper_drm
                 && crate::linux::helper_ipc::is_helper_connected_or_available()
                 && let Some(d) = crate::linux::helper_ipc::helper_capture_drm_into(
@@ -4466,6 +4720,7 @@ fn linux_capture_worker_loop() {
             }
 
             if captured_dims.is_none()
+                && !x11_unchanged
                 && let Some((gw, gh, grgba)) = capture_wayland_grim_ppm(&mon)
             {
                 scratch_rgba = grgba;
@@ -4475,13 +4730,15 @@ fn linux_capture_worker_loop() {
             }
         }
 
-        if should_use_direct_root_drm_fallback(
-            captured_dims.is_some(),
-            portal_unchanged,
-            portal_arc_frame.is_some(),
-            prelogin_mode,
-            unsafe { libc::geteuid() == 0 },
-        ) && let Some(d) = crate::linux::drm_capture::capture_drm_monitor_into(
+        if !x11_unchanged
+            && should_use_direct_root_drm_fallback(
+                captured_dims.is_some(),
+                portal_unchanged,
+                portal_arc_frame.is_some(),
+                prelogin_mode,
+                unsafe { libc::geteuid() == 0 },
+            )
+            && let Some(d) = crate::linux::drm_capture::capture_drm_monitor_into(
             &mon,
             max_short,
             include_cursor,
@@ -4605,21 +4862,39 @@ fn linux_capture_worker_loop() {
 
         let should_relatch_force_seed = force_seed && !frame_published;
         let no_frame_produced =
-            captured_dims.is_none() && !had_portal_arc_frame && !portal_unchanged;
+            captured_dims.is_none() && !had_portal_arc_frame && !portal_unchanged && !x11_unchanged;
         let req_fps = LINUX_TARGET_FPS.load(Ordering::Relaxed).clamp(5, 144);
-        let eff_fps = if using_wayland_grim {
+        let base_eff_fps = if using_wayland_grim {
             req_fps.min(20)
         } else {
             req_fps
         };
+        let eff_fps =
+            if frame_published || force_seed || no_frame_produced || should_relatch_force_seed {
+                still_since = None;
+                base_eff_fps
+            } else {
+                let still_ms = u64::try_from(
+                    still_since
+                        .get_or_insert_with(Instant::now)
+                        .elapsed()
+                        .as_millis(),
+                )
+                .unwrap_or(u64::MAX);
+                compute_still_capture_backoff_fps(base_eff_fps, still_ms)
+            };
         let budget = Duration::from_micros(1_000_000 / u64::from(eff_fps.max(1)));
         let elapsed = tick_start.elapsed();
         if let Some(wait_dur) = compute_capture_wait_duration(budget, elapsed, no_frame_produced) {
             let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
             if g.active && !g.force_seed_frame && !g.pending_frame_wake {
-                let (mut waited, _) = cvar
+                let (mut waited, timeout_res) = cvar
                     .wait_timeout(g, wait_dur)
                     .unwrap_or_else(|p| p.into_inner());
+                if waited.pending_frame_wake || waited.force_seed_frame || !timeout_res.timed_out()
+                {
+                    still_since = None;
+                }
                 waited.pending_frame_wake = false;
                 if should_relatch_force_seed
                     && waited.active
@@ -4628,12 +4903,18 @@ fn linux_capture_worker_loop() {
                     waited.force_seed_frame = true;
                 }
             } else {
+                if g.pending_frame_wake || g.force_seed_frame {
+                    still_since = None;
+                }
                 g.pending_frame_wake = false;
                 if should_relatch_force_seed && g.active && g.capture_epoch == tick_epoch {
                     g.force_seed_frame = true;
                 }
             }
         } else if let Ok(mut g) = lock.lock() {
+            if g.pending_frame_wake || g.force_seed_frame {
+                still_since = None;
+            }
             g.pending_frame_wake = false;
             if should_relatch_force_seed && g.active && g.capture_epoch == tick_epoch {
                 g.force_seed_frame = true;
@@ -7534,7 +7815,9 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
     {
         if !cfg!(test)
             && !crate::linux_service::is_linux_prelogin_service_mode()
-            && ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire)
+            && (ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire)
+                || (combo.eq_ignore_ascii_case("wake_screen")
+                    && (super::is_linux_prefer_drm_capture() || is_session_locked_fast())))
             && crate::linux::helper_ipc::is_helper_connected_or_available()
             && let Ok(msg) = crate::linux::helper_ipc::helper_send_key_combo(combo)
         {
@@ -7619,13 +7902,16 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                             let reset_ok = spawn_fire_and_forget("xset", &["s", "reset"]);
                             xset_ok = dpms_ok || reset_ok;
                         }
+                        let wayland = is_wayland_session();
                         let prelogin = crate::linux_service::is_linux_prelogin_service_mode();
                         let locked = is_session_locked_fast();
+                        let prefer_drm = super::is_linux_prefer_drm_capture();
+                        let escalate_wake = prelogin || locked || prefer_drm;
                         let mut ok_steps = 0u32;
                         let mut errs: Vec<String> = Vec::new();
                         let mut attempted_input = false;
                         let mut detail = format!("xset_ok={xset_ok}");
-                        if is_wayland_session()
+                        if wayland
                             || prelogin
                             || ACTIVE_CAPTURE_USING_DRM.load(Ordering::Acquire)
                             || crate::linux::helper_ipc::is_helper_connected_or_available()
@@ -7652,7 +7938,7 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                             static WAKE_NUDGE_PARITY: std::sync::atomic::AtomicU32 =
                                 std::sync::atomic::AtomicU32::new(0);
                             let (dx1, dy1, dx2, dy2, sleep_ms): (i32, i32, i32, i32, u64) =
-                                if prelogin || locked {
+                                if escalate_wake {
                                     let sign = if WAKE_NUDGE_PARITY
                                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                                         .is_multiple_of(2)
@@ -7692,10 +7978,10 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                                 Ok(()) => ok_steps += 1,
                                 Err(e) => errs.push(format!("ptr2({dx2},{dy2}): {e}")),
                             }
-                            // Tap harmless KEY_LEFTSHIFT (80ms) on pre-login/lockscreen so
-                            // GDM/Mutter wakes reliably even if it coalesces relative motion,
-                            // without toggling fcitx5/ibus IME inside an unlocked user session.
-                            let shift_ms = if prelogin || locked { 80u64 } else { 0u64 };
+                            // Tap harmless KEY_LEFTSHIFT (80ms) on pre-login/lockscreen/DRM-preferred
+                            // hosts so GDM/Mutter wakes reliably even if it coalesces relative motion,
+                            // without toggling fcitx5/ibus IME inside a normal unlocked user session.
+                            let shift_ms = if escalate_wake { 80u64 } else { 0u64 };
                             if shift_ms > 0 {
                                 match dispatch_input(
                                     &mon,
@@ -7733,13 +8019,15 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
                                     "prelogin"
                                 } else if locked {
                                     "locked"
+                                } else if prefer_drm {
+                                    "drm_preferred"
                                 } else {
                                     "session"
                                 },
                                 errs.len()
                             );
                         }
-                        if attempted_input && ok_steps == 0 && !xset_ok {
+                        if attempted_input && ok_steps == 0 && (wayland || !xset_ok) {
                             let msg = format!("wake_screen failed ({detail}): {}", errs.join("; "));
                             tracing::warn!("[video.linux] {msg}");
                             kuku_proto::record_diag(
@@ -8447,6 +8735,51 @@ fn bump_or_read_linux_clip_seq(fingerprint: &str, force_bump: bool) -> (u64, u64
     (g.seq, g.updated_at_ms)
 }
 
+#[cfg(target_os = "linux")]
+fn read_cached_linux_clip_seq() -> (u64, u64) {
+    let Some(store) = LINUX_CLIPBOARD_SEQ_STATE.get() else {
+        return (0, 0);
+    };
+    let g = store.lock().unwrap_or_else(|e| e.into_inner());
+    if !g.initialized {
+        (0, 0)
+    } else {
+        (g.seq, g.updated_at_ms)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct WlPasteOfferedMimes {
+    has_gnome_copied_files: bool,
+    has_uri_list: bool,
+    has_text: bool,
+    has_image_png: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_wl_paste_mime_types(raw: &[u8]) -> WlPasteOfferedMimes {
+    let mut out = WlPasteOfferedMimes::default();
+    let s = String::from_utf8_lossy(raw);
+    for line in s.lines() {
+        let mime = line.trim().to_ascii_lowercase();
+        if mime == "x-special/gnome-copied-files" {
+            out.has_gnome_copied_files = true;
+        } else if mime == "text/uri-list" {
+            out.has_uri_list = true;
+        } else if mime == "text/plain"
+            || mime.starts_with("text/plain;")
+            || mime == "utf8_string"
+            || mime == "string"
+        {
+            out.has_text = true;
+        } else if mime == "image/png" {
+            out.has_image_png = true;
+        }
+    }
+    out
+}
+
 #[cfg(any(target_os = "linux", test))]
 enum LinuxUriProbeOutcome {
     Empty,
@@ -8513,6 +8846,18 @@ pub fn read_local_clipboard_bundle_ex(
         let has_xsel = command_exists("xsel");
         let wayland_env = has_wayland_env();
         let use_wl_paste = if wayland_env { has_wl_paste } else { !has_xclip };
+        let wl_mimes = if use_wl_paste && has_wl_paste {
+            run_command_stdout_bounded(
+                "wl-paste",
+                &["--list-types"],
+                Duration::from_millis(350),
+                64 * 1024,
+            )
+            .filter(|raw| !raw.is_empty())
+            .map(|raw| parse_wl_paste_mime_types(&raw))
+        } else {
+            None
+        };
         let uri_candidates: &[(&str, &[&str], bool)] = if use_wl_paste {
             &[
                 ("wl-paste", &["--no-newline", "--type", "x-special/gnome-copied-files"], true),
@@ -8524,7 +8869,20 @@ pub fn read_local_clipboard_bundle_ex(
                 ("xclip", &["-selection", "clipboard", "-o", "-t", "text/uri-list"], false),
             ]
         };
+        let mut uri_probe_timed_out = false;
         for &(bin, args, is_gnome) in uri_candidates {
+            if use_wl_paste
+                && let Some(mimes) = wl_mimes
+            {
+                let offered = if is_gnome {
+                    mimes.has_gnome_copied_files
+                } else {
+                    mimes.has_uri_list
+                };
+                if !offered {
+                    continue;
+                }
+            }
             let exists = match bin {
                 "wl-paste" => has_wl_paste,
                 "xclip" => has_xclip,
@@ -8556,12 +8914,23 @@ pub fn read_local_clipboard_bundle_ex(
                         });
                     }
                 }
+            } else if use_wl_paste && wl_mimes.is_some() {
+                uri_probe_timed_out = true;
             }
         }
 
+        let should_probe_text = wl_mimes.is_none_or(|m| {
+            m.has_text || (!m.has_image_png && !m.has_gnome_copied_files && !m.has_uri_list)
+        });
+        let should_probe_image = wl_mimes.is_none_or(|m| m.has_image_png);
         let has_tool = has_wl_paste || has_xclip || has_xsel;
-        match get_clipboard() {
-            Ok(text) if !text.is_empty() => {
+        let clip_text_res = if should_probe_text {
+            get_clipboard()
+        } else {
+            Ok(String::new())
+        };
+        match clip_text_res {
+            Ok(text) if !text.is_empty() && !super::looks_like_binary_png_text(&text) => {
                 let fp = format!("text:{:x}", super::fast_hash_frame_u64(text.as_bytes()));
                 let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
                 let age_ms = super::clipboard_age_ms(updated_at_ms);
@@ -8577,7 +8946,9 @@ pub fn read_local_clipboard_bundle_ex(
                 })
             }
             Ok(_) => {
-                if let Some(png_bytes) = read_linux_clipboard_image_png() {
+                if should_probe_image
+                    && let Some(png_bytes) = read_linux_clipboard_image_png(wl_mimes.as_ref())
+                {
                     let sha = super::sha256_hex_bytes(&png_bytes);
                     let fp = format!("image:{sha}");
                     let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
@@ -8593,7 +8964,13 @@ pub fn read_local_clipboard_bundle_ex(
                         image_sha256: Some(sha),
                     });
                 }
-                let (seq, updated_at_ms) = bump_or_read_linux_clip_seq("empty", false);
+                let (seq, updated_at_ms) = if uri_probe_timed_out
+                    && wl_mimes.is_some_and(|m| !m.has_text && !m.has_image_png)
+                {
+                    read_cached_linux_clip_seq()
+                } else {
+                    bump_or_read_linux_clip_seq("empty", false)
+                };
                 let age_ms = super::clipboard_age_ms(updated_at_ms);
                 Ok(super::LocalClipboardBundle {
                     kind: "empty".into(),
@@ -8607,7 +8984,9 @@ pub fn read_local_clipboard_bundle_ex(
                 })
             }
             Err(_) if has_tool => {
-                if let Some(png_bytes) = read_linux_clipboard_image_png() {
+                if should_probe_image
+                    && let Some(png_bytes) = read_linux_clipboard_image_png(wl_mimes.as_ref())
+                {
                     let sha = super::sha256_hex_bytes(&png_bytes);
                     let fp = format!("image:{sha}");
                     let (seq, updated_at_ms) = bump_or_read_linux_clip_seq(&fp, false);
@@ -8623,7 +9002,9 @@ pub fn read_local_clipboard_bundle_ex(
                         image_sha256: Some(sha),
                     });
                 }
-                let (seq, updated_at_ms) = bump_or_read_linux_clip_seq("empty", false);
+                // Transient `wl-paste`/`xclip` read failure: preserve cached `(seq, updated_at_ms)`
+                // instead of bumping `"empty"` so controller retries are never poisoned.
+                let (seq, updated_at_ms) = read_cached_linux_clip_seq();
                 let age_ms = super::clipboard_age_ms(updated_at_ms);
                 Ok(super::LocalClipboardBundle {
                     kind: "empty".into(),
@@ -8725,7 +9106,7 @@ pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_linux_clipboard_image_png() -> Option<Vec<u8>> {
+fn read_linux_clipboard_image_png(wl_mimes_hint: Option<&WlPasteOfferedMimes>) -> Option<Vec<u8>> {
     let has_wl_paste = command_exists("wl-paste");
     let has_xclip = command_exists("xclip");
     let wayland_env = has_wayland_env();
@@ -8754,13 +9135,24 @@ fn read_linux_clipboard_image_png() -> Option<Vec<u8>> {
         if !exists {
             continue;
         }
-        let Some(types_raw) =
-            run_command_stdout_bounded(list_bin, list_args, Duration::from_millis(350), 64 * 1024)
-        else {
-            continue;
+        let has_png_mime = if list_bin == "wl-paste"
+            && let Some(mimes) = wl_mimes_hint
+        {
+            mimes.has_image_png
+        } else {
+            let Some(types_raw) = run_command_stdout_bounded(
+                list_bin,
+                list_args,
+                Duration::from_millis(350),
+                64 * 1024,
+            ) else {
+                continue;
+            };
+            String::from_utf8_lossy(&types_raw)
+                .lines()
+                .any(|line| line.trim().eq_ignore_ascii_case("image/png"))
         };
-        let types_str = String::from_utf8_lossy(&types_raw);
-        if !types_str.lines().any(|line| line.trim().eq_ignore_ascii_case("image/png")) {
+        if !has_png_mime {
             continue;
         }
         if let Some(png_bytes) = run_command_stdout_strict_max(
@@ -10195,35 +10587,56 @@ pub fn set_privacy_blackout(enabled: bool) -> Result<(), String> {
                     let mut emergency_triggered = false;
                     let mut consecutive_hb_failures: u32 = 0;
                     let mut layer2_lost = false;
+                    let mut last_layer2_retry: Option<Instant> = None;
+                    const LAYER2_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
                     while !sleep_interruptible(
                         &thread_stop,
                         crate::linux::privacy_curtain::PRIVACY_HEARTBEAT_INTERVAL_MS,
                     ) {
-                        if helper_engaged && !layer2_lost {
+                        let should_probe_helper = helper_engaged
+                            && (!layer2_lost
+                                || last_layer2_retry
+                                    .is_none_or(|t| t.elapsed() >= LAYER2_RETRY_COOLDOWN));
+                        if should_probe_helper {
                             match crate::linux::helper_ipc::helper_privacy_heartbeat() {
                                 Some(hb) if hb.emergency_exited => {
                                     emergency_triggered = true;
                                     break;
                                 }
                                 Some(hb) if hb.ok => {
+                                    if layer2_lost {
+                                        tracing::info!(
+                                            "Privacy helper Layer 2 heartbeat recovered; resuming normal heartbeat"
+                                        );
+                                    }
+                                    layer2_lost = false;
+                                    last_layer2_retry = None;
                                     consecutive_hb_failures = 0;
                                 }
                                 _ => {
-                                    consecutive_hb_failures += 1;
-                                    if consecutive_hb_failures >= 2 {
-                                        if !mutter_guard.has_saved() {
+                                    if layer2_lost {
+                                        last_layer2_retry = Some(Instant::now());
+                                        tracing::debug!(
+                                            "Privacy helper Layer 2 still unavailable during cooldown re-probe; keeping Mutter Layer 1 active"
+                                        );
+                                    } else {
+                                        consecutive_hb_failures += 1;
+                                        if consecutive_hb_failures >= 2 {
+                                            if !mutter_guard.has_saved() {
+                                                tracing::warn!(
+                                                    consecutive_hb_failures,
+                                                    "Privacy helper heartbeat failed twice in Wayland backlight-only mode; exiting privacy curtain"
+                                                );
+                                                emergency_triggered = true;
+                                                break;
+                                            }
+                                            layer2_lost = true;
+                                            last_layer2_retry = Some(Instant::now());
                                             tracing::warn!(
                                                 consecutive_hb_failures,
-                                                "Privacy helper heartbeat failed twice in Wayland backlight-only mode; exiting privacy curtain"
+                                                "Privacy helper Layer 2 lost; keeping Mutter Layer 1 gamma curtain active and re-probing every 15s"
                                             );
-                                            emergency_triggered = true;
-                                            break;
                                         }
-                                        layer2_lost = true;
-                                        tracing::warn!(
-                                            consecutive_hb_failures,
-                                            "Privacy helper Layer 2 lost; keeping Mutter Layer 1 gamma curtain active"
-                                        );
                                     }
                                 }
                             }
@@ -10716,6 +11129,7 @@ VIRTUAL1 connected 1600x900+2560+0 (normal)
                 stride: 16,
                 bits_per_pixel: 32,
                 red_mask: 0x00FF_0000,
+                green_mask: 0x0000_FF00,
                 blue_mask: 0x0000_00FF,
             },
             &mut rgba,
@@ -11166,5 +11580,180 @@ VIRTUAL1 connected 1600x900+2560+0 (normal)
             ),
             Some(Duration::from_millis(90))
         );
+    }
+
+    #[test]
+    fn wl_paste_mime_list_parser_detects_text_uri_and_image_types() {
+        let text_only = parse_wl_paste_mime_types(b"text/plain;charset=utf-8\nUTF8_STRING\n");
+        assert_eq!(
+            text_only,
+            WlPasteOfferedMimes {
+                has_gnome_copied_files: false,
+                has_uri_list: false,
+                has_text: true,
+                has_image_png: false,
+            }
+        );
+
+        let files_and_uri = parse_wl_paste_mime_types(
+            b" X-SPECIAL/GNOME-COPIED-FILES \ntext/uri-list\n",
+        );
+        assert_eq!(
+            files_and_uri,
+            WlPasteOfferedMimes {
+                has_gnome_copied_files: true,
+                has_uri_list: true,
+                has_text: false,
+                has_image_png: false,
+            }
+        );
+
+        let image_only = parse_wl_paste_mime_types(b"IMAGE/PNG\n");
+        assert_eq!(
+            image_only,
+            WlPasteOfferedMimes {
+                has_gnome_copied_files: false,
+                has_uri_list: false,
+                has_text: false,
+                has_image_png: true,
+            }
+        );
+
+        let string_alias = parse_wl_paste_mime_types(b"STRING\n");
+        assert!(string_alias.has_text);
+        assert!(!string_alias.has_image_png);
+        assert!(!string_alias.has_uri_list);
+        assert!(!string_alias.has_gnome_copied_files);
+
+        assert_eq!(parse_wl_paste_mime_types(b""), WlPasteOfferedMimes::default());
+        assert_eq!(
+            parse_wl_paste_mime_types(b"application/octet-stream\n"),
+            WlPasteOfferedMimes::default()
+        );
+        assert_eq!(
+            parse_wl_paste_mime_types(b"text/plain-custom\ntext/plainish\n"),
+            WlPasteOfferedMimes::default()
+        );
+        assert!(parse_wl_paste_mime_types(b"text/plain\n").has_text);
+    }
+
+    #[test]
+    fn x11_raw_raster_hash_ignores_bgrx_padding_and_detects_rgb_changes() {
+        let w = 8usize;
+        let h = 4usize;
+        let stride = w * 4 + 12;
+        let fmt = X11RasterFormat {
+            width: w,
+            height: h,
+            stride,
+            bits_per_pixel: 32,
+            red_mask: 0x00FF_0000,
+            green_mask: 0x0000_FF00,
+            blue_mask: 0x0000_00FF,
+        };
+        let mut a = vec![0u8; stride * h];
+        let mut b = vec![0u8; stride * h];
+        for y in 0..h {
+            for x in 0..w {
+                let off = y * stride + x * 4;
+                a[off..off + 4].copy_from_slice(&[10, 20, 30, 0x00]);
+                b[off..off + 4].copy_from_slice(&[10, 20, 30, 0xFF]);
+            }
+            // Different stride tail padding bytes
+            for p in 0..12 {
+                a[y * stride + w * 4 + p] = 0xAA;
+                b[y * stride + w * 4 + p] = 0x55;
+            }
+        }
+        let ha = hash_x11_raw_raster_dirty(&a, fmt);
+        let hb = hash_x11_raw_raster_dirty(&b, fmt);
+        assert_eq!(ha, hb, "padding/alpha byte differences must not dirty frame");
+
+        // Changing green channel (middle byte) must change hash
+        b[stride + 4 + 1] = 21;
+        let hc = hash_x11_raw_raster_dirty(&b, fmt);
+        assert_ne!(ha, hc, "green channel change must dirty frame");
+
+        // Changing red channel must change hash
+        let mut d = a.clone();
+        d[2 * stride + 2] = 31;
+        assert_ne!(ha, hash_x11_raw_raster_dirty(&d, fmt));
+
+        // 24-bpp path hashes row bytes directly and detects change
+        let fmt24 = X11RasterFormat {
+            width: 4,
+            height: 2,
+            stride: 16,
+            bits_per_pixel: 24,
+            red_mask: 0x00FF_0000,
+            green_mask: 0x0000_FF00,
+            blue_mask: 0x0000_00FF,
+        };
+        let mut r24_a = vec![0x11u8; 32];
+        let mut r24_b = r24_a.clone();
+        r24_b[12..16].fill(0x99); // stride tail ignored
+        assert_eq!(
+            hash_x11_raw_raster_dirty(&r24_a, fmt24),
+            hash_x11_raw_raster_dirty(&r24_b, fmt24)
+        );
+        r24_a[5] = 0x22;
+        assert_ne!(
+            hash_x11_raw_raster_dirty(&r24_a, fmt24),
+            hash_x11_raw_raster_dirty(&r24_b, fmt24)
+        );
+
+        // RGBX1010102 path preserves green bits from green_mask and ignores unused top 2 bits
+        let fmt_10bit = X11RasterFormat {
+            width: 2,
+            height: 1,
+            stride: 8,
+            bits_per_pixel: 32,
+            red_mask: 0x3FF0_0000,
+            green_mask: 0x000F_FC00,
+            blue_mask: 0x0000_03FF,
+        };
+        let p0: u32 = 0x0000_0000;
+        let p0_pad: u32 = 0xC000_0000;
+        let p0_green: u32 = 0x0000_0400;
+        let mut r10_a = Vec::with_capacity(8);
+        r10_a.extend_from_slice(&p0.to_ne_bytes());
+        r10_a.extend_from_slice(&p0.to_ne_bytes());
+        let mut r10_pad = Vec::with_capacity(8);
+        r10_pad.extend_from_slice(&p0_pad.to_ne_bytes());
+        r10_pad.extend_from_slice(&p0.to_ne_bytes());
+        let mut r10_green = Vec::with_capacity(8);
+        r10_green.extend_from_slice(&p0_green.to_ne_bytes());
+        r10_green.extend_from_slice(&p0.to_ne_bytes());
+        assert_eq!(
+            hash_x11_raw_raster_dirty(&r10_a, fmt_10bit),
+            hash_x11_raw_raster_dirty(&r10_pad, fmt_10bit),
+            "unused top 2 bits in RGBX1010102 must not dirty frame"
+        );
+        assert_ne!(
+            hash_x11_raw_raster_dirty(&r10_a, fmt_10bit),
+            hash_x11_raw_raster_dirty(&r10_green, fmt_10bit),
+            "green-only change in RGBX1010102 must dirty frame"
+        );
+    }
+
+    #[test]
+    fn still_capture_backoff_fps_steps_down_and_preserves_low_target() {
+        assert_eq!(compute_still_capture_backoff_fps(60, 0), 60);
+        assert_eq!(compute_still_capture_backoff_fps(60, 299), 60);
+        assert_eq!(compute_still_capture_backoff_fps(60, 300), 30);
+        assert_eq!(compute_still_capture_backoff_fps(60, 999), 30);
+        assert_eq!(compute_still_capture_backoff_fps(60, 1_000), 15);
+        assert_eq!(compute_still_capture_backoff_fps(60, 1_999), 15);
+        assert_eq!(compute_still_capture_backoff_fps(60, 2_000), 8);
+        assert_eq!(compute_still_capture_backoff_fps(60, 3_999), 8);
+        assert_eq!(compute_still_capture_backoff_fps(60, 4_000), 4);
+        assert_eq!(compute_still_capture_backoff_fps(60, 60_000), 4);
+
+        // Preserves lower requested targets and clamps 0 -> 1
+        assert_eq!(compute_still_capture_backoff_fps(12, 500), 12);
+        assert_eq!(compute_still_capture_backoff_fps(12, 1_500), 12);
+        assert_eq!(compute_still_capture_backoff_fps(12, 2_500), 8);
+        assert_eq!(compute_still_capture_backoff_fps(3, 10_000), 3);
+        assert_eq!(compute_still_capture_backoff_fps(0, 0), 1);
     }
 }

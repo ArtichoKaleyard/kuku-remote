@@ -177,7 +177,7 @@ import {
   computeFullscreenTargetDimensions,
   FitOscillationGuard,
 } from "../utils/fitWindowGuard";
-import { shouldAutoEnableHiDpi } from "./WirelessSecondDisplayModal";
+import { shouldAutoEnableHiDpi } from "../utils/secondDisplayEligibility";
 
 function formatTransferBytes(bytes: number): string {
   const safe = Math.max(0, Number(bytes) || 0);

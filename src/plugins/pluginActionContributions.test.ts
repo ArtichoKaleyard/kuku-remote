@@ -198,6 +198,21 @@ void describe("PluginActionContributions slot injection", () => {
       resolvePluginActionContributions("nav.workspace.rail", ctx, store.getState()).length,
       0
     );
+
+    store.enablePlugin("kuku.folder-mapping");
+    assert.deepEqual(
+      resolvePluginActionContributions("device.mobile_sheet.tool", ctx, store.getState()).map(
+        (a) => a.id
+      ),
+      ["kuku.folder-mapping:mobile-sheet-folder"]
+    );
+    assert.deepEqual(
+      resolvePluginActionContributions("nav.workspace.toolbox", ctx, store.getState(), {
+        group: "device",
+      }).map((a) => a.id),
+      ["kuku.folder-mapping:toolbox-folder"]
+    );
+    store.disablePlugin("kuku.folder-mapping");
   });
 
   void it("preserves headless Linux server terminal rescue in wall tiles even when kuku.terminal is disabled", () => {

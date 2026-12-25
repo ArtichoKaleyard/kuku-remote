@@ -328,6 +328,142 @@ pub(crate) fn win_mft_is_legacy_intel_non_mod16(
     LEGACY_MODELS.iter().any(|model| ad.contains(model))
 }
 
+pub(crate) const WIN_ASYNC_MFT_CODEC_SLOTS: usize = 8;
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[inline]
+pub(crate) fn win_async_mft_codec_slot(codec: kuku_proto::VideoFrameCodec) -> usize {
+    match codec {
+        kuku_proto::VideoFrameCodec::H264AnnexB => 0,
+        kuku_proto::VideoFrameCodec::HevcAnnexB => 1,
+        kuku_proto::VideoFrameCodec::Vp9 => 2,
+        kuku_proto::VideoFrameCodec::Av1 => 3,
+        kuku_proto::VideoFrameCodec::H264Yuv444Dual => 4,
+        _ => 5,
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) struct WinAsyncMftCodecCooldownState {
+    cooldown_until_ms: [std::sync::atomic::AtomicU64; WIN_ASYNC_MFT_CODEC_SLOTS],
+    strikes: [std::sync::atomic::AtomicU32; WIN_ASYNC_MFT_CODEC_SLOTS],
+    demoted_non_h264_mask: std::sync::atomic::AtomicU32,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+impl WinAsyncMftCodecCooldownState {
+    pub(crate) const fn new() -> Self {
+        Self {
+            cooldown_until_ms: [
+                std::sync::atomic::AtomicU64::new(0),
+                std::sync::atomic::AtomicU64::new(0),
+                std::sync::atomic::AtomicU64::new(0),
+                std::sync::atomic::AtomicU64::new(0),
+                std::sync::atomic::AtomicU64::new(0),
+                std::sync::atomic::AtomicU64::new(0),
+                std::sync::atomic::AtomicU64::new(0),
+                std::sync::atomic::AtomicU64::new(0),
+            ],
+            strikes: [
+                std::sync::atomic::AtomicU32::new(0),
+                std::sync::atomic::AtomicU32::new(0),
+                std::sync::atomic::AtomicU32::new(0),
+                std::sync::atomic::AtomicU32::new(0),
+                std::sync::atomic::AtomicU32::new(0),
+                std::sync::atomic::AtomicU32::new(0),
+                std::sync::atomic::AtomicU32::new(0),
+                std::sync::atomic::AtomicU32::new(0),
+            ],
+            demoted_non_h264_mask: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    pub(crate) fn is_in_cooldown(
+        &self,
+        codec: kuku_proto::VideoFrameCodec,
+        now_ms: u64,
+    ) -> bool {
+        let slot = win_async_mft_codec_slot(codec);
+        let until = self.cooldown_until_ms[slot].load(std::sync::atomic::Ordering::Relaxed);
+        until > 0 && now_ms < until
+    }
+
+    pub(crate) fn record_stall(&self, codec: kuku_proto::VideoFrameCodec, now_ms: u64) -> u64 {
+        let slot = win_async_mft_codec_slot(codec);
+        let strikes = self.strikes[slot]
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(1);
+        let cooldown_ms = win_async_mft_cooldown_ms_for_strikes(strikes);
+        let until_ms = now_ms.saturating_add(cooldown_ms);
+        self.cooldown_until_ms[slot].fetch_max(until_ms, std::sync::atomic::Ordering::AcqRel);
+        cooldown_ms
+    }
+
+    pub(crate) fn reset_strikes_if_needed(&self, codec: kuku_proto::VideoFrameCodec) {
+        let slot = win_async_mft_codec_slot(codec);
+        if self.strikes[slot].load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            self.strikes[slot].store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn mark_runtime_demoted_non_h264(&self, codec: kuku_proto::VideoFrameCodec) {
+        if codec == kuku_proto::VideoFrameCodec::H264AnnexB {
+            return;
+        }
+        let slot = win_async_mft_codec_slot(codec);
+        // Require repeated failures (`strikes >= 2`) so a single transient wake/D3/TDR blip
+        // uses timed cooldown (`30s -> 300s -> 3600s`) instead of permanently demoting the codec.
+        if self.strikes[slot].load(std::sync::atomic::Ordering::Relaxed) < 2 {
+            return;
+        }
+        let bit = 1u32 << (slot as u32);
+        self.demoted_non_h264_mask
+            .fetch_or(bit, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    pub(crate) fn is_runtime_demoted(&self, codec: kuku_proto::VideoFrameCodec) -> bool {
+        if codec == kuku_proto::VideoFrameCodec::H264AnnexB {
+            return false;
+        }
+        let bit = 1u32 << (win_async_mft_codec_slot(codec) as u32);
+        (self
+            .demoted_non_h264_mask
+            .load(std::sync::atomic::Ordering::Acquire)
+            & bit)
+            != 0
+    }
+}
+
+/// Returns `true` if a non-H.264 Windows hardware MFT codec failed at frame 0 (e.g. Intel UHD 770
+/// `MEError` on AV1) and has been demoted for the lifetime of this process. Always `false` for
+/// `H264AnnexB` and on non-Windows platforms.
+pub(crate) fn is_runtime_demoted_hw_codec(codec: kuku_proto::VideoFrameCodec) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        win_mf::is_runtime_demoted_hw_codec(codec)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = codec;
+        false
+    }
+}
+
+/// Scopes the `Auto` bitrate SW CPU MFT `qmin >= 15` floor onto the current thread so Windows MFT
+/// creation negotiates realtime Main profile (`prof=77`) upfront when falling back to CPU,
+/// eliminating Frame-0 back-to-back `prof=100 -> prof=77` double-init.
+pub(crate) fn with_win_sw_auto_bps_floor<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    #[cfg(target_os = "windows")]
+    {
+        win_mf::with_win_sw_auto_bps_floor(enabled, f)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = enabled;
+        f()
+    }
+}
+
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) fn win_async_mft_cooldown_ms_for_strikes(strikes: u32) -> u64 {
     match strikes {
@@ -343,17 +479,28 @@ pub(crate) fn should_reset_win_async_mft_strikes(frame_index: i64, elapsed_secs:
 }
 
 /// Records an external host-level hardware encoder stall (e.g., `shared encode worker` 0-output
-/// timeout) so the next Windows MFT init immediately enters HW cooldown and switches to CPU MFT
+/// timeout) so the next Windows MFT init immediately enters HW cooldown for the affected codec
 /// instead of re-selecting the wedged driver from `mft_winner_cache`.
-pub fn record_external_hw_encoder_stall() -> Option<u64> {
+pub(crate) fn record_external_hw_encoder_stall_for_codec(
+    codec: kuku_proto::VideoFrameCodec,
+) -> Option<u64> {
     #[cfg(target_os = "windows")]
     {
-        Some(win_mf::record_win_async_mft_stall_and_clear_winner_cache())
+        Some(win_mf::record_win_async_mft_stall_and_clear_winner_cache(
+            codec,
+        ))
     }
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = codec;
         None
     }
+}
+
+/// Backward-compatible wrapper targeting `H264AnnexB`.
+#[allow(dead_code)]
+pub fn record_external_hw_encoder_stall() -> Option<u64> {
+    record_external_hw_encoder_stall_for_codec(kuku_proto::VideoFrameCodec::H264AnnexB)
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -4232,10 +4379,7 @@ pub(crate) fn should_reinit_win_mft_for_fps(
 
 #[cfg(target_os = "windows")]
 mod win_mf {
-    use super::{
-        should_reset_win_async_mft_strikes, win_async_mft_cooldown_ms_for_strikes,
-        win_mft_is_legacy_intel_non_mod16,
-    };
+    use super::{should_reset_win_async_mft_strikes, win_mft_is_legacy_intel_non_mod16};
     use std::mem::ManuallyDrop;
     use std::ptr;
 
@@ -4330,46 +4474,69 @@ mod win_mf {
         }
     }
 
-    static WIN_ASYNC_MFT_COOLDOWN_UNTIL_MS: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(0);
-    static WIN_ASYNC_MFT_STRIKES: std::sync::atomic::AtomicU32 =
-        std::sync::atomic::AtomicU32::new(0);
+    static WIN_ASYNC_MFT_COOLDOWN: super::WinAsyncMftCodecCooldownState =
+        super::WinAsyncMftCodecCooldownState::new();
 
     static WIN_ASYNC_MFT_EPOCH: std::sync::OnceLock<std::time::Instant> =
         std::sync::OnceLock::new();
+
+    thread_local! {
+        static WIN_SW_AUTO_BPS_FLOOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn with_win_sw_auto_bps_floor<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+        struct Guard(bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                WIN_SW_AUTO_BPS_FLOOR.with(|c| c.set(self.0));
+            }
+        }
+        let prev = WIN_SW_AUTO_BPS_FLOOR.with(|c| {
+            let old = c.get();
+            c.set(enabled);
+            old
+        });
+        let _guard = Guard(prev);
+        f()
+    }
+
+    fn current_win_sw_auto_bps_floor() -> bool {
+        WIN_SW_AUTO_BPS_FLOOR.with(|c| c.get())
+    }
 
     fn win_async_mft_now_ms() -> u64 {
         let epoch = WIN_ASYNC_MFT_EPOCH.get_or_init(std::time::Instant::now);
         (epoch.elapsed().as_millis() as u64).saturating_add(1)
     }
 
-    fn is_win_async_mft_in_cooldown() -> bool {
-        let until = WIN_ASYNC_MFT_COOLDOWN_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed);
-        until > 0 && win_async_mft_now_ms() < until
+    fn is_win_async_mft_in_cooldown(codec: kuku_proto::VideoFrameCodec) -> bool {
+        WIN_ASYNC_MFT_COOLDOWN.is_in_cooldown(codec, win_async_mft_now_ms())
     }
 
-    fn record_win_async_mft_stall() -> u64 {
-        let strikes = WIN_ASYNC_MFT_STRIKES
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            .saturating_add(1);
-        let cooldown_ms = win_async_mft_cooldown_ms_for_strikes(strikes);
-        let until_ms = win_async_mft_now_ms().saturating_add(cooldown_ms);
-        WIN_ASYNC_MFT_COOLDOWN_UNTIL_MS.fetch_max(until_ms, std::sync::atomic::Ordering::AcqRel);
-        cooldown_ms
+    fn record_win_async_mft_stall(codec: kuku_proto::VideoFrameCodec) -> u64 {
+        WIN_ASYNC_MFT_COOLDOWN.record_stall(codec, win_async_mft_now_ms())
     }
 
-    pub(super) fn record_win_async_mft_stall_and_clear_winner_cache() -> u64 {
-        let cooldown_ms = record_win_async_mft_stall();
+    pub(super) fn mark_runtime_demoted_hw_codec(codec: kuku_proto::VideoFrameCodec) {
+        WIN_ASYNC_MFT_COOLDOWN.mark_runtime_demoted_non_h264(codec);
+    }
+
+    pub(super) fn is_runtime_demoted_hw_codec(codec: kuku_proto::VideoFrameCodec) -> bool {
+        WIN_ASYNC_MFT_COOLDOWN.is_runtime_demoted(codec)
+    }
+
+    pub(super) fn record_win_async_mft_stall_and_clear_winner_cache(
+        codec: kuku_proto::VideoFrameCodec,
+    ) -> u64 {
+        let cooldown_ms = record_win_async_mft_stall(codec);
         if let Ok(mut cache) = mft_winner_cache().write() {
-            cache.clear();
+            cache.remove(&(codec as u8));
         }
         cooldown_ms
     }
 
-    fn reset_win_async_mft_strikes_if_needed() {
-        if WIN_ASYNC_MFT_STRIKES.load(std::sync::atomic::Ordering::Relaxed) > 0 {
-            WIN_ASYNC_MFT_STRIKES.store(0, std::sync::atomic::Ordering::Relaxed);
-        }
+    fn reset_win_async_mft_strikes_if_needed(codec: kuku_proto::VideoFrameCodec) {
+        WIN_ASYNC_MFT_COOLDOWN.reset_strikes_if_needed(codec);
     }
 
     fn record_mft_warn_once(reason: &str) {
@@ -4450,6 +4617,7 @@ mod win_mf {
         hw_cooldown_fallback: bool,
         cpu_720p_cap: bool,
         initialized_original_sw: bool,
+        auto_bps_sw_floor: bool,
         pending_sw_original_reinit: bool,
         configured_fps: u32,
         pending_high_fps_reinit: bool,
@@ -4690,6 +4858,7 @@ mod win_mf {
             dims: (u32, u32),
             bps_clamped: u32,
             is_hw_mft: bool,
+            auto_bps_sw_floor: bool,
             target_codec: kuku_proto::VideoFrameCodec,
             explicit_qp: Option<(u32, u32)>,
             is_static_refinement: bool,
@@ -4742,10 +4911,14 @@ mod win_mf {
                 } else if bps_clamped <= 3_000_000 {
                     (bps_clamped / 12).clamp(40 * 1024, 220 * 1024)
                 } else if bps_clamped <= 25_000_000 {
-                    let hi = (bps_clamped / 4).max(262_144);
-                    (bps_clamped / 8).clamp(262_144, hi)
+                    (bps_clamped / 8).clamp(262_144, 1_048_576)
                 } else {
-                    (bps_clamped / 16).clamp(128 * 1024, 2_500_000)
+                    let sw_vbv_cap = if auto_bps_sw_floor {
+                        1_048_576
+                    } else {
+                        2_097_152
+                    };
+                    (bps_clamped / 16).clamp(128 * 1024, sw_vbv_cap)
                 };
 
                 let (auto_qmin, auto_qmax, mut normal_quality_pct) =
@@ -4938,6 +5111,7 @@ mod win_mf {
                     (w_px, h_px),
                     bps_clamped,
                     is_hw_mft,
+                    current_win_sw_auto_bps_floor(),
                     target_codec,
                     explicit_qp,
                     false,
@@ -4975,7 +5149,7 @@ mod win_mf {
             explicit_qp: Option<(u8, u8)>,
         ) -> Result<Self, String> {
             let prefer_hw = crate::net_profile::active_network_profile().win_prefer_hw_mft
-                && !is_win_async_mft_in_cooldown();
+                && !is_win_async_mft_in_cooldown(kuku_proto::VideoFrameCodec::H264AnnexB);
             let mapped_qp = explicit_qp.map(|(qmin, qmax)| (u32::from(qmin), u32::from(qmax)));
             Self::new_internal_with_codec(
                 width,
@@ -5004,7 +5178,7 @@ mod win_mf {
                 _ => kuku_proto::VideoFrameCodec::H264AnnexB,
             };
             let prefer_hw = crate::net_profile::active_network_profile().win_prefer_hw_mft
-                && !is_win_async_mft_in_cooldown();
+                && !is_win_async_mft_in_cooldown(normalized_target);
             let mapped_qp = explicit_qp.map(|(qmin, qmax)| (u32::from(qmin), u32::from(qmax)));
             Self::new_internal_with_codec(
                 width,
@@ -5087,7 +5261,16 @@ mod win_mf {
 
             let orig_even_w = (width & !1).max(16);
             let orig_even_h = (height & !1).max(16);
-            let allow_original_sw = explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 10);
+            let auto_bps_sw_floor = current_win_sw_auto_bps_floor();
+            let sw_explicit_qp_bounds = if auto_bps_sw_floor {
+                explicit_qp_bounds.map(|(qmin, qmax)| {
+                    let floored = qmin.max(15);
+                    (floored, qmax.max(floored.saturating_add(4)))
+                })
+            } else {
+                explicit_qp_bounds
+            };
+            let allow_original_sw = sw_explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 10);
             let (hw_nominal_mft_fps, hw_runtime_fps, hw_bps_clamped) =
                 super::compute_win_mft_ceilings(false, fps, bitrate_bps);
             let (cpu_nominal_mft_fps, cpu_runtime_fps, cpu_bps_clamped) =
@@ -5104,6 +5287,11 @@ mod win_mf {
                                 h_px: u32|
                  -> Result<InitializedMftConfig, String> {
                     let is_hw = !is_sw_cpu;
+                    let explicit_qp_bounds = if is_sw_cpu {
+                        sw_explicit_qp_bounds
+                    } else {
+                        explicit_qp_bounds
+                    };
                     let nominal_mft_fps = if is_hw {
                         hw_nominal_mft_fps
                     } else {
@@ -6065,6 +6253,12 @@ mod win_mf {
                 let last_rc_prop_update_at =
                     codec_api.as_ref().map(|_| std::time::Instant::now());
 
+                let final_explicit_qp_bounds = if is_sw_cpu_mft {
+                    sw_explicit_qp_bounds
+                } else {
+                    explicit_qp_bounds
+                };
+
                 Ok(Self {
                     transform,
                     activate,
@@ -6083,7 +6277,8 @@ mod win_mf {
                         && crate::net_profile::active_network_profile().win_prefer_hw_mft,
                     cpu_720p_cap,
                     initialized_original_sw: is_sw_cpu_mft
-                        && explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 14),
+                        && final_explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 14),
+                    auto_bps_sw_floor,
                     pending_sw_original_reinit: false,
                     configured_fps: accepted_fps,
                     pending_high_fps_reinit: false,
@@ -6120,7 +6315,7 @@ mod win_mf {
                     static_refinement_active: false,
                     compression_effort,
                     last_rc_prop_update_at,
-                    explicit_qp_bounds,
+                    explicit_qp_bounds: final_explicit_qp_bounds,
                     chosen_prof,
                     width: even_w,
                     height: even_h,
@@ -6656,7 +6851,7 @@ mod win_mf {
         pub fn probe_mft_supported_wire_codecs() -> Vec<kuku_proto::VideoFrameCodec> {
             static PROBE_CACHE: std::sync::OnceLock<Vec<kuku_proto::VideoFrameCodec>> =
                 std::sync::OnceLock::new();
-            PROBE_CACHE
+            let mut codecs = PROBE_CACHE
                 .get_or_init(|| {
                     use kuku_proto::VideoFrameCodec;
                     // Run COM MTA + Media Foundation probing on a dedicated short-lived worker
@@ -6706,7 +6901,9 @@ mod win_mf {
                     out.push(VideoFrameCodec::H264AnnexB);
                     out
                 })
-                .clone()
+                .clone();
+            codecs.retain(|&c| !is_runtime_demoted_hw_codec(c));
+            codecs
         }
 
         pub fn wire_codec(&self) -> kuku_proto::VideoFrameCodec {
@@ -6762,6 +6959,7 @@ mod win_mf {
                         (self.width, self.height),
                         clamped,
                         !self.is_sw_cpu_mft,
+                        self.auto_bps_sw_floor,
                         self.active_codec,
                         self.explicit_qp_bounds,
                         allow_rc_pulse,
@@ -6872,6 +7070,7 @@ mod win_mf {
                         (self.width, self.height),
                         self.bitrate_bps,
                         is_hw_mft,
+                        self.auto_bps_sw_floor,
                         self.active_codec,
                         self.explicit_qp_bounds,
                         allow_rc_pulse,
@@ -7425,12 +7624,19 @@ mod win_mf {
                 *have_output_count = have_output_count.saturating_add(1);
             } else if et == MEError.0 as u32 {
                 self.pending_async_me_error = true;
-                let cooldown_ms = record_win_async_mft_stall_and_clear_winner_cache();
+                let cooldown_ms =
+                    record_win_async_mft_stall_and_clear_winner_cache(self.active_codec);
+                if !self.has_emitted_any_frame
+                    && self.active_codec != kuku_proto::VideoFrameCodec::H264AnnexB
+                {
+                    mark_runtime_demoted_hw_codec(self.active_codec);
+                }
                 record_mft_warn_once(&format!(
-                    "Windows Async HW MFT emitted MEError; cooling down for {}s before retrying HW encoder",
+                    "Windows Async HW MFT ({:?}) emitted MEError; cooling down for {}s before retrying this codec",
+                    self.active_codec,
                     cooldown_ms / 1000
                 ));
-                return Err("Async MFT emitted MEError".into());
+                return Err(format!("Async MFT ({:?}) emitted MEError", self.active_codec));
             }
             Ok(())
         }
@@ -7533,7 +7739,7 @@ mod win_mf {
                         self.created_at.elapsed().as_secs(),
                     )
                 {
-                    reset_win_async_mft_strikes_if_needed();
+                    reset_win_async_mft_strikes_if_needed(self.active_codec);
                 }
             }
             Ok(out)
@@ -7611,6 +7817,7 @@ mod win_mf {
                             (self.width, self.height),
                             self.bitrate_bps,
                             !self.is_sw_cpu_mft,
+                            self.auto_bps_sw_floor,
                             self.active_codec,
                             self.explicit_qp_bounds,
                             allow_rc_pulse,
@@ -7824,7 +8031,7 @@ mod win_mf {
             rgba_max_short_edge_px: Option<u32>,
         ) -> Result<(Vec<u8>, bool, u32, u32), String> {
             let prefer_hw_now = crate::net_profile::active_network_profile().win_prefer_hw_mft
-                && !is_win_async_mft_in_cooldown();
+                && !is_win_async_mft_in_cooldown(self.active_codec);
             let allow_native_2k = self.explicit_qp_bounds.is_some_and(|(qmin, _)| qmin <= 10);
             let (mut even_w, mut even_h, _sw_ready_for_hw_retry, need_reinit) =
                 super::plan_win_mft_frame_encode(
@@ -7847,6 +8054,7 @@ mod win_mf {
                 let saved_bps = self.bitrate_bps;
                 let saved_qp = self.explicit_qp_bounds;
                 let saved_effort = self.compression_effort;
+                let saved_auto_bps_sw_floor = self.auto_bps_sw_floor;
                 let saved_codec = if prefer_hw_now {
                     self.active_codec
                 } else {
@@ -7857,16 +8065,18 @@ mod win_mf {
                 unsafe {
                     self.shutdown_mft_resources();
                 }
-                *self = Self::new_internal_with_codec(
-                    even_w,
-                    even_h,
-                    saved_fps,
-                    saved_bps,
-                    prefer_hw_now,
-                    saved_qp,
-                    saved_codec,
-                    saved_effort,
-                )?;
+                *self = with_win_sw_auto_bps_floor(saved_auto_bps_sw_floor, || {
+                    Self::new_internal_with_codec(
+                        even_w,
+                        even_h,
+                        saved_fps,
+                        saved_bps,
+                        prefer_hw_now,
+                        saved_qp,
+                        saved_codec,
+                        saved_effort,
+                    )
+                })?;
                 self.async_empty_streak = 0;
                 if self.is_sw_cpu_mft && prev_cpu_720p_cap {
                     self.cpu_720p_cap = true;
@@ -8114,21 +8324,37 @@ mod win_mf {
                             self.frame_index,
                             self.created_at.elapsed().as_secs(),
                         ) {
-                            reset_win_async_mft_strikes_if_needed();
+                            reset_win_async_mft_strikes_if_needed(self.active_codec);
                         }
                         return Ok((annex_b, is_kf, self.width, self.height));
                     }
                     self.async_empty_streak = self.async_empty_streak.saturating_add(1);
                     let stall_limit = if self.has_emitted_any_frame { 48 } else { 20 };
                     if self.async_empty_streak >= stall_limit {
-                        // GPU driver Async MFT stalled -> enter temporary cooldown and fall back to
-                        // CPU MFT, allowing automatic hardware encoder recovery after cooldown.
-                        let cooldown_ms = record_win_async_mft_stall_and_clear_winner_cache();
+                        // GPU driver Async MFT stalled -> enter per-codec cooldown (leaving other
+                        // HW codecs such as H.264 QSV untouched) and fall back cleanly.
+                        let failed_codec = self.active_codec;
+                        let failed_before_first_frame = !self.has_emitted_any_frame;
+                        let cooldown_ms =
+                            record_win_async_mft_stall_and_clear_winner_cache(failed_codec);
+                        if failed_before_first_frame
+                            && failed_codec != kuku_proto::VideoFrameCodec::H264AnnexB
+                        {
+                            mark_runtime_demoted_hw_codec(failed_codec);
+                        }
                         record_mft_warn_once(&format!(
-                            "Windows Async HW MFT stalled; cooling down for {}s before retrying HW encoder",
+                            "Windows Async HW MFT ({failed_codec:?}) stalled; cooling down for {}s before retrying this codec",
                             cooldown_ms / 1000
                         ));
-                        let (cw, ch) = if self.cpu_720p_cap {
+                        let prefer_hw_h264 = failed_codec
+                            != kuku_proto::VideoFrameCodec::H264AnnexB
+                            && crate::net_profile::active_network_profile().win_prefer_hw_mft
+                            && !is_win_async_mft_in_cooldown(
+                                kuku_proto::VideoFrameCodec::H264AnnexB,
+                            );
+                        let (next_w, next_h) = if prefer_hw_h264 {
+                            (even_w, even_h)
+                        } else if self.cpu_720p_cap {
                             Self::clamp_cpu_mft_720p_dims(even_w, even_h)
                         } else {
                             Self::clamp_cpu_mft_dims_for_mode(even_w, even_h, allow_native_2k)
@@ -8137,17 +8363,20 @@ mod win_mf {
                         let saved_bps = self.bitrate_bps;
                         let saved_qp = self.explicit_qp_bounds;
                         let saved_effort = self.compression_effort;
+                        let saved_auto_bps_sw_floor = self.auto_bps_sw_floor;
                         self.shutdown_mft_resources();
-                        *self = Self::new_internal_with_codec(
-                            cw,
-                            ch,
-                            saved_fps,
-                            saved_bps,
-                            false,
-                            saved_qp,
-                            kuku_proto::VideoFrameCodec::H264AnnexB,
-                            saved_effort,
-                        )?;
+                        *self = with_win_sw_auto_bps_floor(saved_auto_bps_sw_floor, || {
+                            Self::new_internal_with_codec(
+                                next_w,
+                                next_h,
+                                saved_fps,
+                                saved_bps,
+                                prefer_hw_h264,
+                                saved_qp,
+                                kuku_proto::VideoFrameCodec::H264AnnexB,
+                                saved_effort,
+                            )
+                        })?;
                         return match (input, rgba_max_short_edge_px) {
                             (MftInputSource::Rgba { rgba, src_w, src_h }, Some(max_short)) => {
                                 self.encode_rgba_scaled(rgba, src_w, src_h, max_short, true)
@@ -8449,7 +8678,7 @@ mod win_mf {
                 }
             }
 
-            let prefer_hw_mft = net_prefer_hw && !is_win_async_mft_in_cooldown();
+            let prefer_hw_mft = net_prefer_hw && !is_win_async_mft_in_cooldown(normalized_target);
             let mapped_qp = explicit_qp.map(|(lo, hi)| (u32::from(lo), u32::from(hi)));
             let mft = WinMfEncoder::new_internal_with_codec(
                 width,
@@ -8774,7 +9003,7 @@ mod win_mf {
                 ),
             );
             let prefer_hw_mft = crate::net_profile::active_network_profile().win_prefer_hw_mft
-                && !is_win_async_mft_in_cooldown();
+                && !is_win_async_mft_in_cooldown(failed_codec);
             let mft = WinMfEncoder::new_internal_with_codec(
                 target_w,
                 target_h,
@@ -10637,9 +10866,26 @@ mod cross_platform_h264_tests {
 
         let x264 = build_linux_ffmpeg_args(LinuxFfmpegCodec::Libx264, 1280, 720, 30, 3_000_000);
         assert!(x264.iter().any(|a| a == "libx264"));
-        assert!(x264.iter().any(|a| a == "veryfast"));
         assert!(x264.iter().any(|a| a == "zerolatency"));
-        assert!(x264.iter().any(|a| a.contains("aud=1") && a.contains("aq-mode=2") && a.contains("ref=2")));
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert!(x264.iter().any(|a| a == "superfast"));
+            assert!(
+                x264.iter()
+                    .any(|a| a.contains("aud=1") && !a.contains("aq-mode=2") && a.contains("ref=1"))
+            );
+            let x264_1080 =
+                build_linux_ffmpeg_args(LinuxFfmpegCodec::Libx264, 1920, 1080, 30, 4_000_000);
+            assert!(x264_1080.iter().any(|a| a == "ultrafast"));
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            assert!(x264.iter().any(|a| a == "veryfast"));
+            assert!(
+                x264.iter()
+                    .any(|a| a.contains("aud=1") && a.contains("aq-mode=2") && a.contains("ref=2"))
+            );
+        }
         assert!(!x264.iter().any(|a| a == "-fflags" || a == "nobuffer"));
 
         // Abundant-network mode relaxes NVENC to P1/single-pass/1-ref and libx264 to ultrafast/1-ref.
@@ -10681,8 +10927,24 @@ mod cross_platform_h264_tests {
             None,
             true,
         );
-        assert!(x264_4k_hi.iter().any(|a| a == "superfast"));
-        assert!(x264_4k_hi.iter().any(|a| a.contains("aq-mode=2") && a.contains("ref=2")));
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert!(x264_4k_hi.iter().any(|a| a == "ultrafast"));
+            assert!(
+                x264_4k_hi
+                    .iter()
+                    .any(|a| !a.contains("aq-mode=2") && a.contains("ref=1"))
+            );
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            assert!(x264_4k_hi.iter().any(|a| a == "superfast"));
+            assert!(
+                x264_4k_hi
+                    .iter()
+                    .any(|a| a.contains("aq-mode=2") && a.contains("ref=2"))
+            );
+        }
     }
 
     #[test]
@@ -11164,6 +11426,50 @@ mod win_async_mft_policy_tests {
         assert!(!should_reset_win_async_mft_strikes(599, 120));
         assert!(should_reset_win_async_mft_strikes(600, 120));
         assert!(should_reset_win_async_mft_strikes(7200, 125));
+    }
+
+    #[test]
+    fn win_async_mft_cooldown_and_demotion_are_isolated_per_codec() {
+        use kuku_proto::VideoFrameCodec;
+        let state = WinAsyncMftCodecCooldownState::new();
+        assert!(!state.is_in_cooldown(VideoFrameCodec::Av1, 100));
+        assert!(!state.is_in_cooldown(VideoFrameCodec::H264AnnexB, 100));
+        assert!(!state.is_in_cooldown(VideoFrameCodec::Vp9, 100));
+        assert!(!state.is_in_cooldown(VideoFrameCodec::HevcAnnexB, 100));
+
+        // First frame-0 AV1 MEError cools down ONLY AV1 (30s) without permanently demoting it.
+        let cd = state.record_stall(VideoFrameCodec::Av1, 100);
+        assert_eq!(cd, 30_000);
+        state.mark_runtime_demoted_non_h264(VideoFrameCodec::Av1);
+
+        assert!(state.is_in_cooldown(VideoFrameCodec::Av1, 1_000));
+        assert!(!state.is_in_cooldown(VideoFrameCodec::Av1, 30_100));
+        assert!(!state.is_in_cooldown(VideoFrameCodec::H264AnnexB, 1_000));
+        assert!(!state.is_in_cooldown(VideoFrameCodec::Vp9, 1_000));
+        assert!(!state.is_in_cooldown(VideoFrameCodec::HevcAnnexB, 1_000));
+        assert!(!state.is_runtime_demoted(VideoFrameCodec::Av1));
+
+        // Second frame-0 AV1 failure (`strikes >= 2`) escalates cooldown (300s) & permanently demotes AV1.
+        let cd2 = state.record_stall(VideoFrameCodec::Av1, 31_000);
+        assert_eq!(cd2, 300_000);
+        state.mark_runtime_demoted_non_h264(VideoFrameCodec::Av1);
+
+        assert!(state.is_runtime_demoted(VideoFrameCodec::Av1));
+        assert!(!state.is_runtime_demoted(VideoFrameCodec::H264AnnexB));
+        assert!(!state.is_runtime_demoted(VideoFrameCodec::Vp9));
+        assert!(!state.is_runtime_demoted(VideoFrameCodec::HevcAnnexB));
+
+        // H.264 can NEVER be permanently demoted even with repeated failures (`strikes >= 2`).
+        let _ = state.record_stall(VideoFrameCodec::H264AnnexB, 100);
+        let _ = state.record_stall(VideoFrameCodec::H264AnnexB, 200);
+        state.mark_runtime_demoted_non_h264(VideoFrameCodec::H264AnnexB);
+        assert!(!state.is_runtime_demoted(VideoFrameCodec::H264AnnexB));
+
+        // Resetting AV1 strikes does not affect HEVC strikes.
+        let _ = state.record_stall(VideoFrameCodec::HevcAnnexB, 200);
+        state.reset_strikes_if_needed(VideoFrameCodec::Av1);
+        assert_eq!(state.record_stall(VideoFrameCodec::Av1, 40_000), 30_000);
+        assert_eq!(state.record_stall(VideoFrameCodec::HevcAnnexB, 40_000), 300_000);
     }
 }
 

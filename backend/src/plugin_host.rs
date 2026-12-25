@@ -702,7 +702,13 @@ pub fn install_verified_kpk_bytes(
 }
 
 /// Generates the strict zero-egress CSP header for sandboxed plugin UI (`docs/38` §3.3).
+/// Includes explicit per-plugin scheme sources so subresources (`./styles.css`, `./app.js`)
+/// load inside opaque-origin `<iframe sandbox="allow-scripts">` where `'self'` is `"null"`.
 pub fn build_plugin_csp_header(declared_domains: &[String]) -> String {
+    build_scoped_plugin_csp_header("", declared_domains)
+}
+
+pub fn build_scoped_plugin_csp_header(plugin_id: &str, declared_domains: &[String]) -> String {
     let connect_src = if declared_domains.is_empty() {
         "'none'".to_owned()
     } else {
@@ -725,11 +731,35 @@ pub fn build_plugin_csp_header(declared_domains: &[String]) -> String {
             allowed.join(" ")
         }
     };
+    #[cfg(feature = "store-channel")]
+    let (own_src, frame_ancestors) = {
+        let _ = plugin_id;
+        (
+            "'self' tauri: http://tauri.localhost https://tauri.localhost".to_owned(),
+            "'self' tauri://localhost https://tauri.localhost http://tauri.localhost http://localhost:* http://127.0.0.1:*",
+        )
+    };
+    #[cfg(not(feature = "store-channel"))]
+    let (own_src, frame_ancestors) = {
+        let clean_id = plugin_id.trim().to_ascii_lowercase();
+        let scoped = if !clean_id.is_empty() && sanitize_plugin_id(&clean_id).is_ok() {
+            format!(
+                "'self' kukuplugin://{clean_id} http://kukuplugin.localhost/{clean_id}/ https://kukuplugin.localhost/{clean_id}/"
+            )
+        } else {
+            "'self' kukuplugin: http://kukuplugin.localhost https://kukuplugin.localhost".to_owned()
+        };
+        (
+            scoped,
+            "'self' tauri://localhost https://tauri.localhost http://tauri.localhost kukuota://localhost http://kukuota.localhost http://localhost:* http://127.0.0.1:*",
+        )
+    };
     format!(
-        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src {connect_src}; form-action 'none'; frame-ancestors 'self';"
+        "default-src 'none'; script-src {own_src} 'wasm-unsafe-eval'; style-src {own_src} 'unsafe-inline'; img-src {own_src} data: blob:; font-src {own_src} data:; media-src {own_src} blob:; connect-src {connect_src}; form-action 'none'; frame-ancestors {frame_ancestors};"
     )
 }
 
+#[cfg(not(feature = "store-channel"))]
 fn guess_plugin_mime(path: &str) -> &'static str {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".js") || lower.ends_with(".mjs") {
@@ -756,6 +786,29 @@ fn guess_plugin_mime(path: &str) -> &'static str {
 /// Resolves read-only verified plugin assets served via `kukuplugin://<plugin-id>/<path>`
 /// (or `http://kukuplugin.localhost/<plugin-id>/<path>` on WebView2/Android).
 pub fn resolve_kukuplugin_asset(
+    data_dir: &Path,
+    method: &str,
+    host: &str,
+    raw_path: &str,
+) -> PluginAssetHttpResponse {
+    #[cfg(feature = "store-channel")]
+    {
+        let _ = (data_dir, method, host, raw_path);
+        PluginAssetHttpResponse {
+            status: 403,
+            content_type: "text/plain; charset=utf-8",
+            csp: None,
+            body: b"plugins disabled".to_vec(),
+        }
+    }
+    #[cfg(not(feature = "store-channel"))]
+    {
+        resolve_kukuplugin_asset_inner(data_dir, method, host, raw_path)
+    }
+}
+
+#[cfg(not(feature = "store-channel"))]
+fn resolve_kukuplugin_asset_inner(
     data_dir: &Path,
     method: &str,
     host: &str,
@@ -856,7 +909,7 @@ pub fn resolve_kukuplugin_asset(
     PluginAssetHttpResponse {
         status: 200,
         content_type: guess_plugin_mime(rel_path),
-        csp: Some(build_plugin_csp_header(&manifest_domains)),
+        csp: Some(build_scoped_plugin_csp_header(&plugin_id, &manifest_domains)),
         body: bytes,
     }
 }
@@ -1179,6 +1232,8 @@ mod tests {
         assert!(csp.contains("default-src 'none'"));
         assert!(csp.contains("connect-src https://cdn.example.com wss://cdn.example.com"));
         assert!(csp.contains("form-action 'none'"));
+        assert!(csp.contains("frame-ancestors 'self' tauri://localhost https://tauri.localhost http://tauri.localhost"));
+        assert!(!csp.contains("frame-ancestors *"));
 
         // SIGNATURE.ed25519 and traversal must be blocked.
         assert_eq!(

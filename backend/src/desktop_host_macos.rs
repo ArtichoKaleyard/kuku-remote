@@ -726,7 +726,7 @@ fn reclaim_auto_headless_virtual_display_if_physical_online(reason: &str) -> boo
         return false;
     }
     let lock = MAC_AUTO_HEADLESS_LOCK.get_or_init(|| std::sync::Mutex::new(()));
-    let Ok(guard) = lock.lock() else {
+    let Ok(guard) = lock.try_lock() else {
         return false;
     };
     let auto_did = MAC_AUTO_HEADLESS_DISPLAY_ID.load(std::sync::atomic::Ordering::Acquire);
@@ -888,7 +888,11 @@ fn ensure_headless_virtual_display_inner(allow_when_online_asleep: bool) -> bool
         return false;
     }
     let lock = MAC_AUTO_HEADLESS_LOCK.get_or_init(|| std::sync::Mutex::new(()));
-    let Ok(guard) = lock.lock() else {
+    let Ok(guard) = (if allow_when_online_asleep {
+        lock.lock().map_err(|_| ())
+    } else {
+        lock.try_lock().map_err(|_| ())
+    }) else {
         return false;
     };
     let auto_did_recheck =
@@ -934,9 +938,14 @@ pub fn on_headless_virtual_display_pref_changed(enabled: bool) {
     if enabled {
         let _ = ensure_headless_virtual_display_if_needed();
     } else {
+        let lock = MAC_AUTO_HEADLESS_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+        let Ok(guard) = lock.lock() else {
+            return;
+        };
         let auto_did = MAC_AUTO_HEADLESS_DISPLAY_ID.swap(0, std::sync::atomic::Ordering::AcqRel);
         if auto_did != 0 {
             let _ = unsafe { kuku_macos_remove_virtual_display(auto_did) };
+            drop(guard);
             invalidate_monitor_topology_cache();
         }
     }
@@ -6043,6 +6052,9 @@ pub fn get_clipboard() -> Result<String, String> {
             }
             Err(_) => String::from_utf8_lossy(&buf).into_owned(),
         };
+        if super::looks_like_binary_png_text(&text) {
+            return Ok(String::new());
+        }
         return Ok(text);
     }
     let status = child
@@ -6051,7 +6063,11 @@ pub fn get_clipboard() -> Result<String, String> {
     if !status.success() {
         return Err(format!("pbpaste exited with status {status}"));
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    if super::looks_like_binary_png_text(&text) {
+        return Ok(String::new());
+    }
+    Ok(text)
 }
 
 #[cfg_attr(test, allow(unreachable_code))]
@@ -6233,7 +6249,7 @@ pub fn read_local_clipboard_bundle_ex(
             image_sha256: None,
         });
     }
-    if !parsed.text.is_empty() {
+    if !parsed.text.is_empty() && !super::looks_like_binary_png_text(&parsed.text) {
         return Ok(super::LocalClipboardBundle {
             kind: "text".into(),
             text: parsed.text,

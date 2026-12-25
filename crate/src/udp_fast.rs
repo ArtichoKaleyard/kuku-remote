@@ -1790,9 +1790,91 @@ pub fn active_host_hairpin_support() -> crate::preflight::HairpinSupport {
         .unwrap_or(crate::preflight::HairpinSupport::Unknown)
 }
 
+const HOST_WAN_UDP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(18);
+const PUNCH_ECHO_CAP: usize = 64;
+const PUNCH_ECHO_TTL: Duration = Duration::from_secs(12);
+const PUNCH_ECHO_MIN_INTERVAL: Duration = Duration::from_millis(25);
+
+#[derive(Default)]
+pub(crate) struct PunchEchoRegistry {
+    tokens: HashMap<u64, Instant>,
+    peer_ips: HashMap<std::net::IpAddr, Instant>,
+    echo_last_at: HashMap<std::net::IpAddr, Instant>,
+}
+
+impl PunchEchoRegistry {
+    fn prune(&mut self, now: Instant) {
+        self.tokens.retain(|_, exp| *exp > now);
+        self.peer_ips.retain(|_, exp| *exp > now);
+        if let Some(cutoff) = now.checked_sub(PUNCH_ECHO_MIN_INTERVAL) {
+            self.echo_last_at.retain(|_, last| *last > cutoff);
+        }
+    }
+
+    fn evict_oldest<K: Copy + Eq + std::hash::Hash>(map: &mut HashMap<K, Instant>) {
+        if let Some((&oldest_k, _)) = map.iter().min_by_key(|(_, ts)| **ts) {
+            map.remove(&oldest_k);
+        }
+    }
+
+    pub(crate) fn register_punch(
+        &mut self,
+        punch_token: u64,
+        peer_ips: impl IntoIterator<Item = std::net::IpAddr>,
+        now: Instant,
+    ) {
+        self.prune(now);
+        let exp = now + PUNCH_ECHO_TTL;
+        if punch_token != 0 {
+            if !self.tokens.contains_key(&punch_token) && self.tokens.len() >= PUNCH_ECHO_CAP {
+                Self::evict_oldest(&mut self.tokens);
+            }
+            self.tokens.insert(punch_token, exp);
+        } else {
+            // Only populate the legacy `token == 0` IP allowlist for unauthenticated legacy punches.
+            for ip in peer_ips {
+                if !self.peer_ips.contains_key(&ip) && self.peer_ips.len() >= PUNCH_ECHO_CAP {
+                    Self::evict_oldest(&mut self.peer_ips);
+                }
+                self.peer_ips.insert(ip, exp);
+            }
+        }
+    }
+
+    /// Returns `true` when an inbound 20B `UDP_PKT_HOLE_PUNCH` matches a live `punch_token`
+    /// (or live legacy punched peer IP when `punch_token == 0`) and satisfies the per-IP `>= 25ms`
+    /// echo rate limit. Records `now` as the last echo timestamp when returning `true`.
+    pub(crate) fn allow_echo(&mut self, peer: SocketAddr, punch_token: u64, now: Instant) -> bool {
+        self.prune(now);
+        let peer_ip = peer.ip();
+        let authorized = if punch_token != 0 {
+            self.tokens
+                .get(&punch_token)
+                .is_some_and(|exp| *exp > now)
+        } else {
+            self.peer_ips.get(&peer_ip).is_some_and(|exp| *exp > now)
+        };
+        if !authorized {
+            return false;
+        }
+        if let Some(&last) = self.echo_last_at.get(&peer_ip)
+            && now.saturating_duration_since(last) < PUNCH_ECHO_MIN_INTERVAL
+        {
+            return false;
+        }
+        // Reject new echoes when at capacity rather than evicting unexpired rate-limit entries
+        // so source-port/IP churn cannot bypass the per-IP rate limit.
+        if !self.echo_last_at.contains_key(&peer_ip) && self.echo_last_at.len() >= PUNCH_ECHO_CAP {
+            return false;
+        }
+        self.echo_last_at.insert(peer_ip, now);
+        true
+    }
+}
+
 fn wan_udp_cache_ttl(
     list: &[String],
-    allow_fresh_forced: bool,
+    _allow_fresh_forced: bool,
     cached_nic_hash: u64,
     current_nic_hash: u64,
 ) -> Option<Duration> {
@@ -1801,10 +1883,8 @@ fn wan_udp_cache_ttl(
     }
     if list.is_empty() {
         Some(Duration::from_secs(5))
-    } else if allow_fresh_forced {
-        Some(Duration::from_secs(15))
     } else {
-        Some(Duration::from_secs(20))
+        Some(Duration::from_secs(24))
     }
 }
 
@@ -1886,6 +1966,39 @@ impl Drop for HostBirthdayFlightGuard {
     }
 }
 
+fn cap_birthday_role1_sockets_for_nofile(base_m: usize, soft_nofile: Option<u64>) -> usize {
+    match soft_nofile {
+        Some(limit) if limit <= 128 => 0,
+        Some(limit) if limit <= 256 => (limit.saturating_sub(192) as usize).clamp(16, 32).min(base_m),
+        Some(limit) if limit <= 512 => 64.min(base_m),
+        Some(limit) => (limit.saturating_sub(128) as usize).min(base_m),
+        None => base_m,
+    }
+}
+
+fn current_process_soft_nofile() -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `getrlimit` writes only to the valid stack-allocated `lim`.
+        #[allow(clippy::unnecessary_cast)]
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0
+            && lim.rlim_cur != libc::RLIM_INFINITY
+        {
+            Some(lim.rlim_cur as u64)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 fn try_claim_host_birthday_flight() -> Option<HostBirthdayFlightGuard> {
     let now_ms = HOST_BIRTHDAY_EPOCH
         .get_or_init(Instant::now)
@@ -1958,6 +2071,7 @@ pub struct HostUdpMux {
     outbound_client_streams: Mutex<HashMap<SocketAddr, (u64, mpsc::UnboundedSender<Vec<u8>>)>>,
     outbound_handshake_ips: OutboundHandshakeIpMap,
     birthday_peer_sockets: Mutex<HashMap<SocketAddr, Arc<UdpSocket>>>,
+    punch_echo_registry: Arc<Mutex<PunchEchoRegistry>>,
     cached_wan_udp: Mutex<Option<(Vec<String>, Instant, u64)>>,
     cached_nat_behavior: CachedNatBehaviorSlot,
     wan_probe_singleflight: tokio::sync::Mutex<()>,
@@ -2067,11 +2181,13 @@ impl HostUdpSessionHandle {
             return false;
         };
         let srtt_ms = self.slot.srtt_ms.load(Ordering::Relaxed);
-        // Never treat high-RTT (`srtt_ms >= 15`) RFC1918 peers (e.g. VPN/hairpin/WAN-reclassified)
-        // as LAN so smooth WAN pacing and FEC engage cleanly (`fb_23221c62`).
-        let is_lan_peer = self.mux.relay_info.is_none()
-            && crate::discovery::is_endpoint_on_local_lan(&initial_addr.to_string(), false)
-            && srtt_ms < 15;
+        // Never treat unmeasured (`srtt_ms == 0`) or high-RTT (`srtt_ms >= 15`) RFC1918 peers
+        // (e.g. EasyTier/VPN/hairpin/Frame-0 IDR) as LAN so smooth WAN pacing engages cleanly.
+        let is_lan_peer = is_verified_low_rtt_lan_peer(
+            self.mux.relay_info.is_some(),
+            &initial_addr.to_string(),
+            srtt_ms,
+        );
         let cur_bps_for_fec = self.slot.target_bps.load(Ordering::Relaxed);
         let narrowband_link = !is_lan_peer && cur_bps_for_fec > 0 && cur_bps_for_fec <= 6_000_000;
         let clean_low_rtt_lan = is_lan_peer && srtt_ms > 0 && srtt_ms < 10 && fec_group_size == 0;
@@ -2282,6 +2398,14 @@ fn compute_udp_pacing_params_for_sndbuf(
 }
 
 #[inline]
+fn is_verified_low_rtt_lan_peer(has_relay: bool, peer_addr: &str, srtt_ms: u32) -> bool {
+    !has_relay
+        && crate::discovery::is_endpoint_on_local_lan(peer_addr, false)
+        && srtt_ms > 0
+        && srtt_ms < 15
+}
+
+#[inline]
 fn compute_udp_pacing_params_for_sndbuf_with_loss(
     is_lan_peer: bool,
     srtt_ms: u32,
@@ -2291,7 +2415,7 @@ fn compute_udp_pacing_params_for_sndbuf_with_loss(
     actual_udp_sndbuf: usize,
     lan_loss_active: bool,
 ) -> (u64, Duration) {
-    if is_lan_peer && lan_loss_active {
+    if is_lan_peer && lan_loss_active && srtt_ms > 0 {
         let pace_bps = (u64::from(cur_bps) * 2).clamp(24_000_000, 64_000_000);
         let stride = 8u64;
         let burst_bits: u64 = stride * (UDP_PROBE_WIRE_LEN as u64) * 8;
@@ -2579,6 +2703,7 @@ impl HostUdpMux {
             outbound_client_streams: Mutex::new(HashMap::new()),
             outbound_handshake_ips: Mutex::new(HashMap::new()),
             birthday_peer_sockets: Mutex::new(HashMap::new()),
+            punch_echo_registry: Arc::new(Mutex::new(PunchEchoRegistry::default())),
             cached_wan_udp: Mutex::new(None),
             cached_nat_behavior: Mutex::new(None),
             wan_probe_singleflight: tokio::sync::Mutex::new(()),
@@ -2592,12 +2717,13 @@ impl HostUdpMux {
             if let Ok(mut g) = lock.write() {
                 *g = Some(Arc::downgrade(&mux));
             }
-            // Background NAT pinhole keepalive (every 22s) so the Host's STUN-mapped UDP port on
-            // `HostUdpMux.socket` stays open across residential NATs with 30s UDP timeouts!
+            // Background NAT pinhole keepalive (every 18s) so the Host's STUN-mapped UDP port on
+            // `HostUdpMux.socket` stays open across residential NATs with 30s UDP timeouts and
+            // remains warm inside the 24s `wan_udp_cache_ttl`.
             let weak_ka = Arc::downgrade(&mux);
             tokio::spawn(async move {
                 loop {
-                    tokio::time::sleep(Duration::from_secs(22)).await;
+                    tokio::time::sleep(HOST_WAN_UDP_KEEPALIVE_INTERVAL).await;
                     let Some(live) = weak_ka.upgrade() else {
                         break;
                     };
@@ -2717,7 +2843,8 @@ impl HostUdpMux {
             return Vec::new();
         }
 
-        let mut rx_chans = Vec::with_capacity(stun_targets.len());
+        let mut sent_reqs: Vec<(usize, SocketAddr, [u8; 20])> = Vec::with_capacity(stun_targets.len());
+        let mut waiter_set = tokio::task::JoinSet::new();
         for target in &stun_targets {
             let txid: [u8; 12] = rand::random();
             let req = crate::preflight::build_stun_binding_request(&txid);
@@ -2730,30 +2857,77 @@ impl HostUdpMux {
             }
             self.prepare_outbound_route(*target);
             if self.socket.send_to(&req, *target).await.is_ok() {
-                rx_chans.push((txid, rx));
+                let idx = sent_reqs.len();
+                sent_reqs.push((idx, *target, req));
+                waiter_set.spawn(async move {
+                    let mapped = rx.await.ok()?;
+                    Some((idx, mapped))
+                });
             }
         }
 
-        let mut waiter_set = tokio::task::JoinSet::new();
-        for (idx, (_, rx)) in rx_chans.into_iter().enumerate() {
-            let wait_dur = timeout.clamp(Duration::from_millis(55), Duration::from_millis(250));
-            waiter_set.spawn(async move {
-                let mapped = tokio::time::timeout(wait_dur, rx).await.ok()?.ok()?;
-                Some((idx, mapped))
-            });
-        }
+        let total_sent = sent_reqs.len();
+        let hard_deadline = tokio::time::Instant::now()
+            + timeout.clamp(Duration::from_millis(55), Duration::from_millis(250));
+        let retransmit_at = tokio::time::Instant::now() + Duration::from_millis(85);
+        let mut retransmitted = false;
+        let mut current_deadline = hard_deadline;
         let mut observed: Vec<(usize, SocketAddr)> = Vec::new();
-        while let Some(joined) = waiter_set.join_next().await {
-            if let Ok(Some((idx, mapped))) = joined
-                && let std::net::IpAddr::V4(v4) = mapped.ip()
-                && mapped.port() > 0
-                && !crate::ws::is_fake_tun_ipv4(mapped.ip())
-                && (crate::portmap::is_routable_wan_ipv4(v4)
-                    || (allow_private_intranet && !v4.is_unspecified() && (!v4.is_loopback() || allow_loopback)))
-            {
-                observed.push((idx, mapped));
+        while !waiter_set.is_empty() {
+            enum StunWaitStep {
+                Timeout,
+                Retransmit,
+                Joined(Option<Result<Option<(usize, SocketAddr)>, tokio::task::JoinError>>),
+            }
+            let step = tokio::select! {
+                _ = tokio::time::sleep_until(current_deadline) => StunWaitStep::Timeout,
+                _ = tokio::time::sleep_until(retransmit_at), if !retransmitted && retransmit_at < current_deadline => StunWaitStep::Retransmit,
+                j = waiter_set.join_next() => StunWaitStep::Joined(j),
+            };
+            match step {
+                StunWaitStep::Timeout => break,
+                StunWaitStep::Retransmit => {
+                    retransmitted = true;
+                    for (idx, addr, req) in &sent_reqs {
+                        if !observed.iter().any(|(i, _)| i == idx) {
+                            self.prepare_outbound_route(*addr);
+                            let _ = self.socket.send_to(req, *addr).await;
+                        }
+                    }
+                }
+                StunWaitStep::Joined(None) => break,
+                StunWaitStep::Joined(Some(Ok(Some((idx, mapped))))) => {
+                    if let std::net::IpAddr::V4(v4) = mapped.ip()
+                        && mapped.port() > 0
+                        && !crate::ws::is_fake_tun_ipv4(mapped.ip())
+                        && !observed.iter().any(|(i, _)| *i == idx)
+                        && (crate::portmap::is_routable_wan_ipv4(v4)
+                            || (allow_private_intranet
+                                && !v4.is_unspecified()
+                                && (!v4.is_loopback() || allow_loopback)))
+                    {
+                        observed.push((idx, mapped));
+                        if total_sent <= 1 || observed.len() >= 3 {
+                            break;
+                        }
+                        if observed.len() == 1 {
+                            current_deadline = hard_deadline
+                                .min(tokio::time::Instant::now() + Duration::from_millis(120));
+                        } else if observed.len() == 2 {
+                            // Matching `Cone` replies finish immediately; differing ports get a
+                            // 65ms grace window for a 3rd reply to confirm stride vs hard NAT.
+                            if observed[0].1 == observed[1].1 {
+                                break;
+                            }
+                            current_deadline = hard_deadline
+                                .min(tokio::time::Instant::now() + Duration::from_millis(65));
+                        }
+                    }
+                }
+                StunWaitStep::Joined(Some(_)) => {}
             }
         }
+        drop(waiter_set);
         if let Ok(mut w) = self.stun_waiters.lock() {
             w.retain(|(_, tx)| !tx.is_closed());
         }
@@ -2875,6 +3049,9 @@ impl HostUdpMux {
         if targets.is_empty() {
             return;
         }
+        if let Ok(mut reg) = self.punch_echo_registry.lock() {
+            reg.register_punch(punch_token, targets.iter().map(|sa| sa.ip()), Instant::now());
+        }
         let sock4 = Arc::clone(&self.socket);
         let sock6 = self.socket_v6.clone();
         let is_wildcard = self.is_wildcard_listener;
@@ -2935,17 +3112,19 @@ impl HostUdpMux {
         let local_is_hard = local_nat == crate::preflight::NatBehaviorKind::SymmetricHard;
 
         if peer_is_hard
-            && !local_is_hard
-            && local_nat != crate::preflight::NatBehaviorKind::Blocked
+            && local_nat.is_easy_cone()
             && let Some(flight_guard) = try_claim_host_birthday_flight()
         {
-            // Peer has random ports (`SymmetricHard`): spray K distinct pseudo-random ports from our
-            // single `HostUdpMux` socket (5 paced waves of 64 packets) so peer's multi-socket pool collides.
+            // Peer has random ports (`SymmetricHard`) and local host is `OpenInternet`/`Cone`:
+            // spray K distinct pseudo-random ports from our single `HostUdpMux` socket across
+            // staggered overlap waves `[0, 80, 180, 320, 500, 750, 1050]ms` so peer's multi-socket
+            // pool collides cleanly without burst loss.
             const BDAY_SPRAY_PORTS: usize = if cfg!(any(target_os = "android", target_os = "ios", target_env = "ohos")) {
-                192
+                480
             } else {
-                320
+                640
             };
+            const BDAY_SPRAY_WAVES_MS: [u64; 7] = [0, 80, 180, 320, 500, 750, 1050];
             let hint_sa = wan_v4_targets[0];
             let spray_ports =
                 crate::preflight::generate_birthday_probe_ports(Some(hint_sa.port()), BDAY_SPRAY_PORTS);
@@ -2960,15 +3139,24 @@ impl HostUdpMux {
                 if is_wc {
                     route_wildcard_v4_socket_for_dest(&spray_sock, &pinned_spray, v4);
                 }
-                for (wave_idx, chunk) in spray_ports.chunks(64).enumerate() {
-                    if wave_idx > 0 {
-                        tokio::time::sleep(Duration::from_millis(35)).await;
+                let chunk_len = spray_ports.len().div_ceil(BDAY_SPRAY_WAVES_MS.len()).max(1);
+                let mut prev_ms = 0u64;
+                for (wave_idx, target_ms) in BDAY_SPRAY_WAVES_MS.into_iter().enumerate() {
+                    let start = wave_idx * chunk_len;
+                    if start >= spray_ports.len() {
+                        break;
+                    }
+                    let end = (start + chunk_len).min(spray_ports.len());
+                    let wait_ms = target_ms.saturating_sub(prev_ms);
+                    prev_ms = target_ms;
+                    if wait_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                     }
                     let pkt = crate::udp_stream::build_hole_punch_probe_with_token(
                         rand::random(),
                         punch_token,
                     );
-                    for &p in chunk {
+                    for &p in &spray_ports[start..end] {
                         let dst = SocketAddr::new(std::net::IpAddr::V4(v4), p);
                         let _ = spray_sock.send_to(&pkt, dst).await;
                     }
@@ -2977,11 +3165,12 @@ impl HostUdpMux {
         } else if local_is_hard
             && !peer_is_hard
             && let Some(acceptor) = self.stream_acceptor.as_ref().map(Arc::clone)
-            && let Some(flight_guard) = try_claim_host_birthday_flight()
         {
             // Local host has random ports (`SymmetricHard`) and Peer is Cone / Easy Stride:
-            // Open M ephemeral UDP sockets (capped conservatively for macOS/mobile FD budgets), bypass
-            // TUN VPNs, punch peer WAN targets, then keep ONLY the single winning socket alive while
+            // Open M ephemeral UDP sockets (96 on macOS/mobile, 160 on Windows/Linux, capped by
+            // Unix RLIMIT_NOFILE to keep >= 128 FDs free and stopping early on EMFILE/ENFILE),
+            // bypass TUN VPNs, punch peer WAN targets across staggered waves
+            // `[0, 120, 300, 600, 1000]ms`, then keep ONLY the winning socket alive while
             // aborting losers and releasing `HostBirthdayFlightGuard` immediately once matched.
             const BDAY_SOCK_COUNT: usize = if cfg!(any(
                 target_os = "macos",
@@ -2989,10 +3178,19 @@ impl HostUdpMux {
                 target_os = "android",
                 target_env = "ohos"
             )) {
-                32
+                96
             } else {
-                64
+                160
             };
+            let bday_sock_count =
+                cap_birthday_role1_sockets_for_nofile(BDAY_SOCK_COUNT, current_process_soft_nofile());
+            let Some(flight_guard) = (bday_sock_count > 0)
+                .then(try_claim_host_birthday_flight)
+                .flatten()
+            else {
+                return;
+            };
+            const ROLE1_WAVE_MS: [u64; 5] = [0, 120, 300, 600, 1000];
             let peer_targets: Vec<SocketAddr> = wan_v4_targets.into_iter().take(4).collect();
             let weak_mux = ACTIVE_HOST_UDP_MUX
                 .get()
@@ -3000,17 +3198,17 @@ impl HostUdpMux {
             tokio::spawn(async move {
                 let mut set: tokio::task::JoinSet<Option<(Arc<UdpSocket>, SocketAddr, u64)>> =
                     tokio::task::JoinSet::new();
-                for _ in 0..BDAY_SOCK_COUNT {
+                for _ in 0..bday_sock_count {
                     let Some(sock) = crate::preflight::bind_physical_or_any_v4_udp_socket(0) else {
-                        continue;
+                        // Stop gracefully on socket exhaustion (EMFILE/ENFILE).
+                        break;
                     };
                     let bs = Arc::new(sock);
                     let targets_c = peer_targets.clone();
                     let acc_c = Arc::clone(&acceptor);
                     set.spawn(async move {
-                        let deadline = tokio::time::Instant::now() + Duration::from_millis(2400);
-                        let wave2_at = tokio::time::Instant::now() + Duration::from_millis(40);
-                        let mut wave2_sent = false;
+                        let started_at = tokio::time::Instant::now();
+                        let deadline = started_at + Duration::from_millis(2400);
                         let pkt1 = crate::udp_stream::build_hole_punch_probe_with_token(
                             rand::random(),
                             punch_token,
@@ -3018,23 +3216,33 @@ impl HostUdpMux {
                         for &dst in &targets_c {
                             let _ = bs.send_to(&pkt1, dst).await;
                         }
+                        let mut next_wave_idx: usize = 1;
                         let mut buf = [0u8; 2048];
                         loop {
+                            let next_wave_at = ROLE1_WAVE_MS
+                                .get(next_wave_idx)
+                                .map(|&ms| started_at + Duration::from_millis(ms));
                             let step = tokio::select! {
                                 _ = tokio::time::sleep_until(deadline) => None,
-                                _ = tokio::time::sleep_until(wave2_at), if !wave2_sent => Some(Err(true)),
+                                _ = async {
+                                    match next_wave_at {
+                                        Some(at) => tokio::time::sleep_until(at).await,
+                                        None => std::future::pending::<()>().await,
+                                    }
+                                }, if next_wave_at.is_some() => Some(Err(true)),
                                 r = bs.recv_from(&mut buf) => Some(Ok(r)),
                             };
                             match step {
                                 None => return None,
                                 Some(Err(true)) => {
-                                    wave2_sent = true;
-                                    let pkt2 = crate::udp_stream::build_hole_punch_probe_with_token(
-                                        rand::random(),
-                                        punch_token,
-                                    );
+                                    next_wave_idx += 1;
+                                    let pkt_w =
+                                        crate::udp_stream::build_hole_punch_probe_with_token(
+                                            rand::random(),
+                                            punch_token,
+                                        );
                                     for &dst in &targets_c {
-                                        let _ = bs.send_to(&pkt2, dst).await;
+                                        let _ = bs.send_to(&pkt_w, dst).await;
                                     }
                                 }
                                 Some(Err(false)) => continue,
@@ -3043,11 +3251,13 @@ impl HostUdpMux {
                                         crate::udp_stream::parse_hole_punch_probe_token(&buf[..n])
                                         && tok == punch_token
                                     {
-                                        let ack_pkt =
+                                        let mut ack_pkt =
                                             crate::udp_stream::build_hole_punch_probe_with_token(
                                                 rand::random(),
                                                 punch_token,
                                             );
+                                        // Mark echoed probe as H2C so two hosts never echo-ping-pong.
+                                        ack_pkt[3] = 1;
                                         let _ = bs.send_to(&ack_pkt, src).await;
                                         continue;
                                     }
@@ -3179,9 +3389,11 @@ impl HostUdpMux {
             }
         };
         let relay_addr = resolve_udp_endpoint_addr(relay_ws_url, relay_port)?;
+        let allow_if_pin =
+            !cfg!(target_os = "android") || !crate::discovery::is_any_tun_adapter_active();
         let std_sock = if let std::net::IpAddr::V4(v4) = relay_addr.ip() {
             let phys_cand = crate::discovery::find_local_physical_lan_bind_v4(v4).or_else(|| {
-                if crate::discovery::should_bypass_tun_for_v4(v4) {
+                if allow_if_pin && crate::discovery::should_bypass_tun_for_v4(v4) {
                     crate::discovery::find_primary_physical_egress_v4_for_target_if_tun_active(v4)
                 } else {
                     None
@@ -3195,7 +3407,9 @@ impl HostUdpMux {
                 )
                 .ok()?;
                 let sref = socket2::SockRef::from(&s2);
-                crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+                if allow_if_pin {
+                    crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+                }
                 let bind_sa = SocketAddr::from((local_v4, 0));
                 s2.bind(&bind_sa.into()).ok()?;
                 Some(std::net::UdpSocket::from(s2))
@@ -3206,7 +3420,9 @@ impl HostUdpMux {
             }
         } else {
             let built_phys_v6 = match relay_addr.ip() {
-                std::net::IpAddr::V6(v6) if crate::discovery::is_global_unicast_ipv6(v6) => {
+                std::net::IpAddr::V6(v6)
+                    if allow_if_pin && crate::discovery::is_global_unicast_ipv6(v6) =>
+                {
                     crate::discovery::find_primary_physical_egress_v6_if_tun_active().and_then(
                         |(local_v6, if_idx)| {
                             let s6 = socket2::Socket::new(
@@ -3259,6 +3475,7 @@ impl HostUdpMux {
             outbound_client_streams: Mutex::new(HashMap::new()),
             outbound_handshake_ips: Mutex::new(HashMap::new()),
             birthday_peer_sockets: Mutex::new(HashMap::new()),
+            punch_echo_registry: Arc::new(Mutex::new(PunchEchoRegistry::default())),
             cached_wan_udp: Mutex::new(None),
             cached_nat_behavior: Mutex::new(None),
             wan_probe_singleflight: tokio::sync::Mutex::new(()),
@@ -3436,15 +3653,36 @@ impl HostUdpMux {
                         && pkt[0..2] == KRP_UDP_MAGIC
                         && crate::udp_stream::is_udp_stream_packet_kind(pkt[2])
                     {
-                        if let Some(tok) = crate::udp_stream::parse_hole_punch_probe_token(pkt)
-                            && tok != 0
-                            && let Some(tx) = mux_rx
-                                .outbound_punch_waiters
-                                .lock()
-                                .ok()
-                                .and_then(|g| g.get(&tok).cloned())
-                        {
-                            let _ = tx.send(peer);
+                        if let Some(tok) = crate::udp_stream::parse_hole_punch_probe_token(pkt) {
+                            if tok != 0
+                                && let Some(tx) = mux_rx
+                                    .outbound_punch_waiters
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.get(&tok).cloned())
+                            {
+                                let _ = tx.send(peer);
+                            }
+                            if mux_rx.stream_acceptor.is_some() && pkt[3] == 0 {
+                                let should_echo = mux_rx
+                                    .punch_echo_registry
+                                    .lock()
+                                    .ok()
+                                    .is_some_and(|mut reg| {
+                                        reg.allow_echo(peer, tok, Instant::now())
+                                    });
+                                if should_echo {
+                                    mux_rx.prepare_outbound_route(peer);
+                                    let mut echo =
+                                        crate::udp_stream::build_hole_punch_probe_with_token(
+                                            rand::random(),
+                                            tok,
+                                        );
+                                    // Mark echoed probe as H2C so two hosts never echo-ping-pong.
+                                    echo[3] = 1;
+                                    let _ = rx_sock.try_send_to(&echo, peer);
+                                }
+                            }
                         }
                         if pkt[2] == crate::udp_stream::UDP_PKT_HOLE_PUNCH
                             || pkt[3] == 1
@@ -4667,6 +4905,19 @@ mod tests {
                 && budget_wan_12m <= Duration::from_millis(300),
             "expected WAN pacing budget scaled up to <=300ms, got {budget_wan_12m:?}"
         );
+
+        // Unmeasured `srtt_ms == 0` (Frame 0/1 IDR on EasyTier/LAN/Wi-Fi) must NOT be treated
+        // as a verified low-RTT LAN peer and must engage smooth WAN pacing instead of bursting.
+        assert!(!is_verified_low_rtt_lan_peer(false, "192.168.1.20:48010", 0));
+        assert!(is_verified_low_rtt_lan_peer(false, "192.168.1.20:48010", 4));
+        assert!(!is_verified_low_rtt_lan_peer(false, "192.168.1.20:48010", 15));
+        assert!(!is_verified_low_rtt_lan_peer(true, "192.168.1.20:48010", 4));
+        let (_, budget_unmeasured_srtt) =
+            compute_udp_pacing_params_for_sndbuf_with_loss(true, 0, 12_000_000, 150, 180 * 1024, 212_992, false);
+        assert!(
+            budget_unmeasured_srtt >= Duration::from_millis(25),
+            "srtt_ms == 0 must use smooth WAN-style pacing (>= 25ms), got {budget_unmeasured_srtt:?}"
+        );
     }
 
     #[test]
@@ -4873,15 +5124,17 @@ mod tests {
     }
 
     #[test]
-    fn wan_udp_cache_ttl_uses_15s_forced_and_invalidates_on_nic_change() {
+    fn wan_udp_cache_ttl_exceeds_keepalive_and_invalidates_on_nic_change() {
         let non_empty = vec!["udp://203.0.113.10:45678".to_owned()];
-        assert_eq!(
-            wan_udp_cache_ttl(&non_empty, true, 111, 111),
-            Some(Duration::from_secs(15))
+        let forced_ttl = wan_udp_cache_ttl(&non_empty, true, 111, 111).unwrap();
+        assert_eq!(forced_ttl, Duration::from_secs(24));
+        assert!(
+            forced_ttl > HOST_WAN_UDP_KEEPALIVE_INTERVAL,
+            "forced WAN UDP cache TTL ({forced_ttl:?}) must exceed keepalive interval ({HOST_WAN_UDP_KEEPALIVE_INTERVAL:?})"
         );
         assert_eq!(
             wan_udp_cache_ttl(&non_empty, false, 111, 111),
-            Some(Duration::from_secs(20))
+            Some(Duration::from_secs(24))
         );
         assert_eq!(
             wan_udp_cache_ttl(&[], true, 111, 111),
@@ -4889,6 +5142,83 @@ mod tests {
         );
         assert_eq!(wan_udp_cache_ttl(&non_empty, true, 111, 222), None);
         assert_eq!(wan_udp_cache_ttl(&non_empty, false, 111, 222), None);
+    }
+
+    #[test]
+    fn punch_echo_registry_validates_tokens_legacy_ip_expiry_and_rate_limit() {
+        let mut reg = PunchEchoRegistry::default();
+        let t0 = Instant::now();
+        let peer_a: SocketAddr = "198.51.100.10:40000".parse().unwrap();
+        let peer_a_alt_port: SocketAddr = "198.51.100.10:40001".parse().unwrap();
+        let peer_b: SocketAddr = "198.51.100.11:40001".parse().unwrap();
+        let peer_legacy: SocketAddr = "198.51.100.20:41000".parse().unwrap();
+        let peer_unknown: SocketAddr = "198.51.100.99:40002".parse().unwrap();
+
+        // Unknown token/IP rejected.
+        assert!(!reg.allow_echo(peer_unknown, 0xABCD, t0));
+        assert!(!reg.allow_echo(peer_unknown, 0, t0));
+
+        // Token-authenticated punch MUST NOT open the legacy `token == 0` IP hole.
+        reg.register_punch(0x1122_3344_5566_7788, [peer_a.ip()], t0);
+        assert!(!reg.allow_echo(peer_a, 0, t0));
+        // Wrong non-zero token rejected even from punched IP.
+        assert!(!reg.allow_echo(peer_a, 0x9999, t0));
+        // Matching token works even from a different peer IP (symmetric NAT shift).
+        assert!(reg.allow_echo(peer_b, 0x1122_3344_5566_7788, t0));
+        // Source-port cycling from same IP is still rate-limited within < 25ms.
+        assert!(reg.allow_echo(peer_a, 0x1122_3344_5566_7788, t0));
+        assert!(!reg.allow_echo(
+            peer_a_alt_port,
+            0x1122_3344_5566_7788,
+            t0 + Duration::from_millis(10)
+        ));
+        assert!(!reg.allow_echo(
+            peer_a_alt_port,
+            0x1122_3344_5566_7788,
+            t0 + Duration::from_millis(24)
+        ));
+        assert!(reg.allow_echo(
+            peer_a_alt_port,
+            0x1122_3344_5566_7788,
+            t0 + Duration::from_millis(25)
+        ));
+
+        // Explicit legacy `token == 0` punch authorizes that IP only.
+        reg.register_punch(0, [peer_legacy.ip()], t0);
+        assert!(reg.allow_echo(peer_legacy, 0, t0));
+        assert!(!reg.allow_echo(peer_unknown, 0, t0));
+        assert!(!reg.allow_echo(peer_legacy, 0, t0 + Duration::from_millis(24)));
+        assert!(reg.allow_echo(peer_legacy, 0, t0 + Duration::from_millis(25)));
+
+        // Capacity saturation rejects new echoes instead of evicting unexpired rate-limit entries.
+        let mut sat = PunchEchoRegistry::default();
+        let t_sat = t0 + Duration::from_secs(1);
+        sat.register_punch(0xCAFE, [], t_sat);
+        for i in 0..PUNCH_ECHO_CAP {
+            let sa = SocketAddr::from(([198, 51, 100, (i as u8) + 1], 50000));
+            assert!(sat.allow_echo(sa, 0xCAFE, t_sat));
+        }
+        let overflow: SocketAddr = "203.0.113.200:50000".parse().unwrap();
+        assert!(!sat.allow_echo(overflow, 0xCAFE, t_sat + Duration::from_millis(10)));
+        assert!(sat.allow_echo(overflow, 0xCAFE, t_sat + Duration::from_millis(25)));
+
+        // Expiry after 12s TTL.
+        assert!(!reg.allow_echo(peer_legacy, 0, t0 + Duration::from_secs(12)));
+        assert!(!reg.allow_echo(
+            peer_b,
+            0x1122_3344_5566_7788,
+            t0 + Duration::from_secs(12)
+        ));
+    }
+
+    #[test]
+    fn cap_birthday_role1_sockets_respects_nofile_headroom() {
+        assert_eq!(cap_birthday_role1_sockets_for_nofile(96, Some(128)), 0);
+        assert_eq!(cap_birthday_role1_sockets_for_nofile(96, Some(256)), 32);
+        assert_eq!(cap_birthday_role1_sockets_for_nofile(160, Some(512)), 64);
+        assert_eq!(cap_birthday_role1_sockets_for_nofile(96, Some(1024)), 96);
+        assert_eq!(cap_birthday_role1_sockets_for_nofile(160, Some(1024)), 160);
+        assert_eq!(cap_birthday_role1_sockets_for_nofile(160, None), 160);
     }
 
     #[test]

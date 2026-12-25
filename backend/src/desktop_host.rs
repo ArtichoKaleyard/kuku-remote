@@ -1417,14 +1417,134 @@ pub(crate) fn compute_uac_bridge_next_mods(
 }
 
 /// Returns `true` for hypervisor guest viewport window classes whose windowed desktop uses a
-/// sub-monitor `ClipCursor` grab (e.g. VMware Workstation/Player, VirtualBox, QEMU).
+/// sub-monitor `ClipCursor` grab (e.g. VMware Workstation/Player/VMRC, VirtualBox, QEMU).
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) fn is_windows_vm_guest_window_class(class_name: &str) -> bool {
     let cls = class_name.trim();
     cls.eq_ignore_ascii_case("MKSEmbedded")
         || cls.eq_ignore_ascii_case("VMUIFrame")
+        || cls.eq_ignore_ascii_case("VMPlayerFrame")
+        || cls.eq_ignore_ascii_case("VMRC")
+        || cls.eq_ignore_ascii_case("VMRCFrame")
         || cls.eq_ignore_ascii_case("VirtualBoxVM")
         || cls.eq_ignore_ascii_case("QEMU")
+        || cls
+            .get(.."MKSWindow".len())
+            .is_some_and(|head| head.eq_ignore_ascii_case("MKSWindow"))
+}
+
+/// Returns `true` for hypervisor guest process executable basenames (case-insensitive), used as a
+/// fallback when a guest viewport window uses a generic or versioned window class.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn is_windows_vm_guest_process_name(exe_name: &str) -> bool {
+    let name = exe_name
+        .trim()
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("");
+    name.eq_ignore_ascii_case("vmware.exe")
+        || name.eq_ignore_ascii_case("vmware-vmx.exe")
+        || name.eq_ignore_ascii_case("vmware-vmx-debug.exe")
+        || name.eq_ignore_ascii_case("vmware-vmx-stats.exe")
+        || name.eq_ignore_ascii_case("vmware-kvm.exe")
+        || name.eq_ignore_ascii_case("mkssandbox.exe")
+        || name.eq_ignore_ascii_case("mkssandbox-debug.exe")
+        || name.eq_ignore_ascii_case("mkssandbox-stats.exe")
+        || name.eq_ignore_ascii_case("vmplayer.exe")
+        || name.eq_ignore_ascii_case("vmrc.exe")
+        || name.eq_ignore_ascii_case("virtualboxvm.exe")
+        || (name
+            .get(.."qemu-system-".len())
+            .is_some_and(|head| head.eq_ignore_ascii_case("qemu-system-"))
+            && name
+                .len()
+                .checked_sub(4)
+                .and_then(|start| name.get(start..))
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(".exe")))
+}
+
+/// Computes the worker/bridge reply timeout for a Windows `SendInput` dispatch.
+/// Non-`TextCommit` packets keep the tight `280ms` interactive budget; paced `TextCommit`
+/// batches scale with character count so long inputs do not prematurely time out and trigger
+/// concurrent retry/fallback double-typing.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn compute_win_input_dispatch_timeout_ms(packet: &kuku_proto::KrpInputPacket) -> u64 {
+    match packet {
+        kuku_proto::KrpInputPacket::TextCommit(text) => {
+            (600u64.saturating_add((text.chars().count() as u64).saturating_mul(12)))
+                .clamp(600, 15_000)
+        }
+        _ => 280,
+    }
+}
+
+/// Returns `true` for nested remote-desktop, console, SSH, Java, X11, or VNC window classes that
+/// need single-character paced `TextCommit` dispatch instead of 16-unit bursts.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn is_windows_paced_text_window_class(class_name: &str) -> bool {
+    let cls = class_name.trim();
+    if cls.is_empty() {
+        return false;
+    }
+    if cls.eq_ignore_ascii_case("TscShellContainerClass")
+        || cls.eq_ignore_ascii_case("InputCaptureWindow")
+        || cls.eq_ignore_ascii_case("ConsoleWindowClass")
+        || cls.eq_ignore_ascii_case("CASCADIA_HOSTING_WINDOW_CLASS")
+        || cls.eq_ignore_ascii_case("PuTTY")
+        || cls.eq_ignore_ascii_case("KiTTY")
+        || cls.eq_ignore_ascii_case("mintty")
+        || cls.eq_ignore_ascii_case("VirtualConsoleClass")
+        || cls.eq_ignore_ascii_case("CtxICADisp")
+        || cls.eq_ignore_ascii_case("Transparent Windows Client")
+        || cls.eq_ignore_ascii_case("TvnWindowClass")
+        || cls.eq_ignore_ascii_case("vwr::CDesktopWindow")
+        || cls.eq_ignore_ascii_case("SunAwtFrame")
+        || cls.eq_ignore_ascii_case("SunAwtDialog")
+        || cls.eq_ignore_ascii_case("cygwin/x")
+        || cls.eq_ignore_ascii_case("Xming")
+        || cls.eq_ignore_ascii_case("VcXsrv")
+    {
+        return true;
+    }
+    let lower = cls.to_ascii_lowercase();
+    lower.starts_with("afx:")
+        || lower.starts_with("afxframeorview")
+        || lower.contains("xshell")
+        || lower.contains("putty")
+        || lower.contains("mobaxterm")
+        || lower.contains("securecrt")
+        || lower.contains("terminal")
+        || lower.contains("xterm")
+        || lower.contains("vnc")
+}
+
+/// Returns `true` for window classes that drop or corrupt `KEYEVENTF_UNICODE` (`VK_PACKET`)
+/// `wScan` payloads and must translate printable ASCII via `VkKeyScanExW` into real VK/scancode
+/// events. Standard Unicode Win32/Chromium/UWP/RDP windows are intentionally excluded so
+/// `KEYEVENTF_UNICODE` continues bypassing Chinese TSF IME composition.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn is_windows_vk_ascii_text_window_class(class_name: &str) -> bool {
+    if is_windows_vm_guest_window_class(class_name) {
+        return true;
+    }
+    let cls = class_name.trim();
+    if cls.is_empty() {
+        return false;
+    }
+    if cls.eq_ignore_ascii_case("cygwin/x")
+        || cls.eq_ignore_ascii_case("Xming")
+        || cls.eq_ignore_ascii_case("VcXsrv")
+        || cls.eq_ignore_ascii_case("TvnWindowClass")
+        || cls.eq_ignore_ascii_case("vwr::CDesktopWindow")
+        || cls.eq_ignore_ascii_case("SDL_app")
+    {
+        return true;
+    }
+    let lower = cls.to_ascii_lowercase();
+    lower.contains("cygwin/x")
+        || lower.contains("xming")
+        || lower.contains("vcxsrv")
+        || lower.contains("vnc")
 }
 
 /// Classifies a custom monochrome/ARGB cursor visibility mask (`vis.len() == w * h`) + hotspot
@@ -2727,6 +2847,42 @@ pub(crate) fn fit_clipboard_png_bytes(raw_png: Vec<u8>) -> Option<Vec<u8>> {
     }
 }
 
+/// Detects clipboard text buffers that actually contain a raw or mojibaked binary PNG stream
+/// (e.g., UTF-8/CP1252-decoded `\x89PNG\r\n\x1a\n` or stripped `PNG\r\n\x1a\nIHDR` header),
+/// preventing binary payloads from syncing as plain text or suppressing image probing.
+pub fn looks_like_binary_png_text(s: &str) -> bool {
+    let head = if s.len() > 64 {
+        let mut end = 64;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        &s[..end]
+    } else {
+        s
+    };
+    let head_no_bom = head.strip_prefix('\u{FEFF}').unwrap_or(head);
+    if head_no_bom.starts_with("\u{0089}PNG\r\n")
+        || head_no_bom.starts_with("\u{2030}PNG\r\n")
+        || head_no_bom.starts_with("\u{FFFD}PNG\r\n")
+        || head_no_bom.starts_with("PNG\r\n\x1a\n")
+    {
+        return true;
+    }
+    // Raw PNG signature within the first 32 bytes: ordered `PNG` + `\x1a\n` + `IHDR`.
+    let bytes = head_no_bom.as_bytes();
+    let window = &bytes[..bytes.len().min(32)];
+    if let Some(png_pos) = window.windows(3).position(|w| w == b"PNG") {
+        let after_png = &window[png_pos + 3..];
+        if let Some(sub_pos) = after_png.windows(2).position(|w| w == b"\x1a\n") {
+            let after_sub = &after_png[sub_pos + 2..];
+            if after_sub.windows(4).any(|w| w == b"IHDR") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Converts a Windows `CF_DIB` / `CF_DIBV5` memory block (`BITMAPINFOHEADER` / `V4` / `V5`)
 /// into a compact lossless PNG (`<= kuku_proto::MAX_CLIPBOARD_IMAGE_PNG_BYTES`).
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -2771,9 +2927,9 @@ pub fn dib_to_png_bytes(dib: &[u8]) -> Option<Vec<u8>> {
         ((width as usize).checked_mul(3)?.checked_add(3)?) & !3
     };
     let pixel_bytes = row_stride.checked_mul(height as usize)?;
-    // Windows GDI appends 12 duplicate bitmask bytes when synthesizing CF_DIBV5 (`bi_size == 124`)
-    // with `BI_BITFIELDS` from `CF_BITMAP` / `CF_DIB`.
-    if bi_size == 124
+    // Windows GDI appends 12 duplicate bitmask bytes when synthesizing CF_DIBV4 (`bi_size == 108`)
+    // or CF_DIBV5 (`bi_size == 124`) with `BI_BITFIELDS` from `CF_BITMAP` / `CF_DIB`.
+    if (bi_size == 108 || bi_size == 124)
         && compression == 3
         && clr_used == 0
         && dib.len() >= pixel_offset.checked_add(12)?.checked_add(pixel_bytes)?
@@ -6569,8 +6725,140 @@ mod tests {
     fn win_vm_guest_window_class_matches_known_hypervisors() {
         assert!(super::is_windows_vm_guest_window_class("MKSEmbedded"));
         assert!(super::is_windows_vm_guest_window_class("vmuiframe"));
+        assert!(super::is_windows_vm_guest_window_class("VMPlayerFrame"));
+        assert!(super::is_windows_vm_guest_window_class("VMRC"));
+        assert!(super::is_windows_vm_guest_window_class("vmrcframe"));
+        assert!(super::is_windows_vm_guest_window_class("MKSWindow"));
+        assert!(super::is_windows_vm_guest_window_class("mkswindow#0"));
         assert!(super::is_windows_vm_guest_window_class("VirtualBoxVM"));
         assert!(super::is_windows_vm_guest_window_class("qemu"));
         assert!(!super::is_windows_vm_guest_window_class("Chrome_WidgetWin_1"));
+    }
+
+    #[test]
+    fn looks_like_binary_png_text_guards_raw_headers_and_allows_normal_text() {
+        assert!(super::looks_like_binary_png_text("\u{0089}PNG\r\n\x1a\n"));
+        assert!(super::looks_like_binary_png_text("\u{2030}PNG\r\n\x1a\n\0\0\0\rIHDR"));
+        assert!(super::looks_like_binary_png_text("\u{FFFD}PNG\r\n\x1a\n"));
+        assert!(super::looks_like_binary_png_text("PNG\r\n\x1a\n"));
+        assert!(super::looks_like_binary_png_text("PNG\r\n\x1a\n\0\0\0\rIHDR"));
+        assert!(super::looks_like_binary_png_text("\u{FEFF}\u{0089}PNG\r\n\x1a\n"));
+        assert!(super::looks_like_binary_png_text("xPNG\x1a\n\0\0\0\rIHDRrest"));
+
+        assert!(!super::looks_like_binary_png_text(""));
+        assert!(!super::looks_like_binary_png_text("PNG"));
+        assert!(!super::looks_like_binary_png_text("hello.png"));
+        assert!(!super::looks_like_binary_png_text(
+            "The PNG spec starts with an IHDR chunk."
+        ));
+        assert!(!super::looks_like_binary_png_text("PNG\nnot binary\nIHDR"));
+        assert!(!super::looks_like_binary_png_text(
+            &format!("{}PNG\x1a\n\0\0\0\rIHDR", "a".repeat(32))
+        ));
+    }
+
+    #[test]
+    fn dibv4_bitfields_duplicate_masks_decode_properly() {
+        let mut dibv4 = vec![0u8; 108 + 12 + 4];
+        dibv4[0..4].copy_from_slice(&108u32.to_le_bytes());
+        dibv4[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dibv4[8..12].copy_from_slice(&(-1i32).to_le_bytes()); // top-down
+        dibv4[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dibv4[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dibv4[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        dibv4[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes()); // R
+        dibv4[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes()); // G
+        dibv4[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes()); // B
+        dibv4[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes()); // A
+        let dup_masks = dibv4[40..52].to_vec();
+        dibv4[108..120].copy_from_slice(&dup_masks);
+        // Pixel: ARGB blue = 0xFF0000FF -> LE [0xFF, 0x00, 0x00, 0xFF]
+        dibv4[120..124].copy_from_slice(&[0xFF, 0x00, 0x00, 0xFF]);
+        let png = dib_to_png_bytes(&dibv4).expect("CF_DIBV4 with duplicate masks must decode");
+        let dec = png::Decoder::new(std::io::Cursor::new(&png));
+        let mut reader = dec.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+        assert_eq!(&buf[..info.buffer_size()], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn win_vm_guest_process_name_matches_known_hypervisors() {
+        assert!(super::is_windows_vm_guest_process_name("vmware.exe"));
+        assert!(super::is_windows_vm_guest_process_name("VMWARE-VMX.EXE"));
+        assert!(super::is_windows_vm_guest_process_name("vmware-vmx-debug.exe"));
+        assert!(super::is_windows_vm_guest_process_name("vmware-vmx-stats.exe"));
+        assert!(super::is_windows_vm_guest_process_name("vmware-kvm.exe"));
+        assert!(super::is_windows_vm_guest_process_name("mkssandbox.exe"));
+        assert!(super::is_windows_vm_guest_process_name("MKSSANDBOX-DEBUG.EXE"));
+        assert!(super::is_windows_vm_guest_process_name("mkssandbox-stats.exe"));
+        assert!(super::is_windows_vm_guest_process_name("vmplayer.exe"));
+        assert!(super::is_windows_vm_guest_process_name("VMRC.exe"));
+        assert!(super::is_windows_vm_guest_process_name("VirtualBoxVM.exe"));
+        assert!(super::is_windows_vm_guest_process_name(
+            "qemu-system-x86_64.exe"
+        ));
+        assert!(super::is_windows_vm_guest_process_name(
+            r"C:\Program Files (x86)\VMware\VMware Workstation\vmware.exe"
+        ));
+        assert!(super::is_windows_vm_guest_process_name(
+            r"C:\Program Files (x86)\VMware\VMware Workstation\x64\mkssandbox.exe"
+        ));
+        assert!(!super::is_windows_vm_guest_process_name("notepad.exe"));
+        assert!(!super::is_windows_vm_guest_process_name("qemu-system-x86_64"));
+    }
+
+    #[test]
+    fn win_text_commit_classification_and_timeouts_behave_deterministically() {
+        use kuku_proto::KrpInputPacket;
+
+        // Timeout scaling
+        assert_eq!(
+            super::compute_win_input_dispatch_timeout_ms(&KrpInputPacket::ReleaseAll),
+            280
+        );
+        assert_eq!(
+            super::compute_win_input_dispatch_timeout_ms(&KrpInputPacket::TextCommit(
+                "hi".into()
+            )),
+            624
+        );
+        let long_txt = "a".repeat(200);
+        assert_eq!(
+            super::compute_win_input_dispatch_timeout_ms(&KrpInputPacket::TextCommit(long_txt)),
+            3_000
+        );
+        let huge_txt = "x".repeat(5_000);
+        assert_eq!(
+            super::compute_win_input_dispatch_timeout_ms(&KrpInputPacket::TextCommit(huge_txt)),
+            15_000
+        );
+
+        // Paced terminal/SSH/RDP/Java/X11/VNC classes
+        assert!(super::is_windows_paced_text_window_class("TscShellContainerClass"));
+        assert!(super::is_windows_paced_text_window_class("CASCADIA_HOSTING_WINDOW_CLASS"));
+        assert!(super::is_windows_paced_text_window_class("ConsoleWindowClass"));
+        assert!(super::is_windows_paced_text_window_class("AfxFrameOrView140u"));
+        assert!(super::is_windows_paced_text_window_class("Afx:00400000:8:00010003:00000006"));
+        assert!(super::is_windows_paced_text_window_class("PuTTY"));
+        assert!(super::is_windows_paced_text_window_class("mintty"));
+        assert!(super::is_windows_paced_text_window_class("MobaXtermForm"));
+        assert!(super::is_windows_paced_text_window_class("SunAwtFrame"));
+        assert!(super::is_windows_paced_text_window_class("TvnWindowClass"));
+        assert!(!super::is_windows_paced_text_window_class("Chrome_WidgetWin_1"));
+        assert!(!super::is_windows_paced_text_window_class(""));
+
+        // VK-ASCII window classes (VM guests + X11/VNC/SDL, excluding standard Unicode/RDP)
+        assert!(super::is_windows_vk_ascii_text_window_class("MKSEmbedded"));
+        assert!(super::is_windows_vk_ascii_text_window_class("cygwin/x"));
+        assert!(super::is_windows_vk_ascii_text_window_class("Xming"));
+        assert!(super::is_windows_vk_ascii_text_window_class("VcXsrv"));
+        assert!(super::is_windows_vk_ascii_text_window_class("TvnWindowClass"));
+        assert!(super::is_windows_vk_ascii_text_window_class("vwr::CDesktopWindow"));
+        assert!(super::is_windows_vk_ascii_text_window_class("SDL_app"));
+        assert!(!super::is_windows_vk_ascii_text_window_class("TscShellContainerClass"));
+        assert!(!super::is_windows_vk_ascii_text_window_class("Chrome_WidgetWin_1"));
+        assert!(!super::is_windows_vk_ascii_text_window_class("CASCADIA_HOSTING_WINDOW_CLASS"));
     }
 }

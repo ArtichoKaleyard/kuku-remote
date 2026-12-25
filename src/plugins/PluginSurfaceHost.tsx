@@ -76,7 +76,7 @@ function PluginSurfaceHostInner({
           if (!open) closePluginModal();
         }}
       >
-        <DialogContent className="w-[min(calc(100dvw-24px),46rem)] max-h-[85dvh] max-w-2xl overflow-y-auto">
+        <DialogContent className="w-[min(calc(100dvw-24px),46rem)] max-h-[85dvh] max-w-2xl sm:max-w-2xl overflow-y-auto">
           <DialogHeader>
             <DialogTitle className="truncate text-sm">{modal?.title ?? ""}</DialogTitle>
           </DialogHeader>

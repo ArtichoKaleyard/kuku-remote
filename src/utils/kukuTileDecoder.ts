@@ -922,7 +922,12 @@ export class HybridTileWatermarkTracker {
     const uSeq = refFrameSeq >>> 0;
     for (let gy = gy0; gy <= gy1; gy++) {
       for (let gx = gx0; gx <= gx1; gx++) {
-        this.watermarks[gy * this.gridCols + gx] = uSeq;
+        const idx = gy * this.gridCols + gx;
+        this.watermarks[idx] = uSeq;
+        if (this.sharpMask[idx] === 1) {
+          this.sharpMask[idx] = 0;
+          if (this.sharpCount > 0) this.sharpCount--;
+        }
       }
     }
     return true;

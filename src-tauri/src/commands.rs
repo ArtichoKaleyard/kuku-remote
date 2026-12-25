@@ -4852,11 +4852,23 @@ async fn try_silent_upgrade_connection_inner(
         sh_for_punch.as_ref(),
     )
     .await;
-    let Ok(direct_client) = direct_probe_res
-    else {
-        record_silent_upgrade_failure_with_locality(&state, clean_hid, same_lan_peer);
-        maybe_rebind_udp_throttled(&state, clean_hid, &existing, did_nic_change);
-        return Ok(None);
+    let direct_client = match direct_probe_res {
+        Ok(client) => client,
+        Err(err) => {
+            if same_lan_peer {
+                let safe_err = kuku_remote::cloud::format_probe_error_sample(clean_hid, &err);
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "net.p2p",
+                    &format!(
+                        "silent_upgrade failed for same_lan peer target={clean_hid} err={safe_err}"
+                    ),
+                );
+            }
+            record_silent_upgrade_failure_with_locality(&state, clean_hid, same_lan_peer);
+            maybe_rebind_udp_throttled(&state, clean_hid, &existing, did_nic_change);
+            return Ok(None);
+        }
     };
 
     if direct_client.host_id != clean_hid
@@ -12304,6 +12316,7 @@ pub fn set_local_network_profile_override(
     profile
 }
 
+#[cfg(not(feature = "store-channel"))]
 #[tauri::command]
 pub fn get_hot_ui_boot_descriptor(
     state: State<'_, RemoteAppState>,
@@ -16181,6 +16194,7 @@ pub fn clear_plugin_runtime_quarantine(
     kuku_remote_backend::plugin_host::clear_plugin_quarantine(&state.data_dir, &plugin_id)
 }
 
+#[cfg(not(feature = "store-channel"))]
 #[tauri::command]
 pub fn install_plugin_kpk_base64(
     state: State<'_, RemoteAppState>,

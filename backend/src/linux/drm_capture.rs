@@ -1244,6 +1244,7 @@ pub fn capture_drm_monitor_into(
 ) -> Option<(u32, u32)> {
     let descs = enumerate_drm_monitor_descs();
     if descs.is_empty() {
+        log_drm_zero_crtc_diagnostics();
         set_last_drm_capture_error("no_active_crtcs");
         return None;
     }

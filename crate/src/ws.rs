@@ -750,32 +750,38 @@ type LocalIpv6LanPrefixesCacheEntry = Option<(Instant, Vec<u64>)>;
 
 static LOCAL_IPV6_LAN_PREFIXES_CACHE: OnceLock<std::sync::Mutex<LocalIpv6LanPrefixesCacheEntry>> =
     OnceLock::new();
+static LOCAL_IPV6_LAN_PREFIXES_GEN: AtomicU64 = AtomicU64::new(0);
 
 fn local_ipv6_lan_prefixes() -> Vec<u64> {
     let lock = LOCAL_IPV6_LAN_PREFIXES_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(mut guard) = lock.lock() {
-        if let Some((at, ref cached)) = *guard
+    let cache_gen = {
+        if let Ok(guard) = lock.lock()
+            && let Some((at, ref cached)) = *guard
             && at.elapsed() < std::time::Duration::from_secs(20)
         {
             return cached.clone();
         }
-        let mut prefixes = Vec::new();
-        for raw in crate::discovery::detect_local_lan_ips(0) {
-            if let Ok(sa) = raw.parse::<std::net::SocketAddr>()
-                && let std::net::IpAddr::V6(v6) = sa.ip()
-                && crate::discovery::is_usable_direct_ipv6(v6)
-            {
-                let o = v6.octets();
-                let pfx = u64::from_be_bytes([o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]]);
-                if !prefixes.contains(&pfx) {
-                    prefixes.push(pfx);
-                }
+        LOCAL_IPV6_LAN_PREFIXES_GEN.load(Ordering::Acquire)
+    };
+    let mut prefixes = Vec::new();
+    for raw in crate::discovery::detect_local_lan_ips(0) {
+        if let Ok(sa) = raw.parse::<std::net::SocketAddr>()
+            && let std::net::IpAddr::V6(v6) = sa.ip()
+            && crate::discovery::is_usable_direct_ipv6(v6)
+        {
+            let o = v6.octets();
+            let pfx = u64::from_be_bytes([o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]]);
+            if !prefixes.contains(&pfx) {
+                prefixes.push(pfx);
             }
         }
-        *guard = Some((std::time::Instant::now(), prefixes.clone()));
-        return prefixes;
     }
-    Vec::new()
+    if let Ok(mut guard) = lock.lock()
+        && LOCAL_IPV6_LAN_PREFIXES_GEN.load(Ordering::Acquire) == cache_gen
+    {
+        *guard = Some((std::time::Instant::now(), prefixes.clone()));
+    }
+    prefixes
 }
 
 /// Returns true when the IP belongs to a private/loopback LAN network or shares a local `/64`
@@ -959,7 +965,11 @@ pub(crate) async fn resolve_real_ipv4_via_physical_dns(
     };
     let sref = socket2::SockRef::from(&s2);
     crate::discovery::disable_windows_udp_connreset_raw(&sref);
-    crate::discovery::bind_ipv4_socket_to_interface(&sref, phys_bind.1);
+    let allow_if_pin =
+        !cfg!(target_os = "android") || !crate::discovery::is_any_tun_adapter_active();
+    if allow_if_pin {
+        crate::discovery::bind_ipv4_socket_to_interface(&sref, phys_bind.1);
+    }
     let bind_sa = SocketAddr::from((phys_bind.0, 0));
     if s2.bind(&bind_sa.into()).is_err() {
         return Vec::new();
@@ -1102,6 +1112,7 @@ pub fn flush_dns_cache() {
     if let Some(v6_pref) = LOCAL_IPV6_LAN_PREFIXES_CACHE.get()
         && let Ok(mut g) = v6_pref.lock()
     {
+        LOCAL_IPV6_LAN_PREFIXES_GEN.fetch_add(1, Ordering::Release);
         *g = None;
     }
 }
@@ -1272,7 +1283,11 @@ fn build_tuned_v4_socket(
         let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
     }
     if let Some((local_v4, if_idx)) = bind_if {
-        crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+        let allow_if_pin =
+            !cfg!(target_os = "android") || !crate::discovery::is_any_tun_adapter_active();
+        if allow_if_pin {
+            crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+        }
         if s.bind(SocketAddr::new(std::net::IpAddr::V4(local_v4), 0)).is_err() {
             return None;
         }
@@ -1309,9 +1324,15 @@ fn build_tuned_v6_socket(
         let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
     }
     if let Some((local_v6, if_idx)) = bind_if {
-        crate::discovery::bind_ipv6_socket_to_interface(&sref, if_idx);
+        let allow_if_pin =
+            !cfg!(target_os = "android") || !crate::discovery::is_any_tun_adapter_active();
+        if allow_if_pin {
+            crate::discovery::bind_ipv6_socket_to_interface(&sref, if_idx);
+        }
         if s.bind(SocketAddr::new(std::net::IpAddr::V6(local_v6), 0)).is_err() {
-            crate::discovery::bind_ipv6_socket_to_interface(&sref, None);
+            if allow_if_pin {
+                crate::discovery::bind_ipv6_socket_to_interface(&sref, None);
+            }
             return None;
         }
     }
@@ -1500,18 +1521,31 @@ where
 /// 2. **Automatic Virtual-NIC Fallback**: if the physical NIC fails or does not complete within
 ///    `120ms` (e.g. VLAN isolation or peer reachable only over a virtual overlay / VPN adapter),
 ///    concurrently races the virtual NIC / OS routing table so whichever NIC achieves P2P wins!
-static LAST_TUN_BYPASS_LOG_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_TUN_BYPASS_V4_LOG_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_TUN_BYPASS_V6_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
-fn should_log_tun_bypass_warn() -> bool {
+fn should_log_tun_bypass_warn_slot(slot: &AtomicU64) -> bool {
     static START: OnceLock<Instant> = OnceLock::new();
     let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
-    let prev = LAST_TUN_BYPASS_LOG_MS.load(Ordering::Relaxed);
-    if now_ms.saturating_sub(prev) < 3_000 {
+    let prev = slot.load(Ordering::Relaxed);
+    if prev != 0 && now_ms.saturating_sub(prev.saturating_sub(1)) < 3_000 {
         return false;
     }
-    LAST_TUN_BYPASS_LOG_MS
-        .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
-        .is_ok()
+    slot.compare_exchange(
+        prev,
+        now_ms.saturating_add(1),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    )
+    .is_ok()
+}
+
+fn should_log_tun_bypass_warn() -> bool {
+    should_log_tun_bypass_warn_slot(&LAST_TUN_BYPASS_V4_LOG_MS)
+}
+
+fn should_log_tun_bypass_warn_v6() -> bool {
+    should_log_tun_bypass_warn_slot(&LAST_TUN_BYPASS_V6_LOG_MS)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1535,6 +1569,14 @@ async fn connect_single_tuned_tcp_addr_with_mode(
     }
 
     if route_mode == WsDialRouteMode::PhysicalBypassOnly {
+        let allow_if_pin =
+            !cfg!(target_os = "android") || !crate::discovery::is_any_tun_adapter_active();
+        if !allow_if_pin {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "physical bypass disabled while Android TUN is active",
+            ));
+        }
         let tcp = match sock_addr.ip() {
             std::net::IpAddr::V4(v4) => {
                 let phys_bind = crate::discovery::find_local_physical_lan_bind_v4(v4)
@@ -1652,7 +1694,9 @@ async fn connect_single_tuned_tcp_addr_with_mode(
             }
         }
         std::net::IpAddr::V6(v6) => {
-            let phys_v6_cand = if crate::discovery::is_global_unicast_ipv6(v6) {
+            let allow_if_pin =
+                !cfg!(target_os = "android") || !crate::discovery::is_any_tun_adapter_active();
+            let phys_v6_cand = if allow_if_pin && crate::discovery::is_global_unicast_ipv6(v6) {
                 crate::discovery::find_primary_physical_egress_v6_if_tun_active()
             } else {
                 None
@@ -1662,17 +1706,23 @@ async fn connect_single_tuned_tcp_addr_with_mode(
             {
                 let phys_fut = phys_sock.connect(sock_addr);
                 tokio::pin!(phys_fut);
-                let headstart = tokio::time::sleep(Duration::from_millis(if is_explicit_direct {
-                    400
-                } else {
-                    250
-                }));
+                let headstart_ms = if is_explicit_direct { 400u64 } else { 250u64 };
+                let headstart = tokio::time::sleep(Duration::from_millis(headstart_ms));
                 tokio::pin!(headstart);
                 tokio::select! {
                     biased;
                     res = &mut phys_fut => match res {
                         Ok(stream) => stream,
-                        Err(_) => connect_v6_fallback_os(sock_addr).await?,
+                        Err(phys_err) => {
+                            if should_log_tun_bypass_warn_v6() {
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Warn,
+                                    "net.tun_bypass",
+                                    &format!("phys_sock(v6) connect to {sock_addr} via {:?} failed ({phys_err}); falling back to OS/VPN", phys_bind),
+                                );
+                            }
+                            connect_v6_fallback_os(sock_addr).await?
+                        }
                     },
                     _ = &mut headstart => {
                         let fb_fut = connect_v6_fallback_os(sock_addr);
@@ -1683,7 +1733,16 @@ async fn connect_single_tuned_tcp_addr_with_mode(
                                 Err(_) => fb_fut.await?,
                             },
                             r2 = &mut fb_fut => match r2 {
-                                Ok(stream) => stream,
+                                Ok(stream) => {
+                                    if should_log_tun_bypass_warn_v6() {
+                                        kuku_proto::record_diag(
+                                            kuku_proto::DiagLevel::Warn,
+                                            "net.tun_bypass",
+                                            &format!("phys_sock(v6) to {sock_addr} exceeded {headstart_ms}ms headstart; OS/VPN fallback won"),
+                                        );
+                                    }
+                                    stream
+                                }
                                 Err(_) => phys_fut.await?,
                             },
                         }
@@ -2305,9 +2364,11 @@ pub(crate) async fn client_ws_connect_with_route(
                     format!("invalid UDP endpoint {tcp_addr}: {e}"),
                 )
             })?;
-            let udp_s = crate::udp_stream::connect_udp_reliable_stream(
+            let host_nat_stride = crate::udp_stream::lookup_peer_nat_stride(peer_sock.ip());
+            let udp_s = crate::udp_stream::connect_udp_reliable_stream_with_nat_stride(
                 peer_sock,
                 Duration::from_millis(2200),
+                host_nat_stride,
             )
             .await?;
             (WsStream::Udp(udp_s), false)

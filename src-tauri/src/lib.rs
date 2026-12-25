@@ -334,6 +334,7 @@ impl ui_port::UiPort for TauriUiPort {
 }
 
 #[cfg(not(any(
+    feature = "store-channel",
     target_os = "ios",
     all(target_os = "android", not(feature = "role-agent"))
 )))]
@@ -379,8 +380,14 @@ fn handle_kukuplugin_uri_request(
     );
     let mut b = tauri::http::Response::builder()
         .status(resp.status)
+        .header("Access-Control-Allow-Origin", "*")
         .header("Content-Type", resp.content_type)
         .header("X-Content-Type-Options", "nosniff");
+    if resp.status == 204 {
+        b = b
+            .header("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+            .header("Access-Control-Allow-Headers", "*");
+    }
     if let Some(csp) = resp.csp {
         b = b.header("Content-Security-Policy", csp);
     }
@@ -3062,6 +3069,7 @@ fn run_gui_app() {
     // which can starve `WH_KEYBOARD_LL` on Windows (tauri-apps/wry#1761, KuKu #70).
     let builder = tauri::Builder::default().device_event_filter(tauri::DeviceEventFilter::Always);
     #[cfg(not(any(
+        feature = "store-channel",
         target_os = "ios",
         all(target_os = "android", not(feature = "role-agent"))
     )))]
@@ -3093,7 +3101,7 @@ fn run_gui_app() {
     #[cfg(all(target_os = "android", feature = "role-controller"))]
     let builder = builder.plugin(init_android_controller_plugin());
 
-    let app = builder
+    let builder = builder
         .on_window_event(|window, event| {
             #[cfg(not(mobile))]
             match event {
@@ -3798,10 +3806,13 @@ fn run_gui_app() {
                 });
             }
             Ok(())
-        })
-        .invoke_handler(tauri::generate_handler![
-            commands::get_build_flavor_info,
-            commands::set_local_device_name,
+        });
+
+    macro_rules! build_invoke_handler {
+        ($($extra:path),* $(,)?) => {
+            tauri::generate_handler![
+                commands::get_build_flavor_info,
+                commands::set_local_device_name,
             commands::get_account_session,
             cloud_commands::get_cloud_auth_context,
             cloud_commands::get_cloud_auth_captcha,
@@ -4137,7 +4148,6 @@ fn run_gui_app() {
             cloud_commands::download_and_install_app_update,
             commands::check_remote_host_update,
             commands::trigger_remote_host_update,
-            commands::get_hot_ui_boot_descriptor,
             commands::confirm_hot_ui_healthy,
             commands::report_hot_ui_boot_failure,
             commands::confirm_app_boot_healthy,
@@ -4176,11 +4186,22 @@ fn run_gui_app() {
             commands::save_plugin_isolated_config,
             commands::record_plugin_runtime_fault,
             commands::clear_plugin_runtime_quarantine,
-            commands::install_plugin_kpk_base64,
             commands::sync_plugin_revocations_json,
             commands::detect_legacy_disk_plugin_migrations,
             cloud_commands::cloud_plugin_market_api,
-        ])
+            $($extra,)*
+            ]
+        };
+    }
+    #[cfg(not(feature = "store-channel"))]
+    let builder = builder.invoke_handler(build_invoke_handler!(
+        commands::get_hot_ui_boot_descriptor,
+        commands::install_plugin_kpk_base64,
+    ));
+    #[cfg(feature = "store-channel")]
+    let builder = builder.invoke_handler(build_invoke_handler!());
+
+    let app = builder
         .build(tauri::generate_context!())
         .expect("failed to build KuKu Remote Tauri application");
 

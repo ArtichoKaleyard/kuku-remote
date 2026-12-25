@@ -515,17 +515,35 @@ pub(crate) mod imp {
                 }
                 LavcCodecKind::Libx264 => {
                     let (preset, x264_params) = if high_compression {
-                        let p = if u64::from(width) * u64::from(height) <= 1920 * 1080
-                            && eff_fps <= 60
-                        {
-                            "veryfast"
-                        } else {
-                            "superfast"
+                        #[cfg(target_arch = "aarch64")]
+                        let pair = {
+                            let p = if u64::from(width) * u64::from(height) <= 1280 * 720
+                                && eff_fps <= 30
+                            {
+                                "superfast"
+                            } else {
+                                "ultrafast"
+                            };
+                            (
+                                p,
+                                "aud=1:scenecut=0:repeat-headers=1:rc-lookahead=0:sync-lookahead=0:bframes=0:ref=1",
+                            )
                         };
-                        (
-                            p,
-                            "aud=1:scenecut=0:repeat-headers=1:rc-lookahead=0:sync-lookahead=0:bframes=0:aq-mode=2:ref=2",
-                        )
+                        #[cfg(not(target_arch = "aarch64"))]
+                        let pair = {
+                            let p = if u64::from(width) * u64::from(height) <= 1920 * 1080
+                                && eff_fps <= 60
+                            {
+                                "veryfast"
+                            } else {
+                                "superfast"
+                            };
+                            (
+                                p,
+                                "aud=1:scenecut=0:repeat-headers=1:rc-lookahead=0:sync-lookahead=0:bframes=0:aq-mode=2:ref=2",
+                            )
+                        };
+                        pair
                     } else {
                         (
                             "ultrafast",

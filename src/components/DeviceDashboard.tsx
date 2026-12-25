@@ -114,7 +114,7 @@ import {
   SearchIcon,
   WirelessSecondDisplayIcon,
 } from "./Icons";
-import { isDesktopTargetSecondDisplayEligible, isMeshNodeSecondDisplayEligible } from "./WirelessSecondDisplayModal";
+import { isDesktopTargetSecondDisplayEligible, isMeshNodeSecondDisplayEligible } from "../utils/secondDisplayEligibility";
 
 export type DeviceFilterKind = "all" | "vm" | "desktop" | "phone" | "history" | string;
 
@@ -198,6 +198,8 @@ interface DeviceDashboardProps {
   ) => void;
   portMappingActiveCountByDevice?: Record<string, number>;
   portMappingTotalActiveCount?: number;
+  onOpenFolderMapping?: (deviceId?: string) => void;
+  folderMappingRuleCountByDevice?: Record<string, number>;
   sshFallbackByDevice?: Record<string, DeviceSshFallbackSummary>;
   onOpenSshFallbackConfig?: (device: {
     deviceId: string;
@@ -400,6 +402,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onOpenPortMapping,
     portMappingActiveCountByDevice,
     portMappingTotalActiveCount = 0,
+    onOpenFolderMapping,
+    folderMappingRuleCountByDevice,
     sshFallbackByDevice,
     onOpenSshFallbackConfig,
     onOpenSshFallbackTerminal,
@@ -1868,6 +1872,19 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               {targets.length > 1 ? tg.name : t("hosts.watchStream")}
                             </Button>
                           ))}
+                          {primaryTarget &&
+                            isDesktopTargetSecondDisplayEligible(primaryTarget) &&
+                            onOpenWirelessSecondDisplay && (
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                className="kr-btn"
+                                onClick={() => onOpenWirelessSecondDisplay(entry.host.host_id)}
+                              >
+                                <WirelessSecondDisplayIcon size={14} />
+                                {t("secondDisplay.shortBtn")}
+                              </Button>
+                            )}
                           {primaryTarget && (
                             <PluginActionSlot
                               slot="device.row.desktop"
@@ -2866,6 +2883,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               ? isMeshNodeSecondDisplayEligible(d.node)
                               : false),
                           portMappingCount: portMappingActiveCountByDevice?.[devId] ?? 0,
+                          folderMappingCount: folderMappingRuleCountByDevice?.[devId] ?? 0,
                           sshFallbackEnabled: Boolean(devId && sshFallbackByDevice?.[devId]?.enabled),
                           hasPowerWebhook: Boolean(devId && hasActiveDevicePowerWebhook(devId)),
                           onOpenTransfer:
@@ -2917,6 +2935,14 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                   setMobileDetail(null);
                                   setSheetDeleteConfirm(false);
                                   onOpenPortMapping(devId, { autoConnectIfOnline: true });
+                                }
+                              : undefined,
+                          onOpenFolderMapping:
+                            (d.kind === "connected" || d.kind === "cloud") && onOpenFolderMapping
+                              ? () => {
+                                  setMobileDetail(null);
+                                  setSheetDeleteConfirm(false);
+                                  onOpenFolderMapping(devId);
                                 }
                               : undefined,
                           onOpenTerminal:
@@ -3039,6 +3065,18 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                     {t("hosts.connectWithPasswordAction")}
                                   </Button>
                                 )}
+                                {mobileSheetActionCtx.supportsSecondDisplay &&
+                                  mobileSheetActionCtx.onOpenSecondDisplay && (
+                                    <Button
+                                      variant="outline"
+                                      size="default"
+                                      type="button"
+                                      onClick={() => mobileSheetActionCtx.onOpenSecondDisplay?.()}
+                                    >
+                                      <WirelessSecondDisplayIcon size={15} />
+                                      {t("secondDisplay.shortBtn")}
+                                    </Button>
+                                  )}
                                 <PluginActionSlot
                                   slot="device.mobile_sheet.tool"
                                   variant="mobile-sheet-tool"

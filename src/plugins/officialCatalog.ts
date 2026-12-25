@@ -8,7 +8,7 @@ export const HOST_PLUGIN_API_VERSION = 1;
 export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
   {
     id: "kuku.terminal",
-    version: "1.0.0",
+    version: "1.1.0",
     trustTier: "official",
     runtimeTier: 3,
     topology: "dual_peer",
@@ -59,7 +59,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
   },
   {
     id: "kuku.port-mapping",
-    version: "1.0.0",
+    version: "1.1.0",
     trustTier: "official",
     runtimeTier: 3,
     topology: "dual_peer",
@@ -74,7 +74,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
     storeBundled: false,
     hasRichSettingsPanel: true,
     slots: ["device.action", "settings.section"],
-    permissions: ["storage.local", "ui.settings", "device.list:read", "krp.ext:send"],
+    permissions: ["storage.local", "ui.settings", "device.list:read", "krp.ext:send", "ui.workspace"],
     settingsSchema: [
       {
         key: "auto_reconnect",
@@ -87,7 +87,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
   },
   {
     id: "kuku.mcp-gateway",
-    version: "1.0.0",
+    version: "1.1.0",
     trustTier: "official",
     runtimeTier: 3,
     topology: "host_only",
@@ -118,7 +118,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
   },
   {
     id: "kuku.screen-wall",
-    version: "1.0.0",
+    version: "1.1.0",
     trustTier: "official",
     runtimeTier: 2,
     topology: "controller_only",
@@ -126,14 +126,22 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
     titleKey: "pluginCatalog.screenWall.title",
     descKey: "pluginCatalog.screenWall.desc",
     keywordsKey: "pluginCatalog.screenWall.keywords",
-    keywords: "wall screen wall grid monitor multi",
+    keywords: "wall screen wall grid monitor folder multi",
     supportsWeb: true,
     supportsMobile: true,
     supportsDesktop: true,
     storeBundled: true,
     hasRichSettingsPanel: false,
     slots: ["nav.workspace", "settings.section"],
-    permissions: ["storage.local", "ui.settings", "ui.workspace", "device.list:read", "krp.ext:send"],
+    permissions: [
+      "storage.local",
+      "ui.settings",
+      "ui.workspace",
+      "device.list:read",
+      "session.lifecycle:read",
+      "session.frame:snapshot",
+      "krp.ext:send",
+    ],
     settingsSchema: [
       {
         key: "refresh_interval_sec",
@@ -149,7 +157,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
   },
   {
     id: "kuku.file-tools",
-    version: "1.0.0",
+    version: "1.1.0",
     trustTier: "official",
     runtimeTier: 2,
     topology: "dual_peer",
@@ -170,6 +178,8 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
       "ui.workspace",
       "clipboard:readwrite",
       "krp.ext:send",
+      "device.list:read",
+      "fs.scoped:readwrite",
     ],
     settingsSchema: [
       {
@@ -183,7 +193,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
   },
   {
     id: "kuku.folder-mapping",
-    version: "1.0.0",
+    version: "1.1.0",
     trustTier: "official",
     runtimeTier: 2,
     topology: "dual_peer",
@@ -238,7 +248,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
   },
   {
     id: "kuku.app-launcher",
-    version: "1.0.0",
+    version: "1.1.0",
     trustTier: "official",
     runtimeTier: 2,
     topology: "dual_peer",
@@ -251,7 +261,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
     supportsMobile: true,
     supportsDesktop: true,
     storeBundled: true,
-    hasRichSettingsPanel: false,
+    hasRichSettingsPanel: true,
     slots: ["nav.workspace", "device.action", "settings.section"],
     permissions: [
       "storage.local",
@@ -279,7 +289,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
   },
   {
     id: "kuku.vm-kukuvm",
-    version: "1.0.0",
+    version: "1.1.0",
     trustTier: "official",
     runtimeTier: 2,
     topology: "dual_peer",
@@ -294,7 +304,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
     storeBundled: true,
     hasRichSettingsPanel: true,
     slots: ["device.action", "settings.section"],
-    permissions: ["storage.local", "ui.settings", "device.list:read", "krp.ext:send"],
+    permissions: ["storage.local", "ui.settings", "device.list:read", "krp.ext:send", "ui.workspace", "session.lifecycle:read"],
     settingsSchema: [
       {
         key: "auto_expand_vm_groups",
@@ -314,7 +324,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
   },
   {
     id: "kuku.touch-keymap",
-    version: "1.0.0",
+    version: "1.1.0",
     trustTier: "official",
     runtimeTier: 2,
     topology: "controller_only",
@@ -327,7 +337,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
     supportsMobile: true,
     supportsDesktop: true,
     storeBundled: true,
-    hasRichSettingsPanel: false,
+    hasRichSettingsPanel: true,
     slots: ["stage.overlay", "stage.toolbar", "settings.section"],
     permissions: ["storage.local", "ui.settings", "ui.toolbar", "session.input:inject", "krp.ext:send"],
     settingsSchema: [
@@ -345,7 +355,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
   },
   {
     id: "kuku.gamepad-vigem",
-    version: "1.0.0",
+    version: "1.1.0",
     trustTier: "official",
     runtimeTier: 3,
     topology: "dual_peer",
@@ -358,7 +368,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
     supportsMobile: true,
     supportsDesktop: true,
     storeBundled: false,
-    hasRichSettingsPanel: false,
+    hasRichSettingsPanel: true,
     slots: ["stage.toolbar", "settings.section"],
     permissions: [
       "storage.local",
@@ -389,36 +399,8 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
     ],
   },
   {
-    id: "kuku.virtual-display",
-    version: "1.0.0",
-    trustTier: "official",
-    runtimeTier: 3,
-    topology: "dual_peer",
-    category: "display",
-    titleKey: "pluginCatalog.virtualDisplay.title",
-    descKey: "pluginCatalog.virtualDisplay.desc",
-    keywordsKey: "pluginCatalog.virtualDisplay.keywords",
-    keywords: "virtual display vdd headless second screen hidpi",
-    supportsWeb: false,
-    supportsMobile: false,
-    supportsDesktop: true,
-    storeBundled: true,
-    hasRichSettingsPanel: true,
-    slots: ["device.action", "settings.section"],
-    permissions: ["storage.local", "ui.settings", "device.list:read", "krp.ext:send"],
-    settingsSchema: [
-      {
-        key: "auto_match_dpi",
-        type: "boolean",
-        scope: "controller",
-        defaultValue: true,
-        labelKey: "pluginCatalog.virtualDisplay.fieldAutoDpi",
-      },
-    ],
-  },
-  {
     id: "kuku.mic-uplink",
-    version: "1.0.0",
+    version: "1.1.0",
     trustTier: "official",
     runtimeTier: 3,
     topology: "dual_peer",
@@ -431,7 +413,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
     supportsMobile: true,
     supportsDesktop: true,
     storeBundled: true,
-    hasRichSettingsPanel: false,
+    hasRichSettingsPanel: true,
     slots: ["stage.toolbar", "settings.section"],
     permissions: ["storage.local", "ui.settings", "ui.toolbar", "krp.ext:send"],
     settingsSchema: [
@@ -446,7 +428,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
   },
   {
     id: "kuku.power-control",
-    version: "1.0.0",
+    version: "1.1.0",
     trustTier: "official",
     runtimeTier: 2,
     topology: "dual_peer",
@@ -461,7 +443,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
     storeBundled: true,
     hasRichSettingsPanel: true,
     slots: ["device.action", "settings.section"],
-    permissions: ["storage.local", "ui.settings", "device.list:read", "krp.ext:send"],
+    permissions: ["storage.local", "ui.settings", "device.list:read", "krp.ext:send", "ui.workspace"],
     settingsSchema: [
       {
         key: "wol_broadcast_addr",
@@ -481,7 +463,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
   },
   {
     id: "kuku.piv-security",
-    version: "1.0.0",
+    version: "1.1.0",
     trustTier: "official",
     runtimeTier: 3,
     topology: "controller_only",
@@ -494,7 +476,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
     supportsMobile: false,
     supportsDesktop: true,
     storeBundled: false,
-    hasRichSettingsPanel: false,
+    hasRichSettingsPanel: true,
     slots: ["settings.section"],
     permissions: ["storage.local", "ui.settings"],
     settingsSchema: [
@@ -509,7 +491,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
   },
   {
     id: "kuku.labs-gfx",
-    version: "1.0.0",
+    version: "1.1.0",
     trustTier: "official",
     runtimeTier: 2,
     topology: "dual_peer",
@@ -541,7 +523,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
   },
   {
     id: "kuku.codec-qos",
-    version: "1.0.0",
+    version: "1.1.0",
     trustTier: "official",
     runtimeTier: 2,
     topology: "controller_only",
@@ -568,28 +550,8 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
     ],
   },
   {
-    id: "kuku.unattended-host",
-    version: "1.0.0",
-    trustTier: "official",
-    runtimeTier: 2,
-    topology: "host_only",
-    category: "ops",
-    titleKey: "pluginCatalog.unattendedHost.title",
-    descKey: "pluginCatalog.unattendedHost.desc",
-    keywordsKey: "pluginCatalog.unattendedHost.keywords",
-    keywords: "unattended keep awake sleep prelogin daemon service",
-    supportsWeb: false,
-    supportsMobile: false,
-    supportsDesktop: true,
-    storeBundled: true,
-    hasRichSettingsPanel: true,
-    slots: ["settings.section"],
-    permissions: ["storage.local", "ui.settings"],
-    settingsSchema: [],
-  },
-  {
     id: "kuku.host-totp",
-    version: "1.0.0",
+    version: "1.1.0",
     trustTier: "official",
     runtimeTier: 2,
     topology: "host_only",
@@ -609,7 +571,7 @@ export const OFFICIAL_PLUGIN_CATALOG: readonly OfficialPluginDescriptor[] = [
   },
   {
     id: "kuku.hotkeys",
-    version: "1.0.0",
+    version: "1.1.0",
     trustTier: "official",
     runtimeTier: 2,
     topology: "controller_only",

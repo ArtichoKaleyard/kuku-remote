@@ -72,8 +72,8 @@ function makeMemoryStorage(): {
 }
 
 void describe("PluginRegistry clean-core microkernel", () => {
-  void it("defaults all 19 official plugins to disabled on a fresh install", () => {
-    assert.equal(OFFICIAL_PLUGIN_CATALOG.length, 19);
+  void it("defaults all 17 official plugins to disabled on a fresh install", () => {
+    assert.equal(OFFICIAL_PLUGIN_CATALOG.length, 17);
     const { storage } = makeMemoryStorage();
     const store = createPluginRegistryStore(storage, { profile: "minimal" });
     for (const desc of OFFICIAL_PLUGIN_CATALOG) {
@@ -198,11 +198,33 @@ void describe("PluginRegistry clean-core microkernel", () => {
     assert.ok(detected.includes("kuku.host-totp"));
     assert.ok(detected.includes("kuku.hotkeys"));
     assert.ok(detected.includes("kuku.codec-qos"));
-    assert.ok(detected.includes("kuku.unattended-host"));
+    assert.ok(!detected.includes("kuku.unattended-host" as never));
     assert.ok(detected.includes("kuku.vm-kukuvm"));
   });
 
-  void it("matches all 19 monorepo plugin manifest.json files when present", () => {
+  void it("ignores retired kuku.unattended-host & kuku.virtual-display entries in persisted state and promotes stale bundled v1.0.0 versions", () => {
+    const { storage, map } = makeMemoryStorage();
+    map.set(
+      "kuku_plugins_state_v1",
+      JSON.stringify({
+        schemaVersion: 1,
+        profile: "offline-full",
+        plugins: {
+          "kuku.unattended-host": { installed: true, enabled: true, version: "1.1.0" },
+          "kuku.virtual-display": { installed: true, enabled: true, version: "1.1.0" },
+          "kuku.terminal": { installed: true, enabled: true, version: "1.0.0" },
+        },
+      })
+    );
+    const store = createPluginRegistryStore(storage, { profile: "offline-full" });
+    assert.equal(store.getPluginState("kuku.unattended-host"), null);
+    assert.equal(store.isPluginEnabled("kuku.unattended-host"), false);
+    assert.equal(store.getPluginState("kuku.virtual-display"), null);
+    assert.equal(store.isPluginEnabled("kuku.virtual-display"), false);
+    assert.equal(store.getPluginState("kuku.terminal")?.version, "1.1.0");
+  });
+
+  void it("matches all 17 monorepo plugin manifest.json files when present", () => {
     const here = path.default.dirname(fileURLToPath(import.meta.url));
     const pluginsRoot = path.default.resolve(here, "../../../kuku-plugins/plugins");
     if (!fs.default.existsSync(pluginsRoot)) {
@@ -535,5 +557,65 @@ void describe("PluginRegistry clean-core microkernel", () => {
     assert.equal(resolveActiveSectionForPlugins("transfer", allOn), "transfer");
     assert.equal(resolveActiveSectionForPlugins("apps", allOn), "apps");
     assert.equal(resolveActiveSectionForPlugins("wall", allOn), "wall");
+  });
+
+  void it("tracks unpacked official .kpk package versions and clears them on uninstall or store profile", () => {
+    const minStore = createPluginRegistryStore(undefined, { profile: "minimal" });
+    minStore.applyNativeSnapshot({
+      hardDisabled: false,
+      state: {
+        plugins: {
+          "kuku.screen-wall": {
+            installed: true,
+            enabled: true,
+            version: "1.2.0",
+            source: "market",
+            faultCount: 0,
+            firstFaultAtMs: 0,
+            quarantined: false,
+            lastError: null,
+          },
+        },
+      },
+      installedManifests: {
+        "kuku.screen-wall": {
+          id: "kuku.screen-wall",
+          version: "1.2.0",
+          permissions: ["storage.local", "ui.workspace", "device.list:read"],
+        },
+      },
+    });
+    assert.equal(minStore.getInstalledPackageVersion("kuku.screen-wall"), "1.2.0");
+    assert.equal(minStore.hasInstalledPackage("kuku.screen-wall"), true);
+    assert.equal(minStore.uninstallPlugin("kuku.screen-wall"), true);
+    assert.equal(minStore.getInstalledPackageVersion("kuku.screen-wall"), null);
+    assert.equal(minStore.hasInstalledPackage("kuku.screen-wall"), false);
+
+    const storeProfile = createPluginRegistryStore(undefined, { profile: "store" });
+    storeProfile.applyNativeSnapshot({
+      hardDisabled: false,
+      state: {
+        plugins: {
+          "kuku.screen-wall": {
+            installed: true,
+            enabled: true,
+            version: "1.2.0",
+            source: "bundled",
+            faultCount: 0,
+            firstFaultAtMs: 0,
+            quarantined: false,
+            lastError: null,
+          },
+        },
+      },
+      installedManifests: {
+        "kuku.screen-wall": {
+          id: "kuku.screen-wall",
+          version: "1.2.0",
+        },
+      },
+    });
+    assert.equal(storeProfile.getInstalledPackageVersion("kuku.screen-wall"), null);
+    assert.equal(storeProfile.hasInstalledPackage("kuku.screen-wall"), false);
   });
 });

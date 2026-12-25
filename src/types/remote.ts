@@ -913,6 +913,22 @@ export interface SavedHostBookmark {
   endpoints?: SavedHostEndpoint[];
 }
 
+export interface PortMappingDeviceOption {
+  id: string;
+  name: string;
+  online: boolean;
+  connected: boolean;
+  platformKind?: string;
+  supportsPortMapping?: boolean;
+  guestBlocked?: boolean;
+}
+
+export interface PortMappingPrefillRequest {
+  deviceId?: string;
+  targetPort?: number;
+  name?: string;
+}
+
 /**
  * Returns `true` ONLY for desktop hosts that support capture-excluded privacy blackout
  * (Windows `WDA_EXCLUDEFROMCAPTURE` / macOS `sharingType = .none` / desktop virtual curtain).

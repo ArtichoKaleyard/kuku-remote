@@ -996,6 +996,26 @@ fn set_helper_avail_cache(avail: bool) {
 }
 
 #[cfg(target_os = "linux")]
+fn record_helper_slot_failure(slot: &HelperClientSlot) {
+    slot.last_fail_ms.store(monotonic_ms(), Ordering::Release);
+    set_helper_avail_cache(false);
+}
+
+#[cfg(target_os = "linux")]
+fn log_helper_ipc_warn_rate_limited(msg: &str, err: &str) {
+    static LAST_HELPER_ERR_LOG_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = monotonic_ms();
+    let prev = LAST_HELPER_ERR_LOG_MS.load(Ordering::Relaxed);
+    if (prev == 0 || now_ms.saturating_sub(prev) >= 5_000)
+        && LAST_HELPER_ERR_LOG_MS
+            .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::warn!(error = %err, "{msg}");
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub fn invalidate_helper_avail_cache() {
     let cell = HELPER_AVAIL_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(mut g) = cell.lock() {
@@ -1019,67 +1039,117 @@ const HELPER_IPC_DEFAULT_TIMEOUT_MS: u64 = 1500;
 #[cfg(any(target_os = "linux", test))]
 const HELPER_CAPTURE_READ_TIMEOUT_MS: u64 = 5500;
 
+#[cfg(any(target_os = "linux", test))]
+fn is_helper_disconnect_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("broken pipe")
+        || lower.contains("connection reset")
+        || lower.contains("unexpected eof")
+        || lower.contains("not connected")
+        || lower.contains("failed to fill whole buffer")
+        || lower.contains("recvmsg closed")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn should_retry_helper_call(allow_retry: bool, reused_existing: bool, err: &str) -> bool {
+    allow_retry && reused_existing && is_helper_disconnect_error(err)
+}
+
+#[cfg(target_os = "linux")]
+fn connect_helper_conn(
+    slot: &HelperClientSlot,
+    read_timeout_ms: u64,
+    now: u64,
+) -> Option<HelperClientConn> {
+    let sock = Path::new(crate::linux_service::LINUX_HELPER_SOCK_PATH);
+    if !sock.exists() {
+        slot.last_fail_ms.store(now, Ordering::Release);
+        set_helper_avail_cache(false);
+        return None;
+    }
+    let Ok(mut stream) = UnixStream::connect(sock) else {
+        slot.last_fail_ms.store(now, Ordering::Release);
+        set_helper_avail_cache(false);
+        return None;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(read_timeout_ms)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(HELPER_IPC_DEFAULT_TIMEOUT_MS)));
+    let hello = HelloReq {
+        protocol_ver: HELPER_IPC_PROTOCOL_VER,
+        pid: std::process::id(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&hello) else {
+        return None;
+    };
+    let Ok((op, resp_bytes)) = write_exact_frame(&mut stream, OP_HELLO, &bytes)
+        .and_then(|_| read_exact_frame(&mut stream))
+    else {
+        slot.last_fail_ms.store(now, Ordering::Release);
+        set_helper_avail_cache(false);
+        return None;
+    };
+    let Ok(hello_resp) = serde_json::from_slice::<HelloResp>(&resp_bytes) else {
+        slot.last_fail_ms.store(now, Ordering::Release);
+        return None;
+    };
+    if op != OP_HELLO || !hello_resp.ok || hello_resp.protocol_ver != HELPER_IPC_PROTOCOL_VER {
+        slot.last_fail_ms.store(now, Ordering::Release);
+        return None;
+    }
+    Some(HelperClientConn {
+        stream,
+        shm_fd: None,
+        shm_ptr: ptr::null_mut(),
+        shm_cap: 0,
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn with_helper_slot<T>(
     slot: &HelperClientSlot,
     read_timeout_ms: u64,
     is_capture_slot: bool,
-    f: impl FnOnce(&mut HelperClientConn) -> Result<T, String>,
+    allow_retry: bool,
+    mut f: impl FnMut(&mut HelperClientConn) -> Result<T, String>,
 ) -> Option<T> {
     let mut g = slot.conn.lock().ok()?;
+    let reused_existing = g.is_some();
     if g.is_none() {
         let now = monotonic_ms();
         let last_fail = slot.last_fail_ms.load(Ordering::Acquire);
         if should_backoff_helper_connect(now, last_fail) {
             return None;
         }
-        let sock = Path::new(crate::linux_service::LINUX_HELPER_SOCK_PATH);
-        if !sock.exists() {
-            slot.last_fail_ms.store(now, Ordering::Release);
-            set_helper_avail_cache(false);
-            return None;
-        }
-        let Ok(mut stream) = UnixStream::connect(sock) else {
-            slot.last_fail_ms.store(now, Ordering::Release);
-            set_helper_avail_cache(false);
-            return None;
-        };
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(read_timeout_ms)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(HELPER_IPC_DEFAULT_TIMEOUT_MS)));
-        let hello = HelloReq {
-            protocol_ver: HELPER_IPC_PROTOCOL_VER,
-            pid: std::process::id(),
-        };
-        let Ok(bytes) = serde_json::to_vec(&hello) else {
-            return None;
-        };
-        let Ok((op, resp_bytes)) = write_exact_frame(&mut stream, OP_HELLO, &bytes)
-            .and_then(|_| read_exact_frame(&mut stream))
-        else {
-            slot.last_fail_ms.store(now, Ordering::Release);
-            set_helper_avail_cache(false);
-            return None;
-        };
-        let Ok(hello_resp) = serde_json::from_slice::<HelloResp>(&resp_bytes) else {
-            slot.last_fail_ms.store(now, Ordering::Release);
-            return None;
-        };
-        if op != OP_HELLO || !hello_resp.ok || hello_resp.protocol_ver != HELPER_IPC_PROTOCOL_VER {
-            slot.last_fail_ms.store(now, Ordering::Release);
-            return None;
-        }
-        *g = Some(HelperClientConn {
-            stream,
-            shm_fd: None,
-            shm_ptr: ptr::null_mut(),
-            shm_cap: 0,
-        });
+        *g = Some(connect_helper_conn(slot, read_timeout_ms, now)?);
     }
 
-    let res = {
+    let mut res = {
         let conn = g.as_mut()?;
         f(conn)
     };
+    if let Err(ref e) = res
+        && should_retry_helper_call(allow_retry, reused_existing, e)
+    {
+        // Stale cached connection (e.g. helper restarted): drop it (unmaps shm via Drop),
+        // reconnect once immediately bypassing fail backoff, and retry idempotent `f` once.
+        *g = None;
+        let now = monotonic_ms();
+        if let Some(new_conn) = connect_helper_conn(slot, read_timeout_ms, now) {
+            *g = Some(new_conn);
+            let conn = g.as_mut()?;
+            res = f(conn);
+        } else {
+            log_helper_ipc_warn_rate_limited(
+                "[video.linux] helper IPC reconnect failed after disconnect",
+                e,
+            );
+            if is_capture_slot {
+                set_last_helper_capture_error(format!("helper_ipc_err:{e}"));
+            }
+            record_helper_slot_failure(slot);
+            return None;
+        }
+    }
     match res {
         Ok(v) => {
             slot.last_fail_ms.store(0, Ordering::Release);
@@ -1087,24 +1157,12 @@ fn with_helper_slot<T>(
             Some(v)
         }
         Err(e) => {
-            static LAST_HELPER_ERR_LOG_MS: AtomicU64 = AtomicU64::new(0);
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let prev = LAST_HELPER_ERR_LOG_MS.load(Ordering::Relaxed);
-            if now_ms.saturating_sub(prev) >= 5_000
-                && LAST_HELPER_ERR_LOG_MS
-                    .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-            {
-                tracing::warn!(error = %e, "[video.linux] helper IPC call failed");
-            }
+            log_helper_ipc_warn_rate_limited("[video.linux] helper IPC call failed", &e);
             if is_capture_slot {
                 set_last_helper_capture_error(format!("helper_ipc_err:{e}"));
             }
             *g = None;
-            invalidate_helper_avail_cache();
+            record_helper_slot_failure(slot);
             None
         }
     }
@@ -1140,26 +1198,27 @@ pub fn last_helper_capture_error() -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn with_capture_helper_client<T>(
-    f: impl FnOnce(&mut HelperClientConn) -> Result<T, String>,
+    f: impl FnMut(&mut HelperClientConn) -> Result<T, String>,
 ) -> Option<T> {
     let slot = HELPER_CAPTURE_CLIENT.get_or_init(HelperClientSlot::new);
-    with_helper_slot(slot, HELPER_CAPTURE_READ_TIMEOUT_MS, true, f)
+    with_helper_slot(slot, HELPER_CAPTURE_READ_TIMEOUT_MS, true, true, f)
 }
 
 #[cfg(target_os = "linux")]
 fn with_control_helper_client<T>(
-    f: impl FnOnce(&mut HelperClientConn) -> Result<T, String>,
+    allow_retry: bool,
+    f: impl FnMut(&mut HelperClientConn) -> Result<T, String>,
 ) -> Option<T> {
     let slot = HELPER_CONTROL_CLIENT.get_or_init(HelperClientSlot::new);
-    with_helper_slot(slot, HELPER_IPC_DEFAULT_TIMEOUT_MS, false, f)
+    with_helper_slot(slot, HELPER_IPC_DEFAULT_TIMEOUT_MS, false, allow_retry, f)
 }
 
 #[cfg(target_os = "linux")]
 fn with_privacy_helper_client<T>(
-    f: impl FnOnce(&mut HelperClientConn) -> Result<T, String>,
+    f: impl FnMut(&mut HelperClientConn) -> Result<T, String>,
 ) -> Option<T> {
     let slot = HELPER_PRIVACY_CLIENT.get_or_init(HelperClientSlot::new);
-    with_helper_slot(slot, HELPER_IPC_DEFAULT_TIMEOUT_MS, false, f)
+    with_helper_slot(slot, HELPER_IPC_DEFAULT_TIMEOUT_MS, false, true, f)
 }
 
 #[cfg(target_os = "linux")]
@@ -1178,7 +1237,7 @@ pub fn is_helper_connected_or_available() -> bool {
         set_helper_avail_cache(false);
         return false;
     }
-    let ok = with_control_helper_client(|conn| {
+    let ok = with_control_helper_client(true, |conn| {
         write_exact_frame(&mut conn.stream, OP_HEARTBEAT, b"{}")?;
         let (_, _) = read_exact_frame(&mut conn.stream)?;
         Ok(())
@@ -1190,7 +1249,7 @@ pub fn is_helper_connected_or_available() -> bool {
 
 #[cfg(target_os = "linux")]
 pub fn helper_yield_prelogin_host_detailed() -> (bool, bool) {
-    with_control_helper_client(|conn| {
+    with_control_helper_client(true, |conn| {
         // Server waits up to 1500ms for the pre-login host loop to finish yielding;
         // raise read_timeout strictly above that bound so we don't time out mid-handoff.
         let _ = conn
@@ -1223,7 +1282,7 @@ pub fn helper_list_drm_monitors() -> Option<ListDrmMonitorsResp> {
     }
     // Small JSON probe (no memfd); route over control slot (1500ms timeout) so
     // permission_status()/list_monitors()/wake_capture() never stall behind frame capture I/O.
-    with_control_helper_client(|conn| {
+    with_control_helper_client(true, |conn| {
         write_exact_frame(&mut conn.stream, OP_LIST_DRM_MONITORS, b"{}")?;
         let (_, payload) = read_exact_frame(&mut conn.stream)?;
         serde_json::from_slice::<ListDrmMonitorsResp>(&payload).map_err(|e| e.to_string())
@@ -1307,7 +1366,7 @@ pub fn helper_inject_uinput(
     packet: &kuku_proto::KrpInputPacket,
     wheel_clicks: (i32, i32),
 ) -> bool {
-    with_control_helper_client(|conn| {
+    with_control_helper_client(false, |conn| {
         let req = InjectUinputReq {
             monitor: monitor.clone(),
             packet_bytes: packet.encode(),
@@ -1324,7 +1383,7 @@ pub fn helper_inject_uinput(
 
 #[cfg(target_os = "linux")]
 pub fn helper_send_key_combo(combo: &str) -> Result<String, String> {
-    with_control_helper_client(|conn| {
+    with_control_helper_client(false, |conn| {
         let req = SendKeyComboReq {
             combo: combo.to_owned(),
         };
@@ -1345,7 +1404,7 @@ pub fn helper_send_key_combo(combo: &str) -> Result<String, String> {
 
 #[cfg(target_os = "linux")]
 pub fn helper_clear_system_cloud_session() -> bool {
-    with_control_helper_client(|conn| {
+    with_control_helper_client(true, |conn| {
         write_exact_frame(&mut conn.stream, OP_CLEAR_SYSTEM_CLOUD_SESSION, b"{}")?;
         let (_, resp_bytes) = read_exact_frame(&mut conn.stream)?;
         let resp: BoolResp = serde_json::from_slice(&resp_bytes).map_err(|e| e.to_string())?;
@@ -1356,7 +1415,7 @@ pub fn helper_clear_system_cloud_session() -> bool {
 
 #[cfg(target_os = "linux")]
 pub fn helper_release_all(held_buttons: u8) -> bool {
-    with_control_helper_client(|conn| {
+    with_control_helper_client(true, |conn| {
         let req = ReleaseAllReq { held_buttons };
         let bytes = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
         write_exact_frame(&mut conn.stream, OP_RELEASE_ALL, &bytes)?;
@@ -1391,7 +1450,7 @@ pub fn helper_read_prelogin_diag_tail() -> Option<String> {
     if crate::linux_service::is_linux_prelogin_service_mode() {
         return None;
     }
-    with_control_helper_client(|conn| {
+    with_control_helper_client(true, |conn| {
         write_exact_frame(&mut conn.stream, OP_READ_PRELOGIN_DIAG_TAIL, b"{}")?;
         let (_, resp_bytes) = read_exact_frame(&mut conn.stream)?;
         let resp = serde_json::from_slice::<BoolResp>(&resp_bytes).map_err(|e| e.to_string())?;
@@ -1440,5 +1499,39 @@ mod tests {
             assert!(HELPER_CAPTURE_READ_TIMEOUT_MS > 4_000);
         }
         assert_eq!(HELPER_IPC_DEFAULT_TIMEOUT_MS, 1_500);
+    }
+
+    #[test]
+    fn helper_disconnect_error_matches_expected_messages() {
+        assert!(is_helper_disconnect_error(
+            "helper IPC write failed: Broken pipe (os error 32)"
+        ));
+        assert!(is_helper_disconnect_error(
+            "helper IPC read header failed: Connection reset by peer"
+        ));
+        assert!(is_helper_disconnect_error("unexpected EOF during read"));
+        assert!(is_helper_disconnect_error("Transport endpoint is not connected"));
+        assert!(is_helper_disconnect_error(
+            "helper IPC read payload failed: failed to fill whole buffer"
+        ));
+        assert!(is_helper_disconnect_error("helper IPC recvmsg closed"));
+        assert!(!is_helper_disconnect_error(
+            "helper IPC frame exceeds 4 MiB limit"
+        ));
+        assert!(!is_helper_disconnect_error("helper memfd size invalid"));
+        assert!(!is_helper_disconnect_error("Resource temporarily unavailable"));
+    }
+
+    #[test]
+    fn helper_retry_gate_requires_allow_retry_reused_and_disconnect() {
+        let broken_pipe = "helper IPC write failed: Broken pipe (os error 32)";
+        assert!(should_retry_helper_call(true, true, broken_pipe));
+        assert!(!should_retry_helper_call(false, true, broken_pipe));
+        assert!(!should_retry_helper_call(true, false, broken_pipe));
+        assert!(!should_retry_helper_call(
+            true,
+            true,
+            "helper IPC frame exceeds 4 MiB limit"
+        ));
     }
 }

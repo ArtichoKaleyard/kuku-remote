@@ -44,6 +44,7 @@ import android.view.WindowManager
 import androidx.core.content.ContextCompat
 import com.kukuvm.remote.LanMulticastLockManager
 import java.nio.ByteBuffer
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -844,7 +845,8 @@ class KukuMediaProjectionService : Service() {
             lastRequestedWidth = reqW
             lastRequestedHeight = reqH
             lastRequestedDpi = reqDpi
-            captureHandler?.postDelayed({ requestSyncFrameInternal() }, 60L)
+            val syncDelayMs = if (lastVclEmittedAtMs.get() > 0L) 60L else 300L
+            captureHandler?.postDelayed({ requestSyncFrameInternal() }, syncDelayMs)
         }
     }
 
@@ -960,12 +962,37 @@ class KukuMediaProjectionService : Service() {
         return if (maxBaseLevel > 0) rawLevel.coerceAtMost(maxBaseLevel) else rawLevel
     }
 
+    private fun selectHevcProfileAndLevel(
+        codec: MediaCodec,
+        mime: String,
+        width: Int,
+        height: Int,
+    ): Pair<Int, Int> {
+        val pixels = width.toLong() * height.toLong()
+        val desiredLevel = when {
+            pixels > 2_228_224L -> MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel5
+            pixels > 552_960L -> MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel4
+            else -> MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel31
+        }
+        val maxMainLevel = runCatching {
+            codec.codecInfo
+                .getCapabilitiesForType(mime)
+                ?.profileLevels
+                ?.asSequence()
+                ?.filter { it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain }
+                ?.maxOfOrNull { it.level }
+        }.getOrNull() ?: 0
+        val chosenLevel = if (maxMainLevel > 0) desiredLevel.coerceAtMost(maxMainLevel) else desiredLevel
+        return MediaCodecInfo.CodecProfileLevel.HEVCProfileMain to chosenLevel
+    }
+
     private fun applyLowLatencyVideoFlags(
         fmt: MediaFormat,
         bps: Int,
         maxFps: Int,
         includeSyncHeaderPrepend: Boolean,
         includeZeroLatencyKey: Boolean = true,
+        skipMtkHevcLowLatency: Boolean = false,
     ) {
         fmt.setInteger(
             MediaFormat.KEY_COLOR_FORMAT,
@@ -983,7 +1010,7 @@ class KukuMediaProjectionService : Service() {
         runCatching {
             fmt.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
         }
-        if (includeZeroLatencyKey) {
+        if (includeZeroLatencyKey && !skipMtkHevcLowLatency) {
             runCatching { fmt.setInteger(MediaFormat.KEY_LATENCY, 0) }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -992,19 +1019,24 @@ class KukuMediaProjectionService : Service() {
                 fmt.setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
             }
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !skipMtkHevcLowLatency) {
             fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
         }
         // Vendor hardware low-latency keys (silently ignored on unsupported SoCs)
         fmt.setInteger("vendor.qti-ext-enc-low-latency.enable", 1)
         fmt.setInteger("vendor.rtc-ext-enc-low-latency.enable", 1)
-        fmt.setInteger("vendor.mtk-ext-venc-low-latency.enable", 1)
+        if (!skipMtkHevcLowLatency) {
+            fmt.setInteger("vendor.mtk-ext-venc-low-latency.enable", 1)
+        }
         fmt.setInteger("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req", 1)
     }
 
     private fun tryStartCodecByMime(mime: String, width: Int, height: Int, isHevc: Boolean): Surface? {
         val codec = runCatching { MediaCodec.createEncoderByType(mime) }.getOrNull() ?: return null
         return try {
+            val codecName = runCatching { codec.name }.getOrNull().orEmpty()
+            val lowerCodecName = codecName.lowercase(Locale.ROOT)
+            val isMtkHevc = isHevc && (lowerCodecName.startsWith("c2.mtk.") || lowerCodecName.startsWith("omx.mtk."))
             val desiredFps = targetFps.get().coerceIn(15, 120)
             val maxFps = clampEncoderFpsForCodec(codec, mime, width, height, desiredFps)
             val bps = targetBitrateBps.get().coerceIn(400_000, 50_000_000)
@@ -1014,6 +1046,13 @@ class KukuMediaProjectionService : Service() {
             } else {
                 null
             }
+            val hevcProfileAndLevel = if (isHevc) {
+                selectHevcProfileAndLevel(codec, mime, width, height)
+            } else {
+                null
+            }
+            var configuredKeyLevel = 0
+            var configTier = "primary"
             val primaryFmt = MediaFormat.createVideoFormat(mime, width, height).apply {
                 applyLowLatencyVideoFlags(
                     this,
@@ -1021,10 +1060,18 @@ class KukuMediaProjectionService : Service() {
                     maxFps,
                     includeSyncHeaderPrepend = true,
                     includeZeroLatencyKey = true,
+                    skipMtkHevcLowLatency = isMtkHevc,
                 )
                 if (avcProfileAndLevel != null) {
                     setInteger(MediaFormat.KEY_PROFILE, avcProfileAndLevel.first)
                     setInteger(MediaFormat.KEY_LEVEL, avcProfileAndLevel.second)
+                    configuredKeyLevel = avcProfileAndLevel.second
+                } else if (hevcProfileAndLevel != null) {
+                    runCatching {
+                        setInteger(MediaFormat.KEY_PROFILE, hevcProfileAndLevel.first)
+                        setInteger(MediaFormat.KEY_LEVEL, hevcProfileAndLevel.second)
+                        configuredKeyLevel = hevcProfileAndLevel.second
+                    }
                 }
             }
             try {
@@ -1036,6 +1083,7 @@ class KukuMediaProjectionService : Service() {
                     avcProfileAndLevel.first != MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline
                 ) {
                     runCatching { codec.reset() }
+                    val baseLevel = selectBaselineLevelForCodec(codec, mime, width, height, maxFps)
                     configured = runCatching {
                         val baselineFmt = MediaFormat.createVideoFormat(mime, width, height).apply {
                             applyLowLatencyVideoFlags(
@@ -1044,6 +1092,7 @@ class KukuMediaProjectionService : Service() {
                                 maxFps,
                                 includeSyncHeaderPrepend = true,
                                 includeZeroLatencyKey = true,
+                                skipMtkHevcLowLatency = false,
                             )
                             setInteger(
                                 MediaFormat.KEY_PROFILE,
@@ -1051,13 +1100,18 @@ class KukuMediaProjectionService : Service() {
                             )
                             setInteger(
                                 MediaFormat.KEY_LEVEL,
-                                selectBaselineLevelForCodec(codec, mime, width, height, maxFps),
+                                baseLevel,
                             )
                         }
                         codec.configure(baselineFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                     }.isSuccess
+                    if (configured) {
+                        configuredKeyLevel = baseLevel
+                        configTier = "baseline"
+                    }
                 }
                 if (!configured) {
+                    configuredKeyLevel = 0
                     runCatching { codec.reset() }
                     try {
                         val noProfileFmt = MediaFormat.createVideoFormat(mime, width, height).apply {
@@ -1067,9 +1121,11 @@ class KukuMediaProjectionService : Service() {
                                 maxFps,
                                 includeSyncHeaderPrepend = true,
                                 includeZeroLatencyKey = false,
+                                skipMtkHevcLowLatency = isMtkHevc,
                             )
                         }
                         codec.configure(noProfileFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        configTier = "no_profile"
                     } catch (_: Throwable) {
                         runCatching { codec.reset() }
                         try {
@@ -1080,9 +1136,11 @@ class KukuMediaProjectionService : Service() {
                                     maxFps,
                                     includeSyncHeaderPrepend = false,
                                     includeZeroLatencyKey = false,
+                                    skipMtkHevcLowLatency = isMtkHevc,
                                 )
                             }
                             codec.configure(compatFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                            configTier = "compat"
                         } catch (_: Throwable) {
                             runCatching { codec.reset() }
                             val bareMinimalFmt = MediaFormat.createVideoFormat(mime, width, height).apply {
@@ -1096,6 +1154,7 @@ class KukuMediaProjectionService : Service() {
                                 setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
                             }
                             codec.configure(bareMinimalFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                            configTier = "minimal"
                         }
                     }
                 }
@@ -1109,6 +1168,10 @@ class KukuMediaProjectionService : Service() {
                 throw t
             }
 
+            Log.i(
+                TAG,
+                "MediaCodec started: codecName=$codecName mime=$mime ${width}x${height} fps=$maxFps bps=$bps keyLevel=$configuredKeyLevel tier=$configTier isMtkHevc=$isMtkHevc",
+            )
             cachedSpsPps = null
             lastVclEmittedAtMs.set(0L)
             val gen = encoderGeneration.incrementAndGet()
@@ -1119,7 +1182,17 @@ class KukuMediaProjectionService : Service() {
             runningEncoder.set(true)
 
             val drain = Thread({
-                drainMediaCodecLoop(codec, gen, sessionRunning, width, height, isHevc)
+                drainMediaCodecLoop(
+                    codec,
+                    gen,
+                    sessionRunning,
+                    width,
+                    height,
+                    isHevc,
+                    codecName,
+                    mime,
+                    configuredKeyLevel,
+                )
             }, "kuku-mediacodec-drain")
             drain.isDaemon = true
             drain.start()
@@ -1167,6 +1240,9 @@ class KukuMediaProjectionService : Service() {
         width: Int,
         height: Int,
         isHevc: Boolean,
+        codecName: String,
+        mime: String,
+        keyLevel: Int,
     ) {
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
         val info = MediaCodec.BufferInfo()
@@ -1220,7 +1296,8 @@ class KukuMediaProjectionService : Service() {
                         if (isConfig) {
                             cachedSpsPps = chunk
                         } else {
-                            val isKey = ((info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) || !emittedAnyVcl
+                            val isFirstFrame = !emittedAnyVcl
+                            val isKey = ((info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) || isFirstFrame
                             emittedAnyVcl = true
                             lastVclEmittedAtMs.set(SystemClock.uptimeMillis())
                             val payload = if (isKey) {
@@ -1241,6 +1318,12 @@ class KukuMediaProjectionService : Service() {
                                 }
                             } else {
                                 chunk
+                            }
+                            if (isFirstFrame) {
+                                Log.i(
+                                    TAG,
+                                    "First encoded frame: codecName=$codecName mime=$mime ${width}x${height} keyLevel=$keyLevel firstFrameBytes=${payload.size}",
+                                )
                             }
                             dispatchEncodedAccessUnit(width, height, isKey, isHevc, payload)
                         }
@@ -1333,6 +1416,7 @@ class KukuMediaProjectionService : Service() {
     }
 
     private fun containsParameterSets(annexB: ByteArray, isHevc: Boolean): Boolean {
+        var hasVps = !isHevc
         var hasSps = false
         var hasPps = false
         var cursor = 0
@@ -1343,6 +1427,7 @@ class KukuMediaProjectionService : Service() {
             if (hdrIdx >= annexB.size) break
             if (isHevc) {
                 val nalType = (annexB[hdrIdx].toInt() ushr 1) and 0x3f
+                if (nalType == 32) hasVps = true
                 if (nalType == 33) hasSps = true
                 if (nalType == 34) hasPps = true
                 if (nalType in 0..31) break
@@ -1352,11 +1437,11 @@ class KukuMediaProjectionService : Service() {
                 if (nalType == 8) hasPps = true
                 if (nalType == 1 || nalType == 5) break
             }
-            if (hasSps && hasPps) return true
+            if (hasVps && hasSps && hasPps) return true
             cursor = hdrIdx + 1
             scannedNals++
         }
-        return hasSps && hasPps
+        return hasVps && hasSps && hasPps
     }
 
     private fun extractLeadingParameterSets(annexB: ByteArray, isHevc: Boolean): ByteArray? {

@@ -21,6 +21,8 @@ import {
   HardwareH264StreamDecoder,
   LIVE_H264_FLAG_HYBRID_MASK,
   LIVE_H264_PACKET_MAGIC,
+  buildHvcCDecoderConfig,
+  minHevcLevelIdcForResolution,
   parseAv1SequenceHeaderCodec,
   pickAv1CodecForSize,
   pickVp9CodecForSize,
@@ -191,6 +193,7 @@ function buildTestHevcSps(opts: {
   transfer?: number;
   matrix?: number;
   includeShortTermRps?: boolean;
+  levelIdc?: number;
 }): Uint8Array {
   const w = new BitWriter();
   w.writeBits(0, 4); // sps_video_parameter_set_id
@@ -205,7 +208,7 @@ function buildTestHevcSps(opts: {
   w.writeBits(0, 16); // constraint[1..2]
   w.writeBits(0, 16); // constraint[3..4]
   w.writeBits(0, 8); // constraint[5]
-  w.writeBits(120, 8); // general_level_idc = 120 (L4.0)
+  w.writeBits(opts.levelIdc ?? 120, 8); // general_level_idc (default L4.0)
   w.writeUe(0); // sps_seq_parameter_set_id
   w.writeUe(1); // chroma_format_idc = 4:2:0
   w.writeUe(1920); // pic_width_in_luma_samples
@@ -1216,5 +1219,35 @@ void describe("rewriteH264SpsForZeroLatency Annex E.1.1 color matrix", () => {
     assert.equal(internals.hardwareAcceleration, "prefer-hardware");
     assert.equal(internals.initialHardwareAcceleration, "prefer-hardware");
     dec.dispose();
+  });
+
+  it("raises undersized HEVC general_level_idc to resolution floor in both codec and hvcC[12]", () => {
+    assert.equal(minHevcLevelIdcForResolution(640, 360), 90);
+    assert.equal(minHevcLevelIdcForResolution(1280, 720), 93);
+    assert.equal(minHevcLevelIdcForResolution(720, 1600), 120);
+    assert.equal(minHevcLevelIdcForResolution(1080, 2400), 150);
+    assert.equal(minHevcLevelIdcForResolution(3840, 2160), 150);
+    assert.equal(minHevcLevelIdcForResolution(4096, 2304), 153);
+
+    const vps = new Uint8Array([0x40, 0x01, 0x0c, 0x01, 0xff]);
+    const pps = new Uint8Array([0x44, 0x01, 0xc1, 0x72]);
+
+    // MediaTek L93 @ 1080x2400 -> L150
+    const sps93 = buildTestHevcSps({ vuiPresent: 0, levelIdc: 93 });
+    const raised1080 = buildHvcCDecoderConfig(vps, sps93, pps, undefined, 1080, 2400);
+    assert.equal(raised1080.codec, "hvc1.1.6.L150.B0");
+    assert.equal(raised1080.hvcC[12], 150);
+
+    // MediaTek L90 @ 720x1600 -> L120
+    const sps90 = buildTestHevcSps({ vuiPresent: 0, levelIdc: 90 });
+    const raised720 = buildHvcCDecoderConfig(vps, sps90, pps, undefined, 720, 1600);
+    assert.equal(raised720.codec, "hvc1.1.6.L120.B0");
+    assert.equal(raised720.hvcC[12], 120);
+
+    // Valid higher level L153 @ 1080x2400 stays untouched
+    const sps153 = buildTestHevcSps({ vuiPresent: 0, levelIdc: 153 });
+    const untouched = buildHvcCDecoderConfig(vps, sps153, pps, undefined, 1080, 2400);
+    assert.equal(untouched.codec, "hvc1.1.6.L153.B0");
+    assert.equal(untouched.hvcC[12], 153);
   });
 });

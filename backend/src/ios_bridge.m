@@ -1299,6 +1299,7 @@ static void kuku_ios_set_device_orientation_monitoring_on_main(BOOL active);
 static void kuku_ios_on_device_orientation_did_change_on_main(void);
 static void kuku_ios_reapply_display_state_on_main(void);
 static BOOL kuku_ios_suppress_wk_input_accessory_on_main(void);
+static BOOL kuku_ios_configure_webview_full_bleed_on_main(void);
 
 static int gPipDesiredEligible = 0;
 static AVAudioPlayer *sSilentKeepalivePlayer = nil;
@@ -1782,6 +1783,31 @@ static void kuku_ios_register_lifecycle_observers_on_main(void) {
                             dispatch_get_main_queue(),
                             ^{
                                 (void)kuku_ios_suppress_wk_input_accessory_on_main();
+                            }
+                        );
+                    }
+                }
+            );
+        }
+        if (!kuku_ios_configure_webview_full_bleed_on_main()) {
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, 150 * (int64_t)NSEC_PER_MSEC),
+                dispatch_get_main_queue(),
+                ^{
+                    if (!kuku_ios_configure_webview_full_bleed_on_main()) {
+                        dispatch_after(
+                            dispatch_time(DISPATCH_TIME_NOW, 600 * (int64_t)NSEC_PER_MSEC),
+                            dispatch_get_main_queue(),
+                            ^{
+                                if (!kuku_ios_configure_webview_full_bleed_on_main()) {
+                                    dispatch_after(
+                                        dispatch_time(DISPATCH_TIME_NOW, 1500 * (int64_t)NSEC_PER_MSEC),
+                                        dispatch_get_main_queue(),
+                                        ^{
+                                            (void)kuku_ios_configure_webview_full_bleed_on_main();
+                                        }
+                                    );
+                                }
                             }
                         );
                     }
@@ -3400,6 +3426,7 @@ static void kuku_ios_on_device_orientation_did_change_on_main(void) {
         dispatch_time(DISPATCH_TIME_NOW, 160 * (int64_t)NSEC_PER_MSEC),
         dispatch_get_main_queue(),
         ^{
+            (void)kuku_ios_configure_webview_full_bleed_on_main();
             kuku_ios_eval_js_on_main(@"window.dispatchEvent(new Event('orientationchange'));");
         }
     );
@@ -3407,6 +3434,7 @@ static void kuku_ios_on_device_orientation_did_change_on_main(void) {
 
 static void kuku_ios_apply_orientation_on_main(NSInteger prevMode) {
     (void)kuku_ios_suppress_wk_input_accessory_on_main();
+    (void)kuku_ios_configure_webview_full_bleed_on_main();
     UIWindow *win = kuku_ios_find_key_window_on_main();
     UIViewController *rootVC = win.rootViewController;
     if (!rootVC) {
@@ -3625,8 +3653,52 @@ static void kuku_ios_apply_immersive_on_main(void) {
     [rootVC setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
 }
 
+static BOOL kuku_ios_configure_webview_full_bleed_on_main(void) {
+    UIView *webView = kuku_ios_find_active_wkwebview_on_main();
+    if (!webView) {
+        return NO;
+    }
+    SEL svSel = NSSelectorFromString(@"scrollView");
+    if ([webView respondsToSelector:svSel]) {
+        IMP imp = [webView methodForSelector:svSel];
+        if (imp) {
+            typedef UIScrollView *(*kuku_wk_scrollview_imp_t)(id, SEL);
+            UIScrollView *scrollView = ((kuku_wk_scrollview_imp_t)(void *)imp)(webView, svSel);
+            if (scrollView && [scrollView isKindOfClass:[UIScrollView class]]) {
+                if (@available(iOS 11.0, *)) {
+                    scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+                }
+                scrollView.contentInset = UIEdgeInsetsZero;
+                scrollView.scrollIndicatorInsets = UIEdgeInsetsZero;
+                if (@available(iOS 13.0, *)) {
+                    scrollView.automaticallyAdjustsScrollIndicatorInsets = NO;
+                }
+            }
+        }
+    }
+    BOOL hasAutoLayoutConstraint = NO;
+    UIView *superview = webView.superview;
+    if (superview) {
+        for (NSLayoutConstraint *c in superview.constraints) {
+            if (c.firstItem == webView || c.secondItem == webView) {
+                hasAutoLayoutConstraint = YES;
+                break;
+            }
+        }
+        if (!hasAutoLayoutConstraint) {
+            webView.translatesAutoresizingMaskIntoConstraints = YES;
+            webView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            if (!CGRectEqualToRect(webView.frame, superview.bounds)) {
+                webView.frame = superview.bounds;
+            }
+        }
+    }
+    return YES;
+}
+
 static void kuku_ios_reapply_display_state_on_main(void) {
     (void)kuku_ios_suppress_wk_input_accessory_on_main();
+    (void)kuku_ios_configure_webview_full_bleed_on_main();
     if (s_kuku_orientation_mode != 0) {
         kuku_ios_apply_orientation_on_main(s_kuku_orientation_mode);
     }

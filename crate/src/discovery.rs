@@ -581,7 +581,10 @@ pub fn bind_physical_lan_udp_for_iface(iface: &PhysicalLanIfaceV4) -> Option<Udp
     let _ = sock.set_nonblocking(true);
     let sock_ref = socket2::SockRef::from(&sock);
     disable_windows_udp_connreset_raw(&sock_ref);
-    bind_ipv4_socket_to_interface(&sock_ref, iface.if_idx);
+    let allow_if_pin = !cfg!(target_os = "android") || !is_any_tun_adapter_active();
+    if allow_if_pin {
+        bind_ipv4_socket_to_interface(&sock_ref, iface.if_idx);
+    }
     let bind_sa = SocketAddr::from((iface.ip, 0));
     sock.bind(&bind_sa.into()).ok()?;
     let std_sock: std::net::UdpSocket = sock.into();
@@ -1897,6 +1900,7 @@ struct WinIpv4AdapterEntry {
     ipv4_metric: u32,
     is_virtual: bool,
     is_tun_proxy: bool,
+    is_overlay_p2p: bool,
 }
 
 #[cfg(target_os = "windows")]
@@ -2046,6 +2050,12 @@ fn collect_windows_adapters_full() -> (
                                     adapter_has_fake_tun_ip = true;
                                 }
                                 let mask = prefix_len_to_ipv4_mask(u.OnLinkPrefixLength);
+                                let is_overlay_p2p =
+                                    is_explicit_sdwan_adapter_name(&desc, &friendly)
+                                        || !is_hw_type
+                                        || ["wintun", "tap", "tun"]
+                                            .iter()
+                                            .any(|k| desc.contains(k) || friendly.contains(k));
                                 v4_out.push(WinIpv4AdapterEntry {
                                     if_index,
                                     ip,
@@ -2057,6 +2067,7 @@ fn collect_windows_adapters_full() -> (
                                         || clash_sing_tun
                                         || is_cgnat_or_sdwan_ipv4(ip),
                                     is_tun_proxy: is_tun_proxy || fake_tun || clash_sing_tun,
+                                    is_overlay_p2p,
                                 });
                             }
                         } else if fam == AF_INET6
@@ -2829,8 +2840,15 @@ pub fn find_local_virtual_nic_bind_v4(
             if ad.is_virtual && !ad.is_tun_proxy && is_usable_lan_ipv4(ad.ip) {
                 let local_u32 = u32::from_be_bytes(ad.ip.octets());
                 let raw_mask = u32::from_be_bytes(ad.mask.octets());
-                let mask_u32 = if raw_mask == 0xFFFF_FFFF && is_cgnat_or_sdwan_ipv4(ad.ip) {
-                    0xFFC0_0000
+                let mask_u32 = if raw_mask == 0xFFFF_FFFF
+                    && (is_cgnat_or_sdwan_ipv4(ad.ip)
+                        || (ad.is_overlay_p2p && ad.ip.is_private()))
+                {
+                    if is_cgnat_or_sdwan_ipv4(ad.ip) {
+                        0xFFC0_0000
+                    } else {
+                        0xFFFF_FF00
+                    }
                 } else {
                     raw_mask
                 };
@@ -4637,7 +4655,8 @@ fn send_wol_packets_on_bound_socket(
     let _ = sock.set_broadcast(true);
     let sock_ref = socket2::SockRef::from(&sock);
     disable_windows_udp_connreset_raw(&sock_ref);
-    if if_idx.is_some() {
+    let allow_if_pin = !cfg!(target_os = "android") || !is_any_tun_adapter_active();
+    if allow_if_pin && if_idx.is_some() {
         bind_ipv4_socket_to_interface(&sock_ref, if_idx);
     }
     sock.bind(&SocketAddr::from((bind_ip, 0)).into()).ok()?;

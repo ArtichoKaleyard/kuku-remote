@@ -17,7 +17,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Separator } from "@/components/ui/separator";
-import { Lock, Plus, Search, ShieldAlert, Trash2, X } from "lucide-react";
+import { Lock, MonitorUp, Plus, Search, ShieldAlert, Trash2, X } from "lucide-react";
 import {
   dedupeBookmarks,
   extractBookmarkPeerCode,
@@ -63,7 +63,7 @@ import {
   resolveHostTransportSummary,
   resolveIncomingControllerTransport,
 } from "../utils/lanTransport";
-import { isDesktopTargetSecondDisplayEligible, isMeshNodeSecondDisplayEligible } from "./WirelessSecondDisplayModal";
+import { isDesktopTargetSecondDisplayEligible, isMeshNodeSecondDisplayEligible } from "../utils/secondDisplayEligibility";
 import {
   BentoDeviceHomeView,
   WorkbenchDeviceManagerView,
@@ -1608,7 +1608,15 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
           showAdd={!agentOnlyModeEnabled && activeSection === "devices" && paneMode === "device"}
           showRefresh={!agentOnlyModeEnabled && activeSection === "devices" && (paneMode === "device" || paneMode === "manager")} />
         <div className="kr-pro-split-body">
-          {(activeSection === "settings" || activeSection === "plugins" || (!agentOnlyModeEnabled && activeSection === "wall")) && transferSubView ? transferSubView :
+          {(activeSection === "settings" ||
+            activeSection === "plugins" ||
+            (!agentOnlyModeEnabled &&
+              (activeSection === "wall" ||
+                activeSection === "transfer" ||
+                activeSection === "apps"))) &&
+          transferSubView ? (
+            transferSubView
+          ) :
         <main className="kr-pro-content kr-scroll">
           {(() => {
             const macScreenGranted = Boolean(
@@ -1935,6 +1943,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               }
               onOpenPortMapping={onOpenPortMapping}
               portMappingActiveCountByDevice={portMappingActiveCountByDevice}
+              onOpenFolderMapping={onOpenFolderMapping}
+              folderMappingRuleCountByDevice={folderMappingRuleCountByDevice}
               canDeleteDevice={(item) => Boolean(resolveRemovableDevice(item))}
               onRequestDeleteDevice={(item) => {
                 const target = resolveRemovableDevice(item);
@@ -1988,6 +1998,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               onOpenPortMapping={onOpenPortMapping}
               portMappingTotalActiveCount={portMappingTotalActiveCount}
               portMappingActiveCountByDevice={portMappingActiveCountByDevice}
+              onOpenFolderMapping={onOpenFolderMapping}
+              folderMappingRuleCountByDevice={folderMappingRuleCountByDevice}
             />
           ) : paneMode === "assist" ? (
             <ConnectionPanel model={props} peers={unconnectedDiscovered} form={connectForm}
@@ -2351,6 +2363,26 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
 
                     {/* Horizontal Tool Bar (`NowDeviceToolBarView`) */}
                     <div className="kr-pro-device-toolbar">
+                      {isDesktop &&
+                        (selectedItem.kind === "connected"
+                          ? isDesktopTargetSecondDisplayEligible(selectedItem.target)
+                          : isMeshNodeSecondDisplayEligible(selectedItem.node)) &&
+                        onOpenWirelessSecondDisplay && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="kr-pro-tool-btn"
+                            disabled={
+                              !selectedItem.online ||
+                              (selectedItem.kind === "cloud" && selectedItem.hostDisabled)
+                            }
+                            onClick={() => onOpenWirelessSecondDisplay(selectedItem.deviceId)}
+                          >
+                            <MonitorUp className="size-3.5" />
+                            <span>{t("secondDisplay.shortBtn")}</span>
+                          </Button>
+                        )}
                       <PluginActionSlot
                         slot="device.toolbar"
                         variant="pro-toolbar"

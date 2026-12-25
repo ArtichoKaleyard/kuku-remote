@@ -13,7 +13,8 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REMOTE_ROOT = path.resolve(SCRIPT_DIR, "..");
 const SIBLING_PLUGINS_DIR = path.resolve(REMOTE_ROOT, "..", "kuku-plugins");
 const CACHE_REPO_DIR = path.join(REMOTE_ROOT, ".kuku-plugins-cache", "repo");
-const OUT_PUBLIC_DIR = path.join(REMOTE_ROOT, "public", "bundled-plugins");
+const OUT_STAGED_DIR = path.join(REMOTE_ROOT, ".kuku-plugins-cache", "staged");
+const LEGACY_PUBLIC_DIR = path.join(REMOTE_ROOT, "public", "bundled-plugins");
 const OUT_META_FILE = path.join(REMOTE_ROOT, "src", "plugins", ".generated-bundled-plugins.json");
 
 function parseArgs(argv) {
@@ -107,7 +108,8 @@ function resolvePluginsSource(opts) {
 
 function main() {
   const opts = parseArgs(process.argv.slice(2));
-  fs.rmSync(OUT_PUBLIC_DIR, { recursive: true, force: true });
+  fs.rmSync(OUT_STAGED_DIR, { recursive: true, force: true });
+  fs.rmSync(LEGACY_PUBLIC_DIR, { recursive: true, force: true });
 
   if (opts.profile === "minimal") {
     const meta = {
@@ -159,13 +161,17 @@ function main() {
     const pluginDir = path.join(resolved.root, "plugins", id);
     const manifestFile = path.join(pluginDir, "manifest.json");
     if (!fs.existsSync(manifestFile)) continue;
-    const dstDir = path.join(OUT_PUBLIC_DIR, id);
+    const dstDir = path.join(OUT_STAGED_DIR, id);
     fs.mkdirSync(dstDir, { recursive: true });
     fs.copyFileSync(manifestFile, path.join(dstDir, "manifest.json"));
     const uiDir = path.join(pluginDir, "ui");
     if (fs.existsSync(uiDir) && fs.statSync(uiDir).isDirectory()) {
       copyDirRecursive(uiDir, path.join(dstDir, "ui"));
       uiPluginIds.push(id);
+    }
+    const localesDir = path.join(pluginDir, "locales");
+    if (fs.existsSync(localesDir) && fs.statSync(localesDir).isDirectory()) {
+      copyDirRecursive(localesDir, path.join(dstDir, "locales"));
     }
   }
 

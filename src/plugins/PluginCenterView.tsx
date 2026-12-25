@@ -25,8 +25,6 @@ import {
   Trash2,
 } from "lucide-react";
 import {
-  lazy,
-  Suspense,
   useEffect,
   useMemo,
   useRef,
@@ -53,6 +51,7 @@ import { resolvePluginLocalizedMultilineText, resolvePluginLocalizedText } from 
 import { openPluginFloatingPanel } from "./pluginRuntimeBus";
 import {
   detectLegacyPluginMigrations,
+  isRetiredOfficialPluginId,
   isStorePluginChannel,
   pluginRegistry,
   usePluginsSnapshot,
@@ -94,12 +93,6 @@ function compareSemver3(a: string | undefined, b: string | undefined): number {
 const PLUGIN_DEV_MODE_STORAGE_KEY = "kuku_plugins_dev_mode_v1";
 const DEV_MODE_TAP_TARGET = 7;
 const DEV_MODE_TAP_WINDOW_MS = 2500;
-
-const LazyOfficialPluginRichPanel = lazy(() =>
-  import("./OfficialPluginSettingsPanels").then((m) => ({
-    default: m.OfficialPluginRichPanel,
-  }))
-);
 
 export interface PluginCenterViewProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -201,6 +194,7 @@ export function PluginCenterView({
     return installed ? "installed" : "market";
   });
   const [marketFilter, setMarketFilter] = useState<"available" | "all">("available");
+  const [configResetSeq, setConfigResetSeq] = useState(0);
   const [configPluginId, setConfigPluginId] = useState<OfficialPluginId | null>(() => {
     if (!initialFocusPluginId) return null;
     const st = snapshot.plugins[initialFocusPluginId];
@@ -363,6 +357,17 @@ export function PluginCenterView({
   };
 
   useEffect(() => {
+    const handleCloseConfig = () => {
+      setConfigPluginId(null);
+      setSandboxPluginId(null);
+    };
+    window.addEventListener("kuku:close-plugin-config-dialog", handleCloseConfig);
+    return () => {
+      window.removeEventListener("kuku:close-plugin-config-dialog", handleCloseConfig);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!backHandlerRef) return;
     backHandlerRef.current = () => {
       if (sandboxPluginId) {
@@ -439,7 +444,7 @@ export function PluginCenterView({
   const customInstalledPlugins = useMemo(() => {
     if (isStore) return [];
     return Object.entries(snapshot.plugins).filter(
-      ([id, st]) => !isOfficialPluginId(id) && Boolean(st?.installed)
+      ([id, st]) => !isOfficialPluginId(id) && !isRetiredOfficialPluginId(id) && Boolean(st?.installed)
     );
   }, [isStore, snapshot.plugins]);
 
@@ -479,6 +484,26 @@ export function PluginCenterView({
   const MAX_LOCAL_KPK_BYTES = 15 * 1024 * 1024;
   const effectiveCloudBase = (cloudApiBase ?? "").trim();
 
+  const handleOpenExternalLink = (rawUrl?: string | null) => {
+    const clean = (rawUrl ?? "").trim();
+    if (!clean.startsWith("https://") && !clean.startsWith("http://")) return;
+    void import("@/api/remote")
+      .then((m) => m.remoteApi.openExternalUrl(clean))
+      .catch(() => {
+        if (typeof window !== "undefined") {
+          window.open(clean, "_blank", "noopener,noreferrer");
+        }
+      });
+  };
+
+  const resolvePluginRepoUrl = (pluginId: string, rawUrl?: string | null): string | undefined => {
+    if (isOfficialPluginId(pluginId)) {
+      return `https://github.com/kukuvm/kuku-plugins/tree/main/plugins/${pluginId}`;
+    }
+    const clean = (rawUrl ?? "").trim();
+    return clean.startsWith("https://") ? clean : undefined;
+  };
+
   useEffect(() => {
     if (isStore || !effectiveCloudBase) return;
     let cancelled = false;
@@ -498,9 +523,12 @@ export function PluginCenterView({
           if (bundle.killSwitchPubkeyHex) {
             setCloudKillSwitchPubkeyHex(bundle.killSwitchPubkeyHex);
           }
-          if (bundle.items.length > 0) {
-            setCloudCatalogItems(bundle.items);
-            setCloudCatalogCount(bundle.items.length);
+          const activeItems = bundle.items.filter(
+            (it) => !isRetiredOfficialPluginId(String(it.pluginId ?? it.plugin_id ?? it.id ?? ""))
+          );
+          if (activeItems.length > 0 || bundle.items.length > 0) {
+            setCloudCatalogItems(activeItems);
+            setCloudCatalogCount(activeItems.length);
           }
         }
       } catch {
@@ -527,7 +555,7 @@ export function PluginCenterView({
     if (isStore) return map;
     for (const item of cloudCatalogItems) {
       const id = String(item.pluginId ?? item.plugin_id ?? "");
-      if (!id) continue;
+      if (!id || isRetiredOfficialPluginId(id)) continue;
       const latestVersion =
         typeof (item.latestVersion ?? item.latest_version) === "string" &&
         String(item.latestVersion ?? item.latest_version).trim()
@@ -715,8 +743,11 @@ export function PluginCenterView({
       if (bundle.killSwitchPubkeyHex) {
         setCloudKillSwitchPubkeyHex(bundle.killSwitchPubkeyHex);
       }
-      setCloudCatalogCount(bundle.items.length);
-      setCloudCatalogItems(bundle.items);
+      const activeItems = bundle.items.filter(
+        (it) => !isRetiredOfficialPluginId(String(it.pluginId ?? it.plugin_id ?? it.id ?? ""))
+      );
+      setCloudCatalogCount(activeItems.length);
+      setCloudCatalogItems(activeItems);
       let disabledCount = 0;
       const effectiveKillPk = (bundle.killSwitchPubkeyHex || cloudKillSwitchPubkeyHex || killSwitchPubkeyHex || "").trim();
       const crlJson = await remoteMod.fetchCloudPluginRevocations(effectiveCloudBase);
@@ -733,7 +764,7 @@ export function PluginCenterView({
       }
       onShowToast?.(
         t("plugins.marketSyncedToast", {
-          count: bundle.items.length,
+          count: activeItems.length,
           revoked: disabledCount,
         })
       );
@@ -877,7 +908,7 @@ export function PluginCenterView({
 
     for (const item of cloudCatalogItems) {
       const cid = String(item.pluginId ?? item.plugin_id ?? item.id ?? "").trim();
-      if (!cid || seen.has(cid)) continue;
+      if (!cid || seen.has(cid) || isRetiredOfficialPluginId(cid)) continue;
       seen.add(cid);
       const offDesc = isOfficialPluginId(cid) ? getOfficialPluginDescriptor(cid) : undefined;
       const rawI18n = (item.manifestI18nJson ?? item.manifest_i18n_json ?? {}) as Record<string, unknown>;
@@ -897,19 +928,24 @@ export function PluginCenterView({
         String(item.latestVersion ?? item.latest_version).trim()
           ? String(item.latestVersion ?? item.latest_version).trim()
           : undefined;
-      const version =
+      const candidateVersion =
         cloudLatestVersion ??
         (String(item.version ?? offDesc?.version ?? "1.0.0").trim() || "1.0.0");
+      const version =
+        offDesc && compareSemver3(offDesc.version, candidateVersion) > 0
+          ? offDesc.version
+          : candidateVersion;
       const publisher = String(item.publisher ?? "kuku-official").trim() || "kuku-official";
       const trustTier: "official" | "community" =
         offDesc || String(item.trustTier ?? item.trust_tier ?? "") === "official"
           ? "official"
           : "community";
-      const repoUrl =
-        typeof (item.repoUrl ?? item.repo_url) === "string" &&
-        String(item.repoUrl ?? item.repo_url).startsWith("https://")
+      const repoUrl = resolvePluginRepoUrl(
+        cid,
+        typeof (item.repoUrl ?? item.repo_url) === "string"
           ? String(item.repoUrl ?? item.repo_url)
-          : undefined;
+          : undefined
+      );
       const curSt = snapshot.plugins[cid];
       const isBundled = pluginRegistry.isPluginBundled(cid);
       const isInstalled = isBundled || Boolean(curSt?.installed);
@@ -959,6 +995,7 @@ export function PluginCenterView({
         category: offDesc.category,
         publisher: "kuku-official",
         trustTier: "official",
+        repoUrl: resolvePluginRepoUrl(offDesc.id),
         installCount: 0,
         uniqueDownloaderCount: 0,
         ratingCount: 0,
@@ -1742,6 +1779,7 @@ export function PluginCenterView({
                 (plugin.id === "kuku.screen-wall" ||
                   plugin.id === "kuku.file-tools" ||
                   plugin.id === "kuku.folder-mapping" ||
+                  plugin.id === "kuku.port-mapping" ||
                   plugin.id === "kuku.app-launcher" ||
                   plugin.id === "kuku.terminal") &&
                 Boolean(onOpenPluginWorkspace);
@@ -1855,6 +1893,16 @@ export function PluginCenterView({
                             ? t("plugins.statusEnabled")
                             : t("plugins.statusDisabled")}
                       </span>
+                      {!isStore && (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenExternalLink(resolvePluginRepoUrl(plugin.id))}
+                          className="ml-2 inline-flex cursor-pointer items-center gap-1 border-0 bg-transparent p-0 text-xs text-primary hover:underline"
+                        >
+                          <ExternalLink className="size-3" />
+                          <span>{t("plugins.feedbackRepoLink")}</span>
+                        </button>
+                      )}
                     </div>
 
                     <div className="ku-plugins-card-actions">
@@ -1941,6 +1989,7 @@ export function PluginCenterView({
                                 name: t(plugin.titleKey),
                                 publisher: "kuku-official",
                                 version: st?.version ?? plugin.version,
+                                repoUrl: resolvePluginRepoUrl(plugin.id),
                               });
                               setFeedbackCategory("bug");
                               setFeedbackTitle("");
@@ -2084,15 +2133,14 @@ export function PluginCenterView({
                       />
                       <span>{isEnabled ? t("plugins.statusEnabled") : t("plugins.statusDisabled")}</span>
                       {cm?.repositoryUrl && (
-                        <a
-                          href={cm.repositoryUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="ml-2 inline-flex items-center gap-1 text-xs text-primary hover:underline"
+                        <button
+                          type="button"
+                          onClick={() => handleOpenExternalLink(cm.repositoryUrl)}
+                          className="ml-2 inline-flex cursor-pointer items-center gap-1 border-0 bg-transparent p-0 text-xs text-primary hover:underline"
                         >
                           <ExternalLink className="size-3" />
                           <span>{t("plugins.feedbackRepoLink")}</span>
-                        </a>
+                        </button>
                       )}
                     </div>
                     <div className="ku-plugins-card-actions">
@@ -2384,15 +2432,14 @@ export function PluginCenterView({
                   <div className="ku-plugins-card-foot">
                     <div className="ku-plugins-card-status">
                       {item.repoUrl && (
-                        <a
-                          href={item.repoUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
+                        <button
+                          type="button"
+                          onClick={() => handleOpenExternalLink(item.repoUrl)}
+                          className="inline-flex cursor-pointer items-center gap-1 border-0 bg-transparent p-0 text-xs text-primary hover:underline"
                         >
                           <ExternalLink className="size-3" />
                           <span>{t("plugins.feedbackRepoLink")}</span>
-                        </a>
+                        </button>
                       )}
                     </div>
                     <div className="ku-plugins-card-actions">
@@ -2619,7 +2666,7 @@ export function PluginCenterView({
           if (!open) setConfigPluginId(null);
         }}
       >
-        <DialogContent className="w-[min(calc(100dvw-24px),36rem)] max-h-[82dvh] max-w-xl overflow-y-auto">
+        <DialogContent className="w-[min(calc(100dvw-24px),36rem)] max-h-[82dvh] max-w-xl sm:max-w-xl overflow-y-auto">
           {configPlugin && (
             <>
               <DialogHeader>
@@ -2634,21 +2681,21 @@ export function PluginCenterView({
 
               <PluginSlotErrorBoundary pluginId={configPlugin.id}>
                 <div className="flex flex-col gap-4 py-1">
-                  <PluginSettingsSchemaForm plugin={configPlugin} t={t} />
+                  {!configPlugin.hasRichSettingsPanel && (
+                    <PluginSettingsSchemaForm plugin={configPlugin} t={t} />
+                  )}
                   {configPlugin.hasRichSettingsPanel && (
-                    <Suspense
-                      fallback={
-                        <div className="rounded-lg border border-border/60 p-3 text-xs text-muted-foreground">
-                          {t("plugins.loadingPanel")}
-                        </div>
-                      }
-                    >
-                      <LazyOfficialPluginRichPanel
-                        pluginId={configPlugin.id}
-                        t={t}
-                        context={richPanelContext}
-                      />
-                    </Suspense>
+                    <PluginIframeSandbox
+                      key={`${configPlugin.id}:${configResetSeq}`}
+                      pluginId={configPlugin.id}
+                      entryPath="ui/index.html?surface=settings"
+                      permissions={configPlugin.permissions}
+                      title={t(configPlugin.titleKey)}
+                      hostContext={sandboxHostContext}
+                      allowStaticBundledInStore={configPlugin.storeBundled}
+                      autoHeight={{ min: 64, max: 680 }}
+                      className="block h-[136px] w-full border-0 bg-transparent transition-[height] duration-150"
+                    />
                   )}
                 </div>
               </PluginSlotErrorBoundary>
@@ -2661,6 +2708,7 @@ export function PluginCenterView({
                   className="text-xs text-muted-foreground"
                   onClick={() => {
                     pluginRegistry.resetPluginConfig(configPlugin.id);
+                    setConfigResetSeq((n) => n + 1);
                     onShowToast?.(
                       t("plugins.configResetToast", { name: t(configPlugin.titleKey) })
                     );
@@ -2882,7 +2930,7 @@ export function PluginCenterView({
             if (!open) setFeedbackTarget(null);
           }}
         >
-          <DialogContent className="w-[min(calc(100dvw-24px),30rem)] max-h-[82dvh] max-w-lg overflow-y-auto">
+          <DialogContent className="w-[min(calc(100dvw-24px),30rem)] max-h-[82dvh] max-w-lg sm:max-w-lg overflow-y-auto">
             <DialogHeader>
               <DialogTitle>{t("plugins.feedbackTitle")}</DialogTitle>
               <DialogDescription>
@@ -2900,15 +2948,14 @@ export function PluginCenterView({
                         })}
                   </span>
                   {feedbackTarget.repoUrl && (
-                    <a
-                      href={feedbackTarget.repoUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 text-primary hover:underline"
+                    <button
+                      type="button"
+                      onClick={() => handleOpenExternalLink(feedbackTarget.repoUrl)}
+                      className="inline-flex cursor-pointer items-center gap-1 border-0 bg-transparent p-0 text-primary hover:underline"
                     >
                       <ExternalLink className="size-3" />
                       <span>{t("plugins.feedbackRepoLink")}</span>
-                    </a>
+                    </button>
                   )}
                 </div>
                 <div className="flex flex-col gap-1">
@@ -2978,7 +3025,7 @@ export function PluginCenterView({
             }
           }}
         >
-          <DialogContent className="w-[min(calc(100dvw-24px),36rem)] max-h-[84dvh] max-w-xl overflow-y-auto">
+          <DialogContent className="w-[min(calc(100dvw-24px),36rem)] max-h-[84dvh] max-w-xl sm:max-w-xl overflow-y-auto">
             <DialogHeader>
               <DialogTitle>{t("plugins.reviewsTitle")}</DialogTitle>
               <DialogDescription>
@@ -3195,7 +3242,7 @@ export function PluginCenterView({
             }
           }}
         >
-          <DialogContent className="w-[min(calc(100dvw-24px),36rem)] max-h-[82dvh] max-w-xl overflow-y-auto">
+          <DialogContent className="w-[min(calc(100dvw-24px),36rem)] max-h-[82dvh] max-w-xl sm:max-w-xl overflow-y-auto">
             <DialogHeader>
               <DialogTitle>{t("plugins.feedbackMyBtn")}</DialogTitle>
             </DialogHeader>
@@ -3285,7 +3332,7 @@ export function PluginCenterView({
             if (!open) setPendingInstallConfirm(null);
           }}
         >
-          <DialogContent className="w-[min(calc(100dvw-24px),30rem)] max-h-[82dvh] max-w-lg overflow-y-auto">
+          <DialogContent className="w-[min(calc(100dvw-24px),30rem)] max-h-[82dvh] max-w-lg sm:max-w-lg overflow-y-auto">
             {pendingInstallConfirm && (
               <>
                 <DialogHeader>
@@ -3383,7 +3430,7 @@ export function PluginCenterView({
           if (!open) setDocsTarget(null);
         }}
       >
-        <DialogContent className="w-[min(calc(100dvw-24px),38rem)] max-h-[84dvh] max-w-2xl overflow-y-auto">
+        <DialogContent className="w-[min(calc(100dvw-24px),38rem)] max-h-[84dvh] max-w-2xl sm:max-w-2xl overflow-y-auto">
           {docsTarget && (() => {
             const activeLoc = currentLocale ?? sandboxHostContext?.locale;
             const summary = resolvePluginLocalizedText(docsTarget.guide?.summary, activeLoc, "", 400);
@@ -3501,7 +3548,7 @@ export function PluginCenterView({
             if (!open) setSandboxPluginId(null);
           }}
         >
-          <DialogContent className="w-[min(calc(100dvw-24px),46rem)] max-h-[85dvh] max-w-2xl overflow-y-auto">
+          <DialogContent className="w-[min(calc(100dvw-24px),46rem)] max-h-[85dvh] max-w-2xl sm:max-w-2xl overflow-y-auto">
             <DialogHeader>
               <DialogTitle className="font-mono text-sm">
                 {sandboxPluginId
@@ -3515,25 +3562,32 @@ export function PluginCenterView({
               </DialogTitle>
             </DialogHeader>
             {sandboxPluginId && (() => {
+              const officialDesc = getOfficialPluginDescriptor(sandboxPluginId);
               const cm = snapshot.customManifests?.[sandboxPluginId];
               const perms = cm?.permissions?.length
                 ? cm.permissions
-                : ["storage.local", "ui.settings"];
+                : officialDesc?.permissions?.length
+                  ? officialDesc.permissions
+                  : ["storage.local", "ui.settings"];
               const entryPath =
                 cm?.slots?.find((s) => typeof s.entry === "string" && s.entry.trim())?.entry ||
                 "ui/index.html";
-              const resolvedTitle = resolvePluginLocalizedText(
-                cm?.displayName,
-                currentLocale ?? sandboxHostContext?.locale,
-                sandboxPluginId,
-                48
-              );
+              const resolvedTitle = officialDesc
+                ? t(officialDesc.titleKey)
+                : resolvePluginLocalizedText(
+                    cm?.displayName,
+                    currentLocale ?? sandboxHostContext?.locale,
+                    sandboxPluginId,
+                    48
+                  );
               return (
                 <PluginIframeSandbox
                   pluginId={sandboxPluginId}
                   entryPath={entryPath}
                   permissions={perms}
                   title={resolvedTitle}
+                  allowStaticBundledInStore={Boolean(officialDesc?.storeBundled)}
+                  className="block h-[min(74dvh,560px)] w-full rounded-lg border border-border/70 bg-background"
                   hostContext={
                     sandboxHostContext ?? {
                       hosts: (richPanelContext?.hosts as ConnectedHostView[] | undefined) ?? [],

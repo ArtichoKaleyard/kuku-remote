@@ -252,7 +252,10 @@ def patch_manifest_deeplink():
     ota_domain_line = (
         ""
         if is_store_channel_env()
-        else '        <domain includeSubdomains="true">kukuota.localhost</domain>\n'
+        else (
+            '        <domain includeSubdomains="true">kukuota.localhost</domain>\n'
+            '        <domain includeSubdomains="true">kukuplugin.localhost</domain>\n'
+        )
     )
     write_if_changed(
         net_cfg,

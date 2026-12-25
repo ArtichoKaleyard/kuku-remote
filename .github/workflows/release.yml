@@ -192,20 +192,24 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm run i18n:check
           if [[ "${{ steps.meta.outputs.want_store }}" == "true" ]]; then
-            node scripts/fetch-official-plugins.mjs --profile store || true
+            node scripts/fetch-official-plugins.mjs --profile store --strict
             mkdir -p dist-store
             KUKU_BUNDLE_PROFILE=store pnpm run build
             cp -a dist/. dist-store/
             python3 scripts/check-store-compliance.py --dist dist-store
-            rm -rf dist public/bundled-plugins src/plugins/.generated-bundled-plugins.json
+            test "$(ls -1 dist-store/bundled-plugins | wc -l | tr -d ' ')" = "14"
+            rm -rf dist .kuku-plugins-cache/staged public/bundled-plugins src/plugins/.generated-bundled-plugins.json
           fi
+          node scripts/fetch-official-plugins.mjs --profile offline-full --strict
           pnpm run build
+          test "$(ls -1 dist/bundled-plugins | wc -l | tr -d ' ')" -ge 19
           mkdir -p out
           if [[ "${{ steps.meta.outputs.want_ui }}" == "true" ]]; then
             COPYFILE_DISABLE=1 tar -cf - -C dist . | gzip -n -6 > "out/ui-bundle-${{ steps.meta.outputs.version }}.tar.gz"
           fi
           if [[ "${{ steps.meta.outputs.want_web_remote }}" == "true" ]]; then
             pnpm run build:web
+            test "$(ls -1 dist-web/bundled-plugins | wc -l | tr -d ' ')" -ge 19
             COPYFILE_DISABLE=1 tar -cf - -C dist-web . | gzip -n -6 > "out/web-remote-dist-${{ steps.meta.outputs.version }}.tar.gz"
           fi
 
@@ -1249,7 +1253,7 @@ jobs:
           echo "$VER" > VERSION
           mkdir -p out
           pnpm install --frozen-lockfile
-          ./node_modules/.bin/tauri build --bundles app --target aarch64-apple-darwin --no-default-features --features "cloud,flavor-controller,store-channel" -c '{"build":{"beforeBuildCommand":""}}'
+          ./node_modules/.bin/tauri build --bundles app --target aarch64-apple-darwin --features "cloud,flavor-controller,store-channel" -c src-tauri/tauri.store.conf.json -- --no-default-features
           APP_BUNDLE="target/aarch64-apple-darwin/release/bundle/macos/KuKu Remote.app"
           python3 scripts/check-store-compliance.py --dist dist --binary "$APP_BUNDLE/Contents/MacOS/kuku-remote-app"
           find "$APP_BUNDLE" \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
@@ -1324,7 +1328,7 @@ jobs:
           echo "$VER" > VERSION
           mkdir -p out
           pnpm install --frozen-lockfile
-          ./node_modules/.bin/tauri build --bundles nsis,msi --no-default-features --features "cloud,flavor-controller,store-channel" -c '{"build":{"beforeBuildCommand":""}}'
+          ./node_modules/.bin/tauri build --bundles nsis,msi --features "cloud,flavor-controller,store-channel" -c src-tauri/tauri.store.conf.json -- --no-default-features
           python3 scripts/check-store-compliance.py --dist dist --binary target/release/kuku-remote-app.exe
           cp target/release/bundle/nsis/*.exe out/KuKu-Remote-Store-windows-x64-setup.exe
           cp target/release/bundle/msi/*.msi out/KuKu-Remote-Store-windows-x64.msi
@@ -1374,7 +1378,7 @@ jobs:
           VER="${{ needs.gate-and-ui.outputs.version }}"
           echo "$VER" > VERSION
           mkdir -p out
-          cargo build --release --target aarch64-apple-ios --lib -p kuku-remote-app --no-default-features --features "tauri/custom-protocol,cloud,flavor-controller,store-channel"
+          TAURI_CONFIG="$(cat src-tauri/tauri.store.conf.json)" cargo build --release --target aarch64-apple-ios --lib -p kuku-remote-app --no-default-features --features "tauri/custom-protocol,cloud,flavor-controller,store-channel"
           KUKU_STORE_SEQ="${{ needs.gate-and-ui.outputs.store_seq }}" bash scripts/package-ios-ipa.sh out/KuKu-Remote-Store-ios-arm64-unsigned.ipa
           python3 scripts/check-store-compliance.py --dist dist --binary target/aarch64-apple-ios/release/libkuku_remote_app_lib.a
 
@@ -1465,7 +1469,7 @@ jobs:
           ./node_modules/.bin/tauri android init --ci
           ./node_modules/.bin/tauri icon src-tauri/icons/brand-fullbleed.svg
           python3 scripts/ci_setup_android_flavors.py controller
-          KUKU_ANDROID_FLAVOR=controller ./node_modules/.bin/tauri android build --apk --split-per-abi --target aarch64 -c '{"build":{"beforeBuildCommand":""}}'
+          KUKU_ANDROID_FLAVOR=controller ./node_modules/.bin/tauri android build --apk --split-per-abi --target aarch64 -c src-tauri/tauri.store.conf.json
           RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -name "*arm64*release*.apk" | head -n 1)"
           [[ -n "$RAW_APK" ]] || RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -name "*release*.apk" | head -n 1)"
           PERMS="$("$ANDROID_HOME/build-tools/35.0.0/aapt2" dump permissions "$RAW_APK" || true)"

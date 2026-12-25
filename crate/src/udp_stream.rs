@@ -173,6 +173,39 @@ pub fn stash_punched_client_socket_with_token(
     }
 }
 
+/// Ephemeral host NAT port-stride cache keyed by peer IP (`TTL = 12s`), so `ws.rs`
+/// can invoke `connect_udp_reliable_stream_with_nat_stride` with the exact stride
+/// announced in `PunchHoleReady` without altering `client_ws_connect` signatures.
+static PENDING_PEER_NAT_STRIDES: OnceLock<Mutex<Vec<(std::net::IpAddr, i16, Instant)>>> =
+    OnceLock::new();
+
+pub(crate) fn record_peer_nat_stride(ip: std::net::IpAddr, stride: i16) {
+    if stride == 0 || stride.unsigned_abs() > 64 {
+        return;
+    }
+    if !matches!(ip, std::net::IpAddr::V4(v4) if crate::ws::is_public_unicast_ipv4(v4)) {
+        return;
+    }
+    let pool = PENDING_PEER_NAT_STRIDES.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut g) = pool.lock() {
+        g.retain(|(p, _, ts)| *p != ip && ts.elapsed() < Duration::from_secs(12));
+        if g.len() >= 64 {
+            g.remove(0);
+        }
+        g.push((ip, stride, Instant::now()));
+    }
+}
+
+pub(crate) fn lookup_peer_nat_stride(ip: std::net::IpAddr) -> Option<i16> {
+    if !matches!(ip, std::net::IpAddr::V4(v4) if crate::ws::is_public_unicast_ipv4(v4)) {
+        return None;
+    }
+    let pool = PENDING_PEER_NAT_STRIDES.get()?;
+    let mut g = pool.lock().ok()?;
+    g.retain(|(_, _, ts)| ts.elapsed() < Duration::from_secs(12));
+    g.iter().rev().find(|(p, _, _)| *p == ip).map(|(_, s, _)| *s)
+}
+
 pub fn take_punched_client_socket(peer: SocketAddr) -> Option<Arc<UdpSocket>> {
     take_punched_client_socket_with_token(peer).map(|(sock, _)| sock)
 }
@@ -1241,6 +1274,40 @@ impl HostUdpStreamAcceptor {
     }
 }
 
+/// Builds neighbor ports to probe alongside `base_port` during UDP reliable-stream handshake.
+/// When the peer's NAT port-allocation stride satisfies `0 < |s| <= 64`, emits `[+1*s .. +6*s]`
+/// restricted to unprivileged ports `1024..=65535`; otherwise falls back to `[+1, -1, +2, -2]`
+/// (also within `1024..=65535`).
+pub fn build_syn_neighbor_probe_ports(base_port: u16, host_nat_stride: Option<i16>) -> Vec<u16> {
+    let mut out = Vec::with_capacity(6);
+    match host_nat_stride.filter(|&s| s != 0 && s.unsigned_abs() <= 64) {
+        Some(stride) => {
+            let s = i32::from(stride);
+            for k in 1i32..=6i32 {
+                let cand = i32::from(base_port) + k * s;
+                if (1024..=65535).contains(&cand) {
+                    let p = cand as u16;
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        None => {
+            for delta in [1i32, -1i32, 2i32, -2i32] {
+                let cand = i32::from(base_port) + delta;
+                if (1024..=65535).contains(&cand) {
+                    let p = cand as u16;
+                    if !out.contains(&p) {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Dials a cookie-authenticated `UdpReliableStream` to `peer_addr` (automatically claiming any
 /// pre-punched socket from [`PUNCHED_CLIENT_SOCKETS`] so Port-Restricted/Symmetric NAT pinholes match!)
 /// and spawns the shared socket demultiplexer for both control frames and `KRP-UDP` media datagrams.
@@ -1248,8 +1315,25 @@ pub async fn connect_udp_reliable_stream(
     peer_addr: SocketAddr,
     timeout: Duration,
 ) -> io::Result<UdpReliableStream> {
+    connect_udp_reliable_stream_with_nat_stride(peer_addr, timeout, None).await
+}
+
+/// Same as [`connect_udp_reliable_stream`], using an optional signed `host_nat_stride` from
+/// signaling to guide neighbor SYN/hole-punch probing (`[+1*s .. +6*s]`).
+pub async fn connect_udp_reliable_stream_with_nat_stride(
+    peer_addr: SocketAddr,
+    timeout: Duration,
+    host_nat_stride: Option<i16>,
+) -> io::Result<UdpReliableStream> {
     if let Some((mux, punch_tok)) = take_punched_mux_client(peer_addr) {
-        return connect_udp_reliable_stream_over_mux(mux, peer_addr, punch_tok, timeout).await;
+        return connect_udp_reliable_stream_over_mux_with_nat_stride(
+            mux,
+            peer_addr,
+            punch_tok,
+            timeout,
+            host_nat_stride,
+        )
+        .await;
     }
     let (sock, used_punched_sock, expected_punch_token, sibling_peers) =
         if let Some((punched, punch_tok, siblings)) =
@@ -1356,13 +1440,10 @@ pub async fn connect_udp_reliable_stream(
                 expected_punch_token.unwrap_or(0),
             );
             if allow_stride_probes {
-                for delta in [1i32, -1i32, 2i32, -2i32] {
-                    let cand_port = i32::from(peer_addr.port()) + delta;
-                    if (1024..=65535).contains(&cand_port) {
-                        let neighbor = SocketAddr::new(peer_addr.ip(), cand_port as u16);
-                        let _ = sock.send_to(&punch_probe, neighbor).await;
-                        let _ = sock.send_to(&syn, neighbor).await;
-                    }
+                for cand_port in build_syn_neighbor_probe_ports(peer_addr.port(), host_nat_stride) {
+                    let neighbor = SocketAddr::new(peer_addr.ip(), cand_port);
+                    let _ = sock.send_to(&punch_probe, neighbor).await;
+                    let _ = sock.send_to(&syn, neighbor).await;
                 }
             }
             for &sib in &sibling_peers {
@@ -1581,6 +1662,23 @@ pub async fn connect_udp_reliable_stream_over_mux(
     expected_punch_token: Option<u64>,
     timeout: Duration,
 ) -> io::Result<UdpReliableStream> {
+    connect_udp_reliable_stream_over_mux_with_nat_stride(
+        mux,
+        peer_addr,
+        expected_punch_token,
+        timeout,
+        None,
+    )
+    .await
+}
+
+pub async fn connect_udp_reliable_stream_over_mux_with_nat_stride(
+    mux: Arc<crate::udp_fast::HostUdpMux>,
+    peer_addr: SocketAddr,
+    expected_punch_token: Option<u64>,
+    timeout: Duration,
+    host_nat_stride: Option<i16>,
+) -> io::Result<UdpReliableStream> {
     struct HandshakeIpGuard {
         mux: Arc<crate::udp_fast::HostUdpMux>,
         ip: std::net::IpAddr,
@@ -1622,13 +1720,10 @@ pub async fn connect_udp_reliable_stream_over_mux(
         if allow_stride_probes && !prflx_latched && cookie.is_none() {
             let punch_probe =
                 build_hole_punch_probe_with_token(conn_id, expected_punch_token.unwrap_or(0));
-            for delta in [1i32, -1i32, 2i32, -2i32] {
-                let cand_port = i32::from(peer_addr.port()) + delta;
-                if (1024..=65535).contains(&cand_port) {
-                    let neighbor = SocketAddr::new(peer_addr.ip(), cand_port as u16);
-                    let _ = mux.send_raw_to(neighbor, &punch_probe).await;
-                    let _ = mux.send_raw_to(neighbor, &syn).await;
-                }
+            for cand_port in build_syn_neighbor_probe_ports(peer_addr.port(), host_nat_stride) {
+                let neighbor = SocketAddr::new(peer_addr.ip(), cand_port);
+                let _ = mux.send_raw_to(neighbor, &punch_probe).await;
+                let _ = mux.send_raw_to(neighbor, &syn).await;
             }
         }
         let step_wait = Duration::from_millis(if cookie.is_some() { 55 } else { 45 })
@@ -2336,6 +2431,43 @@ mod tests {
             siblings.len(),
             20,
             "all 20 distinct siblings must be retained under 32-sibling cap"
+        );
+    }
+
+    #[test]
+    fn build_syn_neighbor_probe_ports_handles_stride_clamping_and_fallback() {
+        assert_eq!(
+            build_syn_neighbor_probe_ports(40000, Some(2)),
+            vec![40002, 40004, 40006, 40008, 40010, 40012]
+        );
+        assert_eq!(
+            build_syn_neighbor_probe_ports(40000, Some(-3)),
+            vec![39997, 39994, 39991, 39988, 39985, 39982]
+        );
+        assert_eq!(build_syn_neighbor_probe_ports(65530, Some(5)), vec![65535]);
+        // Never emit privileged ports 1..=1023.
+        assert_eq!(build_syn_neighbor_probe_ports(1025, Some(-3)), Vec::<u16>::new());
+        assert_eq!(build_syn_neighbor_probe_ports(1028, Some(-3)), vec![1025]);
+        // Out-of-range strides (|s| > 64) fall back to [+1, -1, +2, -2].
+        assert_eq!(
+            build_syn_neighbor_probe_ports(40000, Some(65)),
+            vec![40001, 39999, 40002, 39998]
+        );
+        assert_eq!(
+            build_syn_neighbor_probe_ports(40000, Some(-100)),
+            vec![40001, 39999, 40002, 39998]
+        );
+        assert_eq!(
+            build_syn_neighbor_probe_ports(40000, None),
+            vec![40001, 39999, 40002, 39998]
+        );
+        assert_eq!(
+            build_syn_neighbor_probe_ports(40000, Some(0)),
+            vec![40001, 39999, 40002, 39998]
+        );
+        assert_eq!(
+            build_syn_neighbor_probe_ports(1024, None),
+            vec![1025, 1026]
         );
     }
 }

@@ -12,6 +12,7 @@ import {
   copyTextSafe,
   isWebControllerRuntime,
   pasteTextSafe,
+  remoteApi,
 } from "../api/remote";
 import { normalizeLocaleCode } from "../i18n/localeUtils";
 import type {
@@ -290,20 +291,23 @@ export function SelfHostedRelayQuickDeployCard(props: SelfHostedRelayQuickDeploy
       </CollapsibleTrigger>
       <CollapsibleContent forceMount className="ku-node-tools">
         <div className="flex min-w-0 flex-wrap items-center justify-between">
-        <a
-          href="https://github.com/kukuvm/kuku-relay"
-          target="_blank"
-          rel="noopener noreferrer"
+        <button
+          type="button"
+          onClick={() => void remoteApi.openExternalUrl("https://github.com/kukuvm/kuku-relay")}
           style={{
             fontSize: 11,
             fontWeight: 600,
             color: "var(--accent)",
+            background: "transparent",
+            border: "none",
+            padding: 0,
+            cursor: "pointer",
             textDecoration: "none",
             fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
           }}
         >
           github.com/kukuvm/kuku-relay ↗
-        </a>
+        </button>
       </div>
 
       <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>

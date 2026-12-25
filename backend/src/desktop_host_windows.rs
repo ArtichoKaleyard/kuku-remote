@@ -271,6 +271,7 @@ const CAPTUREBLT: u32 = 0x4000_0000;
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
+const CF_LOCALE: u32 = 16;
 const CF_DIBV5: u32 = 17;
 const GMEM_MOVEABLE: u32 = 0x0002;
 const GMEM_ZEROINIT: u32 = 0x0040;
@@ -294,6 +295,7 @@ unsafe extern "system" {
     fn GetSystemMetrics(index: i32) -> i32;
     fn SendInput(c_inputs: u32, p_inputs: *const INPUT, cb_size: i32) -> u32;
     fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
+    fn MapVirtualKeyExW(u_code: u32, u_map_type: u32, dwhkl: *mut c_void) -> u32;
     fn LockWorkStation() -> i32;
     fn OpenClipboard(hwnd: *mut c_void) -> i32;
     fn CloseClipboard() -> i32;
@@ -453,6 +455,7 @@ unsafe extern "system" {
     fn GetFocus() -> *mut c_void;
     fn IsWindowVisible(hwnd: *mut c_void) -> i32;
     fn IsWindowEnabled(hwnd: *mut c_void) -> i32;
+    fn IsWindowUnicode(hwnd: *mut c_void) -> i32;
     fn GetWindowRect(hwnd: *mut c_void, lprect: *mut RECT) -> i32;
     fn GetWindowTextW(hwnd: *mut c_void, lp_string: *mut u16, n_max_count: i32) -> i32;
     fn GetClassNameW(hwnd: *mut c_void, lp_class_name: *mut u16, n_max_count: i32) -> i32;
@@ -594,6 +597,12 @@ unsafe extern "system" {
         b_inherit_handle: i32,
         dw_process_id: u32,
     ) -> *mut c_void;
+    fn QueryFullProcessImageNameW(
+        h_process: *mut c_void,
+        dw_flags: u32,
+        lp_exe_name: *mut u16,
+        lpdw_size: *mut u32,
+    ) -> i32;
     fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
     fn GetCurrentThreadId() -> u32;
     fn SetPriorityClass(h_process: *mut c_void, dw_priority_class: u32) -> i32;
@@ -604,6 +613,8 @@ unsafe extern "system" {
         lp_name: *const u16,
     ) -> *mut c_void;
     fn GetLastError() -> u32;
+    fn GetUserDefaultLCID() -> u32;
+    fn GetSystemDefaultLCID() -> u32;
     fn SetThreadExecutionState(es_flags: u32) -> u32;
     fn SetConsoleCtrlHandler(
         handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
@@ -1572,14 +1583,9 @@ unsafe fn read_d3d11_mapped_to_rgba(
     Some((dst_w, dst_h, rgba))
 }
 
-fn is_third_party_remote_vdd_string(ad_name: &str) -> bool {
+fn is_competing_remote_app_vdd_string(ad_name: &str) -> bool {
     let low = ad_name.to_ascii_lowercase();
-    low.contains("parsec")
-        || low.contains("sudovda")
-        || low.contains("usb mobile")
-        || low.contains("usb display")
-        || low.contains("iddsampledriver")
-        || low.contains("uu remote")
+    low.contains("uu remote")
         || low.contains("uuremote")
         || low.contains("uu_vdd")
         || low.contains("uuvdd")
@@ -1591,6 +1597,33 @@ fn is_third_party_remote_vdd_string(ad_name: &str) -> bool {
         || low.contains("oray")
         || low.contains("anydesk")
         || low.contains("rustdesk")
+}
+
+fn is_generic_non_mtt_idd_string(ad_name: &str) -> bool {
+    let low = ad_name.to_ascii_lowercase();
+    low.contains("parsec")
+        || low.contains("sudovda")
+        || low.contains("usb mobile")
+        || low.contains("usb display")
+        || low.contains("usbmmidd")
+        || low.contains("iddsampledriver")
+}
+
+fn is_third_party_remote_vdd_string(ad_name: &str) -> bool {
+    is_competing_remote_app_vdd_string(ad_name) || is_generic_non_mtt_idd_string(ad_name)
+}
+
+fn is_competing_remote_app_vdd_adapter(dev_str: &str, dev_id: &str) -> bool {
+    is_competing_remote_app_vdd_string(dev_str) || is_competing_remote_app_vdd_string(dev_id)
+}
+
+fn is_generic_non_mtt_idd_adapter(dev_str: &str, dev_id: &str) -> bool {
+    is_generic_non_mtt_idd_string(dev_str) || is_generic_non_mtt_idd_string(dev_id)
+}
+
+fn is_third_party_remote_vdd_adapter(dev_str: &str, dev_id: &str) -> bool {
+    is_competing_remote_app_vdd_adapter(dev_str, dev_id)
+        || is_generic_non_mtt_idd_adapter(dev_str, dev_id)
 }
 
 fn is_mtt_vdd_adapter_string(ad_name: &str) -> bool {
@@ -3693,6 +3726,7 @@ impl WinWgcCapturer {
             }
             return WgcCaptureResult::Outcome(DxgiCaptureOutcome::FallbackGdi);
         };
+        let had_pending_cursor_hide = self.pending_cursor_hide_since_ms != 0;
         self.last_frame_ms = now_ms;
         self.pending_cursor_hide_since_ms = 0;
         self.first_unanswered_input_ms = 0;
@@ -3764,7 +3798,7 @@ impl WinWgcCapturer {
             if let Some((gw, gh, shared_tex)) = gpu_out {
                 let _ = frame.Close();
                 LAST_CAPTURE_EMBEDDED_CURSOR.store(
-                    want_cursor || !self.cursor_capture_supported || self.emitted_frames <= 2,
+                    want_cursor || !self.cursor_capture_supported || had_pending_cursor_hide,
                     Ordering::Release,
                 );
                 self.has_hash = true;
@@ -3852,7 +3886,7 @@ impl WinWgcCapturer {
         match outcome {
             Some((out_w, out_h, rgba)) => {
                 LAST_CAPTURE_EMBEDDED_CURSOR.store(
-                    want_cursor || !self.cursor_capture_supported || self.emitted_frames <= 2,
+                    want_cursor || !self.cursor_capture_supported || had_pending_cursor_hide,
                     Ordering::Release,
                 );
                 let hash = super::fast_hash_frame_u64(&rgba);
@@ -4569,7 +4603,7 @@ fn maybe_uncollapse_cloned_virtual_display_win32(list: &[DesktopMonitorInfo]) ->
         ..Default::default()
     };
     unsafe {
-        for idx in 0..32u32 {
+        for idx in 0..WIN_ENUM_DISPLAY_DEVICES_CAP {
             let mut dd = DISPLAY_DEVICEW {
                 cb: size_of::<DISPLAY_DEVICEW>() as u32,
                 ..Default::default()
@@ -4929,7 +4963,7 @@ fn record_win_display_switch_and_check_rapid_revert(
 fn is_win_output_basic_display(dev_name: &str) -> bool {
     use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
     unsafe {
-        for dev_idx in 0..32u32 {
+        for dev_idx in 0..WIN_ENUM_DISPLAY_DEVICES_CAP {
             let mut dd = DISPLAY_DEVICEW {
                 cb: size_of::<DISPLAY_DEVICEW>() as u32,
                 ..Default::default()
@@ -4991,7 +5025,7 @@ fn is_win_output_virtual(dev_name: &str) -> bool {
     }
     use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
     unsafe {
-        for dev_idx in 0..32u32 {
+        for dev_idx in 0..WIN_ENUM_DISPLAY_DEVICES_CAP {
             let mut dd = DISPLAY_DEVICEW {
                 cb: size_of::<DISPLAY_DEVICEW>() as u32,
                 ..Default::default()
@@ -5125,15 +5159,169 @@ fn invalidate_windows_vdd_cache() {
     WIN_VDD_CACHE_STATE.store(0, Ordering::Release);
 }
 
+const WIN_ENUM_DISPLAY_DEVICES_CAP: u32 = 128;
+const WIN_CDS_FAILURE_LOG_THROTTLE_MS: u64 = 10_000;
+#[allow(clippy::type_complexity)]
+static WIN_CDS_FAILURE_LOG_TS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(String, u32, u32, &'static str), u64>>,
+> = std::sync::OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WinApplyModeResult {
+    Applied,
+    NoModes,
+    Failed,
+}
+
+fn utf16_z_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+fn candidate_refresh_rates_for_mode(target_hz: u32) -> Vec<Option<u32>> {
+    let mut rates = Vec::with_capacity(3);
+    for hz in [Some(target_hz), Some(60), None] {
+        if !rates.contains(&hz) {
+            rates.push(hz);
+        }
+    }
+    rates
+}
+
+fn should_log_cds_failure(
+    dev_name: &str,
+    target_w: u32,
+    target_h: u32,
+    reason: &'static str,
+    now_ms: u64,
+) -> bool {
+    let key = (dev_name.to_ascii_lowercase(), target_w, target_h, reason);
+    let lock = WIN_CDS_FAILURE_LOG_TS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let Ok(mut map) = lock.lock() else {
+        return false;
+    };
+    if map.len() > 256 {
+        map.retain(|_, ts| now_ms.saturating_sub(*ts) < 60_000);
+        if map.len() > 256 {
+            map.clear();
+        }
+    }
+    if let Some(last_ms) = map.get(&key)
+        && now_ms.saturating_sub(*last_ms) < WIN_CDS_FAILURE_LOG_THROTTLE_MS
+    {
+        return false;
+    }
+    map.insert(key, now_ms);
+    true
+}
+
+struct WinDisplayAdapterEntry {
+    dev_name: String,
+    desc: String,
+    dev_str: String,
+    dev_id: String,
+    attached: bool,
+    primary: bool,
+    looks_virtual: bool,
+}
+
+struct WinDiagAdapterEntry {
+    dev_name: String,
+    desc: String,
+    dev_id_low: String,
+    attached: bool,
+    primary: bool,
+    is_virtual: bool,
+}
+
+struct WinThirdPartyDiagGroup {
+    key: String,
+    desc: String,
+    count: usize,
+    first_dev: String,
+    last_dev: String,
+    any_primary: bool,
+}
+
+fn format_win_display_adapters_diag_summary(entries: &[WinDiagAdapterEntry]) -> String {
+    if entries.is_empty() {
+        return "<none>".to_owned();
+    }
+    let mut priority_attached = Vec::new();
+    let mut priority_non_3p_virt = Vec::new();
+    let mut other_unattached = Vec::new();
+    // Group identical unattached third-party virtual adapters by lowercased descriptor.
+    let mut third_party_groups: Vec<WinThirdPartyDiagGroup> = Vec::new();
+
+    for entry in entries {
+        let desc_low = entry.desc.to_ascii_lowercase();
+        let is_3p =
+            entry.is_virtual && is_third_party_remote_vdd_adapter(&desc_low, &entry.dev_id_low);
+        if entry.attached {
+            priority_attached.push(format!(
+                "{}('{}', att=true, pri={}, virt={})",
+                entry.dev_name, entry.desc, entry.primary, entry.is_virtual
+            ));
+        } else if entry.is_virtual && !is_3p {
+            priority_non_3p_virt.push(format!(
+                "{}('{}', att=false, pri={}, virt=true)",
+                entry.dev_name, entry.desc, entry.primary
+            ));
+        } else if is_3p {
+            if let Some(group) = third_party_groups.iter_mut().find(|g| g.key == desc_low) {
+                group.count += 1;
+                group.last_dev = entry.dev_name.clone();
+                group.any_primary |= entry.primary;
+            } else {
+                third_party_groups.push(WinThirdPartyDiagGroup {
+                    key: desc_low,
+                    desc: entry.desc.clone(),
+                    count: 1,
+                    first_dev: entry.dev_name.clone(),
+                    last_dev: entry.dev_name.clone(),
+                    any_primary: entry.primary,
+                });
+            }
+        } else {
+            other_unattached.push(format!(
+                "{}('{}', att=false, pri={}, virt={})",
+                entry.dev_name, entry.desc, entry.primary, entry.is_virtual
+            ));
+        }
+    }
+
+    third_party_groups.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));
+
+    let mut out = priority_attached;
+    out.extend(priority_non_3p_virt);
+    out.extend(other_unattached);
+    for group in third_party_groups {
+        if group.count == 1 {
+            out.push(format!(
+                "{}('{}', att=false, pri={}, virt=true, 3p)",
+                group.first_dev, group.desc, group.any_primary
+            ));
+        } else {
+            out.push(format!(
+                "{} x{} (att=false, virt=true, 3p, {}..{})",
+                group.desc, group.count, group.first_dev, group.last_dev
+            ));
+        }
+    }
+    out.join(", ")
+}
+
 fn probe_windows_virtual_display_driver_uncached() -> bool {
     if crate::win_vdd::is_mtt_vdd_wudf_registered() || find_windows_idd_installer().is_some() {
         return true;
     }
     // Check live enumerated display devices rather than stale third-party service registry keys
-    // (uninstalled `ParsecVDA`/`SudoVDA`/`usbmmidd` remnants must never block `MttVDD` auto-install).
+    // (uninstalled `ParsecVDA`/`SudoVDA`/`usbmmidd` remnants and competing remote-app VDDs like
+    // ToDesk/UU/Sunlogin must never block `MttVDD` auto-install).
     use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
     unsafe {
-        for dev_idx in 0..32u32 {
+        for dev_idx in 0..WIN_ENUM_DISPLAY_DEVICES_CAP {
             let mut dd = DISPLAY_DEVICEW {
                 cb: size_of::<DISPLAY_DEVICEW>() as u32,
                 ..Default::default()
@@ -5141,15 +5329,12 @@ fn probe_windows_virtual_display_driver_uncached() -> bool {
             if !EnumDisplayDevicesW(windows::core::PCWSTR::null(), dev_idx, &mut dd, 0).as_bool() {
                 break;
             }
-            let s_end = dd
-                .DeviceString
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(dd.DeviceString.len());
-            let desc = String::from_utf16_lossy(&dd.DeviceString[..s_end]).to_ascii_lowercase();
+            let desc = utf16_z_to_string(&dd.DeviceString).to_ascii_lowercase();
+            let dev_id = utf16_z_to_string(&dd.DeviceID).to_ascii_lowercase();
             if !desc.contains("basic display")
                 && !desc.contains("basic render")
                 && !is_win_rdp_display_adapter_name(&desc)
+                && !is_third_party_remote_vdd_adapter(&desc, &dev_id)
                 && is_indirect_or_virtual_adapter_name(&desc)
             {
                 return true;
@@ -5177,12 +5362,13 @@ fn has_windows_virtual_display_driver() -> bool {
 }
 
 fn apply_mode_to_windows_display_device(
+    dev_name: &str,
     dev_name_w: *const u16,
     target_w: u32,
     target_h: u32,
     target_hz: u32,
     pos_x: i32,
-) -> bool {
+) -> WinApplyModeResult {
     use windows::Win32::Graphics::Gdi::{
         DEVMODE_DISPLAY_ORIENTATION, DEVMODE_FIELD_FLAGS, DEVMODEW, ENUM_CURRENT_SETTINGS,
         ENUM_DISPLAY_SETTINGS_FLAGS, ENUM_DISPLAY_SETTINGS_MODE, EnumDisplaySettingsExW,
@@ -5215,6 +5401,7 @@ fn apply_mode_to_windows_display_device(
     };
     let mut target_orient: Option<u32> = None;
     let mut best_hz: u32 = 0;
+    let mut enum_modes_count: u32 = 0;
     unsafe {
         for idx in 0..2048u32 {
             let mut enum_dm = DEVMODEW {
@@ -5231,6 +5418,7 @@ fn apply_mode_to_windows_display_device(
             {
                 break;
             }
+            enum_modes_count = enum_modes_count.saturating_add(1);
             if enum_dm.dmBitsPerPel >= 24
                 && enum_dm.dmPelsWidth == target_w
                 && enum_dm.dmPelsHeight == target_h
@@ -5247,6 +5435,19 @@ fn apply_mode_to_windows_display_device(
             }
         }
     }
+    if enum_modes_count == 0 {
+        if should_log_cds_failure(dev_name, target_w, target_h, "no_modes", win_monotonic_ms()) {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Warn,
+                "win.vdd",
+                &format!(
+                    "ChangeDisplaySettingsExW skipped: dev={dev_name} enum_modes=0 mode={target_w}x{target_h}@{target_hz}"
+                ),
+            );
+        }
+        return WinApplyModeResult::NoModes;
+    }
+
     let orient_to_apply = target_orient.or(
         if target_w > target_h && (cur_orient == 1 || cur_orient == 3) {
             Some(0)
@@ -5254,9 +5455,20 @@ fn apply_mode_to_windows_display_device(
             None
         },
     );
+    let candidate_hz_list = candidate_refresh_rates_for_mode(target_hz);
+    let mut attempts: u32 = 0;
+    let mut last_stage = "";
+    let mut last_rc: i32 = 0;
+    let mut last_retry_rc: i32 = 0;
+    let mut last_hz: u32 = target_hz;
+    let mut last_orient: Option<u32> = None;
 
     for orient_opt in [orient_to_apply, None] {
-        for candidate_hz in [Some(target_hz), Some(60), None] {
+        for &candidate_hz in &candidate_hz_list {
+            attempts = attempts.saturating_add(1);
+            last_hz = candidate_hz.unwrap_or(0);
+            last_orient = orient_opt;
+
             let mut fields = DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
             let mut dm = DEVMODEW {
                 dmSize: size_of::<DEVMODEW>() as u16,
@@ -5295,25 +5507,13 @@ fn apply_mode_to_windows_display_device(
                         ptr::null_mut(),
                     );
                     if applied == 0 {
-                        return true;
+                        return WinApplyModeResult::Applied;
                     }
-                    kuku_proto::record_diag(
-                        kuku_proto::DiagLevel::Warn,
-                        "win.vdd",
-                        &format!(
-                            "ChangeDisplaySettingsExW commit failed rc={applied} mode={target_w}x{target_h}@{} orient={orient_opt:?}",
-                            candidate_hz.unwrap_or(0)
-                        ),
-                    );
+                    last_stage = "commit";
+                    last_rc = applied;
                 } else {
-                    kuku_proto::record_diag(
-                        kuku_proto::DiagLevel::Warn,
-                        "win.vdd",
-                        &format!(
-                            "ChangeDisplaySettingsExW staged failed rc={staged} mode={target_w}x{target_h}@{} orient={orient_opt:?}",
-                            candidate_hz.unwrap_or(0)
-                        ),
-                    );
+                    last_stage = "staged";
+                    last_rc = staged;
                 }
 
                 // Retry stripping `DM_DISPLAYORIENTATION | DM_BITSPERPEL` and fall back to a
@@ -5347,84 +5547,41 @@ fn apply_mode_to_windows_display_device(
                         kuku_proto::DiagLevel::Info,
                         "win.vdd",
                         &format!(
-                            "ChangeDisplaySettingsExW minimal direct apply succeeded mode={target_w}x{target_h}@{}",
+                            "ChangeDisplaySettingsExW minimal direct apply succeeded dev={dev_name} mode={target_w}x{target_h}@{}",
                             candidate_hz.unwrap_or(0)
                         ),
                     );
-                    return true;
+                    return WinApplyModeResult::Applied;
                 }
-                kuku_proto::record_diag(
-                    kuku_proto::DiagLevel::Warn,
-                    "win.vdd",
-                    &format!(
-                        "ChangeDisplaySettingsExW minimal direct apply failed rc={retry_rc} mode={target_w}x{target_h}@{}",
-                        candidate_hz.unwrap_or(0)
-                    ),
-                );
+                last_retry_rc = retry_rc;
             }
         }
         if orient_to_apply.is_none() {
             break;
         }
     }
-    false
-}
-
-/// Enumerates `(device_name, device_string_lower, is_attached_to_desktop, looks_virtual)` across
-/// active GDI display slots.
-fn enumerate_win_display_adapter_details() -> Vec<(String, String, bool, bool)> {
-    use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
-    const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: u32 = 0x0000_0001;
-    const DISPLAY_DEVICE_MIRRORING_DRIVER: u32 = 0x0000_0008;
-
-    let mut out = Vec::new();
-    unsafe {
-        for dev_idx in 0..32u32 {
-            let mut dd = DISPLAY_DEVICEW {
-                cb: size_of::<DISPLAY_DEVICEW>() as u32,
-                ..Default::default()
-            };
-            if !EnumDisplayDevicesW(windows::core::PCWSTR::null(), dev_idx, &mut dd, 0).as_bool() {
-                break;
-            }
-            if (dd.StateFlags.0 & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0 {
-                continue;
-            }
-            let end = dd
-                .DeviceName
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(dd.DeviceName.len());
-            let dev_name = String::from_utf16_lossy(&dd.DeviceName[..end]);
-            if dev_name.is_empty() {
-                continue;
-            }
-            let s_end = dd
-                .DeviceString
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(dd.DeviceString.len());
-            let dev_str = String::from_utf16_lossy(&dd.DeviceString[..s_end]).to_ascii_lowercase();
-            let looks_virtual = !dev_str.contains("basic display")
-                && !dev_str.contains("basic render")
-                && !is_win_rdp_display_adapter_name(&dev_str)
-                && is_indirect_or_virtual_adapter_name(&dev_str);
-            let attached = (dd.StateFlags.0 & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
-            out.push((dev_name, dev_str, attached, looks_virtual));
-        }
+    if should_log_cds_failure(dev_name, target_w, target_h, "failed", win_monotonic_ms()) {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "win.vdd",
+            &format!(
+                "ChangeDisplaySettingsExW failed dev={dev_name} stage={last_stage} rc={last_rc} retry_rc={last_retry_rc} mode={target_w}x{target_h}@{last_hz} orient={last_orient:?} attempts={attempts} enum_modes={enum_modes_count}"
+            ),
+        );
     }
-    out
+    WinApplyModeResult::Failed
 }
 
-fn dump_win_display_adapters_for_diag(reason: &str) {
+/// Enumerates live GDI display adapter entries (including `DeviceID`) across active display slots.
+fn enumerate_win_display_adapter_entries() -> Vec<WinDisplayAdapterEntry> {
     use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
     const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: u32 = 0x0000_0001;
     const DISPLAY_DEVICE_PRIMARY_DEVICE: u32 = 0x0000_0004;
     const DISPLAY_DEVICE_MIRRORING_DRIVER: u32 = 0x0000_0008;
 
-    let mut items = Vec::new();
+    let mut out = Vec::new();
     unsafe {
-        for dev_idx in 0..32u32 {
+        for dev_idx in 0..WIN_ENUM_DISPLAY_DEVICES_CAP {
             let mut dd = DISPLAY_DEVICEW {
                 cb: size_of::<DISPLAY_DEVICEW>() as u32,
                 ..Default::default()
@@ -5435,38 +5592,55 @@ fn dump_win_display_adapters_for_diag(reason: &str) {
             if (dd.StateFlags.0 & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0 {
                 continue;
             }
-            let end = dd
-                .DeviceName
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(dd.DeviceName.len());
-            let dev_name = String::from_utf16_lossy(&dd.DeviceName[..end]);
+            let dev_name = utf16_z_to_string(&dd.DeviceName);
             if dev_name.is_empty() {
                 continue;
             }
-            let s_end = dd
-                .DeviceString
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(dd.DeviceString.len());
-            let desc = String::from_utf16_lossy(&dd.DeviceString[..s_end]);
-            let desc_low = desc.to_ascii_lowercase();
+            let desc = utf16_z_to_string(&dd.DeviceString);
+            let dev_str = desc.to_ascii_lowercase();
+            let dev_id = utf16_z_to_string(&dd.DeviceID).to_ascii_lowercase();
+            let looks_virtual = !dev_str.contains("basic display")
+                && !dev_str.contains("basic render")
+                && !is_win_rdp_display_adapter_name(&dev_str)
+                && is_indirect_or_virtual_adapter_name(&dev_str);
             let attached = (dd.StateFlags.0 & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
             let primary = (dd.StateFlags.0 & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
-            let is_virtual = !desc_low.contains("basic display")
-                && !desc_low.contains("basic render")
-                && !is_win_rdp_display_adapter_name(&desc_low)
-                && is_indirect_or_virtual_adapter_name(&desc_low);
-            items.push(format!(
-                "{dev_name}('{desc}', att={attached}, pri={primary}, virt={is_virtual})"
-            ));
+            out.push(WinDisplayAdapterEntry {
+                dev_name,
+                desc,
+                dev_str,
+                dev_id,
+                attached,
+                primary,
+                looks_virtual,
+            });
         }
     }
-    let joined = if items.is_empty() {
-        "<none>".to_owned()
-    } else {
-        items.join(", ")
-    };
+    out
+}
+
+/// Enumerates `(device_name, device_string_lower, is_attached_to_desktop, looks_virtual)` across
+/// active GDI display slots.
+fn enumerate_win_display_adapter_details() -> Vec<(String, String, bool, bool)> {
+    enumerate_win_display_adapter_entries()
+        .into_iter()
+        .map(|entry| (entry.dev_name, entry.dev_str, entry.attached, entry.looks_virtual))
+        .collect()
+}
+
+fn dump_win_display_adapters_for_diag(reason: &str) {
+    let entries: Vec<WinDiagAdapterEntry> = enumerate_win_display_adapter_entries()
+        .into_iter()
+        .map(|e| WinDiagAdapterEntry {
+            dev_name: e.dev_name,
+            desc: e.desc,
+            dev_id_low: e.dev_id,
+            attached: e.attached,
+            primary: e.primary,
+            is_virtual: e.looks_virtual,
+        })
+        .collect();
+    let joined = format_win_display_adapters_diag_summary(&entries);
     kuku_proto::record_diag(
         kuku_proto::DiagLevel::Warn,
         "win.vdd",
@@ -5488,13 +5662,14 @@ fn try_attach_idle_windows_output(
     target_hz: u32,
     pos_x: i32,
     prefer_virtual_only: bool,
+    failed_devices: &mut std::collections::HashSet<(String, u32, u32)>,
 ) -> Option<String> {
     use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
     const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: u32 = 0x0000_0001;
     const DISPLAY_DEVICE_MIRRORING_DRIVER: u32 = 0x0000_0008;
 
     unsafe {
-        for dev_idx in 0..32u32 {
+        for dev_idx in 0..WIN_ENUM_DISPLAY_DEVICES_CAP {
             let mut dd = DISPLAY_DEVICEW {
                 cb: size_of::<DISPLAY_DEVICEW>() as u32,
                 ..Default::default()
@@ -5507,21 +5682,15 @@ fn try_attach_idle_windows_output(
             {
                 continue;
             }
-            let end = dd
-                .DeviceName
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(dd.DeviceName.len());
-            let dev_name = String::from_utf16_lossy(&dd.DeviceName[..end]);
+            let dev_name = utf16_z_to_string(&dd.DeviceName);
             if dev_name.is_empty() {
                 continue;
             }
-            let s_end = dd
-                .DeviceString
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(dd.DeviceString.len());
-            let dev_str = String::from_utf16_lossy(&dd.DeviceString[..s_end]).to_ascii_lowercase();
+            let dev_str = utf16_z_to_string(&dd.DeviceString).to_ascii_lowercase();
+            let dev_id = utf16_z_to_string(&dd.DeviceID).to_ascii_lowercase();
+            if is_third_party_remote_vdd_adapter(&dev_str, &dev_id) {
+                continue;
+            }
             let looks_virtual = !dev_str.contains("basic display")
                 && !dev_str.contains("basic render")
                 && !is_win_rdp_display_adapter_name(&dev_str)
@@ -5534,24 +5703,37 @@ fn try_attach_idle_windows_output(
             {
                 continue;
             }
+            let fail_key = (dev_name.to_ascii_lowercase(), target_w, target_h);
+            if failed_devices.contains(&fail_key) {
+                continue;
+            }
 
-            if apply_mode_to_windows_display_device(
+            match apply_mode_to_windows_display_device(
+                &dev_name,
                 dd.DeviceName.as_ptr(),
                 target_w,
                 target_h,
                 target_hz,
                 pos_x,
             ) {
-                return Some(dev_name);
+                WinApplyModeResult::Applied => return Some(dev_name),
+                WinApplyModeResult::Failed => {
+                    failed_devices.insert(fail_key);
+                }
+                WinApplyModeResult::NoModes => {}
             }
         }
     }
     None
 }
 
-/// Adopts an `IddCx` (`MttVDD` / `ParsecVDA` / `SudoVDA`) virtual output that Windows PnP
-/// automatically attached to the desktop upon hotplug, switching Duplicate/Clone topology to
-/// Extended Desktop when needed and applying the requested `(target_w, target_h, target_hz)` mode.
+/// Adopts an `IddCx` (`MttVDD`, or an already-attached generic non-MttVDD IDD such as
+/// `ParsecVDA`/`SudoVDA`/`usbmmidd`/`IddSampleDriver` as fallback) virtual output, switching
+/// Duplicate/Clone topology to Extended Desktop when needed and applying the requested
+/// `(target_w, target_h, target_hz)` mode. Competing remote-app virtual displays (ToDesk/UU/
+/// Sunlogin/Oray/AnyDesk/RustDesk/NetEase/GameViewer) are always excluded, and unattached
+/// third-party/generic slots never set `has_unattached_virtual` or trigger `SetDisplayConfig(EXTEND)`.
+#[allow(clippy::too_many_arguments)]
 fn try_adopt_attached_virtual_windows_output(
     target_w: u32,
     target_h: u32,
@@ -5559,22 +5741,38 @@ fn try_adopt_attached_virtual_windows_output(
     pos_x: i32,
     before_attached_virtual: &std::collections::HashSet<String>,
     already_tracked: &std::collections::HashSet<String>,
+    extend_budget: &mut u8,
+    failed_devices: &mut std::collections::HashSet<(String, u32, u32)>,
 ) -> Option<String> {
     const SDC_TOPOLOGY_EXTEND: u32 = 0x0000_0004;
     const SDC_APPLY: u32 = 0x0000_0080;
     const SDC_ALLOW_CHANGES: u32 = 0x0000_0400;
 
-    let mut adapters = enumerate_win_display_adapters_state();
-    let attached_total = adapters.iter().filter(|(_, att, _)| *att).count();
-    let has_physical = adapters
+    let is_preferred_adoptable_entry = |dev_str: &str, dev_id: &str| -> bool {
+        !(is_win_rdp_display_adapter_name(dev_str)
+            || is_third_party_remote_vdd_adapter(dev_str, dev_id))
+    };
+    let is_generic_fallback_entry = |dev_str: &str, dev_id: &str| -> bool {
+        !is_win_rdp_display_adapter_name(dev_str)
+            && !is_competing_remote_app_vdd_adapter(dev_str, dev_id)
+            && is_generic_non_mtt_idd_adapter(dev_str, dev_id)
+    };
+
+    let mut entries = enumerate_win_display_adapter_entries();
+    let attached_total = entries.iter().filter(|e| e.attached).count();
+    let has_physical = entries.iter().any(|e| e.attached && !e.looks_virtual);
+    let has_any_virtual = entries
         .iter()
-        .any(|(_, att, virt)| *att && !*virt);
-    let has_any_virtual = adapters.iter().any(|(_, _, virt)| *virt);
-    let has_unattached_virtual = adapters.iter().any(|(_, att, virt)| !*att && *virt);
+        .any(|e| e.looks_virtual && is_preferred_adoptable_entry(&e.dev_str, &e.dev_id));
+    let has_unattached_virtual = entries.iter().any(|e| {
+        !e.attached && e.looks_virtual && is_preferred_adoptable_entry(&e.dev_str, &e.dev_id)
+    });
 
     // If Windows defaulted a newly hotplugged virtual monitor to Duplicate/Clone mode OR left it
     // unattached under "PC screen only" (`att == false`), switch topology to Extend first!
-    if has_physical && has_any_virtual {
+    // Only consider preferred non-third-party virtual outputs so dormant ToDesk/UU or unattached
+    // stale generic IDD slots never trigger bogus `SetDisplayConfig(EXTEND)` calls.
+    if has_physical && has_any_virtual && *extend_budget > 0 {
         let live_mons = enumerate_sorted_monitors_win32();
         let overlapping_origins = live_mons.len() >= 2
             && live_mons
@@ -5583,6 +5781,7 @@ fn try_adopt_attached_virtual_windows_output(
                 .count()
                 >= 2;
         if has_unattached_virtual || live_mons.len() < attached_total || overlapping_origins {
+            *extend_budget = extend_budget.saturating_sub(1);
             unsafe {
                 let mut rc = SetDisplayConfig(
                     0,
@@ -5621,52 +5820,48 @@ fn try_adopt_attached_virtual_windows_output(
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(120));
-            adapters = enumerate_win_display_adapters_state();
+            entries = enumerate_win_display_adapter_entries();
         }
     }
 
-    // Prefer a freshly hotplugged virtual output (`!before_attached_virtual.contains`), falling
-    // back to any attached MttVDD/Parsec/SudoVDA virtual output not yet claimed in
-    // `WIN_ATTACHED_VIRTUAL_OUTPUTS` (never adopt third-party remote-app virtual displays like UU).
-    let details = enumerate_win_display_adapter_details();
-    let is_adoptable_virtual = |dev_name: &str| -> bool {
-        let Some((_, desc, _, _)) = details
-            .iter()
-            .find(|(n, _, _, _)| n.eq_ignore_ascii_case(dev_name))
-        else {
-            return true;
-        };
-        let low = desc.to_ascii_lowercase();
-        !(is_win_rdp_display_adapter_name(&low)
-            || low.contains("uu remote")
-            || low.contains("uuremote")
-            || low.contains("uu_vdd")
-            || low.contains("uuvdd")
-            || low.contains("uu display")
-            || low.contains("netease")
-            || low.contains("gameviewer")
-            || low.contains("todesk")
-            || low.contains("sunlogin")
-            || low.contains("oray")
-            || low.contains("anydesk")
-            || low.contains("rustdesk"))
-    };
-    let candidate = adapters
+    // Prioritize freshly hotplugged / unclaimed `MttVDD` outputs, then fall back to already-attached
+    // generic non-MttVDD IDDs (`ParsecVDA`/`SudoVDA`/`usbmmidd`/`IddSampleDriver`), while never
+    // adopting competing remote-app virtual displays (ToDesk/UU/Sunlogin/etc.).
+    let candidate = entries
         .iter()
-        .find(|(name, att, virt)| {
-            *att && *virt
-                && !before_attached_virtual.contains(name)
-                && !already_tracked.contains(name)
-                && is_adoptable_virtual(name)
+        .find(|e| {
+            e.attached
+                && e.looks_virtual
+                && !before_attached_virtual.contains(&e.dev_name)
+                && !already_tracked.contains(&e.dev_name)
+                && is_preferred_adoptable_entry(&e.dev_str, &e.dev_id)
         })
         .or_else(|| {
-            adapters.iter().find(|(name, att, virt)| {
-                *att && *virt
-                    && !already_tracked.contains(name)
-                    && is_adoptable_virtual(name)
+            entries.iter().find(|e| {
+                e.attached
+                    && e.looks_virtual
+                    && !already_tracked.contains(&e.dev_name)
+                    && is_preferred_adoptable_entry(&e.dev_str, &e.dev_id)
             })
         })
-        .map(|(name, _, _)| name.clone())?;
+        .or_else(|| {
+            entries.iter().find(|e| {
+                e.attached
+                    && e.looks_virtual
+                    && !before_attached_virtual.contains(&e.dev_name)
+                    && !already_tracked.contains(&e.dev_name)
+                    && is_generic_fallback_entry(&e.dev_str, &e.dev_id)
+            })
+        })
+        .or_else(|| {
+            entries.iter().find(|e| {
+                e.attached
+                    && e.looks_virtual
+                    && !already_tracked.contains(&e.dev_name)
+                    && is_generic_fallback_entry(&e.dev_str, &e.dev_id)
+            })
+        })
+        .map(|e| e.dev_name.clone())?;
 
     let effective_x = if has_physical {
         unsafe {
@@ -5676,14 +5871,23 @@ fn try_adopt_attached_virtual_windows_output(
         0
     };
     let dev_w = wide_z(&candidate);
-    let mode_ok = apply_mode_to_windows_display_device(
-        dev_w.as_ptr(),
-        target_w,
-        target_h,
-        target_hz,
-        effective_x,
-    );
-    if !mode_ok {
+    let fail_key = (candidate.to_ascii_lowercase(), target_w, target_h);
+    let mode_res = if failed_devices.contains(&fail_key) {
+        WinApplyModeResult::Failed
+    } else {
+        apply_mode_to_windows_display_device(
+            &candidate,
+            dev_w.as_ptr(),
+            target_w,
+            target_h,
+            target_hz,
+            effective_x,
+        )
+    };
+    if mode_res == WinApplyModeResult::NoModes {
+        return None;
+    }
+    if mode_res == WinApplyModeResult::Failed && failed_devices.insert(fail_key) {
         kuku_proto::record_diag(
             kuku_proto::DiagLevel::Warn,
             "win.vdd",
@@ -6407,12 +6611,24 @@ fn create_virtual_display_internal(
         .and_then(|lk| lk.lock().ok())
         .map(|g| g.clone())
         .unwrap_or_default();
-    let before_adapters = enumerate_win_display_adapters_state();
-    let before_attached_virtual: std::collections::HashSet<String> = before_adapters
+    let before_entries = enumerate_win_display_adapter_entries();
+    let before_attached_virtual: std::collections::HashSet<String> = before_entries
         .iter()
-        .filter(|(_, att, virt)| *att && *virt)
-        .map(|(n, _, _)| n.clone())
+        .filter(|e| {
+            e.attached
+                && e.looks_virtual
+                && !is_win_rdp_display_adapter_name(&e.dev_str)
+                && !is_competing_remote_app_vdd_adapter(&e.dev_str, &e.dev_id)
+        })
+        .map(|e| e.dev_name.clone())
         .collect();
+    let has_attached_generic_idd = before_entries.iter().any(|e| {
+        e.attached
+            && e.looks_virtual
+            && !is_win_rdp_display_adapter_name(&e.dev_str)
+            && !is_competing_remote_app_vdd_adapter(&e.dev_str, &e.dev_id)
+            && is_generic_non_mtt_idd_adapter(&e.dev_str, &e.dev_id)
+    });
     let has_unclaimed_virtual = before_attached_virtual
         .iter()
         .any(|d| !already_tracked.contains(d));
@@ -6422,22 +6638,30 @@ fn create_virtual_display_internal(
         ((before_attached_virtual.len() + 1) as u32).clamp(1, 4)
     };
 
+    let started_at = std::time::Instant::now();
+    let deadline = started_at + std::time::Duration::from_secs(32);
     let mut provisioned_mtt = false;
+    let mut attempted_provision_mtt = false;
     if !has_windows_virtual_display_driver() {
         if !allow_auto_install {
-            dump_win_display_adapters_for_diag("driver_not_installed");
-            return Err("VIRTUAL_DISPLAY_IDD_MISSING: no Windows Virtual Display Driver (MttVDD / IddSampleDriver / ParsecVDD / SudoVDA) installed on the host".into());
+            if !has_attached_generic_idd {
+                dump_win_display_adapters_for_diag("driver_not_installed");
+                return Err("VIRTUAL_DISPLAY_IDD_MISSING: no Windows Virtual Display Driver (MttVDD / IddSampleDriver / ParsecVDD / SudoVDA) installed on the host".into());
+            }
+        } else {
+            attempted_provision_mtt = true;
+            crate::win_vdd::ensure_windows_vdd_provisioned_and_active(
+                target_w,
+                target_h,
+                target_hz,
+                desired_mtt_count,
+            )?;
+            invalidate_windows_vdd_cache();
+            provisioned_mtt = true;
         }
-        crate::win_vdd::ensure_windows_vdd_provisioned_and_active(
-            target_w,
-            target_h,
-            target_hz,
-            desired_mtt_count,
-        )?;
-        invalidate_windows_vdd_cache();
-        provisioned_mtt = true;
     } else {
         if crate::win_vdd::is_mtt_vdd_wudf_registered() {
+            attempted_provision_mtt = true;
             if let Err(err) = crate::win_vdd::ensure_windows_vdd_provisioned_and_active(
                 target_w,
                 target_h,
@@ -6447,8 +6671,27 @@ fn create_virtual_display_internal(
                 kuku_proto::record_diag(
                     kuku_proto::DiagLevel::Warn,
                     "win.vdd",
-                    &format!("ensure_windows_vdd_provisioned_and_active failed: {err}"),
+                    &format!(
+                        "ensure_windows_vdd_provisioned_and_active failed elapsed_ms={}: {err}",
+                        started_at.elapsed().as_millis()
+                    ),
                 );
+                let has_adoptable_virtual_output = enumerate_win_display_adapter_entries()
+                    .iter()
+                    .any(|e| {
+                        e.looks_virtual
+                            && !is_win_rdp_display_adapter_name(&e.dev_str)
+                            && !is_competing_remote_app_vdd_adapter(&e.dev_str, &e.dev_id)
+                            && (e.attached
+                                || !is_generic_non_mtt_idd_adapter(&e.dev_str, &e.dev_id))
+                    });
+                if !has_adoptable_virtual_output {
+                    invalidate_windows_vdd_cache();
+                    dump_win_display_adapters_for_diag("mtt_provision_failed_no_vdd_output");
+                    return Err(format!(
+                        "VIRTUAL_DISPLAY_PROVISION_FAILED: MttVDD is registered but ensure_windows_vdd_provisioned_and_active failed with zero adoptable virtual outputs: {err}"
+                    ));
+                }
             } else {
                 provisioned_mtt = true;
             }
@@ -6458,13 +6701,38 @@ fn create_virtual_display_internal(
             let _ = run_windows_idd_toggle(true);
         }
     }
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "win.vdd",
+        &format!(
+            "create_virtual_display phase=provision elapsed_ms={} provisioned_mtt={provisioned_mtt} attempted_provision_mtt={attempted_provision_mtt} target={target_w}x{target_h}@{target_hz}",
+            started_at.elapsed().as_millis(),
+        ),
+    );
 
     for pass in 0..2u8 {
+        if std::time::Instant::now() >= deadline {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Error,
+                "win.vdd",
+                &format!(
+                    "create_virtual_display phase=timeout elapsed_ms={} pass={pass} target={target_w}x{target_h}@{target_hz}",
+                    started_at.elapsed().as_millis(),
+                ),
+            );
+            dump_win_display_adapters_for_diag("create_timeout");
+            return Err(format!(
+                "VIRTUAL_DISPLAY_TIMEOUT: exceeded 32s deadline after {}ms while creating {target_w}x{target_h}@{target_hz}",
+                started_at.elapsed().as_millis(),
+            ));
+        }
         if pass == 1 {
-            if !allow_auto_install || provisioned_mtt {
+            if !allow_auto_install || provisioned_mtt || attempted_provision_mtt {
                 break;
             }
             // Stale third-party registry remnants produced 0 virtual outputs; auto-provision MttVDD!
+            attempted_provision_mtt = true;
+            let pass1_prov_start = std::time::Instant::now();
             crate::win_vdd::ensure_windows_vdd_provisioned_and_active(
                 target_w,
                 target_h,
@@ -6472,10 +6740,39 @@ fn create_virtual_display_internal(
                 desired_mtt_count,
             )?;
             invalidate_windows_vdd_cache();
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "win.vdd",
+                &format!(
+                    "create_virtual_display phase=pass1_provision elapsed_ms={} total_elapsed_ms={}",
+                    pass1_prov_start.elapsed().as_millis(),
+                    started_at.elapsed().as_millis(),
+                ),
+            );
         }
 
+        let pass_started = std::time::Instant::now();
+        let mut extend_budget: u8 = 2;
+        let mut failed_devices: std::collections::HashSet<(String, u32, u32)> =
+            std::collections::HashSet::new();
         let max_attempts = if allow_auto_install { 24u8 } else { 6u8 };
         for attempt in 0..max_attempts {
+            if std::time::Instant::now() >= deadline {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Error,
+                    "win.vdd",
+                    &format!(
+                        "create_virtual_display phase=timeout elapsed_ms={} pass={pass} attempt={attempt} extend_used={}",
+                        started_at.elapsed().as_millis(),
+                        2u8.saturating_sub(extend_budget),
+                    ),
+                );
+                dump_win_display_adapters_for_diag("create_timeout");
+                return Err(format!(
+                    "VIRTUAL_DISPLAY_TIMEOUT: exceeded 32s deadline after {}ms while creating {target_w}x{target_h}@{target_hz}",
+                    started_at.elapsed().as_millis(),
+                ));
+            }
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(140));
             }
@@ -6491,35 +6788,57 @@ fn create_virtual_display_internal(
 
             let mut applied_w = target_w;
             let mut applied_h = target_h;
-            let mut acquired =
-                try_attach_idle_windows_output(target_w, target_h, target_hz, pos_x, true).or_else(
-                    || {
-                        try_adopt_attached_virtual_windows_output(
-                            target_w,
-                            target_h,
-                            target_hz,
-                            pos_x,
-                            &before_attached_virtual,
-                            &already_tracked,
-                        )
-                    },
-                );
+            let extend_before = extend_budget;
+            let mut acquired = try_attach_idle_windows_output(
+                target_w,
+                target_h,
+                target_hz,
+                pos_x,
+                true,
+                &mut failed_devices,
+            )
+            .or_else(|| {
+                try_adopt_attached_virtual_windows_output(
+                    target_w,
+                    target_h,
+                    target_hz,
+                    pos_x,
+                    &before_attached_virtual,
+                    &already_tracked,
+                    &mut extend_budget,
+                    &mut failed_devices,
+                )
+            });
             if acquired.is_none()
                 && attempt >= 4
                 && (target_w != 1920 || target_h != 1080)
             {
-                acquired = try_attach_idle_windows_output(1920, 1080, 60, pos_x, true).or_else(
-                    || {
-                        try_adopt_attached_virtual_windows_output(
-                            1920,
-                            1080,
-                            60,
-                            pos_x,
-                            &before_attached_virtual,
-                            &already_tracked,
-                        )
-                    },
-                );
+                let mut zero_extend_budget = 0u8;
+                let fallback_extend_budget = if extend_budget < extend_before {
+                    &mut zero_extend_budget
+                } else {
+                    &mut extend_budget
+                };
+                acquired = try_attach_idle_windows_output(
+                    1920,
+                    1080,
+                    60,
+                    pos_x,
+                    true,
+                    &mut failed_devices,
+                )
+                .or_else(|| {
+                    try_adopt_attached_virtual_windows_output(
+                        1920,
+                        1080,
+                        60,
+                        pos_x,
+                        &before_attached_virtual,
+                        &already_tracked,
+                        fallback_extend_budget,
+                        &mut failed_devices,
+                    )
+                });
                 if acquired.is_some() {
                     applied_w = 1920;
                     applied_h = 1080;
@@ -6569,11 +6888,39 @@ fn create_virtual_display_internal(
                     .or_else(|| mons.last())
                     .map(|m| m.id.clone())
                     .unwrap_or_else(|| "display-1".into());
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "win.vdd",
+                    &format!(
+                        "create_virtual_display phase=acquired elapsed_ms={} pass_elapsed_ms={} pass={pass} attempt={attempt} dev={dev_name} mode={applied_w}x{applied_h} extend_used={}",
+                        started_at.elapsed().as_millis(),
+                        pass_started.elapsed().as_millis(),
+                        2u8.saturating_sub(extend_budget),
+                    ),
+                );
                 return Ok(new_id);
             }
         }
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Info,
+            "win.vdd",
+            &format!(
+                "create_virtual_display phase=pass_exhausted pass={pass} pass_elapsed_ms={} total_elapsed_ms={} extend_used={}",
+                pass_started.elapsed().as_millis(),
+                started_at.elapsed().as_millis(),
+                2u8.saturating_sub(extend_budget),
+            ),
+        );
     }
 
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Warn,
+        "win.vdd",
+        &format!(
+            "create_virtual_display phase=no_idle_output total_elapsed_ms={}",
+            started_at.elapsed().as_millis(),
+        ),
+    );
     dump_win_display_adapters_for_diag("no_idle_output_after_init");
     Err("VIRTUAL_DISPLAY_IDD_MISSING: no idle Windows virtual display output found after driver initialization".into())
 }
@@ -11179,11 +11526,22 @@ impl SystemDesktopInputDispatcher {
                 self.bound_desktop.clear();
                 continue;
             }
-            match rrx.recv_timeout(std::time::Duration::from_millis(280)) {
+            let timeout_ms = super::compute_win_input_dispatch_timeout_ms(packet);
+            match rrx.recv_timeout(std::time::Duration::from_millis(timeout_ms)) {
                 Ok((true, buttons, mods)) => return Ok((buttons, mods)),
-                Ok((false, _, _)) | Err(_) => {
+                Ok((false, _, _)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     self.tx = None;
                     self.bound_desktop.clear();
+                    if attempt == 1 {
+                        return Err("win_system_input_worker_failed".into());
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    self.tx = None;
+                    self.bound_desktop.clear();
+                    if matches!(packet, KrpInputPacket::TextCommit(_)) {
+                        return Err("win_system_input_text_commit_timeout".into());
+                    }
                     if attempt == 1 {
                         return Err("win_system_input_worker_failed".into());
                     }
@@ -11212,6 +11570,9 @@ fn dispatch_via_system_desktop_input_worker(
         }
         Err(err) => {
             drop(guard);
+            if err == "win_system_input_text_commit_timeout" {
+                return Err(err);
+            }
             let _ = sync_calling_thread_to_input_desktop();
             let live_mon = resolve_live_monitor_on_current_desktop(monitor);
             if dispatch_input_inner(&live_mon, state, packet, true).is_ok() {
@@ -14792,6 +15153,28 @@ fn maybe_dodge_host_guard_from_remote_pointer(sx: i32, sy: i32) {
     }
 }
 
+static LAST_WIN_SEND_INPUT_ERR: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+fn log_system_worker_send_input_short(sent: u32, expected: u32, err: u32) {
+    static LAST_WARN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now_ms = win_monotonic_ms().max(1);
+    let prev = LAST_WARN_MS.load(Ordering::Relaxed);
+    if (prev == 0 || now_ms.saturating_sub(prev) >= 5_000)
+        && LAST_WARN_MS
+            .compare_exchange(prev, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+    {
+        kuku_proto::record_diag(
+            kuku_proto::DiagLevel::Warn,
+            "host.input",
+            &format!(
+                "System desktop worker SendInput short write after desktop sync (sent={sent} expected={expected} last_err={err})"
+            ),
+        );
+    }
+}
+
 fn send_inputs(inputs: &[INPUT]) -> bool {
     if inputs.is_empty() || cfg!(test) {
         return true;
@@ -14805,10 +15188,98 @@ fn send_inputs(inputs: &[INPUT]) -> bool {
         let expected = inputs.len() as u32;
         if sent == 0 && IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
             let _ = sync_calling_thread_to_input_desktop();
-            return SendInput(expected, inputs.as_ptr(), size_of::<INPUT>() as i32) == expected;
+            let retry_sent = SendInput(expected, inputs.as_ptr(), size_of::<INPUT>() as i32);
+            if retry_sent < expected {
+                let err = GetLastError();
+                LAST_WIN_SEND_INPUT_ERR.store(err, Ordering::Relaxed);
+                log_system_worker_send_input_short(retry_sent, expected, err);
+                return false;
+            }
+            LAST_WIN_SEND_INPUT_ERR.store(0, Ordering::Relaxed);
+            return true;
         }
-        sent == expected
+        if sent < expected {
+            let err = GetLastError();
+            LAST_WIN_SEND_INPUT_ERR.store(err, Ordering::Relaxed);
+            if IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
+                log_system_worker_send_input_short(sent, expected, err);
+            }
+            return false;
+        }
+        LAST_WIN_SEND_INPUT_ERR.store(0, Ordering::Relaxed);
+        true
     }
+}
+
+fn maybe_log_win_hid_key_diag(via_uac_bridge: bool, sent_ok: bool) {
+    if cfg!(test) {
+        return;
+    }
+    let vm_guest = is_foreground_or_focus_vm_guest_window_cached();
+    let exceeds_uipi = foreground_window_exceeds_own_uipi_cached();
+    if !vm_guest && !exceeds_uipi {
+        return;
+    }
+    static LAST_LOG_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LAST_LOG_FG: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let fg = unsafe { GetForegroundWindow() };
+    let fg_key = fg as usize;
+    let now_ms = win_monotonic_ms().max(1);
+    let prev_ms = LAST_LOG_MS.load(Ordering::Relaxed);
+    let prev_fg = LAST_LOG_FG.load(Ordering::Relaxed);
+    let fg_changed = fg_key != prev_fg;
+    if prev_ms > 0 && now_ms.saturating_sub(prev_ms) < if fg_changed { 250 } else { 5_000 } {
+        return;
+    }
+    if fg_changed {
+        if LAST_LOG_FG
+            .compare_exchange(prev_fg, fg_key, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        LAST_LOG_MS.store(now_ms, Ordering::Relaxed);
+    } else if LAST_LOG_MS
+        .compare_exchange(prev_ms, now_ms, Ordering::SeqCst, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let focus = unsafe {
+        let mut gti: GUITHREADINFO = zeroed();
+        gti.cb_size = size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(0, &mut gti) != 0 && !gti.hwnd_focus.is_null() {
+            gti.hwnd_focus
+        } else {
+            fg
+        }
+    };
+    let fg_class = win_hwnd_class_name(fg);
+    let focus_class = if focus == fg {
+        fg_class.clone()
+    } else {
+        win_hwnd_class_name(focus)
+    };
+    let fg_exe = win_hwnd_exe_basename(fg);
+    let focus_exe = if focus == fg {
+        fg_exe.clone()
+    } else {
+        win_hwnd_exe_basename(focus)
+    };
+    let is_system_worker = IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed);
+    let scancode_path = vm_guest;
+    let last_err = if sent_ok || via_uac_bridge {
+        0
+    } else {
+        LAST_WIN_SEND_INPUT_ERR.load(Ordering::Relaxed)
+    };
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "host.input",
+        &format!(
+            "HidKey route: fg_class={fg_class} focus_class={focus_class} fg_exe={fg_exe} focus_exe={focus_exe} vm_guest={vm_guest} exceeds_uipi={exceeds_uipi} via_uac_bridge={via_uac_bridge} scancode_path={scancode_path} sent_ok={sent_ok} is_system_worker={is_system_worker} last_err={last_err}"
+        ),
+    );
 }
 
 fn is_visual_mutating_input_packet(packet: &KrpInputPacket, prev_buttons: u8) -> bool {
@@ -15191,6 +15662,9 @@ fn dispatch_input_inner(
                         state.routed_via_uac_bridge = true;
                         state.uac_bridge_buttons = next_bridge_buttons;
                         state.uac_bridge_mods = next_bridge_mods;
+                    }
+                    if matches!(packet, KrpInputPacket::HidKey { .. }) {
+                        maybe_log_win_hid_key_diag(true, true);
                     }
                     return Ok(());
                 }
@@ -16030,11 +16504,11 @@ fn dispatch_input_inner(
             if cfg!(test) {
                 return Ok(());
             }
-            let (focus_hwnd, is_paced_wnd, is_vm_guest_wnd) = inspect_foreground_for_text_commit();
-            let (total_u16, has_ctrl_vk, chunks) = if is_vm_guest_wnd {
+            let (focus_hwnd, is_paced_wnd, use_vk_ascii) = inspect_foreground_for_text_commit();
+            let (total_u16, _has_ctrl_vk, chunks) = if use_vk_ascii {
                 build_win_vm_text_commit_chunks(text, focus_hwnd)
             } else {
-                build_win_text_commit_chunks(text)
+                build_win_text_commit_chunks_with_cap(text, if is_paced_wnd { 2 } else { 16 })
             };
             if chunks.is_empty() {
                 return Ok(());
@@ -16061,12 +16535,14 @@ fn dispatch_input_inner(
             }
             if saved_mask == 0 {
                 for &(vk, hid) in &[
-                    (0xA2u16, 0xE0u16),
-                    (0xA3, 0xE4),
-                    (0xA4, 0xE2),
-                    (0xA5, 0xE6),
-                    (0x5B, 0xE3),
-                    (0x5C, 0xE7),
+                    (0xA2u16, 0xE0u16), // LCtrl
+                    (0xA0, 0xE1),       // LShift
+                    (0xA3, 0xE4),       // RCtrl
+                    (0xA1, 0xE5),       // RShift
+                    (0xA4, 0xE2),       // LAlt
+                    (0xA5, 0xE6),       // RAlt
+                    (0x5B, 0xE3),       // LWin
+                    (0x5C, 0xE7),       // RWin
                 ] {
                     if (unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000) != 0 {
                         mod_release.push(make_vk_input(vk, hid, false));
@@ -16077,19 +16553,17 @@ fn dispatch_input_inner(
                 !mod_release.is_empty() && !send_inputs(&mod_release);
 
             if !local_uipi_blocked {
-                // 2. Cancel active IME composition window when emitting VK_RETURN / VK_TAB / VK_BACK.
-                let _ime_guard = if has_ctrl_vk {
-                    ScopedWinImeSuspend::try_suspend(focus_hwnd)
-                } else {
-                    None
-                };
+                // 2. Suspend active IME composition window so Chinese/CJK IMEs cannot intercept or
+                //    mangle `TextCommit` events or `VK_RETURN` / `VK_TAB` / `VK_BACK`.
+                let _ime_guard = ScopedWinImeSuspend::try_suspend(focus_hwnd);
 
-                // 3. Chunked & paced `SendInput` (`<= 16` UTF-16 units / `<= 32` `INPUT`s per call, `3ms` sleep
-                //    when `total_u16 > 20` or targeting nested RDP `TscShellContainerClass` / Console hosts).
+                // 3. Chunked & paced `SendInput` (`<= 16` UTF-16 units by default, `<= 2` on nested
+                //    RDP / SSH / terminal / Java / X11 / VNC hosts).
                 let pace = total_u16 > 20 || is_paced_wnd;
+                let pace_ms = if is_paced_wnd { 2 } else { 3 };
                 for (idx, chunk) in chunks.iter().enumerate() {
                     if idx > 0 && pace {
-                        std::thread::sleep(std::time::Duration::from_millis(3));
+                        std::thread::sleep(std::time::Duration::from_millis(pace_ms));
                     }
                     if !send_inputs(chunk) {
                         if idx == 0 {
@@ -16135,9 +16609,14 @@ fn dispatch_input_inner(
     if send_blocked && fail_on_send_blocked {
         return Err("win_send_input_blocked".into());
     }
+    let mut hid_via_uac_bridge = false;
+    let mut hid_sent_ok = !send_blocked;
     if send_blocked && !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
         WIN_SECURE_DESK_CACHE_MS.store(0, Ordering::Relaxed);
-        if !crate::win_service::uac_bridge_dispatch_input(monitor, packet) {
+        if crate::win_service::uac_bridge_dispatch_input(monitor, packet) {
+            hid_via_uac_bridge = true;
+            hid_sent_ok = true;
+        } else {
             static LAST_WIN_INPUT_BLOCK_DIAG_MS: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(0);
             let now_ms = win_monotonic_ms();
@@ -16159,6 +16638,9 @@ fn dispatch_input_inner(
             }
             crate::win_service::nudge_ensure_uac_service_async();
         }
+    }
+    if matches!(packet, KrpInputPacket::HidKey { .. }) {
+        maybe_log_win_hid_key_diag(hid_via_uac_bridge, hid_sent_ok);
     }
     Ok(())
 }
@@ -16433,10 +16915,18 @@ fn make_unicode_input(unit: u16, key_up: bool) -> INPUT {
 /// Segments `TextCommit` text into `SendInput` chunks of at most `16` UTF-16 code units (`<= 32`
 /// `INPUT` structs per chunk), preserving surrogate pairs intact in `[hi_down, lo_down, lo_up, hi_up]`
 /// order and isolating `VK_RETURN` (`\n`), `VK_TAB` (`\t`), and `VK_BACK` (`\x08` / `\x7f`).
+#[cfg(test)]
 fn build_win_text_commit_chunks(text: &str) -> (usize, bool, Vec<Vec<INPUT>>) {
-    const MAX_CHUNK_UTF16_UNITS: usize = 16;
+    build_win_text_commit_chunks_with_cap(text, 16)
+}
+
+fn build_win_text_commit_chunks_with_cap(
+    text: &str,
+    max_units_per_chunk: usize,
+) -> (usize, bool, Vec<Vec<INPUT>>) {
+    let max_chunk_utf16_units = max_units_per_chunk.clamp(1, 16);
     let mut chunks: Vec<Vec<INPUT>> = Vec::new();
-    let mut cur_chunk: Vec<INPUT> = Vec::with_capacity(MAX_CHUNK_UTF16_UNITS * 2);
+    let mut cur_chunk: Vec<INPUT> = Vec::with_capacity(max_chunk_utf16_units * 2);
     let mut cur_units = 0usize;
     let mut total_units = 0usize;
     let mut has_ctrl_vk = false;
@@ -16468,7 +16958,7 @@ fn build_win_text_commit_chunks(text: &str) -> (usize, bool, Vec<Vec<INPUT>>) {
 
         let mut u16_buf = [0u16; 2];
         let encoded = ch.encode_utf16(&mut u16_buf);
-        if cur_units + encoded.len() > MAX_CHUNK_UTF16_UNITS && !cur_chunk.is_empty() {
+        if cur_units + encoded.len() > max_chunk_utf16_units && !cur_chunk.is_empty() {
             chunks.push(std::mem::take(&mut cur_chunk));
             cur_units = 0;
         }
@@ -16502,10 +16992,7 @@ fn hwnd_class_requires_text_pacing(hwnd: *mut c_void) -> bool {
         return false;
     }
     let cls = String::from_utf16_lossy(&buf[..len as usize]);
-    cls.eq_ignore_ascii_case("TscShellContainerClass")
-        || cls.eq_ignore_ascii_case("InputCaptureWindow")
-        || cls.eq_ignore_ascii_case("ConsoleWindowClass")
-        || cls.eq_ignore_ascii_case("CASCADIA_HOSTING_WINDOW_CLASS")
+    super::is_windows_paced_text_window_class(&cls)
 }
 
 /// Builds `SendInput` chunks for hypervisor guest windows (e.g. VMware Workstation `MKSEmbedded` /
@@ -16518,14 +17005,7 @@ fn build_win_vm_text_commit_chunks(text: &str, focus_hwnd: *mut c_void) -> (usiz
     let mut cur_chunk: Vec<INPUT> = Vec::with_capacity(MAX_CHUNK_INPUTS);
     let mut total_units = 0usize;
     let mut has_ctrl_vk = false;
-    let hkl = unsafe {
-        let fg_tid = if !focus_hwnd.is_null() {
-            GetWindowThreadProcessId(focus_hwnd, ptr::null_mut())
-        } else {
-            0
-        };
-        GetKeyboardLayout(fg_tid)
-    };
+    let hkl = unsafe { foreground_keyboard_layout(focus_hwnd) };
     let caps_lock_on = unsafe { (GetKeyState(0x14) & 1) != 0 };
 
     let mut chars = text.chars().peekable();
@@ -16631,6 +17111,19 @@ fn hwnd_is_vm_guest_class(hwnd: *mut c_void) -> bool {
     super::is_windows_vm_guest_window_class(&cls)
 }
 
+fn hwnd_uses_vk_ascii_text_commit(hwnd: *mut c_void) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 96];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return false;
+    }
+    let cls = String::from_utf16_lossy(&buf[..len as usize]);
+    super::is_windows_vk_ascii_text_window_class(&cls)
+}
+
 fn inspect_foreground_for_text_commit() -> (*mut c_void, bool, bool) {
     unsafe {
         const GA_ROOT: u32 = 2;
@@ -16650,10 +17143,12 @@ fn inspect_foreground_for_text_commit() -> (*mut c_void, bool, bool) {
         } else {
             ptr::null_mut()
         };
-        let is_vm_guest = hwnd_is_vm_guest_class(fg)
-            || (focus != fg && hwnd_is_vm_guest_class(focus))
-            || (root != fg && hwnd_is_vm_guest_class(root));
-        (focus, paced, is_vm_guest)
+        let use_vk_ascii = hwnd_uses_vk_ascii_text_commit(fg)
+            || (focus != fg && hwnd_uses_vk_ascii_text_commit(focus))
+            || (root != fg && hwnd_uses_vk_ascii_text_commit(root))
+            || (!focus.is_null() && IsWindowUnicode(focus) == 0)
+            || is_foreground_or_focus_vm_guest_window_cached();
+        (focus, paced, use_vk_ascii)
     }
 }
 
@@ -16742,12 +17237,45 @@ impl Drop for ScopedWinImeSuspend {
     }
 }
 
+unsafe fn foreground_keyboard_layout(hwnd: *mut c_void) -> *mut c_void {
+    let tid = if !hwnd.is_null() {
+        unsafe { GetWindowThreadProcessId(hwnd, ptr::null_mut()) }
+    } else {
+        0
+    };
+    unsafe { GetKeyboardLayout(tid) }
+}
+
+unsafe fn pid_is_vm_guest_process(pid: u32) -> bool {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    if pid == 0 {
+        return false;
+    }
+    let hproc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if hproc.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(hproc, 0, buf.as_mut_ptr(), &mut len) };
+    unsafe {
+        let _ = CloseHandle(hproc);
+    }
+    if ok == 0 || len == 0 {
+        return false;
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    let basename = full.rsplit(['\\', '/']).next().unwrap_or("");
+    super::is_windows_vm_guest_process_name(basename)
+}
+
 fn is_foreground_or_focus_vm_guest_window_cached() -> bool {
     if cfg!(test) {
         return false;
     }
     unsafe {
         const GA_ROOT: u32 = 2;
+        const GA_ROOTOWNER: u32 = 3;
         let fg = GetForegroundWindow();
         let mut gti: GUITHREADINFO = zeroed();
         gti.cb_size = size_of::<GUITHREADINFO>() as u32;
@@ -16761,7 +17289,7 @@ fn is_foreground_or_focus_vm_guest_window_cached() -> bool {
         let now_ms = win_monotonic_ms();
         let prev_ms = WIN_VM_GUEST_CACHE_MS.load(Ordering::Acquire);
         if prev_ms > 0
-            && now_ms.saturating_sub(prev_ms) < 40
+            && now_ms.saturating_sub(prev_ms) < 400
             && WIN_VM_GUEST_CACHE_FG.load(Ordering::Acquire) == fg_key
             && WIN_VM_GUEST_CACHE_FOCUS.load(Ordering::Acquire) == focus_key
         {
@@ -16773,19 +17301,56 @@ fn is_foreground_or_focus_vm_guest_window_cached() -> bool {
         } else {
             ptr::null_mut()
         };
+        let root_owner_fg = if !fg.is_null() {
+            let r = GetAncestor(fg, GA_ROOTOWNER);
+            if r.is_null() { fg } else { r }
+        } else {
+            ptr::null_mut()
+        };
         let root_focus = if !focus.is_null() && focus != fg {
             let r = GetAncestor(focus, GA_ROOT);
             if r.is_null() { focus } else { r }
         } else {
             ptr::null_mut()
         };
-        let is_vm_guest = hwnd_is_vm_guest_class(fg)
+        let root_owner_focus = if !focus.is_null() && focus != fg {
+            let r = GetAncestor(focus, GA_ROOTOWNER);
+            if r.is_null() { focus } else { r }
+        } else {
+            ptr::null_mut()
+        };
+        let mut is_vm_guest = hwnd_is_vm_guest_class(fg)
             || (focus != fg && hwnd_is_vm_guest_class(focus))
             || (root_fg != fg && hwnd_is_vm_guest_class(root_fg))
+            || (root_owner_fg != fg
+                && root_owner_fg != root_fg
+                && hwnd_is_vm_guest_class(root_owner_fg))
             || (!root_focus.is_null()
                 && root_focus != focus
                 && root_focus != root_fg
-                && hwnd_is_vm_guest_class(root_focus));
+                && root_focus != root_owner_fg
+                && hwnd_is_vm_guest_class(root_focus))
+            || (!root_owner_focus.is_null()
+                && root_owner_focus != focus
+                && root_owner_focus != root_focus
+                && root_owner_focus != root_fg
+                && root_owner_focus != root_owner_fg
+                && hwnd_is_vm_guest_class(root_owner_focus));
+        if !is_vm_guest {
+            let mut fg_pid: u32 = 0;
+            if !fg.is_null() {
+                GetWindowThreadProcessId(fg, &mut fg_pid);
+            }
+            if fg_pid != 0 && pid_is_vm_guest_process(fg_pid) {
+                is_vm_guest = true;
+            } else if !focus.is_null() && focus != fg {
+                let mut focus_pid: u32 = 0;
+                GetWindowThreadProcessId(focus, &mut focus_pid);
+                if focus_pid != 0 && focus_pid != fg_pid && pid_is_vm_guest_process(focus_pid) {
+                    is_vm_guest = true;
+                }
+            }
+        }
         WIN_VM_GUEST_CACHE_FG.store(fg_key, Ordering::Release);
         WIN_VM_GUEST_CACHE_FOCUS.store(focus_key, Ordering::Release);
         WIN_VM_GUEST_CACHE_VAL.store(is_vm_guest, Ordering::Release);
@@ -16795,17 +17360,59 @@ fn is_foreground_or_focus_vm_guest_window_cached() -> bool {
 }
 
 fn make_vk_input(vk: u16, hid_usage: u16, pressed: bool) -> INPUT {
-    let scan = unsafe { MapVirtualKeyW(u32::from(vk), 0) } as u16;
+    const MAPVK_VK_TO_VSC: u32 = 0;
+    const MAPVK_VK_TO_VSC_EX: u32 = 4;
+    const VK_PAUSE: u16 = 0x13;
+    let mapped = unsafe {
+        let fg = GetForegroundWindow();
+        let mut gti: GUITHREADINFO = zeroed();
+        gti.cb_size = size_of::<GUITHREADINFO>() as u32;
+        let layout_hwnd = if GetGUIThreadInfo(0, &mut gti) != 0 && !gti.hwnd_focus.is_null() {
+            gti.hwnd_focus
+        } else {
+            fg
+        };
+        let target_hkl = foreground_keyboard_layout(layout_hwnd);
+        let ex = if !target_hkl.is_null() {
+            MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC_EX, target_hkl)
+        } else {
+            0
+        };
+        if ex != 0 {
+            ex
+        } else {
+            let legacy = if !target_hkl.is_null() {
+                MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC, target_hkl)
+            } else {
+                0
+            };
+            if legacy != 0 {
+                legacy
+            } else {
+                let ex_default = MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX);
+                if ex_default != 0 {
+                    ex_default
+                } else {
+                    MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC)
+                }
+            }
+        }
+    };
+    let prefix = mapped >> 8;
+    let scan = (mapped & 0xFF) as u16;
     let mut flags = if pressed { 0 } else { KEYEVENTF_KEYUP };
-    if super::is_windows_extended_vk(vk, hid_usage) {
+    if super::is_windows_extended_vk(vk, hid_usage) || prefix == 0xE0 {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
-    let (w_vk, dw_flags) = if scan != 0 && is_foreground_or_focus_vm_guest_window_cached() {
-        // VMware MKS (`MKSEmbedded`) requires hardware scancodes rather than bare VK codes.
-        (0, flags | KEYEVENTF_SCANCODE)
-    } else {
-        (vk, flags)
-    };
+    let skip_scancode = vk == VK_PAUSE || prefix == 0xE1;
+    let (w_vk, dw_flags) =
+        if scan != 0 && !skip_scancode && is_foreground_or_focus_vm_guest_window_cached() {
+            // VMware MKS (`MKSEmbedded` / `mkssandbox.exe`) requires hardware scancodes; keep
+            // `w_vk: vk` alongside `KEYEVENTF_SCANCODE` for compatibility with VMware 26H1+.
+            (vk, flags | KEYEVENTF_SCANCODE)
+        } else {
+            (vk, flags)
+        };
     INPUT {
         r#type: INPUT_KEYBOARD,
         u: INPUT_UNION {
@@ -18695,6 +19302,9 @@ pub fn get_clipboard() -> Result<String, String> {
         };
         GlobalUnlock(h);
         clip_guard.close_clipboard();
+        if super::looks_like_binary_png_text(&out) {
+            return Ok(String::new());
+        }
         Ok(out)
     }
 }
@@ -18734,6 +19344,9 @@ pub fn set_clipboard(text: &str) -> Result<(), String> {
     {
         return super::test_clipboard_set(text);
     }
+    if super::looks_like_binary_png_text(text) {
+        return Err("INVALID_CLIPBOARD_TEXT_BINARY".to_owned());
+    }
     let mut utf16: Vec<u16> = text.encode_utf16().collect();
     utf16.push(0);
     let bytes = utf16.len() * 2;
@@ -18768,6 +19381,27 @@ pub fn set_clipboard(text: &str) -> Result<(), String> {
             GlobalFree(h);
             clip_guard.close_clipboard();
             return Err(format!("SetClipboardData failed (win32 err={err})"));
+        }
+        // Attach CF_LOCALE matching the user/system LCID so ANSI/MBCS consumers requesting
+        // CF_TEXT convert UTF-16 using the real Windows locale instead of a worker thread default.
+        let mut lcid = GetUserDefaultLCID();
+        if lcid == 0 {
+            lcid = GetSystemDefaultLCID();
+        }
+        if lcid != 0 {
+            let h_loc = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of::<u32>());
+            if !h_loc.is_null() {
+                let p_loc = GlobalLock(h_loc) as *mut u32;
+                if !p_loc.is_null() {
+                    *p_loc = lcid;
+                    GlobalUnlock(h_loc);
+                    if SetClipboardData(CF_LOCALE, h_loc).is_null() {
+                        GlobalFree(h_loc);
+                    }
+                } else {
+                    GlobalFree(h_loc);
+                }
+            }
         }
         clip_guard.close_clipboard();
         let seq_after = GetClipboardSequenceNumber();
@@ -19081,6 +19715,33 @@ pub fn read_local_clipboard_bundle_ex(
                 }
             }
 
+            let mut text_was_binary_png = false;
+            if !text.is_empty() && super::looks_like_binary_png_text(&text) {
+                text_was_binary_png = true;
+                let text_len = text.len();
+                text.clear();
+                static LAST_BIN_PNG_WARN_MS: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let now_ms = super::now_clipboard_epoch_ms();
+                let prev = LAST_BIN_PNG_WARN_MS.load(std::sync::atomic::Ordering::Relaxed);
+                if now_ms.saturating_sub(prev) >= 8_000
+                    && LAST_BIN_PNG_WARN_MS
+                        .compare_exchange(
+                            prev,
+                            now_ms,
+                            std::sync::atomic::Ordering::Relaxed,
+                            std::sync::atomic::Ordering::Relaxed,
+                        )
+                        .is_ok()
+                {
+                    tracing::warn!(
+                        seq,
+                        text_len,
+                        "[WARN] [clipboard] CF_UNICODETEXT matched binary PNG header; cleared text and forcing image probe"
+                    );
+                }
+            }
+
             let png_fmt_name = wide_z("PNG");
             let cf_png = RegisterClipboardFormatW(png_fmt_name.as_ptr());
             let image_png_fmt_name = wide_z("image/png");
@@ -19093,7 +19754,8 @@ pub fn read_local_clipboard_bundle_ex(
             let image_format_present = png_avail || image_png_avail || dibv5_avail || dib_avail;
 
             let probe_image = image_format_present
-                && ((!include_files && has_copy_files)
+                && (text_was_binary_png
+                    || (!include_files && has_copy_files)
                     || should_prefer_win_clipboard_image_over_text(&text));
 
             let mut raw_png: Option<Vec<u8>> = None;
@@ -19503,6 +20165,33 @@ fn win_hwnd_class_name(hwnd: *mut c_void) -> String {
         String::new()
     } else {
         String::from_utf16_lossy(&buf[..len as usize])
+    }
+}
+
+fn win_hwnd_exe_basename(hwnd: *mut c_void) -> String {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    if hwnd.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return String::new();
+        }
+        let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if hproc.is_null() {
+            return String::new();
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(hproc, 0, buf.as_mut_ptr(), &mut len);
+        let _ = CloseHandle(hproc);
+        if ok == 0 || len == 0 {
+            return String::new();
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        full.rsplit(['\\', '/']).next().unwrap_or("").to_owned()
     }
 }
 
@@ -22236,6 +22925,93 @@ mod win_unit_tests {
         assert!(is_mtt_vdd_adapter_string("MttVDD"));
         assert!(is_mtt_vdd_adapter_string("Virtual Display Driver"));
         assert!(!is_mtt_vdd_adapter_string("Microsoft Remote Display Adapter"));
+    }
+
+    #[test]
+    fn third_party_vdd_filtering_and_diag_summary_collapse_dead_slots() {
+        assert!(is_competing_remote_app_vdd_adapter(
+            "todesk virtual display adapter",
+            "root\\display\\0001"
+        ));
+        assert!(is_third_party_remote_vdd_adapter(
+            "todesk virtual display adapter",
+            "root\\display\\0001"
+        ));
+        assert!(is_competing_remote_app_vdd_adapter(
+            "generic virtual display driver",
+            "root\\todeskvdd\\0000"
+        ));
+        assert!(is_competing_remote_app_vdd_adapter(
+            "uu remote display",
+            "root\\display\\0002"
+        ));
+        // Generic non-MttVDD IDDs are distinct from competing remote-app VDDs.
+        for (desc, dev_id) in [
+            ("parsec virtual display adapter", "root\\parsec\\vdd"),
+            ("sudovda virtual display", "root\\sudovda\\0000"),
+            ("usb mobile monitor virtual display", "root\\usbmmidd\\0000"),
+        ] {
+            assert!(is_generic_non_mtt_idd_adapter(desc, dev_id));
+            assert!(!is_competing_remote_app_vdd_adapter(desc, dev_id));
+            assert!(is_third_party_remote_vdd_adapter(desc, dev_id));
+        }
+        assert!(!is_third_party_remote_vdd_adapter(
+            "virtual display driver",
+            "root\\mttvdd\\0000"
+        ));
+        assert!(!is_competing_remote_app_vdd_adapter(
+            "virtual display driver",
+            "root\\mttvdd\\0000"
+        ));
+        assert!(!is_generic_non_mtt_idd_adapter(
+            "virtual display driver",
+            "root\\mttvdd\\0000"
+        ));
+
+        assert_eq!(
+            candidate_refresh_rates_for_mode(60),
+            vec![Some(60), None]
+        );
+        assert_eq!(
+            candidate_refresh_rates_for_mode(120),
+            vec![Some(120), Some(60), None]
+        );
+
+        let mut entries = vec![WinDiagAdapterEntry {
+            dev_name: r"\\.\DISPLAY1".to_owned(),
+            desc: "NVIDIA TITAN X (Pascal)".to_owned(),
+            dev_id_low: r"pci\ven_10de&dev_1b00".to_owned(),
+            attached: true,
+            primary: true,
+            is_virtual: false,
+        }];
+        for idx in 29..53 {
+            entries.push(WinDiagAdapterEntry {
+                dev_name: format!(r"\\.\DISPLAY{idx}"),
+                desc: "Todesk Virtual Display Adapter".to_owned(),
+                dev_id_low: format!(r"root\todeskvdd\{idx:04}"),
+                attached: false,
+                primary: false,
+                is_virtual: true,
+            });
+        }
+        entries.push(WinDiagAdapterEntry {
+            dev_name: r"\\.\DISPLAY53".to_owned(),
+            desc: "Virtual Display Driver".to_owned(),
+            dev_id_low: r"root\mttvdd\0000".to_owned(),
+            attached: false,
+            primary: false,
+            is_virtual: true,
+        });
+        let summary = format_win_display_adapters_diag_summary(&entries);
+        let pos_nvidia = summary.find(r"\\.\DISPLAY1").expect("nvidia present");
+        let pos_mtt = summary.find(r"\\.\DISPLAY53").expect("mttvdd present");
+        let pos_todesk = summary
+            .find("Todesk Virtual Display Adapter x24")
+            .expect("collapsed todesk group");
+        assert!(pos_nvidia < pos_mtt);
+        assert!(pos_mtt < pos_todesk);
+        assert!(summary.len() < 320, "summary too long: {summary}");
     }
 
     #[test]

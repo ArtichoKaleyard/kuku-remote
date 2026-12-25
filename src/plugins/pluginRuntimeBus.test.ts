@@ -19,6 +19,7 @@ import {
   applyPluginTheme,
   canDeliverPluginNotification,
   closePluginBinaryStream,
+  collectHostDesignTokens,
   detectMultiTouchSwipe,
   dispatchPluginSlotAction,
   getActivePluginThemeKey,
@@ -351,5 +352,17 @@ describe("pluginRuntimeBus (ABI v1.2)", () => {
     assert.equal(normalizeCursorCssToShape("none"), "hidden");
     assert.equal(normalizeCursorCssToShape("pointer"), "pointer");
     assert.equal(normalizeCursorCssToShape("default"), "default");
+  });
+
+  it("resolves dark and light design tokens accurately without reading stale opposite-theme styles", () => {
+    const dark = collectHostDesignTokens("dark");
+    assert.equal(dark.theme, "dark");
+    assert.equal(dark.tokens["--kuku-bg"], "#0f172a");
+    assert.equal(dark.tokens["--kuku-fg"], "#f8fafc");
+
+    const light = collectHostDesignTokens("light");
+    assert.equal(light.theme, "light");
+    assert.equal(light.tokens["--kuku-bg"], "#f8fafc");
+    assert.equal(light.tokens["--kuku-fg"], "#0f172a");
   });
 });

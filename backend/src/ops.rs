@@ -7860,6 +7860,7 @@ fn extract_diag_zip_text_entries(
                 | "warnings-errors.log"
                 | "environment.json"
                 | "diagnostic-disk-tail.log"
+                | "prelogin-diag-tail.log"
         ) {
             continue;
         }
@@ -7943,7 +7944,35 @@ pub(crate) fn summarize_remote_host_diag_zip(
     let tail_start = non_empty_lines.len().saturating_sub(line_cap);
     let joined_tail = non_empty_lines[tail_start..].join("\n");
     let scrubbed = kuku_proto::scrub_diagnostic_upload_text(joined_tail.trim());
-    let log_text = keep_tail_chars(&scrubbed, MAX_REMOTE_DIAG_SUMMARY_CHARS);
+
+    const PRELOGIN_TAIL_HEADER: &str = "\n\n--- prelogin-diag-tail.log ---\n";
+    const MAX_PRELOGIN_TAIL_LINES: usize = 60;
+    const MAX_PRELOGIN_TAIL_CHARS: usize = 6_000;
+    let prelogin_section = entries
+        .get("prelogin-diag-tail.log")
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|raw| {
+            let pre_lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+            let pre_start = pre_lines.len().saturating_sub(MAX_PRELOGIN_TAIL_LINES);
+            let pre_joined = pre_lines[pre_start..].join("\n");
+            let pre_scrubbed = kuku_proto::scrub_diagnostic_upload_text(pre_joined.trim());
+            let pre_tail = keep_tail_chars(&pre_scrubbed, MAX_PRELOGIN_TAIL_CHARS);
+            (!pre_tail.trim().is_empty()).then(|| format!("{PRELOGIN_TAIL_HEADER}{pre_tail}"))
+        });
+
+    let log_text = if let Some(section) = prelogin_section {
+        let primary_budget =
+            MAX_REMOTE_DIAG_SUMMARY_CHARS.saturating_sub(section.chars().count());
+        let primary_tail = keep_tail_chars(&scrubbed, primary_budget);
+        if primary_tail.is_empty() {
+            keep_tail_chars(section.trim_start(), MAX_REMOTE_DIAG_SUMMARY_CHARS)
+        } else {
+            format!("{primary_tail}{section}")
+        }
+    } else {
+        keep_tail_chars(&scrubbed, MAX_REMOTE_DIAG_SUMMARY_CHARS)
+    };
 
     let fallback_total = non_empty_lines.len();
     let fallback_alerts = non_empty_lines
@@ -10259,6 +10288,50 @@ mod tests {
             host_arch: "x86_64".into(),
         };
         assert!(super::summarize_remote_host_diag_zip("host-bad", &bad, 100).is_err());
+    }
+
+    #[test]
+    fn remote_host_diag_summary_appends_prelogin_tail_within_char_budget() {
+        let pad = "x".repeat(120);
+        let primary_lines: Vec<String> = (1..=350)
+            .map(|i| format!("2026-12-25T10:00:00Z [INFO] [primary] p-{i} {pad}"))
+            .collect();
+        let primary_log = primary_lines.join("\n");
+
+        let mut prelogin_lines: Vec<String> = (1..=80)
+            .map(|i| format!("2026-12-25T10:01:00Z [WARN] [prelogin] prelogin-line-{i}"))
+            .collect();
+        prelogin_lines.push(
+            "2026-12-25T10:01:01Z [WARN] [prelogin] token=secret_prelogin_tok_1234567890".to_owned(),
+        );
+        let prelogin_log = prelogin_lines.join("\n");
+
+        let zip_bytes = super::build_deflate_zip_bytes(&[
+            ("diagnostic.log", primary_log.as_bytes()),
+            ("prelogin-diag-tail.log", prelogin_log.as_bytes()),
+        ])
+        .expect("build zip");
+        let bundle = kuku_remote::server::RemoteDiagLogsBundle {
+            file_name: "kuku-remote-logs-prelogin.zip".into(),
+            zip_bytes,
+            entries_count: 2,
+            total_lines: 431,
+            warn_error_count: 81,
+            host_version: "0.1.9.041".into(),
+            host_os: "linux".into(),
+            host_arch: "x86_64".into(),
+        };
+
+        let summary =
+            super::summarize_remote_host_diag_zip("host-prelogin", &bundle, 400).expect("summary");
+        assert!(summary.log_text.chars().count() <= super::MAX_REMOTE_DIAG_SUMMARY_CHARS);
+        assert!(summary.log_text.contains("\n\n--- prelogin-diag-tail.log ---\n"));
+        assert!(summary.log_text.contains("prelogin-line-80"));
+        assert!(!summary.log_text.contains("prelogin-line-1\n"));
+        assert!(!summary.log_text.contains("prelogin-line-21\n"));
+        assert!(summary.log_text.contains("prelogin-line-22"));
+        assert!(!summary.log_text.contains("secret_prelogin_tok_1234567890"));
+        assert!(summary.log_text.contains("p-350"));
     }
 
     #[cfg(feature = "role-agent")]

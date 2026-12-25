@@ -45,15 +45,13 @@ import {
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Switch } from "@/components/ui/switch";
 import type { ReactNode } from "react";
-import { ArrowLeft, ChevronRight, CircleUser, Copy, Info, MessageSquare, Plus, ScanLine, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import { ArrowLeft, ChevronRight, Copy, Info, MessageSquare, Plus, ScanLine, ShieldCheck, SlidersHorizontal } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import {
-  lazy,
-  Suspense,
   useCallback,
   useEffect,
   useMemo,
@@ -78,7 +76,10 @@ import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
 import { TotpTwoFactorPanel, type TotpStatusData } from "./TotpTwoFactorPanel";
 import { HostConnectionTotpPanel } from "./HostConnectionTotpPanel";
 import { ThemePaletteControls } from "../theme/ThemePaletteControls";
-import type { PluginIframeSandboxHostContext } from "../plugins/PluginIframeSandbox";
+import {
+  PluginIframeSandbox,
+  type PluginIframeSandboxHostContext,
+} from "../plugins/PluginIframeSandbox";
 import { PluginSlotMount } from "../plugins/PluginSlotMount";
 import { resolveIncomingControllerTransport } from "../utils/lanTransport";
 import { isLocalMacClient } from "../utils/hidKeyMap";
@@ -196,12 +197,6 @@ import {
 } from "../plugins/pluginRegistry";
 import { PluginSettingsSchemaForm } from "../plugins/PluginSettingsSchemaForm";
 import { PluginSlotErrorBoundary } from "../plugins/PluginSlotHost";
-
-const LazyOfficialPluginRichPanel = lazy(() =>
-  import("../plugins/OfficialPluginSettingsPanels").then((m) => ({
-    default: m.OfficialPluginRichPanel,
-  }))
-);
 import {
   captureCustomShortcutFromEvent,
   CUSTOM_STAGE_SHORTCUT_ACTIONS,
@@ -775,10 +770,15 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     return count;
   }, [isStoreChannel, pluginSnapshot]);
   const hasEnabledPlugins = enabledPlugins.length > 0 || customSettingsPluginCount > 0;
-  const safeInitialMenu = normalizeCleanSettingsMenu(
-    initialMenuSection === "account" && !cloudEnabled ? "display" : initialMenuSection,
-    hasEnabledPlugins
-  );
+  const safeInitialMenu: SettingsMenuSection =
+    isMobile && initialMenuSection === "about"
+      ? "about"
+      : !isMobile && initialMenuSection === "shortcuts"
+        ? "shortcuts"
+        : normalizeCleanSettingsMenu(
+            initialMenuSection === "account" && !cloudEnabled ? "display" : initialMenuSection,
+            hasEnabledPlugins
+          );
   const [activeMenu, setActiveMenu] = useState<SettingsMenuSection>(safeInitialMenu);
   const [addSelfHostedModalOpen, setAddSelfHostedModalOpen] = useState(false);
   const [importRelayModalOpen, setImportRelayModalOpen] = useState(false);
@@ -805,12 +805,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [agentOnlyUnlockError, setAgentOnlyUnlockError] = useState<string | null>(null);
   const [mobileSubpage, setMobileSubpage] = useState<SettingsMenuSection | null>(() =>
     isMobile && props.initialMenuSection
-      ? normalizeCleanSettingsMenu(
-          props.initialMenuSection === "account" && !cloudEnabled
-            ? "display"
-            : props.initialMenuSection,
-          hasEnabledPlugins
-        )
+      ? props.initialMenuSection === "about"
+        ? "about"
+        : normalizeCleanSettingsMenu(
+            props.initialMenuSection === "account" && !cloudEnabled
+              ? "display"
+              : props.initialMenuSection,
+            hasEnabledPlugins
+          )
       : null
   );
   const discoveredById = useMemo(() => {
@@ -894,19 +896,26 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   };
 
   useEffect(() => {
-    const resolved = normalizeCleanSettingsMenu(
-      initialMenuSection === "account" && !cloudEnabled ? "display" : initialMenuSection,
-      hasEnabledPlugins
-    );
+    const resolved: SettingsMenuSection =
+      isMobile && initialMenuSection === "about"
+        ? "about"
+        : !isMobile && initialMenuSection === "shortcuts"
+          ? "shortcuts"
+          : normalizeCleanSettingsMenu(
+              initialMenuSection === "account" && !cloudEnabled ? "display" : initialMenuSection,
+              hasEnabledPlugins
+            );
     setActiveMenu(resolved);
     setMobileSubpage(
       isMobile && props.initialMenuSection
-        ? normalizeCleanSettingsMenu(
-            props.initialMenuSection === "account" && !cloudEnabled
-              ? "display"
-              : props.initialMenuSection,
-            hasEnabledPlugins
-          )
+        ? props.initialMenuSection === "about"
+          ? "about"
+          : normalizeCleanSettingsMenu(
+              props.initialMenuSection === "account" && !cloudEnabled
+                ? "display"
+                : props.initialMenuSection,
+              hasEnabledPlugins
+            )
         : null
     );
   }, [initialMenuSection, initialMenuSeq, isMobile, props.initialMenuSection, cloudEnabled, hasEnabledPlugins]);
@@ -962,9 +971,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       lastMobilePage.current = mobileSubpage;
       mobileBackRef.current?.focus({ preventScroll: true });
     } else if (lastMobilePage.current) {
-      mobileHubRef.current?.querySelector<HTMLButtonElement>(
-        '[data-mobile-setting="' + lastMobilePage.current + '"]'
-      )?.focus();
+      const targetBtn =
+        mobileHubRef.current?.querySelector<HTMLButtonElement>(
+          '[data-mobile-setting="' + lastMobilePage.current + '"]'
+        ) ??
+        (lastMobilePage.current === "account"
+          ? mobileHubRef.current?.querySelector<HTMLButtonElement>("[data-mobile-profile]")
+          : null);
+      targetBtn?.focus();
       lastMobilePage.current = null;
     }
   }, [isMobile, mobileSubpage]);
@@ -1900,7 +1914,13 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         .then((st) => setMacPrelogin(st))
         .catch(() => {});
     }
-    if (isWinDesktop && (activeMenu === "general" || !winPrelogin)) {
+    if (
+      isWinDesktop &&
+      (activeMenu === "general" ||
+        activeMenu === "security" ||
+        activeMenu === "permissions" ||
+        !winPrelogin)
+    ) {
       void remoteApi
         .getWindowsPreloginStatus()
         .then((st) => setWinPrelogin(st))
@@ -2616,14 +2636,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         flashTimerRef.current = null;
       }, 1400);
 
-      pendingSearchJumpRef.current = { id, menu, disclosureId };
+      const targetMenu: SettingsMenuSection =
+        isMobile && (id === "sec-about-app" || id === "sec-about-update" || id === "sec-about-changelog")
+          ? "about"
+          : menu;
+      pendingSearchJumpRef.current = { id, menu: targetMenu, disclosureId };
 
       if (isMobile) {
         triggerHapticSafe("light");
-        setActiveMenu(menu);
-        setMobileSubpage(menu);
+        setActiveMenu(targetMenu);
+        setMobileSubpage(targetMenu);
       } else {
-        setActiveMenu(menu);
+        setActiveMenu(targetMenu);
       }
     },
     [isMobile, setDisclosureOpen]
@@ -3005,7 +3029,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       onOpenQrScanner();
     };
     const entries: Array<{
-      key: CleanSettingsMenuSection | "plugins" | "feedback";
+      key: CleanSettingsMenuSection | "about" | "plugins" | "feedback";
       icon: LucideIcon;
       title: string;
       detail: ReactNode;
@@ -3043,9 +3067,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             : t("me.tapToConfigure"),
       },
       {
-        key: "account",
-        icon: CircleUser,
-        title: t("plugins.coreTabAccountAbout"),
+        key: "about",
+        icon: Info,
+        title: isStoreChannel ? t("desk.secAboutApp") : t("mobile.settingsMenuAboutUpdates"),
         detail: <>v{flavorInfo?.app_version ?? "0.1.9"}</>,
       },
       ...(hasEnabledPlugins
@@ -3229,9 +3253,126 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     );
   }
 
+  const currentMobileSection = mobileSubpage ?? activeMenu;
   const activeMobileTitle =
-    menuItems.find((m) => m.key === (mobileSubpage ?? activeMenu))?.label ??
-    t("mobile.tabMe");
+    currentMobileSection === "account"
+      ? t("mobile.meAccountSection")
+      : currentMobileSection === "about"
+        ? isStoreChannel
+          ? t("desk.secAboutApp")
+          : t("mobile.settingsMenuAboutUpdates")
+        : menuItems.find((m) => m.key === currentMobileSection)?.label ??
+          t("mobile.tabMe");
+
+  const renderWindowsServiceBridgeRow = (withDivider = false) => {
+    if (!isWinDesktop || !winPrelogin?.supported) return null;
+    const installed = Boolean(winPrelogin.service_installed);
+    const running = Boolean(winPrelogin.service_running);
+    const statusLabel = installed
+      ? running
+        ? t("kuku.winServiceBridgeRunning")
+        : t("kuku.winServiceBridgeStopped")
+      : t("kuku.winServiceBridgeNotInstalled");
+    return (
+      <div
+        data-win-service-bridge-row=""
+        style={{
+          ...(withDivider
+            ? {
+                borderTop: "1px solid var(--border-subtle)",
+                paddingTop: 8,
+              }
+            : {
+                padding: "10px 12px",
+                borderRadius: 9,
+                background: "var(--bg-elevated)",
+                border: "1px solid var(--border-subtle)",
+              }),
+          display: "flex",
+          flexDirection: "column",
+          gap: 6,
+        }}
+      >
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ flex: "1 1 220px", minWidth: 0 }}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                flexWrap: "wrap",
+              }}
+            >
+              <span style={{ fontSize: 12.5, fontWeight: 600 }}>
+                {t("kuku.winServiceBridgeTitle")}
+              </span>
+              <span
+                className={`kr-status-pill ${installed && running ? "online" : ""}`}
+                style={{ fontSize: 10.5 }}
+              >
+                {statusLabel}
+              </span>
+            </div>
+            <div
+              style={{
+                fontSize: withDivider ? 11.5 : 11,
+                color: "var(--text-muted)",
+                marginTop: withDivider ? 0 : 2,
+                lineHeight: withDivider ? 1.4 : 1.45,
+              }}
+            >
+              {t("kuku.winServiceBridgeDesc")}
+            </div>
+          </div>
+          <Button
+            type="button"
+            variant={installed && running ? "outline" : "default"}
+            size="sm"
+            disabled={winPreloginBusy}
+            style={{ flexShrink: 0 }}
+            onClick={() => {
+              setWinPreloginBusy(true);
+              setWinPreloginMsg(null);
+              void remoteApi
+                .installWindowsPreloginService()
+                .then((st) => {
+                  setWinPrelogin(st);
+                  setWinPreloginMsg(t("kuku.winPreLoginSuccessToast"));
+                  onRefreshAgentStatus();
+                })
+                .catch((err: unknown) => {
+                  setWinPreloginMsg(String(err));
+                })
+                .finally(() => setWinPreloginBusy(false));
+            }}
+          >
+            {installed
+              ? t("kuku.winServiceBridgeRepairBtn")
+              : t("kuku.winServiceBridgeInstallBtn")}
+          </Button>
+        </div>
+        {winPreloginMsg && (
+          <div
+            style={{
+              fontSize: 11.5,
+              color: "var(--accent-primary, #6366f1)",
+              fontWeight: 500,
+            }}
+          >
+            {winPreloginMsg}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const desktopToggleGridStyle: CSSProperties = {
     display: "grid",
@@ -4560,6 +4701,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               </>
             )}
 
+              {!isMobile && (
               <Card
                 id="sec-about-app"
                 data-settings-anchor="sec-about-app"
@@ -4622,6 +4764,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   </div>
                 )}
               </Card>
+              )}
             </>
           )}
 
@@ -7302,6 +7445,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                   : t("kuku.winAdminBtn")}
                             </Button>
                           </div>
+
+                          {renderWindowsServiceBridgeRow(true)}
                         </div>
                       )}
 
@@ -9300,6 +9445,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   </div>
                 )}
 
+                {renderWindowsServiceBridgeRow(false)}
+
                 {agentHostStatus?.supported && !Boolean(desktopPermissions?.supported) && !isIosMobile && (
                   <div
                     style={{
@@ -9711,7 +9858,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 </div>
               </Card>
             )}
-            {Boolean(pluginSnapshot.plugins["kuku.unattended-host"]?.enabled) && !isNativeMobilePlatform && !isWebControllerRuntime() && (keepAwakeStatus === null || keepAwakeStatus.supported) && (
+            {!isNativeMobilePlatform && !isWebControllerRuntime() && (keepAwakeStatus === null || keepAwakeStatus.supported) && (
               <Card
                 id="sec-host-keepawake"
                 data-settings-anchor="sec-host-keepawake"
@@ -9833,7 +9980,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 )}
               </Card>
             )}
-            {Boolean(pluginSnapshot.plugins["kuku.unattended-host"]?.enabled) && !isNativeMobilePlatform && agentHostStatus?.supported && hasPreloginService && (
+            {!isNativeMobilePlatform && agentHostStatus?.supported && hasPreloginService && (
               <Card
                 id="sec-host-prelogin"
                 data-settings-anchor="sec-host-prelogin"
@@ -10337,7 +10484,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           {/* ================= 4B. DISPLAY & NETWORK (Clean Core) ================= */}
           {activeMenu === "display" && (
             <>
-              {Boolean(pluginSnapshot.plugins["kuku.virtual-display"]?.enabled) && (isWinDesktop || isMacDesktop) && agentHostStatus?.supported && (vddStatus === null || vddStatus.supported) && (
+              {(isWinDesktop || isMacDesktop) && agentHostStatus?.supported && (vddStatus === null || vddStatus.supported) && (
                 <Card
                   id="sec-display-virtual"
                   data-settings-anchor="sec-display-virtual"
@@ -12401,40 +12548,20 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </div>
                   </div>
                   <PluginSlotErrorBoundary pluginId={plugin.id}>
-                    <PluginSettingsSchemaForm plugin={plugin} t={t} />
+                    {!plugin.hasRichSettingsPanel && (
+                      <PluginSettingsSchemaForm plugin={plugin} t={t} />
+                    )}
                     {plugin.hasRichSettingsPanel && (
-                      <Suspense
-                        fallback={
-                          <div className="text-xs text-muted-foreground">
-                            {t("plugins.loadingPanel")}
-                          </div>
-                        }
-                      >
-                        <LazyOfficialPluginRichPanel
-                          pluginId={plugin.id}
-                          t={t}
-                          context={{
-                            agentHostStatus,
-                            cloudNodes,
-                            hosts,
-                            selfDeviceId: account?.device_id ?? null,
-                            hostTotpStatus,
-                            hasStaticPin: Boolean(
-                              agentHostStatus?.has_static_pin ||
-                                agentHostStatus?.has_custom_password
-                            ),
-                            onRefreshAgentStatus,
-                            onRefreshHostTotp: refreshHostTotpStatus,
-                            onShowToast,
-                            onUpdateTerminalAndMcpOptions: props.onUpdateTerminalAndMcpOptions,
-                            onUpdatePortMappingOptions: props.onUpdatePortMappingOptions,
-                            onOpenLegacyFullSettings: () => setActiveMenu("private_net"),
-                            onOpenShortcutsSettings: () => setActiveMenu("shortcuts"),
-                            onOpenDisplaySettings: () => setActiveMenu("display"),
-                            onOpenGeneralSettings: () => setActiveMenu("general"),
-                          }}
-                        />
-                      </Suspense>
+                      <PluginIframeSandbox
+                        pluginId={plugin.id}
+                        entryPath="ui/index.html?surface=settings"
+                        permissions={plugin.permissions}
+                        title={t(plugin.titleKey)}
+                        hostContext={props.sandboxHostContext}
+                        allowStaticBundledInStore={plugin.storeBundled}
+                        autoHeight={{ min: 64, max: 680 }}
+                        className="block h-[136px] w-full border-0 bg-transparent transition-[height] duration-150"
+                      />
                     )}
                   </PluginSlotErrorBoundary>
                 </Card>
@@ -13287,7 +13414,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   data-flash={flashingAnchor === "sec-about-update" ? "true" : undefined}
                 >
                   <AppUpdateCard
-                    currentVersion={flavorInfo?.app_version ?? "0.1.8.0015"}
+                    currentVersion={flavorInfo?.app_version ?? "0.1.9"}
                     language={language}
                     t={t}
                     onShowToast={onShowToast}
@@ -13316,7 +13443,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     <div style={{ fontSize: 16, fontWeight: 700 }}>{t("app.brand")}</div>
                     <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 4 }}>
                       {t("app.aboutCurrentVersion", {
-                        version: flavorInfo?.app_version ?? "0.1.8.0010",
+                        version: flavorInfo?.app_version ?? "0.1.9",
                       })}{" "}
                       · {t("app.aboutPlatformBadge", { platform: flavorInfo?.os_platform ?? "native" })}
                     </div>
@@ -13348,19 +13475,21 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       >
                         {t("app.aboutFeedbackEntryBtn")}
                       </Button>
-                      <Button
-                        type="button"
-                        variant="outline" size="sm"
-                        onClick={() => onOpenAboutFeedback?.("history")}
-                      >
-                        {t("app.aboutTabHistory", { count: "..." }).replace(" (...)", "")}
-                      </Button>
+                      {!isStoreChannel && (
+                        <Button
+                          type="button"
+                          variant="outline" size="sm"
+                          onClick={() => onOpenAboutFeedback?.("about", { focusChangelog: true })}
+                        >
+                          {t("app.aboutChangelogHeading")}
+                        </Button>
+                      )}
                     </div>
                   )}
                 </div>
               </Card>
 
-              {cloudEnabled && (
+              {cloudEnabled && !isStoreChannel && (
                 <Card
                   id="sec-about-changelog"
                   data-settings-anchor="sec-about-changelog"

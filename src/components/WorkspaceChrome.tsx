@@ -244,7 +244,7 @@ export function WorkspaceHeader({ model, pane, showAdd, showRefresh, railCollaps
   const title = { devices: {device:t("bento.navHome"),manager:t("bento.navDeviceMgr"),
     assist:t("bento.navRemoteConnect"),toolbox:t("bento.navToolbox")}[pane],
     assist:t("bento.navRemoteConnect"), wall:t("proHome.toolbarWall"), stage:t("bento.navRemoteConnect"),
-    transfer:t("proHome.toolbarTransfer"), apps:t("proHome.toolbarTransfer"), settings:t("desk.settings"),
+    transfer:t("proHome.toolbarTransfer"), apps:t("mobile.tabApps"), settings:t("desk.settings"),
     plugins:isStoreChannel ? t("plugins.navTitleStore") : t("plugins.navTitle"), terminal:t("desk.terminal"),
   }[activeSection];
   return <header className="ku-topbar" data-tauri-drag-region>

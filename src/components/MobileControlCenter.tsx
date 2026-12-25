@@ -51,7 +51,7 @@ import {
 import {
   computeMatchedSecondDisplayResolution,
   shouldAutoEnableHiDpi,
-} from "./WirelessSecondDisplayModal";
+} from "../utils/secondDisplayEligibility";
 import type {
   DisplayResolutionRequestSpec,
   SavedDisplayResolutionPolicy,

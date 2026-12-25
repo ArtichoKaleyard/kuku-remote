@@ -77,6 +77,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Configure Git credentials for private sibling repos (if configured)
+        env:
+          KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
+        run: |
+          if [[ -n "${KUKU_OSS_READ_TOKEN:-}" ]]; then
+            git config --global url."https://x-access-token:${KUKU_OSS_READ_TOKEN}@github.com/kukuvm/".insteadOf "https://github.com/kukuvm/"
+          fi
+
       - uses: pnpm/action-setup@v4
         with:
           version: 9
@@ -85,10 +93,12 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Frontend i18n & Vite (Tauri + Web) build gate
+      - name: Frontend i18n, plugin unit tests & Vite (Tauri + Web) build gate
         run: |
           pnpm install --frozen-lockfile
           pnpm run i18n:check
+          node --experimental-strip-types --test src/plugins/*.test.ts
+          node scripts/fetch-official-plugins.mjs --profile offline-full
           pnpm run build
           pnpm run build:web
 
@@ -149,6 +159,7 @@ jobs:
           cargo clippy -p kuku-web-wasm --target wasm32-unknown-unknown -- -D warnings
           pnpm install --frozen-lockfile
           pnpm run i18n:check
+          node scripts/fetch-official-plugins.mjs --profile offline-full
           pnpm run build
           pnpm run build:web
 
@@ -194,6 +205,7 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "12.3"
         run: |
           pnpm install --frozen-lockfile
+          node scripts/fetch-official-plugins.mjs --profile offline-full
           pnpm run build
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy --target x86_64-apple-darwin -p kuku-remote -p kuku-remote-backend -p kuku-remote-app -p kuku-remote-lite -p kuku-remote-agent -p kuku-cli --all-targets -- -D warnings
@@ -234,6 +246,7 @@ jobs:
       - shell: bash
         run: |
           pnpm install --frozen-lockfile
+          node scripts/fetch-official-plugins.mjs --profile offline-full
           pnpm run build
           cargo clippy -p kuku-remote -p kuku-remote-backend -p kuku-web-wasm -p kuku-remote-agent -p kuku-cli -p kuku-remote-app -p kuku-remote-lite --all-targets -- -D warnings
 

@@ -134,6 +134,7 @@ struct HotUiPersistedState {
 }
 
 #[cfg(not(any(
+    feature = "store-channel",
     target_os = "ios",
     all(target_os = "android", not(feature = "role-agent"))
 )))]
@@ -390,6 +391,7 @@ pub fn init_hot_ui_on_startup(data_dir: &Path) {
 /// attempt counter so two consecutive crashes automatically roll back to factory UI).
 pub fn get_hot_ui_boot_descriptor_inner(data_dir: &Path) -> HotUiBootDescriptor {
     #[cfg(any(
+        feature = "store-channel",
         target_os = "ios",
         all(target_os = "android", not(feature = "role-agent"))
     ))]
@@ -399,6 +401,7 @@ pub fn get_hot_ui_boot_descriptor_inner(data_dir: &Path) -> HotUiBootDescriptor 
     }
 
     #[cfg(not(any(
+        feature = "store-channel",
         target_os = "ios",
         all(target_os = "android", not(feature = "role-agent"))
     )))]
@@ -663,6 +666,7 @@ pub(crate) fn prune_hot_ui_newer_than(data_dir: &Path, max_ver: &str) {
 }
 
 #[cfg(not(any(
+    feature = "store-channel",
     target_os = "ios",
     all(target_os = "android", not(feature = "role-agent"))
 )))]
@@ -770,6 +774,7 @@ fn prune_unused_hot_ui_dirs(root: &Path, keep_a: Option<&str>, keep_b: Option<&s
 }
 
 #[cfg(not(any(
+    feature = "store-channel",
     target_os = "ios",
     all(target_os = "android", not(feature = "role-agent"))
 )))]
@@ -787,6 +792,7 @@ fn is_safe_rel_path(rel: &str) -> bool {
 
 /// Serves static files from `<data_dir>/hot_ui/v<ver>/<path>` for the `kukuota` URI scheme.
 #[cfg(not(any(
+    feature = "store-channel",
     target_os = "ios",
     all(target_os = "android", not(feature = "role-agent"))
 )))]
@@ -820,6 +826,7 @@ pub fn resolve_kukuota_asset(
 }
 
 #[cfg(not(any(
+    feature = "store-channel",
     target_os = "ios",
     all(target_os = "android", not(feature = "role-agent"))
 )))]
@@ -1374,6 +1381,7 @@ pub fn emit_app_update_progress_for_run(
 #[cfg(any(
     test,
     not(any(
+        feature = "store-channel",
         target_os = "ios",
         all(target_os = "android", not(feature = "role-agent"))
     ))
@@ -1434,6 +1442,7 @@ fn html_references_script_src(html: &str, clean_js: &str) -> bool {
 #[cfg(any(
     test,
     not(any(
+        feature = "store-channel",
         target_os = "ios",
         all(target_os = "android", not(feature = "role-agent"))
     ))
@@ -1472,6 +1481,7 @@ fn validate_staged_ui_entry_script(staging_dir: &Path, clean_js: &str) -> Result
 #[cfg(any(
     test,
     not(any(
+        feature = "store-channel",
         target_os = "ios",
         all(target_os = "android", not(feature = "role-agent"))
     ))
@@ -1483,6 +1493,7 @@ pub fn extract_safe_ui_tar_gz(tar_gz_bytes: &[u8], dest_dir: &Path) -> Result<us
 #[cfg(any(
     test,
     not(any(
+        feature = "store-channel",
         target_os = "ios",
         all(target_os = "android", not(feature = "role-agent"))
     ))
@@ -1497,6 +1508,7 @@ pub fn extract_safe_ui_tar_gz_file(archive_path: &Path, dest_dir: &Path) -> Resu
 #[cfg(any(
     test,
     not(any(
+        feature = "store-channel",
         target_os = "ios",
         all(target_os = "android", not(feature = "role-agent"))
     ))
@@ -1667,6 +1679,7 @@ fn extract_safe_ui_tar_gz_reader<R: std::io::Read>(
 #[cfg(any(
     test,
     not(any(
+        feature = "store-channel",
         target_os = "ios",
         all(target_os = "android", not(feature = "role-agent"))
     ))
@@ -1679,6 +1692,7 @@ fn trim_tar_field(bytes: &[u8]) -> String {
 #[cfg(any(
     test,
     not(any(
+        feature = "store-channel",
         target_os = "ios",
         all(target_os = "android", not(feature = "role-agent"))
     ))
@@ -1745,22 +1759,6 @@ pub(crate) fn compute_file_sha256_streaming(path: &Path) -> Result<(String, u64)
     Ok((hex_lower_32(&hasher.finalize()), total))
 }
 
-#[cfg(any(
-    test,
-    not(any(
-        target_os = "ios",
-        all(target_os = "android", not(feature = "role-agent"))
-    ))
-))]
-fn parse_content_range_total_len(raw_hdr: &str) -> Option<u64> {
-    let (_, total_part) = raw_hdr.trim().rsplit_once('/')?;
-    let trimmed = total_part.trim();
-    if trimmed == "*" || trimmed.is_empty() {
-        return None;
-    }
-    trimmed.parse::<u64>().ok().filter(|&v| v > 0)
-}
-
 /// Parses a `Content-Range` header of the form `bytes <start>-<end>/<total|*>`.
 /// Returns `(start, Option<total>)` on success, rejecting `bytes */<total>` and malformed headers.
 #[cfg(any(
@@ -1807,6 +1805,27 @@ fn parse_content_range_start(header_val: &str) -> Option<(u64, Option<u64>)> {
         all(target_os = "android", not(feature = "role-agent"))
     ))
 ))]
+fn response_explicitly_denies_byte_ranges(headers: &reqwest::header::HeaderMap) -> bool {
+    for val in headers.get_all(reqwest::header::ACCEPT_RANGES) {
+        let Ok(s) = val.to_str() else {
+            continue;
+        };
+        for token in s.split(',').map(str::trim) {
+            if token.eq_ignore_ascii_case("none") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
 fn response_supports_byte_ranges(headers: &reqwest::header::HeaderMap) -> bool {
     let mut saw_bytes = false;
     for val in headers.get_all(reqwest::header::ACCEPT_RANGES) {
@@ -1823,6 +1842,32 @@ fn response_supports_byte_ranges(headers: &reqwest::header::HeaderMap) -> bool {
         }
     }
     saw_bytes
+}
+
+/// Validates a `206 Partial Content` probe response to `Range: bytes=0-0`: returns the total
+/// content length when `Content-Range` is `bytes 0-0/<total>` and `Accept-Ranges: none` is absent.
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+fn parse_probe_206_total_len(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    if response_explicitly_denies_byte_ranges(headers) {
+        return None;
+    }
+    let cr_raw = headers
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?;
+    let (start, total_opt) = parse_content_range_start(cr_raw)?;
+    let total = total_opt?;
+    let (_, tail) = cr_raw.trim().split_once(' ')?;
+    let (range_part, _) = tail.trim().split_once('/')?;
+    let (_, end_s) = range_part.trim().split_once('-')?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    (start == 0 && end == 0 && total > 0).then_some(total)
 }
 
 #[cfg(any(
@@ -2239,6 +2284,27 @@ async fn download_ota_parallel_ranges(
     Ok(())
 }
 
+#[cfg(test)]
+async fn stream_ota_single_response_to_file(
+    resp: reqwest::Response,
+    fallback_resume_url: &str,
+    tmp_path: &Path,
+    expected_sha256: &str,
+    fast_failover: bool,
+    reporter: std::sync::Arc<MonotonicDownloadReporter>,
+) -> Result<(), String> {
+    stream_ota_single_response_to_file_at_offset(
+        resp,
+        fallback_resume_url,
+        tmp_path,
+        expected_sha256,
+        fast_failover,
+        0,
+        reporter,
+    )
+    .await
+}
+
 #[cfg(any(
     test,
     not(any(
@@ -2246,12 +2312,13 @@ async fn download_ota_parallel_ranges(
         all(target_os = "android", not(feature = "role-agent"))
     ))
 ))]
-async fn stream_ota_single_response_to_file(
+async fn stream_ota_single_response_to_file_at_offset(
     mut resp: reqwest::Response,
     fallback_resume_url: &str,
     tmp_path: &Path,
     expected_sha256: &str,
     fast_failover: bool,
+    initial_offset: u64,
     reporter: std::sync::Arc<MonotonicDownloadReporter>,
 ) -> Result<(), String> {
     use sha2::{Digest, Sha256};
@@ -2259,12 +2326,28 @@ async fn stream_ota_single_response_to_file(
 
     const FLUSH_CHUNK_BYTES: usize = 256 * 1024;
     const FAST_FAILOVER_MIN_BPS: u64 = 48 * 1024;
-    const MAX_SINGLE_STREAM_RESUME_RETRIES: u8 = 3;
+    const MAX_CONSECUTIVE_RESUME_FAILURES: u8 = 3;
+    const MAX_TOTAL_SINGLE_STREAM_RESUMES: u8 = 12;
     const RESUME_PRIMARY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
     const RESUME_DIRECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
-    let mut total_bytes = resp.content_length().unwrap_or(0);
-    let mut accept_ranges = response_supports_byte_ranges(resp.headers());
+    let mut total_bytes = if initial_offset > 0 {
+        resp.headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range_start)
+            .and_then(|(_, t)| t)
+            .unwrap_or_else(|| {
+                resp.content_length()
+                    .map(|len| initial_offset.saturating_add(len))
+                    .unwrap_or(0)
+            })
+    } else {
+        resp.content_length().unwrap_or(0)
+    };
+    let mut accept_ranges = response_supports_byte_ranges(resp.headers())
+        || (resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+            && !response_explicitly_denies_byte_ranges(resp.headers()));
     let resume_url = {
         let u = resp.url().as_str();
         if u.is_empty() {
@@ -2276,10 +2359,14 @@ async fn stream_ota_single_response_to_file(
     let tmp_init = tmp_path.to_path_buf();
     let writer = tokio::task::spawn_blocking(
         move || -> Result<std::sync::Arc<std::sync::Mutex<std::fs::File>>, String> {
-            let f = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).write(true);
+            if initial_offset > 0 {
+                opts.append(true);
+            } else {
+                opts.truncate(true);
+            }
+            let f = opts
                 .open(&tmp_init)
                 .map_err(|e| format!("创建临时更新包失败: {e}"))?;
             Ok(std::sync::Arc::new(std::sync::Mutex::new(f)))
@@ -2291,8 +2378,10 @@ async fn stream_ota_single_response_to_file(
     reporter.report_initial_or_preserve(total_bytes);
     let mut sha_ctx = Sha256::new();
     let mut buf: Vec<u8> = Vec::with_capacity(FLUSH_CHUNK_BYTES + 65_536);
-    let mut downloaded = 0u64;
-    let mut resume_retries = 0u8;
+    let mut downloaded = initial_offset;
+    let mut last_progress_at_resume = initial_offset;
+    let mut consecutive_resume_failures = 0u8;
+    let mut total_resumes = 0u8;
     let started = std::time::Instant::now();
 
     loop {
@@ -2344,12 +2433,20 @@ async fn stream_ota_single_response_to_file(
                     break;
                 }
             }
-            Err(e) => Some(format!("流式读取更新包中断: {e}")),
+            Err(e) => Some(format!(
+                "流式读取更新包中断: {}",
+                kuku_remote::cloud::format_reqwest_error(&e)
+            )),
         };
 
         let drop_reason = maybe_resume_reason.unwrap_or_else(|| "流式读取更新包中断".into());
+        if downloaded > last_progress_at_resume {
+            consecutive_resume_failures = 0;
+            last_progress_at_resume = downloaded;
+        }
         let can_resume = !fast_failover
-            && resume_retries < MAX_SINGLE_STREAM_RESUME_RETRIES
+            && consecutive_resume_failures < MAX_CONSECUTIVE_RESUME_FAILURES
+            && total_resumes < MAX_TOTAL_SINGLE_STREAM_RESUMES
             && downloaded > 0
             && ((total_bytes > 0 && downloaded < total_bytes) || (total_bytes == 0 && accept_ranges));
         if !can_resume {
@@ -2372,13 +2469,16 @@ async fn stream_ota_single_response_to_file(
             .map_err(|e| format!("断点续传写入线程异常: {e}"))??;
         }
 
-        resume_retries = resume_retries.saturating_add(1);
+        consecutive_resume_failures = consecutive_resume_failures.saturating_add(1);
+        total_resumes = total_resumes.saturating_add(1);
+        let backoff_ms = 400u64.saturating_mul(u64::from(consecutive_resume_failures));
+        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
         let range_hdr = format!("bytes={downloaded}-");
         kuku_proto::record_diag(
             kuku_proto::DiagLevel::Warn,
             "ota.single_stream_resume",
             &format!(
-                "retry {resume_retries}/{MAX_SINGLE_STREAM_RESUME_RETRIES} from {range_hdr} after: {drop_reason} ({})",
+                "retry consec={consecutive_resume_failures}/{MAX_CONSECUTIVE_RESUME_FAILURES} total={total_resumes}/{MAX_TOTAL_SINGLE_STREAM_RESUMES} backoff={backoff_ms}ms from {range_hdr} after: {drop_reason} ({})",
                 summarize_url_for_diag(&resume_url)
             ),
         );
@@ -2404,7 +2504,12 @@ async fn stream_ota_single_response_to_file(
                 )
                 .await
                 .map_err(|_| format!("{drop_reason}（断点续传请求超时）"))?
-                .map_err(|e| format!("{drop_reason}（断点续传请求失败: {e}）"))?
+                .map_err(|e| {
+                    format!(
+                        "{drop_reason}（断点续传请求失败: {}）",
+                        kuku_remote::cloud::format_reqwest_error(&e)
+                    )
+                })?
             }
         };
 
@@ -2437,7 +2542,7 @@ async fn stream_ota_single_response_to_file(
                 total_bytes = t;
             }
         }
-        accept_ranges = accept_ranges || response_supports_byte_ranges(next_resp.headers());
+        accept_ranges = accept_ranges || !response_explicitly_denies_byte_ranges(next_resp.headers());
         resp = next_resp;
     }
 
@@ -2463,7 +2568,7 @@ async fn stream_ota_single_response_to_file(
     if downloaded < 128 {
         return Err("下载的更新包体积异常过小".into());
     }
-    let actual_hex = if resume_retries > 0 {
+    let actual_hex = if total_resumes > 0 || initial_offset > 0 {
         let verify_path = tmp_path.to_path_buf();
         let (disk_hex, disk_len) =
             tokio::task::spawn_blocking(move || compute_file_sha256_streaming(&verify_path))
@@ -2557,6 +2662,14 @@ pub(crate) fn format_ota_disk_full_error() -> String {
 
 /// Removes superseded OTA installers and partial staging files from `updates_dir` (preserving
 /// `keep_file_name` and unrelated non-installer files), returning the total bytes freed.
+#[cfg(test)]
+pub(crate) fn prune_superseded_ota_installers(
+    updates_dir: &Path,
+    keep_file_name: Option<&str>,
+) -> u64 {
+    prune_superseded_ota_installers_keeping_part(updates_dir, keep_file_name, None)
+}
+
 #[cfg_attr(
     not(any(
         test,
@@ -2567,9 +2680,10 @@ pub(crate) fn format_ota_disk_full_error() -> String {
     )),
     allow(dead_code)
 )]
-pub(crate) fn prune_superseded_ota_installers(
+fn prune_superseded_ota_installers_keeping_part(
     updates_dir: &Path,
     keep_file_name: Option<&str>,
+    keep_part_name: Option<&str>,
 ) -> u64 {
     let Ok(entries) = std::fs::read_dir(updates_dir) else {
         return 0;
@@ -2583,7 +2697,9 @@ pub(crate) fn prune_superseded_ota_installers(
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if keep_file_name.is_some_and(|keep| keep == name) {
+        if keep_file_name.is_some_and(|keep| keep == name)
+            || keep_part_name.is_some_and(|keep| keep == name)
+        {
             continue;
         }
         let lower = name.to_ascii_lowercase();
@@ -2607,6 +2723,79 @@ pub(crate) fn prune_superseded_ota_installers(
         }
     }
     freed
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+fn ota_url_host_lower(url: &str) -> String {
+    let clean = url.trim();
+    let Some(rest) = clean
+        .strip_prefix("https://")
+        .or_else(|| clean.strip_prefix("http://"))
+    else {
+        return String::new();
+    };
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// Prefers KuKu CDN mirrors (`downloads.kukuvm.com`, `r2-dl.kukuvm.com`) ahead of `github.com`
+/// when `downloads.kukuvm.com` is present so mainland clients avoid double GitHub timeouts.
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+fn order_ota_mirror_candidates(mut ordered: Vec<String>) -> Vec<String> {
+    let has_kuku_downloads = ordered
+        .iter()
+        .any(|u| ota_url_host_lower(u) == "downloads.kukuvm.com");
+    if !has_kuku_downloads {
+        return ordered;
+    }
+    ordered.sort_by_key(|u| {
+        let host = ota_url_host_lower(u);
+        if host == "downloads.kukuvm.com" {
+            0u8
+        } else if host == "r2-dl.kukuvm.com" {
+            1u8
+        } else if host == "github.com" || host.ends_with(".githubusercontent.com") {
+            3u8
+        } else {
+            2u8
+        }
+    });
+    ordered
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+fn deterministic_ota_part_path(dest_path: &Path, expected_sha256: &str) -> (std::path::PathBuf, bool) {
+    let expected = expected_sha256.trim().to_ascii_lowercase();
+    if expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        (dest_path.with_extension(format!("part.{}", &expected[..16])), true)
+    } else {
+        (
+            dest_path.with_extension(format!("part.{}", uuid::Uuid::new_v4().simple())),
+            false,
+        )
+    }
 }
 
 /// Multi-mirror failover downloader (`GitHub Releases -> Cloudflare R2 -> Signaling Server`), returning
@@ -2653,6 +2842,7 @@ where
             mirror_errors: vec!["no download URL candidates configured".to_owned()],
         });
     }
+    let ordered = order_ota_mirror_candidates(ordered);
     let expected = expected_sha256.trim().to_ascii_lowercase();
     if dest_path.is_file() && expected.len() == 64 {
         let existing_path = dest_path.to_path_buf();
@@ -2666,9 +2856,14 @@ where
         }
     }
     if let Some(parent) = dest_path.parent() {
-        let freed = prune_superseded_ota_installers(
+        let (det_part, has_det_part) = deterministic_ota_part_path(dest_path, &expected);
+        let keep_part = has_det_part
+            .then(|| det_part.file_name().and_then(|n| n.to_str()))
+            .flatten();
+        let freed = prune_superseded_ota_installers_keeping_part(
             parent,
             dest_path.file_name().and_then(|n| n.to_str()),
+            keep_part,
         );
         if freed > 0 {
             kuku_proto::record_diag(
@@ -2839,7 +3034,7 @@ async fn download_verified_ota_artifact_unboxed(
         }
     }
 
-    let tmp_path = dest_path.with_extension(format!("part.{}", uuid::Uuid::new_v4().simple()));
+    let (tmp_path, is_deterministic_part) = deterministic_ota_part_path(dest_path, &expected);
     let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
     reporter.report_initial_or_preserve(0);
     let primary_client = build_ota_http_client(false)?;
@@ -2939,13 +3134,8 @@ async fn download_verified_ota_artifact_unboxed(
             let has_cf_ray = probe_resp.headers().contains_key("cf-ray");
             let status = probe_resp.status();
             if status == reqwest::StatusCode::PARTIAL_CONTENT {
-                let accept_ranges_ok = response_supports_byte_ranges(probe_resp.headers());
-                let total_opt = probe_resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_RANGE)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(parse_content_range_total_len);
-                if accept_ranges_ok && (!has_cf_ray || resolved_url.contains("downloads.kukuvm.com")) {
+                let total_opt = parse_probe_206_total_len(probe_resp.headers());
+                if !has_cf_ray || resolved_url.contains("downloads.kukuvm.com") {
                     parallel_total_opt = total_opt.filter(|&t| t >= PARALLEL_RANGE_MIN_BYTES);
                 }
                 // Drop the 1-byte `206` probe body before either parallel Range or full single-stream GET
@@ -3031,70 +3221,154 @@ async fn download_verified_ota_artifact_unboxed(
         }
     }
 
+    let mut initial_offset = 0u64;
     let single_resp = match reusable_full_200 {
         Some(r) => r,
         None => {
-            let cli = build_ota_http_client(false)?;
-            match tokio::time::timeout(single_primary_timeout, cli.get(&resolved_url).send()).await {
-                Ok(Ok(r)) if r.status().is_success() => r,
-                _ => {
-                    let direct = build_ota_http_client(true)?;
-                    let r2 = tokio::time::timeout(
-                        single_direct_timeout,
-                        direct.get(clean_url).send(),
+            let persisted_part_len = if is_deterministic_part {
+                std::fs::metadata(tmp_guard.path())
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let mut resumed_resp: Option<reqwest::Response> = None;
+            if persisted_part_len >= 128 {
+                let range_hdr = format!("bytes={persisted_part_len}-");
+                let cli = build_ota_http_client(false)?;
+                let maybe_r = match tokio::time::timeout(
+                    single_primary_timeout,
+                    cli.get(&resolved_url)
+                        .header(reqwest::header::RANGE, &range_hdr)
+                        .send(),
+                )
+                .await
+                {
+                    Ok(Ok(r)) if !r.status().is_server_error() => Some(r),
+                    _ => {
+                        let direct = build_ota_http_client(true)?;
+                        tokio::time::timeout(
+                            single_direct_timeout,
+                            direct
+                                .get(clean_url)
+                                .header(reqwest::header::RANGE, &range_hdr)
+                                .send(),
+                        )
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                    }
+                };
+                if let Some(r) = maybe_r {
+                    if r.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                        && let Some(cr_raw) = r
+                            .headers()
+                            .get(reqwest::header::CONTENT_RANGE)
+                            .and_then(|v| v.to_str().ok())
+                        && let Some((cr_start, _)) = parse_content_range_start(cr_raw)
+                        && cr_start == persisted_part_len
+                    {
+                        initial_offset = persisted_part_len;
+                        resumed_resp = Some(r);
+                    } else if r.status() == reqwest::StatusCode::OK {
+                        initial_offset = 0;
+                        resumed_resp = Some(r);
+                    } else {
+                        let _ = std::fs::remove_file(tmp_guard.path());
+                    }
+                }
+            }
+            match resumed_resp {
+                Some(r) => r,
+                None => {
+                    let cli = build_ota_http_client(false)?;
+                    match tokio::time::timeout(
+                        single_primary_timeout,
+                        cli.get(&resolved_url).send(),
                     )
                     .await
-                    .map_err(|_| {
-                        kuku_proto::record_diag(
-                            kuku_proto::DiagLevel::Warn,
-                            "ota.single_stream_timeout",
-                            &format!(
-                                "single-stream GET timed out for {}",
-                                summarize_url_for_diag(clean_url)
-                            ),
-                        );
-                        "下载更新包请求超时".to_owned()
-                    })?
-                    .map_err(|e| {
-                        let msg = format!("下载更新包失败: {e}");
-                        kuku_proto::record_diag(
-                            kuku_proto::DiagLevel::Warn,
-                            "ota.single_stream_failed",
-                            &format!("{} -> {msg}", summarize_url_for_diag(clean_url)),
-                        );
-                        msg
-                    })?;
-                    if !r2.status().is_success() {
-                        let msg = format!("下载更新包返回 HTTP {}", r2.status());
-                        kuku_proto::record_diag(
-                            kuku_proto::DiagLevel::Warn,
-                            "ota.http_rejected",
-                            &format!("{} -> {msg}", summarize_url_for_diag(clean_url)),
-                        );
-                        return Err(msg);
+                    {
+                        Ok(Ok(r)) if r.status().is_success() => r,
+                        _ => {
+                            let direct = build_ota_http_client(true)?;
+                            let r2 = tokio::time::timeout(
+                                single_direct_timeout,
+                                direct.get(clean_url).send(),
+                            )
+                            .await
+                            .map_err(|_| {
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Warn,
+                                    "ota.single_stream_timeout",
+                                    &format!(
+                                        "single-stream GET timed out for {}",
+                                        summarize_url_for_diag(clean_url)
+                                    ),
+                                );
+                                "下载更新包请求超时".to_owned()
+                            })?
+                            .map_err(|e| {
+                                let msg = format!(
+                                    "下载更新包失败: {}",
+                                    kuku_remote::cloud::format_reqwest_error(&e)
+                                );
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Warn,
+                                    "ota.single_stream_failed",
+                                    &format!("{} -> {msg}", summarize_url_for_diag(clean_url)),
+                                );
+                                msg
+                            })?;
+                            if !r2.status().is_success() {
+                                let msg = format!("下载更新包返回 HTTP {}", r2.status());
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Warn,
+                                    "ota.http_rejected",
+                                    &format!("{} -> {msg}", summarize_url_for_diag(clean_url)),
+                                );
+                                return Err(msg);
+                            }
+                            r2
+                        }
                     }
-                    r2
                 }
             }
         }
     };
 
-    stream_ota_single_response_to_file(
+    let part_path = tmp_guard.path().to_path_buf();
+    let stream_res = stream_ota_single_response_to_file_at_offset(
         single_resp,
         &resolved_url,
-        tmp_guard.path(),
+        &part_path,
         &expected,
         fast_failover,
+        initial_offset,
         std::sync::Arc::clone(&reporter),
     )
-    .await
-    .inspect_err(|err| {
+    .await;
+    if let Err(err) = stream_res {
         kuku_proto::record_diag(
             kuku_proto::DiagLevel::Warn,
             "ota.single_stream_failed",
             &format!("{} -> {err}", summarize_url_for_diag(clean_url)),
         );
-    })?;
+        // Preserve deterministic SHA-keyed `.part` files across transient stream drops;
+        // always discard on checksum, offset, size mismatch, or disk-full errors.
+        let discard = err.contains("SHA-256")
+            || err.contains("断点续传文件长度不一致")
+            || err.contains("断点续传偏移不匹配")
+            || err.contains("断点续传文件总长变化")
+            || err.contains("下载的更新包体积异常过小")
+            || is_ota_disk_full_error(&err)
+            || !is_deterministic_part;
+        if discard {
+            let _ = std::fs::remove_file(&part_path);
+        } else {
+            tmp_guard.disarm();
+        }
+        return Err(err);
+    }
     atomic_replace_file(tmp_guard.path(), dest_path).inspect_err(|e| {
         kuku_proto::record_diag(kuku_proto::DiagLevel::Error, "ota.commit_failed", e);
     })?;
@@ -3147,17 +3421,26 @@ pub async fn download_and_stage_ui_bundle(
     artifact: &kuku_proto::SignedClientOtaArtifact,
     manifest_pubkey_hex: &str,
 ) -> Result<String, String> {
-    Box::pin(download_and_stage_ui_bundle_unboxed(
-        ui,
-        data_dir,
-        cloud_base_url,
-        artifact,
-        manifest_pubkey_hex,
-    ))
-    .await
+    #[cfg(feature = "store-channel")]
+    {
+        let _ = (ui, data_dir, cloud_base_url, artifact, manifest_pubkey_hex);
+        Err("store channel disables dynamic UI OTA".into())
+    }
+    #[cfg(not(feature = "store-channel"))]
+    {
+        Box::pin(download_and_stage_ui_bundle_unboxed(
+            ui,
+            data_dir,
+            cloud_base_url,
+            artifact,
+            manifest_pubkey_hex,
+        ))
+        .await
+    }
 }
 
 #[cfg(not(any(
+    feature = "store-channel",
     target_os = "ios",
     all(target_os = "android", not(feature = "role-agent"))
 )))]
@@ -6885,5 +7168,138 @@ mod tests {
         assert!(unrelated.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn response_206_without_accept_ranges_activates_parallel_unless_explicitly_none() {
+        use reqwest::header::{ACCEPT_RANGES, CONTENT_RANGE, HeaderMap, HeaderValue};
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut hdr_missing = HeaderMap::new();
+        hdr_missing.insert(
+            CONTENT_RANGE,
+            HeaderValue::from_static("bytes 0-0/10485760"),
+        );
+        assert_eq!(parse_probe_206_total_len(&hdr_missing), Some(10_485_760));
+
+        let mut hdr_none = hdr_missing.clone();
+        hdr_none.insert(ACCEPT_RANGES, HeaderValue::from_static("none"));
+        assert_eq!(parse_probe_206_total_len(&hdr_none), None);
+
+        let mut hdr_bytes = hdr_missing.clone();
+        hdr_bytes.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        assert_eq!(parse_probe_206_total_len(&hdr_bytes), Some(10_485_760));
+
+        // End-to-end mock server omitting Accept-Ranges on 206 must receive sub-range requests.
+        let payload: Vec<u8> = (0..2_359_296usize)
+            .map(|i| ((i.wrapping_mul(97) ^ (i >> 6)) & 0xff) as u8)
+            .collect();
+        let expected_sha = hex_lower_32(&Sha256::digest(&payload));
+        let shared_payload = std::sync::Arc::new(payload);
+        let sub_range_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits_srv = std::sync::Arc::clone(&sub_range_hits);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let data = std::sync::Arc::clone(&shared_payload);
+                let hits = std::sync::Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::new();
+                    let mut b = [0u8; 1024];
+                    loop {
+                        let Ok(n) = sock.read(&mut b).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        req_buf.extend_from_slice(&b[..n]);
+                        if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&req_buf);
+                    let range_hdr = req_text.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("range")
+                            .then(|| v.trim().to_owned())
+                    });
+                    let total = data.len();
+                    if let Some(r) = range_hdr {
+                        if r != "bytes=0-0" {
+                            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        let spec = r.strip_prefix("bytes=").unwrap_or("0-0");
+                        let (s_str, e_str) = spec.split_once('-').unwrap_or(("0", "0"));
+                        let start = s_str.parse::<usize>().unwrap_or(0).min(total - 1);
+                        let end = e_str.parse::<usize>().unwrap_or(total - 1).min(total - 1);
+                        let slice = &data[start..=end];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&data).await;
+                    }
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("kuku-ota-206-{}", uuid::Uuid::new_v4()));
+        let dest = dir.join("artifact.bin");
+        let url = format!("http://127.0.0.1:{port}/ota.bin");
+        let saved =
+            download_verified_ota_artifact_with_progress(&url, &expected_sha, &dest, |_, _, _| {})
+                .await
+                .expect("206 without Accept-Ranges must succeed via parallel range download");
+        assert!(
+            sub_range_hits.load(std::sync::atomic::Ordering::SeqCst) > 1,
+            "expected parallel sub-range requests when 206 omits Accept-Ranges"
+        );
+        assert_eq!(
+            hex_lower_32(&Sha256::digest(std::fs::read(&saved).unwrap())),
+            expected_sha
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn order_ota_mirror_candidates_prefers_kuku_cdn_ahead_of_github() {
+        let with_downloads = vec![
+            "https://github.com/kukuvm/kuku-remote/releases/download/v1/app.exe".to_owned(),
+            "https://r2-dl.kukuvm.com/remote/v1/app.exe".to_owned(),
+            "https://downloads.kukuvm.com/remote/v1/app.exe".to_owned(),
+        ];
+        assert_eq!(
+            order_ota_mirror_candidates(with_downloads),
+            vec![
+                "https://downloads.kukuvm.com/remote/v1/app.exe",
+                "https://r2-dl.kukuvm.com/remote/v1/app.exe",
+                "https://github.com/kukuvm/kuku-remote/releases/download/v1/app.exe",
+            ]
+        );
+
+        let without_downloads = vec![
+            "https://github.com/kukuvm/kuku-remote/releases/download/v1/app.exe".to_owned(),
+            "https://mirror.example.com/app.exe".to_owned(),
+        ];
+        assert_eq!(
+            order_ota_mirror_candidates(without_downloads.clone()),
+            without_downloads
+        );
+
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let (det, is_det) = deterministic_ota_part_path(Path::new("/tmp/app.exe"), sha);
+        assert!(is_det);
+        assert!(det.to_string_lossy().ends_with("app.part.0123456789abcdef"));
     }
 }

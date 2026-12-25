@@ -195,7 +195,7 @@ pub fn get_windows_prelogin_status() -> WindowsPreloginStatus {
 #[cfg(not(target_os = "windows"))]
 pub fn install_windows_prelogin_service(_user_data_dir: &Path) -> Result<WindowsPreloginStatus, String> {
     if kuku_remote::portable::is_portable_mode() {
-        return Err("便携模式下禁止安装宿主机系统服务".into());
+        return Err("portable_service_install_forbidden".into());
     }
     Err("Windows pre-login service is only supported on Windows".to_owned())
 }
@@ -256,6 +256,14 @@ fn query_sas_generation_enabled() -> bool {
 
 #[cfg(target_os = "windows")]
 pub fn get_windows_prelogin_status() -> WindowsPreloginStatus {
+    if kuku_remote::portable::is_portable_mode() {
+        return WindowsPreloginStatus {
+            supported: false,
+            service_installed: false,
+            service_running: false,
+            sas_enabled: false,
+        };
+    }
     use windows::core::PCWSTR;
     use windows::Win32::System::Services::{
         CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
@@ -694,7 +702,7 @@ pub fn apply_windows_prelogin_uninstall_elevated() -> Result<(), String> {
 #[cfg(target_os = "windows")]
 pub fn install_windows_prelogin_service(user_data_dir: &Path) -> Result<WindowsPreloginStatus, String> {
     if kuku_remote::portable::is_portable_mode() {
-        return Err("便携模式下禁止安装宿主机系统服务".into());
+        return Err("portable_service_install_forbidden".into());
     }
     let _ = crate::autostart::set_autostart_enabled(true);
     let perm = crate::desktop_host::permission_status();
@@ -4222,12 +4230,40 @@ impl UacDesktopInputManager {
                                 packet,
                                 reply,
                             } => {
-                                let ok = crate::desktop_host::dispatch_input_on_bound_desktop(
+                                let ok = match crate::desktop_host::dispatch_input_on_bound_desktop(
                                     &monitor,
                                     &mut input_state,
                                     &packet,
-                                )
-                                .is_ok();
+                                ) {
+                                    Ok(()) => true,
+                                    Err(err) => {
+                                        static LAST_UAC_DISPATCH_ERR_MS:
+                                            std::sync::atomic::AtomicU64 =
+                                            std::sync::atomic::AtomicU64::new(0);
+                                        let now_ms = uac_monotonic_ms().max(1);
+                                        let prev = LAST_UAC_DISPATCH_ERR_MS
+                                            .load(std::sync::atomic::Ordering::Relaxed);
+                                        if (prev == 0 || now_ms.saturating_sub(prev) >= 5_000)
+                                            && LAST_UAC_DISPATCH_ERR_MS
+                                                .compare_exchange(
+                                                    prev,
+                                                    now_ms,
+                                                    std::sync::atomic::Ordering::SeqCst,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                )
+                                                .is_ok()
+                                        {
+                                            kuku_proto::record_diag(
+                                                kuku_proto::DiagLevel::Warn,
+                                                "host.uac",
+                                                &format!(
+                                                    "uac-desktop-worker dispatch_input_on_bound_desktop failed: {err}"
+                                                ),
+                                            );
+                                        }
+                                        false
+                                    }
+                                };
                                 let _ = reply.send(ok);
                             }
                             UacInputJob::Combo { combo, reply } => {
@@ -4239,11 +4275,69 @@ impl UacDesktopInputManager {
                     }
                     crate::desktop_host::release_all_modifiers();
                 });
-            if let Ok(Some(bound_name)) =
-                bind_rx.recv_timeout(std::time::Duration::from_millis(250))
-            {
-                self.bound_desktop = bound_name;
-                self.tx = Some(tx);
+            match bind_rx.recv_timeout(std::time::Duration::from_millis(250)) {
+                Ok(Some(bound_name)) => {
+                    static LAST_UAC_BOUND_LOG_MS: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let now_ms = uac_monotonic_ms().max(1);
+                    let prev_ms =
+                        LAST_UAC_BOUND_LOG_MS.load(std::sync::atomic::Ordering::Relaxed);
+                    let desk_changed = bound_name != self.bound_desktop;
+                    if (desk_changed || prev_ms == 0 || now_ms.saturating_sub(prev_ms) >= 5_000)
+                        && LAST_UAC_BOUND_LOG_MS
+                            .compare_exchange(
+                                prev_ms,
+                                now_ms,
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::Relaxed,
+                            )
+                            .is_ok()
+                    {
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Info,
+                            "host.uac",
+                            &format!(
+                                "uac-desktop-worker input thread bound: bound_desktop={bound_name} cur_desk={}",
+                                cur_desk_opt.as_deref().unwrap_or("<none>")
+                            ),
+                        );
+                    }
+                    self.bound_desktop = bound_name;
+                    self.tx = Some(tx);
+                }
+                bind_res => {
+                    static LAST_UAC_BIND_FAIL_MS: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let now_ms = uac_monotonic_ms().max(1);
+                    let prev = LAST_UAC_BIND_FAIL_MS.load(std::sync::atomic::Ordering::Relaxed);
+                    if (prev == 0 || now_ms.saturating_sub(prev) >= 5_000)
+                        && LAST_UAC_BIND_FAIL_MS
+                            .compare_exchange(
+                                prev,
+                                now_ms,
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::Relaxed,
+                            )
+                            .is_ok()
+                    {
+                        let reason = match bind_res {
+                            Ok(None) => "bind_returned_none",
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => "bind_timeout",
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                "bind_disconnected"
+                            }
+                            Ok(Some(_)) => unreachable!(),
+                        };
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "host.uac",
+                            &format!(
+                                "uac-desktop-worker input thread bind failed: reason={reason} cur_desk={}",
+                                cur_desk_opt.as_deref().unwrap_or("<none>")
+                            ),
+                        );
+                    }
+                }
             }
         }
         self.tx.as_ref()
@@ -4271,11 +4365,46 @@ impl UacDesktopInputManager {
                 self.bound_desktop.clear();
                 continue;
             }
-            match rrx.recv_timeout(std::time::Duration::from_millis(280)) {
+            let timeout_ms = crate::desktop_host::compute_win_input_dispatch_timeout_ms(&packet);
+            match rrx.recv_timeout(std::time::Duration::from_millis(timeout_ms)) {
                 Ok(true) => return true,
-                Ok(false) | Err(_) => {
+                Ok(false) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     self.tx = None;
                     self.bound_desktop.clear();
+                    if attempt == 1 {
+                        return false;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let prev_desk = self.bound_desktop.clone();
+                    self.tx = None;
+                    self.bound_desktop.clear();
+                    static LAST_UAC_DISPATCH_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let now_ms = uac_monotonic_ms().max(1);
+                    let prev =
+                        LAST_UAC_DISPATCH_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
+                    if (prev == 0 || now_ms.saturating_sub(prev) >= 5_000)
+                        && LAST_UAC_DISPATCH_TIMEOUT_MS
+                            .compare_exchange(
+                                prev,
+                                now_ms,
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::Relaxed,
+                            )
+                            .is_ok()
+                    {
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "host.uac",
+                            &format!(
+                                "uac-desktop-worker dispatch timeout: bound_desktop={prev_desk} timeout_ms={timeout_ms} attempt={attempt}"
+                            ),
+                        );
+                    }
+                    if matches!(packet, kuku_proto::KrpInputPacket::TextCommit(_)) {
+                        return false;
+                    }
                     if attempt == 1 {
                         return false;
                     }
@@ -4904,6 +5033,16 @@ enum UacBridgeStream {
 }
 
 #[cfg(target_os = "windows")]
+impl UacBridgeStream {
+    fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(timeout),
+            Self::Pipe(_) => Ok(()),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 impl std::io::Read for UacBridgeStream {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
@@ -5081,16 +5220,16 @@ fn open_uac_bridge_stream(read_timeout_ms: u64) -> Option<UacBridgeStream> {
     match try_connect_uac_bridge_stream_once(sid, read_timeout_ms, 80) {
         Ok(stream) => Some(stream),
         Err(ERROR_FILE_NOT_FOUND) => {
-            // Only wait/retry for standby `--uac-desktop-worker` when `--uac-helper` control pipe
-            // is actually reachable (0ms delay on portable mode or hosts without the service).
+            // Only wake/retry for standby `--uac-desktop-worker` when `--uac-helper` control pipe
+            // is reachable; trigger wake asynchronously so we never block on pipe read under mutex.
             if kuku_remote::portable::is_portable_mode() || !is_uac_control_pipe_available_fast(sid)
             {
                 return None;
             }
-            notify_uac_helper_active_session_if_needed(true);
-            for _ in 0..10 {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                if let Ok(stream) = try_connect_uac_bridge_stream_once(sid, read_timeout_ms, 40) {
+            notify_uac_helper_active_session(true);
+            for _ in 0..6 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                if let Ok(stream) = try_connect_uac_bridge_stream_once(sid, read_timeout_ms, 30) {
                     return Some(stream);
                 }
             }
@@ -5104,6 +5243,19 @@ fn open_uac_bridge_stream(read_timeout_ms: u64) -> Option<UacBridgeStream> {
 fn with_uac_bridge_stream<T, F>(
     slot_cell: &'static std::sync::OnceLock<std::sync::Mutex<Option<UacClientSlot>>>,
     read_timeout_ms: u64,
+    op_fn: F,
+) -> Option<T>
+where
+    F: FnMut(&mut UacBridgeStream) -> std::io::Result<T>,
+{
+    with_uac_bridge_stream_opts(slot_cell, read_timeout_ms, true, op_fn)
+}
+
+#[cfg(target_os = "windows")]
+fn with_uac_bridge_stream_opts<T, F>(
+    slot_cell: &'static std::sync::OnceLock<std::sync::Mutex<Option<UacClientSlot>>>,
+    read_timeout_ms: u64,
+    retry_on_timeout: bool,
     mut op_fn: F,
 ) -> Option<T>
 where
@@ -5117,22 +5269,33 @@ where
 
     // Fast path: reuse live authenticated socket/pipe with 0 disk I/O!
     if let Some(slot) = guard.as_mut() {
+        let _ = slot
+            .stream
+            .set_read_timeout(Some(std::time::Duration::from_millis(read_timeout_ms)));
         match op_fn(&mut slot.stream) {
             Ok(val) => return Some(val),
-            Err(_) => {
+            Err(err) => {
                 *guard = None;
+                if !retry_on_timeout
+                    && matches!(
+                        err.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    )
+                {
+                    return None;
+                }
                 had_stale_cached_conn = true;
             }
         }
     }
 
-    // Bounded negative-cache backoff (80ms) so VBlank & Input threads NEVER stall when
-    // `--uac-desktop-worker` is absent, while bypassing backoff when rolling over from a
-    // freshly recycled worker channel.
+    // Bounded negative-cache backoff (1000ms) so VBlank & Input threads NEVER stall when
+    // `--uac-desktop-worker` is absent or crashing, while bypassing backoff when rolling over
+    // from a freshly recycled worker channel.
     let now_ms = uac_monotonic_ms().max(1);
     if !had_stale_cached_conn {
         let last_fail = UAC_LAST_CONNECT_FAIL_MS.load(Ordering::Relaxed);
-        if last_fail > 0 && now_ms.saturating_sub(last_fail) < 80 {
+        if last_fail > 0 && now_ms.saturating_sub(last_fail) < 1_000 {
             return None;
         }
     }
@@ -5226,7 +5389,14 @@ pub fn uac_bridge_dispatch_input(
     req_hdr[1..5].copy_from_slice(&(total_len as u32).to_le_bytes());
     let mlen_le = (mon_bytes.len() as u32).to_le_bytes();
 
-    with_uac_bridge_stream(&UAC_INPUT_CLIENT_CONN, 350, |stream| {
+    let is_text_commit = matches!(packet, kuku_proto::KrpInputPacket::TextCommit(_));
+    let timeout_ms = if is_text_commit {
+        crate::desktop_host::compute_win_input_dispatch_timeout_ms(packet).saturating_add(300)
+    } else {
+        350
+    };
+
+    with_uac_bridge_stream_opts(&UAC_INPUT_CLIENT_CONN, timeout_ms, !is_text_commit, |stream| {
         stream.write_all(&req_hdr)?;
         stream.write_all(&mlen_le)?;
         stream.write_all(&mon_bytes)?;
@@ -5291,7 +5461,7 @@ pub fn uac_bridge_provision_vdd(
     })
     .ok()?;
 
-    let mut stream = open_uac_bridge_stream(95_000)?;
+    let mut stream = open_uac_bridge_stream(30_000)?;
     let mut req_hdr = [0u8; 5];
     req_hdr[0] = UAC_OP_VDD_PROVISION;
     req_hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -5300,14 +5470,18 @@ pub fn uac_bridge_provision_vdd(
     stream.write_all(&payload).ok()?;
 
     let mut rhdr = [0u8; 5];
-    stream.read_exact(&mut rhdr).ok()?;
+    if let Err(e) = stream.read_exact(&mut rhdr) {
+        return Some(Err(format!("VIRTUAL_DISPLAY_BRIDGE_TIMEOUT: {e}")));
+    }
     let mlen = u32::from_le_bytes([rhdr[1], rhdr[2], rhdr[3], rhdr[4]]) as usize;
     if mlen > 16_384 {
-        return None;
+        return Some(Err("VIRTUAL_DISPLAY_BRIDGE_PROTOCOL_ERROR".into()));
     }
     let mut msg = vec![0u8; mlen];
-    if mlen > 0 {
-        stream.read_exact(&mut msg).ok()?;
+    if mlen > 0
+        && let Err(e) = stream.read_exact(&mut msg)
+    {
+        return Some(Err(format!("VIRTUAL_DISPLAY_BRIDGE_TIMEOUT: {e}")));
     }
     if rhdr[0] == 0x01 {
         Some(Ok(()))

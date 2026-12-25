@@ -150,8 +150,6 @@ function pluginOutlineIcon(plugin: OfficialPluginDescriptor): SettingsOutlineIco
     case "kuku.touch-keymap":
     case "kuku.gamepad-vigem":
       return "keyboard";
-    case "kuku.virtual-display":
-      return "monitor";
     case "kuku.mic-uplink":
       return "activity";
     case "kuku.power-control":
@@ -162,8 +160,6 @@ function pluginOutlineIcon(plugin: OfficialPluginDescriptor): SettingsOutlineIco
       return "activity";
     case "kuku.codec-qos":
       return "sliders";
-    case "kuku.unattended-host":
-      return "power";
     case "kuku.host-totp":
       return "shield";
     case "kuku.hotkeys":
@@ -343,7 +339,7 @@ export function buildVisibleSettingsSearchCatalog(
       keywordsKey: "desk.searchKwHostStartup",
       icon: "server",
       keywords:
-        "startup autostart launch at login tray dock silent remember host prelogin login screen lockscreen service",
+        "startup autostart launch at login tray dock silent remember host prelogin login screen lockscreen service keep awake sleep lid unattended",
     });
   } else if (flags.isWebRuntime) {
     entries.push({
@@ -364,7 +360,7 @@ export function buildVisibleSettingsSearchCatalog(
       keywordsKey: "desk.searchKwDisplayStage",
       icon: "sliders",
       keywords:
-        "display stage quality preset data saver audio sound clipboard fit window topbar floating ball orientation pip",
+        "display stage quality preset data saver audio sound clipboard fit window topbar floating ball orientation pip virtual display headless second screen extend monitor vdd",
     },
     {
       id: "sec-net-connection",

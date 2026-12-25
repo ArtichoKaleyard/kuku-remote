@@ -91,7 +91,7 @@ import {
 import {
   isDesktopTargetSecondDisplayEligible,
   isMeshNodeSecondDisplayEligible,
-} from "./WirelessSecondDisplayModal";
+} from "../utils/secondDisplayEligibility";
 import {
   isTerminalOnlyConnected,
   isTransferOnlyConnected,
@@ -1848,6 +1848,18 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
         </TabsContent>
         <TabsContent value="tools">
           <div className="ku-tool-actions">
+            {supportsSecondDisplay && onOpenWirelessSecondDisplay && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={!selectedItem.online}
+                onClick={() => onOpenWirelessSecondDisplay(selectedItem.deviceId)}
+              >
+                <MonitorUp className="size-3.5" />
+                {t("secondDisplay.shortBtn")}
+              </Button>
+            )}
             <PluginActionSlot
               slot="device.tools_tab"
               variant="bento-tool"
@@ -1861,6 +1873,7 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                 supportsSecondDisplay,
                 sendDisabled,
                 portMappingCount: morePorts,
+                folderMappingCount: folderMappingRuleCountByDevice?.[selectedItem.deviceId] ?? 0,
                 onOpenTerminal: () => onOpenTerminal(selectedItem),
                 onQuickSendFile: () => quickSendFileRef.current?.click(),
                 onOpenTransfer: () => onOpenTransfer(selectedItem),
@@ -1869,6 +1882,9 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
                   : undefined,
                 onOpenPortMapping: onOpenPortMapping
                   ? () => onOpenPortMapping(selectedItem.deviceId, { autoConnectIfOnline: true })
+                  : undefined,
+                onOpenFolderMapping: onOpenFolderMapping
+                  ? () => onOpenFolderMapping(selectedItem.deviceId)
                   : undefined,
               }}
             />
@@ -2035,6 +2051,8 @@ export function WorkbenchDeviceManagerView({
   onSetRemark,
   onOpenPortMapping,
   portMappingActiveCountByDevice,
+  onOpenFolderMapping,
+  folderMappingRuleCountByDevice,
   canDeleteDevice,
   onRequestDeleteDevice,
   onWakeDevice,
@@ -2330,12 +2348,16 @@ export function WorkbenchDeviceManagerView({
               online: item.online,
               isBookmark: item.kind === "bookmark",
               portMappingCount: portMappingActiveCountByDevice?.[item.deviceId] ?? 0,
+              folderMappingCount: folderMappingRuleCountByDevice?.[item.deviceId] ?? 0,
               onOpenTransfer: () => onOpenTransfer(item),
               onOpenPortMapping: onOpenPortMapping
                 ? () =>
                     onOpenPortMapping(item.deviceId, {
                       autoConnectIfOnline: true,
                     })
+                : undefined,
+              onOpenFolderMapping: onOpenFolderMapping
+                ? () => onOpenFolderMapping(item.deviceId)
                 : undefined,
             }}
           />
@@ -2539,6 +2561,8 @@ export function WorkbenchToolboxView({
   onOpenPlugins,
   onOpenPortMapping,
   portMappingTotalActiveCount = 0,
+  onOpenFolderMapping,
+  folderMappingRuleCountByDevice,
 }: {
   t: (key: string, params?: Record<string, string | number>) => string;
   selectedItem: ActiveWorkbenchDeviceItem | null;
@@ -2556,10 +2580,20 @@ export function WorkbenchToolboxView({
   ) => void;
   portMappingTotalActiveCount?: number;
   portMappingActiveCountByDevice?: Record<string, number>;
+  onOpenFolderMapping?: (deviceId?: string) => void;
+  folderMappingRuleCountByDevice?: Record<string, number>;
 }) {
   const isStoreChannel = isStorePluginChannel();
   const apkReady = selectedItem?.kind === "connected"
     && (selectedItem.platformKind === "android" || selectedItem.platformKind === "vm");
+  const totalFolderRules = useMemo(
+    () =>
+      Object.values(folderMappingRuleCountByDevice ?? {}).reduce(
+        (acc, n) => acc + (Number.isFinite(n) ? n : 0),
+        0
+      ),
+    [folderMappingRuleCountByDevice]
+  );
   const toolboxCtx = useMemo(
     () => ({
       t,
@@ -2570,6 +2604,9 @@ export function WorkbenchToolboxView({
       apkReady,
       hasSecondDisplay,
       portMappingTotalCount: portMappingTotalActiveCount,
+      folderMappingCount: selectedItem?.deviceId
+        ? folderMappingRuleCountByDevice?.[selectedItem.deviceId] ?? totalFolderRules
+        : totalFolderRules,
       onOpenTransfer,
       onInstallApk,
       onOpenTerminal,
@@ -2579,6 +2616,9 @@ export function WorkbenchToolboxView({
             onOpenPortMapping(selectedItem?.deviceId, {
               autoConnectIfOnline: Boolean(selectedItem?.deviceId),
             })
+        : undefined,
+      onOpenFolderMapping: onOpenFolderMapping
+        ? () => onOpenFolderMapping(selectedItem?.deviceId)
         : undefined,
       onOpenWorkspaceSection: (section: "apps" | "transfer" | "wall") => {
         if (section === "wall") onOpenWall();
@@ -2591,11 +2631,14 @@ export function WorkbenchToolboxView({
       apkReady,
       hasSecondDisplay,
       portMappingTotalActiveCount,
+      folderMappingRuleCountByDevice,
+      totalFolderRules,
       onOpenTransfer,
       onInstallApk,
       onOpenTerminal,
       onOpenSecondDisplay,
       onOpenPortMapping,
+      onOpenFolderMapping,
       onOpenWall,
     ]
   );
@@ -2631,18 +2674,49 @@ export function WorkbenchToolboxView({
           </ItemGroup>
         </section>
       )}
-      {displayActions.length > 0 && (
+      {(Boolean(onOpenSecondDisplay) || displayActions.length > 0) && (
         <section>
           <header className="mb-2 flex items-center justify-between gap-3">
             <h3 className="shrink-0 text-sm font-semibold">{t("desk.displayTools")}</h3>
           </header>
           <ItemGroup className="gap-0 rounded-xl border">
-            <PluginActionSlot
-              slot="nav.workspace.toolbox"
-              variant="toolbox-items"
-              group="display"
-              ctx={toolboxCtx}
-            />
+            {onOpenSecondDisplay && (
+              <Item
+                role="listitem"
+                className={`ku-tool${!toolboxCtx.hasSecondDisplay ? " opacity-60" : ""}`}
+                data-tool="second-display"
+              >
+                <ItemMedia className="ku-tool-icon">
+                  <MonitorUp className="size-[19px]" />
+                </ItemMedia>
+                <ItemContent>
+                  <ItemTitle>{t("secondDisplay.title")}</ItemTitle>
+                  <ItemDescription id="ku-tool-second-display" className="text-[13px]">
+                    {toolboxCtx.hasSecondDisplay ? t("desk.viewSecond") : t("desk.needScreen")}
+                  </ItemDescription>
+                </ItemContent>
+                <ItemActions>
+                  <ChevronRight className="size-4 text-muted-foreground" />
+                </ItemActions>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  disabled={!toolboxCtx.hasSecondDisplay}
+                  className="absolute inset-0 size-full hover:bg-transparent"
+                  aria-label={t("secondDisplay.title")}
+                  aria-describedby="ku-tool-second-display"
+                  onClick={onOpenSecondDisplay}
+                />
+              </Item>
+            )}
+            {displayActions.length > 0 && (
+              <PluginActionSlot
+                slot="nav.workspace.toolbox"
+                variant="toolbox-items"
+                group="display"
+                ctx={toolboxCtx}
+              />
+            )}
           </ItemGroup>
         </section>
       )}

@@ -1951,7 +1951,7 @@ mod imp {
         let cat_path = perm_dir.join("MttVDD.cat");
 
         let xml_count = effective_vdd_xml_monitor_count(initial_count);
-        let _ = sync_mtt_vdd_settings_on_disk(
+        let sync = sync_mtt_vdd_settings_on_disk(
             xml_count,
             Some((width, height, refresh_rate)),
             true,
@@ -1970,8 +1970,11 @@ mod imp {
         if !had_node {
             create_root_mttvdd_device_node(&inf_path)?;
         } else if initial_count > 0 && is_mtt_vdd_pipe_reachable() {
-            let _ = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
-            let _ = send_mtt_vdd_pipe_command(&format!("SETDISPLAYCOUNT {initial_count}"));
+            if sync.xml_changed {
+                let _ = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
+            } else if sync.count_changed {
+                let _ = send_mtt_vdd_pipe_command(&format!("SETDISPLAYCOUNT {initial_count}"));
+            }
             return Ok(());
         }
 
@@ -2013,8 +2016,11 @@ mod imp {
         // Wait up to ~5.6s for `WUDFHost.exe` to start `MttVDD.dll` and publish `MTTVirtualDisplayPipe`.
         for _ in 0..35u8 {
             if is_mtt_vdd_pipe_reachable() {
-                let _ = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
-                let _ = send_mtt_vdd_pipe_command(&format!("SETDISPLAYCOUNT {initial_count}"));
+                if sync.xml_changed {
+                    let _ = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
+                } else if sync.count_changed {
+                    let _ = send_mtt_vdd_pipe_command(&format!("SETDISPLAYCOUNT {initial_count}"));
+                }
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(160));
@@ -2227,7 +2233,9 @@ mod imp {
                         true,
                     );
                     if let Ok(true) = enable_existing_mttvdd_device_node() {
-                        for _ in 0..30u8 {
+                        let pipe_wait_deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(8);
+                        while std::time::Instant::now() < pipe_wait_deadline {
                             if is_mtt_vdd_pipe_reachable() {
                                 // Enabling the WUDF device node loads the freshly written
                                 // `vdd_settings.xml` directly from disk; sending
@@ -2252,6 +2260,21 @@ mod imp {
                             }
                             std::thread::sleep(std::time::Duration::from_millis(150));
                         }
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "win.vdd",
+                            &format!(
+                                "ensure_vdd fast_path_wudf_pipe_timeout elapsed_ms={} desired_count={} xml_changed={} count_changed={}",
+                                started_at.elapsed().as_millis(),
+                                desired_count,
+                                sync.xml_changed,
+                                sync.count_changed
+                            ),
+                        );
+                        return Err(
+                            "VIRTUAL_DISPLAY_PIPE_TIMEOUT: Root\\MttVDD is enabled in WUDF but MTTVirtualDisplayPipe did not become reachable within 8s"
+                                .to_owned(),
+                        );
                     }
                 } else if let Some(Ok(())) = crate::win_service::uac_bridge_provision_vdd(
                     "",
@@ -2471,7 +2494,7 @@ mod imp {
         if let Err(err) = crate::ota_updater::run_elevated_windows_helper_and_wait_with_timeout(
             Path::new(&exe),
             &args,
-            95_000,
+            30_000,
         ) {
             kuku_proto::record_diag(
                 kuku_proto::DiagLevel::Error,
@@ -2532,20 +2555,28 @@ mod imp {
                 Some((width, height, refresh_rate)),
                 false,
             );
-            let _ = enable_existing_mttvdd_device_node();
-            for _ in 0..30u8 {
+            let pipe_was_reachable = is_mtt_vdd_pipe_reachable();
+            if !pipe_was_reachable {
+                let _ = enable_existing_mttvdd_device_node();
+            }
+            let pipe_deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while std::time::Instant::now() < pipe_deadline {
                 if is_mtt_vdd_pipe_reachable() {
-                    if sync.xml_changed {
-                        let _ = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
-                    } else if sync.count_changed {
-                        let _ =
-                            send_mtt_vdd_pipe_command(&format!("SETDISPLAYCOUNT {desired_count}"));
+                    if pipe_was_reachable {
+                        if sync.xml_changed {
+                            let _ = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
+                        } else if sync.count_changed {
+                            let _ = send_mtt_vdd_pipe_command(&format!(
+                                "SETDISPLAYCOUNT {desired_count}"
+                            ));
+                        }
                     }
                     return Ok(());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(150));
             }
-            return Ok(());
+            return Err("VIRTUAL_DISPLAY_PIPE_TIMEOUT: MttVDD pipe did not become reachable within 8s".into());
         }
         apply_extracted_vdd_install_elevated(
             Path::new(trimmed),

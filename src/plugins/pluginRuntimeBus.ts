@@ -1240,10 +1240,16 @@ export function collectHostDesignTokens(themeOverride?: string): {
   dir: "ltr" | "rtl";
   tokens: Record<string, string>;
 } {
-  const isDark =
-    themeOverride === "dark" ||
-    (typeof document !== "undefined" &&
+  const domIsDark =
+    typeof document !== "undefined" &&
+    (document.documentElement.getAttribute("data-theme") === "dark" ||
       document.documentElement.classList.contains("dark"));
+  const isDark =
+    themeOverride === "dark"
+      ? true
+      : themeOverride === "light"
+        ? false
+        : domIsDark;
   const resolvedTheme = isDark ? "dark" : "light";
   const fallback = isDark
     ? {
@@ -1270,8 +1276,16 @@ export function collectHostDesignTokens(themeOverride?: string): {
         "--kuku-radius": "8px",
         "--kuku-font": "system-ui, sans-serif",
       };
-  if (typeof window === "undefined" || typeof document === "undefined") {
-    return { theme: resolvedTheme, dir: "ltr", tokens: fallback };
+  if (
+    typeof window === "undefined" ||
+    typeof document === "undefined" ||
+    (themeOverride && (domIsDark ? "dark" : "light") !== resolvedTheme)
+  ) {
+    return {
+      theme: resolvedTheme,
+      dir: typeof document !== "undefined" && document.documentElement.dir === "rtl" ? "rtl" : "ltr",
+      tokens: fallback,
+    };
   }
   const cs = window.getComputedStyle(document.documentElement);
   const pick = (name: string, fb: string) => {

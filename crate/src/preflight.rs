@@ -458,7 +458,7 @@ pub fn generate_stride_predicted_ports(base_port: u16, stride: i16, count: usize
 }
 
 /// Generates distinct pseudo-random UDP target ports (`1024..=65535`) for Birthday Paradox hole
-/// punching against `SymmetricHard` NATs, biasing ~70% into the peer's ephemeral allocation band.
+/// punching against `SymmetricHard` NATs, biasing ~85% into the peer's ephemeral allocation band.
 pub fn generate_birthday_probe_ports(observed_port_hint: Option<u16>, count: usize) -> Vec<u16> {
     use rand::Rng;
     use std::collections::HashSet;
@@ -480,7 +480,7 @@ pub fn generate_birthday_probe_ports(observed_port_hint: Option<u16>, count: usi
         if out.len() >= count {
             break;
         }
-        let use_band = band_lo > 1024 && (attempt % 10) < 7;
+        let use_band = band_lo > 1024 && (attempt % 20) < 17;
         let p = if use_band {
             rng.random_range(band_lo..=65535u16)
         } else {
@@ -1113,6 +1113,42 @@ pub(crate) async fn resolve_extra_stun_server_addr(ext: &str) -> Option<SocketAd
         .next();
     }
     None
+}
+
+/// Asynchronously pre-warms `STUN_DNS_CACHE` for the active STUN server list (defaulting to
+/// `DynamicNetworkProfile::default().stun_servers`). Non-fatal, bounded in duration, and
+/// single-flight throttled so overlapping callers do not trigger redundant DNS storms.
+#[cfg_attr(not(feature = "cloud"), allow(dead_code))]
+pub(crate) async fn prewarm_stun_dns_cache() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static PREWARM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    struct PrewarmGuard;
+    impl Drop for PrewarmGuard {
+        fn drop(&mut self) {
+            PREWARM_IN_FLIGHT.store(false, Ordering::Release);
+        }
+    }
+    if PREWARM_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _guard = PrewarmGuard;
+    let prof = crate::net_profile::active_network_profile();
+    if !prof.enable_stun_discovery {
+        return;
+    }
+    let servers = if prof.stun_servers.is_empty() {
+        kuku_proto::DynamicNetworkProfile::default().stun_servers
+    } else {
+        prof.stun_servers
+    };
+    let _ = tokio::time::timeout(
+        Duration::from_millis(1200),
+        resolve_stun_server_addrs(&servers),
+    )
+    .await;
 }
 
 pub(crate) async fn resolve_stun_server_addrs(stun_servers: &[String]) -> Vec<SocketAddr> {

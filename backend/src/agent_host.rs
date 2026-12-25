@@ -731,6 +731,7 @@ pub struct LocalAgentHostBackend {
     #[cfg(target_os = "android")]
     last_mouse_right_down: AtomicBool,
     cached_desktop_caps: Mutex<(u64, bool, bool)>,
+    cached_desktop_caps_epoch: AtomicU64,
     /// Serializes `set_privacy_blackout` calls with `kuku-privacy-restore` disconnect teardown.
     privacy_op_lock: Mutex<()>,
 }
@@ -1199,6 +1200,7 @@ impl LocalAgentHostBackend {
             #[cfg(target_os = "android")]
             last_mouse_right_down: AtomicBool::new(false),
             cached_desktop_caps: Mutex::new((0, false, false)),
+            cached_desktop_caps_epoch: AtomicU64::new(0),
             privacy_op_lock: Mutex::new(()),
         }
     }
@@ -1208,23 +1210,29 @@ impl LocalAgentHostBackend {
             return (false, false);
         }
         let now = now_epoch_ms();
-        if let Ok(mut g) = self.cached_desktop_caps.lock() {
-            if g.0 != 0 && now.saturating_sub(g.0) < 2_000 {
+        let epoch = {
+            if let Ok(g) = self.cached_desktop_caps.lock()
+                && g.0 != 0
+                && now.saturating_sub(g.0) < 2_000
+            {
                 return (g.1, g.2);
             }
-            let supports_hide = desktop_host::supports_host_cursor_cloak();
-            let vdd_ready = desktop_host::is_virtual_display_ready();
+            self.cached_desktop_caps_epoch.load(Ordering::Acquire)
+        };
+        let supports_hide = desktop_host::supports_host_cursor_cloak();
+        let vdd_ready = desktop_host::is_virtual_display_ready();
+        if let Ok(mut g) = self.cached_desktop_caps.lock()
+            && self.cached_desktop_caps_epoch.load(Ordering::Acquire) == epoch
+        {
             *g = (now.max(1), supports_hide, vdd_ready);
-            return (supports_hide, vdd_ready);
         }
-        (
-            desktop_host::supports_host_cursor_cloak(),
-            desktop_host::is_virtual_display_ready(),
-        )
+        (supports_hide, vdd_ready)
     }
 
     fn invalidate_desktop_caps_cache(&self) {
         if let Ok(mut g) = self.cached_desktop_caps.lock() {
+            self.cached_desktop_caps_epoch
+                .fetch_add(1, Ordering::Release);
             g.0 = 0;
         }
     }
@@ -14906,8 +14914,13 @@ mod tests {
         let _win_enc_write_guard = WIN_ENCODER_PREF_TEST_LOCK
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        assert_eq!(kuku_remote::win_enc::active_win_encoder_preference(), saved);
-        let _ = reloaded.set_video_encoder_preference(HostVideoEncoderPreference::default());
+        let restored = reloaded
+            .set_video_encoder_preference(HostVideoEncoderPreference::default())
+            .expect("restore pref");
+        assert_eq!(
+            kuku_remote::win_enc::active_win_encoder_preference(),
+            restored
+        );
         drop(_win_enc_write_guard);
         let _ = fs::remove_dir_all(&dir);
     }

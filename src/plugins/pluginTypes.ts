@@ -96,13 +96,11 @@ export type OfficialPluginId =
   | "kuku.vm-kukuvm"
   | "kuku.touch-keymap"
   | "kuku.gamepad-vigem"
-  | "kuku.virtual-display"
   | "kuku.mic-uplink"
   | "kuku.power-control"
   | "kuku.piv-security"
   | "kuku.labs-gfx"
   | "kuku.codec-qos"
-  | "kuku.unattended-host"
   | "kuku.host-totp"
   | "kuku.hotkeys";
 
