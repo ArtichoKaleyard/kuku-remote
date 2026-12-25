@@ -972,6 +972,14 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     /// Returns `(width, height, seq, rotation_deg, shared_rgba)` only when a new frame is due.
     #[allow(clippy::type_complexity)]
     fn latest_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)>;
+    /// One-shot dashboard or screenshot read, independent of stream subscriptions.
+    #[allow(clippy::type_complexity)]
+    fn thumbnail_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+        self.latest_rgba_frame(target_id)
+    }
+    fn wake_thumbnail_capture(&self, target_id: &str) {
+        self.wake_capture(target_id, 15);
+    }
     /// One-shot lazy RGBA peek for KuKu-GFX idle sharpening without forcing continuous motion readbacks.
     #[allow(clippy::type_complexity)]
     fn lazy_idle_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
@@ -16096,12 +16104,12 @@ async fn handle_rpc_text(
             let tid = target_id.clone();
             let cap_w = max_width.clamp(120, 2560);
             match tokio::task::spawn_blocking(move || {
-                let mut frame_opt = b.latest_rgba_frame(&tid);
+                let mut frame_opt = b.thumbnail_rgba_frame(&tid);
                 if frame_opt.is_none() {
-                    b.wake_capture(&tid, 15);
+                    b.wake_thumbnail_capture(&tid);
                     for _ in 0..12 {
                         std::thread::sleep(Duration::from_millis(25));
-                        frame_opt = b.latest_rgba_frame(&tid);
+                        frame_opt = b.thumbnail_rgba_frame(&tid);
                         if frame_opt.is_some() {
                             break;
                         }
